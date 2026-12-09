@@ -34,10 +34,13 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
             if window_boot_read(channel) {
                 return false;
             }
+            if channel == "compose:translateSelection" {
+                return is_slow_compose_translate_selection(body);
+            }
             !matches!(
                 channel,
                 "mail:listFromCache"
-                    | "compose:translateSelection"
+                    | "emailBrain:getComposeSettings"
                     | "aiDraftWrite:start"
                     | "aiDraftWrite:cancel"
                     | "compose:open"
@@ -61,7 +64,6 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "mail:readCachedBody"
                     | "mail:previewAttachmentData"
                     | "mail:prepareSummary"
-                    | "mail:summarizeEmail"
                     | "mail:cancelSummary"
                     | "mail:translateStart"
                     | "mail:translateCancel"
@@ -78,6 +80,9 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
             }
             if channel == "mail:openEmail" {
                 return body.pointer("/payload/cacheOnly").and_then(Value::as_bool) != Some(true);
+            }
+            if channel == "compose:translateSelection" {
+                return is_slow_compose_translate_selection(body);
             }
             !matches!(
                 channel,
@@ -96,7 +101,6 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "mail-list:copyAsTable"
                     | "reader:privateChecklist"
                     | "mail:prepareSummary"
-                    | "mail:summarizeEmail"
                     | "mail:cancelSummary"
                     | "mail:translateStart"
                     | "mail:translateCancel"
@@ -120,6 +124,16 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
             )
         }
     }
+}
+
+fn is_slow_compose_translate_selection(body: &Value) -> bool {
+    let Some(payload) = body.get("payload") else {
+        return false;
+    };
+    if let Some(promise) = payload.get("attachmentPromise") {
+        return promise.get("action").and_then(Value::as_str) == Some("run");
+    }
+    payload.get("action").and_then(Value::as_str) == Some("translate")
 }
 
 type Job = Box<dyn FnOnce() + Send + 'static>;

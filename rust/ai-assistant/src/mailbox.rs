@@ -11,6 +11,7 @@ pub struct MailboxMessage {
     pub folder_path: String,
     pub thread_id: String,
     pub from: String,
+    pub from_display: String,
     pub subject: String,
     pub snippet: String,
     pub date: String,
@@ -103,7 +104,7 @@ fn check_db_sidecars(profile_dir: &Path) -> Option<()> {
     Some(())
 }
 
-fn open_readonly_mail_db(profile_dir: &Path) -> Option<Connection> {
+fn open_validated_mail_db(profile_dir: &Path, read_write: bool) -> Option<Connection> {
     let dir_meta = fs::symlink_metadata(profile_dir).ok()?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return None;
@@ -121,18 +122,29 @@ fn open_readonly_mail_db(profile_dir: &Path) -> Option<Connection> {
     let file = open_regular_file_with_retry(&db_path).ok()?;
     drop(file);
     let canon_db = strip_windows_verbatim(fs::canonicalize(&db_path).ok()?);
+    let mode_flag = if read_write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
     let db = Connection::open_with_flags(
         &canon_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        mode_flag | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .ok()?;
     db.busy_timeout(Duration::from_millis(5_000)).ok()?;
     db.pragma_update(None, "temp_store", "MEMORY").ok()?;
     db.pragma_update(None, "trusted_schema", false).ok()?;
-    let _ = db.pragma_update(None, "cache_size", -16_384_i64);
+    if read_write {
+        let _ = db.pragma_update(None, "journal_mode", "DELETE");
+    } else {
+        let _ = db.pragma_update(None, "cache_size", -16_384_i64);
+    }
     Some(db)
+}
+
+fn open_readonly_mail_db(profile_dir: &Path) -> Option<Connection> {
+    open_validated_mail_db(profile_dir, false)
 }
 
 pub fn has_accounts(profile_dir: &Path) -> bool {
@@ -160,148 +172,466 @@ pub fn account_emails(profile_dir: &Path) -> Vec<(String, String)> {
     .unwrap_or_default()
 }
 
+fn format_sender_display(display_name: &str, from_addr: &str, from_address: &str) -> String {
+    let disp = display_name.trim();
+    let raw = from_addr.trim();
+    let bare = from_address.trim();
+    if !disp.is_empty() {
+        let email = if !bare.is_empty() {
+            bare.to_owned()
+        } else {
+            address_in(raw)
+        };
+        if !email.is_empty()
+            && !disp
+                .to_ascii_lowercase()
+                .contains(&email.to_ascii_lowercase())
+        {
+            return format!("{disp} <{email}>");
+        }
+        return disp.to_owned();
+    }
+    if !raw.is_empty() {
+        return raw.to_owned();
+    }
+    bare.to_owned()
+}
+
+fn mailbox_select_columns(mcols: &HashSet<String>) -> String {
+    let thread_expr = if mcols.contains("thread_id") {
+        "COALESCE(m.thread_id, '')"
+    } else {
+        "''"
+    };
+    let from_expr = match (mcols.contains("from_address"), mcols.contains("from_addr")) {
+        (true, true) => "COALESCE(NULLIF(m.from_address, ''), m.from_addr, '')",
+        (true, false) => "COALESCE(m.from_address, '')",
+        (false, true) => "COALESCE(m.from_addr, '')",
+        (false, false) => "''",
+    };
+    let subject_expr = if mcols.contains("subject") {
+        "COALESCE(m.subject, '')"
+    } else {
+        "''"
+    };
+    let snippet_expr = if mcols.contains("snippet") {
+        "COALESCE(m.snippet, '')"
+    } else {
+        "''"
+    };
+    let date_expr = if mcols.contains("date_iso") {
+        "COALESCE(m.date_iso, '')"
+    } else {
+        "''"
+    };
+    let unread_expr = if mcols.contains("unread") {
+        "COALESCE(m.unread, 0)"
+    } else {
+        "0"
+    };
+    let att_expr = if mcols.contains("attachments_json") {
+        "COALESCE(m.attachments_json, '[]')"
+    } else {
+        "'[]'"
+    };
+    let disp_expr = if mcols.contains("from_display_name") {
+        "COALESCE(m.from_display_name, '')"
+    } else {
+        "''"
+    };
+    let raw_from_expr = if mcols.contains("from_addr") {
+        "COALESCE(m.from_addr, '')"
+    } else {
+        "''"
+    };
+    let bare_from_expr = if mcols.contains("from_address") {
+        "COALESCE(m.from_address, '')"
+    } else {
+        "''"
+    };
+    format!(
+        "m.id, m.account_id, COALESCE(m.folder_path, ''), {thread_expr},
+         {from_expr}, {subject_expr}, {snippet_expr},
+         {date_expr}, {unread_expr}, {att_expr},
+         {disp_expr}, {raw_from_expr}, {bare_from_expr}"
+    )
+}
+
+fn map_mailbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MailboxMessage> {
+    let folder_path: String = row.get(2)?;
+    let att_json: String = row.get(9)?;
+    let disp: String = row.get(10)?;
+    let raw_addr: String = row.get(11)?;
+    let bare_addr: String = row.get(12)?;
+    Ok(MailboxMessage {
+        id: row.get(0)?,
+        account_id: row.get(1)?,
+        sent: is_sent_folder(&folder_path),
+        folder_path,
+        thread_id: row.get(3)?,
+        from: row.get(4)?,
+        from_display: format_sender_display(&disp, &raw_addr, &bare_addr),
+        subject: row.get(5)?,
+        snippet: row.get(6)?,
+        date: row.get(7)?,
+        unread: row.get::<_, i64>(8)? != 0,
+        has_attachments: att_json.trim() != "[]" && !att_json.trim().is_empty(),
+    })
+}
+
+fn inbox_where_clause(db: &Connection, mcols: &HashSet<String>) -> String {
+    let mut clauses = Vec::new();
+    if mcols.contains("is_draft") {
+        clauses.push("COALESCE(m.is_draft, 0) = 0".to_owned());
+    }
+    clauses.push(
+        "instr(lower(COALESCE(m.folder_path, '')), 'trash') = 0
+         AND instr(lower(COALESCE(m.folder_path, '')), 'spam') = 0
+         AND instr(lower(COALESCE(m.folder_path, '')), 'junk') = 0
+         AND instr(lower(COALESCE(m.folder_path, '')), 'draft') = 0
+         AND instr(lower(COALESCE(m.folder_path, '')), 'sent') = 0
+         AND instr(lower(COALESCE(m.folder_path, '')), 'archive') = 0
+         AND instr(lower(COALESCE(m.folder_path, '')), 'deleted') = 0
+         AND instr(lower(COALESCE(m.folder_path, '')), 'all mail') = 0"
+            .to_owned(),
+    );
+
+    let has_folders = table_exists(db, "folders");
+    let fcols = if has_folders {
+        table_cols(db, "folders")
+    } else {
+        HashSet::new()
+    };
+    if has_folders && fcols.contains("well_known") {
+        let wk = "lower(replace(replace(trim(COALESCE(f.well_known, '')), '-', ''), '_', ''))";
+        clauses.push(format!(
+            "NOT EXISTS (
+                SELECT 1 FROM main.folders f
+                WHERE f.account_id COLLATE BINARY = m.account_id
+                  AND f.path COLLATE BINARY = m.folder_path
+                  AND {wk} IN (
+                      'sent', 'sentitems', 'archive', 'all', 'drafts',
+                      'trash', 'deleteditems', 'junk', 'junkemail', 'spam'
+                  )
+            )
+            AND (
+                EXISTS (
+                    SELECT 1 FROM main.folders f
+                    WHERE f.account_id COLLATE BINARY = m.account_id
+                      AND f.path COLLATE BINARY = m.folder_path
+                      AND {wk} = 'inbox'
+                )
+                OR (
+                    upper(trim(COALESCE(m.folder_path, ''))) = 'INBOX'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM main.folders f
+                        WHERE f.account_id COLLATE BINARY = m.account_id
+                          AND f.path COLLATE BINARY = m.folder_path
+                          AND trim(COALESCE(f.well_known, '')) != ''
+                          AND {wk} != 'inbox'
+                    )
+                )
+            )"
+        ));
+    } else if has_folders && fcols.contains("name") {
+        clauses.push(
+            "(
+                upper(trim(COALESCE(m.folder_path, ''))) = 'INBOX'
+                OR EXISTS (
+                    SELECT 1 FROM main.folders f
+                    WHERE f.account_id COLLATE BINARY = m.account_id
+                      AND f.path COLLATE BINARY = m.folder_path
+                      AND upper(trim(COALESCE(f.name, ''))) = 'INBOX'
+                )
+            )"
+            .to_owned(),
+        );
+    } else {
+        clauses.push("upper(trim(COALESCE(m.folder_path, ''))) = 'INBOX'".to_owned());
+    }
+
+    if mcols.contains("gmail_id") && table_exists(db, "gmail_messages") {
+        clauses.push(
+            "(
+                m.gmail_id IS NULL
+                OR trim(m.gmail_id) = ''
+                OR NOT EXISTS (
+                    SELECT 1 FROM main.gmail_messages gm
+                    WHERE gm.account_id COLLATE BINARY = m.account_id
+                      AND gm.provider_id COLLATE BINARY = m.gmail_id
+                      AND json_valid(gm.labels_json)
+                      AND json_type(gm.labels_json) = 'array'
+                      AND (
+                          NOT EXISTS (
+                              SELECT 1 FROM json_each(gm.labels_json) jl
+                              WHERE jl.value = 'INBOX'
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM json_each(gm.labels_json) jl
+                              WHERE jl.value IN ('TRASH', 'SPAM')
+                          )
+                      )
+                )
+            )"
+            .to_owned(),
+        );
+    }
+
+    clauses.join(" AND ")
+}
+
 pub fn message_by_id(profile_dir: &Path, message_id: &str) -> Option<MailboxMessage> {
     let db = open_readonly_mail_db(profile_dir)?;
-    let mut stmt = db
-        .prepare(
-            "SELECT id, account_id, COALESCE(folder_path, ''), COALESCE(thread_id, ''),
-                    COALESCE(NULLIF(from_address, ''), from_addr, ''), COALESCE(subject, ''),
-                    COALESCE(snippet, ''), COALESCE(date_iso, ''), COALESCE(unread, 0),
-                    COALESCE(attachments_json, '[]')
-             FROM main.messages
-             WHERE id COLLATE BINARY = ?1
-             LIMIT 1",
-        )
-        .ok()?;
-    stmt.query_row(params![message_id], |row| {
-        let folder_path: String = row.get(2)?;
-        let att_json: String = row.get(9)?;
-        Ok(MailboxMessage {
-            id: row.get(0)?,
-            account_id: row.get(1)?,
-            sent: is_sent_folder(&folder_path),
-            folder_path,
-            thread_id: row.get(3)?,
-            from: row.get(4)?,
-            subject: row.get(5)?,
-            snippet: row.get(6)?,
-            date: row.get(7)?,
-            unread: row.get::<_, i64>(8)? != 0,
-            has_attachments: att_json.trim() != "[]" && !att_json.trim().is_empty(),
-        })
-    })
-    .ok()
+    let mcols = table_cols(&db, "messages");
+    let select_cols = mailbox_select_columns(&mcols);
+    let sql = format!(
+        "SELECT {select_cols}
+         FROM main.messages m
+         WHERE m.id COLLATE BINARY = ?1
+         LIMIT 1"
+    );
+    let mut stmt = db.prepare(&sql).ok()?;
+    stmt.query_row(params![message_id], map_mailbox_row).ok()
 }
 
 pub fn inbox_messages(profile_dir: &Path, limit: usize) -> Vec<MailboxMessage> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let Some(db) = open_readonly_mail_db(profile_dir) else {
         return Vec::new();
     };
-    let Ok(mut stmt) = db.prepare(
-        "SELECT id, account_id, COALESCE(folder_path, ''), COALESCE(thread_id, ''),
-                COALESCE(NULLIF(from_address, ''), from_addr, ''), COALESCE(subject, ''),
-                COALESCE(snippet, ''), COALESCE(date_iso, ''), COALESCE(unread, 0),
-                COALESCE(attachments_json, '[]')
-         FROM main.messages
-         WHERE COALESCE(is_draft, 0) = 0
-         ORDER BY list_sort_ts DESC, id COLLATE BINARY DESC
-         LIMIT ?1",
-    ) else {
+    let mcols = table_cols(&db, "messages");
+    let select_cols = mailbox_select_columns(&mcols);
+    let where_sql = inbox_where_clause(&db, &mcols);
+    let order_by = if mcols.contains("list_sort_ts") {
+        "m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+    } else {
+        "m.date_iso DESC, m.id COLLATE BINARY DESC"
+    };
+    let sql = format!(
+        "SELECT {select_cols}
+         FROM main.messages m
+         WHERE {where_sql}
+         ORDER BY {order_by}
+         LIMIT ?1"
+    );
+    let Ok(mut stmt) = db.prepare(&sql) else {
         return Vec::new();
     };
     let max_rows = i64::try_from(limit.saturating_mul(2).max(24)).unwrap_or(64);
-    stmt.query_map(params![max_rows], |row| {
-        let folder_path: String = row.get(2)?;
-        let att_json: String = row.get(9)?;
-        Ok(MailboxMessage {
-            id: row.get(0)?,
-            account_id: row.get(1)?,
-            sent: is_sent_folder(&folder_path),
-            folder_path,
-            thread_id: row.get(3)?,
-            from: row.get(4)?,
-            subject: row.get(5)?,
-            snippet: row.get(6)?,
-            date: row.get(7)?,
-            unread: row.get::<_, i64>(8)? != 0,
-            has_attachments: att_json.trim() != "[]" && !att_json.trim().is_empty(),
+    stmt.query_map(params![max_rows], map_mailbox_row)
+        .ok()
+        .map(|rows| {
+            rows.filter_map(Result::ok)
+                .filter(|m| !is_excluded_non_inbox(&m.folder_path))
+                .take(limit)
+                .collect()
         })
-    })
-    .ok()
-    .map(|rows| {
-        rows.filter_map(Result::ok)
-            .filter(|m| !is_excluded_non_inbox(&m.folder_path))
-            .take(limit)
-            .collect()
-    })
-    .unwrap_or_default()
+        .unwrap_or_default()
+}
+
+pub fn search_inbox_messages(
+    profile_dir: &Path,
+    terms: &[String],
+    limit: usize,
+) -> Vec<MailboxMessage> {
+    if limit == 0 || terms.is_empty() {
+        return Vec::new();
+    }
+    let Some(db) = open_readonly_mail_db(profile_dir) else {
+        return Vec::new();
+    };
+    let mcols = table_cols(&db, "messages");
+    let mut cleaned = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in terms {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.chars().count() >= 2 && seen.insert(tok.clone()) {
+            cleaned.push(tok);
+            if cleaned.len() >= 6 {
+                break;
+            }
+        }
+    }
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+
+    let mut search_cols = Vec::new();
+    for col in ["from_display_name", "from_addr", "from_address", "subject"] {
+        if mcols.contains(col) {
+            search_cols.push(col);
+        }
+    }
+    if search_cols.is_empty() {
+        return Vec::new();
+    }
+
+    let mut bindings: Vec<SqlValue> = Vec::new();
+    let mut term_preds = Vec::new();
+    for tok in &cleaned {
+        let mut col_preds = Vec::new();
+        for col in &search_cols {
+            bindings.push(tok.clone().into());
+            col_preds.push(format!("instr(lower(COALESCE(m.{col}, '')), ?) > 0"));
+        }
+        term_preds.push(format!("({})", col_preds.join(" OR ")));
+    }
+    let max_rows = i64::try_from(limit.saturating_mul(2).max(16)).unwrap_or(64);
+    bindings.push(max_rows.into());
+
+    let select_cols = mailbox_select_columns(&mcols);
+    let where_sql = inbox_where_clause(&db, &mcols);
+    let order_by = if mcols.contains("list_sort_ts") {
+        "m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+    } else {
+        "m.date_iso DESC, m.id COLLATE BINARY DESC"
+    };
+    let sql = format!(
+        "SELECT {select_cols}
+         FROM main.messages m
+         WHERE {where_sql}
+           AND ({})
+         ORDER BY {order_by}
+         LIMIT ?",
+        term_preds.join(" OR ")
+    );
+    let Ok(mut stmt) = db.prepare(&sql) else {
+        return Vec::new();
+    };
+    stmt.query_map(params_from_iter(bindings.iter()), map_mailbox_row)
+        .ok()
+        .map(|rows| {
+            rows.filter_map(Result::ok)
+                .filter(|m| !is_excluded_non_inbox(&m.folder_path))
+                .take(limit)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn profile_sample(profile_dir: &Path, limit: usize) -> Vec<MailboxMessage> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let Some(db) = open_readonly_mail_db(profile_dir) else {
         return Vec::new();
     };
-    let Ok(mut stmt) = db.prepare(
-        "SELECT id, account_id, COALESCE(folder_path, ''), COALESCE(thread_id, ''),
-                COALESCE(NULLIF(from_address, ''), from_addr, ''), COALESCE(subject, ''),
-                COALESCE(snippet, ''), COALESCE(date_iso, ''), COALESCE(unread, 0),
-                COALESCE(attachments_json, '[]')
-         FROM main.messages
-         WHERE COALESCE(is_draft, 0) = 0
-         ORDER BY list_sort_ts DESC, id COLLATE BINARY DESC
-         LIMIT ?1",
-    ) else {
+    let mcols = table_cols(&db, "messages");
+    let select_cols = mailbox_select_columns(&mcols);
+    let draft_where = if mcols.contains("is_draft") {
+        "WHERE COALESCE(m.is_draft, 0) = 0"
+    } else {
+        ""
+    };
+    let order_by = if mcols.contains("list_sort_ts") {
+        "m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
+    } else {
+        "m.date_iso DESC, m.id COLLATE BINARY DESC"
+    };
+    let sql = format!(
+        "SELECT {select_cols}
+         FROM main.messages m
+         {draft_where}
+         ORDER BY {order_by}
+         LIMIT ?1"
+    );
+    let Ok(mut stmt) = db.prepare(&sql) else {
         return Vec::new();
     };
     let max_rows = i64::try_from(limit).unwrap_or(16);
-    stmt.query_map(params![max_rows], |row| {
-        let folder_path: String = row.get(2)?;
-        let att_json: String = row.get(9)?;
-        Ok(MailboxMessage {
-            id: row.get(0)?,
-            account_id: row.get(1)?,
-            sent: is_sent_folder(&folder_path),
-            folder_path,
-            thread_id: row.get(3)?,
-            from: row.get(4)?,
-            subject: row.get(5)?,
-            snippet: row.get(6)?,
-            date: row.get(7)?,
-            unread: row.get::<_, i64>(8)? != 0,
-            has_attachments: att_json.trim() != "[]" && !att_json.trim().is_empty(),
-        })
-    })
-    .ok()
-    .map(|rows| rows.filter_map(Result::ok).collect())
-    .unwrap_or_default()
+    stmt.query_map(params![max_rows], map_mailbox_row)
+        .ok()
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
 }
 
-pub fn has_folder(
-    profile_dir: &Path,
-    account_id: &str,
-    label_name: &str,
-) -> Result<bool, io::Error> {
-    let Some(db) = open_readonly_mail_db(profile_dir) else {
-        return Ok(false);
-    };
+pub fn find_folder(profile_dir: &Path, account_id: &str, label_name: &str) -> Option<String> {
+    let db = open_readonly_mail_db(profile_dir)?;
     let wanted = label_name.trim().to_ascii_lowercase();
-    let Ok(mut stmt) = db.prepare(
-        "SELECT COALESCE(path, ''), COALESCE(name, '') FROM main.folders WHERE account_id COLLATE BINARY = ?1",
-    ) else {
-        return Ok(false);
-    };
-    let found = stmt
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut stmt = db
+        .prepare(
+            "SELECT COALESCE(path, ''), COALESCE(name, '') FROM main.folders WHERE account_id COLLATE BINARY = ?1",
+        )
+        .ok()?;
+    let rows = stmt
         .query_map(params![account_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
-        .ok()
-        .map(|rows| {
-            rows.filter_map(Result::ok).any(|(p, n)| {
-                p.trim().to_ascii_lowercase() == wanted || n.trim().to_ascii_lowercase() == wanted
-            })
+        .ok()?;
+    for (p, n) in rows.filter_map(Result::ok) {
+        if p.trim().to_ascii_lowercase() == wanted || n.trim().to_ascii_lowercase() == wanted {
+            let resolved = if !p.trim().is_empty() { p } else { n };
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+pub fn lookup_mail_action(profile_dir: &Path, action_id: &str) -> Option<(String, Option<String>)> {
+    let id = action_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let db = open_readonly_mail_db(profile_dir)?;
+    if !table_exists(&db, "mail_actions") {
+        return None;
+    }
+    let cols = table_cols(&db, "mail_actions");
+    if !cols.contains("id") || !cols.contains("phase") || !cols.contains("receipt") {
+        return None;
+    }
+    let err_expr = if cols.contains("error") {
+        "error"
+    } else {
+        "NULL"
+    };
+    let sql = format!(
+        "SELECT COALESCE(phase, ''), receipt, {err_expr} FROM main.mail_actions WHERE id COLLATE BINARY = ?1"
+    );
+    let (phase, receipt, error) = db
+        .query_row(&sql, params![id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })
-        .unwrap_or(false);
-    Ok(found)
+        .ok()?;
+    if phase != "closed" {
+        return None;
+    }
+    let receipt = receipt
+        .map(|r| r.trim().to_owned())
+        .filter(|r| !r.is_empty())?;
+    let error = error.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty());
+    Some((receipt, error))
+}
+
+pub fn move_message_local(
+    profile_dir: &Path,
+    message_id: &str,
+    account_id: &str,
+    target_folder_path: &str,
+) -> Result<(), String> {
+    let mut db = open_validated_mail_db(profile_dir, true)
+        .ok_or_else(|| "The mailbox database is unavailable.".to_owned())?;
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let changed = tx
+        .execute(
+            "UPDATE main.messages SET folder_path = ?1 WHERE id COLLATE BINARY = ?2 AND account_id COLLATE BINARY = ?3",
+            params![target_folder_path, message_id, account_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("The target email is no longer in this mailbox.".into());
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn table_cols(db: &Connection, table: &str) -> HashSet<String> {
@@ -344,6 +674,9 @@ struct PersonCandidate {
 
 fn map_person_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonCandidate> {
     let folder_path: String = row.get(2)?;
+    let from: String = row.get(4)?;
+    let disp: String = row.get(13)?;
+    let bare: String = row.get(14)?;
     Ok(PersonCandidate {
         msg: MailboxMessage {
             id: row.get(0)?,
@@ -351,7 +684,8 @@ fn map_person_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonCandidate> 
             sent: is_sent_folder(&folder_path),
             folder_path,
             thread_id: row.get(3)?,
-            from: row.get(4)?,
+            from_display: format_sender_display(&disp, &from, &bare),
+            from,
             subject: row.get(5)?,
             snippet: row.get(6)?,
             date: row.get(7)?,
@@ -416,11 +750,21 @@ pub fn person_messages(
     } else {
         "'[]'"
     };
+    let disp_expr = if cols.contains("from_display_name") {
+        "COALESCE(m.from_display_name, '')"
+    } else {
+        "''"
+    };
+    let bare_expr = if cols.contains("from_address") {
+        "COALESCE(m.from_address, '')"
+    } else {
+        "''"
+    };
     let select_head = format!(
         "m.id, m.account_id, COALESCE(m.folder_path, ''), COALESCE(m.thread_id, ''),
          COALESCE(m.from_addr, ''), COALESCE(m.subject, ''), COALESCE(m.snippet, ''),
          COALESCE(m.date_iso, ''), COALESCE(m.unread, 0), {has_att_expr},
-         {to_expr}, {cc_expr}, {sort_expr}"
+         {to_expr}, {cc_expr}, {sort_expr}, {disp_expr}, {bare_expr}"
     );
     let folder_filter = "instr(lower(COALESCE(m.folder_path, '')), 'trash') = 0
         AND instr(lower(COALESCE(m.folder_path, '')), 'spam') = 0
@@ -443,7 +787,7 @@ pub fn person_messages(
             "SELECT m.id, m.account_id, COALESCE(m.folder_path, ''), COALESCE(m.thread_id, ''),
                     {from_proj}, COALESCE(m.subject, ''), COALESCE(m.snippet, ''),
                     COALESCE(m.date_iso, ''), COALESCE(m.unread, 0), {has_att_expr},
-                    {to_expr}, {cc_expr}, {sort_expr}
+                    {to_expr}, {cc_expr}, {sort_expr}, {disp_expr}, {bare_expr}
              FROM main.messages m
              WHERE COALESCE(m.is_draft, 0) = 0
                AND {folder_filter}
@@ -460,7 +804,7 @@ pub fn person_messages(
             .map(|rows| {
                 rows.filter_map(Result::ok)
                     .filter(|c| {
-                        !is_excluded_non_inbox(&c.msg.folder_path)
+                        !is_excluded_person_folder(&c.msg.folder_path)
                             && (contains_exact_address(&c.msg.from, &needle)
                                 || contains_exact_address(&c.to_json, &needle)
                                 || contains_exact_address(&c.cc_json, &needle))
@@ -552,7 +896,7 @@ pub fn person_messages(
                         stmt.query_map(params_from_iter(bindings.iter()), map_person_row)
                     {
                         for c in rows.flatten() {
-                            if !is_excluded_non_inbox(&c.msg.folder_path)
+                            if !is_excluded_person_folder(&c.msg.folder_path)
                                 && contains_exact_address(&c.msg.from, &needle)
                             {
                                 sender_candidates.push(c);
@@ -619,7 +963,7 @@ pub fn person_messages(
         if let Ok(mut stmt) = db.prepare(&sql) {
             if let Ok(rows) = stmt.query_map(params_from_iter(bindings.iter()), map_person_row) {
                 for c in rows.flatten() {
-                    if !is_excluded_non_inbox(&c.msg.folder_path)
+                    if !is_excluded_person_folder(&c.msg.folder_path)
                         && (contains_exact_address(&c.to_json, &needle)
                             || contains_exact_address(&c.cc_json, &needle))
                     {
@@ -664,12 +1008,23 @@ fn is_sent_folder(folder_path: &str) -> bool {
     lower.contains("sent")
 }
 
-fn is_excluded_non_inbox(folder_path: &str) -> bool {
+fn is_excluded_person_folder(folder_path: &str) -> bool {
     let lower = folder_path.to_ascii_lowercase();
     lower.contains("trash")
         || lower.contains("spam")
         || lower.contains("junk")
         || lower.contains("draft")
+}
+
+fn is_excluded_non_inbox(folder_path: &str) -> bool {
+    if is_excluded_person_folder(folder_path) {
+        return true;
+    }
+    let lower = folder_path.to_ascii_lowercase();
+    lower.contains("sent")
+        || lower.contains("archive")
+        || lower.contains("deleted")
+        || lower.contains("all mail")
 }
 
 #[cfg(test)]
@@ -864,5 +1219,92 @@ mod tests {
             fs::hard_link(&target, dir.path().join("mail.sqlite-wal")).unwrap();
             assert!(open_readonly_mail_db(dir.path()).is_none());
         }
+    }
+
+    #[test]
+    fn inbox_messages_respects_well_known_gmail_labels_and_keeps_brain_sent_queries() {
+        let dir = TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, mail_transport TEXT);
+             INSERT INTO accounts VALUES ('imap-1', 'owner@example.invalid', 'imap');
+             INSERT INTO accounts VALUES ('gm-1', 'owner@gmail.invalid', 'gmail_api');
+             CREATE TABLE folders (
+                 account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+                 well_known TEXT, provider_id TEXT,
+                 PRIMARY KEY (account_id, path)
+             );
+             INSERT INTO folders VALUES
+               ('imap-1', 'INBOX', 'Inbox', 'inbox', NULL),
+               ('imap-1', 'Posteingang', 'Inbox', 'inbox', NULL),
+               ('imap-1', 'Sent', 'Sent', 'sent', NULL),
+               ('imap-1', 'Sent Items', 'Sent Items', 'sentitems', NULL),
+               ('imap-1', 'Archive', 'Archive', 'archive', NULL),
+               ('imap-1', 'Trash', 'Trash', 'trash', NULL),
+               ('gm-1', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+               ('gm-1', '[Gmail]/All Mail', 'All Mail', 'all', '__gmail_all__');
+             CREATE TABLE gmail_messages (
+                 account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL,
+                 PRIMARY KEY (account_id, provider_id)
+             );
+             INSERT INTO gmail_messages VALUES
+               ('gm-1', 'p-in', '[\"INBOX\",\"UNREAD\"]'),
+               ('gm-1', 'p-arch', '[\"Label_Work\"]'),
+               ('gm-1', 'p-trash', '[\"INBOX\",\"TRASH\"]'),
+               ('gm-1', 'p-spam', '[\"INBOX\",\"SPAM\"]');
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 thread_id TEXT NOT NULL, subject TEXT NOT NULL, snippet TEXT NOT NULL,
+                 from_addr TEXT NOT NULL, from_address TEXT, from_display_name TEXT,
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 date_iso TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+                 unread INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 attachments_json TEXT NOT NULL DEFAULT '[]', gmail_id TEXT
+             );
+             INSERT INTO messages (id, account_id, folder_path, thread_id, subject, snippet, from_addr, from_address, from_display_name, to_json, date_iso, list_sort_ts, gmail_id) VALUES
+               ('m-in-1', 'imap-1', 'INBOX', 'th-1', 'Invoice #42', 'Pay now', 'alice@example.invalid', 'alice@example.invalid', 'Alice', '[\"owner@example.invalid\"]', '2026-12-09T01:00:00Z', 100, NULL),
+               ('m-in-local', 'imap-1', 'Posteingang', 'th-2', 'Localized Inbox', 'Check posteingang', 'lena@example.invalid', 'lena@example.invalid', 'Lena', '[\"owner@example.invalid\"]', '2026-12-09T02:00:00Z', 200, NULL),
+               ('m-sent', 'imap-1', 'Sent', 'th-3', 'Sent Followup', 'Check bob', 'owner@example.invalid', 'owner@example.invalid', 'Owner', '[\"bob@example.invalid\"]', '2026-12-09T09:00:00Z', 900, NULL),
+               ('m-sentitems', 'imap-1', 'Sent Items', 'th-4', 'Sent Items Copy', 'Sent body', 'owner@example.invalid', 'owner@example.invalid', 'Owner', '[\"bob@example.invalid\"]', '2026-12-09T09:10:00Z', 910, NULL),
+               ('m-arch', 'imap-1', 'Archive', 'th-5', 'Archived Note', 'Old archive', 'carol@example.invalid', 'carol@example.invalid', 'Carol', '[\"owner@example.invalid\"]', '2026-12-09T09:20:00Z', 920, NULL),
+               ('m-all', 'gm-1', '[Gmail]/All Mail', 'th-6', 'Gmail All Copy', 'All mail', 'alice@example.invalid', 'alice@example.invalid', 'Alice', '[\"owner@gmail.invalid\"]', '2026-12-09T09:30:00Z', 930, 'p-in'),
+               ('m-gm-in', 'gm-1', 'INBOX', 'th-6', 'Gmail Inbox', 'Active gmail', 'alice@example.invalid', 'alice@example.invalid', 'Alice', '[\"owner@gmail.invalid\"]', '2026-12-09T03:00:00Z', 300, 'p-in'),
+               ('m-gm-arch', 'gm-1', 'INBOX', 'th-7', 'Gmail Archived', 'No INBOX label', 'dan@example.invalid', 'dan@example.invalid', 'Dan', '[\"owner@gmail.invalid\"]', '2026-12-09T09:40:00Z', 940, 'p-arch'),
+               ('m-gm-trash', 'gm-1', 'INBOX', 'th-8', 'Gmail Trash', 'Has TRASH label', 'dan@example.invalid', 'dan@example.invalid', 'Dan', '[\"owner@gmail.invalid\"]', '2026-12-09T09:50:00Z', 950, 'p-trash'),
+               ('m-gm-spam', 'gm-1', 'INBOX', 'th-9', 'Gmail Spam', 'Has SPAM label', 'dan@example.invalid', 'dan@example.invalid', 'Dan', '[\"owner@gmail.invalid\"]', '2026-12-09T09:55:00Z', 955, 'p-spam');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let inbox: Vec<String> = inbox_messages(dir.path(), 24)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(inbox, vec!["m-gm-in", "m-in-local", "m-in-1"]);
+
+        assert!(is_excluded_non_inbox("Sent"));
+        assert!(is_excluded_non_inbox("Sent Items"));
+        assert!(is_excluded_non_inbox("Archive"));
+        assert!(is_excluded_non_inbox("[Gmail]/All Mail"));
+        assert!(!is_excluded_non_inbox("INBOX"));
+
+        let search_hits: Vec<String> = search_inbox_messages(
+            dir.path(),
+            &["lena".into(), "sent".into(), "archive".into()],
+            12,
+        )
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+        assert_eq!(search_hits, vec!["m-in-local"]);
+
+        // Brain persona distillation and person correspondence must still retain Sent & Archive mail.
+        let sample = profile_sample(dir.path(), 24);
+        assert!(sample.iter().any(|m| m.id == "m-sent" && m.sent));
+        assert!(sample.iter().any(|m| m.id == "m-arch"));
+
+        let bob_msgs = person_messages(dir.path(), "bob@example.invalid", 24);
+        assert!(bob_msgs.iter().any(|m| m.id == "m-sent"));
+        assert!(bob_msgs.iter().any(|m| m.id == "m-sentitems"));
     }
 }

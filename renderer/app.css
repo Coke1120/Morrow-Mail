@@ -524,7 +524,7 @@ textarea:focus-visible {
 
 #prefs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 10px 16px;
   margin: 0;
 }
@@ -563,7 +563,7 @@ textarea:focus-visible {
 #prefs .checks {
   grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 2px 16px;
 }
 
@@ -1035,8 +1035,8 @@ button.is-syncing svg { animation: sync-spin 0.9s linear infinite; }
 }
 
 #settings .section-nav {
-  margin-left: -22px;
-  margin-right: -22px;
+  margin-left: 0;
+  margin-right: 0;
   padding-left: 22px;
   padding-right: 22px;
 }
@@ -5260,6 +5260,7 @@ dialog::backdrop { background: rgba(16, 40, 34, 0.72); }
    A modal with both block insets stretches to the viewport (About was a
    full-height sheet). bottom: auto drops that stretch. top + translate
    centers the content-sized box. max-height is only the overflow ceiling. */
+#sent-followups-dialog,
 #about-dialog,
 #confirm,
 #compose-close-review,
@@ -6129,6 +6130,158 @@ textarea { min-height: 140px; resize: vertical; }
 
 .field-row input:focus { outline: none; }
 
+.field-row input.recipient-canonical-source {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  pointer-events: none;
+  opacity: 0;
+}
+
+.field-row:has(.recipient-chip-box) {
+  align-items: start;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.field-row:has(.recipient-chip-box) > label {
+  padding-top: 5px;
+}
+
+.field-row-to .field-row-toggles {
+  padding-top: 2px;
+}
+
+.recipient-chip-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: 28px;
+  cursor: text;
+}
+
+.recipient-chip-box[data-disabled="1"],
+.recipient-chip-box[data-readonly="1"] {
+  cursor: default;
+}
+
+.recipient-chips {
+  display: contents;
+}
+
+.field-row input.recipient-chip-entry {
+  width: auto;
+  flex: 1 1 140px;
+  min-width: 110px;
+  height: 26px;
+  padding: 2px 0;
+}
+
+.recipient-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: min(260px, 100%);
+  height: 24px;
+  padding: 0 4px 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.2;
+  cursor: grab;
+  user-select: none;
+}
+
+.recipient-chip:hover {
+  background: var(--hover);
+}
+
+.recipient-chip:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 1px;
+}
+
+.recipient-chip.is-dragging {
+  opacity: 0.45;
+  cursor: grabbing;
+}
+
+.recipient-chip-box[data-disabled="1"] .recipient-chip,
+.recipient-chip-box[data-readonly="1"] .recipient-chip {
+  cursor: default;
+  opacity: 0.78;
+}
+
+.recipient-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recipient-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.recipient-chip-remove:hover:not(:disabled) {
+  background: var(--line);
+  color: var(--ink);
+}
+
+.recipient-chip-remove:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.field-row.is-recipient-drop-target {
+  background: rgba(185, 213, 173, 0.22);
+  outline: 2px solid #b9d5ad;
+  outline-offset: -2px;
+}
+
+#compose button.field-toggle.is-recipient-drop-target {
+  background: rgba(185, 213, 173, 0.28);
+  color: var(--ink);
+  outline: 2px solid #b9d5ad;
+  outline-offset: -1px;
+}
+
+#compose .compose-fields .compose-recipient-undo-row {
+  position: static;
+  margin-top: 0;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+}
+
+#compose .compose-fields .compose-recipient-undo-row[hidden] {
+  display: none;
+}
+
 .compose-format-wrap { position: relative; }
 
 #compose-format #compose-ai-open { margin-left: auto; }
@@ -6757,10 +6910,22 @@ html[data-window="translate"] #reader {
 
 .translate-chrome {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--line);
+}
+
+.translate-chrome select[data-action="translate-language"] {
+  flex: 0 1 auto;
+  width: auto;
+  max-width: 240px;
+  min-width: 0;
+}
+
+.translate-chrome button {
+  flex: none;
 }
 
 html[data-window="translate"] #reader h2.translate-title {
@@ -6837,13 +7002,13 @@ html[data-window="translate"] #reader .translate-column h2 {
 .outbox-files { overflow-wrap: anywhere; }
 
 /* Mail columns share one horizontal scroll surface, including narrow windows. */
-#message-list { --mail-columns: 40px 110px minmax(130px, 1fr) minmax(130px, 1fr) minmax(180px, 1.6fr); }
-.mail-list-columns { position: sticky; top: 0; z-index: 3; min-width: var(--mail-columns-min, 804px); background: var(--paper); border-bottom: 1px solid var(--line); padding: 0 12px 0 42px; }
+#message-list { --mail-columns: 40px 80px minmax(80px, 1fr) minmax(84px, 1fr) minmax(112px, 1.6fr); }
+.mail-list-columns { position: sticky; top: 0; z-index: 3; min-width: var(--mail-columns-min, 490px); background: var(--paper); border-bottom: 1px solid var(--line); padding: 0 12px 0 42px; }
 .mail-list-columns [role="row"] { display: grid; grid-template-columns: var(--mail-columns); gap: 10px; }
 .mail-list-columns [role="columnheader"] { min-width: 0; }
 .mail-list-columns button { width: 100%; min-height: 32px; padding: 4px 0; text-align: left; border: 0; background: transparent; color: var(--muted); font-size: 12px; }
 .mail-list-columns [aria-sort="ascending"] button, .mail-list-columns [aria-sort="descending"] button { color: var(--ink); font-weight: 600; }
-#messages #message-list .message-row { min-width: var(--mail-columns-min, 804px); }
+#messages #message-list .message-row { min-width: var(--mail-columns-min, 490px); }
 #messages #message-list button.message { padding: 6px 12px 6px 14px; position: relative; }
 #messages #message-list .avatar { display: none; }
 #messages #message-list .gutter { position: absolute; left: 0; width: 10px; }
@@ -6931,6 +7096,21 @@ html[data-window="translate"] #reader .translate-column h2 {
 }
 #shell[data-mail-layout="window"] { grid-template-rows: minmax(var(--mail-list-min-height, 200px), 1fr); overflow: auto; }
 #shell[data-mail-layout="window"] > #reader-area, #shell[data-mail-layout="window"] > [data-split="messages"] { display: none; }
+#shell[data-mail-layout="window"] #messages > #selection-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  flex: 0 0 auto;
+  margin-top: 0;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+  border-radius: 0 0 16px 16px;
+}
+#shell[data-mail-layout="window"] #messages:has(> #selection-bar:not([hidden])) #message-list,
+#shell[data-mail-layout="window"] #messages:has(> #selection-bar:not([hidden])) #list-paging {
+  border-radius: 0;
+}
 
 @media (max-width: 800px) {
   #shell[data-mail-layout] {
@@ -7164,4 +7344,158 @@ html[data-window="translate"] #reader .translate-column h2 {
   .templates-layout { display: block; }
   #templates-panel.template-detail-open #templates-list { display: none; }
   #templates-back { display: inline-flex; margin-bottom: 8px; }
+}
+
+
+#settings > .dialog-body,
+#settings > form {
+  overflow-x: hidden;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+#settings .section-nav {
+  overflow-x: auto;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+#settings .settings-layout > *,
+#settings .settings-section,
+#settings .settings-section > *,
+#settings #prefs > *,
+#settings #prefs .checks > *,
+#settings .card,
+#settings .card > *,
+#settings .row > *,
+#settings label,
+#settings pre,
+#settings code,
+#settings input:not([type="checkbox"]):not([type="radio"]),
+#settings select,
+#settings textarea {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+#settings p,
+#settings label,
+#settings li,
+#settings dd,
+#settings dt {
+  overflow-wrap: break-word;
+}
+
+#settings code,
+#settings a {
+  overflow-wrap: anywhere;
+}
+
+#settings pre {
+  overflow-x: auto;
+  overflow-wrap: anywhere;
+}
+
+#compose-format #compose-translate-selection {
+  width: auto;
+  min-width: 0;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.compose-translate-context {
+  position: fixed;
+  z-index: 10020;
+  background: var(--paper, #fff);
+  color: var(--ink, #102822);
+  border: 1px solid var(--line, #c8d2ce);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 6px 18px rgba(16, 40, 34, 0.18);
+  cursor: pointer;
+}
+
+.compose-translate-context:hover {
+  background: var(--tint, #eef3f1);
+}
+
+.wk-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(16, 40, 34, 0.72);
+}
+
+dialog[data-wk-modal="1"] {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  z-index: var(--wk-modal-z, 10001);
+  max-width: min(calc(100vw - 32px), 100%);
+  max-height: calc(100vh - 32px);
+}
+
+.workspace:has(dialog[data-wk-modal="1"]),
+.stage:has(dialog[data-wk-modal="1"]),
+.stage-main:has(dialog[data-wk-modal="1"]) {
+  z-index: auto;
+  isolation: auto;
+}
+
+@media print {
+  .rail,
+  .workspace > header,
+  .actions,
+  #status-chip,
+  #status,
+  #undo,
+  #undo-details,
+  #undo-details-popover,
+  #undo-send,
+  #undo-schedule,
+  .side,
+  .split,
+  #messages,
+  #reader-save-list-open,
+  .reader-actions,
+  .reader-summary-actions,
+  .reader-navigation,
+  dialog,
+  .wk-dialog-backdrop {
+    display: none !important;
+  }
+
+  html,
+  body,
+  .app,
+  .workspace,
+  .stage,
+  .stage-main,
+  .shell,
+  #reader-area,
+  #reader {
+    display: block !important;
+    position: static !important;
+    width: auto !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #fff !important;
+    color: #000 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  #reader [hidden] {
+    display: none !important;
+  }
 }

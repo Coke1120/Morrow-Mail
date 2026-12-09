@@ -98,11 +98,23 @@ function seedReadOnlySmokeDb(profileDir) {
 function verifySmokeReadOnlySearch(parityExe, workDir) {
   const smokeDir = path.join(workDir, "smoke-readonly-profile");
   const dbPath = seedReadOnlySmokeDb(smokeDir);
+  const aiJsonPath = path.join(smokeDir, "ai.json");
+  fs.writeFileSync(
+    aiJsonPath,
+    JSON.stringify({
+      baseUrl: "https://api.example.invalid/v1",
+      model: "legacy-model",
+      apiKey: "sk-smoke-readonly-preserve-9999",
+    }),
+    { mode: 0o600 },
+  );
   const sidecars = ["mail.sqlite-wal", "mail.sqlite-shm", "mail.sqlite-journal", "mail.sqlite.journal"];
   for (const name of sidecars) {
     assert.equal(fs.existsSync(path.join(smokeDir, name)), false, `Unexpected pre-existing sidecar ${name}`);
   }
   const beforeSha = sha256File(dbPath);
+  const beforeAiSha = sha256File(aiJsonPath);
+  const blockedExportPath = path.join(workDir, "smoke-readonly-export.txt");
 
   const searchSpecs = [
     { channel: "mail:searchLocal", query: "unindexedneedle", expectedId: "m-unindexed-body", preview: true },
@@ -120,6 +132,9 @@ function verifySmokeReadOnlySearch(parityExe, workDir) {
     { channel: "mail:searchSender", payload: { address: "idx@example.invalid", limit: 20 } },
     { channel: "mail:suggestRecipients", payload: { query: "idx", limit: 8 } },
     { channel: "mail:listScheduled", payload: { summary: true } },
+    { channel: "host:aiGetConfig" },
+    { channel: "host:getDebugLog", payload: { action: "export", targetPath: blockedExportPath, content: "blocked" } },
+    { channel: "host:updateManual" },
   ];
 
   const res = spawnSync(parityExe, ["--smoke-readonly", smokeDir], {
@@ -157,8 +172,17 @@ function verifySmokeReadOnlySearch(parityExe, workDir) {
   const scheduledReply = replies[searchSpecs.length + 3];
   assert.equal(scheduledReply?.value?.success, true);
   assert.equal(scheduledReply?.value?.data?.outboxTotal, 0);
+  const aiReply = replies[searchSpecs.length + 4];
+  assert.equal(aiReply?.value?.hasKey, true);
+  const exportReply = replies[searchSpecs.length + 5];
+  assert.equal(exportReply?.value?.success, false);
+  assert.equal(fs.existsSync(blockedExportPath), false, "--smoke-readonly must refuse debug log export");
+  const manualReply = replies[searchSpecs.length + 6];
+  assert.equal(manualReply?.value?.manualRequired, true);
+  assert.equal(manualReply?.value?.error, "Manual update in parity fixture.");
 
   assert.equal(sha256File(dbPath), beforeSha, "--smoke read paths mutated mail.sqlite SHA-256");
+  assert.equal(sha256File(aiJsonPath), beforeAiSha, "--smoke-readonly mutated ai.json SHA-256");
   for (const name of sidecars) {
     assert.equal(fs.existsSync(path.join(smokeDir, name)), false, `--smoke read paths created sidecar ${name}`);
   }
@@ -176,6 +200,35 @@ function verifySmokeReadOnlySearch(parityExe, workDir) {
     verifyDb.close();
   }
   console.log("desktop-runtime --smoke SQLite read-only invariant passed (5 search/read paths, SHA-256 unchanged).");
+
+  const emptySmokeDir = path.join(workDir, "smoke-readonly-empty");
+  fs.mkdirSync(emptySmokeDir, { recursive: true, mode: 0o700 });
+  const emptyRequests = [
+    { channel: "mail:listAccounts" },
+    { channel: "mail:listScheduled", payload: { summary: true } },
+    { channel: "mail:connectImapSmtp", payload: {} },
+  ];
+  const emptyRes = spawnSync(parityExe, ["--smoke-readonly", emptySmokeDir], {
+    input: JSON.stringify(emptyRequests),
+    encoding: "utf8",
+    maxBuffer: 8 * 1024 * 1024,
+    timeout: 60_000,
+  });
+  if (emptyRes.error) throw emptyRes.error;
+  assert.equal(emptyRes.status, 0, emptyRes.stderr);
+  const emptyReplies = JSON.parse(emptyRes.stdout);
+  assert.equal(emptyReplies.length, emptyRequests.length);
+  assert.equal(
+    fs.existsSync(path.join(emptySmokeDir, "mail.sqlite")),
+    false,
+    "--smoke-readonly on empty profile must not create mail.sqlite",
+  );
+  assert.deepEqual(
+    fs.readdirSync(emptySmokeDir),
+    [],
+    "--smoke-readonly on empty profile must create zero files",
+  );
+  console.log("desktop-runtime --smoke-readonly empty profile zero-file invariant passed.");
 }
 
 async function main() {
@@ -201,6 +254,35 @@ async function main() {
     verifySmokeReadOnlySearch(parityExe, dir);
 
     if (!smokeReadOnlyOnly) {
+      const listed = spawnCargo([
+        "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),
+        "--", "live_core::ai_", "--list",
+      ], { encoding: "utf8", timeout: 120_000 });
+      if (listed.error) throw listed.error;
+      assert.equal(listed.status, 0, listed.stderr);
+      const testLines = listed.stdout.split(/\r?\n/).map(line => line.trim());
+      const draftTests = testLines
+        .filter(line => /^live_core::ai_draft_write::tests::.*: test$/.test(line));
+      assert.ok(draftTests.length >= 4, `Expected >=4 ai_draft_write unit tests, found ${draftTests.length}`);
+      const summaryTranslateTests = testLines
+        .filter(line => /^live_core::ai_summary_translate::tests::.*: test$/.test(line));
+      assert.ok(
+        summaryTranslateTests.length >= 4,
+        `Expected >=4 ai_summary_translate unit tests, found ${summaryTranslateTests.length}`,
+      );
+
+      const listedW1a = spawnCargo([
+        "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),
+        "--", "live_core::tests::w1_a_", "--list",
+      ], { encoding: "utf8", timeout: 120_000 });
+      if (listedW1a.error) throw listedW1a.error;
+      assert.equal(listedW1a.status, 0, listedW1a.stderr);
+      const w1aTests = listedW1a.stdout
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(line => /^live_core::tests::w1_a_.*: test$/.test(line));
+      assert.ok(w1aTests.length >= 4, `Expected >=4 w1_a_ unit tests, found ${w1aTests.length}`);
+
       const unit = spawnCargo([
         "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),
       ], { stdio: "inherit", timeout: 180_000 });

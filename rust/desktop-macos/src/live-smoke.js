@@ -61,11 +61,41 @@ if (location.search === "?role=reader") {
     "Reader admitted reader:open",
   );
   await morrow.invoke("reader:clearLocalMessageLink");
+  if ((await morrow.invoke("reader:smokeStatus")) === 4) {
+    const arrangedOpen = await morrow.arrangeReaderPair();
+    assert(
+      arrangedOpen?.ok === true,
+      `reader:arrangePair should succeed while Reader is open: ${JSON.stringify(arrangedOpen)}`,
+    );
+    const pairFrames = await morrow.invoke("live:smokeWindowAction", { action: "windowFrames" });
+    assert(
+      pairFrames?.main
+        && pairFrames?.reader
+        && pairFrames.main.width > 0
+        && pairFrames.reader.width > 0
+        && pairFrames.main.x + pairFrames.main.width <= pairFrames.reader.x + 1,
+      `Side-by-side reader frames overlapped or invalid: ${JSON.stringify(pairFrames)}`,
+    );
+    await morrow.invoke("live:smokeWindowAction", {
+      action: "saveReaderBounds",
+      width: 780,
+      height: 520,
+    });
+    window.close();
+  }
   return "Live Reader passed";
 }
 
 if (location.search === "?role=compose") {
   const seed = await morrow.pullComposeSeed();
+  if (seed?.title === "New message") {
+    await wait(() => document.getElementById("compose")?.open === true, "New Mail compose UI did not open", 80);
+    morrow.on("compose:requestClose", () => {
+      morrow.allowComposeClose();
+    });
+    await morrow.setComposeTitle("New Mail Menu Ready");
+    return "Live New Mail Compose passed";
+  }
   assert(seed?.subject === "Live Compose Assist", "Live Compose seed mismatch");
   assert(await rejection("config:setTheme", "light") === "Unsupported channel", "Compose admitted settings write");
 
@@ -110,6 +140,7 @@ if (location.search === "?role=compose") {
 if (location.search === "?role=translate") {
   const snap = await morrow.pullTranslateSeed();
   assert(snap?.reqId === "live-tr-win", "Live Translate seed mismatch");
+  window.close();
   return "Live Translate passed";
 }
 
@@ -120,6 +151,8 @@ await wait(() => typeof notificationShellReady !== "undefined" && notificationSh
 const bootState = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
 if (bootState?.coldStartLinkCount > 0) {
   assert(bootState.pasteboardUnchanged === true, "Cold-start smoke mutated host pasteboard");
+  assert(localStorage.getItem("morrow.smokeEphemeral") === null,
+    "Smoke run leaked localStorage across restarts instead of using nonPersistentDataStore");
   if (bootState.readerOpen) {
     assert(bootState.lastReaderKeepUnread === true, "Cold-start morrow-message link must keepUnread");
     assert(bootState.linkNoticeCount === 0, "Valid cold-start link emitted unexpected notice");
@@ -137,6 +170,41 @@ if (bootState?.coldStartLinkCount > 0) {
     "Invalid cold-start morrow-message link did not emit generic unavailable notice",
   );
   return "Live cold-start invalid URL rejection passed";
+}
+
+// 0. Ephemeral localStorage marker for --smoke nonPersistentDataStore verification, plus pending-quit smoke branch.
+assert(localStorage.getItem("morrow.smokeEphemeral") === null, "Expected clean nonPersistentDataStore at smoke start");
+localStorage.setItem("morrow.smokeEphemeral", "1");
+
+const scheduledCheck = await morrow.invoke("mail:listScheduled", {});
+if (Array.isArray(scheduledCheck?.data)
+    && scheduledCheck.data.some(row => row.status === "pending" || row.status === "sending")) {
+  let shown = 0;
+  const offConfirm = morrow.on("app:confirmQuitScheduled", () => { shown++; });
+  const firstAttempt = await morrow.invoke("live:smokeWindowAction", {
+    action: "triggerTerminate",
+    allowWithoutCompose: true,
+  });
+  assert(firstAttempt?.terminated === false && firstAttempt?.shellClosed === false,
+    `Quit with pending scheduled mail was not intercepted: ${JSON.stringify(firstAttempt)}`);
+  await wait(() => $("quit-scheduled")?.open === true && shown >= 1,
+    "Pending scheduled quit did not open #quit-scheduled", 60);
+  assert($("quit-scheduled-list")?.textContent?.includes("Pending Smoke"),
+    "Pending scheduled subject missing from #quit-scheduled");
+  $("quit-scheduled-stay").click();
+  await wait(() => !$("quit-scheduled")?.open, "#quit-scheduled did not close on Stay open", 40);
+  offConfirm();
+  assert(typeof (await morrow.invoke("app:getVersion")) === "string",
+    "Main window stopped responding after Stay open");
+
+  morrow.on("app:confirmQuitScheduled", () => {
+    setTimeout(() => {
+      const btn = $("quit-scheduled-quit");
+      if (btn && $("quit-scheduled")?.open) btn.click();
+    }, 20);
+  });
+  await morrow.invoke("live:smokeWindowAction", { action: "armTerminateOnFinish" });
+  return "Live pending scheduled quit guard passed";
 }
 
 // 1. Settings read/write + validation (desktop-runtime)
@@ -312,19 +380,155 @@ await wait(async () => {
   return st?.readersClosed === 3 && st?.lastReaderKeepUnread === true && st?.childWindowCount === 0;
 }, "openURLs native Reader with keepUnread=true did not complete", 320);
 
-// Replace an open Reader window in-place via consecutive openURLs (Z2-04: no leaked child window or broken IPC)
+// Replace an open Reader window in-place via consecutive openURLs without child-window pinning
 const replacedOpen = await morrow.invoke("live:smokeWindowAction", {
   action: "simulateOpenUrls",
   urls: [sealedUri, sealedUri],
 });
 assert(
-  replacedOpen?.readerOpen === true && replacedOpen?.childWindowCount === 1,
-  "Consecutive openURLs leaked extra Reader child windows: " + JSON.stringify(replacedOpen),
+  replacedOpen?.readerOpen === true && replacedOpen?.childWindowCount === 0,
+  "Consecutive openURLs attached unexpected child window to main: " + JSON.stringify(replacedOpen),
 );
 await wait(async () => {
   const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
   return st?.readersClosed === 4 && st?.childWindowCount === 0;
 }, "Replaced native Reader did not run IPC and close cleanly", 320);
+
+// W1-B: WKUIDelegate (window.confirm, runOpenPanelWithParameters + <input type="file"> cancel guard,
+// createWebViewWithConfiguration / external link policy, secondary window.close on Reader & Translate)
+await morrow.invoke("live:smokeWindowAction", { action: "queueConfirm", result: false });
+const unsubRes = await morrow.invoke("mail:unsubscribe", { accountId: "syn-live", emailId: "msg-1" });
+assert(
+  unsubRes?.success === true && unsubRes.data?.status === "unavailable",
+  "mail:unsubscribe confirm-queue interception did not return structured result: " + JSON.stringify(unsubRes),
+);
+await morrow.invoke("live:smokeWindowAction", { action: "queueConfirm", result: true });
+assert(window.confirm("Confirm W1-B action?") === true, "window.confirm did not consume queued true after unsubscribe popped its entry");
+assert((await morrow.invoke("live:smokeWindowAction", { action: "lastConfirmMessage" })) === "Confirm W1-B action?",
+  "window.confirm did not forward prompt message");
+await morrow.invoke("live:smokeWindowAction", { action: "queueConfirm", result: false });
+assert(window.confirm("Cancel W1-B action?") === false, "window.confirm did not return queued false");
+
+openDialog("compose");
+await wait(() => $("compose")?.open === true, "Compose dialog did not open for file input test", 40);
+await new Promise(resolve => setTimeout(resolve, 250));
+const openPanelsBefore = (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" })).openPanelCount || 0;
+await morrow.invoke("live:smokeWindowAction", { action: "queueOpenPanel", cancelled: true });
+const attachBtn = $("compose-attach");
+attachBtn.scrollIntoView({ block: "center", inline: "center" });
+const attachRect = attachBtn.getBoundingClientRect();
+await morrow.invoke("live:smokeWindowAction", {
+  action: "smokeClickPoint",
+  x: attachRect.left + attachRect.width / 2,
+  y: attachRect.top + attachRect.height / 2,
+});
+await wait(async () => ((await morrow.invoke("live:smokeWindowAction", { action: "receiptState" })).openPanelCount || 0) === openPanelsBefore + 1,
+  "Attach files button click did not invoke WKUIDelegate runOpenPanelWithParameters", 60);
+await new Promise(resolve => setTimeout(resolve, 100));
+assert($("compose")?.open === true, "<input type='file'> cancel closed <dialog id='compose'>");
+
+const probeFileInput = document.createElement("input");
+probeFileInput.type = "file";
+probeFileInput.style.cssText = "position:fixed;left:16px;top:16px;width:160px;height:40px;z-index:999999;opacity:0.01;";
+$("compose").appendChild(probeFileInput);
+const probeRect = probeFileInput.getBoundingClientRect();
+await morrow.invoke("live:smokeWindowAction", { action: "queueOpenPanel", sampleReadme: true });
+await morrow.invoke("live:smokeWindowAction", {
+  action: "smokeClickPoint",
+  x: probeRect.left + probeRect.width / 2,
+  y: probeRect.top + probeRect.height / 2,
+});
+await wait(() => (probeFileInput.files?.length || 0) === 1, "runOpenPanelWithParameters did not attach README.md", 60);
+assert(probeFileInput.files[0].name === "README.md", "Attached sample filename mismatch");
+probeFileInput.remove();
+closeDialog("compose");
+await wait(() => $("compose")?.open === false, "Compose dialog did not close cleanly", 40);
+
+const overlayHost = document.querySelector("dialog[open]") ?? document.body;
+const extUrlsBefore = await morrow.invoke("live:smokeWindowAction", { action: "readExternalUrls" });
+const extLink = document.createElement("a");
+extLink.href = "https://example.com/w1b-external";
+extLink.target = "_blank";
+extLink.textContent = "External";
+extLink.style.cssText = "display:block;position:fixed;left:16px;top:16px;width:160px;height:40px;z-index:999999;background:#fff;";
+overlayHost.appendChild(extLink);
+const extRect = extLink.getBoundingClientRect();
+await morrow.invoke("live:smokeWindowAction", {
+  action: "smokeClickPoint",
+  x: extRect.left + extRect.width / 2,
+  y: extRect.top + extRect.height / 2,
+});
+await new Promise(resolve => setTimeout(resolve, 120));
+extLink.remove();
+
+const popupBtn = document.createElement("button");
+popupBtn.type = "button";
+popupBtn.textContent = "Open Popup";
+popupBtn.style.cssText = "display:block;position:fixed;left:16px;top:16px;width:160px;height:40px;z-index:999999;background:#fff;";
+popupBtn.addEventListener("click", () => {
+  window.open("https://example.com/w1b-popup", "_blank");
+});
+overlayHost.appendChild(popupBtn);
+const popupRect = popupBtn.getBoundingClientRect();
+await morrow.invoke("live:smokeWindowAction", {
+  action: "smokeClickPoint",
+  x: popupRect.left + popupRect.width / 2,
+  y: popupRect.top + popupRect.height / 2,
+});
+await new Promise(resolve => setTimeout(resolve, 120));
+popupBtn.remove();
+
+const badExtLink = document.createElement("a");
+badExtLink.href = "http://evil.invalid/w1b-blocked";
+badExtLink.target = "_blank";
+badExtLink.textContent = "Blocked External";
+badExtLink.style.cssText = "display:block;position:fixed;left:16px;top:16px;width:160px;height:40px;z-index:999999;background:#fff;";
+overlayHost.appendChild(badExtLink);
+const badRect = badExtLink.getBoundingClientRect();
+await morrow.invoke("live:smokeWindowAction", {
+  action: "smokeClickPoint",
+  x: badRect.left + badRect.width / 2,
+  y: badRect.top + badRect.height / 2,
+});
+await new Promise(resolve => setTimeout(resolve, 120));
+badExtLink.remove();
+await wait(async () => {
+  const urls = await morrow.invoke("live:smokeWindowAction", { action: "readExternalUrls" });
+  return Array.isArray(urls)
+    && urls.includes("https://example.com/w1b-external")
+    && urls.includes("https://example.com/w1b-popup");
+}, "External target=_blank / window.open links did not route through OpenExternalLink", 60);
+const extUrlsAfter = await morrow.invoke("live:smokeWindowAction", { action: "readExternalUrls" });
+assert(extUrlsAfter.length === extUrlsBefore.length + 2 && !extUrlsAfter.some(u => u.includes("evil.invalid")),
+  `Unexpected external URL list: ${JSON.stringify(extUrlsAfter)}`);
+assert(location.href === "morrow://local/renderer/index.html", "External link navigated main WKWebView");
+
+// Verify simulated native panel injection works cleanly without blocking smoke.
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", cancelled: true });
+const cancelledMbox = await morrow.invoke("mail:mboxPick");
+assert(cancelledMbox?.success === true && cancelledMbox.data?.cancelled === true,
+  `Simulated cancelled mail:mboxPick failed: ${JSON.stringify(cancelledMbox)}`);
+
+// Verify secondary window.close() closes both Translate and Reader via host:closeSecondaryWindow.
+const trWin = await morrow.openTranslateWindow({
+  reqId: "live-tr-win",
+  subject: "Live Translate",
+  language: "Japanese",
+  original: "Hello",
+  nodeIds: ["n1"],
+});
+assert(trWin?.ok === true && Number.isSafeInteger(trWin.id), "Failed to open Translate window");
+await wait(async () => (await morrow.invoke("translate:smokeWindow", { id: trWin.id })) === null,
+  "Translate window did not close via window.close()", 80);
+
+const readerCloseTest = await morrow.openReaderWindow({ accountId: "syn-live", messageId: "msg-1" });
+assert(readerCloseTest?.ok === true, "Failed to open Reader for window.close() test");
+await wait(async () => {
+  const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+  return st?.readersClosed === 5 && st?.childWindowCount === 0;
+}, "Reader window did not close via window.close()", 120);
+assert((await morrow.invoke("live:smokeWindowAction", { action: "secondaryClosedCount" })) >= 2,
+  "Expected both Translate and Reader to close via host:closeSecondaryWindow");
 
 // 6c. In-process secrets-store sandbox & updater-policy + quiescence gate
 const secretsSvc = await morrow.invoke("live:smokeWindowAction", { action: "secretsService" });
@@ -386,6 +590,24 @@ assert(botAccess?.success === true && Array.isArray(botAccess.data?.accounts) &&
 const debugLog = await morrow.invoke("host:getDebugLog", { limit: 50 });
 assert(debugLog?.success === true && Array.isArray(debugLog.data?.lines), "host:getDebugLog failed");
 
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", cancelled: true });
+const debugExportCancelled = await morrow.invoke("host:getDebugLog", {
+  action: "export",
+  filename: "morrow-debug-log.txt",
+  content: "smoke debug log",
+});
+assert(debugExportCancelled?.success === true,
+  `Simulated cancelled host:getDebugLog export failed: ${JSON.stringify(debugExportCancelled)}`);
+
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", path: "relative/unsafe.txt" });
+const debugExportRejected = await morrow.invoke("host:getDebugLog", {
+  action: "export",
+  filename: "morrow-debug-log.txt",
+  content: "smoke debug log",
+});
+assert(debugExportRejected?.success === false && debugExportRejected.error?.code === "invalid",
+  `Unsafe host:getDebugLog export path was not rejected: ${JSON.stringify(debugExportRejected)}`);
+
 const copiedTable = await morrow.invoke("mail-list:copyAsTable", [{
   from: "Alice <alice@example.invalid>",
   subject: "=SUM(1,2) " + "x".repeat(5000),
@@ -417,8 +639,10 @@ assert(menuSnapshot?.windowsMenuMatches === true && menuSnapshot?.windowsMenuTit
   `NSApp.windowsMenu must be wired to Window submenu: ${JSON.stringify(menuSnapshot)}`);
 assert(menuSnapshot?.previewEnabledOnMain === false,
   "Preview Reader as PDF must be disabled when Main window is active");
+assert(menuSnapshot?.reloadEnabledOnMain === true,
+  "View -> Reload must be enabled when Main window is active");
 assert(
-  JSON.stringify(menuSnapshot.submenus.map(s => s.title)) === JSON.stringify(["Morrow Mail", "File", "Edit", "Window"]),
+  JSON.stringify(menuSnapshot.submenus.map(s => s.title)) === JSON.stringify(["Morrow Mail", "File", "Edit", "View", "Window"]),
   "Unexpected NSApp.mainMenu top-level submenu layout",
 );
 
@@ -430,11 +654,14 @@ const findMenuItem = (submenuTitle, itemTitle) => {
 };
 for (const [submenuTitle, itemTitle, action, keyEquivalent, mods, hasTarget] of [
   ["Morrow Mail", "About Morrow Mail", "orderFrontStandardAboutPanel:", "", 0, false],
+  ["Morrow Mail", "Settings…", "openSettingsMenu:", ",", CMD, true],
   ["Morrow Mail", "Hide Morrow Mail", "hide:", "h", CMD, false],
   ["Morrow Mail", "Hide Others", "hideOtherApplications:", "h", CMD | OPT, false],
   ["Morrow Mail", "Show All", "unhideAllApplications:", "", 0, false],
   ["Morrow Mail", "Quit Morrow Mail", "terminate:", "q", CMD, false],
+  ["File", "New Mail", "newMailMenu:", "n", CMD, true],
   ["File", "Preview Reader as PDF…", "previewReaderPdf:", "", 0, true],
+  ["File", "Print…", "printActiveView:", "p", CMD, true],
   ["File", "Close Window", "performClose:", "w", CMD, false],
   ["Edit", "Undo", "undo:", "z", CMD, false],
   ["Edit", "Redo", "redo:", "Z", CMD | SHIFT, false],
@@ -444,6 +671,10 @@ for (const [submenuTitle, itemTitle, action, keyEquivalent, mods, hasTarget] of 
   ["Edit", "Paste and Match Style", "pasteAsPlainText:", "V", CMD | OPT | SHIFT, false],
   ["Edit", "Delete", "delete:", "", 0, false],
   ["Edit", "Select All", "selectAll:", "a", CMD, false],
+  ["View", "Reload", "reloadActiveView:", "r", CMD, true],
+  ["View", "Actual Size", "resetPageZoom:", "0", CMD, true],
+  ["View", "Zoom In", "zoomPageIn:", "=", CMD, true],
+  ["View", "Zoom Out", "zoomPageOut:", "-", CMD, true],
   ["Window", "Minimize", "performMiniaturize:", "m", CMD, false],
   ["Window", "Zoom", "performZoom:", "", 0, false],
   ["Window", "Bring All to Front", "arrangeInFront:", "", 0, false],
@@ -491,6 +722,79 @@ assert(cmdShiftZ?.matchedAction === "redo:" && (cmdShiftZ.windowHandled || cmdSh
 await wait(() => editor.value === "hello world" && editor.value !== undoneValue,
   `Cmd+Shift+Z did not redo textarea edit (${JSON.stringify(editor.value)}) after ${JSON.stringify(cmdShiftZ)}`, 20);
 editor.remove();
+
+// Verify View zoom actions (⌘=, ⌘-, ⌘0) and host:menuAction (⌘N, ⌘,).
+assert(Math.abs((await morrow.invoke("live:smokeWindowAction", { action: "pageZoom" })) - 1.0) < 0.01,
+  "Expected initial pageZoom === 1.0");
+const cmdPlus = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "=" });
+assert(cmdPlus?.matchedAction === "zoomPageIn:" && (cmdPlus.windowHandled || cmdPlus.menuHandled),
+  `Cmd+= dispatch failed: ${JSON.stringify(cmdPlus)}`);
+assert(Math.abs((await morrow.invoke("live:smokeWindowAction", { action: "pageZoom" })) - 1.1) < 0.01,
+  "Zoom In did not step pageZoom to 1.1");
+const cmdMinus = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "-" });
+assert(cmdMinus?.matchedAction === "zoomPageOut:" && (cmdMinus.windowHandled || cmdMinus.menuHandled),
+  `Cmd+- dispatch failed: ${JSON.stringify(cmdMinus)}`);
+assert(Math.abs((await morrow.invoke("live:smokeWindowAction", { action: "pageZoom" })) - 1.0) < 0.01,
+  "Zoom Out did not step pageZoom back to 1.0");
+await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "=" });
+const cmdZero = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "0" });
+assert(cmdZero?.matchedAction === "resetPageZoom:" && (cmdZero.windowHandled || cmdZero.menuHandled),
+  `Cmd+0 dispatch failed: ${JSON.stringify(cmdZero)}`);
+assert(Math.abs((await morrow.invoke("live:smokeWindowAction", { action: "pageZoom" })) - 1.0) < 0.01,
+  "Actual Size did not reset pageZoom to 1.0");
+
+assert((await morrow.invoke("live:smokeWindowAction", { action: "validateMenuAction", selector: "printActiveView:" })) === true,
+  "File -> Print… should be enabled on Main window");
+const printBefore = await morrow.invoke("live:smokeWindowAction", { action: "printCount" });
+const cmdP = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "p" });
+assert(cmdP?.matchedAction === "printActiveView:" && (cmdP.windowHandled || cmdP.menuHandled),
+  `Cmd+P dispatch failed: ${JSON.stringify(cmdP)}`);
+await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "printCount" })) === printBefore + 1,
+  "Cmd+P did not increment printActiveView: counter", 40);
+
+const menuEvents = [];
+const offMenu = morrow.on("host:menuAction", ev => menuEvents.push(ev?.action));
+const cmdN = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "n" });
+assert(cmdN?.matchedAction === "newMailMenu:" && (cmdN.windowHandled || cmdN.menuHandled),
+  `Cmd+N dispatch failed: ${JSON.stringify(cmdN)}`);
+await wait(async () => {
+  const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+  return menuEvents.includes("new-mail")
+    && st?.composeCount === 1
+    && Array.isArray(st.composeTitles)
+    && st.composeTitles.includes("New Mail Menu Ready — Morrow Mail");
+}, "Cmd+N host:menuAction did not open Compose window", 80);
+await morrow.invoke("live:smokeWindowAction", { action: "closeComposeWindows" });
+await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.composeCount === 0,
+  "Compose window did not close after Cmd+N", 60);
+
+const cmdComma = await morrow.invoke("live:smokeWindowAction", { action: "smokeMenuDispatch", target: "main", key: "," });
+assert(cmdComma?.matchedAction === "openSettingsMenu:" && (cmdComma.windowHandled || cmdComma.menuHandled),
+  `Cmd+, dispatch failed: ${JSON.stringify(cmdComma)}`);
+await wait(() => menuEvents.includes("settings") && $("settings")?.open === true,
+  "Cmd+, host:menuAction did not open Settings", 40);
+$("settings-close")?.click();
+if ($("settings")?.open) $("settings").close();
+offMenu();
+
+const cascade1 = await morrow.openComposeWindow({ title: "Cascade 1", subject: "Live Compose Assist", body: "Draft 1" });
+assert(cascade1?.ok === true && Number.isSafeInteger(cascade1.id), "Failed to open first cascade Compose window");
+await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cascade1.id })) === "Live Compose Ready — Morrow Mail",
+  "First cascade Compose window did not become ready", 80);
+const cascade2 = await morrow.openComposeWindow({ title: "Cascade 2", subject: "Live Compose Assist", body: "Draft 2" });
+assert(cascade2?.ok === true && Number.isSafeInteger(cascade2.id), "Failed to open second cascade Compose window");
+await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cascade2.id })) === "Live Compose Ready — Morrow Mail",
+  "Second cascade Compose window did not become ready", 80);
+const cascadeFrames = await morrow.invoke("live:smokeWindowAction", { action: "windowFrames" });
+const c1Frame = cascadeFrames?.compose?.find(w => w.id === cascade1.id);
+const c2Frame = cascadeFrames?.compose?.find(w => w.id === cascade2.id);
+assert(
+  c1Frame && c2Frame && (Math.abs(c2Frame.x - c1Frame.x) >= 12 || Math.abs(c2Frame.y - c1Frame.y) >= 12),
+  `Cascade Compose windows overlapped: ${JSON.stringify({ c1Frame, c2Frame })}`,
+);
+await morrow.invoke("live:smokeWindowAction", { action: "closeComposeWindows" });
+await wait(async () => (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" }))?.composeCount === 0,
+  "Cascade Compose windows did not close", 60);
 
 const cmdWCompose = await morrow.openComposeWindow({ title: "CmdW Compose", subject: "Live Compose Assist", body: "Draft" });
 assert(cmdWCompose?.ok === true && Number.isSafeInteger(cmdWCompose.id), "Failed to open Cmd+W Compose window");

@@ -1,0 +1,599 @@
+use std::{
+    collections::HashSet,
+    fs::{self, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+
+use super::{db, updater, PlatformEffects, MAIL_DB};
+
+const LIVE_BUSY_TIMEOUT_MS: u64 = 5_000;
+
+const CORE_TABLES_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS morrow_storage (
+    id INTEGER PRIMARY KEY,
+    generation TEXT NOT NULL,
+    sequence INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    profile TEXT NOT NULL DEFAULT 'custom',
+    imap_host TEXT NOT NULL DEFAULT '',
+    imap_port INTEGER NOT NULL DEFAULT 993,
+    imap_tls INTEGER NOT NULL DEFAULT 1,
+    smtp_host TEXT NOT NULL DEFAULT '',
+    smtp_port INTEGER NOT NULL DEFAULT 465,
+    smtp_tls INTEGER NOT NULL DEFAULT 1,
+    delimiter TEXT NOT NULL DEFAULT '/',
+    auth_error TEXT,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    display_name TEXT,
+    label TEXT,
+    auth_kind TEXT NOT NULL DEFAULT 'password',
+    mail_transport TEXT NOT NULL DEFAULT 'imap',
+    gmail_generation INTEGER,
+    send_as_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS folders (
+    account_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    well_known TEXT,
+    provider_id TEXT,
+    unread INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    uid_validity INTEGER NOT NULL DEFAULT 0,
+    uid_cursor INTEGER NOT NULL DEFAULT 0,
+    synced_at INTEGER,
+    initial_sync_done INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (account_id, path)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    folder_path TEXT NOT NULL,
+    uid INTEGER NOT NULL DEFAULT 0,
+    uid_validity INTEGER NOT NULL DEFAULT 0,
+    thread_id TEXT NOT NULL DEFAULT '',
+    rfc_message_id TEXT,
+    in_reply_to TEXT,
+    subject TEXT NOT NULL DEFAULT '',
+    snippet TEXT NOT NULL DEFAULT '',
+    from_addr TEXT NOT NULL DEFAULT '',
+    from_address TEXT,
+    from_display_name TEXT,
+    to_json TEXT NOT NULL DEFAULT '[]',
+    cc_json TEXT NOT NULL DEFAULT '[]',
+    bcc_json TEXT NOT NULL DEFAULT '[]',
+    date_iso TEXT NOT NULL DEFAULT '',
+    date_source TEXT,
+    list_sort_ts INTEGER NOT NULL DEFAULT 0,
+    unread INTEGER NOT NULL DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0,
+    replied INTEGER NOT NULL DEFAULT 0,
+    forwarded INTEGER NOT NULL DEFAULT 0,
+    is_draft INTEGER NOT NULL DEFAULT 0,
+    draft_pending INTEGER NOT NULL DEFAULT 0,
+    has_attachments INTEGER NOT NULL DEFAULT 0,
+    has_body INTEGER,
+    body_complete INTEGER NOT NULL DEFAULT 0,
+    body_retry_blocked INTEGER NOT NULL DEFAULT 0,
+    body_warning TEXT,
+    gmail_id TEXT,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    recipient_headers_json TEXT,
+    dsn_redraft_json TEXT,
+    disposition_json TEXT,
+    list_unsubscribe_json TEXT,
+    text_body TEXT,
+    html_body TEXT
+);
+
+CREATE TABLE IF NOT EXISTS gmail_messages (
+    account_id TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    local_uid INTEGER,
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (account_id, provider_id)
+);
+
+CREATE TABLE IF NOT EXISTS gmail_aliases (
+    account_id TEXT NOT NULL,
+    folder_path TEXT NOT NULL,
+    uid INTEGER NOT NULL,
+    uid_validity INTEGER NOT NULL,
+    provider_id TEXT NOT NULL,
+    PRIMARY KEY (account_id, folder_path, uid, uid_validity)
+);
+
+CREATE TABLE IF NOT EXISTS imap_dispositions (
+    account_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    folder_path TEXT,
+    uid INTEGER,
+    uid_validity INTEGER,
+    disposition_json TEXT,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS message_fts_doc (
+    message_id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS message_fts (
+    term TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    PRIMARY KEY (term, message_id, field)
+);
+
+CREATE TABLE IF NOT EXISTS recipient_revision (
+    id INTEGER PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO recipient_revision (id, value) VALUES (1, 0);
+
+CREATE TABLE IF NOT EXISTS recipient_changes (
+    id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS recipient_changes_revision ON recipient_changes(revision);
+
+CREATE TABLE IF NOT EXISTS scheduled_sends (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    send_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT,
+    message_id TEXT,
+    receipt_json TEXT,
+    summary_json TEXT,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sent_followups (
+    account_id TEXT NOT NULL,
+    rfc_id TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    source_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, rfc_id)
+);
+
+CREATE TABLE IF NOT EXISTS personal_followups (
+    account_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    source_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS sent_followup_history (
+    account_id TEXT NOT NULL,
+    rfc_id TEXT NOT NULL,
+    cleared_at INTEGER NOT NULL,
+    subject TEXT NOT NULL,
+    reply_json TEXT NOT NULL,
+    PRIMARY KEY (account_id, rfc_id)
+);
+
+CREATE TABLE IF NOT EXISTS attachment_bytes (
+    account_id TEXT NOT NULL,
+    email_id TEXT NOT NULL,
+    attachment_id TEXT NOT NULL,
+    filename TEXT,
+    mime TEXT,
+    data BLOB NOT NULL,
+    PRIMARY KEY (account_id, email_id, attachment_id)
+);
+
+CREATE TABLE IF NOT EXISTS zip_attachments (
+    account_id TEXT NOT NULL,
+    email_id TEXT NOT NULL,
+    attachment_id TEXT NOT NULL,
+    filename TEXT,
+    data BLOB NOT NULL,
+    PRIMARY KEY (account_id, email_id, attachment_id)
+);
+"#;
+
+const TRIGGERS_AND_SUPPORT_INDEXES_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS message_fts_message ON message_fts(message_id);
+CREATE INDEX IF NOT EXISTS recipient_headers_page ON messages(is_draft, id);
+
+CREATE TRIGGER IF NOT EXISTS recipient_headers_insert
+AFTER INSERT ON messages
+WHEN COALESCE(NEW.is_draft, 0) = 0
+BEGIN
+    UPDATE recipient_revision SET value = value + 1 WHERE id = 1;
+    INSERT OR REPLACE INTO recipient_changes(id, revision)
+    SELECT NEW.id, value FROM recipient_revision WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS recipient_headers_update
+AFTER UPDATE OF from_addr, to_json, cc_json, bcc_json, is_draft ON messages
+WHEN COALESCE(NEW.is_draft, 0) = 0
+BEGIN
+    UPDATE recipient_revision SET value = value + 1 WHERE id = 1;
+    INSERT OR REPLACE INTO recipient_changes(id, revision)
+    SELECT NEW.id, value FROM recipient_revision WHERE id = 1;
+END;
+"#;
+
+const ACCOUNT_COLUMNS: &[(&str, &str)] = &[
+    ("email", "TEXT NOT NULL DEFAULT ''"),
+    ("username", "TEXT NOT NULL DEFAULT ''"),
+    ("profile", "TEXT NOT NULL DEFAULT 'custom'"),
+    ("imap_host", "TEXT NOT NULL DEFAULT ''"),
+    ("imap_port", "INTEGER NOT NULL DEFAULT 993"),
+    ("imap_tls", "INTEGER NOT NULL DEFAULT 1"),
+    ("smtp_host", "TEXT NOT NULL DEFAULT ''"),
+    ("smtp_port", "INTEGER NOT NULL DEFAULT 465"),
+    ("smtp_tls", "INTEGER NOT NULL DEFAULT 1"),
+    ("delimiter", "TEXT NOT NULL DEFAULT '/'"),
+    ("auth_error", "TEXT"),
+    ("created_at", "INTEGER NOT NULL DEFAULT 0"),
+    ("display_name", "TEXT"),
+    ("label", "TEXT"),
+    ("auth_kind", "TEXT NOT NULL DEFAULT 'password'"),
+    ("mail_transport", "TEXT NOT NULL DEFAULT 'imap'"),
+    ("gmail_generation", "INTEGER"),
+    ("send_as_json", "TEXT"),
+];
+
+const FOLDER_COLUMNS: &[(&str, &str)] = &[
+    ("name", "TEXT NOT NULL DEFAULT ''"),
+    ("well_known", "TEXT"),
+    ("provider_id", "TEXT"),
+    ("unread", "INTEGER NOT NULL DEFAULT 0"),
+    ("total", "INTEGER NOT NULL DEFAULT 0"),
+    ("uid_validity", "INTEGER NOT NULL DEFAULT 0"),
+    ("uid_cursor", "INTEGER NOT NULL DEFAULT 0"),
+    ("synced_at", "INTEGER"),
+    ("initial_sync_done", "INTEGER NOT NULL DEFAULT 1"),
+];
+
+const MESSAGE_COLUMNS: &[(&str, &str)] = &[
+    ("account_id", "TEXT NOT NULL DEFAULT ''"),
+    ("folder_path", "TEXT NOT NULL DEFAULT ''"),
+    ("uid", "INTEGER NOT NULL DEFAULT 0"),
+    ("uid_validity", "INTEGER NOT NULL DEFAULT 0"),
+    ("thread_id", "TEXT NOT NULL DEFAULT ''"),
+    ("rfc_message_id", "TEXT"),
+    ("in_reply_to", "TEXT"),
+    ("subject", "TEXT NOT NULL DEFAULT ''"),
+    ("snippet", "TEXT NOT NULL DEFAULT ''"),
+    ("from_addr", "TEXT NOT NULL DEFAULT ''"),
+    ("from_address", "TEXT"),
+    ("from_display_name", "TEXT"),
+    ("to_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("cc_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("bcc_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("date_iso", "TEXT NOT NULL DEFAULT ''"),
+    ("date_source", "TEXT"),
+    ("list_sort_ts", "INTEGER NOT NULL DEFAULT 0"),
+    ("unread", "INTEGER NOT NULL DEFAULT 0"),
+    ("starred", "INTEGER NOT NULL DEFAULT 0"),
+    ("replied", "INTEGER NOT NULL DEFAULT 0"),
+    ("forwarded", "INTEGER NOT NULL DEFAULT 0"),
+    ("is_draft", "INTEGER NOT NULL DEFAULT 0"),
+    ("draft_pending", "INTEGER NOT NULL DEFAULT 0"),
+    ("has_attachments", "INTEGER NOT NULL DEFAULT 0"),
+    ("has_body", "INTEGER"),
+    ("body_complete", "INTEGER NOT NULL DEFAULT 0"),
+    ("body_retry_blocked", "INTEGER NOT NULL DEFAULT 0"),
+    ("body_warning", "TEXT"),
+    ("gmail_id", "TEXT"),
+    ("attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("recipient_headers_json", "TEXT"),
+    ("dsn_redraft_json", "TEXT"),
+    ("disposition_json", "TEXT"),
+    ("list_unsubscribe_json", "TEXT"),
+    ("text_body", "TEXT"),
+    ("html_body", "TEXT"),
+];
+
+const SCHEDULED_SEND_COLUMNS: &[(&str, &str)] = &[
+    ("account_id", "TEXT NOT NULL DEFAULT ''"),
+    ("payload_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("send_at", "INTEGER NOT NULL DEFAULT 0"),
+    ("status", "TEXT NOT NULL DEFAULT 'pending'"),
+    ("error", "TEXT"),
+    ("message_id", "TEXT"),
+    ("receipt_json", "TEXT"),
+    ("summary_json", "TEXT"),
+    ("created_at", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+fn apply_create_security_flags(opts: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        opts.custom_flags(0x0100);
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        opts.custom_flags(0o400000);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        opts.custom_flags(0o100000);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let _ = opts;
+}
+
+fn validate_live_directory(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+) -> Result<PathBuf, String> {
+    effects
+        .validate_profile_dir(directory)
+        .map_err(|err| format!("Refusing unsafe live profile directory: {err}"))?;
+    let dir_meta = fs::symlink_metadata(directory)
+        .map_err(|err| format!("Live profile directory unavailable: {err}"))?;
+    if db::is_reparse_or_symlink_meta(&dir_meta) || !dir_meta.is_dir() {
+        return Err("Refusing symlink, reparse point, or non-directory profile path".to_owned());
+    }
+    let canon = fs::canonicalize(directory)
+        .map(updater::strip_windows_verbatim)
+        .map_err(|err| format!("Could not canonicalize live profile directory: {err}"))?;
+    let canon_meta = fs::symlink_metadata(&canon)
+        .map_err(|err| format!("Canonical profile directory unavailable: {err}"))?;
+    if db::is_reparse_or_symlink_meta(&canon_meta) || !canon_meta.is_dir() {
+        return Err("Canonical profile path is not a regular directory".to_owned());
+    }
+    Ok(canon)
+}
+
+fn verify_existing_regular_db(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    canon_db: &Path,
+) -> Result<(), String> {
+    let lmeta = fs::symlink_metadata(canon_db)
+        .map_err(|err| format!("Could not inspect existing {MAIL_DB}: {err}"))?;
+    if !db::is_single_link_regular_meta(&lmeta) {
+        return Err(format!(
+            "Refusing symlink, reparse point, non-regular, or multi-link {MAIL_DB}"
+        ));
+    }
+    let file = effects
+        .open_regular_profile_file(directory, MAIL_DB)
+        .map_err(|err| format!("Could not open {MAIL_DB}: {err}"))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|err| format!("Could not stat open {MAIL_DB}: {err}"))?;
+    if !db::is_single_link_regular_meta(&fmeta) {
+        return Err(format!("Refusing unverified {MAIL_DB} handle"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(format!("{MAIL_DB} changed during verification"));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_mail_db_file(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    canon_dir: &Path,
+) -> Result<(PathBuf, bool), String> {
+    let canon_db = canon_dir.join(MAIL_DB);
+    match fs::symlink_metadata(&canon_db) {
+        Ok(meta) => {
+            if !db::is_single_link_regular_meta(&meta) {
+                return Err(format!(
+                    "Refusing symlink, reparse point, non-regular, or multi-link {MAIL_DB}"
+                ));
+            }
+            verify_existing_regular_db(effects, directory, &canon_db)?;
+            Ok((canon_db, false))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            apply_create_security_flags(&mut opts);
+            match opts.open(&canon_db) {
+                Ok(file) => {
+                    let fmeta = file
+                        .metadata()
+                        .map_err(|e| format!("Could not stat created {MAIL_DB}: {e}"))?;
+                    if !db::is_single_link_regular_meta(&fmeta) {
+                        return Err(format!(
+                            "Created {MAIL_DB} failed single-link regular check"
+                        ));
+                    }
+                    Ok((canon_db, true))
+                }
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    verify_existing_regular_db(effects, directory, &canon_db)?;
+                    Ok((canon_db, false))
+                }
+                Err(create_err) => Err(format!("Could not create {MAIL_DB}: {create_err}")),
+            }
+        }
+        Err(err) => Err(format!("Could not inspect {MAIL_DB}: {err}")),
+    }
+}
+
+fn list_table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_table_info(?1, 'main')")
+        .map_err(|err| format!("Failed to inspect {table} columns: {err}"))?;
+    let rows = stmt
+        .query_map([table], |row| row.get::<_, String>(0))
+        .map_err(|err| format!("Failed to query {table} columns: {err}"))?;
+    let mut cols = HashSet::new();
+    for row in rows {
+        let name = row.map_err(|err| format!("Failed to read {table} column name: {err}"))?;
+        cols.insert(name.to_ascii_lowercase());
+    }
+    Ok(cols)
+}
+
+fn backfill_table_columns(
+    conn: &Connection,
+    table: &str,
+    specs: &[(&str, &str)],
+) -> Result<usize, String> {
+    let mut cols = list_table_columns(conn, table)?;
+    let mut added = 0usize;
+    for &(col, def) in specs {
+        let lower = col.to_ascii_lowercase();
+        if cols.contains(&lower) {
+            continue;
+        }
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])
+            .map_err(|err| format!("Failed to backfill {table}.{col}: {err}"))?;
+        cols.insert(lower);
+        added += 1;
+    }
+    Ok(added)
+}
+
+fn ensure_morrow_storage_seed(conn: &Connection) -> Result<(), String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM morrow_storage WHERE id = 1)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| format!("Failed to check morrow_storage row: {err}"))?;
+    if !exists {
+        let generation = morrow_mail_engine::storage::try_random_hex(16)
+            .map_err(|_| "OS CSPRNG unavailable for morrow_storage generation".to_owned())?;
+        conn.execute(
+            "INSERT OR IGNORE INTO morrow_storage (id, generation, sequence) VALUES (1, ?1, 0)",
+            [generation],
+        )
+        .map_err(|err| format!("Failed to seed morrow_storage row: {err}"))?;
+    }
+    Ok(())
+}
+
+fn heal_legacy_message_rows(conn: &Connection) -> Result<(), String> {
+    // Self-heal v2.1.4 metadata-only rows falsely marked body_complete = 1.
+    conn.execute(
+        "UPDATE messages
+         SET body_complete = 0
+         WHERE COALESCE(draft_pending, 0) = 0
+           AND COALESCE(body_complete, 0) = 1
+           AND html_body IS NULL
+           AND recipient_headers_json IS NULL",
+        [],
+    )
+    .map_err(|err| format!("Failed to heal legacy body_complete rows: {err}"))?;
+    conn.execute(
+        "UPDATE messages
+         SET has_body = CASE
+             WHEN COALESCE(trim(html_body), '') != '' OR COALESCE(trim(text_body), '') != '' THEN 1
+             ELSE 0
+         END
+         WHERE has_body IS NULL",
+        [],
+    )
+    .map_err(|err| format!("Failed to backfill legacy has_body rows: {err}"))?;
+    Ok(())
+}
+
+/// Ensures `mail.sqlite` exists with hardened permissions (`O_NOFOLLOW` + `0o600`),
+/// `trusted_schema = OFF`, all 17 core tables, triggers, indexes, and legacy Electron
+/// column/data backfills. Must only be called when `core.live_sqlite == true`.
+pub(crate) fn ensure_live_mail_db(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let canon_dir = validate_live_directory(effects, directory)?;
+    db::check_db_sidecars_with_mode(effects, directory, MAIL_DB, db::SidecarMode::LiveSqlite)
+        .map_err(|(err, _)| {
+            err["error"]["message"]
+                .as_str()
+                .unwrap_or("Refusing unsafe mail.sqlite sidecar")
+                .to_owned()
+        })?;
+
+    let (canon_db, created) = ensure_mail_db_file(effects, directory, &canon_dir)?;
+    if created {
+        notes.push(format!("created {MAIL_DB}"));
+    }
+
+    let mut conn = Connection::open_with_flags(
+        &canon_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|err| format!("Failed to open live {MAIL_DB}: {err}"))?;
+
+    conn.busy_timeout(Duration::from_millis(LIVE_BUSY_TIMEOUT_MS))
+        .map_err(|err| format!("Failed to set busy_timeout on {MAIL_DB}: {err}"))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|err| format!("Failed to disable trusted_schema on {MAIL_DB}: {err}"))?;
+    conn.pragma_update(None, "temp_store", "MEMORY")
+        .map_err(|err| format!("Failed to configure temp_store on {MAIL_DB}: {err}"))?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    if conn.pragma_update(None, "journal_mode", "DELETE").is_ok() {
+        notes.push(format!("normalized {MAIL_DB} to DELETE"));
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("Failed to begin schema transaction on {MAIL_DB}: {err}"))?;
+
+    tx.execute_batch(CORE_TABLES_DDL)
+        .map_err(|err| format!("Failed to apply core schema on {MAIL_DB}: {err}"))?;
+    ensure_morrow_storage_seed(&tx)?;
+
+    let mut added_cols = 0usize;
+    added_cols += backfill_table_columns(&tx, "accounts", ACCOUNT_COLUMNS)?;
+    added_cols += backfill_table_columns(&tx, "folders", FOLDER_COLUMNS)?;
+    added_cols += backfill_table_columns(&tx, "messages", MESSAGE_COLUMNS)?;
+    added_cols += backfill_table_columns(&tx, "scheduled_sends", SCHEDULED_SEND_COLUMNS)?;
+    if added_cols > 0 {
+        notes.push(format!("backfilled {added_cols} legacy columns"));
+    }
+
+    heal_legacy_message_rows(&tx)?;
+
+    tx.execute_batch(TRIGGERS_AND_SUPPORT_INDEXES_DDL)
+        .map_err(|err| format!("Failed to install triggers/indexes on {MAIL_DB}: {err}"))?;
+
+    let indexed = db::ensure_live_mail_indexes(&tx);
+    if indexed > 0 {
+        notes.push(format!("ensured {indexed} messages indexes"));
+    }
+
+    tx.commit()
+        .map_err(|err| format!("Failed to commit schema transaction on {MAIL_DB}: {err}"))?;
+
+    Ok(notes)
+}

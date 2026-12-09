@@ -28,7 +28,24 @@ window.morrowComposeTranslation = (() => {
       sourceLang.add(new Option(lang.label(code), code));
       targetLang.add(new Option(lang.label(code), code));
     }
-    let captured = null, review = null;
+    let captured = null, review = null, triggerSeq = 0, pendingContextSeq = 0;
+    const composeDialog = $("compose") || editor.closest?.("dialog");
+    const toolbarButton = $("compose-translate-selection");
+    let contextButton = $("compose-translate-context");
+    if (!contextButton && composeDialog && typeof document.createElement === "function") {
+      contextButton = document.createElement("button");
+      contextButton.type = "button";
+      contextButton.id = "compose-translate-context";
+      contextButton.className = "ghost compose-translate-context";
+      contextButton.textContent = "Translate selection…";
+      contextButton.hidden = true;
+      composeDialog.appendChild(contextButton);
+    }
+
+    function hideContextAction() {
+      pendingContextSeq = 0;
+      if (contextButton) contextButton.hidden = true;
+    }
 
     function selectionOkay(range) {
       const element = node => node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
@@ -140,6 +157,7 @@ window.morrowComposeTranslation = (() => {
     }
 
     function open(sequence) {
+      hideContextAction();
       const item = captured;
       captured = null;
       if (!item || item.sequence !== sequence || !stillCurrent(item) || !selectionMatches(item.range) || dialog.open) return false;
@@ -214,6 +232,65 @@ window.morrowComposeTranslation = (() => {
       if (review && review.phase !== "stale" && !stillCurrent(review)) retire(review, stale);
     }
 
+    function triggerFromToolbar() {
+      hideContextAction();
+      if (!owner() || dialog.open) return;
+      const selection = document.getSelection();
+      if (document.activeElement !== editor && selection?.rangeCount && !selection.isCollapsed
+          && editor.contains(selection.anchorNode) && typeof editor.focus === "function") {
+        editor.focus({ preventScroll: true });
+      }
+      const seq = ++triggerSeq;
+      if (!capture(seq) || !open(seq)) notify?.("Select authored text within one paragraph first.");
+    }
+
+    if (toolbarButton) {
+      const keepEditorFocus = event => event.preventDefault();
+      toolbarButton.addEventListener("mousedown", keepEditorFocus);
+      toolbarButton.addEventListener("pointerdown", keepEditorFocus);
+      toolbarButton.addEventListener("click", triggerFromToolbar);
+    }
+    if (contextButton) {
+      const keepSelection = event => event.preventDefault();
+      contextButton.addEventListener("mousedown", keepSelection);
+      contextButton.addEventListener("pointerdown", keepSelection);
+      contextButton.addEventListener("click", () => {
+        const seq = pendingContextSeq;
+        hideContextAction();
+        if (!seq || !open(seq)) notify?.("Select authored text within one paragraph first.");
+      });
+    }
+    editor.addEventListener("contextmenu", event => {
+      hideContextAction();
+      if (!contextButton || !owner() || dialog.open) return;
+      if (document.activeElement !== editor && typeof editor.focus === "function") {
+        editor.focus({ preventScroll: true });
+      }
+      const seq = ++triggerSeq;
+      if (!capture(seq)) return;
+      event.preventDefault();
+      pendingContextSeq = seq;
+      contextButton.hidden = false;
+      const rect = contextButton.getBoundingClientRect?.() || { width: 160, height: 32 };
+      const width = rect.width || 160;
+      const height = rect.height || 32;
+      const maxX = Math.max(8, (window.innerWidth || 800) - width - 8);
+      const maxY = Math.max(8, (window.innerHeight || 600) - height - 8);
+      contextButton.style.left = Math.max(8, Math.min(event.clientX || 8, maxX)) + "px";
+      contextButton.style.top = Math.max(8, Math.min(event.clientY || 8, maxY)) + "px";
+    });
+    document.addEventListener("pointerdown", event => {
+      if (contextButton && !contextButton.hidden && event.target !== contextButton) hideContextAction();
+    }, true);
+    document.addEventListener("keydown", event => {
+      if (contextButton && !contextButton.hidden && event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        hideContextAction();
+        editor.focus?.();
+      }
+    }, true);
+    window.addEventListener("blur", hideContextAction);
     sourceLang.addEventListener("change", prepare);
     targetLang.addEventListener("change", prepare);
     output.addEventListener("input", showHints);
@@ -222,7 +299,7 @@ window.morrowComposeTranslation = (() => {
     $("compose-translation-cancel").addEventListener("click", close);
     dialog.addEventListener("cancel", event => { event.preventDefault(); close(); });
     dialog.addEventListener("close", () => { if (!dialog.open && review) close(); });
-    $("compose").addEventListener("close", close);
+    $("compose")?.addEventListener("close", () => { hideContextAction(); close(); });
     document.addEventListener("selectionchange", () => {
       const selection = document.getSelection();
       if (review && review.phase !== "stale" && selection?.rangeCount && editor.contains(selection.anchorNode) &&

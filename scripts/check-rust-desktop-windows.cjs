@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
+const { resolveTargetDir } = require("./lib/cargo-target-dir");
 
 const root = path.join(__dirname, "..");
 const fixture = path.join(root, "rust", "desktop-windows");
@@ -58,6 +59,28 @@ async function checkPreload() {
   assert.deepEqual(calls.pop(), { id: 1, operation: "invoke", channel: "compose:setTitle", payload: "" });
   await assert.rejects(window.morrow.invoke("mail:getSyncStatus", "🌱".repeat(2500)), /Invalid bridge request/);
   assert.equal(calls.length, 0);
+
+  // Large-payload allowlist alignment with ipc-dispatcher: ghosts rejected >4KiB, all 11 real additions accepted.
+  const largePayload = "x".repeat(5000);
+  for (const ghost of ["nativeAgent:sendChat", "nativeAgent:saveMemory", "emailBrain:saveRules", "receipt-pdf:prepare"]) {
+    await assert.rejects(window.morrow.invoke(ghost, largePayload), /Invalid bridge request/, ghost);
+  }
+  const dispatcherLib = fs.readFileSync(path.join(root, "rust/ipc-dispatcher/src/lib.rs"), "utf8");
+  const preloadSrc = fs.readFileSync(path.join(fixture, "src/preload.js"), "utf8");
+  const largeChannels = [...preloadSrc.matchAll(/const LARGE_PAYLOAD_CHANNELS = new Set\(\[([\s\S]*?)\]\);/g)]
+    .flatMap(m => [...m[1].matchAll(/"([^"]+)"/g)].map(x => x[1]));
+  assert.equal(largeChannels.length, 51, "Expected 51 LARGE_PAYLOAD_CHANNELS matching ipc-dispatcher");
+  for (const expectedReal of [
+    "mail:markReadBatch", "mail:toggleStarBatch", "mail:archiveBatch", "mail:deleteBatch",
+    "mail:importGoogleOauth", "reader:privateChecklist",
+    "emailBrain:addWritingRule", "emailBrain:setWritingRule", "emailBrain:addCategoryViaPrompt",
+    "nativeAgent:chat", "nativeAgent:memorySet",
+  ]) {
+    assert.ok(largeChannels.includes(expectedReal), `Missing real large channel ${expectedReal}`);
+    assert.ok(dispatcherLib.includes(`=> "${expectedReal}"`) || dispatcherLib.includes(`"${expectedReal}"`), `Missing dispatcher mapping for ${expectedReal}`);
+    await assert.doesNotReject(window.morrow.invoke(expectedReal, largePayload), expectedReal);
+    assert.equal(calls.pop().channel, expectedReal);
+  }
   const active = [];
   const remove = window.morrow.on("compose:requestClose", value => active.push(value));
   window.__morrowFixtureRequestComposeClose();
@@ -147,8 +170,21 @@ function checkWindows() {
   }
 }
 
+function checkHostUnitTests() {
+  const target = resolveTargetDir(root, "rust/desktop-windows");
+  const env = { ...process.env, CARGO_TARGET_DIR: target };
+  const result = spawnSync(
+    "cargo",
+    ["test", "--locked", "--manifest-path", path.join(fixture, "Cargo.toml")],
+    { cwd: root, env, stdio: "inherit", timeout: 600_000 },
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, "cargo test rust/desktop-windows failed");
+}
+
 checkPreload().then(() => {
   if (process.argv.includes("--windows")) checkWindows();
+  else checkHostUnitTests();
 }).catch(error => {
   console.error(error);
   process.exitCode = 1;

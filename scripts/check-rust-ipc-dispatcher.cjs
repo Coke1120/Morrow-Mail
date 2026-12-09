@@ -275,6 +275,33 @@ async function check(decide) {
   for (const closed of ["mail:connectImapSmtp", "mail:oauthStatus", "mail:send", "mail:delete", "host:aiTest", "bot:mintGrant"]) {
     assert.equal((await decide({ request: "inspectDomain", channel: closed })).admitted, false, closed);
   }
+  for (const largeCh of [
+    "nativeAgent:chat",
+    "nativeAgent:memorySet",
+    "emailBrain:addWritingRule",
+    "emailBrain:setWritingRule",
+    "emailBrain:addCategoryViaPrompt",
+    "mail:markReadBatch",
+    "mail:toggleStarBatch",
+    "mail:archiveBatch",
+    "mail:deleteBatch",
+    "mail:importGoogleOauth",
+    "reader:privateChecklist",
+  ]) {
+    const cap = await decide({ request: "inspectMaxPayload", channel: largeCh });
+    assert.equal(cap.maxBytes, 32_000_000, largeCh);
+  }
+  for (const cappedCh of [
+    "nativeAgent:sendChat",
+    "nativeAgent:saveMemory",
+    "emailBrain:saveRules",
+    "receipt-pdf:prepare",
+    "mail:listAccounts",
+    "receipt-pdf:save",
+  ]) {
+    const cap = await decide({ request: "inspectMaxPayload", channel: cappedCh });
+    assert.equal(cap.maxBytes, 4096, cappedCh);
+  }
   console.log("Rust dispatcher matches 283 invokes, 27 events and 15/15/4 dedicated methods across six window roles.");
 }
 

@@ -9,6 +9,9 @@ use crate::storage::{
     parse_timestamp_ms, profile_dir, random_hex, rfc_message_id, sha256_hex, strip_html_plain,
     table_has_column, AccountRow, ATTACHMENT_CAP,
 };
+use morrow_ipc_dispatcher::recipients::{
+    parse_outgoing_recipients, OutgoingRecipient, MAX_OUTGOING_RECIPIENTS,
+};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_ipc_dispatcher::Window;
 use morrow_mail_rules::confirmed_writes::MutationState;
@@ -109,19 +112,6 @@ fn has_any_recipient(to: &Value, cc: &Value, bcc: &Value) -> bool {
     !address_strings(Some(to)).is_empty()
         || !address_strings(Some(cc)).is_empty()
         || !address_strings(Some(bcc)).is_empty()
-}
-
-fn stored_address_value(input: Option<&Value>) -> Value {
-    match input {
-        Some(Value::Array(arr)) => json!(arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()),
-        Some(Value::String(s)) => json!(s.trim()),
-        _ => json!(""),
-    }
 }
 
 fn resolve_attachments(
@@ -312,19 +302,37 @@ pub fn handle_get_compose_context(host: &mut dyn SpokeHost, payload: &Value) -> 
                 );
             }
             if matches!(kind, "reply" | "all") {
-                let rh: Value = row
+                let rh = row
                     .recipient_headers_json
                     .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_else(|| json!({}));
-                if !rh.get("replyTo").is_some_and(Value::is_array) {
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter(Value::is_object);
+                let Some(rh) = rh else {
+                    return fail(
+                        "read",
+                        "Reply headers could not be downloaded. Reopen the message to retry before replying.",
+                    );
+                };
+                if !rh
+                    .get("replyTo")
+                    .is_none_or(|v| v.is_null() || v.is_array())
+                {
                     return fail(
                         "read",
                         "Reply headers could not be downloaded. Reopen the message to retry before replying.",
                     );
                 }
             }
-            Some(message_detail(&row))
+            let mut detail = message_detail(&row);
+            if !detail["replyTo"].is_array() {
+                detail["replyTo"] = json!([]);
+            }
+            if detail["from"].as_str().unwrap_or("").trim().is_empty()
+                && !row.from_address.trim().is_empty()
+            {
+                detail["from"] = json!(row.from_address);
+            }
+            Some(detail)
         }
         _ => None,
     };
@@ -337,9 +345,19 @@ pub fn handle_get_compose_context(host: &mut dyn SpokeHost, payload: &Value) -> 
         explicit_from,
     );
     if let Some(msg) = message {
-        resolved["replyTo"] = msg["replyTo"].clone();
+        resolved["replyTo"] = if msg["replyTo"].is_array() {
+            msg["replyTo"].clone()
+        } else {
+            json!([])
+        };
         if matches!(kind, "reply" | "all" | "forward") {
-            let seed = reply::seed(&msg, kind, &resolved["selfAddresses"]);
+            let mut seed = reply::seed(&msg, kind, &resolved["selfAddresses"]);
+            if matches!(kind, "reply" | "all") {
+                let refs = reply::reply_references(&msg);
+                if !refs.is_empty() {
+                    seed["references"] = json!(refs);
+                }
+            }
             resolved["seed"] = seed;
         }
     }
@@ -591,10 +609,16 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         MutationState::Confirmed,
         Some(revision.clone()),
     );
+    let _ = conn.execute(
+        "UPDATE folders SET total = (SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2)
+         WHERE account_id = ?1 AND path = ?2",
+        params![account.id, drafts_path],
+    );
     host.emit_event(
         "mail:emailsUpdated",
         json!({ "accountId": account.id, "folderId": drafts_path }),
     );
+    host.emit_event("mail:accountsUpdated", json!({ "accountId": account.id }));
     ok(json!({
         "emailId": email_id,
         "draftId": email_id,
@@ -1133,12 +1157,40 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
             Ok(pair) => pair,
             Err(err) => return err,
         };
-    let to = stored_address_value(payload.get("to"));
-    let cc = stored_address_value(payload.get("cc"));
-    let bcc = stored_address_value(payload.get("bcc"));
-    if !has_any_recipient(&to, &cc, &bcc) {
+    let to_recipients =
+        match parse_outgoing_recipients(payload.get("to").unwrap_or(&Value::Null), "To") {
+            Ok(list) => list,
+            Err(msg) => return fail("invalid", &msg),
+        };
+    let cc_recipients =
+        match parse_outgoing_recipients(payload.get("cc").unwrap_or(&Value::Null), "Cc") {
+            Ok(list) => list,
+            Err(msg) => return fail("invalid", &msg),
+        };
+    let bcc_recipients =
+        match parse_outgoing_recipients(payload.get("bcc").unwrap_or(&Value::Null), "Bcc") {
+            Ok(list) => list,
+            Err(msg) => return fail("invalid", &msg),
+        };
+    let total_recipients = to_recipients.len() + cc_recipients.len() + bcc_recipients.len();
+    if total_recipients == 0 {
         return fail("invalid", "Add a recipient.");
     }
+    if total_recipients > MAX_OUTGOING_RECIPIENTS {
+        return fail("invalid", "Add at most 1000 recipients per message.");
+    }
+    let to: Vec<String> = to_recipients
+        .iter()
+        .map(OutgoingRecipient::canonical)
+        .collect();
+    let cc: Vec<String> = cc_recipients
+        .iter()
+        .map(OutgoingRecipient::canonical)
+        .collect();
+    let bcc: Vec<String> = bcc_recipients
+        .iter()
+        .map(OutgoingRecipient::canonical)
+        .collect();
 
     let outbox = payload.get("outbox").and_then(Value::as_bool) == Some(true);
     let Some(send_at) = payload.get("sendAt").and_then(parse_timestamp_ms) else {
@@ -1261,9 +1313,7 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         MutationState::Confirmed,
         Some(sched_id.clone()),
     );
-    if outbox {
-        host.emit_event("mail:accountsUpdated", json!({ "scheduledUpdated": true }));
-    }
+    host.emit_event("mail:accountsUpdated", json!({ "scheduledUpdated": true }));
     match query_scheduled(&conn, &sched_id) {
         Some(row) => ok(public_scheduled(&row)),
         None => fail("mail_db", "Scheduled send could not be read back."),
@@ -1610,10 +1660,16 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
     if tx.commit().is_err() {
         return fail("mail_db", "Could not commit scheduled recovery.");
     }
+    let _ = conn.execute(
+        "UPDATE folders SET total = (SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2)
+         WHERE account_id = ?1 AND path = ?2",
+        params![account.id, drafts_path],
+    );
     host.emit_event(
         "mail:emailsUpdated",
         json!({ "accountId": account.id, "folderId": drafts_path }),
     );
+    host.emit_event("mail:accountsUpdated", json!({ "accountId": account.id }));
     let warning = if !partial_warning.is_empty() {
         partial_warning
     } else if matches!(row.status.as_str(), "unknown" | "sent") {

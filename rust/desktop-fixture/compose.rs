@@ -20,6 +20,15 @@ pub struct ComposeWindows {
 
 impl ComposeWindows {
     pub fn reply(&mut self, from: Origin, request: &Value) -> Option<Value> {
+        self.reply_with_live_draft_authority(from, request, false)
+    }
+
+    pub fn reply_with_live_draft_authority(
+        &mut self,
+        from: Origin,
+        request: &Value,
+        allow_main_draft_epoch: bool,
+    ) -> Option<Value> {
         let payload = &request["payload"];
         let id = match from {
             Origin::Compose(id) if self.seeds.contains_key(&id) => Some(id),
@@ -27,7 +36,7 @@ impl ComposeWindows {
         };
         Some(match request["channel"].as_str()? {
             "compose:open" if matches!(from, Origin::Main | Origin::Reader) || id.is_some() => {
-                self.open(payload)
+                self.open(from, payload, allow_main_draft_epoch)
             }
             "compose:open" => json!({ "error": "Unsupported channel" }),
             "compose:pullSeed" => json!({ "value": id.and_then(|id| self.seeds.get(&id)) }),
@@ -40,7 +49,7 @@ impl ComposeWindows {
         })
     }
 
-    fn open(&mut self, payload: &Value) -> Value {
+    fn open(&mut self, from: Origin, payload: &Value, allow_main_draft_epoch: bool) -> Value {
         let mut seed = match payload {
             Value::Null => json!({}),
             Value::Object(_) => payload.clone(),
@@ -49,10 +58,25 @@ impl ComposeWindows {
         if seed.to_string().encode_utf16().count() > MAX_SEED_CHARS {
             return json!({ "error": "That message is too large to open in a compose window." });
         }
-        // The fixture has no authority to resume a saved draft.
-        seed.as_object_mut()
-            .expect("object seed")
-            .remove("draftBodyEpoch");
+        let retain_draft_epoch = allow_main_draft_epoch
+            && matches!(from, Origin::Main)
+            && seed.get("ordinaryDraftResume").and_then(Value::as_bool) == Some(true)
+            && seed
+                .get("draftId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            && seed
+                .get("accountId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            && seed
+                .get("draftBodyEpoch")
+                .is_some_and(|v| v.as_u64().is_some());
+        if !retain_draft_epoch {
+            seed.as_object_mut()
+                .expect("object seed")
+                .remove("draftBodyEpoch");
+        }
         self.next_id += 1;
         let id = self.next_id;
         let open = json!({ "id": id, "title": title(&seed["title"]) });
@@ -153,5 +177,72 @@ mod tests {
             title(&json!("🌱".repeat(91))),
             format!("{} — Morrow Mail", "🌱".repeat(90))
         );
+    }
+
+    #[test]
+    fn live_draft_authority_only_retains_valid_main_ordinary_resume_epoch() {
+        let mut windows = ComposeWindows::default();
+        let pull = json!({"channel": "compose:pullSeed"});
+        let valid_resume = json!({
+            "channel": "compose:open",
+            "payload": {
+                "ordinaryDraftResume": true,
+                "draftId": "draft-1",
+                "accountId": "acct-1",
+                "draftBodyEpoch": 7,
+                "body": "<p>Saved draft</p>"
+            }
+        });
+
+        let main_live = windows
+            .reply_with_live_draft_authority(Origin::Main, &valid_resume, true)
+            .unwrap();
+        let main_live_id = main_live["value"]["id"].as_u64().unwrap();
+        assert_eq!(
+            windows.reply(Origin::Compose(main_live_id), &pull).unwrap()["value"]["draftBodyEpoch"],
+            7
+        );
+
+        let reader_live = windows
+            .reply_with_live_draft_authority(Origin::Reader, &valid_resume, true)
+            .unwrap();
+        let reader_live_id = reader_live["value"]["id"].as_u64().unwrap();
+        assert!(windows
+            .reply(Origin::Compose(reader_live_id), &pull)
+            .unwrap()["value"]
+            .get("draftBodyEpoch")
+            .is_none());
+
+        let main_smoke = windows
+            .reply_with_live_draft_authority(Origin::Main, &valid_resume, false)
+            .unwrap();
+        let main_smoke_id = main_smoke["value"]["id"].as_u64().unwrap();
+        assert!(windows
+            .reply(Origin::Compose(main_smoke_id), &pull)
+            .unwrap()["value"]
+            .get("draftBodyEpoch")
+            .is_none());
+
+        for bad_payload in [
+            json!({ "draftId": "d1", "accountId": "a1", "draftBodyEpoch": 3 }),
+            json!({ "ordinaryDraftResume": false, "draftId": "d1", "accountId": "a1", "draftBodyEpoch": 3 }),
+            json!({ "ordinaryDraftResume": true, "draftId": "", "accountId": "a1", "draftBodyEpoch": 3 }),
+            json!({ "ordinaryDraftResume": true, "draftId": "d1", "accountId": "", "draftBodyEpoch": 3 }),
+            json!({ "ordinaryDraftResume": true, "draftId": "d1", "accountId": "a1", "draftBodyEpoch": -1 }),
+            json!({ "ordinaryDraftResume": true, "draftId": "d1", "accountId": "a1", "draftBodyEpoch": 1.5 }),
+            json!({ "ordinaryDraftResume": true, "draftId": "d1", "accountId": "a1", "draftBodyEpoch": "3" }),
+        ] {
+            let open = json!({ "channel": "compose:open", "payload": bad_payload });
+            let reply = windows
+                .reply_with_live_draft_authority(Origin::Main, &open, true)
+                .unwrap();
+            let id = reply["value"]["id"].as_u64().unwrap();
+            assert!(
+                windows.reply(Origin::Compose(id), &pull).unwrap()["value"]
+                    .get("draftBodyEpoch")
+                    .is_none(),
+                "must strip invalid draftBodyEpoch for {open}"
+            );
+        }
     }
 }

@@ -37,6 +37,53 @@ pub fn index_terms(text: &str) -> Vec<String> {
     inspect(text, INDEX_CAP).tokens
 }
 
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
+
+/// Terms to insert into `message_fts` when indexing live mail, preserving all
+/// primary `index_terms` tokens and adding CJK suffix tokens (within `INDEX_CAP`)
+/// so non-prefix CJK substrings match `term >= q AND term < prefix_upper(q)`.
+pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
+    let primary = inspect(text, INDEX_CAP).tokens;
+    let mut tokens = Vec::with_capacity(primary.len());
+    let mut seen = HashSet::with_capacity(primary.len());
+    for tok in &primary {
+        if seen.insert(tok.clone()) {
+            tokens.push(tok.clone());
+        }
+    }
+    if tokens.len() >= INDEX_CAP {
+        return tokens;
+    }
+    'outer: for tok in &primary {
+        if !tok.chars().any(is_cjk_char) {
+            continue;
+        }
+        for (byte_idx, ch) in tok.char_indices().skip(1) {
+            if !is_cjk_char(ch) {
+                continue;
+            }
+            let suffix = &tok[byte_idx..];
+            if !seen.contains(suffix) {
+                seen.insert(suffix.to_owned());
+                tokens.push(suffix.to_owned());
+                if tokens.len() >= INDEX_CAP {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    tokens
+}
+
 fn inspect(text: &str, cap: usize) -> InspectedTerms {
     let categories = maps::general_category();
     const WORD: GeneralCategoryGroup =
@@ -371,5 +418,23 @@ mod tests {
         .unwrap();
         assert!(!large.sql.contains("from_display_name"));
         assert!(large.sql.contains("COALESCE(NULLIF(m.from_addr, ''), '')"));
+    }
+
+    #[test]
+    fn cjk_substrings_preserve_primary_terms_and_enable_non_prefix_hits() {
+        let base = index_terms("香港季度財務報表摘要 invoice");
+        assert_eq!(base, vec!["香港季度財務報表摘要", "invoice"]);
+
+        let expanded = index_terms_with_cjk_substrings("香港季度財務報表摘要 invoice");
+        assert!(expanded.starts_with(&base));
+        assert!(expanded.iter().any(|t| t.starts_with("財務")));
+        assert!(expanded.iter().any(|t| t == "摘要"));
+
+        let huge_cjk = (0..120)
+            .map(|i| format!("條款甲乙丙丁{i}財務"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let capped = index_terms_with_cjk_substrings(&huge_cjk);
+        assert!(capped.len() <= INDEX_CAP);
     }
 }

@@ -1,10 +1,12 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
 const Database = require("./fixtures/rust-parity/sqlite-db");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
 const { requests, expected, wires, b23Local } = loadParityFixture("compose-reply.json.gz");
@@ -161,6 +163,8 @@ function checkB23Ipc(b23Dir) {
     { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: "spoof@evil.invalid", to: ["x@y.invalid"], subject: "S", body: "<p>B</p>" } },
     { channel: "mail:upsertDraft", payload: { accountId: "a", fromAddress: owner, to: ["Display <x@y.invalid>", "pending@"], subject: "Draft 1", body: "<p>Wording</p>" } },
     { channel: "mail:scheduleSend", payload: { accountId: "a", fromAddress: owner, to: ["x@y.invalid"], subject: "Sched", body: "<p>Later</p>", sendAt: future } },
+    { channel: "mail:scheduleSend", payload: { accountId: "a", fromAddress: owner, to: "\"Doe, Jane\" <jane@example.test>, bob@example.test", subject: "Multi Sched", body: "<p>Multi</p>", sendAt: future } },
+    { channel: "mail:scheduleSend", payload: { accountId: "a", fromAddress: owner, to: "alice@example.test", cc: "not-an-email", subject: "Bad Sched", body: "<p>Bad</p>", sendAt: future } },
     { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Xss", subject: "S", htmlBody: "<p onclick=\"alert(1)\">bad</p>" } },
     { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Good", subject: "Greeting", htmlBody: "<p>Hi</p>" } },
     { channel: "mail:upsertSignature", payload: { accountId: "a", name: "Main", text: "-- Owner", isDefault: true, domains: ["work.invalid"] } },
@@ -175,21 +179,27 @@ function checkB23Ipc(b23Dir) {
   assert.equal(phase1[2].value.error.code, "invalid_from");
   assert.equal(phase1[3].value.error.code, "invalid_from");
   assert.equal(phase1[4].value.success, true);
+  assert.equal(mailDb.prepare("SELECT total FROM folders WHERE account_id = 'a' AND path = 'Drafts'").get().total, 1);
   assert.equal(phase1[5].value.success, true);
-  assert.equal(phase1[6].value.error.code, "template_markup");
-  assert.equal(phase1[7].value.success, true);
-  assert.equal(phase1[8].value.success, true);
-  assert.equal(phase1[9].value.data.defaultSignatureId, phase1[8].value.data.id);
+  assert.equal(phase1[6].value.success, true);
+  assert.deepEqual(phase1[6].value.data.to, ["\"Doe, Jane\" <jane@example.test>", "bob@example.test"]);
+  assert.equal(phase1[7].value.success, false);
+  assert.equal(phase1[7].value.error.code, "invalid");
+  assert.equal(phase1[8].value.error.code, "template_markup");
+  assert.equal(phase1[9].value.success, true);
   assert.equal(phase1[10].value.success, true);
-  assert.equal(phase1[11].value.data, true);
+  assert.equal(phase1[11].value.data.defaultSignatureId, phase1[10].value.data.id);
+  assert.equal(phase1[12].value.success, true);
+  assert.equal(phase1[13].value.data, true);
 
   const forwardProof = phase1[0].value.data.proof;
   const draftId = phase1[4].value.data.draftId;
   const draftRev = phase1[4].value.data.draftRevision;
   const schedId = phase1[5].value.data.id;
-  const tplId = phase1[7].value.data.id;
-  const sigId = phase1[8].value.data.id;
-  const dsnReview = phase1[10].value.data.review;
+  const multiSchedId = phase1[6].value.data.id;
+  const tplId = phase1[9].value.data.id;
+  const sigId = phase1[10].value.data.id;
+  const dsnReview = phase1[12].value.data.review;
 
   const phase2 = invokeB23(b23Dir, [
     { channel: "mail:stageForwardOriginals", payload: { accountId: b23Local.accountId, sources: b23Sources, proof: forwardProof } },
@@ -197,6 +207,7 @@ function checkB23Ipc(b23Dir) {
     { channel: "mail:readDraftWording", payload: { accountId: "a", emailId: draftId, bodyEpoch: 0, purpose: "reuse" } },
     { channel: "mail:listScheduled", payload: { summary: true, outbox: false, includeRows: true, offset: 0, limit: 200 } },
     { channel: "mail:cancelScheduled", payload: { id: schedId } },
+    { channel: "mail:cancelScheduled", payload: { id: multiSchedId } },
     { channel: "mail:dsnRedraft", payload: { action: "save", accountId: "a", emailId: "dsn-rep", bodyEpoch: 0, review: dsnReview, to: "fixed@good.invalid", confirmed: true } },
     { channel: "mail:sentFollowups", payload: { action: "overview" } },
     { channel: "mail:deleteTemplate", payload: { accountId: "a", id: tplId } },
@@ -204,7 +215,7 @@ function checkB23Ipc(b23Dir) {
   ]);
   assert.equal(phase2[0].value.success, true);
   assert.equal(phase2[3].value.success, true);
-  assert.equal(phase2[3].value.data.rows.length, 1);
+  assert.equal(phase2[3].value.data.rows.length, 2);
   assert.equal(phase2[3].value.data.rows[0].id, schedId);
   const stagedAtt = phase2[0].value.data.attachments[0];
   mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, attachments_json, body_complete)
@@ -218,15 +229,28 @@ function checkB23Ipc(b23Dir) {
   assert.equal(phase2[1].value.data.email.id, draftId);
   assert.deepEqual(phase2[1].value.data.email.to, ["Display <x@y.invalid>", "pending@"]);
   assert.equal(phase2[2].value.data.revision, draftRev);
-  assert.equal(phase2[5].value.success, true);
-  assert.equal(phase2[6].value.data.sent.length, 1);
-  assert.equal(phase2[7].value.data, true);
+  assert.equal(phase2[6].value.success, true);
+  assert.equal(phase2[7].value.data.sent.length, 1);
   assert.equal(phase2[8].value.data, true);
+  assert.equal(phase2[9].value.data, true);
   assert.equal(phase3[0].value.success, true);
   assert.equal(phase3[1].value.success, true);
   assert.equal(phase3[2].value.success, true);
 
-  const crypto = require("node:crypto");
+  const followupsOpen = invokeB23(b23Dir, [
+    { channel: "mail:sentFollowups", payload: { action: "open", accountId: "a", messageId: "<orig@example.invalid>", expectedDueAt: future } },
+    { channel: "mail:sentFollowups", payload: { action: "savePersonal", accountId: "a", emailId: "fwd-src", dueAt: future, label: "Ping", expectedDueAt: null, expectedLabel: "" } },
+    { channel: "mail:sentFollowups", payload: { action: "openPersonal", accountId: "a", emailId: "fwd-src", expectedDueAt: future, expectedLabel: "Ping" } },
+  ]);
+  assert.equal(followupsOpen[0].value.success, true);
+  assert.equal(followupsOpen[0].value.data.email.id, "sent-orig");
+  assert.equal(followupsOpen[0].value.data.email.textBody, "Hello body");
+  assert.equal(followupsOpen[0].value.data.email.bodyComplete, true);
+  assert.equal(followupsOpen[1].value.success, true);
+  assert.equal(followupsOpen[2].value.success, true);
+  assert.equal(followupsOpen[2].value.data.email.id, "fwd-src");
+  assert.equal(followupsOpen[2].value.data.email.bodyComplete, true);
+
   const inboxBytes = Buffer.from("fixture");
   mailDb.prepare("INSERT INTO blobs (id, filename, mime, data) VALUES ('inbox-blob-1', 'quote.pdf', 'application/pdf', ?)").run(inboxBytes);
   mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, date_iso, list_sort_ts, attachments_json, body_complete)
@@ -331,10 +355,10 @@ function checkB23Ipc(b23Dir) {
       },
     },
   }));
-  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, to_json, cc_json, date_iso, list_sort_ts, recipient_headers_json)
-    VALUES ('alias-delivered', 'a', 'INBOX', 30, 1, 'thr-alias-1', '<alias1@sender.invalid>', 'Alias delivered', 'Sender <sender@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:00:00Z', 4000, '{"originalTo":[],"deliveredTo":["support@alias.example.invalid"],"envelopeTo":[],"replyTo":[]}'),
-           ('alias-original', 'a', 'INBOX', 31, 1, 'thr-alias-2', '<alias2@sender.invalid>', 'Alias original', 'Vendor <vendor@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:01:00Z', 4100, '{"originalTo":["billing@alias.example.invalid"],"deliveredTo":[],"envelopeTo":[],"replyTo":[]}'),
-           ('missing-rh', 'a', 'INBOX', 32, 1, 'thr-missing', '<missing@sender.invalid>', 'Missing headers', 'Peer <peer@example.invalid>', ?, '[]', '2026-12-09T00:02:00Z', 4200, NULL)`)
+  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to, subject, from_addr, to_json, cc_json, date_iso, list_sort_ts, recipient_headers_json)
+    VALUES ('alias-delivered', 'a', 'INBOX', 30, 1, 'thr-alias-1', '<alias1@sender.invalid>', NULL, 'Alias delivered', 'Sender <sender@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:00:00Z', 4000, '{"originalTo":[],"deliveredTo":["support@alias.example.invalid"],"envelopeTo":[],"replyTo":[]}'),
+           ('alias-original', 'a', 'INBOX', 31, 1, 'thr-alias-2', '<alias2@sender.invalid>', '<root2@sender.invalid>', 'Alias original', 'Vendor <vendor@example.invalid>', '["external@example.invalid"]', '[]', '2026-12-09T00:01:00Z', 4100, '{"originalTo":["billing@alias.example.invalid"],"deliveredTo":[],"envelopeTo":[],"references":["<root2@sender.invalid>"]}'),
+           ('missing-rh', 'a', 'INBOX', 32, 1, 'thr-missing', '<missing@sender.invalid>', NULL, 'Missing headers', 'Peer <peer@example.invalid>', ?, '[]', '2026-12-09T00:02:00Z', 4200, NULL)`)
     .run(JSON.stringify([owner]));
 
   const aliasPhase = invokeB23(b23Dir, [
@@ -346,13 +370,103 @@ function checkB23Ipc(b23Dir) {
   assert.equal(aliasPhase[0].value.data.fromAddress, "support@alias.example.invalid");
   assert.deepEqual(aliasPhase[0].value.data.replyTo, []);
   assert.equal(aliasPhase[0].value.data.seed.to, "Sender <sender@example.invalid>");
+  assert.deepEqual(aliasPhase[0].value.data.seed.references, ["<alias1@sender.invalid>"]);
   assert.equal(aliasPhase[1].value.success, true);
   assert.equal(aliasPhase[1].value.data.fromAddress, "billing@alias.example.invalid");
+  assert.deepEqual(aliasPhase[1].value.data.replyTo, []);
   assert.equal(aliasPhase[1].value.data.seed.to, "Vendor <vendor@example.invalid>");
+  assert.deepEqual(aliasPhase[1].value.data.seed.references, ["<root2@sender.invalid>", "<alias2@sender.invalid>"]);
   assert.equal(aliasPhase[2].value.success, false);
   assert.equal(aliasPhase[2].value.error.code, "read");
 
+  mailDb.prepare(`INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to, subject, from_addr, from_address, to_json, date_iso, list_sort_ts, text_body, body_complete)
+    VALUES ('sent-reply-1', 'a', 'INBOX', 33, 1, 'sent-orig', '<reply-orig@typo.invalid>', '<orig@example.invalid>', 'Re: Agreement', 'bad@typo.invalid', 'bad@typo.invalid', ?, '2026-01-02T00:00:00Z', 4300, 'Reply text', 1)`).run(JSON.stringify([owner]));
+
+  const clearedOverview = invokeB23(b23Dir, [
+    { channel: "mail:sentFollowups", payload: { action: "overview" } },
+  ]);
+  assert.equal(clearedOverview[0].value.success, true);
+  assert.equal(clearedOverview[0].value.data.sent.length, 0);
+  assert.equal(clearedOverview[0].value.data.history.length, 1);
+  assert.equal(clearedOverview[0].value.data.history[0].messageId, "<orig@example.invalid>");
+  assert.equal(clearedOverview[0].value.data.history[0].canOpen, true);
+
+  const clearedAt = clearedOverview[0].value.data.history[0].clearedAt;
+  const openClearedReceipt = invokeB23(b23Dir, [
+    { channel: "mail:sentFollowups", payload: { action: "openReceipt", accountId: "a", messageId: "<orig@example.invalid>", expectedClearedAt: clearedAt } },
+  ]);
+  assert.equal(openClearedReceipt[0].value.success, true);
+  assert.equal(openClearedReceipt[0].value.data.email.id, "sent-reply-1");
+
   mailDb.close();
+}
+
+function checkMissingTemplateSignatureSchema(minimalDir, deleteOnlyDir) {
+  const seedAccountsOnly = (dir) => {
+    const dbPath = path.join(dir, "mail.sqlite");
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+      INSERT INTO accounts (id, email) VALUES ('a', '${owner}');
+    `);
+    db.close();
+    return dbPath;
+  };
+
+  const mailDbPath = seedAccountsOnly(minimalDir);
+  const sha256 = (p) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+  const beforeSha = sha256(mailDbPath);
+
+  const readPhase = invokeB23(minimalDir, [
+    { channel: "mail:listTemplates", payload: { accountId: "a" } },
+    { channel: "mail:listSignatures", payload: { accountId: "a" } },
+  ]);
+  assert.equal(readPhase[0].value.success, true);
+  assert.deepEqual(readPhase[0].value.data, []);
+  assert.equal(readPhase[1].value.success, true);
+  assert.deepEqual(readPhase[1].value.data.signatures, []);
+  assert.equal(readPhase[1].value.data.defaultSignatureId, null);
+  assert.equal(sha256(mailDbPath), beforeSha, "Read-only list calls must not mutate mail.sqlite");
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    assert.equal(fs.existsSync(`${mailDbPath}${suffix}`), false);
+  }
+
+  seedAccountsOnly(deleteOnlyDir);
+  const deleteFirst = invokeB23(deleteOnlyDir, [
+    { channel: "mail:deleteTemplate", payload: { accountId: "a", id: "11111111-2222-4333-8444-555555555555" } },
+  ]);
+  assert.equal(deleteFirst[0].value.success, true);
+  assert.equal(deleteFirst[0].value.data, true);
+
+  const writePhase = invokeB23(minimalDir, [
+    { channel: "mail:saveTemplate", payload: { accountId: "a", name: "Welcome", subject: "Greeting", htmlBody: "<p>Hi</p>" } },
+    { channel: "mail:listTemplates", payload: { accountId: "a" } },
+    { channel: "mail:upsertSignature", payload: { accountId: "a", name: "Main", text: "-- Owner", isDefault: true, domains: ["work.invalid"] } },
+    { channel: "mail:listSignatures", payload: { accountId: "a" } },
+  ]);
+  assert.equal(writePhase[0].value.success, true);
+  const tplId = writePhase[0].value.data.id;
+  assert.equal(writePhase[1].value.success, true);
+  assert.equal(writePhase[1].value.data.length, 1);
+  assert.equal(writePhase[1].value.data[0].id, tplId);
+  assert.equal(writePhase[2].value.success, true);
+  const sigId = writePhase[2].value.data.id;
+  assert.equal(writePhase[3].value.success, true);
+  assert.equal(writePhase[3].value.data.defaultSignatureId, sigId);
+  assert.equal(writePhase[3].value.data.signatureByDomainPerAccount.a["work.invalid"], sigId);
+
+  const cleanupPhase = invokeB23(minimalDir, [
+    { channel: "mail:saveTemplate", payload: { accountId: "a", id: tplId, name: "Welcome v2", subject: "Hi", htmlBody: "<p>Updated</p>" } },
+    { channel: "mail:deleteTemplate", payload: { accountId: "a", id: tplId } },
+    { channel: "mail:listTemplates", payload: { accountId: "a" } },
+    { channel: "mail:deleteSignature", payload: { accountId: "a", id: sigId } },
+    { channel: "mail:listSignatures", payload: { accountId: "a" } },
+  ]);
+  assert.equal(cleanupPhase[0].value.success, true);
+  assert.equal(cleanupPhase[1].value.data, true);
+  assert.deepEqual(cleanupPhase[2].value.data, []);
+  assert.equal(cleanupPhase[3].value.data, true);
+  assert.deepEqual(cleanupPhase[4].value.data.signatures, []);
 }
 
 async function main() {
@@ -374,11 +488,22 @@ async function main() {
     let b23Ran = false;
     if (directory) {
       const b23Dir = path.join(directory, "b23-profile");
+      const minimalDir = path.join(directory, "b23-minimal-schema");
+      const deleteOnlyDir = path.join(directory, "b23-delete-only-schema");
       fs.mkdirSync(b23Dir, { recursive: true });
+      fs.mkdirSync(minimalDir, { recursive: true });
+      fs.mkdirSync(deleteOnlyDir, { recursive: true });
       checkB23Ipc(b23Dir);
+      checkMissingTemplateSignatureSchema(minimalDir, deleteOnlyDir);
       b23Ran = true;
     }
-    console.log(`Rust compose/reply parity passed (${requests.length} cases${b23Ran ? ", 19 B2-3 IPC channels + MORROWJ1" : ""}).`);
+    const unitRes = spawnCargo(["test", "--locked", "--manifest-path", path.join(root, "rust/compose-reply/Cargo.toml")], {
+      encoding: "utf8",
+      timeout: 180_000,
+    });
+    if (unitRes.error) throw unitRes.error;
+    assert.equal(unitRes.status, 0, unitRes.stdout + unitRes.stderr);
+    console.log(`Rust compose/reply parity passed (${requests.length} cases${b23Ran ? ", 20 B2-3 IPC channels + MORROWJ1 + minimal-schema + unit tests" : ""}).`);
   } finally {
     if (directory) fs.rmSync(directory, { recursive: true, force: true });
   }

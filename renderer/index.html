@@ -633,7 +633,7 @@
         </form>
         <label for="brain-fix-note">Fix note <span class="optional">(optional)</span></label>
         <input id="brain-fix-note" type="text" autocomplete="off" />
-        <p class="hint">Fix rewrites the selected learned row, including a voice quote. If that row changes while Fix is running, reload and choose it again. Forget removes it. A missing AI key points to Morrow Mail → AI Setup. Rebuild uses a connected mailbox and never sample mail.</p>
+        <p class="hint">Fix rewrites the selected learned row, including a voice quote. If that row changes while Fix is running, reload and choose it again. Forget removes it. A missing AI key points to Settings → AI. Rebuild uses a connected mailbox and never sample mail.</p>
       </section>
       <section id="brain-categories" class="motion-block" role="tabpanel" aria-labelledby="brain-tab-categories" hidden>
         <h3 id="brain-categories-title">Categories</h3>
@@ -822,7 +822,7 @@
         <p class="hint" id="cli-performance">For a POSIX development checkout, <code>MORROW_PERF=1 npm start</code> opts into bounded local performance summaries in Debug log every 30 seconds plus fixed-label startup phase events. Copy, journal, migration, body metadata, search and final admission have separate timing labels; worker replay and checkpoint timings reach the main diagnostics. The flag does not send telemetry or grant access to accounts. Restart without it to disable tracing. The offline benchmark is <code>node --expose-gc scripts/benchmark-mail-responsiveness.js</code>; it always creates synthetic temporary mail data, and does not measure native Mac rendering, Windows frame times or real secure storage. <code>node scripts/check-performance-followups.js</code> checks synthetic credential, queue and renderer paths; <code>node scripts/check-performance-storage.js</code> checks temporary SQLite stores and worker recipient history. <code>node scripts/check-startup-preparation.js</code> checks startup budgets and checkpoint policy without native dependencies; <code>node scripts/check-startup-upgrade.js</code> checks synthetic legacy-body upgrades and restart recovery with SQLite. Desktop autocomplete is asynchronous; Scheduled summaries omit bodies and page at 200, with full content fetched on demand. These are internal desktop changes, not new CLI commands or bot permissions. Bot sends remain immediate; bot draft proposals remain inert.</p>
         <p class="hint" id="cli-body-updates">The phase-two offline benchmark is <code>node scripts/benchmark-mail-phase-two.js</code>. It measures synthetic list query counts, body-notification size and unopened-body retention. The cached-body refresh is an internal desktop operation; bot capabilities and permissions are unchanged.</p>
         <p class="hint" id="cli-runtime-queries">The offline runtime regression is <code>node scripts/check-runtime-10k.js</code>. It creates over 10,000 synthetic temporary rows and checks search ranking, per-message Gmail count/resume commits, held-unread aggregate plans, body-free action membership, optional thread omission and validated desktop refresh cursors. <code>node scripts/check-performance-storage.js</code> checks visited-row IMAP reconciliation; <code>node scripts/check-startup-preparation.js</code> checks tiny-journal age/cost gates and rotation. These use no real accounts or credentials. Internal desktop changes add no bot commands or permissions; existing bot offset pagination is unchanged. Checkpoint scheduling changes do not weaken durable acknowledgement or fsync.</p>
-        <p class="hint" id="cli-ai-connection">Configure AI authentication in desktop Settings → AI or Morrow Mail → AI Setup. A saved connection is used when you start an AI action. Automatic processing is a separate option for that connection. ChatGPT sign-in, callback paste-back and credentials stay in the desktop app. The API key and custom endpoint choice is available in both windows.</p>
+        <p class="hint" id="cli-ai-connection">Configure AI authentication in desktop Settings → AI. A saved connection is used when you start an AI action. Automatic processing is a separate option for that connection. ChatGPT sign-in, callback paste-back and credentials stay in the desktop app, where both ChatGPT and API key / custom endpoint choices are configured.</p>
         <section class="cli-guide" aria-labelledby="cli-bot-title">
           <h3 id="cli-bot-title">Agent access / MCP and API compatibility</h3>
           <p id="cli-mcp">Connect a local stdio MCP client in Settings → Agent access / MCP → Connect MCP. Install Node.js 20+ separately on the Morrow computer; keep Morrow open and access enabled. Installed builds containing this feature include <code>resources/morrow-mcp.cjs</code> (macOS: <code>Contents/Resources/morrow-mcp.cjs</code>); Settings supplies its full path. Source checkouts need <code>npm ci</code> and use <code>scripts/morrow-mcp.js</code>. Morrow does not bundle/check Node or configure an agent automatically. Copy the command/args into your client’s stdio configuration, merging with other servers. The config contains an absolute private token-file path and installation ID, never the secret. Node reads the owner-only file on each call; restrict its Windows ACL or use mode 0600 on macOS/Linux. Endpoint, token-file and installation overrides are not tool arguments; the adapter connects only to <code>127.0.0.1:47831</code>. There is no remote MCP endpoint. Supported handshake versions: 2025-03-26, 2025-06-18 and 2025-11-25; no resources, prompts, sampling or background MCP subscriptions. Tool names use <code>morrow_</code> plus the operation below with dots replaced by underscores, such as <code>morrow_mail_list_cached</code>. Current permission controls discovery and every call through the same authenticated bridge. Write tools require a UUID <code>requestId</code> argument separate from the MCP request ID; preserve it and exact arguments to inspect the original receipt. No automatic retry; pending is not provider confirmation. Cancellation cannot recall a submitted write. Existing API/CLI and separately reviewed proactive webhooks remain supported; a webhook acknowledgement does not prove agent completion. Run <code>npm run test:mcp</code> for synthetic protocol, permissions, packaged-adapter and compatibility checks.</p>
@@ -906,7 +906,7 @@
     <dialog id="about-dialog" aria-labelledby="about-title"><div class="dialog-body">
       <div class="sheet-head"><h2 id="about-title">About &amp; updates</h2><button type="button" class="ghost" id="about-close">Close</button></div>
       <p id="product-name" class="product-name">Morrow Mail</p>
-      <p id="about-summary">Morrow Mail is an open-source Electron mail client for Windows and macOS. You connect your own accounts over IMAP or OAuth, read and send mail, and keep mail synced on this computer. Installers come from GitHub Releases. Morrow Mail is licensed under the Apache License 2.0.</p>
+      <p id="about-summary">Morrow Mail is an open-source desktop mail client for Windows and macOS. You connect your own accounts over IMAP or OAuth, read and send mail, and keep mail synced on this computer. Installers come from GitHub Releases. Morrow Mail is licensed under the Apache License 2.0.</p>
       <p id="about-copyright" class="hint">Copyright (c) 2026 Leo Ho / HWL-HK</p>
       <nav class="about-links" aria-label="Morrow Mail links">
         <a href="https://hwl-hk.com/en/morrow-mail/privacy" target="_blank" rel="noreferrer">Privacy Policy</a>
@@ -999,7 +999,7 @@
     <dialog id="support-dialog" aria-labelledby="support-title"><div class="dialog-body">
       <h2 id="support-title">Review support copy</h2><p class="hint">Known credential patterns are redacted. Addresses and diagnostic context may remain. Remove anything private before sharing.</p>
       <label for="support-preview">Redacted recent-session preview</label><textarea id="support-preview" rows="16" readonly></textarea>
-      <p id="support-copy-status" role="status"></p><div class="row"><button type="button" class="primary" id="support-copy">Copy preview</button><button type="button" class="ghost" id="support-close">Close</button></div>
+      <p id="support-copy-status" role="status"></p><div class="row"><button type="button" class="primary" id="support-copy">Copy preview</button><button type="button" class="ghost" id="support-save">Save log…</button><button type="button" class="ghost" id="support-close">Close</button></div>
     </div></dialog>
     <dialog id="mail-ooo-dialog" aria-labelledby="mail-ooo-heading">
       <div class="dialog-body">
@@ -1147,25 +1147,35 @@
             <select id="compose-from" aria-describedby="compose-from-note"></select>
           </div>
           <p id="compose-from-note" class="hint" role="status"></p>
-          <div class="field-row field-row-to">
-            <label for="compose-to">To</label>
-            <input id="compose-to" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+          <div class="field-row field-row-to" id="compose-to-row">
+            <label for="compose-to-entry">To</label>
+            <div class="recipient-chip-box" id="compose-to-box" data-recipient-field="to">
+              <div class="recipient-chips" id="compose-to-chips" role="list" aria-label="To recipients"></div>
+              <input id="compose-to-entry" class="recipient-chip-entry" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+            </div>
+            <input id="compose-to" class="recipient-canonical-source" type="text" autocomplete="off" spellcheck="false" tabindex="-1" aria-hidden="true" />
             <div class="field-row-toggles">
               <button type="button" class="ghost field-toggle" id="compose-show-cc" aria-controls="compose-cc-row" aria-expanded="false">Cc</button>
               <button type="button" class="ghost field-toggle" id="compose-show-bcc" aria-controls="compose-bcc-row" aria-expanded="false">Bcc</button>
             </div>
           </div>
           <div class="field-row" id="compose-cc-row" hidden>
-            <label for="compose-cc">Cc</label>
-            <input id="compose-cc" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+            <label for="compose-cc-entry">Cc</label>
+            <div class="recipient-chip-box" id="compose-cc-box" data-recipient-field="cc">
+              <div class="recipient-chips" id="compose-cc-chips" role="list" aria-label="Cc recipients"></div>
+              <input id="compose-cc-entry" class="recipient-chip-entry" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+            </div>
+            <input id="compose-cc" class="recipient-canonical-source" type="text" autocomplete="off" spellcheck="false" tabindex="-1" aria-hidden="true" />
           </div>
           <div class="field-row" id="compose-bcc-row" hidden>
-            <label for="compose-bcc">Bcc</label>
-            <input id="compose-bcc" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+            <label for="compose-bcc-entry">Bcc</label>
+            <div class="recipient-chip-box" id="compose-bcc-box" data-recipient-field="bcc">
+              <div class="recipient-chips" id="compose-bcc-chips" role="list" aria-label="Bcc recipients"></div>
+              <input id="compose-bcc-entry" class="recipient-chip-entry" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="recipient-suggest" />
+            </div>
+            <input id="compose-bcc" class="recipient-canonical-source" type="text" autocomplete="off" spellcheck="false" tabindex="-1" aria-hidden="true" />
           </div>
-          <div class="row">
-            <button type="button" class="ghost field-toggle" id="compose-recipient-paste-open" aria-haspopup="dialog" aria-controls="compose-recipient-paste">Paste recipients…</button>
-            <button type="button" class="ghost field-toggle" id="compose-recipient-move-open" aria-haspopup="dialog" aria-controls="compose-recipient-move">Move recipient…</button>
+          <div class="row compose-recipient-undo-row" id="compose-recipient-undo-row" hidden>
             <button type="button" class="ghost field-toggle" id="compose-recipient-move-undo" hidden>Undo recipient move</button>
           </div>
           <div class="field-row">
@@ -1229,6 +1239,7 @@
           <button type="button" id="compose-ai-open" aria-label="Write with AI" title="Write with AI" aria-haspopup="dialog" aria-expanded="false" aria-controls="compose-ai-popover">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"></path><path d="M20 3v4"></path><path d="M22 5h-4"></path><path d="M4 17v2"></path><path d="M5 18H3"></path></svg>
           </button>
+          <button type="button" class="ghost" id="compose-translate-selection" title="Translate selection…">Translate selection…</button>
         </div>
         <div id="compose-ai-popover" class="ai-write compose-ai-popover" role="dialog" aria-modal="false" aria-label="Write with AI" hidden>
           <p class="hint" data-ai-provider hidden>Using ChatGPT plan · <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">Manage usage</a></p>
@@ -1287,7 +1298,7 @@
           <p id="compose-attach-error" class="error" role="status" hidden></p>
         <details id="compose-editing-help"><summary>Editing and attachment help</summary>
           <p class="hint">Use A− and A+ to change font size one step at a time. Text color opens common colors, Default text color, and Custom…. Formatting applies to selected text or the next text you type. Use Command+Z on Mac or Ctrl+Z on Windows to undo an edit.</p>
-          <p class="hint">Find &amp; Replace searches your editable message text, not its signature, quoted history or other fields. It ignores case and treats symbols literally. Use Command+F or Command+H on Mac, or Ctrl+F or Ctrl+H on Windows/Linux. An empty replacement deletes matching text. Undo reverses one replacement action.</p>
+          <p class="hint">Find &amp; Replace searches your editable message text, not its signature, quoted history or other fields. It ignores case and treats symbols literally. Use Command+F or Command+Option+F on Mac, or Ctrl+F or Ctrl+H on Windows/Linux. An empty replacement deletes matching text. Undo reverses one replacement action.</p>
           <p class="hint">Use Insert or edit link to change the display text and address together. For a link already in your draft, place the cursor inside it. Select text and choose Clear text styles to remove font, size, color and background while keeping emphasis, links and lists.</p>
           <p class="hint" id="compose-calendar-slots-help" hidden>In Reply or Reply All, choose Offer two times… and add two available half-hours from one or two dates. The options use the checked calendars for the From mailbox. Insert times adds the two lines at your message caret. Cancel leaves your draft as it was.</p>
           <p class="hint">In a new draft or reply, select an authored passage and right-click to choose Translate selection…. Review the languages, exact passage and saved AI destination before Translate. Review and edit the result before Replace selection. Undo restores the original text.</p>
@@ -1355,22 +1366,6 @@
         <div class="row">
           <button type="button" class="ghost" id="compose-recipient-paste-cancel">Cancel</button>
           <button type="submit" class="primary" id="compose-recipient-paste-confirm" disabled>Add recipients</button>
-        </div>
-      </form>
-    </dialog>
-    <dialog id="compose-recipient-move" aria-labelledby="compose-recipient-move-title">
-      <form id="compose-recipient-move-form">
-        <h2 id="compose-recipient-move-title">Move recipient</h2>
-        <label for="compose-recipient-move-source">Source field</label>
-        <select id="compose-recipient-move-source" autofocus></select>
-        <label for="compose-recipient-move-address">Recipient</label>
-        <select id="compose-recipient-move-address" disabled></select>
-        <label for="compose-recipient-move-destination">Destination field</label>
-        <select id="compose-recipient-move-destination" disabled></select>
-        <p id="compose-recipient-move-status" class="hint" role="status"></p>
-        <div class="row">
-          <button type="button" class="ghost" id="compose-recipient-move-cancel">Cancel</button>
-          <button type="submit" class="primary" id="compose-recipient-move-confirm" disabled>Move recipient</button>
         </div>
       </form>
     </dialog>
@@ -1734,7 +1729,7 @@
               <option value="weekly">Weekly</option>
               <option value="manual">Manual only</option>
             </select>
-            <p class="hint" id="brain-refresh-help">Daily is the default. Daily and Weekly wait at least 24 hours or 7 days between automatic attempts, including when you open Brain. Missed runs combine into one check while Morrow Mail is running. A failed attempt waits for the next interval; use Refresh on Brain → Profile to retry immediately. Manual only stops future automatic profile refresh. A run already processing can finish; turn Automatic processing off in Settings → AI to cancel requests.</p>
+            <p class="hint" id="brain-refresh-help">Daily is the default. Daily and Weekly wait at least 24 hours or 7 days between automatic attempts, including when you open Brain. Missed runs combine into one check while Morrow Mail is running. A failed attempt waits for the next interval; use Refresh on Brain → Profile to retry immediately. Manual only stops future automatic profile refresh. A run already processing can finish; choose Only when requested under Automatic processing in Settings → AI to cancel requests.</p>
             <p class="hint">The profile uses downloaded Sent and Inbox snippets across all connected mailboxes and the previous generated profile. It sends that context to your saved AI connection and may use API or plan usage. Attachment files are excluded. Skill schedules and Agent triage have their own controls.</p>
             <p class="hint" id="brain-refresh-permission"></p>
             <p class="hint" id="brain-refresh-last"></p>
@@ -2597,7 +2592,7 @@
     { "src": "../shared/primary-mailboxes.js" },
     { "src": "../shared/folder-collapse.js" },
     { "src": "../shared/favorite-folders.js" },
-    { "src": "../shared/translate-lang.js", "roles": ["reader", "compose"] },
+    { "src": "../shared/translate-lang.js", "roles": ["reader", "compose", "translate"] },
     { "src": "../shared/sync-retry.js" },
     { "src": "./brain-compose.js", "roles": ["compose"] },
     { "src": "./features-catalog.js" },
@@ -2606,14 +2601,14 @@
     { "src": "../shared/changelog.js" },
     { "src": "./chatgpt-settings.js" },
     { "src": "./ai-provider-indicator.js" },
-    { "src": "./timeline.js" },
+    { "src": "./timeline.js", "roles": ["reader"] },
     { "src": "../shared/mail-columns.js" },
     { "src": "./agent-safety-review.js" },
     { "src": "./agent-actions.js" },
     { "src": "./compose-attachments.js", "roles": ["compose"] },
     { "src": "../shared/attachment-filename.js", "roles": ["reader", "compose"] },
     { "src": "./reader-attachment-save-list.js", "roles": ["reader"] },
-    { "src": "./forward-originals.js" },
+    { "src": "./forward-originals.js", "roles": ["reader"] },
     { "src": "./compose-calendar-slots.js", "roles": ["compose"] },
     { "src": "./calendar-overlaps.js" },
     { "src": "./calendar-search.js" },
@@ -2629,14 +2624,14 @@
     { "src": "./compose-recipient-move.js", "roles": ["compose"] },
     { "src": "./compose-attachment-review.js", "roles": ["compose"] },
     { "src": "./compose-attachment-promises.js", "roles": ["compose"] },
-    { "src": "./sent-followup.js" },
+    { "src": "./sent-followup.js", "roles": ["reader"] },
     { "src": "./compose-find.js", "roles": ["compose"] },
     { "src": "./reader-checklist.js", "roles": ["reader"] },
     { "src": "./reader-quote-fold.js", "roles": ["reader"] },
     { "src": "./reader-presentation.js", "roles": ["reader"] },
     { "src": "./reader-find.js", "roles": ["reader"] },
     { "src": "./reader-position.js", "roles": ["reader"] },
-    { "src": "./reader-navigation.js" },
+    { "src": "./reader-navigation.js", "roles": ["reader"] },
     { "src": "./reader-links.js", "roles": ["reader"] },
     { "src": "./image-preview.js", "roles": ["reader", "compose"] },
     { "src": "../shared/attached-message-preview.js", "roles": ["reader", "compose"] },

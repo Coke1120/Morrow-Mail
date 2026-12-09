@@ -157,6 +157,83 @@ pub fn seed(message: &Value, kind: &str, own: &Value) -> Value {
     seed
 }
 
+fn normalize_reference_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let bare = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed)
+        .trim();
+    if bare.is_empty()
+        || bare.contains('<')
+        || bare.contains('>')
+        || bare.chars().any(char::is_whitespace)
+        || !bare.contains('@')
+    {
+        return None;
+    }
+    Some(format!("<{bare}>"))
+}
+
+fn collect_reference_tokens(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    continue;
+                };
+                if let Some(norm) = normalize_reference_id(raw) {
+                    out.push(norm);
+                } else if !raw.chars().any(|c| c.is_control() && c != '\t') {
+                    for part in raw.split([' ', '\t']).filter(|s| !s.is_empty()) {
+                        if let Some(norm) = normalize_reference_id(part) {
+                            out.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+        Value::String(raw) if !raw.chars().any(|c| c.is_control() && c != '\t') => {
+            for part in raw.split([' ', '\t']).filter(|s| !s.is_empty()) {
+                if let Some(norm) = normalize_reference_id(part) {
+                    out.push(norm);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Collect ordered, deduplicated RFC 5322 `References` tokens for a reply/reply-all seed (capped at 20).
+pub fn reply_references(message: &Value) -> Vec<String> {
+    let mut raw = collect_reference_tokens(&message["references"]);
+    if raw.is_empty() {
+        raw = collect_reference_tokens(&message["recipientHeaders"]["references"]);
+    }
+    if raw.is_empty() {
+        raw = collect_reference_tokens(&message["inReplyTo"]);
+    }
+    raw.extend(collect_reference_tokens(&message["messageId"]));
+
+    let mut seen = HashSet::new();
+    let mut refs = Vec::new();
+    for id in raw {
+        if seen.insert(id.to_ascii_lowercase()) {
+            refs.push(id);
+        }
+    }
+    if refs.len() > 20 {
+        let drop_mid = refs.len() - 19;
+        refs.drain(1..drop_mid);
+    }
+    refs
+}
+
 /// Renderer applies the verified host context only when reopening a fresh seed.
 pub fn contextual_parties(message: &Value, context: &Value, all: bool) -> (String, String) {
     let reply_to = if context["replyTo"].is_array() {
@@ -249,5 +326,41 @@ mod tests {
         assert_eq!(forward["to"], "");
         assert!(forward.get("inReplyTo").is_none());
         assert!(forward.get("threadId").is_none());
+    }
+
+    #[test]
+    fn reply_references_orders_dedups_filters_control_chars_and_caps_at_20() {
+        let mut many_refs = Vec::new();
+        for i in 0..25 {
+            many_refs.push(json!(format!("<ref-{i}@example.test>")));
+        }
+        many_refs.push(json!("<REF-0@EXAMPLE.TEST>"));
+        many_refs.push(json!("<bad\r\n@evil.test>"));
+        let msg = json!({
+            "messageId": "<cur@example.test>",
+            "inReplyTo": "<parent@example.test>",
+            "recipientHeaders": { "references": many_refs },
+        });
+        let refs = reply_references(&msg);
+        assert_eq!(refs.len(), 20);
+        assert_eq!(
+            refs.first().map(String::as_str),
+            Some("<ref-0@example.test>")
+        );
+        assert_eq!(refs.last().map(String::as_str), Some("<cur@example.test>"));
+        assert!(refs.iter().all(|r| !r.contains('\r') && !r.contains('\n')));
+
+        let fallback = json!({
+            "messageId": "<child@example.test>",
+            "inReplyTo": "<root@example.test>",
+            "recipientHeaders": {},
+        });
+        assert_eq!(
+            reply_references(&fallback),
+            vec![
+                "<root@example.test>".to_string(),
+                "<child@example.test>".to_string()
+            ]
+        );
     }
 }
