@@ -1143,6 +1143,30 @@ fn async_ipc_classifier_and_nonblocking_fast_reads_during_slow_spoke() {
         ),
         (Window::Translate, json!({ "channel": "config:getTheme" })),
         (
+            Window::Translate,
+            json!({ "channel": "mail:translateCancel", "payload": { "reqId": "t1" } }),
+        ),
+        (
+            Window::Main,
+            json!({ "channel": "emailBrain:getComposeSettings" }),
+        ),
+        (
+            Window::Compose,
+            json!({ "channel": "emailBrain:getComposeSettings" }),
+        ),
+        (
+            Window::Compose,
+            json!({ "channel": "compose:translateSelection", "payload": { "action": "prepare" } }),
+        ),
+        (
+            Window::Compose,
+            json!({ "channel": "compose:translateSelection", "payload": { "action": "cancel", "token": "t" } }),
+        ),
+        (
+            Window::Main,
+            json!({ "channel": "mail:cancelSummary", "payload": { "reqId": "s1" } }),
+        ),
+        (
             Window::ReceiptPdf,
             json!({ "channel": "receipt-pdf:bytes" }),
         ),
@@ -1166,6 +1190,25 @@ fn async_ipc_classifier_and_nonblocking_fast_reads_during_slow_spoke() {
         (
             Window::Reader,
             json!({ "channel": "mail:openEmail", "payload": {} }),
+        ),
+        (
+            Window::Main,
+            json!({ "channel": "mail:summarizeEmail", "payload": {} }),
+        ),
+        (
+            Window::Reader,
+            json!({ "channel": "mail:summarizeEmail", "payload": {} }),
+        ),
+        (
+            Window::Compose,
+            json!({ "channel": "compose:translateSelection", "payload": { "action": "translate", "token": "t" } }),
+        ),
+        (
+            Window::Main,
+            json!({
+                "channel": "compose:translateSelection",
+                "payload": { "attachmentPromise": { "action": "run", "token": "t" } }
+            }),
         ),
         (
             Window::Main,
@@ -4584,4 +4627,108 @@ fn live_sqlite_list_templates_reads_mail_sqlite_and_stays_readonly_before_save()
     );
     assert_eq!(after_delete["value"]["success"], true, "{after_delete}");
     assert_eq!(after_delete["value"]["data"], json!([]));
+}
+
+#[test]
+fn compose_settings_get_and_save_return_contract_envelope_and_handle_window_gates() {
+    let dir = temp_profile();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. Default profile returns full { success: true, data: { ccByDomain, bccByDomain, accounts } }.
+    for win in [Window::Main, Window::Compose] {
+        let res = core.reply(win, &json!({ "channel": "emailBrain:getComposeSettings" }));
+        assert_eq!(res["value"]["success"], true, "{win:?}: {res}");
+        assert!(
+            res["value"]["data"]["accounts"].is_object(),
+            "{win:?} missing settings.accounts object: {res}"
+        );
+        assert!(res["value"]["data"]["ccByDomain"].is_object(), "{res}");
+        assert!(res["value"]["data"]["bccByDomain"].is_object(), "{res}");
+    }
+
+    // Restricted windows reject getComposeSettings.
+    core.with_state(|state| {
+        state.reader_seed = Some(json!({ "accountId": "acc-1", "messageId": "m-1" }));
+    });
+    for restricted in [Window::Reader, Window::Translate, Window::AiSetup] {
+        let denied = core.reply(
+            restricted,
+            &json!({ "channel": "emailBrain:getComposeSettings" }),
+        );
+        assert_eq!(denied["error"], "Unsupported channel", "{restricted:?}");
+    }
+    core.with_state(|state| {
+        state.reader_seed = None;
+    });
+
+    // 2. Corrupt/null accounts in settings.json recovers safely to an object so renderer never crashes.
+    std::fs::write(
+        dir.path().join(super::SETTINGS_FILE),
+        json!({ "brainCompose": { "accounts": null, "ccByDomain": "bad" } }).to_string(),
+    )
+    .unwrap();
+    let recovered = core.reply(
+        Window::Main,
+        &json!({ "channel": "emailBrain:getComposeSettings" }),
+    );
+    assert_eq!(recovered["value"]["success"], true, "{recovered}");
+    assert_eq!(
+        recovered["value"]["data"],
+        json!({ "ccByDomain": {}, "bccByDomain": {}, "accounts": {} })
+    );
+
+    // 3. saveComposeSettings validates input and refuses non-Main windows.
+    let write_from_compose = core.reply(
+        Window::Compose,
+        &json!({
+            "channel": "emailBrain:saveComposeSettings",
+            "payload": { "ccByDomain": {}, "bccByDomain": {}, "accounts": {} }
+        }),
+    );
+    assert_eq!(write_from_compose["error"], "Unsupported channel");
+
+    let bad_save = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "emailBrain:saveComposeSettings",
+            "payload": { "ccByDomain": { "invalid": ["not-an-email"] } }
+        }),
+    );
+    assert_eq!(bad_save["value"]["success"], false, "{bad_save}");
+    assert_eq!(bad_save["value"]["error"]["code"], "compose-settings");
+
+    // 4. Valid saveComposeSettings normalizes, persists to settings.json, and round-trips cleanly.
+    let saved = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "emailBrain:saveComposeSettings",
+            "payload": {
+                "ccByDomain": { "@Example.COM": ["Alice <alice@example.com>"] },
+                "bccByDomain": { "audit.example.com": ["audit@audit.example.com"] },
+                "accounts": {
+                    "acc-1": {
+                        "aliases": [{ "address": "alias@example.com", "domain": "Example.COM" }],
+                        "preferredFromAddress": "alias@example.com",
+                        "defaultDomain": "example.com",
+                        "senderNames": { "alias@example.com": "  Custom Name  " }
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(saved["value"]["success"], true, "{saved}");
+    assert_eq!(
+        saved["value"]["data"]["ccByDomain"]["example.com"],
+        json!(["alice@example.com"])
+    );
+    assert_eq!(
+        saved["value"]["data"]["accounts"]["acc-1"]["senderNames"]["alias@example.com"],
+        "Custom Name"
+    );
+
+    let after = core.reply(
+        Window::Compose,
+        &json!({ "channel": "emailBrain:getComposeSettings" }),
+    );
+    assert_eq!(after["value"], saved["value"]);
 }

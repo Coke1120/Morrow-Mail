@@ -5,7 +5,7 @@ use std::{
     future::poll_fn,
     io::Read,
     panic::{catch_unwind, AssertUnwindSafe},
-    path::Path,
+    path::{Path, PathBuf},
     pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -22,6 +22,7 @@ use morrow_compose_assist::draft::{draft_block_reason, draft_request, escape_htm
 use morrow_ipc_dispatcher::{session::WindowKey, Window};
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::runtime::Builder;
 
 use super::{now_epoch_ms, LiveCore, PlatformEffects};
@@ -77,7 +78,7 @@ impl<E: PlatformEffects> Drop for DraftFinalizeGuard<'_, E> {
     }
 }
 
-enum DraftBackend {
+pub(crate) enum DraftBackend {
     ApiKey {
         url: String,
         model: String,
@@ -90,17 +91,135 @@ enum DraftBackend {
     },
 }
 
-enum DraftStreamError {
+impl DraftBackend {
+    pub(crate) fn secret(&self) -> Option<&str> {
+        match self {
+            Self::ApiKey { api_key, .. } => Some(api_key.as_str()),
+            Self::ChatGpt { access_token, .. } => Some(access_token.as_str()),
+        }
+    }
+
+    pub(crate) fn metadata(&self) -> (String, String, String, bool) {
+        match self {
+            Self::ApiKey { url, model, .. } => {
+                if let Ok(parsed) = Url::parse(url) {
+                    let query_note = if parsed.query().is_some_and(|q| !q.is_empty()) {
+                        " (with query parameters)"
+                    } else {
+                        ""
+                    };
+                    let destination = format!(
+                        "{}{}{}",
+                        parsed.origin().ascii_serialization(),
+                        parsed.path(),
+                        query_note
+                    );
+                    let host = parsed.host_str().unwrap_or("");
+                    let host_port = match parsed.port() {
+                        Some(port) => format!("{host}:{port}"),
+                        None => host.to_owned(),
+                    };
+                    let local = matches!(host, "localhost" | "127.0.0.1" | "::1");
+                    let label = format!("API / custom endpoint · {host_port}");
+                    (destination, model.clone(), label, local)
+                } else {
+                    (
+                        url.clone(),
+                        model.clone(),
+                        "API / custom endpoint".to_owned(),
+                        false,
+                    )
+                }
+            }
+            Self::ChatGpt { url, model, .. } => (
+                url.clone(),
+                model.clone(),
+                "OpenAI · ChatGPT".to_owned(),
+                false,
+            ),
+        }
+    }
+
+    pub(crate) fn fingerprint(&self) -> String {
+        let mut h = Sha256::new();
+        match self {
+            Self::ApiKey {
+                url,
+                model,
+                api_key,
+            } => {
+                h.update(b"api_key\0");
+                h.update(url.as_bytes());
+                h.update(b"\0");
+                h.update(model.as_bytes());
+                h.update(b"\0");
+                h.update(api_key.as_bytes());
+            }
+            Self::ChatGpt {
+                url,
+                model,
+                access_token,
+            } => {
+                h.update(b"chatgpt\0");
+                h.update(url.as_bytes());
+                h.update(b"\0");
+                h.update(model.as_bytes());
+                h.update(b"\0");
+                h.update(access_token.as_bytes());
+            }
+        }
+        sha256_hex_bytes(&h.finalize())
+    }
+}
+
+pub(crate) fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub(crate) enum DraftStreamError {
     Cancelled,
     Message(String),
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct AiCompletionMeta {
+    pub(crate) finish_reason: Option<String>,
+}
+
+pub(crate) struct AiRequestOptions<'a> {
+    pub(crate) temperature: f64,
+    pub(crate) max_tokens: Option<u32>,
+    pub(crate) max_stream_bytes: usize,
+    pub(crate) chunk_timeout: Duration,
+    pub(crate) connect_timeout_msg: &'a str,
+    pub(crate) stream_timeout_msg: &'a str,
+    pub(crate) chatgpt_timeout_msg: &'a str,
+}
+
 #[derive(Default)]
 #[cfg_attr(test, allow(dead_code))]
-struct EnvOverrides {
+pub(crate) struct EnvOverrides {
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
+}
+
+impl EnvOverrides {
+    pub(crate) fn runtime() -> Self {
+        #[cfg(test)]
+        {
+            Self::default()
+        }
+        #[cfg(not(test))]
+        {
+            Self::from_process()
+        }
+    }
 }
 
 #[cfg(not(test))]
@@ -320,10 +439,7 @@ fn run_live_draft_write<E: PlatformEffects>(
         return;
     }
 
-    #[cfg(test)]
-    let env = EnvOverrides::default();
-    #[cfg(not(test))]
-    let env = EnvOverrides::from_process();
+    let env = EnvOverrides::runtime();
 
     let backend = match resolve_draft_backend(core, &env) {
         Ok(backend) => backend,
@@ -356,12 +472,7 @@ fn run_live_draft_write<E: PlatformEffects>(
         }
     };
 
-    let client = match Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .user_agent("MorrowMail/2")
-        .build()
-    {
+    let client = match build_ai_http_client() {
         Ok(client) => client,
         Err(_) => {
             finish_with_terminal(
@@ -376,10 +487,7 @@ fn run_live_draft_write<E: PlatformEffects>(
         }
     };
 
-    let secret_ref = match &backend {
-        DraftBackend::ApiKey { api_key, .. } => Some(api_key.as_str()),
-        DraftBackend::ChatGpt { access_token, .. } => Some(access_token.as_str()),
-    };
+    let secret_ref = backend.secret();
 
     let mut plain_text = String::new();
     let mut emitted_non_ws = false;
@@ -480,6 +588,14 @@ fn run_live_draft_write<E: PlatformEffects>(
     }
 }
 
+pub(crate) fn build_ai_http_client() -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .user_agent("MorrowMail/2")
+        .build()
+}
+
 async fn await_cancellable<F, T>(
     fut: F,
     cancelled: &AtomicBool,
@@ -521,14 +637,11 @@ where
 async fn read_next_chunk(
     resp: &mut reqwest::Response,
     cancelled: &AtomicBool,
+    chunk_timeout: Duration,
+    stream_timeout_msg: &str,
 ) -> Result<Option<Vec<u8>>, DraftStreamError> {
-    let chunk = await_cancellable(
-        resp.chunk(),
-        cancelled,
-        CHUNK_TIMEOUT,
-        "AI draft stream timed out waiting for the next chunk.",
-    )
-    .await?;
+    let chunk =
+        await_cancellable(resp.chunk(), cancelled, chunk_timeout, stream_timeout_msg).await?;
     Ok(chunk.map(|bytes| bytes.to_vec()))
 }
 
@@ -536,9 +649,13 @@ async fn read_bounded_response_bytes(
     resp: &mut reqwest::Response,
     cancelled: &AtomicBool,
     limit: usize,
+    chunk_timeout: Duration,
+    stream_timeout_msg: &str,
 ) -> Result<Vec<u8>, DraftStreamError> {
     let mut out = Vec::new();
-    while let Some(chunk) = read_next_chunk(resp, cancelled).await? {
+    while let Some(chunk) =
+        read_next_chunk(resp, cancelled, chunk_timeout, stream_timeout_msg).await?
+    {
         if out.len().saturating_add(chunk.len()) > limit {
             return Err(DraftStreamError::Message(
                 "AI response exceeds the output limit.".to_owned(),
@@ -555,8 +672,42 @@ async fn execute_draft_request<F>(
     system_prompt: &str,
     user_prompt: &str,
     cancelled: &AtomicBool,
-    mut on_chunk: F,
+    on_chunk: F,
 ) -> Result<(), DraftStreamError>
+where
+    F: FnMut(&str),
+{
+    let opts = AiRequestOptions {
+        temperature: 0.4,
+        max_tokens: None,
+        max_stream_bytes: MAX_DRAFT_STREAM_BYTES,
+        chunk_timeout: CHUNK_TIMEOUT,
+        connect_timeout_msg: "AI draft request timed out connecting to the provider.",
+        stream_timeout_msg: "AI draft stream timed out waiting for the next chunk.",
+        chatgpt_timeout_msg: "ChatGPT connection was interrupted. Retry when ready.",
+    };
+    execute_ai_request(
+        client,
+        backend,
+        system_prompt,
+        user_prompt,
+        &opts,
+        cancelled,
+        on_chunk,
+    )
+    .await
+    .map(|_| ())
+}
+
+pub(crate) async fn execute_ai_request<F>(
+    client: &Client,
+    backend: &DraftBackend,
+    system_prompt: &str,
+    user_prompt: &str,
+    opts: &AiRequestOptions<'_>,
+    cancelled: &AtomicBool,
+    mut on_chunk: F,
+) -> Result<AiCompletionMeta, DraftStreamError>
 where
     F: FnMut(&str),
 {
@@ -566,15 +717,18 @@ where
             model,
             api_key,
         } => {
-            let body = json!({
+            let mut body = json!({
                 "model": model,
                 "messages": [
                     { "role": "system", "content": system_prompt },
                     { "role": "user", "content": user_prompt },
                 ],
-                "temperature": 0.4,
+                "temperature": opts.temperature,
                 "stream": true,
             });
+            if let Some(max_tokens) = opts.max_tokens {
+                body["max_tokens"] = json!(max_tokens);
+            }
             let payload_bytes = serde_json::to_vec(&body)
                 .map_err(|err| DraftStreamError::Message(err.to_string()))?;
             let req = client
@@ -589,16 +743,22 @@ where
             let mut resp = await_cancellable(
                 req.send(),
                 cancelled,
-                CHUNK_TIMEOUT,
-                "AI draft request timed out connecting to the provider.",
+                opts.chunk_timeout,
+                opts.connect_timeout_msg,
             )
             .await?;
 
             let status = resp.status();
             if !status.is_success() {
-                let raw = read_bounded_response_bytes(&mut resp, cancelled, MAX_ERROR_BODY_BYTES)
-                    .await
-                    .unwrap_or_default();
+                let raw = read_bounded_response_bytes(
+                    &mut resp,
+                    cancelled,
+                    MAX_ERROR_BODY_BYTES,
+                    opts.chunk_timeout,
+                    opts.stream_timeout_msg,
+                )
+                .await
+                .unwrap_or_default();
                 return Err(DraftStreamError::Message(format_api_http_error(
                     status.as_u16(),
                     &raw,
@@ -613,31 +773,50 @@ where
                 .to_ascii_lowercase();
 
             if content_type.contains("text/event-stream") {
-                stream_chat_completions_sse(&mut resp, cancelled, &mut on_chunk).await
+                stream_chat_completions_sse(
+                    &mut resp,
+                    cancelled,
+                    opts.max_stream_bytes,
+                    opts.chunk_timeout,
+                    opts.stream_timeout_msg,
+                    &mut on_chunk,
+                )
+                .await
             } else if content_type.contains("application/json") {
-                let bytes =
-                    read_bounded_response_bytes(&mut resp, cancelled, MAX_DRAFT_STREAM_BYTES)
-                        .await?;
-                let text = extract_json_completion_response(&bytes)?;
+                let bytes = read_bounded_response_bytes(
+                    &mut resp,
+                    cancelled,
+                    opts.max_stream_bytes,
+                    opts.chunk_timeout,
+                    opts.stream_timeout_msg,
+                )
+                .await?;
+                let (text, finish_reason) = extract_json_completion_response(&bytes)?;
                 if !text.is_empty() {
                     on_chunk(&text);
                 }
-                Ok(())
+                Ok(AiCompletionMeta { finish_reason })
             } else {
                 // Unknown or missing Content-Type: sniff first non-whitespace byte.
-                let bytes =
-                    read_bounded_response_bytes(&mut resp, cancelled, MAX_DRAFT_STREAM_BYTES)
-                        .await?;
+                let bytes = read_bounded_response_bytes(
+                    &mut resp,
+                    cancelled,
+                    opts.max_stream_bytes,
+                    opts.chunk_timeout,
+                    opts.stream_timeout_msg,
+                )
+                .await?;
                 let trimmed = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
                 if trimmed == Some(b'{') {
-                    let text = extract_json_completion_response(&bytes)?;
+                    let (text, finish_reason) = extract_json_completion_response(&bytes)?;
                     if !text.is_empty() {
                         on_chunk(&text);
                     }
+                    Ok(AiCompletionMeta { finish_reason })
                 } else {
-                    process_chat_completions_sse_buffer(&bytes, &mut on_chunk)?;
+                    let finish_reason = process_chat_completions_sse_buffer(&bytes, &mut on_chunk)?;
+                    Ok(AiCompletionMeta { finish_reason })
                 }
-                Ok(())
             }
         }
         DraftBackend::ChatGpt {
@@ -668,16 +847,22 @@ where
             let mut resp = await_cancellable(
                 req.send(),
                 cancelled,
-                CHUNK_TIMEOUT,
-                "ChatGPT connection was interrupted. Retry when ready.",
+                opts.chunk_timeout,
+                opts.chatgpt_timeout_msg,
             )
             .await?;
 
             let status = resp.status();
             if !status.is_success() {
-                let raw = read_bounded_response_bytes(&mut resp, cancelled, MAX_ERROR_BODY_BYTES)
-                    .await
-                    .unwrap_or_default();
+                let raw = read_bounded_response_bytes(
+                    &mut resp,
+                    cancelled,
+                    MAX_ERROR_BODY_BYTES,
+                    opts.chunk_timeout,
+                    opts.stream_timeout_msg,
+                )
+                .await
+                .unwrap_or_default();
                 return Err(DraftStreamError::Message(format_chatgpt_http_error(
                     status.as_u16(),
                     &raw,
@@ -696,7 +881,19 @@ where
                 ));
             }
 
-            stream_chatgpt_responses_sse(&mut resp, cancelled, status.as_u16(), &mut on_chunk).await
+            stream_chatgpt_responses_sse(
+                &mut resp,
+                cancelled,
+                status.as_u16(),
+                opts.max_stream_bytes,
+                opts.chunk_timeout,
+                opts.stream_timeout_msg,
+                &mut on_chunk,
+            )
+            .await?;
+            Ok(AiCompletionMeta {
+                finish_reason: Some("completed".to_owned()),
+            })
         }
     }
 }
@@ -704,6 +901,9 @@ where
 async fn stream_sse_lines<F>(
     resp: &mut reqwest::Response,
     cancelled: &AtomicBool,
+    max_stream_bytes: usize,
+    chunk_timeout: Duration,
+    stream_timeout_msg: &str,
     invalid_utf8_msg: &str,
     mut on_line: F,
 ) -> Result<(), DraftStreamError>
@@ -714,9 +914,11 @@ where
     let mut total_bytes = 0usize;
     let mut stopped = false;
 
-    while let Some(chunk) = read_next_chunk(resp, cancelled).await? {
+    while let Some(chunk) =
+        read_next_chunk(resp, cancelled, chunk_timeout, stream_timeout_msg).await?
+    {
         total_bytes = total_bytes.saturating_add(chunk.len());
-        if total_bytes > MAX_DRAFT_STREAM_BYTES {
+        if total_bytes > max_stream_bytes {
             return Err(DraftStreamError::Message(
                 "AI response exceeds the output limit.".to_owned(),
             ));
@@ -757,40 +959,50 @@ where
 async fn stream_chat_completions_sse<F>(
     resp: &mut reqwest::Response,
     cancelled: &AtomicBool,
+    max_stream_bytes: usize,
+    chunk_timeout: Duration,
+    stream_timeout_msg: &str,
     on_chunk: &mut F,
-) -> Result<(), DraftStreamError>
+) -> Result<AiCompletionMeta, DraftStreamError>
 where
     F: FnMut(&str),
 {
+    let mut finish_reason = None;
     stream_sse_lines(
         resp,
         cancelled,
+        max_stream_bytes,
+        chunk_timeout,
+        stream_timeout_msg,
         "AI response stream contained invalid UTF-8.",
-        |line| handle_chat_completions_sse_line(line, on_chunk),
+        |line| handle_chat_completions_sse_line(line, &mut finish_reason, on_chunk),
     )
-    .await
+    .await?;
+    Ok(AiCompletionMeta { finish_reason })
 }
 
 fn process_chat_completions_sse_buffer<F>(
     bytes: &[u8],
     on_chunk: &mut F,
-) -> Result<(), DraftStreamError>
+) -> Result<Option<String>, DraftStreamError>
 where
     F: FnMut(&str),
 {
     let text = std::str::from_utf8(bytes).map_err(|_| {
         DraftStreamError::Message("AI response stream contained invalid UTF-8.".to_owned())
     })?;
+    let mut finish_reason = None;
     for line in text.lines() {
-        if handle_chat_completions_sse_line(line, on_chunk)? {
+        if handle_chat_completions_sse_line(line, &mut finish_reason, on_chunk)? {
             break;
         }
     }
-    Ok(())
+    Ok(finish_reason)
 }
 
 fn handle_chat_completions_sse_line<F>(
     line: &str,
+    finish_reason: &mut Option<String>,
     on_chunk: &mut F,
 ) -> Result<bool, DraftStreamError>
 where
@@ -813,14 +1025,15 @@ where
     if let Some(err_msg) = extract_error_value_message(parsed.get("error")) {
         return Err(DraftStreamError::Message(err_msg));
     }
-    if let Some(delta) = parsed
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c0| c0.get("delta"))
-    {
-        let piece = extract_delta_text(delta);
-        if !piece.is_empty() {
-            on_chunk(&piece);
+    if let Some(choice0) = parsed.get("choices").and_then(|c| c.get(0)) {
+        if let Some(reason) = choice0.get("finish_reason").and_then(Value::as_str) {
+            *finish_reason = Some(reason.to_owned());
+        }
+        if let Some(delta) = choice0.get("delta") {
+            let piece = extract_delta_text(delta);
+            if !piece.is_empty() {
+                on_chunk(&piece);
+            }
         }
     }
     Ok(false)
@@ -830,6 +1043,9 @@ async fn stream_chatgpt_responses_sse<F>(
     resp: &mut reqwest::Response,
     cancelled: &AtomicBool,
     http_status: u16,
+    max_stream_bytes: usize,
+    chunk_timeout: Duration,
+    stream_timeout_msg: &str,
     on_chunk: &mut F,
 ) -> Result<(), DraftStreamError>
 where
@@ -841,6 +1057,9 @@ where
     stream_sse_lines(
         resp,
         cancelled,
+        max_stream_bytes,
+        chunk_timeout,
+        stream_timeout_msg,
         "ChatGPT returned invalid UTF-8 in stream.",
         |line| {
             if line.is_empty() {
@@ -960,7 +1179,9 @@ fn extract_message_content(content: Option<&Value>) -> String {
     String::new()
 }
 
-fn extract_json_completion_response(bytes: &[u8]) -> Result<String, DraftStreamError> {
+fn extract_json_completion_response(
+    bytes: &[u8],
+) -> Result<(String, Option<String>), DraftStreamError> {
     let payload: Value = serde_json::from_slice(bytes).map_err(|_| {
         DraftStreamError::Message("AI returned an invalid JSON response.".to_owned())
     })?;
@@ -968,20 +1189,57 @@ fn extract_json_completion_response(bytes: &[u8]) -> Result<String, DraftStreamE
         return Err(DraftStreamError::Message(err_msg));
     }
     let choice0 = payload.get("choices").and_then(|c| c.get(0));
+    let finish_reason = choice0
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let message_content = choice0
         .and_then(|c| c.get("message"))
         .map(|m| extract_message_content(m.get("content")))
         .unwrap_or_default();
     if !message_content.is_empty() {
-        return Ok(message_content);
+        return Ok((message_content, finish_reason));
     }
     if let Some(output_text) = payload.get("output_text").and_then(Value::as_str) {
-        return Ok(output_text.to_owned());
+        return Ok((output_text.to_owned(), finish_reason));
     }
     if let Some(text) = choice0.and_then(|c| c.get("text")).and_then(Value::as_str) {
-        return Ok(text.to_owned());
+        return Ok((text.to_owned(), finish_reason));
     }
-    Ok(String::new())
+    Ok((String::new(), finish_reason))
+}
+
+pub(crate) fn extract_json_value(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(val);
+    }
+    if let Some(stripped) = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```JSON"))
+        .or_else(|| trimmed.strip_prefix("```"))
+    {
+        if let Some((inner, _)) = stripped.rsplit_once("```") {
+            if let Ok(val) = serde_json::from_str::<Value>(inner.trim()) {
+                return Ok(val);
+            }
+        }
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if start < end {
+            if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+                return Ok(val);
+            }
+        }
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('['), trimmed.rfind(']')) {
+        if start < end {
+            if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+                return Ok(val);
+            }
+        }
+    }
+    Err("The model did not return valid JSON.".to_owned())
 }
 
 fn extract_error_value_message(err_val: Option<&Value>) -> Option<String> {
@@ -1106,7 +1364,7 @@ fn classify_reqwest_failure(err: &reqwest::Error) -> String {
     "AI request failed. Check your connection and try again.".to_owned()
 }
 
-fn sanitize_error_message(message: &str, secret: Option<&str>) -> String {
+pub(crate) fn sanitize_error_message(message: &str, secret: Option<&str>) -> String {
     let mut cleaned = message.replace(['\r', '\n', '\t'], " ");
     if let Some(secret) = secret.filter(|s| !s.is_empty()) {
         cleaned = cleaned.replace(secret, "[redacted]");
@@ -1134,11 +1392,20 @@ fn sanitize_error_message(message: &str, secret: Option<&str>) -> String {
     }
 }
 
-fn resolve_draft_backend<E: PlatformEffects>(
+fn resolve_ai_dir<E: PlatformEffects>(core: &LiveCore<E>) -> PathBuf {
+    #[cfg(not(test))]
+    if let Some(dir) = std::env::var_os("MORROW_AI_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    core.directory.clone()
+}
+
+pub(crate) fn resolve_draft_backend<E: PlatformEffects>(
     core: &LiveCore<E>,
     env: &EnvOverrides,
 ) -> Result<DraftBackend, String> {
-    let ai_json = read_ai_json_nofollow(&core.directory.join("ai.json"))?;
+    let ai_dir = resolve_ai_dir(core);
+    let ai_json = read_ai_json_nofollow(&ai_dir.join("ai.json"))?;
     let auth_mode = if ai_json.get("authMode").and_then(Value::as_str) == Some("chatgpt") {
         "chatgpt"
     } else {

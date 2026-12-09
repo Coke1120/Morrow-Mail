@@ -8,11 +8,7 @@ use jiff::Timestamp;
 use morrow_attachment_store::body_progress::{Account as BodyAccount, SnapshotInput};
 use morrow_calendar_dates::dates::local_timezone;
 
-use morrow_compose_assist::{
-    summary_input,
-    translate::{language, plan_translate, validate_selection, Node},
-    validate_summary, Mail, Summary,
-};
+use morrow_compose_assist::translate::language;
 use morrow_ipc_dispatcher::{
     domain, normalize_error,
     session::WindowKey,
@@ -27,12 +23,13 @@ use serde_json::{json, Value};
 use crate::{mail_list_table, private_checklist, settings};
 
 use super::{
+    ai_summary_translate,
     async_ipc::ActiveSpokeGuard,
     db, fts_sync,
     local_archive_read::{self, LOCAL_ACCOUNT_ID},
     now_epoch_ms, resolve_local_link_for_dir, ClipboardOutput, LiveCore, MailNotificationRequest,
     NotificationDelivery, NotificationStatusState, NotificationTarget, PlatformEffects, QueryLane,
-    SummaryPlan, CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
+    CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
 };
 
 pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
@@ -352,9 +349,15 @@ pub fn reply_with_key<E: PlatformEffects>(
     body: &Value,
 ) -> Value {
     core.with_session(|session| session.ensure_window(window_key));
-    if let Some(control_reply) =
+    if let Some(mut control_reply) =
         core.with_session(|session| session.handle_subscription_control(window_key, body))
     {
+        ai_summary_translate::maybe_attach_translate_replay_events(
+            core,
+            window_key,
+            body,
+            &mut control_reply,
+        );
         return control_reply;
     }
     let window = window_key.window();
@@ -364,9 +367,9 @@ pub fn reply_with_key<E: PlatformEffects>(
     let payload = body.get("payload").unwrap_or(&Value::Null);
     let mut reply = match window {
         Window::Main => reply_main(core, channel, payload),
-        Window::Reader => reply_reader(core, channel, payload),
+        Window::Reader => reply_reader(core, window_key, channel, payload),
         Window::Compose => reply_compose(core, window_key, channel, payload),
-        Window::Translate => reply_translate_boot(core, channel),
+        Window::Translate => reply_translate_boot(core, window_key, channel, payload),
         Window::AiSetup => reply_ai_setup(core, channel, payload),
         Window::ReceiptPdf => core.reply_receipt_pdf(channel),
     };
@@ -400,9 +403,17 @@ pub fn reply_with_key<E: PlatformEffects>(
     reply
 }
 
-fn reply_translate_boot<E: PlatformEffects>(core: &LiveCore<E>, channel: &str) -> Value {
+fn reply_translate_boot<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    channel: &str,
+    payload: &Value,
+) -> Value {
     if matches!(channel, "config:getTheme" | "morrow:configGetAccent") {
         return reply_setting_get(core, channel);
+    }
+    if channel == "mail:translateCancel" {
+        return ai_summary_translate::handle_translate_cancel(core, window_key, payload);
     }
     json!({ "error": "Unsupported channel" })
 }
@@ -446,7 +457,10 @@ fn reply_compose<E: PlatformEffects>(
             );
             core.wrap_result(res)
         }
-        "compose:translateSelection" => handle_compose_translate_selection(core, payload),
+        "emailBrain:getComposeSettings" => handle_get_compose_settings(core),
+        "compose:translateSelection" => {
+            ai_summary_translate::handle_compose_translate_selection(core, window_key, payload)
+        }
         "mail:listFromCache" => {
             if payload.get("strictLocal").and_then(Value::as_bool) != Some(true)
                 || payload
@@ -477,7 +491,12 @@ fn matches_reader_email(seed: &Value, payload: &Value, id_key: &str) -> bool {
         && payload.get(id_key).is_some_and(|v| v == &seed["messageId"])
 }
 
-fn reply_reader<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
+fn reply_reader<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    channel: &str,
+    payload: &Value,
+) -> Value {
     let Some(seed) = core.with_state(|state| state.reader_seed.clone()) else {
         return json!({ "error": "Reader is closed" });
     };
@@ -536,17 +555,23 @@ fn reply_reader<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: 
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            handle_prepare_summary(core, payload, true)
+            ai_summary_translate::handle_prepare_summary(core, window_key, payload, true)
         }
         "mail:summarizeEmail" => {
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            handle_summarize_email(core, payload, true)
+            ai_summary_translate::handle_summarize_email(core, window_key, payload, true)
         }
-        "mail:cancelSummary" => handle_cancel_summary(core, payload, true),
-        "mail:translateStart" => handle_translate_start(core, payload, true),
-        "mail:translateCancel" => handle_translate_cancel(core, payload, true),
+        "mail:cancelSummary" => {
+            ai_summary_translate::handle_cancel_summary(core, window_key, payload, true)
+        }
+        "mail:translateStart" => {
+            ai_summary_translate::handle_translate_start(core, window_key, payload, true)
+        }
+        "mail:translateCancel" => {
+            ai_summary_translate::handle_translate_cancel(core, window_key, payload)
+        }
         "reader:copyLocalMessageLink" => {
             if payload.get("link").is_some() || !matches_reader_email(&seed, payload, "messageId") {
                 return json!({ "error": "Unknown message" });
@@ -570,6 +595,17 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
         core.with_state(|state| state.live_reads += 1);
         let arranged = core.with_effects(|effects| effects.arrange_reader_pair());
         return json!({ "value": arranged });
+    }
+    if channel == "emailBrain:getComposeSettings" {
+        return handle_get_compose_settings(core);
+    }
+    if channel == "emailBrain:saveComposeSettings" {
+        if let Err(err) =
+            core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false))
+        {
+            return json!({ "error": err.to_string() });
+        }
+        return handle_save_compose_settings(core, payload);
     }
     if let Some(key) = domain::setting_get_key(channel) {
         return reply_setting_key(core, key);
@@ -874,11 +910,24 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                 db::handle_bot_get_access_with_db(cached_opt.map(|c| &c.conn))
             })
         }),
-        "mail:prepareSummary" => handle_prepare_summary(core, payload, false),
-        "mail:summarizeEmail" => handle_summarize_email(core, payload, false),
-        "mail:cancelSummary" => handle_cancel_summary(core, payload, false),
-        "mail:translateStart" => handle_translate_start(core, payload, false),
-        "mail:translateCancel" => handle_translate_cancel(core, payload, false),
+        "compose:translateSelection" => {
+            ai_summary_translate::handle_compose_translate_selection(core, WindowKey::Main, payload)
+        }
+        "mail:prepareSummary" => {
+            ai_summary_translate::handle_prepare_summary(core, WindowKey::Main, payload, false)
+        }
+        "mail:summarizeEmail" => {
+            ai_summary_translate::handle_summarize_email(core, WindowKey::Main, payload, false)
+        }
+        "mail:cancelSummary" => {
+            ai_summary_translate::handle_cancel_summary(core, WindowKey::Main, payload, false)
+        }
+        "mail:translateStart" => {
+            ai_summary_translate::handle_translate_start(core, WindowKey::Main, payload, false)
+        }
+        "mail:translateCancel" => {
+            ai_summary_translate::handle_translate_cancel(core, WindowKey::Main, payload)
+        }
         "aiDraftWrite:start" => handle_draft_write_start(core, WindowKey::Main, payload),
         "aiDraftWrite:cancel" => handle_draft_write_cancel(core, WindowKey::Main, payload),
         "reader:copyLocalMessageLink" => handle_copy_local_link(core, payload),
@@ -2625,284 +2674,43 @@ fn handle_draft_write_cancel<E: PlatformEffects>(
     super::ai_draft_write::handle_cancel(core, window_key, payload)
 }
 
-fn handle_compose_translate_selection<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    payload: &Value,
-) -> Value {
+fn normalize_brain_compose(value: &Value) -> Value {
+    morrow_compose_reply::identity::normalize_settings(value)
+        .unwrap_or_else(|_| json!({ "ccByDomain": {}, "bccByDomain": {}, "accounts": {} }))
+}
+
+fn handle_get_compose_settings<E: PlatformEffects>(core: &LiveCore<E>) -> Value {
+    match core.read_settings_store() {
+        Ok(store) => {
+            core.with_state(|state| state.live_reads += 1);
+            let data = normalize_brain_compose(&store["brainCompose"]);
+            json!({ "value": { "success": true, "data": data } })
+        }
+        Err(err) => json!({ "value": super::error_envelope("settings", &err.to_string()) }),
+    }
+}
+
+fn handle_save_compose_settings<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+    let validated = match morrow_compose_reply::identity::normalize_settings(payload) {
+        Ok(val) => val,
+        Err(msg) => {
+            return json!({ "value": super::error_envelope("compose-settings", &msg) });
+        }
+    };
+    let mut store = match core.read_settings_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return json!({ "value": super::error_envelope("settings", &err.to_string()) });
+        }
+    };
+    store["brainCompose"] = validated;
+    let normalized = settings::recover(Some(&store.to_string()));
+    if let Err(err) = core.write_json_atomic(SETTINGS_FILE, &normalized) {
+        return json!({ "value": super::error_envelope("settings", &err.to_string()) });
+    }
     core.with_state(|state| state.live_reads += 1);
-    let action = payload["action"].as_str().unwrap_or_default();
-    if action != "prepare" {
-        return json!({
-            "value": {
-                "ok": false,
-                "message": "The reviewed selection or saved AI connection changed. Close this review and start again."
-            }
-        });
-    }
-    let text = payload["text"]
-        .as_str()
-        .map(|s| s.encode_utf16().collect::<Vec<u16>>());
-    match validate_selection(
-        text.as_deref(),
-        payload["source"].as_str(),
-        payload["target"].as_str(),
-    ) {
-        Ok(sel) => json!({
-            "value": {
-                "ok": false,
-                "message": "Set up a saved AI connection first.",
-                "validatedTarget": sel.target.code(),
-            }
-        }),
-        Err(message) => json!({
-            "value": {
-                "ok": false,
-                "message": message,
-            }
-        }),
-    }
-}
-
-fn handle_translate_start<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    payload: &Value,
-    from_reader: bool,
-) -> Value {
-    core.with_state(|state| state.live_reads += 1);
-    let Some(req_id) = payload["reqId"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-    else {
-        return json!({ "value": super::error_envelope("translate-invalid", "Missing reqId") });
-    };
-    if let Err(msg) = language(payload["targetLanguage"].as_str(), false) {
-        return json!({ "value": super::error_envelope("translate-language", msg) });
-    }
-    let raw_nodes = payload["nodes"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let nodes: Vec<Node<'_>> = raw_nodes
-        .iter()
-        .filter_map(|item| {
-            let id = item["node_id"].as_str()?;
-            let text = item["text"].as_str().unwrap_or_default();
-            (!id.is_empty() && !text.is_empty()).then_some(Node { node_id: id, text })
-        })
-        .collect();
-    if nodes.is_empty() {
-        return json!({
-            "value": { "success": true, "data": { "reqId": req_id, "batches": 0, "pieces": 0 } },
-            "mailTranslateEvent": { "reqId": req_id, "type": "done" }
-        });
-    }
-    let batches = plan_translate(&nodes);
-    let pieces: usize = batches.iter().map(Vec::len).sum();
-    core.with_state(|state| {
-        state
-            .active_translations
-            .insert((from_reader, req_id.to_owned()), pieces);
-    });
-    json!({
-        "value": {
-            "success": true,
-            "data": { "reqId": req_id, "batches": batches.len(), "pieces": pieces }
-        },
-        "mailTranslateEvent": {
-            "reqId": req_id,
-            "type": "progress",
-            "percent": 0,
-            "current": 0,
-            "total": pieces,
-        }
-    })
-}
-
-fn handle_translate_cancel<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    payload: &Value,
-    from_reader: bool,
-) -> Value {
-    core.with_state(|state| state.live_reads += 1);
-    let req_id = payload["reqId"].as_str().unwrap_or_default();
-    let cancelled = !req_id.is_empty()
-        && core.with_state(|state| {
-            state
-                .active_translations
-                .remove(&(from_reader, req_id.to_owned()))
-                .is_some()
-        });
-    let mut reply = json!({ "value": { "success": true, "data": true, "cancelled": cancelled } });
-    if cancelled {
-        reply["mailTranslateEvent"] = json!({
-            "reqId": req_id,
-            "type": "error",
-            "message": "Translation cancelled.",
-        });
-    }
-    reply
-}
-
-fn handle_prepare_summary<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    payload: &Value,
-    from_reader: bool,
-) -> Value {
-    core.with_state(|state| state.live_reads += 1);
-    let req_id = payload["reqId"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128);
-    let account_id = payload["accountId"].as_str().filter(|s| !s.is_empty());
-    let email_id = payload["emailId"].as_str().filter(|s| !s.is_empty());
-    let body_epoch = payload["bodyEpoch"].as_i64().filter(|&e| e >= 0);
-    let (Some(req_id), Some(account_id), Some(email_id), Some(body_epoch)) =
-        (req_id, account_id, email_id, body_epoch)
-    else {
-        return json!({ "value": super::error_envelope("summary-invalid", "Reopen the message before choosing Summary.") });
-    };
-    let email = match core.with_mail_db(|cached| {
-        db::read_full_email(&cached.conn, Some(account_id), email_id)?.ok_or_else(|| {
-            super::error_envelope("email-gone", "That message is no longer in this mailbox.")
-        })
-    }) {
-        Ok(email) => email,
-        Err(envelope) => return json!({ "value": envelope }),
-    };
-    let mail = Mail {
-        from: email["from"].as_str(),
-        subject: email["subject"].as_str(),
-        date: email["date"].as_str(),
-        text_body: email["textBody"].as_str(),
-        plain_html_body: email["htmlBody"].as_str(),
-        body_complete: Some(email["bodyComplete"] == true),
-        body_warning: email["bodyWarning"].as_str().filter(|s| !s.is_empty()),
-    };
-    let input = match summary_input(&mail) {
-        Ok(input) => input,
-        Err(code) => {
-            let message = match code {
-                "summary-no-content" => {
-                    "No readable message body is downloaded. Use Retry download, then choose Summary again."
-                }
-                _ => "The message headers exceed this summary's request limit. Nothing was sent.",
-            };
-            return json!({ "value": super::error_envelope(code, message) });
-        }
-    };
-    let _sample_messages = input.excerpt_request();
-    let _ = validate_summary(
-        Summary {
-            main_point: "Summary input prepared.".into(),
-            bullets: vec![],
-        },
-        true,
-    );
-
-    let plan_id = core.with_state(|state| {
-        state.next_plan_id += 1;
-        format!("plan-{}", state.next_plan_id)
-    });
-    let full_available = input.full_reason.is_empty();
-    let full_calls = if full_available {
-        input.parts.len().saturating_mul(2).saturating_sub(1)
-    } else {
-        0
-    };
-    let omitted = input
-        .total_characters
-        .saturating_sub(input.excerpt_characters);
-    let reply = json!({
-        "value": {
-            "success": true,
-            "data": {
-                "reqId": req_id,
-                "accountId": account_id,
-                "emailId": email_id,
-                "bodyEpoch": body_epoch,
-                "planId": plan_id,
-                "needsReview": input.needs_review,
-                "characters": input.total_characters,
-                "warnings": input.warnings,
-                "full": {
-                    "available": full_available,
-                    "calls": full_calls,
-                    "reason": input.full_reason,
-                },
-                "excerpt": {
-                    "characters": input.excerpt_characters,
-                    "omitted": omitted,
-                }
-            }
-        }
-    });
-    core.with_state(|state| {
-        state.summary_plans.insert(
-            plan_id,
-            SummaryPlan {
-                req_id: req_id.to_owned(),
-                from_reader,
-                account_id: account_id.to_owned(),
-                email_id: email_id.to_owned(),
-                body_epoch,
-                full_available,
-                full_reason: input.full_reason.to_owned(),
-                needs_review: input.needs_review,
-            },
-        );
-    });
-    reply
-}
-
-fn handle_summarize_email<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    payload: &Value,
-    from_reader: bool,
-) -> Value {
-    core.with_state(|state| {
-        state.live_reads += 1;
-        let plan_id = payload["planId"].as_str().unwrap_or_default();
-        let req_id = payload["reqId"].as_str().unwrap_or_default();
-        let account_id = payload["accountId"].as_str().unwrap_or_default();
-        let email_id = payload["emailId"].as_str().unwrap_or_default();
-        let body_epoch = payload["bodyEpoch"].as_i64();
-        let Some(plan) = state.summary_plans.get(plan_id) else {
-            return json!({ "value": super::error_envelope("summary-review-expired", "This summary review has expired or changed. Choose Summary again.") });
-        };
-        if plan.from_reader != from_reader
-            || plan.req_id != req_id
-            || plan.account_id != account_id
-            || plan.email_id != email_id
-            || Some(plan.body_epoch) != body_epoch
-        {
-            return json!({ "value": super::error_envelope("summary-review-expired", "This summary review has expired or changed. Choose Summary again.") });
-        }
-        let scope = payload["scope"].as_str().unwrap_or_default();
-        let accepted = payload["accepted"] == true;
-        if !matches!(scope, "full" | "excerpt")
-            || ((plan.needs_review || scope == "excerpt") && !accepted)
-        {
-            return json!({ "value": super::error_envelope("summary-review-required", "Review the downloaded text coverage before starting this summary.") });
-        }
-        if scope == "full" && !plan.full_available {
-            return json!({ "value": super::error_envelope("summary-budget", &format!("{} Nothing was sent. Choose an excerpt instead.", plan.full_reason)) });
-        }
-        json!({ "value": super::error_envelope("ai-unconfigured", "Set up a saved AI connection first.") })
-    })
-}
-
-fn handle_cancel_summary<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    payload: &Value,
-    from_reader: bool,
-) -> Value {
-    core.with_state(|state| {
-        state.live_reads += 1;
-        let req_id = payload["reqId"].as_str().unwrap_or_default();
-        state
-            .summary_plans
-            .retain(|_, plan| plan.from_reader != from_reader || plan.req_id != req_id);
-    });
-    json!({ "value": { "success": true, "data": true } })
+    let data = normalize_brain_compose(&normalized["brainCompose"]);
+    json!({ "value": { "success": true, "data": data } })
 }
 
 fn handle_copy_local_link<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
@@ -3202,7 +3010,7 @@ fn updater_is_changelog_semver(text: &str) -> bool {
     )
 }
 
-fn new_uuid_v4() -> String {
+pub(crate) fn new_uuid_v4() -> String {
     let h = morrow_mail_engine::storage::random_hex(16);
     let variant_nibble = match h.as_bytes().get(16).copied() {
         Some(c) if c.is_ascii_hexdigit() => {
