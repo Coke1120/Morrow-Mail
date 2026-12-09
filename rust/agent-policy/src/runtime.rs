@@ -379,13 +379,31 @@ pub(crate) fn load_config_record(
     host: &dyn SpokeHost,
     profile_dir: &Path,
 ) -> Result<config::Config, String> {
+    let env_key = std::env::var("MORROW_AI_API_KEY").ok();
+    load_config_record_with_env(host, profile_dir, env_key.as_deref())
+}
+
+pub(crate) fn load_config_record_with_env(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    env_api_key: Option<&str>,
+) -> Result<config::Config, String> {
     let mut file = read_json_or_empty(&profile_dir.join("ai.json"));
-    // Prefer SecretStore for the API key; only fall back to legacy ai.json when absent.
+    // Prefer SecretStore for the API key; only fall back to legacy ai.json and then MORROW_AI_API_KEY when absent.
     let secret_key = read_api_key_secret(host)?;
     if !secret_key.is_empty() {
         file["apiKey"] = Value::String(secret_key);
     }
-    Ok(config::load(&file, &json!({})))
+    let has_saved_key = !file["apiKey"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty();
+    let env = match (!has_saved_key).then_some(env_api_key).flatten() {
+        Some(key) if !key.trim().is_empty() => json!({ "MORROW_AI_API_KEY": key }),
+        _ => json!({}),
+    };
+    Ok(config::load(&file, &env))
 }
 
 pub(crate) fn public_config_json(cfg: &config::Config) -> Value {

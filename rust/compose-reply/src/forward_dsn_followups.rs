@@ -839,16 +839,19 @@ fn handle_account_followup_action(
             .unwrap_or("");
         let target_row = get_message(conn, target_id)
             .filter(|m| m.account_id == account.id && m.body_complete == 1);
-        if cleared_at < now - RECEIPT_AGE_MS
-            || Some(cleared_at) != expected_cleared
-            || target_row.is_none()
-        {
+        let Some(target_row) = target_row
+            .filter(|_| cleared_at >= now - RECEIPT_AGE_MS && Some(cleared_at) == expected_cleared)
+        else {
             return fail(
                 "sent_followup",
                 "The exact reply is unavailable in this mailbox cache.",
             );
-        }
-        return ok(json!({ "accountId": account.id, "emailId": target_id }));
+        };
+        return ok(json!({
+            "accountId": account.id,
+            "emailId": target_id,
+            "email": followup_open_email(&target_row),
+        }));
     }
 
     if action == "inspect" {
@@ -932,6 +935,7 @@ fn handle_account_followup_action(
                 "accountId": account.id,
                 "emailId": row.id,
                 "folderId": row.folder_path,
+                "email": followup_open_email(&row),
             }))
         }
         "dismiss" => {
@@ -1015,6 +1019,24 @@ fn single_recipient(row: &MessageRow) -> Option<String> {
     }
 }
 
+fn followup_open_email(row: &MessageRow) -> Value {
+    json!({
+        "id": row.id,
+        "accountId": row.account_id,
+        "folderId": row.folder_path,
+        "subject": row.subject,
+        "from": row.from_addr,
+        "fromAddress": row.from_address,
+        "fromDisplayName": row.from_display_name,
+        "to": crate::storage::json_string_array(&row.to_json),
+        "cc": crate::storage::json_string_array(&row.cc_json),
+        "date": row.date_iso,
+        "textBody": row.text_body,
+        "htmlBody": row.html_body,
+        "bodyComplete": true,
+    })
+}
+
 fn handle_personal_followup(
     conn: &Connection,
     account: &AccountRow,
@@ -1066,17 +1088,21 @@ fn handle_personal_followup(
     }
     match action {
         "openPersonal" => {
-            if saved.is_none()
-                || row.as_ref().is_none_or(|m| {
-                    m.body_complete != 1 || m.body_warning.as_deref().is_some_and(|w| !w.is_empty())
-                })
-            {
+            let Some(target_row) = row.as_ref().filter(|m| {
+                saved.is_some()
+                    && m.body_complete == 1
+                    && m.body_warning.as_deref().is_none_or(|w| !w.is_empty())
+            }) else {
                 return fail(
                     "sent_followup",
                     "The complete original is unavailable in this mailbox cache.",
                 );
-            }
-            ok(json!({ "accountId": account.id, "emailId": email_id }))
+            };
+            ok(json!({
+                "accountId": account.id,
+                "emailId": email_id,
+                "email": followup_open_email(target_row),
+            }))
         }
         "completePersonal" => {
             if saved.is_none() {

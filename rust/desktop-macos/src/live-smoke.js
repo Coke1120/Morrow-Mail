@@ -361,14 +361,14 @@ await wait(async () => {
   return st?.readersClosed === 3 && st?.lastReaderKeepUnread === true && st?.childWindowCount === 0;
 }, "openURLs native Reader with keepUnread=true did not complete", 320);
 
-// Replace an open Reader window in-place via consecutive openURLs (Z2-04: no leaked child window or broken IPC)
+// Replace an open Reader window in-place via consecutive openURLs without child-window pinning
 const replacedOpen = await morrow.invoke("live:smokeWindowAction", {
   action: "simulateOpenUrls",
   urls: [sealedUri, sealedUri],
 });
 assert(
-  replacedOpen?.readerOpen === true && replacedOpen?.childWindowCount === 1,
-  "Consecutive openURLs leaked extra Reader child windows: " + JSON.stringify(replacedOpen),
+  replacedOpen?.readerOpen === true && replacedOpen?.childWindowCount === 0,
+  "Consecutive openURLs attached unexpected child window to main: " + JSON.stringify(replacedOpen),
 );
 await wait(async () => {
   const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
@@ -377,8 +377,14 @@ await wait(async () => {
 
 // W1-B: WKUIDelegate (window.confirm, runOpenPanelWithParameters + <input type="file"> cancel guard,
 // createWebViewWithConfiguration / external link policy, secondary window.close on Reader & Translate)
+await morrow.invoke("live:smokeWindowAction", { action: "queueConfirm", result: false });
+const unsubRes = await morrow.invoke("mail:unsubscribe", { accountId: "syn-live", emailId: "msg-1" });
+assert(
+  unsubRes?.success === true && unsubRes.data?.status === "unavailable",
+  "mail:unsubscribe confirm-queue interception did not return structured result: " + JSON.stringify(unsubRes),
+);
 await morrow.invoke("live:smokeWindowAction", { action: "queueConfirm", result: true });
-assert(window.confirm("Confirm W1-B action?") === true, "window.confirm did not return queued true");
+assert(window.confirm("Confirm W1-B action?") === true, "window.confirm did not consume queued true after unsubscribe popped its entry");
 assert((await morrow.invoke("live:smokeWindowAction", { action: "lastConfirmMessage" })) === "Confirm W1-B action?",
   "window.confirm did not forward prompt message");
 await morrow.invoke("live:smokeWindowAction", { action: "queueConfirm", result: false });
