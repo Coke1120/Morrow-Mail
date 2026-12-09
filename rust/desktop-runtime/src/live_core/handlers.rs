@@ -1678,8 +1678,16 @@ fn settle_pending_action_ids<E: PlatformEffects>(
 
     for (account_id, acts) in claimed_by_account {
         let remote_reqs: Vec<_> = acts.iter().map(to_remote_mail_action).collect();
-        let published = publish_remote_mail_actions(host, &account_id, &remote_reqs);
-        for (act, (_, out)) in acts.into_iter().zip(published) {
+        let mut published_by_id: HashMap<String, RemoteActionOutcome> =
+            publish_remote_mail_actions(host, &account_id, &remote_reqs)
+                .into_iter()
+                .collect();
+        for act in acts {
+            let Some(out) = published_by_id.remove(&act.action_id) else {
+                let _ = release_claimed_action(&profile_dir, &act.action_id);
+                deferred_ids.push(act.action_id);
+                continue;
+            };
             match out {
                 RemoteActionOutcome::Deferred { .. } => {
                     let _ = release_claimed_action(&profile_dir, &act.action_id);
@@ -6002,6 +6010,179 @@ mod transfer_to_local_tests {
         http_stop.store(true, Ordering::SeqCst);
         imap_srv.join().unwrap();
         http_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w3_s1_settle_pending_action_ids_matches_outcomes_by_action_id_in_mixed_batch() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                morrow_mail_engine::transport::set_online(true);
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            }
+        }
+        let _env = EnvReset;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-w3s1-mixed-batch-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'gen-mixed', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT, uid_validity INTEGER NOT NULL DEFAULT 1, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, uid_cursor INTEGER DEFAULT 0, synced_at INTEGER DEFAULT 0);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, replied INTEGER, forwarded INTEGER, is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0, from_display_name TEXT, from_address TEXT, gmail_id TEXT, has_body INTEGER);
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             INSERT INTO accounts VALUES
+               ('im-mix','im@example.test','im@example.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1700000000,'IM',NULL,'password','imap',1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, unread, total) VALUES
+               ('im-mix','INBOX','Inbox','inbox','',1,1,1),
+               ('im-mix','INBOX' || char(13) || 'Bad','Bad','','',1,1,1);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, unread, starred, is_draft) VALUES
+               ('m-valid','im-mix','INBOX',101,1,'t-v','Valid','2026-12-09T00:00:00Z',100,1,0,0),
+               ('m-invalid','im-mix','INBOX' || char(13) || 'Bad',102,1,'t-i','Invalid','2026-12-09T00:00:00Z',101,1,0,0);",
+        )
+        .unwrap();
+        drop(db);
+
+        let imap_stop = Arc::new(AtomicBool::new(false));
+        let imap_stop_srv = Arc::clone(&imap_stop);
+        let imap_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        imap_listener.set_nonblocking(true).unwrap();
+        let imap_srv = std::thread::spawn(move || {
+            while !imap_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] ready\r\n");
+                let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let tr = line.trim().to_owned();
+                    let mut parts = tr.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("A001");
+                    let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if upper.starts_with("LOGIN") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT") {
+                        let _ = s.write_all(
+                            format!("* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID STORE") {
+                        let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "imapPort": imap_port, "nowMs": 100_000 }).to_string(),
+        );
+
+        let mut effects = TestEffects::new();
+        effects.write_secret("im-mix", "pw-mix").unwrap();
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:setOnline", "payload": { "online": false } }),
+        );
+        let r_valid = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-valid", "isRead": true } }),
+        );
+        assert_eq!(r_valid["value"]["success"], true);
+        let valid_id = r_valid["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let r_invalid = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-invalid", "isRead": true } }),
+        );
+        assert_eq!(r_invalid["value"]["success"], true);
+        let invalid_id = r_invalid["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+        );
+        let mut host = super::CoreSpokeHost::new(&core, Window::Main);
+        let (deferred, outcomes, _) =
+            super::settle_pending_action_ids(&mut host, &[valid_id.clone(), invalid_id.clone()]);
+        assert!(deferred.is_empty());
+        assert_eq!(outcomes.len(), 2);
+
+        let by_id: HashMap<&str, &Value> = outcomes
+            .iter()
+            .map(|o| (o["actionId"].as_str().unwrap(), o))
+            .collect();
+        assert_eq!(by_id[valid_id.as_str()]["status"], "completed");
+        assert_eq!(by_id[invalid_id.as_str()]["status"], "failed");
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let valid_unread: i64 = db
+            .query_row(
+                "SELECT unread FROM messages WHERE id = 'm-valid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let invalid_unread: i64 = db
+            .query_row(
+                "SELECT unread FROM messages WHERE id = 'm-invalid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(valid_unread, 0, "valid action must remain settled");
+        assert_eq!(invalid_unread, 1, "invalid action must roll back");
+
+        let valid_receipt: String = db
+            .query_row(
+                "SELECT receipt FROM mail_actions WHERE id = ?1",
+                [&valid_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let invalid_receipt: String = db
+            .query_row(
+                "SELECT receipt FROM mail_actions WHERE id = ?1",
+                [&invalid_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(valid_receipt, "completed");
+        assert_eq!(invalid_receipt, "failed");
+
+        imap_stop.store(true, Ordering::SeqCst);
+        imap_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

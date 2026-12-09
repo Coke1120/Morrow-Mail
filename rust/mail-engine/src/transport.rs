@@ -7933,6 +7933,7 @@ fn publish_imap_mail_actions(
                             }
                         };
                     if !select_ok || select_line.to_ascii_uppercase().contains("[READ-ONLY]") {
+                        selected_folder = None;
                         batch_outcomes.push((
                             action.action_id.clone(),
                             RemoteActionOutcome::Failed {
@@ -11335,6 +11336,154 @@ mod tests {
         http_stop.store(true, Ordering::SeqCst);
         imap_stop.store(true, Ordering::SeqCst);
         http_srv.join().unwrap();
+        imap_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imap_publish_clears_selected_folder_after_select_failure_or_read_only() {
+        use std::io::{BufRead as _, Write as _};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-imap-select-reset-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             INSERT INTO accounts VALUES ('im-sel','im@example.test','im@example.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1700000000,'IM',NULL,'password','imap',1);",
+        )
+        .unwrap();
+        drop(db);
+
+        let imap_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let imap_cmds_srv = Arc::clone(&imap_cmds);
+        let imap_stop = Arc::new(AtomicBool::new(false));
+        let imap_stop_srv = Arc::clone(&imap_stop);
+        let imap_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        imap_listener.set_nonblocking(true).unwrap();
+        let imap_srv = std::thread::spawn(move || {
+            while !imap_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] ready\r\n");
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut current_rw_inbox = false;
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let tr = line.trim().to_owned();
+                    imap_cmds_srv.lock().unwrap().push(tr.clone());
+                    let mut parts = tr.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("A001");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT \"INBOX\"") {
+                        current_rw_inbox = true;
+                        let _ = s.write_all(
+                            format!("* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.starts_with("SELECT \"MISSING\"") {
+                        current_rw_inbox = false;
+                        let _ =
+                            s.write_all(format!("{tag} NO [NONEXISTENT] missing\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT \"READONLY\"") {
+                        current_rw_inbox = false;
+                        let _ = s.write_all(
+                            format!("* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-ONLY] SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID STORE") {
+                        if current_rw_inbox {
+                            let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                        } else {
+                            let _ = s.write_all(
+                                format!("{tag} BAD no writable mailbox selected\r\n").as_bytes(),
+                            );
+                        }
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let cfg = json!({ "imapPort": imap_port, "nowMs": 100_000 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut secrets = HashMap::new();
+        secrets.insert("im-sel".to_owned(), "pw-sel".to_owned());
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        let mk = |id: &str, folder: &str, uid: i64| RemoteMailAction {
+            action_id: id.into(),
+            account_id: "im-sel".into(),
+            mail_transport: "imap".into(),
+            kind: "read".into(),
+            unread: Some(0),
+            starred: None,
+            permanent: false,
+            well: None,
+            dest_well: None,
+            src_folder: folder.into(),
+            dest_folder: String::new(),
+            uid,
+            uid_validity: 1,
+            gmail_id: String::new(),
+            src_label_id: String::new(),
+            dest_label_id: String::new(),
+            src_well: "inbox".into(),
+        };
+
+        let outs = publish_remote_mail_actions(
+            &mut host,
+            "im-sel",
+            &[
+                mk("a1", "INBOX", 10),
+                mk("a2", "Missing", 11),
+                mk("a3", "INBOX", 12),
+                mk("a4", "ReadOnly", 13),
+                mk("a5", "INBOX", 14),
+            ],
+        );
+        let by_id: HashMap<&str, &RemoteActionOutcome> =
+            outs.iter().map(|(id, out)| (id.as_str(), out)).collect();
+        assert!(matches!(by_id["a1"], RemoteActionOutcome::Completed { .. }));
+        assert!(matches!(by_id["a2"], RemoteActionOutcome::Failed { .. }));
+        assert!(matches!(by_id["a3"], RemoteActionOutcome::Completed { .. }));
+        assert!(matches!(by_id["a4"], RemoteActionOutcome::Failed { .. }));
+        assert!(matches!(by_id["a5"], RemoteActionOutcome::Completed { .. }));
+
+        let select_inbox_count = imap_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("SELECT \"INBOX\""))
+            .count();
+        assert_eq!(select_inbox_count, 3);
+
+        imap_stop.store(true, Ordering::SeqCst);
         imap_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
