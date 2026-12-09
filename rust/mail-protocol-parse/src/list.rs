@@ -355,12 +355,69 @@ fn list_metadata(source: &[u8], allow_loopback: bool) -> Option<Metadata> {
     })
 }
 
-pub(crate) fn parse_headers_with_loopback(source: &[u8], allow_loopback: bool) -> Metadata {
+pub fn parse_headers_with_loopback(source: &[u8], allow_loopback: bool) -> Metadata {
     list_metadata(source, allow_loopback).unwrap_or(Metadata {
         version: 1,
         urls: Vec::new(),
         one_click: false,
     })
+}
+
+/// Project safe list metadata into the redacted renderer banner descriptor
+/// (`kind` + hostname/recipient `destination`, never exposing full URL path/query).
+pub fn project_action(
+    urls: &[String],
+    one_click: bool,
+    allow_loopback: bool,
+) -> Option<(String, String)> {
+    let valid_urls: Vec<String> = urls
+        .iter()
+        .filter_map(|raw| safe_uri_inner(raw, allow_loopback))
+        .collect();
+    if valid_urls.is_empty() {
+        return None;
+    }
+    let is_web_uri = |u: &String| -> bool {
+        u.starts_with("https:")
+            || (allow_loopback
+                && Url::parse(u).ok().is_some_and(|p| {
+                    p.scheme() == "http"
+                        && matches!(p.host_str(), Some("127.0.0.1" | "::1" | "[::1]"))
+                        && p.port().is_some()
+                }))
+    };
+    let web_label = |u: &str| -> Option<String> {
+        let parsed = Url::parse(u).ok()?;
+        let host = parsed.host_str()?;
+        if allow_loopback && parsed.scheme() == "http" {
+            if let Some(port) = parsed.port() {
+                return Some(format!("{host}:{port}"));
+            }
+        }
+        Some(host.to_owned())
+    };
+    if one_click {
+        if let Some(label) = valid_urls
+            .iter()
+            .find(|u| is_web_uri(u))
+            .and_then(|u| web_label(u))
+        {
+            return Some(("oneclick".to_owned(), label));
+        }
+    }
+    if let Some(mailto_uri) = valid_urls.iter().find(|u| u.starts_with("mailto:")) {
+        let rest = mailto_uri.strip_prefix("mailto:").unwrap_or("");
+        let to_raw = rest.split('?').next().unwrap_or("");
+        let decoded = percent_decode_str(to_raw).decode_utf8().ok()?;
+        if !decoded.is_empty() {
+            return Some(("mailto".to_owned(), decoded.into_owned()));
+        }
+    }
+    valid_urls
+        .iter()
+        .find(|u| is_web_uri(u))
+        .and_then(|u| web_label(u))
+        .map(|label| ("web".to_owned(), label))
 }
 
 /// Extract display metadata from a complete raw header block.

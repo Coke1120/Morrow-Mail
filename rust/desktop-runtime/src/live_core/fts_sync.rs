@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use morrow_sqlite_fts::index_terms;
+use morrow_sqlite_fts::index_terms_with_cjk_substrings;
 use morrow_updater_policy::quiescence;
 use rusqlite::{params, Connection};
 use serde_json::Value;
@@ -547,7 +547,7 @@ fn upsert_one_message_fts(
         if content.is_empty() {
             continue;
         }
-        for term in index_terms(content) {
+        for term in index_terms_with_cjk_substrings(content) {
             ins.execute(params![term, message_id, field])?;
         }
     }

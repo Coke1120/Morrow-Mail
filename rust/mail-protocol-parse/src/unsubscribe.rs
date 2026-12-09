@@ -194,6 +194,65 @@ fn read_regular_nofollow_bounded(
     (buf.len() <= max_bytes).then_some(buf)
 }
 
+pub fn validate_source_record(
+    record: &SourceRecord,
+    account_id: &str,
+    email_id: &str,
+) -> Result<(), UnsubscribeError> {
+    if !valid_id(account_id) || !valid_id(email_id) {
+        return Err(UnsubscribeError::Unavailable(
+            "Select a message in its owning mailbox.",
+        ));
+    }
+    if record.account_id != account_id
+        || record.email_id != email_id
+        || record.identity.is_empty()
+        || record.identity.len() > 16384
+        || !safe_text(&record.account_email, 320)
+        || !safe_text(&record.sender, 1024)
+    {
+        return Err(UnsubscribeError::Unavailable(
+            "Select a message in its owning mailbox.",
+        ));
+    }
+    Ok(())
+}
+
+fn source_json_exists_nofollow_check(
+    profile_dir: &Path,
+    email_id: &str,
+) -> Result<bool, UnsubscribeError> {
+    if !valid_id(email_id) {
+        return Err(UnsubscribeError::Unavailable(
+            "Select a message in its owning mailbox.",
+        ));
+    }
+    let dir_path = profile_dir.join("unsubscribe-sources");
+    match fs::symlink_metadata(&dir_path) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                return Err(UnsubscribeError::Unavailable(
+                    "This message has no supported unsubscribe option.",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => {
+            return Err(UnsubscribeError::Unavailable(
+                "This message has no supported unsubscribe option.",
+            ));
+        }
+    }
+    let file_path = dir_path.join(format!("{email_id}.json"));
+    match fs::symlink_metadata(&file_path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(UnsubscribeError::Unavailable(
+            "This message has no supported unsubscribe option.",
+        )),
+    }
+}
+
 pub fn load_source(
     profile_dir: &Path,
     account_id: &str,
@@ -216,17 +275,7 @@ pub fn load_source(
             "This message has no supported unsubscribe option.",
         ));
     };
-    if record.account_id != account_id
-        || record.email_id != email_id
-        || record.identity.is_empty()
-        || record.identity.len() > 16384
-        || !safe_text(&record.account_email, 320)
-        || !safe_text(&record.sender, 1024)
-    {
-        return Err(UnsubscribeError::Unavailable(
-            "Select a message in its owning mailbox.",
-        ));
-    }
+    validate_source_record(&record, account_id, email_id)?;
     Ok(record)
 }
 
@@ -769,7 +818,46 @@ pub fn execute_unsubscribe(
     allow_loopback_url: bool,
     open_external: &mut dyn FnMut(&str) -> Result<(), String>,
 ) -> Result<Value, UnsubscribeError> {
-    let initial = load_source(profile_dir, account_id, email_id)?;
+    execute_unsubscribe_with_live(
+        profile_dir,
+        account_id,
+        email_id,
+        confirmed,
+        allow_loopback_url,
+        &mut |_, _| {
+            Err(UnsubscribeError::Unavailable(
+                "This message has no supported unsubscribe option.",
+            ))
+        },
+        &mut |_| None,
+        open_external,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_unsubscribe_with_live(
+    profile_dir: &Path,
+    account_id: &str,
+    email_id: &str,
+    confirmed: bool,
+    allow_loopback_url: bool,
+    load_fallback: &mut dyn FnMut(&str, &str) -> Result<SourceRecord, UnsubscribeError>,
+    fetch_raw_fallback: &mut dyn FnMut(&SourceRecord) -> Option<Vec<u8>>,
+    open_external: &mut dyn FnMut(&str) -> Result<(), String>,
+) -> Result<Value, UnsubscribeError> {
+    if !valid_id(account_id) || !valid_id(email_id) {
+        return Err(UnsubscribeError::Unavailable(
+            "Select a message in its owning mailbox.",
+        ));
+    }
+    let use_file = source_json_exists_nofollow_check(profile_dir, email_id)?;
+    let initial = if use_file {
+        load_source(profile_dir, account_id, email_id)?
+    } else {
+        let rec = load_fallback(account_id, email_id)?;
+        validate_source_record(&rec, account_id, email_id)?;
+        rec
+    };
     let initial_raw = resolve_raw_bytes(profile_dir, &initial);
     let parsed_meta = initial_raw
         .as_deref()
@@ -796,10 +884,19 @@ pub fn execute_unsubscribe(
     }
 
     let stamp = source_stamp(&initial);
-    let check_current = || {
-        load_source(profile_dir, account_id, email_id)
-            .ok()
-            .is_some_and(|latest| source_stamp(&latest) == stamp)
+    let load_fallback_cell = std::cell::RefCell::new(load_fallback);
+    let check_current = || -> bool {
+        let latest = if use_file {
+            load_source(profile_dir, account_id, email_id).ok()
+        } else {
+            let Ok(mut cb) = load_fallback_cell.try_borrow_mut() else {
+                return false;
+            };
+            (*cb)(account_id, email_id)
+                .ok()
+                .filter(|r| validate_source_record(r, account_id, email_id).is_ok())
+        };
+        latest.is_some_and(|row| source_stamp(&row) == stamp)
     };
 
     let now_secs = initial.now_epoch_secs.unwrap_or_else(|| {
@@ -811,18 +908,27 @@ pub fn execute_unsubscribe(
 
     let mut fallback_reason: Option<&'static str> = None;
     let has_https_one_click = meta.one_click
-        && meta.urls.iter().any(|u| {
-            u.starts_with("https:") || (allow_loopback_url && u.starts_with("http://127.0.0.1:"))
-        });
+        && meta
+            .urls
+            .iter()
+            .any(|u| u.starts_with("https:") || (allow_loopback_url && is_loopback_http(u)));
     if has_https_one_click {
-        let verified = initial_raw.as_deref().and_then(|raw| {
-            verify_one_click_bytes(
-                raw,
-                now_secs,
-                initial.dkim_verify_endpoint.as_deref(),
-                allow_loopback_url,
-            )
-        });
+        let fetched_raw = if initial_raw.is_some() {
+            None
+        } else {
+            fetch_raw_fallback(&initial)
+        };
+        let raw_opt = initial_raw.as_deref().or(fetched_raw.as_deref());
+        let verified = raw_opt
+            .and_then(|raw| {
+                verify_one_click_bytes(
+                    raw,
+                    now_secs,
+                    initial.dkim_verify_endpoint.as_deref(),
+                    allow_loopback_url,
+                )
+            })
+            .filter(|(verified_url, _)| meta.urls.iter().any(|u| u == verified_url));
         if !check_current() {
             return Ok(json!({ "status": "stale", "issued": false }));
         }
