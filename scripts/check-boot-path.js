@@ -118,6 +118,7 @@ const syntax = [
   "scripts/check-compose-recovery.js",
   "scripts/check-dialog-feedback.js",
   "scripts/check-search-scope.js",
+  "scripts/check-sync-and-reader-ux.js",
   "scripts/check-rules-context.js",
 ];
 for (const file of syntax) {
@@ -4674,6 +4675,7 @@ checkFetchedModelChooser()
   .then(() => require("./check-compose-recovery").run())
   .then(() => require("./check-dialog-feedback").run())
   .then(() => require("./check-search-scope").run())
+  .then(() => require("./check-sync-and-reader-ux").run())
   .then(() => require("./check-rules-context").run())
   .then(() => require("./check-ux-remainder").run())
   .catch((error) => {
