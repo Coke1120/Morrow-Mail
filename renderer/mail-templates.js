@@ -227,7 +227,7 @@
   function composeTemplateOwner() {
     const account = composeAccount();
     const meta = state.composeMeta;
-    if (!$("compose").open || !account || meta.kind !== "new" || state.draftId || state.botDraftReview
+    if (!$("compose").open || !account || meta.kind !== "new" || meta.ordinaryDraftResume || state.botDraftReview
         || state.composeInitializing || state.composeIdentityError || !state.composeIdentity
         || state.composePending || state.composeQueued || state.draftWrite?.pending) return "";
     return JSON.stringify([state.composeSession, account.id, account.bodyEpoch, meta.fromAddress]);
@@ -236,7 +236,7 @@
   function syncComposeButton() {
     const button = $("compose-template-open");
     if (!button) return;
-    button.hidden = state.composeMeta?.kind !== "new" || !!state.draftId || !!state.botDraftReview;
+    button.hidden = state.composeMeta?.kind !== "new" || !!state.composeMeta?.ordinaryDraftResume || !!state.botDraftReview;
     button.disabled = !composeTemplateOwner();
   }
 
@@ -301,6 +301,7 @@
     state.composeInputVersions.subject += 1;
     state.composeInputVersions.body += 1;
     syncComposePlainFromEditor();
+    if (typeof syncComposeWindowTitle === "function") syncComposeWindowTitle();
     closePicker();
   }
 
