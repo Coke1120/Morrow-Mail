@@ -1,0 +1,6 @@
+[
+  "spam-and-blocked-senders",
+  "Mark as Spam & Blocked Senders",
+  "Mail",
+  "Mark messages as spam or restore them with Not spam from the message menu or reader toolbar across Gmail API, Outlook, and IMAP mailboxes. Drafts, Sent, and Local Folders messages cannot be marked as spam. IMAP mailboxes without a Spam or Junk folder show a non-destructive notice and never delete or move mail to Trash automatically. In the main window, Mark as spam… includes an optional Block sender checkbox showing the normalized bare email address and whether the block saves as a Gmail server filter (moving to Trash), an Outlook server rule (moving to Junk Email), or a local IMAP on-sync rule (moving new Inbox mail to Junk or Trash and marking read while Morrow is open). Independent reader windows allow Mark as spam and Not spam for the opened message only and keep sender blocking in the main window. Blocking your own mailbox address or alias is prevented. Manage all blocked senders across accounts in Email Brain → Blocked Senders (or Settings → Accounts → Blocked Senders) with account filtering, search, manual add, and one-click Unblock without touching custom Inbox Automation rules."
+]

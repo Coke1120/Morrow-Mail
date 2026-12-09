@@ -10506,7 +10506,9 @@ function renderActions(pane, email) {
   renderTranslate(besideStar, email);
   bar.append(reply, replyAll, suggest, forward, summaryActions, timeline);
   if (!email.isDraft && !isReaderWindow()) bar.appendChild(openInNewWindowButton(email));
-  bar.append(besideStar, archive, trash, menus);
+  bar.append(besideStar, archive, trash);
+  window.morrowSpamBlock?.appendReaderButtons?.(bar, email, { readerButton, strokeIcon });
+  bar.append(menus);
   if (email.dsnRedraftAvailable) {
     const review = readerButton("dsn-redraft", "Review delivery report", () => openDsnRedraft(email),
       strokeIcon(["M3 5h18v14H3z", "M3 6l9 7 9-7", "M12 15v1"]));
@@ -13463,13 +13465,13 @@ function showUndo(text, opIds, isError, items) {
   showStatus(text, isError);
 }
 
-function showReadUndo(text, items) {
+function showReadUndo(text, items, kind = "read") {
   if (undoKind === "removal" && (undoOpIds?.length || hasPendingRemovalUndo())) {
     showStatus(text);
     return;
   }
   clearReadUndoTimer();
-  undoKind = "read";
+  undoKind = kind;
   readUndoSerial += 1;
   closeUndoDetails(false);
   undoOpIds = null;
@@ -13492,7 +13494,7 @@ function showReadUndo(text, items) {
   showStatus(text);
   readUndoTimer = armStatusTimer(() => {
     readUndoTimer = 0;
-    if (undoKind === "read") clearUndo();
+    if (undoKind === "read" || undoKind === "gmail_spam") clearUndo();
   }, STATUS_SUCCESS_DWELL_MS);
 }
 
@@ -13931,7 +13933,7 @@ async function requestUndoRemoval(requested) {
   const kind = undoKind;
   const readItems = readUndoItems;
   const ids = (Array.isArray(requested) ? requested : undoOpIds || []).filter(id => (undoOpIds || []).includes(id));
-  const count = kind === "read" ? (readItems || []).length : ids.length;
+  const count = kind === "read" || kind === "gmail_spam" ? (readItems || []).length : ids.length;
   if (!count) return;
   const opener = document.activeElement;
   const actions = new Map();
@@ -13945,7 +13947,9 @@ async function requestUndoRemoval(requested) {
   try {
     const answer = await askConfirm({
       title: "Undo " + count + (count === 1 ? " change?" : " changes?"),
-      body: kind === "read"
+      body: kind === "gmail_spam"
+        ? "Restore the previous Gmail labels for this message?"
+        : kind === "read"
         ? "Restore the previous read state of " + count + (count === 1 ? " message?" : " messages?")
         : [
           "Restore the previous folder for " + count + (count === 1 ? " completed change" : " completed changes") +
@@ -13958,11 +13962,11 @@ async function requestUndoRemoval(requested) {
     await confirmSettled();
     if (!answer.ok) return;
     if (epoch !== undoEpoch || kind !== undoKind || undoBusy || undoPending.size ||
-        (kind === "read" ? readItems !== readUndoItems : ids.some(id => !(undoOpIds || []).includes(id)))) {
+        (kind === "read" || kind === "gmail_spam" ? readItems !== readUndoItems : ids.some(id => !(undoOpIds || []).includes(id)))) {
       showStatus("Undo changed while you were reviewing. Review the current changes and try again.", true);
       return;
     }
-    await undoRemoval(kind === "read" ? undefined : ids);
+    await undoRemoval(kind === "read" || kind === "gmail_spam" ? undefined : ids);
   } finally {
     undoConfirmationPending = false;
     if (!document.querySelector("dialog[open]") && opener?.isConnected && !opener.hidden && !opener.disabled &&
@@ -13974,6 +13978,11 @@ async function requestUndoRemoval(requested) {
 async function undoRemoval(requested) {
   if (undoBusy || undoPending.size) return;
   if (undoKind === "read") return undoReadBatch();
+  if (undoKind === "gmail_spam") {
+    const items = readUndoItems?.slice();
+    clearUndo();
+    return window.morrowSpamBlock?.undoGmailSpam?.(items);
+  }
   const opIds = (Array.isArray(requested) && requested.length
     ? requested.filter((id) => (undoOpIds || []).includes(id))
     : (undoOpIds || []).slice()
@@ -15837,6 +15846,7 @@ function openOrganizeMenu(email, x, y, origin, { reader = false, body = null } =
   appendMessageFlagActions(menu, context.rows, context.run);
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(context.rows));
   appendMenuAction(menu, "Archive", context.run((rows, current) => contextRemoval(rows, "archive", current)));
+  window.morrowSpamBlock?.appendOrganizeActions?.(menu, email, context, { appendMenuAction });
   if (model.outlook.length) appendMenuAction(menu, "Move in Outlook…", context.run((rows, current) => openContextMove(rows, current, "outlook")));
   if (reader) appendGoogleGroupLeaveAction(menu, email);
   if (model.note) {
@@ -25886,6 +25896,7 @@ function brainPaneIds() {
     ["categories", "brain-categories"],
     ["skills", "brain-skills"],
     ["rules", "brain-rules"],
+    ["blocked", "brain-blocked"],
   ];
 }
 
@@ -26077,7 +26088,8 @@ function paintInboxRules() {
     const text = document.createElement("p");
     text.textContent = inboxRuleSummary(row);
     line.append(text);
-    if (row.editable !== false) {
+    const isBlockedRule = window.morrowSpamBlock?.decorateRuleRow?.(line, row, () => showBrainPane("blocked"));
+    if (!isBlockedRule && row.editable !== false) {
       const edit = document.createElement("button");
       edit.type = "button";
       edit.className = "ghost";
@@ -26268,6 +26280,8 @@ function showBrainPane(name) {
     loadInboxRules().catch((error) => {
       showInboxRuleStatus(error instanceof Error ? error.message : String(error), true);
     });
+  } else if (next === "blocked") {
+    window.morrowSpamBlock?.loadBlockedSenders?.().catch(() => {});
   }
 }
 
@@ -33750,6 +33764,13 @@ function wire() {
   $("support-close").addEventListener("click", () => closeDialog("support-dialog"));
   $("settings-open").addEventListener("click", openSettings);
   $("inbox-rules-open").addEventListener("click", openInboxRules);
+  window.morrowSpamBlock?.wire?.({
+    call: (...args) => call(...args), state, foldersOf, canonicalFolderRole, accountLabel, isLocalMail, isReaderWindow,
+    contextAccountProof, openDialog, closeDialog, openBrain, showBrainPane, showStatus: (...args) => showStatus(...args),
+    loadList: (...args) => loadList(...args), beginRemovalRequest, finishRemoval, renderReader: (...args) => renderReader(...args),
+    invalidateReaderOpen, stampLabelIds, providerPayloadFor, providerLabelTree,
+    showGmailSpamUndo: (text, plan) => showReadUndo(text, [plan], "gmail_spam"),
+  });
   $("inbox-rule-form").addEventListener("submit", (event) => {
     submitInboxRule(event).catch((error) => {
       showInboxRuleStatus(error instanceof Error ? error.message : String(error), true);
