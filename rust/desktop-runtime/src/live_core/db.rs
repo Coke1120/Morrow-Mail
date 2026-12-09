@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     fs, io,
     path::Path,
@@ -109,54 +109,72 @@ impl SummaryColumns {
     }
 
     fn select_exprs(&self) -> String {
+        self.select_exprs_aliased(None)
+    }
+
+    fn select_exprs_aliased(&self, alias: Option<&str>) -> String {
+        let col = |name: &str| match alias {
+            Some(prefix) => format!("{prefix}.{name}"),
+            None => name.to_owned(),
+        };
+        let id = col("id");
+        let account_id = col("account_id");
+        let folder_path = col("folder_path");
+        let subject = col("subject");
+        let from_addr = col("from_addr");
         let from_address = if self.has_from_address {
-            "from_address"
+            col("from_address")
         } else {
-            "NULL AS from_address"
+            "NULL AS from_address".to_owned()
         };
         let from_display_name = if self.has_from_display_name {
-            "from_display_name"
+            col("from_display_name")
         } else {
-            "NULL AS from_display_name"
+            "NULL AS from_display_name".to_owned()
         };
+        let date_iso = col("date_iso");
+        let unread = col("unread");
         let has_body = if self.has_has_body {
-            "has_body"
+            col("has_body")
         } else {
-            "0 AS has_body"
+            "0 AS has_body".to_owned()
         };
+        let thread_id = col("thread_id");
+        let snippet = col("snippet");
+        let list_sort_ts = col("list_sort_ts");
         let to_json = if self.has_to_json {
-            "to_json"
+            col("to_json")
         } else {
-            "'[]' AS to_json"
+            "'[]' AS to_json".to_owned()
         };
         let cc_json = if self.has_cc_json {
-            "cc_json"
+            col("cc_json")
         } else {
-            "'[]' AS cc_json"
+            "'[]' AS cc_json".to_owned()
         };
         let bcc_json = if self.has_bcc_json {
-            "bcc_json"
+            col("bcc_json")
         } else {
-            "'[]' AS bcc_json"
+            "'[]' AS bcc_json".to_owned()
         };
         let starred = if self.has_starred {
-            "starred"
+            col("starred")
         } else {
-            "0 AS starred"
+            "0 AS starred".to_owned()
         };
         let is_draft = if self.has_is_draft {
-            "is_draft"
+            col("is_draft")
         } else {
-            "0 AS is_draft"
+            "0 AS is_draft".to_owned()
         };
         let has_attachments = if self.has_has_attachments {
-            "has_attachments"
+            col("has_attachments")
         } else {
-            "0 AS has_attachments"
+            "0 AS has_attachments".to_owned()
         };
         format!(
-            "id, account_id, folder_path, subject, from_addr, {from_address}, {from_display_name},
-             date_iso, unread, {has_body}, thread_id, snippet, list_sort_ts,
+            "{id}, {account_id}, {folder_path}, {subject}, {from_addr}, {from_address}, {from_display_name},
+             {date_iso}, {unread}, {has_body}, {thread_id}, {snippet}, {list_sort_ts},
              {to_json}, {cc_json}, {bcc_json}, {starred}, {is_draft}, {has_attachments}"
         )
     }
@@ -798,6 +816,61 @@ fn open_readonly_db_after_sidecar_check(
     .map_err(|(err, _)| err)
 }
 
+fn ensure_live_mail_indexes(conn: &Connection) -> usize {
+    let has_account_id = has_column(conn, "messages", "account_id");
+    let has_folder_path = has_column(conn, "messages", "folder_path");
+    let has_list_sort_ts = has_column(conn, "messages", "list_sort_ts");
+    let has_id = has_column(conn, "messages", "id");
+    let has_unread = has_column(conn, "messages", "unread");
+    let has_gmail_id = has_column(conn, "messages", "gmail_id");
+    let has_uid = has_column(conn, "messages", "uid");
+    let has_uid_validity = has_column(conn, "messages", "uid_validity");
+
+    let mut ddl = String::new();
+    let mut count = 0usize;
+    if has_account_id && has_folder_path && has_list_sort_ts && has_id {
+        ddl.push_str(
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_folder_sort \
+             ON messages(account_id, folder_path, list_sort_ts DESC, id DESC);\n\
+             CREATE INDEX IF NOT EXISTS idx_messages_folder_nocase_sort \
+             ON messages(account_id, folder_path COLLATE NOCASE, list_sort_ts DESC, id DESC);\n",
+        );
+        count += 2;
+    }
+    if has_list_sort_ts && has_id {
+        ddl.push_str(
+            "CREATE INDEX IF NOT EXISTS idx_messages_global_sort \
+             ON messages(list_sort_ts DESC, id DESC);\n",
+        );
+        count += 1;
+    }
+    if has_account_id && has_unread && has_list_sort_ts && has_id {
+        ddl.push_str(
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_unread_sort \
+             ON messages(account_id, unread, list_sort_ts DESC, id DESC);\n",
+        );
+        count += 1;
+    }
+    if has_account_id && has_gmail_id {
+        ddl.push_str(
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_gmail \
+             ON messages(account_id, gmail_id);\n",
+        );
+        count += 1;
+    }
+    if has_account_id && has_folder_path && has_uid && has_uid_validity {
+        ddl.push_str(
+            "CREATE INDEX IF NOT EXISTS idx_messages_account_folder_uid \
+             ON messages(account_id, folder_path, uid, uid_validity);\n",
+        );
+        count += 1;
+    }
+    if ddl.is_empty() || conn.execute_batch(&ddl).is_err() {
+        return 0;
+    }
+    count
+}
+
 pub fn normalize_live_sqlite_dbs(effects: &dyn PlatformEffects, directory: &Path) -> Vec<String> {
     let mut notes = Vec::new();
     let Ok(canon_dir) = fs::canonicalize(directory) else {
@@ -838,6 +911,12 @@ pub fn normalize_live_sqlite_dbs(effects: &dyn PlatformEffects, directory: &Path
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         if conn.pragma_update(None, "journal_mode", "DELETE").is_ok() {
             notes.push(format!("normalized {db_name} to DELETE"));
+        }
+        if db_name == MAIL_DB && has_table(&conn, "messages") {
+            let indexed = ensure_live_mail_indexes(&conn);
+            if indexed > 0 {
+                notes.push(format!("ensured {indexed} messages indexes"));
+            }
         }
     }
     notes
@@ -2187,6 +2266,29 @@ fn prefix_upper(term: &str) -> String {
     format!("{term}\u{10fffd}")
 }
 
+fn gmail_lacks_label_sql(label_expr: &str) -> String {
+    format!(
+        "((instr(gm.labels_json, char(92)) > 0 \
+          OR instr(gm.labels_json, '{{') > 0 \
+          OR instr(substr(gm.labels_json, 2), '[') > 0 \
+          OR instr(gm.labels_json, '\"' || {label_expr} || '\"') = 0) \
+         AND NOT EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value = {label_expr}))"
+    )
+}
+
+fn gmail_has_trash_or_spam_sql() -> &'static str {
+    "((instr(gm.labels_json, 'TRASH') > 0 \
+       OR instr(gm.labels_json, 'SPAM') > 0 \
+       OR instr(gm.labels_json, char(92)) > 0) \
+      AND EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value IN ('TRASH', 'SPAM')))"
+}
+
+fn gmail_short_circuit_filter_sql(subquery_body: &str) -> String {
+    format!(
+        "(CASE WHEN messages.gmail_id IS NOT NULL AND messages.gmail_id != '' THEN NOT EXISTS ({subquery_body}) ELSE 1 END)"
+    )
+}
+
 pub(crate) fn handle_list_from_cache_with_db(
     cached: &mut CachedDb,
     payload: &Value,
@@ -2430,24 +2532,20 @@ pub(crate) fn handle_list_from_cache_with_db(
             }
         }
         if has_gmail_messages && has_folder_provider_id {
-            where_parts.push(
-                "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
-                    SELECT 1 FROM main.folders f
-                    JOIN main.gmail_messages gm
-                      ON gm.account_id COLLATE BINARY = messages.account_id
-                     AND gm.provider_id COLLATE BINARY = messages.gmail_id
-                    WHERE f.account_id COLLATE BINARY = messages.account_id
-                      AND f.path COLLATE BINARY = messages.folder_path
-                      AND f.provider_id COLLATE BINARY = 'INBOX'
-                      AND json_valid(gm.labels_json)
-                      AND json_type(gm.labels_json) = 'array'
-                      AND (
-                          NOT EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value = 'INBOX')
-                          OR EXISTS (SELECT 1 FROM json_each(gm.labels_json) jl WHERE jl.value IN ('TRASH', 'SPAM'))
-                      )
-                ))"
-                    .to_owned(),
-            );
+            let lacks_inbox = gmail_lacks_label_sql("'INBOX'");
+            let has_trash_or_spam = gmail_has_trash_or_spam_sql();
+            where_parts.push(gmail_short_circuit_filter_sql(&format!(
+                "SELECT 1 FROM main.folders f
+                 JOIN main.gmail_messages gm
+                   ON gm.account_id COLLATE BINARY = messages.account_id
+                  AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                 WHERE f.account_id COLLATE BINARY = messages.account_id
+                   AND f.path COLLATE BINARY = messages.folder_path
+                   AND f.provider_id COLLATE BINARY = 'INBOX'
+                   AND json_valid(gm.labels_json)
+                   AND json_type(gm.labels_json) = 'array'
+                   AND ({lacks_inbox} OR {has_trash_or_spam})"
+            )));
         }
         count_scope = ListCountScope::Primary {
             boxes_json,
@@ -2531,56 +2629,38 @@ pub(crate) fn handle_list_from_cache_with_db(
                     let is_all_mail =
                         well_known.as_deref() == Some("all") || pid == "__gmail_all__";
                     if is_all_mail {
-                        where_parts.push(
-                            "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
-                                SELECT 1 FROM main.gmail_messages gm
-                                WHERE gm.account_id COLLATE BINARY = messages.account_id
-                                  AND gm.provider_id COLLATE BINARY = messages.gmail_id
-                                  AND json_valid(gm.labels_json)
-                                  AND json_type(gm.labels_json) = 'array'
-                                  AND EXISTS (
-                                      SELECT 1 FROM json_each(gm.labels_json) jl
-                                      WHERE jl.value IN ('TRASH', 'SPAM')
-                                  )
-                            ))"
-                            .to_owned(),
-                        );
+                        let has_trash_or_spam = gmail_has_trash_or_spam_sql();
+                        where_parts.push(gmail_short_circuit_filter_sql(&format!(
+                            "SELECT 1 FROM main.gmail_messages gm
+                             WHERE gm.account_id COLLATE BINARY = messages.account_id
+                               AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                               AND json_valid(gm.labels_json)
+                               AND json_type(gm.labels_json) = 'array'
+                               AND {has_trash_or_spam}"
+                        )));
                     } else if pid == "TRASH" || pid == "SPAM" {
                         let plid = push_param(&mut bindings, pid.to_owned().into());
-                        where_parts.push(format!(
-                            "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
-                                SELECT 1 FROM main.gmail_messages gm
-                                WHERE gm.account_id COLLATE BINARY = messages.account_id
-                                  AND gm.provider_id COLLATE BINARY = messages.gmail_id
-                                  AND json_valid(gm.labels_json)
-                                  AND json_type(gm.labels_json) = 'array'
-                                  AND NOT EXISTS (
-                                      SELECT 1 FROM json_each(gm.labels_json) jl
-                                      WHERE jl.value = {plid}
-                                  )
-                            ))"
-                        ));
+                        let lacks_label = gmail_lacks_label_sql(&plid);
+                        where_parts.push(gmail_short_circuit_filter_sql(&format!(
+                            "SELECT 1 FROM main.gmail_messages gm
+                             WHERE gm.account_id COLLATE BINARY = messages.account_id
+                               AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                               AND json_valid(gm.labels_json)
+                               AND json_type(gm.labels_json) = 'array'
+                               AND {lacks_label}"
+                        )));
                     } else {
                         let plid = push_param(&mut bindings, pid.to_owned().into());
-                        where_parts.push(format!(
-                            "(messages.gmail_id IS NULL OR messages.gmail_id = '' OR NOT EXISTS (
-                                SELECT 1 FROM main.gmail_messages gm
-                                WHERE gm.account_id COLLATE BINARY = messages.account_id
-                                  AND gm.provider_id COLLATE BINARY = messages.gmail_id
-                                  AND json_valid(gm.labels_json)
-                                  AND json_type(gm.labels_json) = 'array'
-                                  AND (
-                                      NOT EXISTS (
-                                          SELECT 1 FROM json_each(gm.labels_json) jl
-                                          WHERE jl.value = {plid}
-                                      )
-                                      OR EXISTS (
-                                          SELECT 1 FROM json_each(gm.labels_json) jl
-                                          WHERE jl.value IN ('TRASH', 'SPAM')
-                                      )
-                                  )
-                            ))"
-                        ));
+                        let lacks_label = gmail_lacks_label_sql(&plid);
+                        let has_trash_or_spam = gmail_has_trash_or_spam_sql();
+                        where_parts.push(gmail_short_circuit_filter_sql(&format!(
+                            "SELECT 1 FROM main.gmail_messages gm
+                             WHERE gm.account_id COLLATE BINARY = messages.account_id
+                               AND gm.provider_id COLLATE BINARY = messages.gmail_id
+                               AND json_valid(gm.labels_json)
+                               AND json_type(gm.labels_json) = 'array'
+                               AND ({lacks_label} OR {has_trash_or_spam})"
+                        )));
                     }
                 }
             }
@@ -2727,152 +2807,167 @@ pub(crate) fn handle_list_from_cache_with_db(
         .and_then(|exact| exact.address.as_deref())
         .is_some_and(|addr| !addr.trim().is_empty());
     let has_expensive_filter = list_filter_raw.is_some() || has_exact_recipient;
-    let can_reuse_total = query.offset > 0
-        && (query.known_total.is_some_and(|n| n >= 0)
-            || cached.lookup_count(&count_scope).is_some());
+    let can_reuse_total = (query.offset > 0 && query.known_total.is_some_and(|n| n >= 0))
+        || cached.lookup_count(&count_scope).is_some();
 
-    let (total, effective_offset, page_ids): (i64, usize, Vec<String>) =
-        if reveal_id.is_some() || (has_expensive_filter && !can_reuse_total) {
-            // Single-pass Phase 1 positioning / total without double full-folder scan.
-            let full_id_sql = format!(
-                "SELECT id FROM main.messages WHERE {where_sql}
+    let (total, effective_offset, page_ids): (i64, usize, Vec<String>) = if reveal_id.is_some()
+        || (has_expensive_filter && !can_reuse_total)
+    {
+        // Single-pass Phase 1 positioning / total without double full-folder scan.
+        let full_id_sql = format!(
+            "SELECT id FROM main.messages WHERE {where_sql}
                  ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}"
-            );
-            let all_ids: Vec<String> = {
-                let mut stmt = cached
-                    .conn
-                    .prepare_cached(&full_id_sql)
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-                let rows = stmt
-                    .query_map(params_from_iter(&bindings), |row| row.get::<_, String>(0))
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-                rows
-            };
-            let total_len = all_ids.len() as i64;
-            if reveal_id.is_none() {
-                cached.insert_count(count_scope, total_len);
-            }
-            let eff_off = if let Some(target_id) = reveal_id.as_deref() {
-                if let Some(pos) = all_ids.iter().position(|id| id == target_id) {
-                    (pos / limit_usize) * limit_usize
-                } else {
-                    query.offset as usize
-                }
+        );
+        let all_ids: Vec<String> = {
+            let mut stmt = cached
+                .conn
+                .prepare_cached(&full_id_sql)
+                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+            let rows = stmt
+                .query_map(params_from_iter(&bindings), |row| row.get::<_, String>(0))
+                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+            rows
+        };
+        let total_len = all_ids.len() as i64;
+        if reveal_id.is_none() {
+            cached.insert_count(count_scope, total_len);
+        }
+        let eff_off = if let Some(target_id) = reveal_id.as_deref() {
+            if let Some(pos) = all_ids.iter().position(|id| id == target_id) {
+                (pos / limit_usize) * limit_usize
             } else {
                 query.offset as usize
-            };
-            let slice: Vec<String> = all_ids
-                .into_iter()
-                .skip(eff_off)
-                .take(limit_usize)
-                .collect();
-            (total_len, eff_off, slice)
+            }
         } else {
-            let total = if query.offset > 0 {
-                if let Some(known) = query.known_total.filter(|&n| n >= 0) {
-                    known
-                } else if let Some(cached_total) = cached.lookup_count(&count_scope) {
-                    cached_total
-                } else {
-                    let count_sql = format!("SELECT COUNT(*) FROM main.messages WHERE {where_sql}");
-                    let computed: i64 = cached
-                        .conn
-                        .prepare_cached(&count_sql)
-                        .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
-                        .query_row(params_from_iter(&bindings), |row| row.get(0))
-                        .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
-                    cached.insert_count(count_scope, computed);
-                    computed
-                }
-            } else {
-                let count_sql = format!("SELECT COUNT(*) FROM main.messages WHERE {where_sql}");
-                let computed: i64 = cached
-                    .conn
-                    .prepare_cached(&count_sql)
-                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
-                    .query_row(params_from_iter(&bindings), |row| row.get(0))
-                    .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
-                cached.insert_count(count_scope, computed);
-                computed
-            };
-
-            let mut page_bindings = bindings.clone();
-            let pl = push_param(&mut page_bindings, i64::from(query.limit).into());
-            let po = push_param(&mut page_bindings, i64::from(query.offset).into());
-            let id_sql = format!(
-                "SELECT id FROM main.messages WHERE {where_sql}
-                 ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}
-                 LIMIT {pl} OFFSET {po}"
-            );
-            let ids: Vec<String> = {
-                let mut stmt = cached
-                    .conn
-                    .prepare_cached(&id_sql)
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-                let rows = stmt
-                    .query_map(params_from_iter(&page_bindings), |row| {
-                        row.get::<_, String>(0)
-                    })
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
-                rows
-            };
-            (total, query.offset as usize, ids)
+            query.offset as usize
+        };
+        let slice: Vec<String> = all_ids
+            .into_iter()
+            .skip(eff_off)
+            .take(limit_usize)
+            .collect();
+        (total_len, eff_off, slice)
+    } else {
+        let total = if let Some(known) = query.known_total.filter(|&n| query.offset > 0 && n >= 0) {
+            known
+        } else if let Some(cached_total) = cached.lookup_count(&count_scope) {
+            cached_total
+        } else {
+            let count_sql = format!("SELECT COUNT(*) FROM main.messages WHERE {where_sql}");
+            let computed: i64 = cached
+                .conn
+                .prepare_cached(&count_sql)
+                .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
+                .query_row(params_from_iter(&bindings), |row| row.get(0))
+                .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
+            cached.insert_count(count_scope, computed);
+            computed
         };
 
-    // Phase 2: Primary-key projection for <= limit (<= 200) matching rows.
-    let select_cols = cols.select_exprs();
-    let row_sql = format!("SELECT {select_cols} FROM main.messages WHERE id COLLATE BINARY = ?1");
+        let mut page_bindings = bindings.clone();
+        let pl = push_param(&mut page_bindings, i64::from(query.limit).into());
+        let po = push_param(&mut page_bindings, i64::from(query.offset).into());
+        let id_sql = format!(
+            "SELECT id FROM main.messages WHERE {where_sql}
+                 ORDER BY {order_col} {direction}, id COLLATE BINARY {direction}
+                 LIMIT {pl} OFFSET {po}"
+        );
+        let ids: Vec<String> = {
+            let mut stmt = cached
+                .conn
+                .prepare_cached(&id_sql)
+                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+            let rows = stmt
+                .query_map(params_from_iter(&page_bindings), |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|err| map_db_err(err, "mail_db", "Message list query failed."))?;
+            rows
+        };
+        (total, query.offset as usize, ids)
+    };
+
+    // Phase 2: Batch primary-key projection for <= limit matching rows (single query per chunk).
+    let select_cols = cols.select_exprs_aliased(Some("m"));
+    let (labels_select, gmail_join) = if has_gmail_messages {
+        (
+            "gm.labels_json",
+            "LEFT JOIN main.gmail_messages gm
+               ON m.gmail_id IS NOT NULL
+              AND m.gmail_id != ''
+              AND gm.account_id COLLATE BINARY = m.account_id
+              AND gm.provider_id COLLATE BINARY = m.gmail_id",
+        )
+    } else {
+        ("NULL AS labels_json", "")
+    };
     let emails = if page_ids.is_empty() {
         Vec::new()
     } else {
-        let mut row_stmt = cached
-            .conn
-            .prepare_cached(&row_sql)
-            .map_err(|err| map_db_err(err, "mail_db", "Message list projection failed."))?;
-        let mut label_stmt = if has_gmail_messages {
-            cached
+        let mut rows_by_id: HashMap<String, Value> = HashMap::with_capacity(page_ids.len());
+        for chunk in page_ids.chunks(500) {
+            let placeholders = (1..=chunk.len())
+                .map(|idx| format!("?{idx}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let batch_sql = format!(
+                "SELECT {select_cols}, {labels_select}
+                 FROM main.messages m
+                 {gmail_join}
+                 WHERE m.id COLLATE BINARY IN ({placeholders})"
+            );
+            let mut stmt = cached
                 .conn
-                .prepare_cached(
-                    "SELECT gm.labels_json
-                     FROM main.messages m
-                     JOIN main.gmail_messages gm
-                       ON gm.account_id COLLATE BINARY = m.account_id
-                      AND gm.provider_id COLLATE BINARY = m.gmail_id
-                     WHERE m.id COLLATE BINARY = ?1
-                     LIMIT 1",
-                )
-                .ok()
-        } else {
-            None
-        };
-        let mut out = Vec::with_capacity(page_ids.len());
-        for id in page_ids {
-            match row_stmt.query_row([&id], map_summary_row) {
-                Ok(mut item) => {
-                    if let Some(ref mut lstmt) = label_stmt {
-                        if let Ok(Some(Some(raw_str))) = lstmt
-                            .query_row([&id], |r| r.get::<_, Option<String>>(0))
-                            .optional()
-                        {
-                            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_str) {
-                                item["labelIds"] = Value::Array(arr);
+                .prepare(&batch_sql)
+                .map_err(|err| map_db_err(err, "mail_db", "Message list projection failed."))?;
+            let mut rows = stmt
+                .query(params_from_iter(chunk.iter()))
+                .map_err(|err| map_db_err(err, "mail_db", "Message list projection failed."))?;
+            loop {
+                match rows.next() {
+                    Ok(Some(row)) => {
+                        let mut item = map_summary_row(row).map_err(|err| {
+                            map_db_err(err, "mail_db", "Message list projection failed.")
+                        })?;
+                        if has_gmail_messages {
+                            if let Ok(Some(raw_str)) = row.get::<_, Option<String>>(19) {
+                                if let Ok(Value::Array(arr)) =
+                                    serde_json::from_str::<Value>(&raw_str)
+                                {
+                                    item["labelIds"] = Value::Array(arr);
+                                }
                             }
                         }
+                        if let Some(id) = item["id"].as_str().map(str::to_owned) {
+                            rows_by_id.entry(id).or_insert(item);
+                        }
                     }
-                    out.push(item);
+                    Ok(None) => break,
+                    Err(err) if recipient_index::is_interrupted(&err) => {
+                        return Err(map_db_err(
+                            err,
+                            "mail_db",
+                            "Message list projection failed.",
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(map_db_err(
+                            err,
+                            "mail_db",
+                            "Message list projection failed.",
+                        ));
+                    }
                 }
-                Err(err) if recipient_index::is_interrupted(&err) => {
-                    return Err(map_db_err(
-                        err,
-                        "mail_db",
-                        "Message list projection failed.",
-                    ));
-                }
-                Err(_) => {}
+            }
+        }
+        let mut out = Vec::with_capacity(page_ids.len());
+        for id in page_ids {
+            if let Some(item) = rows_by_id.remove(&id) {
+                out.push(item);
             }
         }
         out
@@ -3595,6 +3690,35 @@ pub(crate) fn handle_open_email_with_db(
     }))
 }
 
+pub(crate) fn email_has_reply_headers(db: &Connection, account_id: &str, email_id: &str) -> bool {
+    if account_id.is_empty()
+        || email_id.is_empty()
+        || !has_table(db, "messages")
+        || !has_column(db, "messages", "recipient_headers_json")
+    {
+        return false;
+    }
+    let raw: Option<Option<String>> = db
+        .query_row(
+            "SELECT recipient_headers_json
+             FROM main.messages
+             WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2
+             LIMIT 1",
+            params![email_id, account_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(Some(json_str)) = raw else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&json_str)
+        .ok()
+        .and_then(|v| v.get("replyTo").and_then(Value::as_array).map(|_| ()))
+        .is_some()
+}
+
 pub(crate) fn email_remote_fetch_target(
     db: &Connection,
     account_id: &str,
@@ -3617,11 +3741,6 @@ pub(crate) fn email_remote_fetch_target(
     } else {
         "0"
     };
-    let draft_col = if has_column(db, "messages", "is_draft") {
-        "COALESCE(m.is_draft, 0)"
-    } else {
-        "0"
-    };
     let pending_col = if has_column(db, "messages", "draft_pending") {
         "COALESCE(m.draft_pending, 0)"
     } else {
@@ -3638,7 +3757,7 @@ pub(crate) fn email_remote_fetch_target(
         "''"
     };
     let sql = format!(
-        "SELECT {draft_col}, {pending_col}, {uid_col}, {gid_col}, {transport_col}, {imap_host_col}
+        "SELECT {pending_col}, {uid_col}, {gid_col}, {transport_col}, {imap_host_col}
          FROM main.messages m
          JOIN main.accounts a ON a.id COLLATE BINARY = m.account_id
          WHERE m.id COLLATE BINARY = ?1 AND m.account_id COLLATE BINARY = ?2
@@ -3648,25 +3767,24 @@ pub(crate) fn email_remote_fetch_target(
         .query_row(&sql, params![email_id, account_id], |r| {
             Ok((
                 r.get::<_, i64>(0)? != 0,
-                r.get::<_, i64>(1)? != 0,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
             ))
         })
         .optional()
         .ok()??;
-    if row.0 || row.1 {
+    if row.0 {
         return None;
     }
-    if row.4 == "gmail_api" {
-        let gid_ok = row.3.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if row.3 == "gmail_api" {
+        let gid_ok = row.2.as_deref().is_some_and(|s| !s.trim().is_empty());
         return gid_ok.then(|| (account_id.to_owned(), true));
     }
     let has_imap_target =
-        !row.5.trim().is_empty() || std::env::var_os("MORROW_TEST_IMAP_PORT").is_some();
-    (row.2 > 0 && has_imap_target).then(|| (account_id.to_owned(), false))
+        !row.4.trim().is_empty() || std::env::var_os("MORROW_TEST_IMAP_PORT").is_some();
+    (row.1 > 0 && has_imap_target).then(|| (account_id.to_owned(), false))
 }
 
 pub fn handle_read_cached_body(

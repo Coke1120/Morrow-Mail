@@ -167,6 +167,11 @@ function verifySmokeReadOnlySearch(parityExe, workDir) {
     assert.equal(verifyDb.pragma("integrity_check", { simple: true }), "ok");
     const docCount = verifyDb.prepare("SELECT COUNT(*) FROM message_fts_doc").pluck().get();
     assert.equal(docCount, 1, "--smoke read paths wrote message_fts_doc");
+    const indexCount = verifyDb
+      .prepare("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_messages_%'")
+      .pluck()
+      .get();
+    assert.equal(indexCount, 0, "--smoke-readonly must not create live indexes in StrictSynthetic DB");
   } finally {
     verifyDb.close();
   }

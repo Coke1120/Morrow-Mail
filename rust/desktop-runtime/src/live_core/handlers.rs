@@ -1405,15 +1405,27 @@ fn handle_open_email_live<E: PlatformEffects>(
     let cache_only = payload["cacheOnly"].as_bool() == Some(true);
     let retry = payload["retry"].as_bool() == Some(true);
     let body_complete = cached_resp["email"]["bodyComplete"].as_bool() != Some(false);
-    if cache_only || (body_complete && !retry) {
-        return core.wrap_result(Ok(cached_resp));
-    }
-
+    let draft_pending = cached_resp["email"]["draftPending"].as_bool() == Some(true);
     let email_id = cached_resp["email"]["id"].as_str().unwrap_or("").to_owned();
     let acct_id = cached_resp["email"]["accountId"]
         .as_str()
         .unwrap_or("")
         .to_owned();
+    let needs_reply_headers = if !cache_only && body_complete && !retry && !draft_pending {
+        core.with_mail_db(|cached| {
+            Ok(!db::email_has_reply_headers(
+                &cached.conn,
+                &acct_id,
+                &email_id,
+            ))
+        })
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    if cache_only || (body_complete && !retry && !needs_reply_headers) {
+        return core.wrap_result(Ok(cached_resp));
+    }
     let fetch_target = core
         .with_mail_db(|cached| {
             Ok(db::email_remote_fetch_target(
@@ -7973,6 +7985,239 @@ mod transfer_to_local_tests {
         stop.store(true, Ordering::SeqCst);
         imap_srv.join().unwrap();
         gm_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rf_s3_remote_fetch_target_allows_server_drafts_and_open_email_backfills_missing_headers() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            }
+        }
+        let _env = EnvReset;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-rf-s3-open-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (
+                   id TEXT PRIMARY KEY, email TEXT, label TEXT, username TEXT, profile TEXT,
+                   imap_host TEXT, imap_port INTEGER, imap_tls INTEGER,
+                   smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER,
+                   auth_kind TEXT, provider TEXT, mail_transport TEXT, created_at INTEGER, auth_error TEXT
+                 );
+                 CREATE TABLE folders (
+                   account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+                   well_known TEXT, provider_id TEXT, unread INTEGER NOT NULL DEFAULT 0,
+                   total INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1,
+                   uid_cursor INTEGER, synced_at INTEGER, initial_sync_done INTEGER DEFAULT 1,
+                   PRIMARY KEY (account_id, path)
+                 );
+                 CREATE TABLE messages (
+                   id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                   uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1,
+                   thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+                   subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                   from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]',
+                   cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+                   date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL,
+                   unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+                   is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+                   html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                   body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+                   draft_pending INTEGER NOT NULL DEFAULT 0, from_display_name TEXT,
+                   from_address TEXT, gmail_id TEXT, has_body INTEGER DEFAULT 1,
+                   disposition_json TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT
+                 );
+                 INSERT INTO accounts (id, email, label, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, auth_kind, provider, mail_transport, created_at)
+                 VALUES ('im-rf', 'im@example.test', 'IMAP', 'im@example.test', 'custom', '127.0.0.1', 143, 0, '127.0.0.1', 587, 0, 'password', 'imap', 'imap', 1000);
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+                   ('im-rf', 'INBOX', 'Inbox', 'inbox', 77),
+                   ('im-rf', 'Drafts', 'Drafts', 'drafts', 77);
+                 INSERT INTO messages (
+                   id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+                   from_addr, from_address, date_iso, list_sort_ts, is_draft, draft_pending,
+                   text_body, html_body, body_complete, recipient_headers_json
+                 ) VALUES
+                   ('m-no-hdr', 'im-rf', 'INBOX', 10, 77, 't-1', 'Missing headers', 'Old', 'a@ex', 'a@ex', '2026-12-09T01:00:00Z', 100, 0, 0, 'Old', '<p>Old</p>', 1, NULL),
+                   ('m-has-hdr', 'im-rf', 'INBOX', 11, 77, 't-2', 'Has headers', 'Cached', 'a@ex', 'a@ex', '2026-12-09T01:05:00Z', 200, 0, 0, 'Cached', '<p>Cached</p>', 1, '{\"replyTo\":[]}'),
+                   ('m-srv-draft', 'im-rf', 'Drafts', 12, 77, 't-3', 'Server draft', 'Draft snip', 'im@example.test', 'im@example.test', '2026-12-09T01:10:00Z', 300, 1, 0, 'Draft snip', NULL, 0, NULL),
+                   ('m-loc-draft', 'im-rf', 'Drafts', 13, 77, 't-4', 'Local pending draft', 'Local', 'im@example.test', 'im@example.test', '2026-12-09T01:15:00Z', 400, 1, 1, 'Local', '<p>Local</p>', 0, NULL);",
+            )
+            .unwrap();
+
+            assert!(!db::email_has_reply_headers(&conn, "im-rf", "m-no-hdr"));
+            assert!(db::email_has_reply_headers(&conn, "im-rf", "m-has-hdr"));
+            assert!(db::email_remote_fetch_target(&conn, "im-rf", "m-srv-draft").is_some());
+            assert!(db::email_remote_fetch_target(&conn, "im-rf", "m-loc-draft").is_none());
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_imap = Arc::clone(&stop);
+        let fetch_10_hits = Arc::new(AtomicUsize::new(0));
+        let fetch_11_hits = Arc::new(AtomicUsize::new(0));
+        let fetch_12_hits = Arc::new(AtomicUsize::new(0));
+        let fetch_13_hits = Arc::new(AtomicUsize::new(0));
+        let f10 = Arc::clone(&fetch_10_hits);
+        let f11 = Arc::clone(&fetch_11_hits);
+        let f12 = Arc::clone(&fetch_12_hits);
+        let f13 = Arc::clone(&fetch_13_hits);
+
+        let imap_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        imap_listener.set_nonblocking(true).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let imap_srv = std::thread::spawn(move || {
+            while !stop_imap.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK imap-rf-s3\r\n");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = s.write_all(
+                            format!(
+                                "* 4 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH 10 ") {
+                        f10.fetch_add(1, Ordering::SeqCst);
+                        let raw = b"From: a@ex\r\nReply-To: r@ex\r\nSubject: Missing headers\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>BackfilledBody10</p>";
+                        let mut out = format!(
+                            "* 1 FETCH (UID 10 FLAGS () RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                            raw.len(),
+                            raw.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(raw);
+                        out.extend_from_slice(format!(")\r\n{tag} OK FETCH\r\n").as_bytes());
+                        let _ = s.write_all(&out);
+                    } else if upper.starts_with("UID FETCH 11 ") {
+                        f11.fetch_add(1, Ordering::SeqCst);
+                        let _ = s.write_all(format!("{tag} NO unexpected fetch\r\n").as_bytes());
+                    } else if upper.starts_with("UID FETCH 12 ") {
+                        f12.fetch_add(1, Ordering::SeqCst);
+                        let raw = b"From: im@example.test\r\nSubject: Server draft\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>ServerDraftHtml</p>";
+                        let mut out = format!(
+                            "* 3 FETCH (UID 12 FLAGS (\\Draft) RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                            raw.len(),
+                            raw.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(raw);
+                        out.extend_from_slice(format!(")\r\n{tag} OK FETCH\r\n").as_bytes());
+                        let _ = s.write_all(&out);
+                    } else if upper.starts_with("UID FETCH 13 ") {
+                        f13.fetch_add(1, Ordering::SeqCst);
+                        let _ = s.write_all(
+                            format!("{tag} NO unexpected local draft fetch\r\n").as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    }
+                }
+            }
+        });
+
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "imapPort": imap_port, "nowMs": 1_765_200_000_000_i64 }).to_string(),
+        );
+        let mut effects = TestEffects::new();
+        effects.write_secret("im-rf", "test-pass").unwrap();
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+        );
+        let sub = core.reply(
+            Window::Main,
+            &json!({ "operation": "subscribe", "channel": "mail:bodySyncStatus" }),
+        );
+        assert!(sub["value"]["subscriptionId"].is_u64(), "{sub}");
+
+        let cache_only = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "im-rf", "emailId": "m-no-hdr", "cacheOnly": true } }),
+        );
+        assert_eq!(cache_only["value"]["success"], true);
+        assert_eq!(fetch_10_hits.load(Ordering::SeqCst), 0);
+
+        let backfilled = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "im-rf", "emailId": "m-no-hdr" } }),
+        );
+        assert_eq!(backfilled["value"]["success"], true, "{backfilled}");
+        assert_eq!(fetch_10_hits.load(Ordering::SeqCst), 1);
+        assert!(backfilled["value"]["data"]["email"]["htmlBody"]
+            .as_str()
+            .unwrap_or("")
+            .contains("BackfilledBody10"));
+
+        let cached_hit = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "im-rf", "emailId": "m-has-hdr" } }),
+        );
+        assert_eq!(cached_hit["value"]["success"], true);
+        assert_eq!(fetch_11_hits.load(Ordering::SeqCst), 0);
+
+        // Server draft (is_draft=1, draft_pending=0) is NOT blocked by desktop-runtime
+        // (reaches fetch_full_email_body and emits mail:bodySyncStatus).
+        let srv_draft = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "im-rf", "emailId": "m-srv-draft" } }),
+        );
+        assert_eq!(srv_draft["value"]["success"], true, "{srv_draft}");
+        assert!(
+            srv_draft["events"]
+                .as_array()
+                .is_some_and(|evs| evs.iter().any(|e| e["channel"] == "mail:bodySyncStatus")),
+            "expected server draft to enter fetch_full_email_body path: {srv_draft}"
+        );
+
+        // Local pending draft (is_draft=1, draft_pending=1) is blocked before remote fetch.
+        let loc_draft = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "im-rf", "emailId": "m-loc-draft" } }),
+        );
+        assert_eq!(loc_draft["value"]["success"], true, "{loc_draft}");
+        assert_eq!(fetch_13_hits.load(Ordering::SeqCst), 0);
+        assert!(
+            !loc_draft["events"]
+                .as_array()
+                .is_some_and(|evs| evs.iter().any(|e| e["channel"] == "mail:bodySyncStatus")),
+            "local pending draft must not enter remote fetch path: {loc_draft}"
+        );
+        let _ = fetch_12_hits.load(Ordering::SeqCst);
+
+        stop.store(true, Ordering::SeqCst);
+        imap_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
