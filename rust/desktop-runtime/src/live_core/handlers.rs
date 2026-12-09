@@ -2362,7 +2362,7 @@ fn handle_notification_settings<E: PlatformEffects>(core: &LiveCore<E>) -> Value
                 "disabled"
             } else if last_status == Some(NotificationStatusState::StorageError) {
                 "storage-error"
-            } else if !supported {
+            } else if !supported || last_status == Some(NotificationStatusState::Unsupported) {
                 "unsupported"
             } else if last_status == Some(NotificationStatusState::Failed) {
                 "failed"
@@ -3702,6 +3702,9 @@ fn reserve_notification_arrivals(
     let mut touched_accounts = HashSet::new();
 
     for item in arrivals {
+        if !item.folder_id.eq_ignore_ascii_case("INBOX") {
+            continue;
+        }
         let recv_u64 = u64::try_from(item.provider_received_ms).unwrap_or(0);
         if recv_u64 < min_fresh {
             continue;
@@ -3734,12 +3737,12 @@ fn reserve_notification_arrivals(
             .query_row(
                 "SELECT EXISTS (
                     SELECT 1 FROM messages
-                    WHERE id = ?1 AND account_id = ?2 AND folder_path = 'INBOX'
+                    WHERE id = ?1 AND account_id = ?2 AND folder_path = ?3
                       AND COALESCE(unread, 0) != 0
                       AND COALESCE(is_draft, 0) = 0
                       AND COALESCE(draft_pending, 0) = 0
                 )",
-                params![item.message_id, item.account_id],
+                params![item.message_id, item.account_id, item.folder_id],
                 |r| r.get(0),
             )
             .unwrap_or(false);
@@ -3868,7 +3871,7 @@ pub(crate) fn process_inbox_arrival_notifications<E: PlatformEffects>(
     let notif_id = format!("notif-{}", morrow_mail_engine::storage::random_hex(8));
     let target = NotificationTarget {
         account_id: newest.account_id.clone(),
-        folder_id: "INBOX".to_owned(),
+        folder_id: newest.folder_id.clone(),
         message_id: Some(newest.message_id.clone()),
     };
     core.with_state(|state| {
@@ -4297,6 +4300,15 @@ async fn run_account_idle_task<E: PlatformEffects>(
     account_id: String,
     task_cancel: morrow_mail_engine::transport::ImapIdleCancelHandle,
 ) {
+    run_account_idle_task_with_retry_delay_ms(core, account_id, task_cancel, 5_000).await;
+}
+
+async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
+    core: LiveCore<E>,
+    account_id: String,
+    task_cancel: morrow_mail_engine::transport::ImapIdleCancelHandle,
+    auth_retry_delay_ms: u64,
+) {
     use morrow_mail_engine::idle::{Next, Session, RENEW_MS, UNSUPPORTED_RECHECK_MS};
     use morrow_mail_engine::transport::{
         prepare_imap_idle_target, run_imap_inbox_idle_once, ImapIdleStopReason,
@@ -4305,6 +4317,7 @@ async fn run_account_idle_task<E: PlatformEffects>(
     let mut session = Session::default();
     let mut failures: u32 = 0;
     let mut pause_until_ms: u64 = 0;
+    let mut oauth_auth_retried = false;
 
     while !task_cancel.is_cancelled() && !core.idle_cancel.is_cancelled() {
         if !morrow_mail_engine::transport::is_online()
@@ -4331,12 +4344,11 @@ async fn run_account_idle_task<E: PlatformEffects>(
             Next::Stop => break,
             Next::Hold(ms) | Next::Wait(ms) => {
                 let sleep_ms = ms.min(UNSUPPORTED_RECHECK_MS);
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(sleep_ms);
-                while !task_cancel.is_cancelled() && tokio::time::Instant::now() < deadline {
-                    let step = deadline
-                        .saturating_duration_since(tokio::time::Instant::now())
-                        .min(Duration::from_millis(500));
-                    tokio::time::sleep(step).await;
+                tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => break,
+                    _ = core.idle_cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
                 }
             }
             Next::Connect => {
@@ -4359,6 +4371,7 @@ async fn run_account_idle_task<E: PlatformEffects>(
                     ImapIdleStopReason::MailArrived => {
                         failures = 0;
                         pause_until_ms = 0;
+                        oauth_auth_retried = false;
                         session.resumed();
                         core.with_state(|state| {
                             let bg = state.bg_accounts.entry(account_id.clone()).or_default();
@@ -4370,6 +4383,7 @@ async fn run_account_idle_task<E: PlatformEffects>(
                     ImapIdleStopReason::RenewTimeout => {
                         failures = 0;
                         pause_until_ms = 0;
+                        oauth_auth_retried = false;
                         session.request_renewal();
                         let _ = session.idle_finished(false, started_ms, now_epoch_ms());
                         core.with_state(|state| {
@@ -4382,7 +4396,7 @@ async fn run_account_idle_task<E: PlatformEffects>(
                         session.unsupported(now_epoch_ms());
                     }
                     ImapIdleStopReason::AuthFailed(_) => {
-                        let retry_target = if target.is_oauth2 {
+                        let retry_target = if target.is_oauth2 && !oauth_auth_retried {
                             let mut retry_host = CoreSpokeHost::new(&core, Window::Main);
                             prepare_imap_idle_target(
                                 &mut retry_host,
@@ -4394,8 +4408,9 @@ async fn run_account_idle_task<E: PlatformEffects>(
                             None
                         };
                         if retry_target.is_some() {
+                            oauth_auth_retried = true;
                             failures = failures.saturating_add(1);
-                            pause_until_ms = now_epoch_ms().saturating_add(5_000);
+                            pause_until_ms = now_epoch_ms().saturating_add(auth_retry_delay_ms);
                         } else {
                             core.with_state(|state| {
                                 let bg = state.bg_accounts.entry(account_id.clone()).or_default();
@@ -4508,8 +4523,11 @@ pub(crate) fn imap_idle_loop<E: PlatformEffects>(core: LiveCore<E>) {
                 });
             }
 
-            let _ =
-                tokio::time::timeout(Duration::from_secs(60), core.idle_signal.notified()).await;
+            tokio::select! {
+                biased;
+                _ = core.idle_cancel.cancelled() => {},
+                _ = tokio::time::timeout(Duration::from_secs(60), core.idle_signal.notified()) => {},
+            }
         }
     });
 }
@@ -7183,7 +7201,7 @@ mod transfer_to_local_tests {
                     "purpose": "imap",
                     "accessToken": "ms-imap-only-tok",
                     "refreshToken": "ms-imap-rt",
-                    "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+                    "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
                     "expiresAtMs": 9_999_999_999i64
                 })
                 .to_string(),
@@ -7212,7 +7230,7 @@ mod transfer_to_local_tests {
                     "purpose": "imap",
                     "accessToken": "ms-only-imap-tok",
                     "refreshToken": "ms-only-rt",
-                    "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+                    "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
                     "apiBaseUrl": format!("http://127.0.0.1:{http_port}/v1.0/me"),
                     "expiresAtMs": 9_999_999_999i64
                 })
@@ -8209,6 +8227,58 @@ mod w3_s4_tests {
         );
         assert_eq!(st_fail["value"]["data"]["state"], "failed");
 
+        // Unsupported delivery outcome reports "unsupported" even when platform capability is true.
+        record_notification_delivery_result(&core, false, true);
+        let st_runtime_unsup = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:getNotificationSettings" }),
+        );
+        assert_eq!(st_runtime_unsup["value"]["data"]["state"], "unsupported");
+
+        // Mixed-case IMAP "Inbox" folder_path arrives, fires notification, and preserves folderId="Inbox".
+        core.with_effects(|e| e.fail_show = false);
+        record_notification_delivery_result(&core, true, false);
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute(
+                "INSERT INTO folders VALUES ('acct-1', 'Inbox', 'Inbox', 'inbox', NULL, 1, 1, 1);",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, subject, snippet, from_addr, from_display_name, date_iso, list_sort_ts, unread)
+                 VALUES ('msg-mixed', 'acct-1', 'Inbox', 12, 1, 'Mixed Inbox', 'Hi', 'bob@example.invalid', 'Bob', '2026-12-09T05:05:00Z', 1796792700000, 1);",
+                [],
+            )
+            .unwrap();
+        }
+        core.with_state(|s| {
+            s.last_notification_shown_ms = 0;
+            s.notification_gate_since_ms = now.saturating_sub(10_000);
+        });
+        let mixed_arrival = morrow_mail_engine::transport::InboxArrival {
+            account_id: "acct-1".to_owned(),
+            folder_id: "Inbox".to_owned(),
+            message_id: "msg-mixed".to_owned(),
+            dedup_key: "Inbox:1:12".to_owned(),
+            provider_received_ms: i64::try_from(now).unwrap(),
+            from_display: "Bob".to_owned(),
+            subject: "Mixed Inbox".to_owned(),
+            snippet: "Hi".to_owned(),
+        };
+        process_inbox_arrival_notifications(&core, &[mixed_arrival]);
+        let shown_after_mixed = core.with_effects(|e| e.shown.clone());
+        assert_eq!(shown_after_mixed.len(), 2);
+        assert!(core.activate_notification(&shown_after_mixed[1].id));
+        let taken_mixed = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:takeNotificationTarget" }),
+        );
+        assert_eq!(
+            taken_mixed["value"]["data"],
+            json!({ "accountId": "acct-1", "folderId": "Inbox", "messageId": "msg-mixed" })
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8343,6 +8413,180 @@ mod w3_s4_tests {
             "Gmail sync failed (HTTP 429)."
         ));
         assert!(is_rate_limit_sync_error("rate_limited", "Too fast"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w3_s4_imap_idle_oauth2_auth_failed_caps_refresh_retry_at_once() {
+        use std::io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _};
+        use std::sync::atomic::AtomicUsize;
+
+        let _env_guard = super::transfer_to_local_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev_env = std::env::var("MORROW_MAIL_TEST_LOOPBACK_JSON").ok();
+        struct RestoreEnv(Option<String>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("MORROW_MAIL_TEST_LOOPBACK_JSON", v),
+                    None => std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON"),
+                }
+            }
+        }
+        let _restore_env = RestoreEnv(prev_env);
+
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-w3s4-oa-idle-{}",
+            morrow_mail_engine::storage::random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+                 INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('acct-oa', 'oa@outlook.com', 'oa@outlook.com', 'outlook', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'oauth2', 'imap');",
+            )
+            .unwrap();
+        }
+
+        let mut effects = NotifTestEffects::new(true);
+        effects
+            .write_secret(
+                "acct-oa",
+                &json!({
+                    "provider": "microsoft",
+                    "purpose": "imap",
+                    "accessToken": "stale-tok-1",
+                    "refreshToken": "rt-oa-1",
+                    "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
+                    "expiresAtMs": 9_999_999_999_999_i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let refresh_count_srv = Arc::clone(&refresh_count);
+        let tok_stop = Arc::new(AtomicBool::new(false));
+        let tok_stop_srv = Arc::clone(&tok_stop);
+        let tok_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tok_port = tok_listener.local_addr().unwrap().port();
+        tok_listener.set_nonblocking(true).unwrap();
+        let tok_srv = std::thread::spawn(move || {
+            while !tok_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = tok_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(val) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let n = refresh_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let resp = json!({ "access_token": format!("fresh-tok-{n}"), "expires_in": 3600 })
+                    .to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let auth_attempts = Arc::new(AtomicUsize::new(0));
+        let auth_attempts_srv = Arc::clone(&auth_attempts);
+        let im_stop = Arc::new(AtomicBool::new(false));
+        let im_stop_srv = Arc::clone(&im_stop);
+        let im_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let im_port = im_listener.local_addr().unwrap().port();
+        im_listener.set_nonblocking(true).unwrap();
+        let im_srv = std::thread::spawn(move || {
+            while !im_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = im_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE AUTH=XOAUTH2] ready\r\n");
+                let _ = s.flush();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let t = line.trim();
+                    let tag = t.split_whitespace().next().unwrap_or("A001");
+                    if t.contains("AUTHENTICATE XOAUTH2") {
+                        auth_attempts_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = s.write_all(
+                            format!("{tag} NO [AUTHENTICATIONFAILED] IMAP disabled\r\n").as_bytes(),
+                        );
+                        let _ = s.flush();
+                        break;
+                    }
+                    line.clear();
+                }
+            }
+        });
+
+        morrow_mail_engine::transport::set_online(true);
+        let cfg = json!({ "imapPort": im_port, "microsoftTokenPort": tok_port }).to_string();
+        std::env::set_var("MORROW_MAIL_TEST_LOOPBACK_JSON", &cfg);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let task_cancel = morrow_mail_engine::transport::ImapIdleCancelHandle::default();
+        rt.block_on(run_account_idle_task_with_retry_delay_ms(
+            core.clone_without_scheduler(),
+            "acct-oa".to_owned(),
+            task_cancel,
+            15,
+        ));
+
+        drop(_restore_env);
+        tok_stop.store(true, Ordering::SeqCst);
+        im_stop.store(true, Ordering::SeqCst);
+        tok_srv.join().unwrap();
+        im_srv.join().unwrap();
+
+        assert_eq!(
+            refresh_count.load(Ordering::SeqCst),
+            1,
+            "persistent OAuth2 AuthFailed must refresh token at most once"
+        );
+        assert_eq!(
+            auth_attempts.load(Ordering::SeqCst),
+            2,
+            "expected initial auth + 1 retry after refresh"
+        );
+        let needs_auth = core.with_state(|s| s.bg_accounts["acct-oa"].needs_auth);
+        assert!(
+            needs_auth,
+            "second AuthFailed must mark bg.needs_auth = true"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

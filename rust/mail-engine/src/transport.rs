@@ -3681,7 +3681,7 @@ fn sync_gmail_folder(
 
     // 1. Incremental history.list path when initial bootstrap completed and historyId is known.
     if sync_state.initial_sync_done && !sync_state.history_id.is_empty() {
-        let mut hist_page_token = String::new();
+        let mut hist_page_token = sync_state.page_token.clone();
         let mut hist_expired = false;
         let max_hist_pages = if background_single_batch {
             1
@@ -3729,6 +3729,7 @@ fn sync_gmail_folder(
                 sync_state.page_token.clear();
                 sync_state.initial_sync_done = false;
                 hist_expired = true;
+                save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts);
                 break;
             }
             let hist_json =
@@ -3939,6 +3940,7 @@ fn sync_gmail_folder(
                 }) => {
                     let next_tok = page_token.to_owned();
                     sync_state.history_id = history_id.to_owned();
+                    sync_state.page_token = next_tok.clone();
                     sync_state.initial_sync_done = true;
                     save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts);
                     if next_tok.is_empty() {
@@ -11142,6 +11144,16 @@ impl ImapIdleCancelHandle {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
+
+    pub async fn cancelled(&self) {
+        let notified = self.signal.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -11261,7 +11273,8 @@ pub async fn run_imap_inbox_idle_once(
         target.is_loopback,
     );
     let (mut reader, mut wr, mut caps) = tokio::select! {
-        _ = cancel.signal.notified() => return ImapIdleStopReason::Cancelled,
+        biased;
+        _ = cancel.cancelled() => return ImapIdleStopReason::Cancelled,
         res = connect_fut => match res {
             Ok(parts) => parts,
             Err(msg) => return ImapIdleStopReason::TransientError(msg),
@@ -11269,7 +11282,8 @@ pub async fn run_imap_inbox_idle_once(
     };
 
     let auth_res = tokio::select! {
-        _ = cancel.signal.notified() => return ImapIdleStopReason::Cancelled,
+        biased;
+        _ = cancel.cancelled() => return ImapIdleStopReason::Cancelled,
         res = authenticate_imap_session_with_caps(&mut reader, &mut wr, &target.auth_cmd) => res,
     };
     let (auth_ok_line, auth_untagged) = match auth_res {
@@ -11283,17 +11297,24 @@ pub async fn run_imap_inbox_idle_once(
     if !caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) {
         let cap_tag = format!("A{next_tag:03}");
         next_tag += 1;
-        if wr
-            .write_all(format!("{cap_tag} CAPABILITY\r\n").as_bytes())
-            .await
-            .is_err()
-            || wr.flush().await.is_err()
-        {
+        let cap_write_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return ImapIdleStopReason::Cancelled,
+            res = async {
+                wr.write_all(format!("{cap_tag} CAPABILITY\r\n").as_bytes())
+                    .await?;
+                wr.flush().await
+            } => res,
+        };
+        if cap_write_res.is_err() {
             return ImapIdleStopReason::TransientError("IMAP CAPABILITY failed.".to_owned());
         }
-        if let Ok((true, cap_ok_line, cap_lines)) =
-            read_imap_tagged_bounded(&mut reader, &cap_tag).await
-        {
+        let cap_read_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return ImapIdleStopReason::Cancelled,
+            res = read_imap_tagged_bounded(&mut reader, &cap_tag) => res,
+        };
+        if let Ok((true, cap_ok_line, cap_lines)) = cap_read_res {
             caps.extend(extract_imap_capabilities(&[cap_ok_line]));
             caps.extend(extract_imap_capabilities(&cap_lines));
         }
@@ -11309,15 +11330,24 @@ pub async fn run_imap_inbox_idle_once(
 
     let sel_tag = format!("A{next_tag:03}");
     next_tag += 1;
-    if wr
-        .write_all(format!("{sel_tag} SELECT \"INBOX\"\r\n").as_bytes())
-        .await
-        .is_err()
-        || wr.flush().await.is_err()
-    {
+    let sel_write_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return ImapIdleStopReason::Cancelled,
+        res = async {
+            wr.write_all(format!("{sel_tag} SELECT \"INBOX\"\r\n").as_bytes())
+                .await?;
+            wr.flush().await
+        } => res,
+    };
+    if sel_write_res.is_err() {
         return ImapIdleStopReason::TransientError("IMAP SELECT INBOX failed.".to_owned());
     }
-    match read_imap_tagged_bounded(&mut reader, &sel_tag).await {
+    let sel_read_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return ImapIdleStopReason::Cancelled,
+        res = read_imap_tagged_bounded(&mut reader, &sel_tag) => res,
+    };
+    match sel_read_res {
         Ok((true, _, _)) => {}
         Ok((false, line, _)) => {
             let lower = line.to_ascii_lowercase();
@@ -11337,20 +11367,29 @@ pub async fn run_imap_inbox_idle_once(
     let idle_tag = format!("A{next_tag:03}");
     next_tag += 1;
     let logout_tag = format!("A{next_tag:03}");
-    if wr
-        .write_all(format!("{idle_tag} IDLE\r\n").as_bytes())
-        .await
-        .is_err()
-        || wr.flush().await.is_err()
-    {
+    let idle_write_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return ImapIdleStopReason::Cancelled,
+        res = async {
+            wr.write_all(format!("{idle_tag} IDLE\r\n").as_bytes())
+                .await?;
+            wr.flush().await
+        } => res,
+    };
+    if idle_write_res.is_err() {
         return ImapIdleStopReason::TransientError("IMAP IDLE command failed.".to_owned());
     }
 
     // Wait for `+ idling` continuation (or immediate tagged NO/BAD).
     for _ in 0..64 {
+        if cancel.is_cancelled() {
+            finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
+            return ImapIdleStopReason::Cancelled;
+        }
         let mut line = String::new();
         let read_res = tokio::select! {
-            _ = cancel.signal.notified() => {
+            biased;
+            _ = cancel.cancelled() => {
                 finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
                 return ImapIdleStopReason::Cancelled;
             }
@@ -11387,7 +11426,8 @@ pub async fn run_imap_inbox_idle_once(
         }
         let mut line = String::new();
         tokio::select! {
-            _ = cancel.signal.notified() => {
+            biased;
+            _ = cancel.cancelled() => {
                 finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
                 return ImapIdleStopReason::Cancelled;
             }
@@ -15569,6 +15609,359 @@ mod tests {
         }
         srv3.join().unwrap();
 
+        // Scenario 4: Pre-cancelled handle returns Cancelled immediately.
+        {
+            let rt = tokio_rt().unwrap();
+            let cancel = ImapIdleCancelHandle::default();
+            cancel.cancel();
+            let target = ImapIdleTarget {
+                account_id: "im-idle".to_owned(),
+                imap_host: "127.0.0.1".to_owned(),
+                effective_port: port3,
+                configured_port: port3,
+                imap_tls: false,
+                is_loopback: true,
+                is_oauth2: false,
+                auth_cmd: "A001 LOGIN u pw\r\n".to_owned(),
+                used_oauth_token: None,
+            };
+            let started = std::time::Instant::now();
+            let reason = rt.block_on(run_imap_inbox_idle_once(&target, 60_000, &cancel));
+            assert_eq!(reason, ImapIdleStopReason::Cancelled);
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+
+        // Scenario 5: Mid-SELECT and mid-IDLE cancellation wake without waiting for timeouts.
+        {
+            let listener5 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port5 = listener5.local_addr().unwrap().port();
+            let (entered_select_tx, entered_select_rx) = std::sync::mpsc::channel::<()>();
+            let (entered_idle_tx, entered_idle_rx) = std::sync::mpsc::channel::<()>();
+            let srv5 = std::thread::spawn(move || {
+                // Connection A: stall during SELECT
+                {
+                    let (stream, _) = listener5.accept().unwrap();
+                    let mut rd = SyncBufReader::new(stream.try_clone().unwrap());
+                    let mut wr = stream;
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
+                    let _ = wr.flush();
+                    let mut line = String::new();
+                    while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                        let t = line.trim();
+                        let tag = t.split_whitespace().next().unwrap_or("A001");
+                        if t.contains("LOGIN") {
+                            let _ = wr.write_all(format!("{tag} OK done\r\n").as_bytes());
+                            let _ = wr.flush();
+                        } else if t.contains("SELECT") {
+                            let _ = entered_select_tx.send(());
+                            break;
+                        }
+                        line.clear();
+                    }
+                }
+                // Connection B: stall inside IDLE after + idling
+                {
+                    let (stream, _) = listener5.accept().unwrap();
+                    let mut rd = SyncBufReader::new(stream.try_clone().unwrap());
+                    let mut wr = stream;
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
+                    let _ = wr.flush();
+                    let mut line = String::new();
+                    let mut idle_tag = "A003".to_owned();
+                    while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                        let t = line.trim();
+                        let tag = t.split_whitespace().next().unwrap_or("A001");
+                        if t.contains("LOGIN") || t.contains("SELECT") {
+                            let _ = wr.write_all(format!("{tag} OK done\r\n").as_bytes());
+                        } else if t.ends_with("IDLE") {
+                            idle_tag = tag.to_owned();
+                            let _ = wr.write_all(b"+ idling\r\n");
+                            let _ = wr.flush();
+                            let _ = entered_idle_tx.send(());
+                        } else if t == "DONE" {
+                            let _ = wr
+                                .write_all(format!("{idle_tag} OK IDLE terminated\r\n").as_bytes());
+                        } else if t.contains("LOGOUT") {
+                            let _ = wr.write_all(format!("{tag} OK bye\r\n").as_bytes());
+                            break;
+                        }
+                        let _ = wr.flush();
+                        line.clear();
+                    }
+                }
+            });
+
+            let cfg = json!({ "imapPort": port5 }).to_string();
+            let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+            let target = prepare_imap_idle_target(&mut host, "im-idle", None).unwrap();
+            let rt = tokio_rt().unwrap();
+
+            // Cancel mid-SELECT
+            let cancel_sel = ImapIdleCancelHandle::default();
+            let cancel_sel_bg = cancel_sel.clone();
+            let trigger_sel = std::thread::spawn(move || {
+                entered_select_rx.recv().unwrap();
+                cancel_sel_bg.cancel();
+            });
+            let started_sel = std::time::Instant::now();
+            let reason_sel = rt.block_on(run_imap_inbox_idle_once(&target, 60_000, &cancel_sel));
+            trigger_sel.join().unwrap();
+            assert_eq!(reason_sel, ImapIdleStopReason::Cancelled);
+            assert!(started_sel.elapsed() < Duration::from_secs(2));
+
+            // Cancel mid-IDLE (race-free cancelled() future)
+            let cancel_idle = ImapIdleCancelHandle::default();
+            let cancel_idle_bg = cancel_idle.clone();
+            let trigger_idle = std::thread::spawn(move || {
+                entered_idle_rx.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+                cancel_idle_bg.cancel();
+            });
+            let started_idle = std::time::Instant::now();
+            let reason_idle = rt.block_on(run_imap_inbox_idle_once(&target, 60_000, &cancel_idle));
+            trigger_idle.join().unwrap();
+            assert_eq!(reason_idle, ImapIdleStopReason::Cancelled);
+            assert!(started_idle.elapsed() < Duration::from_secs(2));
+
+            srv5.join().unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gmail_background_history_pagination_resumes_across_ticks() {
+        use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
+        let dir = std::env::temp_dir().join(format!("morrow-w3s4-ghist-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"test-cid.apps.googleusercontent.com","client_secret":"test-sec","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token"}}"#,
+        )
+        .unwrap();
+        {
+            let mut db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+                 CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT, uid_validity INTEGER DEFAULT 0, unread INTEGER DEFAULT 0, total INTEGER DEFAULT 0, synced_at INTEGER, uid_cursor INTEGER DEFAULT 0, initial_sync_done INTEGER DEFAULT 1, PRIMARY KEY (account_id, path));
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 0, body_warning TEXT, gmail_id TEXT, has_body INTEGER);",
+            )
+            .unwrap();
+            upsert_account_and_folders(
+                &mut db,
+                false,
+                &UpsertAccountInput {
+                    id: "g-bg",
+                    email: "bg@gmail.test",
+                    username: "bg@gmail.test",
+                    profile: "gmail",
+                    imap_host: "",
+                    imap_port: 0,
+                    imap_tls: false,
+                    smtp_host: "",
+                    smtp_port: 0,
+                    smtp_tls: false,
+                    delimiter: "/",
+                    auth_kind: "oauth2",
+                    mail_transport: "gmail_api",
+                    display_name: Some("BG"),
+                    created_at: 1000,
+                },
+                Some(&[(
+                    "INBOX".to_owned(),
+                    "Inbox".to_owned(),
+                    Some("inbox".to_owned()),
+                    Some("INBOX".to_owned()),
+                )]),
+                true,
+            )
+            .unwrap();
+            save_gmail_folder_sync_state(
+                &db,
+                "g-bg",
+                "INBOX",
+                &crate::storage::GmailFolderSyncState {
+                    page_token: String::new(),
+                    history_id: "500".to_owned(),
+                    initial_sync_done: true,
+                    horizon_days: Some(30),
+                    has_stored_horizon: true,
+                },
+                1000,
+            );
+        }
+
+        let req_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let req_paths_srv = Arc::clone(&req_paths);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if rdr.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if rdr.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                req_paths_srv.lock().unwrap().push(target.clone());
+                let body = if target.contains("/history?") {
+                    if target.contains("pageToken=hp-page2") {
+                        json!({
+                            "history": [{
+                                "id": "650",
+                                "messagesAdded": [{ "message": { "id": "gm-p2", "labelIds": ["INBOX", "UNREAD"] } }]
+                            }],
+                            "historyId": "650"
+                        })
+                        .to_string()
+                    } else {
+                        json!({
+                            "history": [{
+                                "id": "550",
+                                "messagesAdded": [{ "message": { "id": "gm-p1", "labelIds": ["INBOX", "UNREAD"] } }]
+                            }],
+                            "nextPageToken": "hp-page2",
+                            "historyId": "650"
+                        })
+                        .to_string()
+                    }
+                } else if target.contains("/messages/gm-p1") {
+                    json!({
+                        "id": "gm-p1",
+                        "threadId": "t-p1",
+                        "labelIds": ["INBOX", "UNREAD"],
+                        "internalDate": "1765200001000",
+                        "snippet": "Page 1",
+                        "payload": {
+                            "headers": [
+                                { "name": "Subject", "value": "Page 1 Msg" },
+                                { "name": "From", "value": "Alice <a@example.invalid>" },
+                                { "name": "Date", "value": "Tue, 09 Dec 2026 05:00:01 +0000" }
+                            ]
+                        }
+                    })
+                    .to_string()
+                } else if target.contains("/messages/gm-p2") {
+                    json!({
+                        "id": "gm-p2",
+                        "threadId": "t-p2",
+                        "labelIds": ["INBOX", "UNREAD"],
+                        "internalDate": "1765200002000",
+                        "snippet": "Page 2",
+                        "payload": {
+                            "headers": [
+                                { "name": "Subject", "value": "Page 2 Msg" },
+                                { "name": "From", "value": "Bob <b@example.invalid>" },
+                                { "name": "Date", "value": "Tue, 09 Dec 2026 05:00:02 +0000" }
+                            ]
+                        }
+                    })
+                    .to_string()
+                } else {
+                    json!({ "messages": [] }).to_string()
+                };
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "g-bg".to_owned(),
+            json!({
+                "provider": "google",
+                "purpose": "imap",
+                "accessToken": "at-bg",
+                "refreshToken": "rt-bg",
+                "expiresAtMs": 9_999_999_999_999_i64,
+                "googleClientId": "test-cid.apps.googleusercontent.com",
+                "grantedScopes": "https://www.googleapis.com/auth/gmail.modify"
+            })
+            .to_string(),
+        );
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+        let cfg = json!({ "gmailPort": port, "nowMs": 1_765_200_010_000_i64 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+
+        // Tick 1 (background: true): processes page 1, persists nextPageToken = "hp-page2", keeps history_id = "500".
+        let r1 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "g-bg", "folderId": "INBOX", "syncHorizonDays": 30, "limit": 50, "background": true }),
+        );
+        assert_eq!(r1["value"]["success"], true, "{r1}");
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            assert!(crate::storage::is_folder_initial_sync_done(
+                &db, "g-bg", "INBOX"
+            ));
+            let st1 = load_gmail_folder_sync_state(&db, "g-bg", "INBOX");
+            assert_eq!(st1.history_id, "500");
+            assert_eq!(st1.page_token, "hp-page2");
+            assert!(st1.initial_sync_done);
+            let cnt1: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE account_id = 'g-bg'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt1, 1);
+        }
+
+        // Tick 2 (background: true): resumes with pageToken=hp-page2, clears page_token, advances history_id to "650".
+        let r2 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "g-bg", "folderId": "INBOX", "syncHorizonDays": 30, "limit": 50, "background": true }),
+        );
+        assert_eq!(r2["value"]["success"], true, "{r2}");
+        {
+            let paths = req_paths.lock().unwrap();
+            assert!(
+                paths.iter().any(|p| p.contains("pageToken=hp-page2")),
+                "tick 2 must resume from saved pageToken: {paths:?}"
+            );
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let st2 = load_gmail_folder_sync_state(&db, "g-bg", "INBOX");
+            assert_eq!(st2.history_id, "650");
+            assert_eq!(st2.page_token, "");
+            assert!(st2.initial_sync_done);
+            let cnt2: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE account_id = 'g-bg'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt2, 2);
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
