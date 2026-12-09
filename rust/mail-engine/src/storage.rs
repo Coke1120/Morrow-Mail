@@ -262,10 +262,12 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
-    conn.busy_timeout(Duration::from_millis(2500))
+    conn.busy_timeout(Duration::from_millis(5_000))
         .map_err(|_| fail("mail_db", "Mailbox database busy policy failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| fail("mail_db", "Mailbox database security policy failed."))?;
+    conn.pragma_update(None, "journal_mode", "DELETE")
+        .map_err(|_| fail("mail_db", "Mailbox database journal policy failed."))?;
     Ok(conn)
 }
 
@@ -929,8 +931,7 @@ pub fn list_from_cache(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let is_all_mail = folder.as_ref().is_some_and(|f| {
-        f.well_known.as_deref() == Some("all")
-            || f.provider_id.as_deref() == Some("__gmail_all__")
+        f.well_known.as_deref() == Some("all") || f.provider_id.as_deref() == Some("__gmail_all__")
     });
 
     let mut extra_where = String::new();
@@ -990,11 +991,14 @@ pub fn list_from_cache(
         }
     }
 
-    let count_sql =
-        format!("SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2{extra_where}");
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2{extra_where}"
+    );
     let total: i64 = if let Some(ref pid) = filter_label_param {
-        db.query_row(&count_sql, params![account_id, folder_id, pid], |r| r.get(0))
-            .unwrap_or(0)
+        db.query_row(&count_sql, params![account_id, folder_id, pid], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0)
     } else {
         db.query_row(&count_sql, params![account_id, folder_id], |r| r.get(0))
             .unwrap_or(0)
@@ -1226,7 +1230,12 @@ pub fn upsert_synced_messages_batch(
     Ok(msgs.len())
 }
 
-pub fn set_folder_provider_id(db: &Connection, account_id: &str, folder_path: &str, provider_id: &str) {
+pub fn set_folder_provider_id(
+    db: &Connection,
+    account_id: &str,
+    folder_path: &str,
+    provider_id: &str,
+) {
     if provider_id.trim().is_empty() || !table_exists(db, "folders") {
         return;
     }
@@ -2013,7 +2022,11 @@ mod tests {
         let timeout_ms: i64 = db
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(timeout_ms, 2500);
+        assert_eq!(timeout_ms, 5_000);
+        let journal_mode: String = db
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert!(journal_mode.eq_ignore_ascii_case("delete"));
 
         assert_eq!(upsert_synced_messages_batch(&mut db, &[]).unwrap(), 0);
 
