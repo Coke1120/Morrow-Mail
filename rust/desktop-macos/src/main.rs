@@ -19,7 +19,10 @@ use compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES};
 use dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG};
 use live::{LiveProfile, WindowKind};
 use morrow_desktop_runtime::{
-    live_core::async_ipc::{is_slow_spoke_channel, SpokePool, MAX_SPOKE_WORKERS},
+    live_core::{
+        async_ipc::{is_slow_spoke_channel, SpokePool, MAX_SPOKE_WORKERS},
+        now_epoch_ms,
+    },
     quit::{
         prompt as build_quit_prompt, QuitChoice as RuntimeQuitChoice, QuitPromptHandshake,
         QuitResolution,
@@ -36,15 +39,21 @@ use morrow_ipc_dispatcher::{
     session::WindowKey,
     Operation, Owner, Rejection, Window,
 };
+use morrow_updater_policy::launcher::{
+    child_environment, trusted_parent, validate_staging_location,
+};
 use serde_json::{json, Value};
-use single_instance::{acquire_or_handoff, AcquireOutcome, SingleInstanceGuard};
+use single_instance::{acquire_or_handoff, random_hex, AcquireOutcome, SingleInstanceGuard};
 use startup_upgrade::acknowledge_batches;
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::{self, BufRead, BufReader, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use templates::Desktop;
 use translate::{reply_translate_boot, TranslateOrigin, TranslateWindows};
@@ -53,8 +62,13 @@ const STARTUP_UPGRADE: &str = "--startup-upgrade-fixture";
 const LIVE_PROFILE: &str = "--live-profile";
 const DEFAULT_LIVE_SMOKE: &str = "--default-live-smoke";
 const LIVE_SMOKE_FLAG: &str = "--live-smoke";
+const APPLY_STAGED_MACOS_UPDATE: &str = "--apply-staged-macos-update";
 const UPGRADE_WRITER: &str = "morrow-startup-upgrade-fixture";
 const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
+const UPDATE_RECEIPT_TIMEOUT: Duration = Duration::from_secs(20);
+const OLD_PID_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+const UPDATE_TOOL_TIMEOUT_MS: u64 = 60_000;
+const MAX_JOURNAL_BYTES: u64 = 16 * 1024;
 
 #[allow(clippy::large_enum_variant)]
 enum Backend {
@@ -114,6 +128,7 @@ enum HostRequest {
         nonce: String,
     },
     ConfirmQuitAnyway,
+    CancelPendingUpdate,
     SmokeClipboard,
     SmokeExternalUrls,
     SmokeNotifications,
@@ -221,6 +236,7 @@ fn serve(
         &mut compose,
         &mut translate,
         false,
+        None,
         input,
         shared_output,
     )
@@ -279,6 +295,588 @@ fn spawn_live_slow_if_needed(
 struct QuitGuard {
     confirmed: bool,
     handshake: Option<QuitPromptHandshake>,
+    pending_update_install: bool,
+    queue_terminate_after_reply: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StartupReceiptRecord {
+    staging: PathBuf,
+    receipt_path: PathBuf,
+    nonce: String,
+    target: String,
+    version: String,
+}
+
+fn app_version() -> String {
+    serde_json::from_str::<Value>(include_str!("../../../package.json"))
+        .ok()
+        .and_then(|v| v["version"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "0.0.0".to_owned())
+}
+
+fn current_macos_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    }
+}
+
+fn clean_child_env_map() -> BTreeMap<String, String> {
+    env::vars().collect()
+}
+
+fn wait_command_output(
+    mut child: std::process::Child,
+    timeout_ms: u64,
+) -> Result<std::process::Output, String> {
+    use std::io::Read as _;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.by_ref().take(1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.by_ref().take(1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(std::process::Output {
+                    status,
+                    stdout: out_handle.join().unwrap_or_default(),
+                    stderr: err_handle.join().unwrap_or_default(),
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Verification command timed out".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for verification command: {err}"));
+            }
+        }
+    }
+}
+
+fn verify_macos_plist_and_macho(bundle_path: &Path, expected_version: &str) -> Result<(), String> {
+    live::ensure_clean_abs_path(bundle_path)?;
+    let meta =
+        fs::symlink_metadata(bundle_path).map_err(|_| "Missing application bundle".to_owned())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("Application bundle cannot be a symlink".to_owned());
+    }
+    let plist_path = bundle_path.join("Contents").join("Info.plist");
+    let plist_meta =
+        fs::symlink_metadata(&plist_path).map_err(|_| "Missing bundle Info.plist".to_owned())?;
+    if plist_meta.file_type().is_symlink() || !plist_meta.is_file() {
+        return Err("Bundle Info.plist must be a regular file".to_owned());
+    }
+    let plist_str = plist_path
+        .to_str()
+        .ok_or_else(|| "Invalid Info.plist path".to_owned())?;
+    let env_map = clean_child_env_map();
+    let child_env = child_environment(&env_map, false);
+    let mut plutil_cmd = Command::new("/usr/bin/plutil");
+    plutil_cmd
+        .args(["-convert", "json", "-o", "-", plist_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear();
+    for (k, v) in child_env {
+        plutil_cmd.env(k, v);
+    }
+    let plutil_child = plutil_cmd
+        .spawn()
+        .map_err(|err| format!("Failed invoking plutil: {err}"))?;
+    let plutil_out = wait_command_output(plutil_child, UPDATE_TOOL_TIMEOUT_MS)?;
+    if !plutil_out.status.success() {
+        return Err("Failed reading bundle Info.plist".to_owned());
+    }
+    let plist: Value = serde_json::from_slice(&plutil_out.stdout)
+        .map_err(|_| "Invalid bundle Info.plist".to_owned())?;
+    live::validate_plist_json(&plist, expected_version)?;
+    let exe_path = bundle_path
+        .join("Contents")
+        .join("MacOS")
+        .join("morrow-desktop-macos");
+    live::verify_macho_64_executable(&exe_path, current_macos_arch())?;
+    Ok(())
+}
+
+fn verify_macos_bundle_codesign(bundle_path: &Path, expected_version: &str) -> Result<(), String> {
+    verify_macos_plist_and_macho(bundle_path, expected_version)?;
+    let bundle_str = bundle_path
+        .to_str()
+        .ok_or_else(|| "Invalid bundle UTF-8 path".to_owned())?;
+    let env_map = clean_child_env_map();
+    let child_env = child_environment(&env_map, false);
+    let mut sign_cmd = Command::new("/usr/bin/codesign");
+    sign_cmd
+        .args(["--verify", "--deep", "--strict", "--verbose=2", bundle_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear();
+    for (k, v) in child_env {
+        sign_cmd.env(k, v);
+    }
+    let sign_child = sign_cmd
+        .spawn()
+        .map_err(|err| format!("Failed invoking codesign: {err}"))?;
+    let sign_out = wait_command_output(sign_child, UPDATE_TOOL_TIMEOUT_MS)?;
+    if !sign_out.status.success() {
+        return Err("Candidate bundle code signature verification failed".to_owned());
+    }
+    Ok(())
+}
+
+fn launch_macos_app_bundle(
+    target_app: &Path,
+    extra_args: &[String],
+) -> Result<std::process::Child, String> {
+    let env_map = clean_child_env_map();
+    let child_env = child_environment(&env_map, false);
+    let mut open_cmd = Command::new("/usr/bin/open");
+    open_cmd
+        .arg("-n")
+        .arg(target_app)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_clear();
+    for (k, v) in child_env {
+        open_cmd.env(k, v);
+    }
+    if !extra_args.is_empty() {
+        open_cmd.arg("--args").args(extra_args);
+    }
+    open_cmd
+        .spawn()
+        .map_err(|err| format!("Failed launching macOS bundle: {err}"))
+}
+
+fn validate_macos_parent_dir(parent: &Path) -> Result<u32, String> {
+    live::ensure_clean_abs_path(parent)?;
+    let lstat = fs::symlink_metadata(parent).map_err(|_| "Invalid install parent".to_owned())?;
+    if lstat.file_type().is_symlink() || !lstat.is_dir() {
+        return Err("Installation parent cannot be a symlink".to_owned());
+    }
+    let canon = fs::canonicalize(parent).map_err(|_| "Invalid install parent".to_owned())?;
+    if canon != parent {
+        return Err("Installation parent traverses a symlink".to_owned());
+    }
+    let uid = live::current_uid();
+    let meta = morrow_updater_policy::launcher::Metadata {
+        kind: morrow_updater_policy::launcher::PathKind::Directory,
+        uid: lstat.uid(),
+        gid: lstat.gid(),
+        mode: lstat.mode(),
+    };
+    let parent_str = parent
+        .to_str()
+        .ok_or_else(|| "Invalid parent UTF-8 path".to_owned())?;
+    if !trusted_parent(parent_str, meta, "darwin", uid) {
+        return Err("Installation folder is shared with untrusted writers".to_owned());
+    }
+    Ok(uid)
+}
+
+fn write_update_journal(
+    staging_dir: &Path,
+    state: &str,
+    version: &str,
+    target: &Path,
+    sha256: &str,
+    size: u64,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    let payload = json!({
+        "state": state,
+        "version": version,
+        "target": target.to_string_lossy(),
+        "sha256": sha256,
+        "size": size,
+        "bytesWritten": size,
+        "reason": reason,
+        "pid": std::process::id(),
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    live::write_private_atomic_file(&staging_dir.join("journal.json"), &bytes)
+}
+
+fn write_startup_receipt(receipt: &StartupReceiptRecord) -> Result<(), String> {
+    let uid = live::current_uid();
+    live::verify_private_staging_dir(&receipt.staging, uid)?;
+    let payload = json!({
+        "schemaVersion": 1,
+        "nonce": receipt.nonce,
+        "target": receipt.target,
+        "version": receipt.version,
+        "pid": std::process::id(),
+        "writtenAtMs": now_epoch_ms(),
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    live::write_private_atomic_file(&receipt.receipt_path, &bytes)
+}
+
+fn dir_dev_ino(path: &Path) -> Result<(u64, u64), String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "Missing update path".to_owned())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("Update path changed or became symlink".to_owned());
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn assert_dir_dev_ino(path: &Path, expected: (u64, u64)) -> Result<(), String> {
+    if dir_dev_ino(path)? != expected {
+        return Err("Update path identity changed".to_owned());
+    }
+    Ok(())
+}
+
+fn assert_path_absent(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(format!("Unexpected path exists at {}", path.display())),
+    }
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some(pid_handle) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    !matches!(
+        rustix::process::test_kill_process(pid_handle),
+        Err(rustix::io::Errno::SRCH)
+    )
+}
+
+fn maybe_spawn_macos_update_helper(profile_dir: &Path, executable: &Path) -> Result<(), String> {
+    let Some((app_bundle, _parent)) = live::app_bundle_and_parent_from_exe(executable) else {
+        return Ok(());
+    };
+    let Some(commit) = live::take_and_validate_macos_install_commit(
+        profile_dir,
+        &app_bundle,
+        std::process::id(),
+        now_epoch_ms(),
+    )?
+    else {
+        return Ok(());
+    };
+    let parent = commit
+        .target_path
+        .parent()
+        .ok_or_else(|| "Missing target bundle parent".to_owned())?;
+    validate_macos_parent_dir(parent)?;
+    let candidate_app = commit.staging_dir.join("candidate.app");
+    verify_macos_bundle_codesign(&candidate_app, &commit.version)?;
+    write_update_journal(
+        &commit.staging_dir,
+        "staged",
+        &commit.version,
+        &commit.target_path,
+        &commit.expected_digest,
+        commit.expected_size,
+        None,
+    )?;
+    let update_helper = candidate_app
+        .join("Contents")
+        .join("MacOS")
+        .join("morrow-desktop-macos");
+    let helper_meta = fs::symlink_metadata(&update_helper)
+        .map_err(|_| "Missing staged update helper".to_owned())?;
+    if helper_meta.file_type().is_symlink() || !helper_meta.is_file() {
+        return Err("Staged update helper is not a regular file".to_owned());
+    }
+    let env_map = clean_child_env_map();
+    let child_env = child_environment(&env_map, false);
+    let mut cmd = Command::new(update_helper);
+    cmd.arg(APPLY_STAGED_MACOS_UPDATE)
+        .arg(&commit.staging_dir)
+        .arg(std::process::id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_clear();
+    for (k, v) in child_env {
+        cmd.env(k, v);
+    }
+    cmd.spawn()
+        .map_err(|err| format!("Failed spawning staged macOS update helper: {err}"))?;
+    Ok(())
+}
+
+fn apply_staged_macos_update(
+    staging_dir_raw: &Path,
+    old_pid: u32,
+    executable: &Path,
+) -> Result<(), String> {
+    if old_pid <= 1 || old_pid == std::process::id() {
+        return Err("Invalid parent PID for macOS update helper".to_owned());
+    }
+    live::ensure_clean_abs_path(staging_dir_raw)?;
+    let staging_meta = fs::symlink_metadata(staging_dir_raw)
+        .map_err(|_| "Missing update staging directory".to_owned())?;
+    if staging_meta.file_type().is_symlink() || !staging_meta.is_dir() {
+        return Err("Update staging directory cannot be a symlink".to_owned());
+    }
+    let staging_dir =
+        fs::canonicalize(staging_dir_raw).map_err(|_| "Invalid staging directory".to_owned())?;
+    let uid = live::current_uid();
+    live::verify_private_staging_dir(&staging_dir, uid)?;
+
+    let expected_self = staging_dir
+        .join("candidate.app")
+        .join("Contents")
+        .join("MacOS")
+        .join("morrow-desktop-macos");
+    if fs::canonicalize(executable).ok().as_deref() != Some(expected_self.as_path()) {
+        return Err("Update helper must run from staged candidate.app".to_owned());
+    }
+
+    let journal = live::read_private_json_nofollow(
+        &staging_dir.join("journal.json"),
+        uid,
+        MAX_JOURNAL_BYTES,
+    )?;
+    if journal["state"].as_str() != Some("staged") {
+        return Err("Update journal is not in staged state".to_owned());
+    }
+    let version = journal["version"]
+        .as_str()
+        .ok_or_else(|| "Missing version in update journal".to_owned())?
+        .to_owned();
+    morrow_updater_policy::manifest::compare_versions(&version, &version)
+        .map_err(|e| e.to_string())?;
+    let target_str = journal["target"]
+        .as_str()
+        .ok_or_else(|| "Missing target in update journal".to_owned())?;
+    let target_raw = PathBuf::from(target_str);
+    live::ensure_clean_abs_path(&target_raw)?;
+    let target_meta =
+        fs::symlink_metadata(&target_raw).map_err(|_| "Missing target application".to_owned())?;
+    if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+        return Err("Target application cannot be a symlink".to_owned());
+    }
+    let target_app =
+        fs::canonicalize(&target_raw).map_err(|_| "Invalid target application".to_owned())?;
+    let canon_target_str = target_app
+        .to_str()
+        .ok_or_else(|| "Invalid target UTF-8 path".to_owned())?
+        .to_owned();
+    let canon_staging_str = staging_dir
+        .to_str()
+        .ok_or_else(|| "Invalid staging UTF-8 path".to_owned())?;
+    validate_staging_location(canon_staging_str, &canon_target_str).map_err(|e| e.to_string())?;
+    let parent = target_app
+        .parent()
+        .ok_or_else(|| "Missing target parent directory".to_owned())?;
+    validate_macos_parent_dir(parent)?;
+
+    let sha256 = journal["sha256"].as_str().unwrap_or_default().to_owned();
+    let size = journal["size"].as_u64().unwrap_or(0);
+    let candidate_app = staging_dir.join("candidate.app");
+    let previous_app = staging_dir.join("previous.app");
+    let failed_candidate = staging_dir.join("failed-candidate.app");
+    let receipt_path = staging_dir.join("receipt.json");
+    assert_path_absent(&previous_app)?;
+    assert_path_absent(&failed_candidate)?;
+    assert_path_absent(&receipt_path)?;
+    verify_macos_bundle_codesign(&candidate_app, &version)?;
+
+    let exit_deadline = Instant::now() + OLD_PID_EXIT_TIMEOUT;
+    while pid_is_alive(old_pid) {
+        if Instant::now() >= exit_deadline {
+            let _ = write_update_journal(
+                &staging_dir,
+                "failed",
+                &version,
+                &target_app,
+                &sha256,
+                size,
+                Some("old-process-did-not-exit"),
+            );
+            return Err("Timed out waiting for Morrow Mail to exit".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let parent_id = dir_dev_ino(parent)?;
+    let staging_id = dir_dev_ino(&staging_dir)?;
+    let original_id = dir_dev_ino(&target_app)?;
+    let candidate_id = dir_dev_ino(&candidate_app)?;
+
+    write_update_journal(
+        &staging_dir,
+        "swapping",
+        &version,
+        &target_app,
+        &sha256,
+        size,
+        None,
+    )?;
+
+    if fs::rename(&target_app, &previous_app).is_err() {
+        let _ = write_update_journal(
+            &staging_dir,
+            "failed",
+            &version,
+            &target_app,
+            &sha256,
+            size,
+            Some("rename-target-to-backup-failed"),
+        );
+        return Err("Failed moving current application to backup".to_owned());
+    }
+
+    let swap_in = (|| -> Result<(), String> {
+        assert_dir_dev_ino(parent, parent_id)?;
+        assert_dir_dev_ino(&staging_dir, staging_id)?;
+        assert_dir_dev_ino(&previous_app, original_id)?;
+        assert_dir_dev_ino(&candidate_app, candidate_id)?;
+        assert_path_absent(&target_app)?;
+        fs::rename(&candidate_app, &target_app)
+            .map_err(|_| "Failed moving candidate to target".to_owned())
+    })();
+    if let Err(err) = swap_in {
+        let _ = assert_dir_dev_ino(&previous_app, original_id)
+            .and_then(|()| assert_path_absent(&target_app))
+            .and_then(|()| fs::rename(&previous_app, &target_app).map_err(|e| e.to_string()));
+        let _ = write_update_journal(
+            &staging_dir,
+            "rolled-back",
+            &version,
+            &target_app,
+            &sha256,
+            size,
+            Some("pre-launch-swap-error"),
+        );
+        if let Ok(relaunch) = launch_macos_app_bundle(&target_app, &[]) {
+            let _ = wait_command_output(relaunch, 5_000);
+        }
+        return Err(err);
+    }
+
+    write_update_journal(
+        &staging_dir,
+        "launched",
+        &version,
+        &target_app,
+        &sha256,
+        size,
+        None,
+    )?;
+
+    let nonce = random_hex(32).map_err(|e| format!("Failed generating startup nonce: {e}"))?;
+    let receipt_arg = format!("--morrow-update-receipt={}", receipt_path.display());
+    let nonce_arg = format!("--morrow-update-nonce={nonce}");
+    let mut launch_healthy = false;
+
+    if let Ok(mut open_child) = launch_macos_app_bundle(&target_app, &[receipt_arg, nonce_arg]) {
+        let deadline = Instant::now() + UPDATE_RECEIPT_TIMEOUT;
+        let mut open_reaped = false;
+        while Instant::now() < deadline {
+            if !open_reaped {
+                match open_child.try_wait() {
+                    Ok(Some(status)) => {
+                        open_reaped = true;
+                        if !status.success() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+            if let Ok(receipt) =
+                live::read_private_json_nofollow(&receipt_path, uid, MAX_JOURNAL_BYTES)
+            {
+                let receipt_pid = receipt["pid"]
+                    .as_u64()
+                    .and_then(|p| u32::try_from(p).ok())
+                    .filter(|&p| p > 1 && p != std::process::id());
+                let valid = receipt["schemaVersion"].as_u64() == Some(1)
+                    && receipt["nonce"].as_str() == Some(nonce.as_str())
+                    && receipt["version"].as_str() == Some(version.as_str())
+                    && receipt["target"].as_str() == Some(canon_target_str.as_str())
+                    && receipt_pid.is_some();
+                if valid {
+                    std::thread::sleep(Duration::from_millis(150));
+                    if receipt_pid.is_some_and(pid_is_alive) {
+                        launch_healthy = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !open_reaped {
+            if !launch_healthy {
+                let _ = open_child.kill();
+            }
+            let _ = open_child.wait();
+        }
+    }
+
+    if launch_healthy {
+        write_update_journal(
+            &staging_dir,
+            "installed",
+            &version,
+            &target_app,
+            &sha256,
+            size,
+            None,
+        )?;
+        return Ok(());
+    }
+
+    assert_dir_dev_ino(parent, parent_id)?;
+    assert_dir_dev_ino(&staging_dir, staging_id)?;
+    assert_dir_dev_ino(&previous_app, original_id)?;
+    assert_dir_dev_ino(&target_app, candidate_id)?;
+    assert_path_absent(&failed_candidate)?;
+
+    fs::rename(&target_app, &failed_candidate)
+        .map_err(|_| "UPDATE_RECOVERY_REQUIRED: failed moving unhealthy candidate".to_owned())?;
+    assert_path_absent(&target_app)?;
+    fs::rename(&previous_app, &target_app)
+        .map_err(|_| "UPDATE_RECOVERY_REQUIRED: failed restoring backup application".to_owned())?;
+    write_update_journal(
+        &staging_dir,
+        "rolled-back",
+        &version,
+        &target_app,
+        &sha256,
+        size,
+        Some("UPDATE_MANUAL_TRUST"),
+    )?;
+    if let Ok(relaunch) = launch_macos_app_bundle(&target_app, &[]) {
+        let _ = wait_command_output(relaunch, 5_000);
+    }
+    Ok(())
 }
 
 fn write_host_action(output: &Arc<Mutex<Box<dyn Write + Send>>>, frame: Value) -> io::Result<()> {
@@ -360,6 +958,7 @@ struct DispatchCtx<'a, 'b> {
     compose: &'a mut ComposeWindows,
     translate: &'a mut TranslateWindows,
     quit_guard: &'a mut QuitGuard,
+    pending_startup_receipt: &'a mut Option<StartupReceiptRecord>,
     spoke_pool: &'a SpokePool,
     output: &'a Arc<Mutex<Box<dyn Write + Send>>>,
     smoke: bool,
@@ -406,6 +1005,11 @@ fn try_dispatch_window(
                                     ctx.output,
                                     json!({ "hostAction": "terminateNow" }),
                                 );
+                            } else {
+                                ctx.quit_guard.pending_update_install = false;
+                                if let BackendRef::Live(live) = &*ctx.backend {
+                                    live::clear_pending_install_commit(live.directory());
+                                }
                             }
                         }
                     }
@@ -476,7 +1080,26 @@ fn try_dispatch_window(
                     }
                     return status;
                 }
-                live.reply_for_key(key, body)
+                let mut reply = live.reply_for_key(key, body);
+                if window == Window::Main && channel == "host:updateStartupReady" {
+                    if let Some(receipt) = ctx.pending_startup_receipt.take() {
+                        if let Err(err) = write_startup_receipt(&receipt) {
+                            eprintln!("Failed writing update startup receipt: {err}");
+                        }
+                    }
+                }
+                if window == Window::Main && channel == "host:updatePrepared" && !ctx.smoke {
+                    let trigger_quit = reply
+                        .as_object_mut()
+                        .and_then(|obj| obj.remove("updateQuitAndInstall"))
+                        .and_then(|v| v.as_bool())
+                        == Some(true);
+                    if trigger_quit {
+                        ctx.quit_guard.pending_update_install = true;
+                        ctx.quit_guard.queue_terminate_after_reply = true;
+                    }
+                }
+                reply
             }
         }
     });
@@ -492,6 +1115,7 @@ fn serve_loop(
     compose: &mut ComposeWindows,
     translate: &mut TranslateWindows,
     smoke: bool,
+    mut pending_startup_receipt: Option<StartupReceiptRecord>,
     input: impl BufRead,
     output: Arc<Mutex<Box<dyn Write + Send>>>,
 ) -> io::Result<()> {
@@ -512,6 +1136,7 @@ fn serve_loop(
                     compose,
                     translate,
                     quit_guard: &mut quit_guard,
+                    pending_startup_receipt: &mut pending_startup_receipt,
                     spoke_pool: &spoke_pool,
                     output: &output,
                     smoke,
@@ -529,6 +1154,7 @@ fn serve_loop(
                     compose,
                     translate,
                     quit_guard: &mut quit_guard,
+                    pending_startup_receipt: &mut pending_startup_receipt,
                     spoke_pool: &spoke_pool,
                     output: &output,
                     smoke,
@@ -550,6 +1176,7 @@ fn serve_loop(
                     compose,
                     translate,
                     quit_guard: &mut quit_guard,
+                    pending_startup_receipt: &mut pending_startup_receipt,
                     spoke_pool: &spoke_pool,
                     output: &output,
                     smoke,
@@ -571,6 +1198,7 @@ fn serve_loop(
                     compose,
                     translate,
                     quit_guard: &mut quit_guard,
+                    pending_startup_receipt: &mut pending_startup_receipt,
                     spoke_pool: &spoke_pool,
                     output: &output,
                     smoke,
@@ -592,6 +1220,7 @@ fn serve_loop(
                     compose,
                     translate,
                     quit_guard: &mut quit_guard,
+                    pending_startup_receipt: &mut pending_startup_receipt,
                     spoke_pool: &spoke_pool,
                     output: &output,
                     smoke,
@@ -690,6 +1319,13 @@ fn serve_loop(
                 quit_guard.confirmed = true;
                 json!({ "value": true })
             }
+            Some(HostRequest::CancelPendingUpdate) => {
+                quit_guard.pending_update_install = false;
+                if let BackendRef::Live(live) = backend {
+                    live::clear_pending_install_commit(live.directory());
+                }
+                json!({ "value": true })
+            }
             Some(HostRequest::SmokeClipboard) if smoke => match backend {
                 BackendRef::Live(live) => json!({ "value": live.smoke_clipboard_text() }),
                 BackendRef::Fixture(_) => json!({ "error": "Unsupported channel" }),
@@ -749,6 +1385,10 @@ fn serve_loop(
             _ => serde_json::json!({ "error": "Invalid bridge request" }),
         };
         write_reply(&output, request_id, response)?;
+        if quit_guard.queue_terminate_after_reply {
+            quit_guard.queue_terminate_after_reply = false;
+            write_host_action(&output, json!({ "hostAction": "terminateNow" }))?;
+        }
     }
     spoke_pool.shutdown();
     Ok(())
@@ -870,14 +1510,37 @@ impl<T: GuardedChild> Drop for ChildGuard<T> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     const USAGE: &str = "usage: morrow-desktop-macos [REPO_ROOT] [--smoke | --dev-profile DIRECTORY | --isolated-mail-profile DIRECTORY | --live-profile DIRECTORY [--smoke] | --default-live-smoke | --live-smoke | --writer-snapshot [--smoke] | --startup-upgrade-fixture DIRECTORY [--smoke]] (REPO_ROOT required outside a bundle)";
     let executable = env::current_exe()?.canonicalize()?;
+    let raw_cli: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    if raw_cli.first().and_then(|s| s.to_str()) == Some(APPLY_STAGED_MACOS_UPDATE) {
+        if raw_cli.len() != 3 {
+            return Err(
+                "usage: morrow-desktop-macos --apply-staged-macos-update STAGING_DIR OLD_PID"
+                    .into(),
+            );
+        }
+        let staging_dir = PathBuf::from(&raw_cli[1]);
+        let old_pid: u32 = raw_cli[2]
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or("Invalid old PID for --apply-staged-macos-update")?;
+        apply_staged_macos_update(&staging_dir, old_pid, &executable).map_err(io::Error::other)?;
+        return Ok(());
+    }
     let bundle_dir = executable
         .parent()
         .filter(|dir| dir.ends_with("Contents/MacOS"));
     let mut startup_links = Vec::new();
+    let mut receipt_raw_args = Vec::new();
     let mut filtered_args = Vec::new();
-    for raw in env::args_os().skip(1) {
+    for raw in raw_cli {
         if let Some(text) = raw.to_str() {
             if bundle_dir.is_some() && text.starts_with("-psn_") {
+                continue;
+            }
+            if text.starts_with("--morrow-update-receipt=")
+                || text.starts_with("--morrow-update-nonce=")
+            {
+                receipt_raw_args.push(text.to_owned());
                 continue;
             }
             if let Some(scheme) = split_url_scheme(text) {
@@ -889,6 +1552,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         filtered_args.push(raw);
     }
+    let pending_startup_receipt = if !receipt_raw_args.is_empty() {
+        let Some((app_bundle, _)) = live::app_bundle_and_parent_from_exe(&executable) else {
+            return Err("Update startup receipt requires a packaged application bundle".into());
+        };
+        let version = app_version();
+        verify_macos_plist_and_macho(&app_bundle, &version).map_err(io::Error::other)?;
+        let target_str = app_bundle
+            .to_str()
+            .ok_or("Invalid application bundle path")?
+            .to_owned();
+        let parsed_receipt = morrow_updater_policy::launcher::startup_arguments(
+            &receipt_raw_args,
+            &target_str,
+            &version,
+        )?
+        .ok_or("Invalid update startup receipt arguments")?;
+        Some(StartupReceiptRecord {
+            staging: PathBuf::from(parsed_receipt.staging),
+            receipt_path: PathBuf::from(parsed_receipt.receipt),
+            nonce: parsed_receipt.nonce.to_owned(),
+            target: target_str,
+            version,
+        })
+    } else {
+        None
+    };
     let mut args = filtered_args.into_iter().peekable();
     let root = if args.peek().is_some_and(|arg| {
         arg != "--smoke"
@@ -1103,6 +1792,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &mut compose,
             &mut translate,
             smoke,
+            pending_startup_receipt,
             requests,
             replies,
         )
@@ -1112,6 +1802,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let status = host.wait()?;
     served?;
+    let mut update_profile_dir: Option<PathBuf> = None;
     match &backend {
         Backend::Fixture(desktop) => {
             let (fixture_reads, rust_reads) = desktop.counts();
@@ -1135,7 +1826,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .into());
             }
+            if !smoke && !live.is_sandboxed_effects() {
+                update_profile_dir = Some(live.directory().to_path_buf());
+            }
             println!("WKWebView closed; live Rust replies={live_reads}");
+        }
+    }
+    drop(backend);
+    drop(_instance_guard);
+    if let Some(profile_dir) = update_profile_dir {
+        if let Err(err) = maybe_spawn_macos_update_helper(&profile_dir, &executable) {
+            eprintln!("macOS update install skipped: {err}");
         }
     }
     Ok(())
@@ -1326,6 +2027,7 @@ mod tests {
             &mut compose,
             &mut translate,
             true,
+            None,
             cursor,
             shared_out,
         )
@@ -1494,6 +2196,7 @@ mod tests {
             &mut compose,
             &mut translate,
             true,
+            None,
             io::Cursor::new(input_data.into_bytes()),
             Arc::clone(&shared_out),
         )
@@ -1526,6 +2229,7 @@ mod tests {
             &mut compose,
             &mut translate,
             true,
+            None,
             io::Cursor::new(loop_input.into_bytes()),
             Arc::clone(&shared_out),
         )
@@ -1568,6 +2272,7 @@ mod tests {
                 compose: &mut compose,
                 translate: &mut translate,
                 quit_guard: &mut qg,
+                pending_startup_receipt: &mut None,
                 spoke_pool: &pool,
                 output: &shared_out,
                 smoke: true,
@@ -1611,6 +2316,7 @@ mod tests {
                 spoke_pool: &pool,
                 output: &shared_out,
                 smoke: smoke_flag,
+                pending_startup_receipt: &mut None,
             };
             let opened =
                 try_dispatch_window(origin_win, origin_key, &resume_open, Some(30), &mut ctx)
@@ -1626,5 +2332,35 @@ mod tests {
             .unwrap();
             assert_eq!(seed["value"]["draftBodyEpoch"].as_u64(), expect_epoch);
         }
+    }
+
+    #[test]
+    fn startup_receipt_writes_private_json_on_startup_ready() {
+        let root = tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap();
+        let canon = fs::canonicalize(root.path()).unwrap();
+        let staging = canon.join(".morrow-update-v2.2.0");
+        fs::create_dir_all(&staging).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let receipt_path = staging.join("receipt.json");
+        let nonce = "a".repeat(64);
+        let record = StartupReceiptRecord {
+            staging: staging.clone(),
+            receipt_path: receipt_path.clone(),
+            nonce: nonce.clone(),
+            target: canon.join("Morrow Mail.app").to_string_lossy().into_owned(),
+            version: app_version(),
+        };
+        write_startup_receipt(&record).unwrap();
+        let loaded =
+            live::read_private_json_nofollow(&receipt_path, live::current_uid(), 16_384).unwrap();
+        assert_eq!(loaded["nonce"], nonce);
+        assert_eq!(loaded["version"], app_version());
+        assert_eq!(loaded["pid"], std::process::id());
     }
 }

@@ -14,8 +14,11 @@ const isRegularFile = (relPath) => Boolean(fs.statSync(path.join(root, relPath),
 // Allowed Command::new(...) argument expressions in non-official dev launchers/fixtures.
 const ALLOWED_DEV_COMMANDS = new Map([
   ["rust/desktop-macos/build.rs", ['"xcrun"']],
-  ["rust/desktop-macos/src/main.rs", ["binary", "adapter"]],
-  ["rust/desktop-windows/src/webview.rs", ["package.join(WRITER)"]],
+  [
+    "rust/desktop-macos/src/main.rs",
+    ['"/usr/bin/plutil"', '"/usr/bin/codesign"', '"/usr/bin/open"', "update_helper", "binary", "adapter"],
+  ],
+  ["rust/desktop-windows/src/webview.rs", ["verified_installer", "package.join(WRITER)"]],
   ["rust/desktop-fixture/templates.rs", ["&self.templates", 'concat!(env!("OUT_DIR"), "/morrow-webview")']],
   ["rust/desktop-fixture/local_folders.rs", ["helper"]],
   ["rust/desktop-fixture/dev_profile.rs", ['"powershell.exe"']],

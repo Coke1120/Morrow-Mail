@@ -1214,6 +1214,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     self.hideMainAfterFullScreenExit = NO;
     if (self.stdinClosed) return NSTerminateNow;
     if (self.composeWindows.count) {
+        [self rustReply:@{@"source": @"cancelPendingUpdate"}];
         for (ComposeWindow *compose in self.composeWindows.allValues) {
             [compose.window performClose:nil];
         }
@@ -1251,6 +1252,8 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
                     if ([alert runModal] == NSAlertSecondButtonReturn) {
                         [strongSelf rustReply:@{@"source": @"confirmQuitAnyway"}];
                         [NSApp terminate:nil];
+                    } else {
+                        [strongSelf rustReply:@{@"source": @"cancelPendingUpdate"}];
                     }
                 });
             } else {

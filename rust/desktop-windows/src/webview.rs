@@ -3,8 +3,9 @@ use crate::{
     dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
     fixture_ipc::{admit, max_payload_bytes},
     live::{
-        ClipboardSink, ExternalUrlSink, LiveProfile, NotificationSink, ProtocolRegistrar,
-        WindowKind, LOCAL_LINK_UNAVAILABLE,
+        clear_pending_install_commit, take_and_verify_windows_install_commit, ClipboardSink,
+        ExternalUrlSink, LiveProfile, NotificationSink, ProtocolRegistrar,
+        VerifiedWindowsInstaller, Win32InstallRegistry, WindowKind, LOCAL_LINK_UNAVAILABLE,
     },
     receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
@@ -24,10 +25,20 @@ use morrow_desktop_runtime::{
         MailNotificationRequest, NotificationDelivery,
     },
     paths::Platform,
+    quit::{
+        prompt as build_quit_prompt, QuitChoice as RuntimeQuitChoice, QuitPromptHandshake,
+        QuitResolution,
+    },
     windows::{place, shell_minimum_size, Size},
 };
 use morrow_ipc_bridge::InvokeChannel;
-use morrow_ipc_dispatcher::{session::WindowKey, Owner, Window as IpcWindow};
+use morrow_ipc_dispatcher::{
+    dedicated::{
+        parse_quit_scheduled_choice, parse_quit_scheduled_shown, QuitChoice as DedicatedQuitChoice,
+    },
+    session::WindowKey,
+    Owner, Window as IpcWindow,
+};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
@@ -324,6 +335,189 @@ enum HostEvent {
     #[allow(dead_code)]
     NotificationClicked(String),
     SecondInstance(Vec<String>),
+    RequestMainQuit,
+}
+
+#[derive(Default)]
+struct QuitGuard {
+    confirmed: bool,
+    handshake: Option<QuitPromptHandshake>,
+    prompt_deadline: Option<Instant>,
+    pending_update_install: bool,
+}
+
+fn app_version() -> String {
+    serde_json::from_str::<Value>(include_str!("../../../package.json"))
+        .ok()
+        .and_then(|val| val["version"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+}
+
+fn random_quit_nonce_hex() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|err| format!("Unable to generate quit prompt nonce: {err}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn deliver_quit_prompt_event(webview: &WebView, channel: &str, payload: &Value) {
+    if let Ok(arg) = js_json_arg(&json!([{
+        "channel": channel,
+        "payload": payload,
+    }])) {
+        let _ = webview.evaluate_script(&format!("window.__morrowDeliverEvents({arg});"));
+    }
+}
+
+fn check_before_quit(
+    live: &mut LiveProfile,
+    webview: &WebView,
+    quit_guard: &mut QuitGuard,
+) -> bool {
+    if quit_guard.confirmed {
+        return true;
+    }
+    if quit_guard.handshake.is_some() {
+        return false;
+    }
+    let list_reply = live.reply_for_key(
+        WindowKey::Main,
+        &json!({
+            "operation": "invoke",
+            "channel": "mail:listScheduled",
+            "payload": {}
+        }),
+    );
+    let filtered_rows;
+    let prompt_input = if list_reply["value"]["success"] == true {
+        if let Some(items) = list_reply["value"]["data"].as_array() {
+            let active: Vec<Value> = items
+                .iter()
+                .filter(|row| matches!(row["status"].as_str(), Some("pending" | "sending")))
+                .cloned()
+                .collect();
+            filtered_rows = Value::Array(active);
+            Some(&filtered_rows)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(prompt) = build_quit_prompt(prompt_input) else {
+        return true;
+    };
+    let Ok(nonce) = random_quit_nonce_hex() else {
+        return false;
+    };
+    let Ok(handshake) = QuitPromptHandshake::start(nonce.clone()) else {
+        return false;
+    };
+    let Ok(mut prompt_val) = serde_json::to_value(&prompt) else {
+        return false;
+    };
+    if let Some(obj) = prompt_val.as_object_mut() {
+        obj.insert("nonce".to_owned(), json!(nonce));
+        if obj.get("uncertain").and_then(Value::as_bool) == Some(true) {
+            obj.entry("title".to_owned())
+                .or_insert_with(|| json!("Quit Morrow Mail?"));
+            obj.entry("body".to_owned()).or_insert_with(|| {
+                json!("Scheduled messages could not be checked right now. Any pending scheduled messages will not send while Morrow Mail is closed.")
+            });
+        }
+    }
+    quit_guard.handshake = Some(handshake);
+    quit_guard.prompt_deadline = Some(Instant::now() + Duration::from_secs(3));
+    deliver_quit_prompt_event(webview, "app:confirmQuitScheduled", &prompt_val);
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_close_main_window(
+    window: &Window,
+    webview: &WebView,
+    backend: &mut Backend,
+    quit_guard: &mut QuitGuard,
+    smoke: bool,
+    force_close_compose_for_update: bool,
+    receipt_render: &mut Option<ReceiptRenderWindow>,
+    reader: &mut Option<Reader>,
+    link_notice: &Option<LinkNoticeWindow>,
+    receipt: &mut Option<ReceiptWindow>,
+    receipts: &mut ReceiptWindows,
+    compose_windows: &mut HashMap<u64, ComposeWindow>,
+    translate_windows: &HashMap<u64, TranslateWindow>,
+    shell_lifecycle: &mut ShellLifecycle,
+    control: &mut ControlFlow,
+) {
+    if !smoke {
+        if let Backend::Live(live) = backend {
+            if !check_before_quit(live, webview, quit_guard) {
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.set_focus();
+                let _ = webview.focus();
+                return;
+            }
+        }
+    }
+    if force_close_compose_for_update && quit_guard.pending_update_install {
+        for child in compose_windows.values_mut() {
+            let _ = child.request_close();
+        }
+    }
+    save_window_state(window, WindowKind::Main, backend);
+    drop(receipt_render.take());
+    close_reader_window(reader, backend);
+    match backend {
+        Backend::Fixture(desktop) => desktop.close_reader(),
+        Backend::Live(live) => live.close_reader(),
+    }
+    close_receipt(receipt, receipts, backend);
+    window.set_visible(false);
+    if shell_lifecycle.close_main(child_window_counts(
+        reader,
+        link_notice,
+        receipt,
+        compose_windows,
+        translate_windows,
+    )) {
+        *control = ControlFlow::Exit;
+    }
+}
+
+fn spawn_verified_windows_installer(verified: &VerifiedWindowsInstaller) -> io::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    let verified_installer = &verified.artifact_path;
+    let mut command = Command::new(verified_installer);
+    command
+        .current_dir(&verified.install_dir)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for key in [
+        "LOCALAPPDATA",
+        "APPDATA",
+        "SystemRoot",
+        "WINDIR",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "TEMP",
+        "TMP",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    ] {
+        if let Some(val) = env::var_os(key) {
+            command.env(key, val);
+        }
+    }
+    command
+        .args(["/S", "/LAUNCH"])
+        .raw_arg(format!("/D={}", verified.install_dir.display()));
+    let _child = command.spawn()?;
+    Ok(())
 }
 
 struct WindowsClipboardSink;
@@ -804,6 +998,8 @@ fn finalize_bridge_reply(
     proxy: &EventLoopProxy<HostEvent>,
     generation: &mut u64,
     shell_lifecycle: ShellLifecycle,
+    quit_guard: &mut QuitGuard,
+    smoke: bool,
     result: &mut Result<String, String>,
     control: &mut ControlFlow,
 ) {
@@ -924,6 +1120,18 @@ fn finalize_bridge_reply(
         }
     }
     let response = reply.as_object_mut().expect("object reply");
+    let trigger_update_quit = matches!(source, Source::Main)
+        && channel == "host:updatePrepared"
+        && !smoke
+        && matches!(&*backend, Backend::Live(live) if !live.is_sandboxed_effects())
+        && response
+            .remove("updateQuitAndInstall")
+            .and_then(|v| v.as_bool())
+            == Some(true);
+    if trigger_update_quit {
+        quit_guard.pending_update_install = true;
+        let _ = proxy.send_event(HostEvent::RequestMainQuit);
+    }
     let title = response.remove("composeTitle");
     let close_id = response.remove("closeCompose").and_then(|id| id.as_u64());
     if let Some(update) = response.remove("translateUpdate") {
@@ -1449,6 +1657,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?);
     }
     let mut shell_lifecycle = ShellLifecycle::default();
+    let mut quit_guard = QuitGuard::default();
     let mut generation = 0;
     let mut smoke_readers_closed = 0;
     let close_reader = |reader: &mut Option<Reader>, backend: &mut Backend, focus_main: bool| {
@@ -1471,11 +1680,37 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut result: Result<String, String> =
         Err("WebView2 window closed before smoke completed".to_owned());
     let exit_code = event_loop.run_return(|event, target, control| {
-        *control = deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
-        if deadline.is_some_and(|time| Instant::now() >= time) {
+        let now = Instant::now();
+        let next_wait = match (deadline, quit_guard.prompt_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        *control = next_wait.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+        if deadline.is_some_and(|time| now >= time) {
             result = Err("WebView2 smoke timed out".into());
             *control = ControlFlow::Exit;
             return;
+        }
+        if quit_guard.prompt_deadline.is_some_and(|time| now >= time) {
+            quit_guard.prompt_deadline = None;
+            let dismissed_nonce = quit_guard.handshake.as_mut().and_then(|hs| {
+                let n = hs.nonce().to_owned();
+                hs.on_timeout().map(|_| n)
+            });
+            if let Some(nonce) = dismissed_nonce {
+                quit_guard.handshake = None;
+                quit_guard.pending_update_install = false;
+                if let Backend::Live(live) = &backend {
+                    clear_pending_install_commit(live.directory());
+                }
+                if !shell_lifecycle.is_shell_closed() {
+                    deliver_quit_prompt_event(
+                        &webview,
+                        "app:dismissQuitScheduled",
+                        &json!({ "nonce": nonce }),
+                    );
+                }
+            }
         }
         match event {
             Event::WindowEvent {
@@ -1483,20 +1718,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 window_id,
                 ..
             } if window_id == window.id() => {
-                save_window_state(&window, WindowKind::Main, &backend);
-                drop(receipt_render.take());
-                close_reader(&mut reader, &mut backend, false);
-                close_receipt(&mut receipt, &mut receipts, &mut backend);
-                window.set_visible(false);
-                if shell_lifecycle.close_main(child_window_counts(
-                    &reader,
+                try_close_main_window(
+                    &window,
+                    &webview,
+                    &mut backend,
+                    &mut quit_guard,
+                    smoke,
+                    false,
+                    &mut receipt_render,
+                    &mut reader,
                     &link_notice,
-                    &receipt,
-                    &compose_windows,
+                    &mut receipt,
+                    &mut receipts,
+                    &mut compose_windows,
                     &translate_windows,
-                )) {
-                    *control = ControlFlow::Exit;
-                }
+                    &mut shell_lifecycle,
+                    control,
+                );
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -1569,6 +1807,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("Unable to request fixture Compose close: {error}");
                     }
                 }
+            }
+            Event::UserEvent(HostEvent::RequestMainQuit) => {
+                try_close_main_window(
+                    &window,
+                    &webview,
+                    &mut backend,
+                    &mut quit_guard,
+                    smoke,
+                    true,
+                    &mut receipt_render,
+                    &mut reader,
+                    &link_notice,
+                    &mut receipt,
+                    &mut receipts,
+                    &mut compose_windows,
+                    &translate_windows,
+                    &mut shell_lifecycle,
+                    control,
+                );
             }
             Event::UserEvent(HostEvent::SecondInstance(args)) => {
                 let link_arg = extract_message_link_args(&args);
@@ -1758,6 +2015,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &proxy,
                     &mut generation,
                     shell_lifecycle,
+                    &mut quit_guard,
+                    smoke,
                     &mut result,
                     control,
                 );
@@ -1896,7 +2155,44 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             json!({ "value": receipts.reply(generation, command).expect("current receipt") })
                         }
                         Ok(Some(Owner::Bus | Owner::Main | Owner::Reader | Owner::AiSetup)) => {
-                            if matches!(source, Source::Reader(_))
+                            if matches!(source, Source::Main) && channel == "app:quitScheduledShown" {
+                                if let Ok(nonce) = parse_quit_scheduled_shown(
+                                    request.get("payload").unwrap_or(&Value::Null),
+                                ) {
+                                    if let Some(hs) = quit_guard.handshake.as_mut() {
+                                        if hs.on_shown(&nonce) {
+                                            quit_guard.prompt_deadline = None;
+                                        }
+                                    }
+                                }
+                                json!({ "value": Value::Null })
+                            } else if matches!(source, Source::Main) && channel == "app:quitScheduledChoice" {
+                                quit_guard.prompt_deadline = None;
+                                if let Ok((nonce, choice)) = parse_quit_scheduled_choice(
+                                    request.get("payload").unwrap_or(&Value::Null),
+                                ) {
+                                    let rt_choice = match choice {
+                                        DedicatedQuitChoice::Quit => RuntimeQuitChoice::Quit,
+                                        DedicatedQuitChoice::Stay => RuntimeQuitChoice::Stay,
+                                        DedicatedQuitChoice::View => RuntimeQuitChoice::View,
+                                    };
+                                    if let Some(hs) = quit_guard.handshake.as_mut() {
+                                        if let Some(res) = hs.on_choice(&nonce, rt_choice) {
+                                            quit_guard.handshake = None;
+                                            if res == QuitResolution::Quit {
+                                                quit_guard.confirmed = true;
+                                                let _ = proxy.send_event(HostEvent::RequestMainQuit);
+                                            } else {
+                                                quit_guard.pending_update_install = false;
+                                                if let Backend::Live(live) = &backend {
+                                                    clear_pending_install_commit(live.directory());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                json!({ "value": Value::Null })
+                            } else if matches!(source, Source::Reader(_))
                                 && channel == "reader:copyLocalMessageLink"
                                 && !reader
                                     .as_ref()
@@ -2177,6 +2473,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &proxy,
                     &mut generation,
                     shell_lifecycle,
+                    &mut quit_guard,
+                    smoke,
                     &mut result,
                     control,
                 );
@@ -2207,6 +2505,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if exit_code != 0 {
         return Err(format!("Native window exited with status {exit_code}").into());
     }
+    let live_profile_dir = match &backend {
+        Backend::Live(live) => Some(live.directory().to_path_buf()),
+        Backend::Fixture(_) => None,
+    };
+    let should_install_update = !smoke
+        && quit_guard.pending_update_install
+        && matches!(&backend, Backend::Live(live) if !live.is_sandboxed_effects());
     match &backend {
         Backend::Fixture(desktop) => {
             let (fixture_reads, rust_reads) = desktop.counts();
@@ -2238,6 +2543,29 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             println!("WebView2 closed; live Rust replies={live_reads}");
+        }
+    }
+    drop(backend);
+    drop(instance_guard);
+    if let Some(profile_dir) = live_profile_dir {
+        if should_install_update {
+            let current_exe = env::current_exe()?;
+            match take_and_verify_windows_install_commit(
+                &profile_dir,
+                &current_exe,
+                &app_version(),
+                &Win32InstallRegistry,
+            ) {
+                Ok(Some(verified)) => {
+                    spawn_verified_windows_installer(&verified)?;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("Skipped Windows update installer launch: {err}");
+                }
+            }
+        } else {
+            clear_pending_install_commit(&profile_dir);
         }
     }
     Ok(())
