@@ -243,6 +243,10 @@ try {
   run(binary, [root, "--live-profile", profile, "--smoke"]);
 
   assert.equal(sha256(mailDb), beforeMailSha, "Synthetic mail.sqlite must remain untouched");
+  assert.ok(
+    !fs.existsSync(path.join(profile, "secrets")),
+    "Sandboxed --live-profile --smoke must not create vault secrets directory",
+  );
 
   const savedSettings = JSON.parse(fs.readFileSync(path.join(profile, "settings.json"), "utf8"));
   assert.equal(savedSettings.theme, "dark");
@@ -422,6 +426,10 @@ try {
       webkitRoots.some(hasUuidStore),
       `Expected persistent WKWebsiteDataStore folder ${expectedStoreUuid} under ${webkitRoots.join(" or ")}`,
     );
+    assert.ok(
+      !fs.existsSync(path.join(z203Profile, "secrets")),
+      "Sandboxed --live-profile with MORROW_MAIL_SECRETS=memory must not create vault secrets directory",
+    );
   } finally {
     const storeParent = path.join(os.homedir(), "Library", "WebKit", "morrow-webview", "WebsiteDataStore");
     if (fs.existsSync(storeParent)) {
@@ -579,6 +587,10 @@ db.close()`,
     "Tampered cold-start morrow-message:// URL did not report generic rejection",
   );
   assert.equal(sha256(mailDb), beforeMailSha, "Invalid cold-start URL check must leave mail.sqlite untouched");
+  assert.ok(
+    !fs.existsSync(path.join(profile, "secrets")),
+    "Cold-start --live-profile --smoke runs must not create vault secrets directory",
+  );
 
   // Exercise default live smoke path (without --live-profile) using isolated MORROW_USER_DATA + MORROW_MAIL_SECRETS=memory.
   const defaultProfile = fs.mkdtempSync(path.join(tempRoot, "morrow-default-live-"));
@@ -614,6 +626,10 @@ db.close()`,
       },
     );
     assert.equal(sha256(defaultDb), beforeDefaultSha, "Default live smoke must leave mail.sqlite untouched");
+    assert.ok(
+      !fs.existsSync(path.join(defaultProfile, "secrets")),
+      "Default live smoke must not create vault secrets directory",
+    );
   } finally {
     if (fs.existsSync(defaultLink)) fs.unlinkSync(defaultLink);
     fs.rmSync(defaultProfile, { recursive: true, force: true });
@@ -647,6 +663,14 @@ db.close()`,
     const legacySettings = JSON.parse(fs.readFileSync(path.join(legacyDir, "settings.json"), "utf8"));
     assert.equal(legacySettings.theme, "dark", "Expected default live smoke to resolve legacy morrow-mail profile");
     assert.ok(!fs.existsSync(path.join(standardDir, "settings.json")), "Shell-only Morrow Mail must not receive settings.json");
+    assert.ok(
+      !fs.existsSync(path.join(legacyDir, "secrets")),
+      "Fake-HOME default live smoke must not create legacy vault secrets directory",
+    );
+    assert.ok(
+      !fs.existsSync(path.join(standardDir, "secrets")),
+      "Fake-HOME default live smoke must not create standard vault secrets directory",
+    );
   } finally {
     fs.rmSync(fakeHome, { recursive: true, force: true });
   }
