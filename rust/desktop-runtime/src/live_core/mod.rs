@@ -498,6 +498,63 @@ impl SyncCoordinator {
     }
 }
 
+#[derive(Default)]
+struct AccountActionGate {
+    busy: Mutex<bool>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+pub(crate) struct ActionPublishCoordinator {
+    gates: Mutex<HashMap<String, Arc<AccountActionGate>>>,
+}
+
+pub(crate) struct ActionPublishPermit {
+    gate: Arc<AccountActionGate>,
+}
+
+impl Drop for ActionPublishPermit {
+    fn drop(&mut self) {
+        {
+            let mut guard = match self.gate.busy.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = false;
+        }
+        self.gate.cv.notify_all();
+    }
+}
+
+impl ActionPublishCoordinator {
+    pub(crate) fn lock_account(&self, account_id: &str) -> ActionPublishPermit {
+        let gate = {
+            let mut guard = match self.gates.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            Arc::clone(
+                guard
+                    .entry(account_id.to_owned())
+                    .or_insert_with(|| Arc::new(AccountActionGate::default())),
+            )
+        };
+        let mut guard = match gate.busy.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while *guard {
+            guard = match gate.cv.wait(guard) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        *guard = true;
+        drop(guard);
+        ActionPublishPermit { gate }
+    }
+}
+
 pub(crate) struct LiveState {
     pub(crate) reader_seed: Option<Value>,
     pub(crate) receipts: ReceiptState,
@@ -615,6 +672,9 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) scheduled_send_gate: Arc<Mutex<()>>,
     scheduled_thread: Arc<Option<ScheduledThreadGuard>>,
     pub(crate) sync_coordinator: Arc<SyncCoordinator>,
+    pub(crate) action_publish: Arc<ActionPublishCoordinator>,
+    pub(crate) action_wake: Arc<ScheduledWake>,
+    action_thread: Arc<Option<ScheduledThreadGuard>>,
     pub(crate) bg_sync_wake: Arc<ScheduledWake>,
     pub(crate) idle_signal: IdleSignal,
     pub(crate) idle_cancel: ImapIdleCancelHandle,
@@ -646,6 +706,9 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             scheduled_send_gate: Arc::clone(&self.scheduled_send_gate),
             scheduled_thread: Arc::clone(&self.scheduled_thread),
             sync_coordinator: Arc::clone(&self.sync_coordinator),
+            action_publish: Arc::clone(&self.action_publish),
+            action_wake: Arc::clone(&self.action_wake),
+            action_thread: Arc::clone(&self.action_thread),
             bg_sync_wake: Arc::clone(&self.bg_sync_wake),
             idle_signal: self.idle_signal.clone(),
             idle_cancel: self.idle_cancel.clone(),
@@ -767,6 +830,9 @@ impl<E: PlatformEffects> LiveCore<E> {
             scheduled_send_gate: Arc::new(Mutex::new(())),
             scheduled_thread: Arc::new(None),
             sync_coordinator: Arc::new(SyncCoordinator::default()),
+            action_publish: Arc::new(ActionPublishCoordinator::default()),
+            action_wake: Arc::new(ScheduledWake::default()),
+            action_thread: Arc::new(None),
             bg_sync_wake: Arc::new(ScheduledWake::default()),
             idle_signal: IdleSignal::new(),
             idle_cancel: ImapIdleCancelHandle::default(),
@@ -836,6 +902,18 @@ impl<E: PlatformEffects> LiveCore<E> {
                 }));
             }
 
+            let action_core = core.clone_without_scheduler();
+            let action_wake_ref = Arc::clone(&core.action_wake);
+            if let Ok(handle) = thread::Builder::new()
+                .name("morrow-mail-actions".to_owned())
+                .spawn(move || handlers::background_action_settlement_loop(action_core))
+            {
+                core.action_thread = Arc::new(Some(ScheduledThreadGuard {
+                    wake: action_wake_ref,
+                    handle: Mutex::new(Some(handle)),
+                }));
+            }
+
             let bg_core = core.clone_without_scheduler();
             let bg_wake_ref = Arc::clone(&core.bg_sync_wake);
             if let Ok(handle) = thread::Builder::new()
@@ -884,6 +962,9 @@ impl<E: PlatformEffects> LiveCore<E> {
             scheduled_send_gate: Arc::clone(&self.scheduled_send_gate),
             scheduled_thread: Arc::new(None),
             sync_coordinator: Arc::clone(&self.sync_coordinator),
+            action_publish: Arc::clone(&self.action_publish),
+            action_wake: Arc::clone(&self.action_wake),
+            action_thread: Arc::new(None),
             bg_sync_wake: Arc::clone(&self.bg_sync_wake),
             idle_signal: self.idle_signal.clone(),
             idle_cancel: self.idle_cancel.clone(),
@@ -912,6 +993,10 @@ impl<E: PlatformEffects> LiveCore<E> {
 
     pub(crate) fn notify_scheduled_wake(&self) {
         self.scheduled_wake.notify();
+    }
+
+    pub(crate) fn notify_action_wake(&self) {
+        self.action_wake.notify();
     }
 
     pub(crate) fn notify_bg_sync_wake(&self) {
