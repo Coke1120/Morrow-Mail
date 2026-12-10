@@ -1,4 +1,4 @@
-use crate::{is_known_error_code, API_VERSION};
+use crate::{is_known_error_code, runtime_bridge::ListenStatus, API_VERSION};
 use morrow_ipc_dispatcher::spoke::{validate_external_url, HttpsProbeTransport, SpokeHost};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
@@ -9,7 +9,10 @@ use std::{
     io::{ErrorKind, Read, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use time::format_description::well_known::Rfc3339;
@@ -19,15 +22,18 @@ use uuid::Uuid;
 pub(crate) const PORT: u16 = 47831;
 const CALL_PATH: &str = "/api/bot/v1/call";
 const SERVE_CAPABILITY: &str = "com.coke1120.morrow-mail/bot-access";
-const MAX_STORE_BYTES: usize = 1024 * 1024;
-const MAX_AUDIT_BYTES: usize = 4 * 1024 * 1024;
-const DRAFT_STORE_CAP: usize = 2 * 1024 * 1024;
-const AUDIT_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
+pub(crate) const MAX_STORE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_AUDIT_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const DRAFT_STORE_CAP: usize = 2 * 1024 * 1024;
+pub(crate) const AUDIT_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
 const DEFAULT_EXPIRY_DAYS: i64 = 7;
 const MAX_EXPIRY_DAYS: i64 = 30;
 const MAX_ACCOUNTS: usize = 5;
 const PROBE_TIMEOUT_MS: u64 = 5000;
 const PROBE_MAX_BYTES: usize = 8192;
+
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+static DRAFTS_LOCK: Mutex<()> = Mutex::new(());
 
 const DEFAULT_CAPABILITIES: [&str; 4] = [
     "accounts.read",
@@ -57,7 +63,7 @@ fn bot_err(message: impl Into<String>) -> String {
     message.into()
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -66,24 +72,24 @@ fn now_secs() -> i64 {
     .unwrap_or(0)
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
-fn iso_after_secs(secs: i64) -> String {
+pub(crate) fn iso_after_secs(secs: i64) -> String {
     let dt = OffsetDateTime::now_utc() + time::Duration::seconds(secs);
     dt.format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
-fn today_utc() -> String {
+pub(crate) fn today_utc() -> String {
     let iso = now_iso();
     iso.get(..10).unwrap_or("1970-01-01").to_owned()
 }
 
-fn parse_iso_ms(raw: &str) -> Option<i128> {
+pub(crate) fn parse_iso_ms(raw: &str) -> Option<i128> {
     OffsetDateTime::parse(raw, &Rfc3339)
         .ok()
         .map(|dt| dt.unix_timestamp_nanos() / 1_000_000)
@@ -108,7 +114,7 @@ fn base64url_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
     for b in digest {
@@ -149,7 +155,7 @@ fn check_no_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     !meta.file_type().is_symlink()
 }
 
-fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), String> {
+pub(crate) fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), String> {
     if !check_no_reparse_or_symlink(meta) || !meta.is_file() {
         return Err("Refusing to access a non-regular or symbolic-linked file.".to_owned());
     }
@@ -163,7 +169,7 @@ fn check_regular_single_link(meta: &fs::Metadata) -> Result<(), String> {
     Ok(())
 }
 
-fn check_dir_no_symlink(dir: &Path) -> Result<(), String> {
+pub(crate) fn check_dir_no_symlink(dir: &Path) -> Result<(), String> {
     let meta =
         fs::symlink_metadata(dir).map_err(|_| "Bot access directory is unavailable.".to_owned())?;
     if !check_no_reparse_or_symlink(&meta) || !meta.is_dir() {
@@ -172,7 +178,7 @@ fn check_dir_no_symlink(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_nofollow_flags(opts: &mut OpenOptions) {
+pub(crate) fn apply_nofollow_flags(opts: &mut OpenOptions) {
     #[cfg(any(
         target_os = "macos",
         target_os = "freebsd",
@@ -203,7 +209,10 @@ fn apply_nofollow_flags(opts: &mut OpenOptions) {
     let _ = opts;
 }
 
-fn read_private_file_nofollow(path: &Path, max_bytes: usize) -> Result<Option<String>, String> {
+pub(crate) fn read_private_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
     if let Some(parent) = path.parent() {
         check_dir_no_symlink(parent)?;
     }
@@ -238,7 +247,7 @@ fn read_private_file_nofollow(path: &Path, max_bytes: usize) -> Result<Option<St
         .map_err(|e| e.to_string())
 }
 
-fn write_private_atomic(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_private_atomic(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         match fs::symlink_metadata(parent) {
             Ok(meta) => {
@@ -304,10 +313,19 @@ fn write_private_atomic(path: &Path, text: &str) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(err.to_string());
     }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let mut dir_opts = OpenOptions::new();
+        dir_opts.read(true);
+        apply_nofollow_flags(&mut dir_opts);
+        if let Ok(dir_file) = dir_opts.open(parent) {
+            let _ = dir_file.sync_all();
+        }
+    }
     Ok(())
 }
 
-fn is_uuid(s: &str) -> bool {
+pub(crate) fn is_uuid(s: &str) -> bool {
     Uuid::parse_str(s).is_ok()
 }
 
@@ -342,7 +360,7 @@ fn expiry_valid(expiry: &Value) -> bool {
     }
 }
 
-fn expiry_allows(expiry: &Value, now_ms: i128) -> bool {
+pub(crate) fn expiry_allows(expiry: &Value, now_ms: i128) -> bool {
     if !expiry_valid(expiry) {
         return false;
     }
@@ -486,12 +504,12 @@ fn validate_store(store: &Value) -> bool {
         .is_some_and(|grants| grants.iter().all(|g| valid_grant(g, installation_id)))
 }
 
-struct LoadedStore {
-    ok: bool,
-    store: Option<Value>,
+pub(crate) struct LoadedStore {
+    pub(crate) ok: bool,
+    pub(crate) store: Option<Value>,
 }
 
-fn load_store(profile_dir: &Path) -> LoadedStore {
+pub(crate) fn load_store(profile_dir: &Path) -> LoadedStore {
     let path = profile_dir.join("bot-access.json");
     let raw = match read_private_file_nofollow(&path, MAX_STORE_BYTES) {
         Ok(Some(raw)) => raw,
@@ -546,7 +564,7 @@ fn ensure_store(profile_dir: &Path) -> Result<Value, String> {
     Ok(loaded.store.unwrap_or_else(empty_store))
 }
 
-fn save_store(profile_dir: &Path, store: &Value) -> Result<(), String> {
+pub(crate) fn save_store(profile_dir: &Path, store: &Value) -> Result<(), String> {
     let text = format!(
         "{}\n",
         serde_json::to_string_pretty(store).map_err(|e| e.to_string())?
@@ -557,6 +575,68 @@ fn save_store(profile_dir: &Path, store: &Value) -> Result<(), String> {
         ));
     }
     write_private_atomic(&profile_dir.join("bot-access.json"), &text)
+}
+
+pub(crate) fn record_grant_usage(profile_dir: &Path, client_id: &str, bytes_delta: usize) {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let loaded = load_store(profile_dir);
+    if !loaded.ok {
+        return;
+    }
+    let Some(mut store) = loaded.store else {
+        return;
+    };
+    let today = today_utc();
+    let Some(grants) = store["grants"].as_array_mut() else {
+        return;
+    };
+    let Some(grant) = grants
+        .iter_mut()
+        .find(|g| g["clientId"].as_str() == Some(client_id))
+    else {
+        return;
+    };
+    if !grant["revokedAt"].is_null() {
+        return;
+    }
+    if grant["bytesDay"].as_str() != Some(today.as_str()) {
+        grant["bytesDay"] = Value::String(today);
+        grant["bytesToday"] = json!(0);
+    }
+    let prev = grant["bytesToday"].as_i64().unwrap_or(0).max(0);
+    let add = i64::try_from(bytes_delta).unwrap_or(i64::MAX);
+    grant["bytesToday"] = json!(prev.saturating_add(add));
+    grant["lastUsedAt"] = Value::String(now_iso());
+    let _ = save_store(profile_dir, &store);
+}
+
+pub(crate) fn note_draft_submission(profile_dir: &Path, client_id: &str) -> i64 {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let loaded = load_store(profile_dir);
+    if !loaded.ok {
+        return 0;
+    }
+    let Some(mut store) = loaded.store else {
+        return 0;
+    };
+    let today = today_utc();
+    let Some(grants) = store["grants"].as_array_mut() else {
+        return 0;
+    };
+    let Some(grant) = grants
+        .iter_mut()
+        .find(|g| g["clientId"].as_str() == Some(client_id))
+    else {
+        return 0;
+    };
+    if grant["draftsDay"].as_str() != Some(today.as_str()) {
+        grant["draftsDay"] = Value::String(today);
+        grant["draftsToday"] = json!(0);
+    }
+    let next = grant["draftsToday"].as_i64().unwrap_or(0).max(0) + 1;
+    grant["draftsToday"] = json!(next);
+    let _ = save_store(profile_dir, &store);
+    next
 }
 
 fn public_proactive(value: &Value) -> Value {
@@ -607,7 +687,7 @@ fn public_grant(grant: &Value, now_ms: i128, today: &str) -> Value {
     })
 }
 
-fn live_grant_exists(store: &Value, now_ms: i128) -> bool {
+pub(crate) fn live_grant_exists(store: &Value, now_ms: i128) -> bool {
     store["grants"].as_array().is_some_and(|grants| {
         grants.iter().any(|g| {
             g["revokedAt"].is_null()
@@ -791,22 +871,234 @@ fn audit_recent(profile_dir: &Path, limit: usize) -> Vec<Value> {
     rows
 }
 
-fn read_receipts(profile_dir: &Path, filename: &str, limit: usize) -> (bool, Vec<Value>) {
+fn clean_canonical_path(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    if let Some(raw) = resolved.to_str() {
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            if !stripped.starts_with(r"UNC\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    resolved
+}
+
+fn is_native_launcher_candidate(path: &Path, check_unix_exec_bit: bool) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if check_regular_single_link(&meta).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    if check_unix_exec_bit {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    let _ = check_unix_exec_bit;
+    true
+}
+
+fn find_source_mcp_script(exe_path: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
+    for base in [cwd, exe_path.and_then(|p| p.parent())].into_iter().flatten() {
+        for ancestor in base.ancestors().take(8) {
+            let candidate = ancestor.join("scripts").join("morrow-mcp.js");
+            if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                if check_regular_single_link(&meta).is_ok() {
+                    return Some(clean_canonical_path(&candidate));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn detect_mcp_info_for(
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+    is_windows: bool,
+    platform: &str,
+) -> Value {
+    let native_name = if is_windows {
+        "morrow-mcp-native.exe"
+    } else {
+        "morrow-mcp-native"
+    };
+    if let Some(exe_dir) = exe_path.and_then(|p| p.parent()) {
+        let native_candidate = exe_dir.join(native_name);
+        if is_native_launcher_candidate(&native_candidate, !is_windows) {
+            let path_str = clean_canonical_path(&native_candidate)
+                .to_string_lossy()
+                .into_owned();
+            return json!({
+                "transport": "stdio",
+                "mode": "native",
+                "requiresNode": false,
+                "command": path_str,
+                "launcherAvailable": true,
+                "launcherPath": path_str,
+                "sourceCheckout": false,
+                "platform": platform,
+                "remoteMcp": false,
+            });
+        }
+    }
+    if let Some(script_path) = find_source_mcp_script(exe_path, cwd) {
+        let path_str = script_path.to_string_lossy().into_owned();
+        return json!({
+            "transport": "stdio",
+            "mode": "node",
+            "requiresNode": true,
+            "command": "node",
+            "launcherAvailable": true,
+            "launcherPath": path_str,
+            "sourceCheckout": true,
+            "minimumNodeMajor": 20,
+            "platform": platform,
+            "remoteMcp": false,
+        });
+    }
+    json!({
+        "transport": "stdio",
+        "mode": "node",
+        "requiresNode": true,
+        "command": "node",
+        "launcherAvailable": false,
+        "launcherPath": Value::Null,
+        "sourceCheckout": true,
+        "minimumNodeMajor": 20,
+        "platform": platform,
+        "remoteMcp": false,
+    })
+}
+
+pub(crate) fn detect_mcp_info() -> Value {
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let exe_path = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    detect_mcp_info_for(
+        exe_path.as_deref(),
+        cwd.as_deref(),
+        cfg!(windows),
+        platform,
+    )
+}
+
+fn read_receipts_array(profile_dir: &Path, filename: &str) -> (bool, Vec<Value>) {
     let path = profile_dir.join(filename);
     let raw = match read_private_file_nofollow(&path, MAX_STORE_BYTES) {
         Ok(Some(raw)) => raw,
         Ok(None) => return (true, Vec::new()),
         Err(_) => return (false, Vec::new()),
     };
-    let Ok(Value::Array(mut arr)) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
         return (false, Vec::new());
     };
-    arr.reverse();
-    arr.truncate(limit);
-    (true, arr)
+    match parsed {
+        Value::Array(arr) => (true, arr),
+        Value::Object(mut obj) => {
+            if let Some(ver) = obj.get("version") {
+                if ver.as_i64() != Some(1) {
+                    return (false, Vec::new());
+                }
+            }
+            match obj.remove("receipts") {
+                Some(Value::Array(arr)) => (true, arr),
+                _ => (false, Vec::new()),
+            }
+        }
+        _ => (false, Vec::new()),
+    }
 }
 
-fn load_drafts_store(profile_dir: &Path) -> Result<Value, String> {
+fn read_receipts(profile_dir: &Path, filename: &str, limit: usize) -> (bool, Vec<Value>) {
+    let (ok, mut arr) = read_receipts_array(profile_dir, filename);
+    if !ok {
+        return (false, Vec::new());
+    }
+    arr.reverse();
+    arr.truncate(limit);
+    let projected = arr
+        .into_iter()
+        .map(|row| {
+            if filename == "bot-send-receipts.json" && row.get("auditId").is_some() {
+                let recipients = if row.get("recipientSummary").is_some() {
+                    row["recipientSummary"].clone()
+                } else if row.get("recipients").is_some() {
+                    row["recipients"].clone()
+                } else {
+                    json!({ "to": [], "cc": [], "bcc": [] })
+                };
+                let mut item = json!({
+                    "auditId": row["auditId"],
+                    "state": row["state"],
+                    "accountId": row["accountId"],
+                    "recipientSummary": recipients,
+                    "subject": row["subject"],
+                    "claimedAt": row["claimedAt"],
+                    "finishedAt": row["finishedAt"],
+                });
+                if row.get("partial") == Some(&Value::Bool(true)) {
+                    item["partial"] = json!(true);
+                }
+                if let Some(warning) = row.get("warning").filter(|v| !v.is_null()) {
+                    item["warning"] = warning.clone();
+                }
+                item
+            } else if filename == "bot-mail-action-receipts.json"
+                && row.get("receiptId").is_some()
+                && row.get("operation").is_some()
+            {
+                let state = row["state"].as_str().unwrap_or("unknown");
+                let mut item = json!({
+                    "receiptId": row["receiptId"],
+                    "requestId": row["requestId"],
+                    "operation": row["operation"],
+                    "accountId": row["accountId"],
+                    "messageId": row["messageId"],
+                    "createdAt": row["createdAt"],
+                    "state": state,
+                    "providerConfirmed": state == "completed",
+                });
+                if state == "completed" {
+                    if let Some(undo_id) = row.get("undoOpId").and_then(Value::as_str) {
+                        if !undo_id.is_empty() {
+                            item["undoOpId"] = json!(undo_id);
+                        }
+                    }
+                }
+                if let Some(code) = row.get("errorCode").and_then(Value::as_str) {
+                    if !code.is_empty() {
+                        item["errorCode"] = json!(code);
+                    }
+                }
+                if let Some(warning) = row.get("warning").and_then(Value::as_str) {
+                    if !warning.is_empty() {
+                        item["warning"] = json!(warning);
+                    }
+                }
+                item
+            } else {
+                row
+            }
+        })
+        .collect();
+    (true, projected)
+}
+
+pub(crate) fn with_drafts_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = DRAFTS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    f()
+}
+
+pub(crate) fn load_drafts_store(profile_dir: &Path) -> Result<Value, String> {
     let path = profile_dir.join("bot-draft-proposals.json");
     let Some(raw) = read_private_file_nofollow(&path, DRAFT_STORE_CAP)
         .map_err(|_| bot_err("STORE_UNAVAILABLE"))?
@@ -820,7 +1112,7 @@ fn load_drafts_store(profile_dir: &Path) -> Result<Value, String> {
     Ok(parsed)
 }
 
-fn save_drafts_store(profile_dir: &Path, store: &Value) -> Result<(), String> {
+pub(crate) fn save_drafts_store(profile_dir: &Path, store: &Value) -> Result<(), String> {
     let text = format!(
         "{}\n",
         serde_json::to_string(store).map_err(|e| e.to_string())?
@@ -831,7 +1123,7 @@ fn save_drafts_store(profile_dir: &Path, store: &Value) -> Result<(), String> {
     write_private_atomic(&profile_dir.join("bot-draft-proposals.json"), &text)
 }
 
-fn draft_expired(row: &Value, now_ms: i128) -> bool {
+pub(crate) fn draft_expired(row: &Value, now_ms: i128) -> bool {
     row["expiresAt"]
         .as_str()
         .and_then(parse_iso_ms)
@@ -882,6 +1174,14 @@ fn drafts_list_local(profile_dir: &Path) -> (bool, Vec<Value>) {
 }
 
 pub(crate) fn snapshot(host: &dyn SpokeHost, profile_dir: &Path) -> Value {
+    snapshot_with_listen(host, profile_dir, None)
+}
+
+pub(crate) fn snapshot_with_listen(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    listen_status: Option<&ListenStatus>,
+) -> Value {
     let loaded = load_store(profile_dir);
     let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
     let today = today_utc();
@@ -918,6 +1218,9 @@ pub(crate) fn snapshot(host: &dyn SpokeHost, profile_dir: &Path) -> Value {
     let (_, sends) = read_receipts(profile_dir, "bot-send-receipts.json", 8);
     let (mail_actions_avail, mail_actions) =
         read_receipts(profile_dir, "bot-mail-action-receipts.json", 8);
+    let listen = listen_status
+        .map(ListenStatus::to_json)
+        .unwrap_or_else(|| json!({ "listening": false, "host": "127.0.0.1", "port": PORT }));
 
     json!({
         "available": available,
@@ -927,7 +1230,7 @@ pub(crate) fn snapshot(host: &dyn SpokeHost, profile_dir: &Path) -> Value {
         "serveCapability": SERVE_CAPABILITY,
         "bindHost": "127.0.0.1",
         "port": PORT,
-        "listen": { "listening": false, "host": "127.0.0.1", "port": PORT },
+        "listen": listen,
         "capabilities": ALL_CAPABILITIES,
         "defaultCapabilities": DEFAULT_CAPABILITIES,
         "defaultExpiryDays": DEFAULT_EXPIRY_DAYS,
@@ -935,14 +1238,7 @@ pub(crate) fn snapshot(host: &dyn SpokeHost, profile_dir: &Path) -> Value {
         "endpoints": endpoints(&serve_host),
         "serveCommands": serve_commands(&serve_host),
         "markerJson": marker_json(),
-        "mcp": {
-            "transport": "stdio",
-            "command": "node",
-            "launcherAvailable": false,
-            "sourceCheckout": true,
-            "minimumNodeMajor": 20,
-            "remoteMcp": false,
-        },
+        "mcp": detect_mcp_info(),
         "accounts": list_mail_accounts(host, profile_dir),
         "grants": grants,
         "platforms": {
@@ -967,15 +1263,18 @@ pub(crate) fn set_enabled(
     let enabled = payload["enabled"]
         .as_bool()
         .ok_or_else(|| bot_err("Say whether the bridge is on."))?;
-    let mut store = ensure_store(profile_dir)?;
-    let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-    if enabled && !live_grant_exists(&store, now_ms) {
-        return Err(bot_err(
-            "Choose an account and mint a grant before enabling the bridge.",
-        ));
+    {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut store = ensure_store(profile_dir)?;
+        let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+        if enabled && !live_grant_exists(&store, now_ms) {
+            return Err(bot_err(
+                "Choose an account and mint a grant before enabling the bridge.",
+            ));
+        }
+        store["enabled"] = Value::Bool(enabled);
+        save_store(profile_dir, &store)?;
     }
-    store["enabled"] = Value::Bool(enabled);
-    save_store(profile_dir, &store)?;
     Ok(snapshot(host, profile_dir))
 }
 
@@ -1023,9 +1322,12 @@ pub(crate) fn set_serve_host(
             return Err(bot_err("That Serve host is not allowed."));
         }
     }
-    let mut store = ensure_store(profile_dir)?;
-    store["serveHost"] = Value::String(serve_host);
-    save_store(profile_dir, &store)?;
+    {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut store = ensure_store(profile_dir)?;
+        store["serveHost"] = Value::String(serve_host);
+        save_store(profile_dir, &store)?;
+    }
     Ok(snapshot(host, profile_dir))
 }
 
@@ -1057,40 +1359,44 @@ pub(crate) fn mint_grant(
         }
     }
 
-    let mut store = ensure_store(profile_dir)?;
-    let installation_id = store["installationId"].as_str().unwrap_or("").to_owned();
-    let (key_id, secret, verifier) = new_token();
-    let today = today_utc();
-    let grant = json!({
-        "clientId": Uuid::new_v4().to_string(),
-        "label": label,
-        "platform": platform,
-        "proactive": Value::Null,
-        "keyId": key_id,
-        "verifier": verifier,
-        "accountIds": account_ids,
-        "capabilities": capabilities,
-        "installationId": installation_id,
-        "createdAt": now_iso(),
-        "expiry": expiry,
-        "revokedAt": Value::Null,
-        "revision": 1,
-        "lastUsedAt": Value::Null,
-        "bytesDay": today,
-        "bytesToday": 0,
-        "draftsDay": today,
-        "draftsToday": 0,
-    });
-    let pub_g = public_grant(
-        &grant,
-        OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000,
-        &today,
-    );
-    store["grants"]
-        .as_array_mut()
-        .ok_or_else(|| bot_err("Bot access storage cannot be read."))?
-        .push(grant);
-    save_store(profile_dir, &store)?;
+    let (secret, pub_g) = {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut store = ensure_store(profile_dir)?;
+        let installation_id = store["installationId"].as_str().unwrap_or("").to_owned();
+        let (key_id, secret, verifier) = new_token();
+        let today = today_utc();
+        let grant = json!({
+            "clientId": Uuid::new_v4().to_string(),
+            "label": label,
+            "platform": platform,
+            "proactive": Value::Null,
+            "keyId": key_id,
+            "verifier": verifier,
+            "accountIds": account_ids,
+            "capabilities": capabilities,
+            "installationId": installation_id,
+            "createdAt": now_iso(),
+            "expiry": expiry,
+            "revokedAt": Value::Null,
+            "revision": 1,
+            "lastUsedAt": Value::Null,
+            "bytesDay": today,
+            "bytesToday": 0,
+            "draftsDay": today,
+            "draftsToday": 0,
+        });
+        let pub_g = public_grant(
+            &grant,
+            OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000,
+            &today,
+        );
+        store["grants"]
+            .as_array_mut()
+            .ok_or_else(|| bot_err("Bot access storage cannot be read."))?
+            .push(grant);
+        save_store(profile_dir, &store)?;
+        (secret, pub_g)
+    };
     Ok(json!({
         "secret": secret,
         "grant": pub_g,
@@ -1104,26 +1410,30 @@ pub(crate) fn rotate_grant(
     payload: &Value,
 ) -> Result<Value, String> {
     let client_id = payload["clientId"].as_str().unwrap_or("");
-    let mut store = ensure_store(profile_dir)?;
-    let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-    let today = today_utc();
-
     let (secret, pub_g) = {
-        let grant = find_grant_mut(&mut store, client_id)?;
-        if !grant["revokedAt"].is_null() {
-            return Err(bot_err("That client is revoked. Mint a new grant."));
-        }
-        if !expiry_allows(&grant["expiry"], now_ms) {
-            return Err(bot_err("That grant has expired. Mint a new one."));
-        }
-        let (key_id, secret, verifier) = new_token();
-        grant["keyId"] = Value::String(key_id);
-        grant["verifier"] = Value::String(verifier);
-        grant["revision"] = json!(grant["revision"].as_i64().unwrap_or(1) + 1);
-        (secret, public_grant(grant, now_ms, &today))
-    };
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut store = ensure_store(profile_dir)?;
+        let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+        let today = today_utc();
 
-    save_store(profile_dir, &store)?;
+        let (secret, pub_g) = {
+            let grant = find_grant_mut(&mut store, client_id)?;
+            if !grant["revokedAt"].is_null() {
+                return Err(bot_err("That client is revoked. Mint a new grant."));
+            }
+            if !expiry_allows(&grant["expiry"], now_ms) {
+                return Err(bot_err("That grant has expired. Mint a new one."));
+            }
+            let (key_id, secret, verifier) = new_token();
+            grant["keyId"] = Value::String(key_id);
+            grant["verifier"] = Value::String(verifier);
+            grant["revision"] = json!(grant["revision"].as_i64().unwrap_or(1) + 1);
+            (secret, public_grant(grant, now_ms, &today))
+        };
+
+        save_store(profile_dir, &store)?;
+        (secret, pub_g)
+    };
     Ok(json!({
         "secret": secret,
         "grant": pub_g,
@@ -1138,37 +1448,41 @@ pub(crate) fn revoke_or_delete_grant(
     delete: bool,
 ) -> Result<Value, String> {
     let client_id = payload["clientId"].as_str().unwrap_or("");
-    let mut store = ensure_store(profile_dir)?;
-    let proactive_secret_key = store["grants"]
-        .as_array()
-        .and_then(|arr| {
-            arr.iter()
-                .find(|g| g["clientId"].as_str() == Some(client_id))
-        })
-        .and_then(|g| g["proactive"]["secretKey"].as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let proactive_secret_key = {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut store = ensure_store(profile_dir)?;
+        let proactive_secret_key = store["grants"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|g| g["clientId"].as_str() == Some(client_id))
+            })
+            .and_then(|g| g["proactive"]["secretKey"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
-    if delete {
-        let grants = store["grants"]
-            .as_array_mut()
-            .ok_or_else(|| bot_err("Bot access storage cannot be read."))?;
-        let Some(pos) = grants
-            .iter()
-            .position(|g| g["clientId"].as_str() == Some(client_id))
-        else {
-            return Err(bot_err("That client is not on this installation."));
-        };
-        grants.remove(pos);
-    } else {
-        let grant = find_grant_mut(&mut store, client_id)?;
-        if grant["revokedAt"].is_null() {
-            grant["revokedAt"] = Value::String(now_iso());
+        if delete {
+            let grants = store["grants"]
+                .as_array_mut()
+                .ok_or_else(|| bot_err("Bot access storage cannot be read."))?;
+            let Some(pos) = grants
+                .iter()
+                .position(|g| g["clientId"].as_str() == Some(client_id))
+            else {
+                return Err(bot_err("That client is not on this installation."));
+            };
+            grants.remove(pos);
+        } else {
+            let grant = find_grant_mut(&mut store, client_id)?;
+            if grant["revokedAt"].is_null() {
+                grant["revokedAt"] = Value::String(now_iso());
+            }
+            grant["revision"] = json!(grant["revision"].as_i64().unwrap_or(1) + 1);
         }
-        grant["revision"] = json!(grant["revision"].as_i64().unwrap_or(1) + 1);
-    }
 
-    save_store(profile_dir, &store)?;
+        save_store(profile_dir, &store)?;
+        proactive_secret_key
+    };
     if let Some(secret_key) = proactive_secret_key {
         let _ = host.delete_secret(&secret_key);
     }
@@ -1181,6 +1495,7 @@ pub(crate) fn configure_proactive(
     payload: &Value,
 ) -> Result<Value, String> {
     let client_id = payload["clientId"].as_str().unwrap_or("");
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut store = ensure_store(profile_dir)?;
     let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
 
@@ -1358,6 +1673,7 @@ pub(crate) fn configure_proactive(
     if !old_key.is_empty() && old_key != new_key {
         let _ = host.delete_secret(&old_key);
     }
+    drop(_guard);
     Ok(snapshot(host, profile_dir))
 }
 
@@ -1755,63 +2071,65 @@ pub(crate) fn setup_text(
 
 pub(crate) fn draft_compose_seed(profile_dir: &Path, payload: &Value) -> Result<Value, String> {
     let proposal_id = payload["proposalId"].as_str().unwrap_or("");
-    let mut store = load_drafts_store(profile_dir)?;
-    let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-    let row = store["proposals"]
-        .as_array_mut()
-        .and_then(|arr| {
-            arr.iter_mut()
-                .find(|item| item["id"].as_str() == Some(proposal_id))
-        })
-        .ok_or_else(|| bot_err("That draft proposal is not on this computer."))?;
+    with_drafts_lock(|| {
+        let mut store = load_drafts_store(profile_dir)?;
+        let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+        let row = store["proposals"]
+            .as_array_mut()
+            .and_then(|arr| {
+                arr.iter_mut()
+                    .find(|item| item["id"].as_str() == Some(proposal_id))
+            })
+            .ok_or_else(|| bot_err("That draft proposal is not on this computer."))?;
 
-    if row["status"] == "dismissed" || row["status"] == "expired" || draft_expired(row, now_ms) {
-        if row["status"] == "pending" {
-            row["status"] = json!("expired");
-            let _ = save_drafts_store(profile_dir, &store);
+        if row["status"] == "dismissed" || row["status"] == "expired" || draft_expired(row, now_ms) {
+            if row["status"] == "pending" {
+                row["status"] = json!("expired");
+                let _ = save_drafts_store(profile_dir, &store);
+            }
+            return Err(bot_err(
+                "That draft proposal is no longer waiting for review.",
+            ));
         }
-        return Err(bot_err(
-            "That draft proposal is no longer waiting for review.",
-        ));
-    }
 
-    let content_hash = row["contentHash"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            sha256_hex(
-                json!({
-                    "accountId": row["accountId"],
-                    "to": row["to"],
-                    "cc": row["cc"],
-                    "bcc": row["bcc"],
-                    "subject": row["subject"],
-                    "bodyText": row["bodyText"],
-                    "inReplyToMessageId": row["inReplyToMessageId"].as_str().unwrap_or(""),
-                })
-                .to_string()
-                .as_bytes(),
-            )
+        let content_hash = row["contentHash"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                sha256_hex(
+                    json!({
+                        "accountId": row["accountId"],
+                        "to": row["to"],
+                        "cc": row["cc"],
+                        "bcc": row["bcc"],
+                        "subject": row["subject"],
+                        "bodyText": row["bodyText"],
+                        "inReplyToMessageId": row["inReplyToMessageId"].as_str().unwrap_or(""),
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+            });
+
+        row["status"] = json!("opened");
+        row["openedAt"] = Value::String(now_iso());
+        row["reviewHash"] = Value::String(content_hash.clone());
+        row["revision"] = json!(row["revision"].as_i64().unwrap_or(1) + 1);
+
+        let seed = json!({
+            "proposalId": row["id"],
+            "accountId": row["accountId"],
+            "to": join_str_array(&row["to"]),
+            "cc": join_str_array(&row["cc"]),
+            "bcc": join_str_array(&row["bcc"]),
+            "subject": row["subject"],
+            "body": row["bodyText"],
+            "contentHash": content_hash,
+            "sends": false,
         });
-
-    row["status"] = json!("opened");
-    row["openedAt"] = Value::String(now_iso());
-    row["reviewHash"] = Value::String(content_hash.clone());
-    row["revision"] = json!(row["revision"].as_i64().unwrap_or(1) + 1);
-
-    let seed = json!({
-        "proposalId": row["id"],
-        "accountId": row["accountId"],
-        "to": join_str_array(&row["to"]),
-        "cc": join_str_array(&row["cc"]),
-        "bcc": join_str_array(&row["bcc"]),
-        "subject": row["subject"],
-        "body": row["bodyText"],
-        "contentHash": content_hash,
-        "sends": false,
-    });
-    save_drafts_store(profile_dir, &store)?;
-    Ok(seed)
+        save_drafts_store(profile_dir, &store)?;
+        Ok(seed)
+    })
 }
 
 pub(crate) fn dismiss_draft_proposal(
@@ -1820,17 +2138,19 @@ pub(crate) fn dismiss_draft_proposal(
     payload: &Value,
 ) -> Result<Value, String> {
     let proposal_id = payload["proposalId"].as_str().unwrap_or("");
-    let mut store = load_drafts_store(profile_dir)?;
-    let row = store["proposals"]
-        .as_array_mut()
-        .and_then(|arr| {
-            arr.iter_mut()
-                .find(|item| item["id"].as_str() == Some(proposal_id))
-        })
-        .ok_or_else(|| bot_err("That draft proposal is not on this computer."))?;
-    row["status"] = json!("dismissed");
-    row["revision"] = json!(row["revision"].as_i64().unwrap_or(1) + 1);
-    save_drafts_store(profile_dir, &store)?;
+    with_drafts_lock(|| {
+        let mut store = load_drafts_store(profile_dir)?;
+        let row = store["proposals"]
+            .as_array_mut()
+            .and_then(|arr| {
+                arr.iter_mut()
+                    .find(|item| item["id"].as_str() == Some(proposal_id))
+            })
+            .ok_or_else(|| bot_err("That draft proposal is not on this computer."))?;
+        row["status"] = json!("dismissed");
+        row["revision"] = json!(row["revision"].as_i64().unwrap_or(1) + 1);
+        save_drafts_store(profile_dir, &store)
+    })?;
     Ok(snapshot(host, profile_dir))
 }
 

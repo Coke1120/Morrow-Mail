@@ -225,7 +225,7 @@ fn open_append_regular_file(path: &Path) -> Result<File, &'static str> {
     Ok(file)
 }
 
-pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
+fn open_mail_db_with_flags(profile_dir: Option<&Path>, readonly: bool) -> Result<Connection, Value> {
     let dir = profile_dir.ok_or_else(|| {
         fail(
             "mail_not_ready",
@@ -255,20 +255,38 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
     let canon_dir = fs::canonicalize(dir)
         .map_err(|_| fail("mail_db", "Local mail directory could not be resolved."))?;
     let canon_db_path = canon_dir.join("mail.sqlite");
+    let mode_flag = if readonly {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
     let conn = Connection::open_with_flags(
         &canon_db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        mode_flag | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
     conn.busy_timeout(Duration::from_millis(5_000))
         .map_err(|_| fail("mail_db", "Mailbox database busy policy failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| fail("mail_db", "Mailbox database security policy failed."))?;
-    conn.pragma_update(None, "journal_mode", "DELETE")
-        .map_err(|_| fail("mail_db", "Mailbox database journal policy failed."))?;
+    if !readonly {
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap_or_default();
+        if !mode.eq_ignore_ascii_case("delete") || dir.join("mail.sqlite-wal").exists() {
+            conn.pragma_update(None, "journal_mode", "DELETE")
+                .map_err(|_| fail("mail_db", "Mailbox database journal policy failed."))?;
+        }
+    }
     Ok(conn)
+}
+
+pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
+    open_mail_db_with_flags(profile_dir, false)
+}
+
+pub fn open_mail_db_readonly(profile_dir: Option<&Path>) -> Result<Connection, Value> {
+    open_mail_db_with_flags(profile_dir, true)
 }
 
 pub fn table_exists(db: &Connection, name: &str) -> bool {
@@ -926,17 +944,98 @@ pub fn reconcile_imap_folder_list(
     Ok(())
 }
 
+fn flag_held(
+    db: &Connection,
+    account_id: &str,
+    message_id: &str,
+    kind: &str,
+    has_generation: bool,
+) -> bool {
+    let order_by = if has_generation {
+        "ORDER BY generation DESC, rowid DESC"
+    } else {
+        "ORDER BY rowid DESC"
+    };
+    let sql = format!(
+        "SELECT phase, receipt, intent_json FROM mail_actions
+         WHERE account_id = ?1 AND message_id = ?2 {order_by}"
+    );
+    let Ok(mut stmt) = db.prepare(&sql) else {
+        return true;
+    };
+    let Ok(rows) = stmt.query_map(params![account_id, message_id], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        ))
+    }) else {
+        return true;
+    };
+    for (phase, receipt, intent_raw) in rows.flatten() {
+        let Ok(intent) = serde_json::from_str::<Value>(&intent_raw) else {
+            continue;
+        };
+        if intent.get("kind").and_then(Value::as_str) != Some(kind)
+            || receipt.as_deref() == Some("superseded")
+        {
+            continue;
+        }
+        return matches!(phase.as_str(), "accepted" | "publishing")
+            || receipt.as_deref() == Some("unknown");
+    }
+    false
+}
+
 pub fn gmail_migration_blockers(db: &Connection, account_id: &str) -> i64 {
     let mut blockers = 0i64;
     if table_exists(db, "mail_actions") {
-        blockers += db
-            .query_row(
-                "SELECT COUNT(*) FROM mail_actions
+        let cols = table_columns(db, "mail_actions");
+        if cols.contains("receipt") {
+            let has_generation = cols.contains("generation");
+            if let Ok(mut stmt) = db.prepare(
+                "SELECT message_id, phase, receipt, intent_json FROM mail_actions
                  WHERE account_id = ?1 AND (phase IN ('accepted', 'publishing') OR receipt IN ('unknown', 'superseded'))",
-                [account_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0);
+            ) {
+                if let Ok(rows) = stmt.query_map([account_id], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    ))
+                }) {
+                    for (message_id, phase, receipt, intent_raw) in rows.flatten() {
+                        if matches!(phase.as_str(), "accepted" | "publishing") {
+                            blockers += 1;
+                            continue;
+                        }
+                        let kind = serde_json::from_str::<Value>(&intent_raw)
+                            .ok()
+                            .and_then(|v| v.get("kind").and_then(Value::as_str).map(str::to_owned));
+                        match kind.as_deref() {
+                            Some(k @ ("read" | "star")) => {
+                                if receipt.as_deref() != Some("superseded")
+                                    && flag_held(db, account_id, &message_id, k, has_generation)
+                                {
+                                    blockers += 1;
+                                }
+                            }
+                            _ => blockers += 1,
+                        }
+                    }
+                }
+            }
+        } else {
+            blockers += db
+                .query_row(
+                    "SELECT COUNT(*) FROM mail_actions
+                     WHERE account_id = ?1 AND phase IN ('accepted', 'publishing')",
+                    [account_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0);
+        }
     }
     if table_exists(db, "scheduled_sends") {
         blockers += db
@@ -3195,5 +3294,77 @@ mod tests {
             .unwrap();
         assert_eq!(d_subj, "Local Edited Draft");
         assert_eq!(d_html.as_deref(), Some("<p>Local Edit</p>"));
+    }
+
+    #[test]
+    fn gmail_migration_blockers_ignores_superseded_and_resolved_flags_while_blocking_unsettled_actions(
+    ) {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE mail_actions (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                generation INTEGER NOT NULL DEFAULT 1,
+                intent_json TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                receipt TEXT
+             );
+             CREATE TABLE scheduled_sends (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                status TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+
+        // Superseded read/star flags and unknown flags superseded by a newer completed flag must not strand migration.
+        db.execute_batch(
+            "INSERT INTO mail_actions (id, account_id, message_id, generation, intent_json, phase, receipt) VALUES
+                ('a-sup-read', 'g1', 'm1', 1, '{\"kind\":\"read\",\"unread\":0}', 'closed', 'superseded'),
+                ('a-unk-read', 'g1', 'm1', 2, '{\"kind\":\"read\",\"unread\":1}', 'closed', 'unknown'),
+                ('a-ok-read', 'g1', 'm1', 3, '{\"kind\":\"read\",\"unread\":0}', 'closed', 'completed'),
+                ('a-sup-star', 'g1', 'm1', 1, '{\"kind\":\"star\",\"starred\":1}', 'closed', 'superseded');",
+        )
+        .unwrap();
+        assert_eq!(gmail_migration_blockers(&db, "g1"), 0);
+
+        // Unresolved unknown flag still blocks genuine migration.
+        db.execute(
+            "INSERT INTO mail_actions (id, account_id, message_id, generation, intent_json, phase, receipt)
+             VALUES ('a-unk-star', 'g1', 'm1', 2, '{\"kind\":\"star\",\"starred\":1}', 'closed', 'unknown')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(gmail_migration_blockers(&db, "g1"), 1);
+
+        // Resolving that star with a newer completed star clears the blocker.
+        db.execute(
+            "INSERT INTO mail_actions (id, account_id, message_id, generation, intent_json, phase, receipt)
+             VALUES ('a-ok-star', 'g1', 'm1', 3, '{\"kind\":\"star\",\"starred\":0}', 'closed', 'completed')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(gmail_migration_blockers(&db, "g1"), 0);
+
+        // Superseded/unknown move/undo, open accepted/publishing actions, and sending scheduled mail still block.
+        db.execute_batch(
+            "INSERT INTO mail_actions (id, account_id, message_id, generation, intent_json, phase, receipt) VALUES
+                ('a-sup-move', 'g1', 'm2', 1, '{\"kind\":\"remove\",\"destPath\":\"Trash\"}', 'closed', 'superseded'),
+                ('a-acc-read', 'g1', 'm3', 1, '{\"kind\":\"read\",\"unread\":0}', 'accepted', NULL);
+             INSERT INTO scheduled_sends (id, account_id, status) VALUES ('s1', 'g1', 'sending');",
+        )
+        .unwrap();
+        assert_eq!(gmail_migration_blockers(&db, "g1"), 3);
+
+        // Minimal mail_actions table without receipt/generation columns still detects open phases.
+        let min_db = Connection::open_in_memory().unwrap();
+        min_db
+            .execute_batch(
+                "CREATE TABLE mail_actions (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, message_id TEXT NOT NULL, intent_json TEXT NOT NULL, phase TEXT NOT NULL);
+                 INSERT INTO mail_actions VALUES ('m-acc', 'g2', 'm1', '{\"kind\":\"star\"}', 'accepted'), ('m-done', 'g2', 'm2', '{\"kind\":\"star\"}', 'closed');",
+            )
+            .unwrap();
+        assert_eq!(gmail_migration_blockers(&min_db, "g2"), 1);
     }
 }

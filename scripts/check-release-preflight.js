@@ -192,10 +192,18 @@ const { verifyManifest } = require('./lib/update-manifest');
   }
   const downloads = actionSteps(publisher, 'download-artifact');
   assert.equal(downloads.length, 2);
+  assert.ok(!JSON.stringify(downloads).includes('github.run_attempt'), 'publisher download-artifact must use upstream job outputs instead of github.run_attempt');
   const publishSteps = actionSteps(publisher, 'github-script');
   assert.equal(publishSteps.length, 1);
   const [publishStep] = publishSteps;
-  assert.match(publishStep.with.script, /await publish\(\{ github, context, artifactDirectory: 'staging' \}\)/);
+  assert.deepEqual(publishStep.env, {
+    WINDOWS_RUN_ATTEMPT: '${{ needs.windows.outputs.run_attempt }}',
+    MACOS_RUN_ATTEMPT: '${{ needs.macos.outputs.run_attempt }}',
+  });
+  assert.ok(!publishStep.with.script.includes('${{'), 'publish script reads upstream job attempts from env instead of inline template interpolation');
+  assert.match(publishStep.with.script, /await publish\(\{[\s\S]*artifactDirectory:\s*'staging'[\s\S]*platformRunAttempts:/);
+  assert.match(publishStep.with.script, /windows:\s*process\.env\.WINDOWS_RUN_ATTEMPT/);
+  assert.match(publishStep.with.script, /macos:\s*process\.env\.MACOS_RUN_ATTEMPT/);
   assert.equal(publishStep.if, undefined);
   for (const platform of ['windows', 'macos']) {
     const job = jobs[platform];
@@ -204,13 +212,32 @@ const { verifyManifest } = require('./lib/update-manifest');
     assert.equal(job['continue-on-error'], undefined, `${platform} failure must block publication`);
     assert.ok(job.steps.every(step => !Object.hasOwn(step, 'continue-on-error')));
     assert.equal(actionSteps(job, 'github-script').length, 0);
-    const name = `release-${platform}-\${{ github.run_attempt }}`;
+    assert.deepEqual(job.outputs, {
+      artifact_name: '${{ steps.artifact.outputs.artifact_name }}',
+      run_attempt: '${{ steps.artifact.outputs.run_attempt }}',
+    });
+    const artifactStep = job.steps.find(step => step.id === 'artifact');
+    assert.ok(artifactStep, `${platform} must define an artifact metadata step`);
+    assert.equal(artifactStep.shell, 'bash');
+    assert.match(artifactStep.run, new RegExp(`artifact_name=release-${platform}-`));
+    assert.match(artifactStep.run, /run_attempt=/);
+    assert.match(artifactStep.run, /GITHUB_RUN_ATTEMPT/);
+    assert.match(artifactStep.run, /GITHUB_OUTPUT/);
+    const uploads = actionSteps(job, 'upload-artifact');
     const directory = `staging/release-${platform}`;
-    assert.deepEqual(actionSteps(job, 'upload-artifact').map(step => step.with), [
-      { name, path: `${directory}/`, 'if-no-files-found': 'error', 'retention-days': 7 },
+    assert.deepEqual(uploads.map(step => step.with), [
+      {
+        name: '${{ steps.artifact.outputs.artifact_name }}',
+        path: `${directory}/`,
+        'if-no-files-found': 'error',
+        'retention-days': 7,
+      },
     ]);
-    const download = downloads.find(step => step.with.name === name);
-    assert.deepEqual(download.with, { name, path: directory });
+    assert.ok(job.steps.indexOf(artifactStep) < job.steps.indexOf(uploads[0]));
+    const downloadName = `\${{ needs.${platform}.outputs.artifact_name }}`;
+    const download = downloads.find(step => step.with.name === downloadName);
+    assert.ok(download, `publisher must download ${downloadName}`);
+    assert.deepEqual(download.with, { name: downloadName, path: directory });
     assert.ok(publisher.steps.indexOf(download) < publisher.steps.indexOf(publishStep));
   }
   assert.deepEqual(Object.keys(nativeCheck.on), ['pull_request']);
