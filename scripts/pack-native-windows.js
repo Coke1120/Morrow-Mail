@@ -294,7 +294,6 @@ function generatePortableNsis({ stageDir, outputFile, iconPath, version, copyrig
 !include "LogicLib.nsh"
 !include "x64.nsh"
 !include "FileFunc.nsh"
-!include "FileFunc.nsh"
 
 !define PRODUCT "${PRODUCT_NAME}"
 !define LAUNCHER "${INSTALLED_LAUNCHER}"

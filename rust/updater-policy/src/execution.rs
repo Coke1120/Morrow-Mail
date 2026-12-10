@@ -39,6 +39,7 @@ const RECOVERY_REQUIRED: Error = Error::coded(
 const INVALID_ZIP: Error = Error::new("Invalid signed update archive.");
 pub const MANUAL_TRUST_MESSAGE: &str = "macOS has not approved this update for automatic installation. Use Show downloaded update to review it in Finder and follow macOS security prompts.";
 const MACOS_APP_ID: &str = "com.coke1120.morrow-mail";
+#[cfg(target_os = "macos")]
 const COMMAND_OUTPUT_LIMIT: u64 = 1024 * 1024;
 const SPCTL_TIMEOUT_MS: u64 = 30_000;
 const TOOL_TIMEOUT_MS: u64 = 60_000;
@@ -102,7 +103,6 @@ fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-#[cfg(not(windows))]
 fn normalized_canonical(path: &Path) -> std::io::Result<PathBuf> {
     fs::canonicalize(path)
 }
@@ -129,7 +129,7 @@ fn verify_unaliased_dir(path: &Path) -> io::Result<fs::Metadata> {
                 ));
             }
         }
-        let _ = fs::canonicalize(path)?;
+        let _ = normalized_canonical(path)?;
     }
     #[cfg(not(windows))]
     {
@@ -157,27 +157,20 @@ pub fn ensure_clean_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn current_process_uid(dir: &Path) -> Result<u32> {
-    #[cfg(unix)]
-    {
-        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let probe = dir.join(format!(".morrow-uid-probe.{}.{seq}", std::process::id()));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&probe)
-            .map_err(|_| UNSAFE_STAGING_PERMS)?;
-        let uid = file.metadata().map_err(|_| UNSAFE_STAGING_PERMS)?.uid();
-        drop(file);
-        let _ = fs::remove_file(&probe);
-        Ok(uid)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(0)
-    }
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".morrow-uid-probe.{}.{seq}", std::process::id()));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)
+        .map_err(|_| UNSAFE_STAGING_PERMS)?;
+    let uid = file.metadata().map_err(|_| UNSAFE_STAGING_PERMS)?.uid();
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    Ok(uid)
 }
 
 fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
@@ -213,7 +206,7 @@ fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
     }
     #[cfg(not(unix))]
     {
-        let _ = (platform, trusted_parent);
+        let _ = (lstat, platform, trusted_parent);
         Ok(0)
     }
 }
@@ -435,6 +428,8 @@ pub fn verify_artifact_file(path: &Path, manifest: &Manifest) -> Result<()> {
 fn capture_dir_identity(path: &Path) -> Result<DirIdentity> {
     ensure_clean_path(path)?;
     let meta = verify_unaliased_dir(path).map_err(|_| IDENTITY_CHANGED)?;
+    #[cfg(not(unix))]
+    let _ = meta;
     Ok(DirIdentity {
         #[cfg(unix)]
         dev: meta.dev(),
@@ -535,6 +530,7 @@ fn normalize_relative_posix(path: &str) -> Option<String> {
 
 struct ZipEntry {
     relative: String,
+    #[cfg(unix)]
     mode: u32,
     entry_type: u32,
     is_dir: bool,
@@ -705,6 +701,7 @@ pub fn extract_zip(archive: &Path, destination: &Path, bundle_name: &str) -> Res
 
         entries.push(ZipEntry {
             relative,
+            #[cfg(unix)]
             mode,
             entry_type,
             is_dir,
