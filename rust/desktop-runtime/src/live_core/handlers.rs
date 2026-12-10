@@ -977,6 +977,8 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                 state.live_reads += 1;
                 state.updater.mark_startup_ready();
             });
+            core.notify_bg_sync_wake();
+            core.notify_idle_wake();
             json!({ "value": Value::Null })
         }
         _ => {
@@ -3944,19 +3946,28 @@ fn open_mail_rw_for_scheduled<E: PlatformEffects>(
 }
 
 pub(super) fn recover_interrupted_scheduled_sends<E: PlatformEffects>(core: &LiveCore<E>) {
-    let Some(mut conn) = open_mail_rw_for_scheduled(core) else {
-        return;
-    };
-    let has_sending: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM scheduled_sends WHERE status = 'sending')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(false);
+    let has_sending = core.with_optional_mail_db(|cached_opt| {
+        let Some(cached) = cached_opt else {
+            return false;
+        };
+        if !db::has_table(&cached.conn, "scheduled_sends") {
+            return false;
+        }
+        cached
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM main.scheduled_sends WHERE status = 'sending' LIMIT 1)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    });
     if !has_sending {
         return;
     }
+    let Some(mut conn) = open_mail_rw_for_scheduled(core) else {
+        return;
+    };
     if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         let _ = tx.execute(
             "UPDATE scheduled_sends SET status = 'unknown', error = ?1 WHERE status = 'sending'",
@@ -4919,7 +4930,75 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
     next_wake_ms
 }
 
+fn wait_for_startup_ready_or_timeout<E: PlatformEffects>(core: &LiveCore<E>) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if core.with_state(|state| state.updater.startup_ready()) {
+            return true;
+        }
+        let mut guard = match core.bg_sync_wake.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.stop {
+            return false;
+        }
+        if guard.dirty {
+            guard.dirty = false;
+            drop(guard);
+            continue;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let _ = core.bg_sync_wake.cv.wait_timeout(guard, deadline - now);
+    }
+}
+
+fn run_deferred_mail_schema_maintenance<E: PlatformEffects>(core: &LiveCore<E>) {
+    if !core.live_sqlite {
+        return;
+    }
+    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+        return;
+    }
+    let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+    let needs = core.with_optional_mail_db(|cached_opt| {
+        cached_opt.is_some_and(|cached| {
+            super::mail_schema::needs_deferred_mail_schema_maintenance(&cached.conn)
+        })
+    });
+    if !needs {
+        return;
+    }
+    let open_file = |dir: &Path, name: &str| {
+        core.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+    };
+    let Ok(Some(mut conn)) = db::open_mail_db_rw_with_mode_and_opener(
+        &open_file,
+        &core.directory,
+        core.sidecar_mode,
+        false,
+        true,
+    ) else {
+        return;
+    };
+    match super::mail_schema::apply_deferred_mail_schema_maintenance(&mut conn) {
+        Ok(true) => core.push_debug_line(
+            "storage.normalize",
+            "Completed deferred legacy message heal and partial indexes.",
+        ),
+        Ok(false) => {}
+        Err(err) => core.push_debug_line("storage.normalize", &err),
+    }
+}
+
 pub(crate) fn background_sync_loop<E: PlatformEffects>(core: LiveCore<E>) {
+    if !wait_for_startup_ready_or_timeout(&core) {
+        return;
+    }
+    run_deferred_mail_schema_maintenance(&core);
     loop {
         {
             let mut guard = match core.bg_sync_wake.state.lock() {
@@ -5130,6 +5209,28 @@ pub(crate) fn imap_idle_loop<E: PlatformEffects>(core: LiveCore<E>) {
         return;
     };
     rt.block_on(async move {
+        if !core.with_state(|state| state.updater.startup_ready()) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if core.idle_cancel.is_cancelled() {
+                    return;
+                }
+                if core.with_state(|state| state.updater.startup_ready()) {
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = core.idle_cancel.cancelled() => return,
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = core.idle_signal.notified() => {}
+                }
+            }
+        }
+
         let mut active_tasks: HashMap<
             String,
             (
@@ -5207,6 +5308,13 @@ pub(crate) fn imap_idle_loop<E: PlatformEffects>(core: LiveCore<E>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+pub(crate) fn lock_test_env() -> std::sync::MutexGuard<'static, ()> {
+    transfer_to_local_tests::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
 }
 
 #[cfg(test)]

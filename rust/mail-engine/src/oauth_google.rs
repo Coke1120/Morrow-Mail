@@ -8,7 +8,7 @@ use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_client::oauth_flow::{self, GoogleClientLease, Provider, Purpose};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -587,7 +587,81 @@ pub struct GateOutcome {
     pub message: String,
 }
 
-pub fn gate_account(host: &dyn SpokeHost, account: &AccountRecord, purpose: &str) -> GateOutcome {
+#[derive(Clone)]
+struct GrantMeta {
+    has_refresh_token: bool,
+    granted_scopes: String,
+    requested_scopes: String,
+    google_client_id: Option<String>,
+    has_broad_google_scope: bool,
+}
+
+impl GrantMeta {
+    fn from_blob(blob: &StoredGrantBlob) -> Self {
+        Self {
+            has_refresh_token: !blob.refresh_token.is_empty(),
+            granted_scopes: blob.granted_scopes.clone(),
+            requested_scopes: blob.requested_scopes.clone(),
+            google_client_id: blob.google_client_id.clone(),
+            has_broad_google_scope: scope_set(&blob.granted_scopes)
+                .contains("https://mail.google.com"),
+        }
+    }
+}
+
+fn read_grant_meta_cached<'a>(
+    host: &dyn SpokeHost,
+    cache: &'a mut HashMap<String, Option<GrantMeta>>,
+    key: &str,
+) -> Option<&'a GrantMeta> {
+    if !cache.contains_key(key) {
+        let loaded = read_grant_blob(host, key).map(|b| GrantMeta::from_blob(&b));
+        cache.insert(key.to_owned(), loaded);
+    }
+    cache.get(key).and_then(Option::as_ref)
+}
+
+fn select_secret_key_meta(
+    lookup: &mut dyn FnMut(&str) -> Option<GrantMeta>,
+    account: &AccountRecord,
+    purpose: &str,
+    configured_google_cid: Option<&str>,
+) -> (String, Option<GrantMeta>) {
+    let provider = account.provider();
+    let candidates = secret_candidates(account, purpose);
+    let mut loaded: Vec<(&str, Option<GrantMeta>)> = Vec::with_capacity(candidates.len());
+    for key in &candidates {
+        let meta = lookup(key);
+        if let Some(ref grant) = meta {
+            if grant.has_refresh_token
+                && has_purpose_scopes(&grant.granted_scopes, provider, purpose)
+                && (provider != "google"
+                    || configured_google_cid
+                        .is_some_and(|cid| grant.google_client_id.as_deref() == Some(cid)))
+            {
+                return (key.clone(), meta);
+            }
+        }
+        loaded.push((key.as_str(), meta));
+    }
+    for (key, meta) in loaded {
+        if let Some(ref grant) = meta {
+            if grant.has_refresh_token
+                && has_purpose_scopes(&grant.granted_scopes, provider, purpose)
+            {
+                return (key.to_owned(), meta);
+            }
+        }
+    }
+    (format!("{}:{purpose}", account.id), None)
+}
+
+fn gate_account_with_lookup(
+    lookup: &mut dyn FnMut(&str) -> Option<GrantMeta>,
+    account: &AccountRecord,
+    purpose: &str,
+    google_cid: Option<&str>,
+) -> GateOutcome {
     let provider = account.provider();
     if provider != "google" && provider != "microsoft" {
         return GateOutcome {
@@ -602,13 +676,7 @@ pub fn gate_account(host: &dyn SpokeHost, account: &AccountRecord, purpose: &str
             },
         };
     }
-    let google_cfg = if provider == "google" {
-        load_google_client(host.profile_dir())
-    } else {
-        None
-    };
-    let google_cid = google_cfg.as_ref().map(|c| c.client_id.as_str());
-    let (_key, grant_opt) = select_secret_key(host, account, purpose, google_cid);
+    let (_key, grant_opt) = select_secret_key_meta(lookup, account, purpose, google_cid);
     let Some(grant) = grant_opt else {
         let reason = if purpose == "calendar" {
             "needs_auth"
@@ -665,57 +733,80 @@ pub fn gate_account(host: &dyn SpokeHost, account: &AccountRecord, purpose: &str
     }
 }
 
+pub fn gate_account(host: &dyn SpokeHost, account: &AccountRecord, purpose: &str) -> GateOutcome {
+    let google_cfg = if account.provider() == "google" {
+        load_google_client(host.profile_dir())
+    } else {
+        None
+    };
+    let google_cid = google_cfg.as_ref().map(|c| c.client_id.as_str());
+    let mut cache: HashMap<String, Option<GrantMeta>> = HashMap::new();
+    let mut lookup = |key: &str| read_grant_meta_cached(host, &mut cache, key).cloned();
+    gate_account_with_lookup(&mut lookup, account, purpose, google_cid)
+}
+
 pub fn account_grants(host: &dyn SpokeHost, accounts: &[AccountRecord]) -> Vec<Value> {
     let google_cfg = load_google_client(host.profile_dir());
     let google_cid = google_cfg.as_ref().map(|c| c.client_id.as_str());
+    let mut cache: HashMap<String, Option<GrantMeta>> = HashMap::new();
     accounts
         .iter()
         .map(|row| {
-            let organize = gate_account(host, row, "organize");
-            let calendar = gate_account(host, row, "calendar");
-            let rules = gate_account(host, row, "rules");
-            let vacation = gate_account(host, row, "vacation");
+            let mut lookup = |key: &str| read_grant_meta_cached(host, &mut cache, key).cloned();
+            let organize = gate_account_with_lookup(&mut lookup, row, "organize", google_cid);
+            let calendar = gate_account_with_lookup(&mut lookup, row, "calendar", google_cid);
+            let rules = gate_account_with_lookup(&mut lookup, row, "rules", google_cid);
+            let vacation = gate_account_with_lookup(&mut lookup, row, "vacation", google_cid);
             let provider = row.provider();
-            let mail_blob = read_grant_blob(host, &row.id);
-            let mail_client_matches = provider != "google"
-                || row.auth_kind != "oauth2"
-                || mail_blob.as_ref().is_some_and(|b| {
-                    google_cid.is_some_and(|cid| b.google_client_id.as_deref() == Some(cid))
-                });
-            let broad_google_grant = provider == "google"
-                && [
-                    row.id.clone(),
-                    format!("{}:bundle", row.id),
-                    format!("{}:calendar", row.id),
-                    format!("{}:organize", row.id),
-                    format!("{}:rules", row.id),
-                    format!("{}:vacation", row.id),
-                ]
-                .iter()
-                .any(|key| {
-                    read_grant_blob(host, key)
-                        .is_some_and(|b| scope_set(&b.granted_scopes).contains("https://mail.google.com"))
-                });
-            let imap_scope = if provider == "google" || provider == "microsoft" {
-                mail_blob
-                    .as_ref()
-                    .map(|b| b.granted_scopes.clone())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let req_mail = mail_blob
-                .as_ref()
-                .map(|b| b.requested_scopes.clone())
-                .unwrap_or_default();
-            let cal_key = select_secret_key(host, row, "calendar", google_cid).0;
-            let req_cal = if provider == "google" || provider == "microsoft" {
-                read_grant_blob(host, &cal_key)
-                    .map(|b| b.requested_scopes)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            let (mail_client_matches, broad_google_grant, imap_scope, req_mail, req_cal) =
+                if provider == "google" || provider == "microsoft" {
+                    let mail_meta = lookup(&row.id);
+                    let mail_client_matches = provider != "google"
+                        || row.auth_kind != "oauth2"
+                        || mail_meta.as_ref().is_some_and(|b| {
+                            google_cid.is_some_and(|cid| b.google_client_id.as_deref() == Some(cid))
+                        });
+                    let broad_google_grant = provider == "google"
+                        && [
+                            row.id.clone(),
+                            format!("{}:bundle", row.id),
+                            format!("{}:calendar", row.id),
+                            format!("{}:organize", row.id),
+                            format!("{}:rules", row.id),
+                            format!("{}:vacation", row.id),
+                        ]
+                        .iter()
+                        .any(|key| {
+                            lookup(key).is_some_and(|b| b.has_broad_google_scope)
+                        });
+                    let imap_scope = mail_meta
+                        .as_ref()
+                        .map(|b| b.granted_scopes.clone())
+                        .unwrap_or_default();
+                    let req_mail = mail_meta
+                        .as_ref()
+                        .map(|b| b.requested_scopes.clone())
+                        .unwrap_or_default();
+                    let cal_key = select_secret_key_meta(&mut lookup, row, "calendar", google_cid).0;
+                    let req_cal = lookup(&cal_key)
+                        .map(|b| b.requested_scopes)
+                        .unwrap_or_default();
+                    (
+                        mail_client_matches,
+                        broad_google_grant,
+                        imap_scope,
+                        req_mail,
+                        req_cal,
+                    )
+                } else {
+                    (
+                        true,
+                        false,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    )
+                };
 
             json!({
                 "id": row.id,
@@ -932,5 +1023,115 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn account_grants_memoizes_in_call_and_skips_imap_password_secrets() {
+        use morrow_ipc_dispatcher::Window;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct CountingHost {
+            secrets: HashMap<String, String>,
+            reads: Mutex<HashMap<String, usize>>,
+        }
+
+        impl SpokeHost for CountingHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                None
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                let mut counts = self.reads.lock().unwrap();
+                *counts.entry(account.to_owned()).or_insert(0) += 1;
+                Ok(self.secrets.get(account).cloned())
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "g-oauth".to_owned(),
+            json!({
+                "refreshToken": "rt-google",
+                "grantedScopes": GOOGLE_BUNDLE_SCOPES,
+                "requestedScopes": GOOGLE_BUNDLE_SCOPES,
+                "googleClientId": "cid-1",
+            })
+            .to_string(),
+        );
+        secrets.insert(
+            "g-oauth:calendar".to_owned(),
+            json!({
+                "refreshToken": "rt-cal",
+                "grantedScopes": GOOGLE_CALENDAR_SCOPES,
+                "requestedScopes": GOOGLE_CALENDAR_SCOPES,
+                "googleClientId": "cid-1",
+            })
+            .to_string(),
+        );
+        secrets.insert("imap-pw".to_owned(), r#"{"password":"secret"}"#.to_owned());
+
+        let host = CountingHost {
+            secrets,
+            reads: Mutex::new(HashMap::new()),
+        };
+        let mk_account = |id: &str, profile: &str, auth_kind: &str, mail_transport: &str| AccountRecord {
+            id: id.to_owned(),
+            email: format!("{id}@example.invalid"),
+            username: format!("{id}@example.invalid"),
+            profile: profile.to_owned(),
+            imap_host: "imap.example.invalid".to_owned(),
+            imap_port: 993,
+            imap_tls: true,
+            smtp_host: "smtp.example.invalid".to_owned(),
+            smtp_port: 465,
+            smtp_tls: true,
+            delimiter: "/".to_owned(),
+            auth_error: None,
+            created_at: 0,
+            display_name: None,
+            label: None,
+            auth_kind: auth_kind.to_owned(),
+            mail_transport: mail_transport.to_owned(),
+            gmail_generation: None,
+            send_as_json: None,
+        };
+        let accounts = vec![
+            mk_account("g-oauth", "gmail", "oauth2", "gmail_api"),
+            mk_account("imap-pw", "custom", "password", "imap"),
+        ];
+
+        let grants = account_grants(&host, &accounts);
+        assert_eq!(grants.len(), 2);
+        assert_eq!(grants[0]["id"], "g-oauth");
+        assert_eq!(grants[0]["broadGoogleGrant"], false);
+        assert_eq!(grants[1]["id"], "imap-pw");
+        assert_eq!(grants[1]["organize"], false);
+
+        let reads = host.reads.lock().unwrap();
+        assert_eq!(
+            reads.get("imap-pw").copied().unwrap_or(0),
+            0,
+            "non-OAuth IMAP password secret must not be read during oauthStatus"
+        );
+        for (key, count) in reads.iter() {
+            assert!(
+                *count <= 1,
+                "keychain key {key} was read {count} times instead of at most once"
+            );
+        }
     }
 }

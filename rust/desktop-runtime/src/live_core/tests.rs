@@ -6499,3 +6499,308 @@ fn w3_2_update_manual_opens_official_releases_only_in_live_mode() {
         );
     });
 }
+
+#[test]
+fn count_virtual_folder_totals_handles_snooze_and_exclusions() {
+    let dir = temp_profile();
+    let effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    let db_path = dir.path().join(MAIL_DB);
+    let conn = Connection::open(&db_path).unwrap();
+    conn.pragma_update(None, "trusted_schema", false).unwrap();
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS snooze (
+            account_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            until_iso TEXT NOT NULL,
+            created_at_iso TEXT NOT NULL,
+            PRIMARY KEY (account_id, thread_id)
+         );
+         INSERT INTO accounts (id, email, username, profile, imap_host, smtp_host, auth_kind, mail_transport)
+         VALUES ('a1', 'a1@example.invalid', 'a1@example.invalid', 'gmail', 'imap.gmail.com', 'smtp.gmail.com', 'oauth2', 'gmail_api');
+         INSERT INTO folders (account_id, path, name, well_known, unread) VALUES
+            ('a1', 'INBOX', 'Inbox', 'inbox', 3),
+            ('a1', 'Sent', 'Sent', 'sent', 0),
+            ('a1', 'Trash', 'Trash', 'trash', 0),
+            ('a1', 'Custom', 'Custom', NULL, 1);
+         INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES
+            ('a1', 'gm-trash', '[\"INBOX\",\"TRASH\"]'),
+            ('a1', 'gm-keep', '[\"INBOX\"]');
+         INSERT INTO messages (id, account_id, folder_path, thread_id, unread, starred, is_draft, gmail_id, list_sort_ts) VALUES
+            ('m1', 'a1', 'INBOX', 't-live', 1, 1, 0, 'gm-keep', 100),
+            ('m2', 'a1', 'Custom', '', 1, 0, 0, NULL, 200),
+            ('m3', 'a1', 'INBOX', 't-exp', 1, 0, 0, NULL, 300),
+            ('m4', 'a1', 'INBOX', 't-open', 1, 1, 0, NULL, 400),
+            ('m5', 'a1', 'INBOX', 't-draft', 1, 0, 1, NULL, 500),
+            ('m6', 'a1', 'Sent', 't-sent', 1, 0, 0, NULL, 600),
+            ('m7', 'a1', 'Trash', 't-trash', 1, 1, 0, NULL, 700),
+            ('m8', 'a1', 'INBOX', 't-gmtrash', 1, 0, 0, 'gm-trash', 800),
+            ('m9', 'a1', 'Custom', 't-read-snooze', 0, 0, 0, NULL, 900);
+         INSERT INTO snooze (account_id, thread_id, until_iso, created_at_iso) VALUES
+            ('a1', 't-live', '2099-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+            ('a1', 'm2', '2099-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+            ('a1', 't-read-snooze', '2099-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+            ('a1', 't-exp', '2020-01-01T00:00:00.000Z', '2019-01-01T00:00:00.000Z');",
+    )
+    .unwrap();
+
+    // With active snoozes:
+    // - unread (not snoozed, not draft/sent/trash/gm-trash): m3 (expired snooze), m4 => 2
+    // - starred: m1, m4, m7 => 3
+    // - snoozed: m1, m2, m9 => 3
+    // - snoozed_inbox_unread: m1 => 1 -> INBOX unread adjusted from 3 to 2
+    let views = super::db::handle_list_accounts_with_db(&conn).unwrap();
+    let vfolders = views[0]["folders"]["primary"].as_array().unwrap();
+    let total_of = |id: &str| {
+        vfolders
+            .iter()
+            .find(|v| v["id"] == id)
+            .and_then(|v| v["totalCount"].as_i64())
+            .unwrap()
+    };
+    assert_eq!(total_of("__morrow_unread__"), 2);
+    assert_eq!(total_of("__morrow_starred__"), 3);
+    assert_eq!(total_of("__morrow_snoozed__"), 3);
+    assert_eq!(views[0]["unreadCount"].as_i64().unwrap(), 2);
+
+    // Clearing active snoozes keeps unread/starred exact and exercises zero-snooze fast path.
+    conn.execute("DELETE FROM snooze", []).unwrap();
+    let views_no_snooze = super::db::handle_list_accounts_with_db(&conn).unwrap();
+    let vfolders2 = views_no_snooze[0]["folders"]["primary"].as_array().unwrap();
+    let total_of2 = |id: &str| {
+        vfolders2
+            .iter()
+            .find(|v| v["id"] == id)
+            .and_then(|v| v["totalCount"].as_i64())
+            .unwrap()
+    };
+    assert_eq!(total_of2("__morrow_unread__"), 4);
+    assert_eq!(total_of2("__morrow_starred__"), 3);
+    assert_eq!(total_of2("__morrow_snoozed__"), 0);
+    assert_eq!(views_no_snooze[0]["unreadCount"].as_i64().unwrap(), 3);
+}
+
+fn seed_large_deferred_mail_db(dir: &Path) -> PathBuf {
+    let effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir).unwrap();
+    let db_path = dir.join(MAIL_DB);
+    let mut conn = Connection::open(&db_path).unwrap();
+    conn.pragma_update(None, "trusted_schema", false).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO accounts (id, email, username, profile, imap_host, smtp_host)
+         VALUES ('a1', 'a1@example.invalid', 'a1@example.invalid', 'custom', 'imap.example.invalid', 'smtp.example.invalid')",
+        [],
+    )
+    .unwrap();
+    for i in 0..2050 {
+        let (body_complete, has_body): (i64, Option<i64>) = if i == 0 {
+            (1, None)
+        } else {
+            (1, Some(0))
+        };
+        tx.execute(
+            "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, body_complete, has_body, html_body, recipient_headers_json)
+             VALUES (?1, 'a1', 'INBOX', 'Sub', 'Sender <s@example.invalid>', '2026-01-01T00:00:00Z', ?2, ?3, ?4, NULL, NULL)",
+            rusqlite::params![format!("m-{i}"), i, body_complete, has_body],
+        )
+        .unwrap();
+    }
+    tx.execute_batch(
+        "DELETE FROM mail_schema_state;
+         DROP INDEX IF EXISTS messages_unread_counts;
+         DROP INDEX IF EXISTS messages_starred_counts;
+         DROP INDEX IF EXISTS messages_body_metadata_pending;",
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    db_path
+}
+
+fn wait_for_deferred_maintenance_done(db_path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let done = {
+            let ro = Connection::open_with_flags(
+                db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            !super::mail_schema::needs_deferred_mail_schema_maintenance(&ro)
+        };
+        if done || std::time::Instant::now() >= deadline {
+            assert!(
+                done,
+                "deferred mail schema maintenance did not finish after startup ready"
+            );
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn large_mail_db_defers_legacy_heal_and_partial_indexes_until_startup_ready() {
+    let dir = temp_profile();
+    let db_path = seed_large_deferred_mail_db(dir.path());
+
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+
+    // Synchronous startup on a >2000-row DB with up-to-date columns must defer the full-table scan.
+    {
+        let ro = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (comp, has_body): (i64, Option<i64>) = ro
+            .query_row(
+                "SELECT body_complete, has_body FROM messages WHERE id = 'm-0'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((comp, has_body), (1, None));
+        assert!(super::mail_schema::needs_deferred_mail_schema_maintenance(&ro));
+    }
+
+    // Marking startup ready wakes background_sync_loop to complete deferred maintenance once.
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:updateStartupReady", "payload": {} }),
+    );
+    wait_for_deferred_maintenance_done(&db_path);
+
+    {
+        let ro = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (comp, has_body): (i64, Option<i64>) = ro
+            .query_row(
+                "SELECT body_complete, has_body FROM messages WHERE id = 'm-0'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((comp, has_body), (0, Some(0)));
+        let indexes: Vec<String> = ro
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(indexes.contains(&"messages_unread_counts".to_owned()));
+        assert!(indexes.contains(&"messages_starred_counts".to_owned()));
+        assert!(indexes.contains(&"messages_body_metadata_pending".to_owned()));
+    }
+    drop(core);
+
+    // Steady-state startup after completion must not emit the pending-deferred note.
+    let steady_notes = super::mail_schema::ensure_live_mail_db_with_options(
+        &TestEffects::default(),
+        dir.path(),
+        false,
+    )
+    .unwrap();
+    assert!(
+        !steady_notes
+            .iter()
+            .any(|n| n.contains("deferred large-db legacy heal")),
+        "unexpected steady-state notes: {steady_notes:?}"
+    );
+
+    // Replayed legacy frames (force_heal = true) clears legacy_heal_v1 cleanly without blocking startup.
+    let notes = super::mail_schema::ensure_live_mail_db_with_options(
+        &TestEffects::default(),
+        dir.path(),
+        true,
+    )
+    .unwrap();
+    assert!(
+        notes.iter().any(|n| n.contains("queued deferred legacy message heal")),
+        "unexpected notes: {notes:?}"
+    );
+    let ro = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    assert!(super::mail_schema::needs_deferred_mail_schema_maintenance(&ro));
+}
+
+#[test]
+fn mail_set_online_before_startup_ready_does_not_trigger_deferred_maintenance() {
+    let _env_guard = super::handlers::lock_test_env();
+
+    let dir = temp_profile();
+    let db_path = seed_large_deferred_mail_db(dir.path());
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+
+    let online_reply = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+    );
+    assert_eq!(online_reply["value"]["success"], true, "{online_reply}");
+    assert!(morrow_mail_engine::transport::is_online());
+
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    {
+        let ro = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (comp, has_body): (i64, Option<i64>) = ro
+            .query_row(
+                "SELECT body_complete, has_body FROM messages WHERE id = 'm-0'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((comp, has_body), (1, None));
+        assert!(
+            super::mail_schema::needs_deferred_mail_schema_maintenance(&ro),
+            "mail:setOnline(true) must not bypass startup_ready gate for deferred maintenance"
+        );
+        let has_unread_idx: bool = ro
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'messages_unread_counts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!has_unread_idx);
+    }
+
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:updateStartupReady", "payload": {} }),
+    );
+    wait_for_deferred_maintenance_done(&db_path);
+}
+
+#[test]
+fn deferred_mail_indexes_failure_does_not_mark_schema_state() {
+    let dir = temp_profile();
+    super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir.path()).unwrap();
+    let db_path = dir.path().join(MAIL_DB);
+    let mut conn = Connection::open(&db_path).unwrap();
+    conn.pragma_update(None, "trusted_schema", false).unwrap();
+    conn.execute_batch(
+        "DELETE FROM mail_schema_state WHERE key = 'deferred_indexes_v1';
+         DROP INDEX IF EXISTS messages_unread_counts;
+         CREATE TABLE messages_unread_counts (id TEXT);",
+    )
+    .unwrap();
+
+    let res = super::mail_schema::apply_deferred_mail_schema_maintenance(&mut conn);
+    assert!(res.is_err(), "expected index creation failure, got {res:?}");
+    assert!(
+        super::mail_schema::needs_deferred_mail_schema_maintenance(&conn),
+        "deferred_indexes_v1 must stay pending when ensure_deferred_mail_indexes fails"
+    );
+}

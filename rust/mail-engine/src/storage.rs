@@ -225,7 +225,7 @@ fn open_append_regular_file(path: &Path) -> Result<File, &'static str> {
     Ok(file)
 }
 
-pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
+fn open_mail_db_with_flags(profile_dir: Option<&Path>, readonly: bool) -> Result<Connection, Value> {
     let dir = profile_dir.ok_or_else(|| {
         fail(
             "mail_not_ready",
@@ -255,20 +255,38 @@ pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
     let canon_dir = fs::canonicalize(dir)
         .map_err(|_| fail("mail_db", "Local mail directory could not be resolved."))?;
     let canon_db_path = canon_dir.join("mail.sqlite");
+    let mode_flag = if readonly {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
     let conn = Connection::open_with_flags(
         &canon_db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        mode_flag | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| fail("mail_db", "Mailbox database could not be opened."))?;
     conn.busy_timeout(Duration::from_millis(5_000))
         .map_err(|_| fail("mail_db", "Mailbox database busy policy failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| fail("mail_db", "Mailbox database security policy failed."))?;
-    conn.pragma_update(None, "journal_mode", "DELETE")
-        .map_err(|_| fail("mail_db", "Mailbox database journal policy failed."))?;
+    if !readonly {
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap_or_default();
+        if !mode.eq_ignore_ascii_case("delete") || dir.join("mail.sqlite-wal").exists() {
+            conn.pragma_update(None, "journal_mode", "DELETE")
+                .map_err(|_| fail("mail_db", "Mailbox database journal policy failed."))?;
+        }
+    }
     Ok(conn)
+}
+
+pub fn open_mail_db(profile_dir: Option<&Path>) -> Result<Connection, Value> {
+    open_mail_db_with_flags(profile_dir, false)
+}
+
+pub fn open_mail_db_readonly(profile_dir: Option<&Path>) -> Result<Connection, Value> {
+    open_mail_db_with_flags(profile_dir, true)
 }
 
 pub fn table_exists(db: &Connection, name: &str) -> bool {
