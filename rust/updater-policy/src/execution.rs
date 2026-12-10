@@ -1,4 +1,5 @@
 use crate::{
+    inflate,
     launcher::trusted_parent,
     manifest::{self, Manifest, TrustedKey, ARCHIVE_LIMIT},
     Error, Result,
@@ -36,6 +37,12 @@ const RECOVERY_REQUIRED: Error = Error::coded(
     "UPDATE_RECOVERY_REQUIRED",
 );
 const INVALID_ZIP: Error = Error::new("Invalid signed update archive.");
+pub const MANUAL_TRUST_MESSAGE: &str = "macOS has not approved this update for automatic installation. Use Show downloaded update to review it in Finder and follow macOS security prompts.";
+const MACOS_APP_ID: &str = "com.coke1120.morrow-mail";
+#[cfg(target_os = "macos")]
+const COMMAND_OUTPUT_LIMIT: u64 = 1024 * 1024;
+const SPCTL_TIMEOUT_MS: u64 = 30_000;
+const TOOL_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HealthStatus {
@@ -96,7 +103,6 @@ fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-#[cfg(not(windows))]
 fn normalized_canonical(path: &Path) -> std::io::Result<PathBuf> {
     fs::canonicalize(path)
 }
@@ -123,7 +129,7 @@ fn verify_unaliased_dir(path: &Path) -> io::Result<fs::Metadata> {
                 ));
             }
         }
-        let _ = fs::canonicalize(path)?;
+        let _ = normalized_canonical(path)?;
     }
     #[cfg(not(windows))]
     {
@@ -151,27 +157,20 @@ pub fn ensure_clean_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn current_process_uid(dir: &Path) -> Result<u32> {
-    #[cfg(unix)]
-    {
-        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let probe = dir.join(format!(".morrow-uid-probe.{}.{seq}", std::process::id()));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&probe)
-            .map_err(|_| UNSAFE_STAGING_PERMS)?;
-        let uid = file.metadata().map_err(|_| UNSAFE_STAGING_PERMS)?.uid();
-        drop(file);
-        let _ = fs::remove_file(&probe);
-        Ok(uid)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(0)
-    }
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".morrow-uid-probe.{}.{seq}", std::process::id()));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)
+        .map_err(|_| UNSAFE_STAGING_PERMS)?;
+    let uid = file.metadata().map_err(|_| UNSAFE_STAGING_PERMS)?.uid();
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    Ok(uid)
 }
 
 fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
@@ -207,7 +206,7 @@ fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
     }
     #[cfg(not(unix))]
     {
-        let _ = (platform, trusted_parent);
+        let _ = (lstat, platform, trusted_parent);
         Ok(0)
     }
 }
@@ -275,7 +274,7 @@ fn ensure_private_file(file: &Path, expected_uid: u32, max_bytes: u64) -> Result
     Ok(meta)
 }
 
-fn open_regular_file_nofollow(path: &Path) -> Result<(File, fs::Metadata)> {
+pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<(File, fs::Metadata)> {
     ensure_clean_path(path)?;
     let lmeta = fs::symlink_metadata(path).map_err(|_| UNSAFE_PATH)?;
     if is_reparse_or_symlink(&lmeta) || !lmeta.is_file() {
@@ -429,6 +428,8 @@ pub fn verify_artifact_file(path: &Path, manifest: &Manifest) -> Result<()> {
 fn capture_dir_identity(path: &Path) -> Result<DirIdentity> {
     ensure_clean_path(path)?;
     let meta = verify_unaliased_dir(path).map_err(|_| IDENTITY_CHANGED)?;
+    #[cfg(not(unix))]
+    let _ = meta;
     Ok(DirIdentity {
         #[cfg(unix)]
         dev: meta.dev(),
@@ -529,23 +530,39 @@ fn normalize_relative_posix(path: &str) -> Option<String> {
 
 struct ZipEntry {
     relative: String,
+    #[cfg(unix)]
     mode: u32,
     entry_type: u32,
     is_dir: bool,
+    method: u16,
     offset: u64,
     start: u64,
+    compressed: u64,
     data_end: u64,
     size: u64,
     crc: u32,
 }
 
-/// Extract a stored-mode (method 0) ZIP archive into a fresh private directory
-/// with traversal, symlink-escape, AppleDouble, setuid, overlap, and CRC-32 guards.
-pub fn extract_stored_zip(
-    archive: &Path,
-    destination: &Path,
-    bundle_name: &str,
-) -> Result<PathBuf> {
+struct CrcWriter<W> {
+    inner: W,
+    crc: u32,
+}
+
+impl<W: Write> Write for CrcWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.crc = crc32_update(self.crc, &buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Extract a stored-mode (method 0) or deflated (method 8) ZIP archive into a fresh private directory
+/// with traversal, symlink-escape, AppleDouble, setuid, overlap, bounded DEFLATE, and CRC-32 guards.
+pub fn extract_zip(archive: &Path, destination: &Path, bundle_name: &str) -> Result<PathBuf> {
     ensure_clean_path(destination)?;
     let (mut file, meta) = open_regular_file_nofollow(archive)?;
     let archive_size = meta.len();
@@ -608,10 +625,11 @@ pub fn extract_stored_zip(
         let mode = read_u32_le(&directory, cursor + 38)? >> 16;
         let offset = u64::from(read_u32_le(&directory, cursor + 42)?);
 
+        let allowed_flags = if method == 8 { 0x80e } else { 0x808 };
         if cursor + 46 + nl + el + cl > directory.len()
-            || (flags & !0x808) != 0
-            || method != 0
-            || compressed != size
+            || (flags & !allowed_flags) != 0
+            || !matches!(method, 0 | 8)
+            || (method == 0 && compressed != size)
             || size > MAX_ZIP_FILE
         {
             return Err(INVALID_ZIP);
@@ -683,11 +701,14 @@ pub fn extract_stored_zip(
 
         entries.push(ZipEntry {
             relative,
+            #[cfg(unix)]
             mode,
             entry_type,
             is_dir,
+            method,
             offset,
             start,
+            compressed,
             data_end,
             size,
             crc,
@@ -739,26 +760,44 @@ pub fn extract_stored_zip(
             if entry.size != 0 || crc32_update(0xffff_ffff, &[]) ^ 0xffff_ffff != entry.crc {
                 return Err(INVALID_ZIP);
             }
+            if entry.method == 8 {
+                file.seek(SeekFrom::Start(entry.start))
+                    .map_err(|_| INVALID_ZIP)?;
+                inflate::inflate_raw_bounded(&mut file, entry.compressed, 0)
+                    .map_err(|_| INVALID_ZIP)?;
+            }
             continue;
         }
 
         file.seek(SeekFrom::Start(entry.start))
             .map_err(|_| INVALID_ZIP)?;
-        let mut remaining = entry.size;
-        let mut crc_acc = 0xffff_ffffu32;
 
         if entry.entry_type == 0xa000 {
-            let mut target_bytes = Vec::with_capacity(entry.size as usize);
-            while remaining > 0 {
-                let take = remaining.min(buf.len() as u64) as usize;
-                file.read_exact(&mut buf[..take]).map_err(|_| INVALID_ZIP)?;
-                crc_acc = crc32_update(crc_acc, &buf[..take]);
-                target_bytes.extend_from_slice(&buf[..take]);
-                remaining -= take as u64;
-            }
-            if (crc_acc ^ 0xffff_ffff) != entry.crc {
-                return Err(INVALID_ZIP);
-            }
+            let target_bytes = if entry.method == 8 {
+                let bytes = inflate::inflate_raw_bounded(&mut file, entry.compressed, entry.size)
+                    .map_err(|_| INVALID_ZIP)?;
+                let crc_acc = crc32_update(0xffff_ffff, &bytes);
+                if (crc_acc ^ 0xffff_ffff) != entry.crc {
+                    return Err(INVALID_ZIP);
+                }
+                bytes
+            } else {
+                let mut remaining = entry.size;
+                let mut crc_acc = 0xffff_ffffu32;
+                let mut target_bytes = Vec::with_capacity(entry.size as usize);
+                while remaining > 0 {
+                    let take = remaining.min(buf.len() as u64) as usize;
+                    file.read_exact(&mut buf[..take]).map_err(|_| INVALID_ZIP)?;
+                    crc_acc = crc32_update(crc_acc, &buf[..take]);
+                    target_bytes.extend_from_slice(&buf[..take]);
+                    remaining -= take as u64;
+                }
+                if (crc_acc ^ 0xffff_ffff) != entry.crc {
+                    return Err(INVALID_ZIP);
+                }
+                target_bytes
+            };
+
             let link_target = std::str::from_utf8(&target_bytes).map_err(|_| INVALID_ZIP)?;
             if link_target.is_empty()
                 || link_target.starts_with('/')
@@ -791,15 +830,35 @@ pub fn extract_stored_zip(
             0o644
         });
         let mut out_file = opts.open(&out_path).map_err(|_| INVALID_ZIP)?;
-        while remaining > 0 {
-            let take = remaining.min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..take]).map_err(|_| INVALID_ZIP)?;
-            crc_acc = crc32_update(crc_acc, &buf[..take]);
-            out_file.write_all(&buf[..take]).map_err(|_| INVALID_ZIP)?;
-            remaining -= take as u64;
-        }
-        if (crc_acc ^ 0xffff_ffff) != entry.crc {
-            return Err(INVALID_ZIP);
+
+        if entry.method == 8 {
+            let mut crc_writer = CrcWriter {
+                inner: &mut out_file,
+                crc: 0xffff_ffff,
+            };
+            let written = inflate::inflate_raw_bounded_to_writer(
+                &mut file,
+                entry.compressed,
+                entry.size,
+                &mut crc_writer,
+            )
+            .map_err(|_| INVALID_ZIP)?;
+            if written != entry.size || (crc_writer.crc ^ 0xffff_ffff) != entry.crc {
+                return Err(INVALID_ZIP);
+            }
+        } else {
+            let mut remaining = entry.size;
+            let mut crc_acc = 0xffff_ffffu32;
+            while remaining > 0 {
+                let take = remaining.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..take]).map_err(|_| INVALID_ZIP)?;
+                crc_acc = crc32_update(crc_acc, &buf[..take]);
+                out_file.write_all(&buf[..take]).map_err(|_| INVALID_ZIP)?;
+                remaining -= take as u64;
+            }
+            if (crc_acc ^ 0xffff_ffff) != entry.crc {
+                return Err(INVALID_ZIP);
+            }
         }
     }
 
@@ -830,6 +889,15 @@ pub fn extract_stored_zip(
         return Err(INVALID_ZIP);
     }
     Ok(bundle_dir)
+}
+
+/// Backward-compatible alias for `extract_zip` supporting stored (method 0) and deflated (method 8) archives.
+pub fn extract_stored_zip(
+    archive: &Path,
+    destination: &Path,
+    bundle_name: &str,
+) -> Result<PathBuf> {
+    extract_zip(archive, destination, bundle_name)
 }
 
 fn replace_and_verify<F>(
@@ -1206,7 +1274,7 @@ where
 
     let extracted_root = staging.join("extracted");
     assert_absent(&extracted_root)?;
-    let extracted_bundle = match extract_stored_zip(&artifact_bin, &extracted_root, &bundle_name) {
+    let extracted_bundle = match extract_zip(&artifact_bin, &extracted_root, &bundle_name) {
         Ok(bundle) => bundle,
         Err(err) => {
             let _ = fs::remove_dir_all(&extracted_root);
@@ -1249,6 +1317,436 @@ where
         &staging,
         &manifest,
         health_check,
+    )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandOutcome {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub trait CommandRunner {
+    fn run(&mut self, program: &str, args: &[&str], timeout_ms: u64) -> Result<CommandOutcome>;
+}
+
+#[cfg(target_os = "macos")]
+struct OsCommandRunner;
+
+#[cfg(target_os = "macos")]
+fn read_bounded_stream<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = reader
+        .by_ref()
+        .take(COMMAND_OUTPUT_LIMIT + 1)
+        .read_to_end(&mut out);
+    out.truncate(COMMAND_OUTPUT_LIMIT as usize);
+    out
+}
+
+#[cfg(target_os = "macos")]
+impl CommandRunner for OsCommandRunner {
+    fn run(&mut self, program: &str, args: &[&str], timeout_ms: u64) -> Result<CommandOutcome> {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        for key in ["HOME", "TMPDIR", "LANG", "LC_ALL"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| Error::new("Failed invoking macOS verification tool."))?;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let out_handle = std::thread::spawn(move || {
+            stdout_pipe.map(read_bounded_stream).unwrap_or_default()
+        });
+        let err_handle = std::thread::spawn(move || {
+            stderr_pipe.map(read_bounded_stream).unwrap_or_default()
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let stdout = out_handle.join().unwrap_or_default();
+                    let stderr = err_handle.join().unwrap_or_default();
+                    return Ok(CommandOutcome {
+                        exit_code: status.code(),
+                        signal: status.signal(),
+                        timed_out: false,
+                        stdout,
+                        stderr,
+                    });
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(CommandOutcome {
+                            exit_code: None,
+                            signal: None,
+                            timed_out: true,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::new("Failed waiting for macOS verification tool."));
+                }
+            }
+        }
+    }
+}
+
+/// Classify `spctl --assess` result: only exit 0 or an explicit non-timed-out/non-signaled exit 3 is tolerated;
+/// timeouts, signals, or any other exit status fail closed with `UPDATE_MANUAL_TRUST`.
+pub fn classify_spctl_outcome(outcome: &CommandOutcome) -> Result<()> {
+    if !outcome.timed_out
+        && outcome.signal.is_none()
+        && matches!(outcome.exit_code, Some(0 | 3))
+    {
+        return Ok(());
+    }
+    Err(Error::coded(MANUAL_TRUST_MESSAGE, "UPDATE_MANUAL_TRUST"))
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.is_empty() || hex.len() > 32_768 || (hex.len() & 1) != 0 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for idx in (0..bytes.len()).step_by(2) {
+        let hi = hex_nibble(bytes[idx])?;
+        let lo = hex_nibble(bytes[idx + 1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn is_valid_quarantine_hex(hex: &str) -> bool {
+    let Some(raw) = decode_hex_bytes(hex) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return false;
+    };
+    let Some(flags) = text.split(';').next() else {
+        return false;
+    };
+    (4..=8).contains(&flags.len()) && flags.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn synthesize_quarantine_hex(now_epoch_secs: u64) -> String {
+    let raw = format!("0081;{now_epoch_secs:08x};Morrow Mail;");
+    lower_hex_encode(raw.as_bytes())
+}
+
+fn read_quarantine_hex<R: CommandRunner>(path: &Path, runner: &mut R) -> Result<Option<String>> {
+    let path_str = path.to_str().ok_or(UNSAFE_PATH)?;
+    let outcome = runner.run("/usr/bin/xattr", &["-px", "com.apple.quarantine", path_str], TOOL_TIMEOUT_MS)?;
+    if !outcome.timed_out && outcome.signal.is_none() && outcome.exit_code == Some(0) {
+        let raw_stdout = std::str::from_utf8(&outcome.stdout)
+            .map_err(|_| Error::new("Invalid quarantine metadata."))?;
+        let hex: String = raw_stdout
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if !is_valid_quarantine_hex(&hex) {
+            return Err(Error::new("Invalid quarantine metadata."));
+        }
+        return Ok(Some(hex));
+    }
+    if !outcome.timed_out && outcome.signal.is_none() && outcome.exit_code == Some(1) {
+        let stderr = String::from_utf8_lossy(&outcome.stderr);
+        if !stderr.contains("No such file") && !stderr.contains("Permission denied") {
+            return Ok(None);
+        }
+    }
+    Err(Error::new("Failed reading quarantine metadata."))
+}
+
+fn write_quarantine_hex<R: CommandRunner>(path: &Path, hex: &str, runner: &mut R) -> Result<()> {
+    if !is_valid_quarantine_hex(hex) {
+        return Err(Error::new("Invalid quarantine metadata."));
+    }
+    let path_str = path.to_str().ok_or(UNSAFE_PATH)?;
+    let outcome = runner.run(
+        "/usr/bin/xattr",
+        &["-wx", "com.apple.quarantine", hex, path_str],
+        TOOL_TIMEOUT_MS,
+    )?;
+    if outcome.timed_out || outcome.signal.is_some() || outcome.exit_code != Some(0) {
+        return Err(Error::new("Failed preserving quarantine metadata."));
+    }
+    Ok(())
+}
+
+/// Ensure active `com.apple.quarantine` provenance on the archive and extracted bundle,
+/// preserving any existing valid quarantine flags untouched and never weakening or stripping them.
+pub fn ensure_or_preserve_quarantine_with_runner<R: CommandRunner>(
+    source_archive: Option<&Path>,
+    destination: &Path,
+    now_epoch_secs: u64,
+    runner: &mut R,
+) -> Result<String> {
+    ensure_clean_path(destination)?;
+    let dest_meta = fs::symlink_metadata(destination).map_err(|_| UNSAFE_PATH)?;
+    if is_reparse_or_symlink(&dest_meta) || (!dest_meta.is_dir() && !dest_meta.is_file()) {
+        return Err(UNSAFE_PATH);
+    }
+
+    if let Some(archive) = source_archive {
+        let _ = open_regular_file_nofollow(archive)?;
+        let hex = match read_quarantine_hex(archive, runner)? {
+            Some(existing) => existing,
+            None => {
+                let synth = synthesize_quarantine_hex(now_epoch_secs);
+                write_quarantine_hex(archive, &synth, runner)?;
+                synth
+            }
+        };
+        if let Some(existing_dest) = read_quarantine_hex(destination, runner)? {
+            return Ok(existing_dest);
+        }
+        write_quarantine_hex(destination, &hex, runner)?;
+        Ok(hex)
+    } else {
+        if let Some(existing_dest) = read_quarantine_hex(destination, runner)? {
+            return Ok(existing_dest);
+        }
+        let synth = synthesize_quarantine_hex(now_epoch_secs);
+        write_quarantine_hex(destination, &synth, runner)?;
+        Ok(synth)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ensure_or_preserve_quarantine(
+    source_archive: Option<&Path>,
+    destination: &Path,
+) -> Result<String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut runner = OsCommandRunner;
+    ensure_or_preserve_quarantine_with_runner(source_archive, destination, now_secs, &mut runner)
+}
+
+fn parse_macos_version_tuple(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut nums = [0u32; 3];
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() || part.len() > 5 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums[idx] = part.parse::<u32>().ok()?;
+    }
+    Some((nums[0], nums[1], nums[2]))
+}
+
+fn verify_macho_header(exe_path: &Path, expected_arch: &str) -> Result<()> {
+    let expected_cputype: u32 = match expected_arch {
+        "arm64" => 0x0100_000c,
+        "x64" => 0x0100_0007,
+        _ => return Err(Error::new("Unsupported update architecture.")),
+    };
+    let (mut file, meta) = open_regular_file_nofollow(exe_path)?;
+    if meta.len() < 32 {
+        return Err(Error::new("Invalid application executable."));
+    }
+    let mut header = [0u8; 32];
+    file.read_exact(&mut header)
+        .map_err(|_| Error::new("Invalid application executable."))?;
+    let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
+    let (cputype, filetype) = match magic {
+        0xfeed_facf => (
+            u32::from_le_bytes(header[4..8].try_into().unwrap()),
+            u32::from_le_bytes(header[12..16].try_into().unwrap()),
+        ),
+        0xcffa_edfe => (
+            u32::from_be_bytes(header[4..8].try_into().unwrap()),
+            u32::from_be_bytes(header[12..16].try_into().unwrap()),
+        ),
+        _ => return Err(Error::new("Unsupported application Mach-O architecture.")),
+    };
+    if cputype != expected_cputype || filetype != 2 {
+        return Err(Error::new(
+            "Application architecture or executable type mismatch.",
+        ));
+    }
+    Ok(())
+}
+
+/// Verify quarantine provenance, `Info.plist` metadata, OS compatibility, 64-bit Mach-O binary header,
+/// `codesign --verify --deep --strict`, and `spctl --assess` policy outcome using an injectable runner.
+pub fn verify_and_assess_macos_bundle_with_runner<R: CommandRunner>(
+    bundle_path: &Path,
+    expected_version: &str,
+    expected_arch: &str,
+    source_archive_for_quarantine: Option<&Path>,
+    now_epoch_secs: u64,
+    runner: &mut R,
+) -> Result<()> {
+    if !matches!(expected_arch, "arm64" | "x64") {
+        return Err(Error::new("Unsupported update architecture."));
+    }
+    manifest::version_parts(expected_version)?;
+    ensure_clean_path(bundle_path)?;
+    let bundle_meta = fs::symlink_metadata(bundle_path).map_err(|_| UNSAFE_PATH)?;
+    if is_reparse_or_symlink(&bundle_meta) || !bundle_meta.is_dir() {
+        return Err(UNSAFE_PATH);
+    }
+
+    let plist_path = bundle_path.join("Contents").join("Info.plist");
+    let _ = open_regular_file_nofollow(&plist_path)?;
+
+    ensure_or_preserve_quarantine_with_runner(
+        source_archive_for_quarantine,
+        bundle_path,
+        now_epoch_secs,
+        runner,
+    )?;
+
+    let plist_str = plist_path.to_str().ok_or(UNSAFE_PATH)?;
+    let plutil_out = runner.run(
+        "/usr/bin/plutil",
+        &["-convert", "json", "-o", "-", plist_str],
+        TOOL_TIMEOUT_MS,
+    )?;
+    if plutil_out.timed_out || plutil_out.signal.is_some() || plutil_out.exit_code != Some(0) {
+        return Err(Error::new("Invalid macOS Info.plist metadata."));
+    }
+    let plist: Value = serde_json::from_slice(&plutil_out.stdout)
+        .map_err(|_| Error::new("Invalid macOS Info.plist metadata."))?;
+
+    if plist["CFBundleIdentifier"].as_str() != Some(MACOS_APP_ID)
+        || plist["CFBundleShortVersionString"].as_str() != Some(expected_version)
+    {
+        return Err(Error::new("Application identity or version mismatch."));
+    }
+
+    let executable = plist["CFBundleExecutable"]
+        .as_str()
+        .ok_or_else(|| Error::new("Invalid application executable."))?;
+    if executable.is_empty()
+        || matches!(executable, "." | "..")
+        || executable.contains('/')
+        || executable.contains('\\')
+        || executable.contains('\0')
+    {
+        return Err(Error::new("Invalid application executable."));
+    }
+
+    let arch_key = if expected_arch == "x64" {
+        "x86_64"
+    } else {
+        expected_arch
+    };
+    let min_os_raw = plist["LSMinimumSystemVersionByArchitecture"][arch_key]
+        .as_str()
+        .or_else(|| plist["LSMinimumSystemVersion"].as_str())
+        .ok_or_else(|| Error::new("Invalid macOS compatibility metadata."))?;
+    let required_os = parse_macos_version_tuple(min_os_raw)
+        .ok_or_else(|| Error::new("Invalid macOS compatibility metadata."))?;
+
+    let sw_vers_out = runner.run("/usr/bin/sw_vers", &["-productVersion"], TOOL_TIMEOUT_MS)?;
+    if sw_vers_out.timed_out || sw_vers_out.signal.is_some() || sw_vers_out.exit_code != Some(0) {
+        return Err(Error::new("Failed querying macOS version."));
+    }
+    let cur_os_str = std::str::from_utf8(&sw_vers_out.stdout)
+        .map_err(|_| Error::new("Invalid macOS compatibility metadata."))?;
+    let current_os = parse_macos_version_tuple(cur_os_str)
+        .ok_or_else(|| Error::new("Invalid macOS compatibility metadata."))?;
+    if required_os > current_os {
+        return Err(Error::coded(
+            "This update requires a newer macOS version. No app files were replaced.",
+            "UPDATE_INCOMPATIBLE_OS",
+        ));
+    }
+
+    let exe_path = bundle_path
+        .join("Contents")
+        .join("MacOS")
+        .join(executable);
+    verify_macho_header(&exe_path, expected_arch)?;
+
+    let bundle_str = bundle_path.to_str().ok_or(UNSAFE_PATH)?;
+    let codesign_out = runner.run(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", "--verbose=2", bundle_str],
+        TOOL_TIMEOUT_MS,
+    )?;
+    if codesign_out.timed_out || codesign_out.signal.is_some() || codesign_out.exit_code != Some(0) {
+        return Err(Error::new("Application code signature verification failed."));
+    }
+
+    let spctl_outcome = match runner.run(
+        "/usr/sbin/spctl",
+        &["--assess", "--type", "execute", "--verbose=4", bundle_str],
+        SPCTL_TIMEOUT_MS,
+    ) {
+        Ok(outcome) => outcome,
+        Err(_) => return Err(Error::coded(MANUAL_TRUST_MESSAGE, "UPDATE_MANUAL_TRUST")),
+    };
+    classify_spctl_outcome(&spctl_outcome)
+}
+
+#[cfg(target_os = "macos")]
+pub fn verify_and_assess_macos_bundle(
+    bundle_path: &Path,
+    expected_version: &str,
+    expected_arch: &str,
+    source_archive_for_quarantine: Option<&Path>,
+) -> Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut runner = OsCommandRunner;
+    verify_and_assess_macos_bundle_with_runner(
+        bundle_path,
+        expected_version,
+        expected_arch,
+        source_archive_for_quarantine,
+        now_secs,
+        &mut runner,
     )
 }
 
@@ -1512,6 +2010,300 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, UNSAFE_STAGING_PERMS);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classifies_spctl_and_validates_macos_bundle_with_runner() {
+        assert_eq!(
+            classify_spctl_outcome(&CommandOutcome {
+                exit_code: Some(0),
+                signal: None,
+                timed_out: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            classify_spctl_outcome(&CommandOutcome {
+                exit_code: Some(3),
+                signal: None,
+                timed_out: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+            Ok(())
+        );
+        for bad in [
+            CommandOutcome {
+                exit_code: Some(3),
+                signal: None,
+                timed_out: true,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+            CommandOutcome {
+                exit_code: None,
+                signal: Some(15),
+                timed_out: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+            CommandOutcome {
+                exit_code: Some(1),
+                signal: None,
+                timed_out: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        ] {
+            assert_eq!(
+                classify_spctl_outcome(&bad).unwrap_err().code,
+                Some("UPDATE_MANUAL_TRUST")
+            );
+        }
+
+        struct StubRunner {
+            xattr_map: std::collections::HashMap<String, String>,
+            current_os: String,
+            codesign_rc: i32,
+            spctl_outcome: CommandOutcome,
+        }
+        impl CommandRunner for StubRunner {
+            fn run(
+                &mut self,
+                program: &str,
+                args: &[&str],
+                _timeout_ms: u64,
+            ) -> Result<CommandOutcome> {
+                match (program, args) {
+                    ("/usr/bin/xattr", ["-px", "com.apple.quarantine", path]) => {
+                        if let Some(hex) = self.xattr_map.get(*path) {
+                            Ok(CommandOutcome {
+                                exit_code: Some(0),
+                                signal: None,
+                                timed_out: false,
+                                stdout: hex.as_bytes().to_vec(),
+                                stderr: Vec::new(),
+                            })
+                        } else {
+                            Ok(CommandOutcome {
+                                exit_code: Some(1),
+                                signal: None,
+                                timed_out: false,
+                                stdout: Vec::new(),
+                                stderr: b"No such xattr: com.apple.quarantine".to_vec(),
+                            })
+                        }
+                    }
+                    ("/usr/bin/xattr", ["-wx", "com.apple.quarantine", hex, path]) => {
+                        self.xattr_map.insert((*path).to_owned(), (*hex).to_owned());
+                        Ok(CommandOutcome {
+                            exit_code: Some(0),
+                            signal: None,
+                            timed_out: false,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                    ("/usr/bin/plutil", ["-convert", "json", "-o", "-", _]) => {
+                        let json = br#"{"CFBundleIdentifier":"com.coke1120.morrow-mail","CFBundleShortVersionString":"2.3.0","CFBundleExecutable":"Morrow Mail","LSMinimumSystemVersion":"13.0"}"#;
+                        Ok(CommandOutcome {
+                            exit_code: Some(0),
+                            signal: None,
+                            timed_out: false,
+                            stdout: json.to_vec(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                    ("/usr/bin/sw_vers", ["-productVersion"]) => Ok(CommandOutcome {
+                        exit_code: Some(0),
+                        signal: None,
+                        timed_out: false,
+                        stdout: self.current_os.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    }),
+                    ("/usr/bin/codesign", _) => Ok(CommandOutcome {
+                        exit_code: Some(self.codesign_rc),
+                        signal: None,
+                        timed_out: false,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    }),
+                    ("/usr/sbin/spctl", _) => Ok(self.spctl_outcome.clone()),
+                    _ => unreachable!("unexpected tool {program}"),
+                }
+            }
+        }
+
+        let root = test_root("macos-assess");
+        let zip_path = root.join("Morrow-Mail-arm64-mac.zip");
+        fs::write(&zip_path, b"zip-bytes").unwrap();
+        let bundle = root.join("Morrow Mail.app");
+        fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        fs::write(bundle.join("Contents/Info.plist"), b"plist").unwrap();
+        let mut macho = [0u8; 32];
+        macho[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        macho[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        macho[12..16].copy_from_slice(&2u32.to_le_bytes());
+        fs::write(bundle.join("Contents/MacOS/Morrow Mail"), macho).unwrap();
+
+        let existing_q = lower_hex_encode(b"00c1;69000000;Safari;");
+        let mut runner = StubRunner {
+            xattr_map: [(zip_path.to_str().unwrap().to_owned(), existing_q.clone())]
+                .into_iter()
+                .collect(),
+            current_os: "14.5\n".to_owned(),
+            codesign_rc: 0,
+            spctl_outcome: CommandOutcome {
+                exit_code: Some(3),
+                signal: None,
+                timed_out: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        };
+        verify_and_assess_macos_bundle_with_runner(
+            &bundle,
+            "2.3.0",
+            "arm64",
+            Some(&zip_path),
+            1_700_000_000,
+            &mut runner,
+        )
+        .unwrap();
+        // Existing quarantine preserved intact onto bundle without weakening
+        assert_eq!(
+            runner.xattr_map.get(bundle.to_str().unwrap()),
+            Some(&existing_q)
+        );
+
+        // Incompatible OS rejected with UPDATE_INCOMPATIBLE_OS
+        runner.current_os = "12.6\n".to_owned();
+        assert_eq!(
+            verify_and_assess_macos_bundle_with_runner(
+                &bundle,
+                "2.3.0",
+                "arm64",
+                Some(&zip_path),
+                1_700_000_000,
+                &mut runner,
+            )
+            .unwrap_err()
+            .code,
+            Some("UPDATE_INCOMPATIBLE_OS")
+        );
+
+        // spctl timeout returns UPDATE_MANUAL_TRUST
+        runner.current_os = "14.5\n".to_owned();
+        runner.spctl_outcome = CommandOutcome {
+            exit_code: None,
+            signal: None,
+            timed_out: true,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(
+            verify_and_assess_macos_bundle_with_runner(
+                &bundle,
+                "2.3.0",
+                "arm64",
+                Some(&zip_path),
+                1_700_000_000,
+                &mut runner,
+            )
+            .unwrap_err()
+            .code,
+            Some("UPDATE_MANUAL_TRUST")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verifies_real_ditto_codesigned_macos_bundle_and_quarantine() {
+        use std::process::Command;
+        let root = test_root("real-ditto-macos");
+        let stage_src = root.join("src");
+        let app_src = stage_src.join("Morrow Mail.app");
+        let macos_dir = app_src.join("Contents/MacOS");
+        let res_dir = app_src.join("Contents/Resources");
+        fs::create_dir_all(&macos_dir).unwrap();
+        fs::create_dir_all(&res_dir).unwrap();
+
+        let self_bin = std::env::current_exe().unwrap();
+        fs::copy(&self_bin, macos_dir.join("Morrow Mail")).unwrap();
+        fs::set_permissions(
+            macos_dir.join("Morrow Mail"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(res_dir.join("readme.txt"), "Morrow Mail deflated resource payload\n".repeat(40))
+            .unwrap();
+        std::os::unix::fs::symlink("readme.txt", res_dir.join("readme-link.txt")).unwrap();
+        fs::write(
+            app_src.join("Contents/Info.plist"),
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.coke1120.morrow-mail</string>
+  <key>CFBundleExecutable</key><string>Morrow Mail</string>
+  <key>CFBundleShortVersionString</key><string>2.9.0</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+</dict>
+</plist>"#,
+        )
+        .unwrap();
+
+        let sign_status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", app_src.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(sign_status.success());
+
+        let zip_path = root.join("Morrow-Mail-ditto.zip");
+        let ditto_status = Command::new("/usr/bin/ditto")
+            .args([
+                "-c",
+                "-k",
+                "--keepParent",
+                "--norsrc",
+                "--noextattr",
+                app_src.to_str().unwrap(),
+                zip_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(ditto_status.success());
+
+        let extract_dest = root.join("extracted");
+        let extracted_app = extract_zip(&zip_path, &extract_dest, "Morrow Mail.app").unwrap();
+        assert_eq!(
+            fs::read_link(extracted_app.join("Contents/Resources/readme-link.txt")).unwrap(),
+            PathBuf::from("readme.txt")
+        );
+
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        };
+        // No initial quarantine on zip -> active 0081;...;Morrow Mail; written to both zip & bundle, codesign & spctl pass
+        verify_and_assess_macos_bundle(&extracted_app, "2.9.0", arch, Some(&zip_path)).unwrap();
+
+        let mut os_runner = OsCommandRunner;
+        let zip_q = read_quarantine_hex(&zip_path, &mut os_runner)
+            .unwrap()
+            .expect("zip quarantine set");
+        let app_q = read_quarantine_hex(&extracted_app, &mut os_runner)
+            .unwrap()
+            .expect("app quarantine set");
+        assert_eq!(zip_q, app_q);
+        let decoded = String::from_utf8(decode_hex_bytes(&app_q).unwrap()).unwrap();
+        assert!(decoded.starts_with("0081;") && decoded.ends_with(";Morrow Mail;"), "{decoded}");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

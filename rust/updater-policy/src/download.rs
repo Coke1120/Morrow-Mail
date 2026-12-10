@@ -59,5 +59,7 @@ fn release_path(path: &str) -> bool {
                 | "update-manifest-macos-x64.json.sig"
                 | "Morrow-Mail-arm64-mac.zip"
                 | "Morrow-Mail-x64-mac.zip"
+                | "latest.yml"
+                | "Morrow-Mail-Setup.exe"
         )
 }

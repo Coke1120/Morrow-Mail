@@ -1,12 +1,13 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const manifest = require("./lib/update-manifest");
+const { generateProductionNsis } = require("./pack-native-windows");
 const { loadParityFixture } = require("./fixtures/rust-parity/load-fixture");
 const { cases, expected } = loadParityFixture("updater-policy.json.gz");
 
@@ -80,13 +81,13 @@ function executionE2E(cargoManifest) {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
   const wrongKey = crypto.generateKeyPairSync('ed25519').publicKey;
   const spkiBytes = key => [...key.export({ format: 'der', type: 'spki' })];
-  const signRelease = (version, archiveBytes, signingKey = privateKey) => {
+  const signRelease = (version, archiveBytes, signingKey = privateKey, arch = 'arm64') => {
     const manifestBytes = Buffer.from(JSON.stringify({
       schemaVersion: 1,
       version,
       platform: 'darwin',
-      arch: 'arm64',
-      url: manifest.artifactURL(version, 'arm64'),
+      arch,
+      url: manifest.artifactURL(version, arch),
       size: archiveBytes.length,
       sha256: crypto.createHash('sha256').update(archiveBytes).digest('hex'),
     }));
@@ -475,19 +476,152 @@ function executionE2E(cargoManifest) {
       verifiedE2ECases++;
     }
 
+    // 7. macOS real /usr/bin/ditto -c -k Deflate + /usr/bin/codesign --sign - .app E2E (upgrade + rollback).
+    if (process.platform === 'darwin') {
+      const hostArch = process.arch === 'arm64' ? 'arm64' : 'x64';
+      const buildRes = spawnCargo(
+        ['build', '--quiet', '--locked', '--manifest-path', cargoManifest, '--example', 'execution_e2e', '--message-format=json'],
+        { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 300_000 },
+      );
+      assert.ifError(buildRes.error);
+      assert.equal(buildRes.status, 0, buildRes.stderr);
+      const exeArtifact = buildRes.stdout
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map(line => JSON.parse(line))
+        .find(msg => msg.reason === 'compiler-artifact' && msg.target?.name === 'execution_e2e' && msg.executable);
+      assert.ok(exeArtifact?.executable, 'Expected compiled execution_e2e binary');
+
+      const srcRoot = path.join(e2eRoot, 'ditto-src');
+      const appSrc = path.join(srcRoot, 'Morrow Mail.app');
+      fs.mkdirSync(path.join(appSrc, 'Contents', 'MacOS'), { recursive: true });
+      fs.mkdirSync(path.join(appSrc, 'Contents', 'Resources'), { recursive: true });
+      fs.copyFileSync(exeArtifact.executable, path.join(appSrc, 'Contents', 'MacOS', 'Morrow Mail'));
+      fs.chmodSync(path.join(appSrc, 'Contents', 'MacOS', 'Morrow Mail'), 0o755);
+      const payloadText = 'Morrow Mail deflated resource payload line\n'.repeat(40);
+      fs.writeFileSync(path.join(appSrc, 'Contents', 'Resources', 'payload.txt'), payloadText, 'utf8');
+      fs.symlinkSync('payload.txt', path.join(appSrc, 'Contents', 'Resources', 'payload-link.txt'));
+      fs.writeFileSync(
+        path.join(appSrc, 'Contents', 'Info.plist'),
+        `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.coke1120.morrow-mail</string>
+  <key>CFBundleExecutable</key><string>Morrow Mail</string>
+  <key>CFBundleShortVersionString</key><string>5.0.0</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+</dict>
+</plist>\n`,
+        'utf8',
+      );
+      execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', appSrc], { stdio: 'pipe' });
+
+      const dittoZipPath = path.join(e2eRoot, 'Morrow-Mail-ditto-5.0.0.zip');
+      execFileSync('/usr/bin/ditto', ['-c', '-k', '--keepParent', '--norsrc', '--noextattr', appSrc, dittoZipPath], { stdio: 'pipe' });
+      const zipInfoOut = execFileSync('/usr/bin/zipinfo', [dittoZipPath], { encoding: 'utf8' });
+      assert.match(zipInfoOut, /\bdef[NFX]\b/, 'Expected real ditto archive to use DEFLATE (method 8)');
+
+      const dittoZipBytes = fs.readFileSync(dittoZipPath);
+      const { manifestBytes, signature } = signRelease('5.0.0', dittoZipBytes, privateKey, hostArch);
+
+      const { target } = makeInstalledApp('ditto-upgrade', '4.0.0');
+      const okRes = runExec({
+        op: 'execute',
+        target,
+        artifactSource: dittoZipPath,
+        manifestBytes,
+        signature,
+        key: spkiBytes(publicKey),
+        platform: 'darwin',
+        arch: hostArch,
+        currentVersion: '4.0.0',
+        expectedVersion: '5.0.0',
+        highestAcceptedVersion: null,
+        interruptAfterBytes: null,
+        health: {
+          healthy: true,
+          reason: null,
+          verifyRelativeFile: 'Contents/Resources/payload.txt',
+          expectedContent: payloadText,
+        },
+      });
+      assert.equal(okRes.ok, true, okRes.error);
+      assert.equal(okRes.status, 'installed');
+      assert.equal(fs.readlinkSync(path.join(target, 'Contents', 'Resources', 'payload-link.txt')), 'payload.txt');
+      execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', target], { stdio: 'pipe' });
+
+      const { target: rbTarget } = makeInstalledApp('ditto-rollback', '4.0.0');
+      const rbRes = runExec({
+        op: 'execute',
+        target: rbTarget,
+        artifactSource: dittoZipPath,
+        manifestBytes,
+        signature,
+        key: spkiBytes(publicKey),
+        platform: 'darwin',
+        arch: hostArch,
+        currentVersion: '4.0.0',
+        expectedVersion: '5.0.0',
+        highestAcceptedVersion: null,
+        interruptAfterBytes: null,
+        health: {
+          healthy: false,
+          reason: 'ditto-post-swap-rollback',
+          verifyRelativeFile: 'Contents/Resources/payload.txt',
+          expectedContent: payloadText,
+        },
+      });
+      assert.equal(rbRes.ok, true, rbRes.error);
+      assert.equal(rbRes.status, 'rolled-back');
+      assert.equal(fs.readFileSync(path.join(rbTarget, 'Contents', 'version.txt'), 'utf8'), '4.0.0');
+      assert.equal(
+        fs.readFileSync(path.join(rbRes.stagingDir, 'failed-candidate.app', 'Contents', 'Resources', 'payload.txt'), 'utf8'),
+        payloadText,
+      );
+      verifiedE2ECases += 2;
+    }
+
     console.log(`Rust updater execution real-filesystem E2E passed (${verifiedE2ECases} cases: upgrade, rejections, traversal/symlink, interrupted resume, mid-swap recovery, auto-rollback).`);
   } finally {
     fs.rmSync(e2eRoot, { recursive: true, force: true });
   }
 }
 
+function verifyWindowsFeedUrlsAndNsisContract(cargoManifest) {
+  const latestYmlUrl = 'https://github.com/Coke1120/Morrow-Mail/releases/latest/download/latest.yml';
+  const setupExeUrl = 'https://github.com/Coke1120/Morrow-Mail/releases/download/v2.2.0/Morrow-Mail-Setup.exe';
+  const urlResults = runCargoExample(cargoManifest, 'parity', [
+    { kind: 'url', input: latestYmlUrl, redirect: false },
+    { kind: 'url', input: setupExeUrl, redirect: false },
+  ]);
+  assert.deepEqual(urlResults, [latestYmlUrl, setupExeUrl]);
+
+  const nsis = generateProductionNsis({
+    stageDir: 'C:\\stage',
+    outputFile: 'C:\\out\\Morrow-Mail-Setup.exe',
+    iconPath: 'C:\\icon.ico',
+    version: '2.2.0',
+    copyright: 'Copyright (c) 2026',
+  });
+  assert.ok(nsis.includes('!include "FileFunc.nsh"'), 'production.nsi must include FileFunc.nsh');
+  assert.ok(nsis.includes('${GetParameters} $R0'), 'production.nsi must read CLI parameters');
+  assert.ok(nsis.includes('${GetOptions} $R0 "/LAUNCH" $R1'), 'production.nsi must check /LAUNCH');
+  assert.ok(nsis.includes('Exec \'"$INSTDIR\\${LAUNCHER}"\''), 'production.nsi must launch app when /LAUNCH is passed');
+}
+
 async function main() {
   const cargoManifest = path.join(__dirname, "../rust/updater-policy/Cargo.toml");
+  const testRes = spawnCargo(['test', '--locked', '--manifest-path', cargoManifest], { encoding: 'utf8', timeout: 300_000 });
+  assert.ifError(testRes.error);
+  assert.equal(testRes.status, 0, `${testRes.stdout}\n${testRes.stderr}`);
+
   const actual = runCargoExample(cargoManifest, "parity", cases);
   assert.equal(actual.length, expected.length);
   expected.forEach((exp, index) => assert.deepEqual(actual[index], exp, `updater-policy case ${index + 1} (${cases[index].kind})`));
   console.log(`Rust updater policy matches golden parity fixtures (${cases.length} synthetic cases).`);
 
+  verifyWindowsFeedUrlsAndNsisContract(cargoManifest);
   executionE2E(cargoManifest);
 }
 
