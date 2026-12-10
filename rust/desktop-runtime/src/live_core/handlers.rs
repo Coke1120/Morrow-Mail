@@ -28,7 +28,6 @@ use morrow_mail_engine::transport::{
 };
 use morrow_mail_protocol_parse::unsubscribe::{SourceRecord, StoredMetadata, UnsubscribeError};
 use morrow_receipt_pdf::local_link;
-use morrow_updater_policy::quiescence;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
@@ -626,9 +625,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
         return handle_get_compose_settings(core);
     }
     if channel == "emailBrain:saveComposeSettings" {
-        if let Err(err) =
-            core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false))
-        {
+        if let Err(err) = core.admit_unless_quiescent() {
             return json!({ "error": err.to_string() });
         }
         return handle_save_compose_settings(core, payload);
@@ -637,9 +634,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
         return reply_setting_key(core, key);
     }
     if let Some(key) = domain::setting_set_key(channel) {
-        if let Err(err) =
-            core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false))
-        {
+        if let Err(err) = core.admit_unless_quiescent() {
             return json!({ "error": err.to_string() });
         }
         return handle_setting_set(core, key, payload);
@@ -648,18 +643,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
     match channel {
         "app:getVersion" => {
             core.with_state(|state| state.live_reads += 1);
-            match serde_json::from_str::<Value>(include_str!("../../../../package.json"))
-                .ok()
-                .and_then(|pkg| {
-                    pkg.get("version")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .map(str::to_owned)
-                }) {
-                Some(version) => json!({ "value": version }),
-                None => json!({ "error": "Invalid package version" }),
-            }
+            json!({ "value": super::app_package_version() })
         }
         "host:getDebugLog" => handle_get_debug_log(core, payload),
         "mail:getNotificationSettings" => handle_notification_settings(core),
@@ -935,26 +919,75 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             core.with_state(|state| state.live_reads += 1);
             json!({ "value": null })
         }
-        "host:updateGetState" => core.with_state(|state| {
-            state.live_reads += 1;
-            json!({ "value": state.updater.snapshot() })
-        }),
-        "host:updateCheck" => core.with_state(|state| {
-            state.live_reads += 1;
-            state.updater.check()
-        }),
-        "host:updateInstall" => {
-            core.close_cached_db();
+        "host:updateGetState" => {
+            let _ = core.reconcile_update_gate();
             core.with_state(|state| {
                 state.live_reads += 1;
-                state.updater.install()
+                json!({ "value": state.updater.snapshot() })
             })
         }
+        "host:updateCheck" => {
+            let _ = core.reconcile_update_gate();
+            let (reply, should_wake) = core.with_state(|state| {
+                state.live_reads += 1;
+                state.updater.begin_check()
+            });
+            if should_wake {
+                core.notify_updater_check();
+            }
+            reply
+        }
+        "host:updateInstall" => {
+            let _ = core.reconcile_update_gate();
+            core.close_cached_db();
+            let reply = core.with_state(|state| {
+                state.live_reads += 1;
+                state.updater.install()
+            });
+            if reply.get("error").is_none() {
+                core.close_cached_db();
+                core.stop_bot_controller();
+            }
+            reply
+        }
         "host:updateManual" => {
+            let _ = core.reconcile_update_gate();
             if core.live_sqlite {
-                let open_result = validate_external_url(OFFICIAL_RELEASES_URL).and_then(|url| {
-                    core.with_effects(|effects| effects.open_external_url(url).map(|_| ()))
+                let staged_zip = core.with_state(|state| {
+                    state
+                        .updater
+                        .is_enabled()
+                        .then(|| state.updater.verified_cached_artifact_path())
+                        .flatten()
                 });
+                let open_result = {
+                    #[cfg(all(target_os = "macos", not(test)))]
+                    if let Some(zip_path) = staged_zip {
+                        std::process::Command::new("/usr/bin/open")
+                            .arg("-R")
+                            .arg(&zip_path)
+                            .status()
+                            .map_err(|_| "Could not reveal downloaded update in Finder.".to_owned())
+                            .and_then(|status| {
+                                if status.success() {
+                                    Ok(())
+                                } else {
+                                    Err("Could not reveal downloaded update in Finder.".to_owned())
+                                }
+                            })
+                    } else {
+                        validate_external_url(OFFICIAL_RELEASES_URL).and_then(|url| {
+                            core.with_effects(|effects| effects.open_external_url(url).map(|_| ()))
+                        })
+                    }
+                    #[cfg(not(all(target_os = "macos", not(test))))]
+                    {
+                        let _ = staged_zip;
+                        validate_external_url(OFFICIAL_RELEASES_URL).and_then(|url| {
+                            core.with_effects(|effects| effects.open_external_url(url).map(|_| ()))
+                        })
+                    }
+                };
                 core.with_state(|state| {
                     state.live_reads += 1;
                     state.updater.manual_live(open_result)
@@ -967,15 +1000,26 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             }
         }
         "host:updatePrepared" => {
+            let _ = core.reconcile_update_gate();
             core.close_cached_db();
-            let reply = core.with_state(|state| {
+            let active = core.active_spokes_count();
+            let step = core.with_state(|state| {
                 state.live_reads += 1;
-                state.updater.prepared(payload)
+                state.updater.begin_prepare_commit(payload, active)
             });
-            if core.with_state(|state| !state.updater.gate_closed()) {
+            let reply = match step {
+                super::updater::PrepareStep::Immediate(val) => val,
+                super::updater::PrepareStep::RunPreflight(plan) => {
+                    let nonce = plan.nonce.clone();
+                    let outcome = super::updater::execute_preflight(&plan);
+                    core.with_state(|state| state.updater.finish_preflight(&nonce, outcome))
+                }
+            };
+            if !core.is_update_gate_closed() {
                 core.notify_scheduled_wake();
                 core.notify_action_wake();
                 core.notify_bg_sync_wake();
+                core.sync_bot_controller();
             }
             reply
         }
@@ -1909,6 +1953,22 @@ fn dispatch_spoke<E: PlatformEffects>(
     ) && payload_targets_local_archive(window, host.reader_seed(), payload)
     {
         dispatch_local_attachment_spoke(&mut host, channel, payload)
+    } else if window == Window::Main && channel.starts_with("bot:") && core.live_sqlite {
+        let gate_closed = core.is_update_gate_closed();
+        let res = if !gate_closed {
+            if let Some(ref ctrl) = core.bot_controller {
+                let ops = super::bot_backend::make_host_mail_ops(core);
+                morrow_bot_server::ipc::dispatch_with_controller(&mut host, channel, payload, ctrl, ops)
+            } else {
+                morrow_bot_server::ipc::dispatch(&mut host, channel, payload)
+            }
+        } else {
+            morrow_bot_server::ipc::dispatch(&mut host, channel, payload)
+        };
+        if res.is_some() {
+            host.core.with_state(|state| state.live_reads += 1);
+        }
+        res
     } else {
         prefetch_remote_attachments_if_needed(&mut host, channel, payload);
         let agent_policy_dispatch: SpokeDispatch = if core.live_sqlite {
@@ -2965,7 +3025,7 @@ pub(crate) fn settle_pending_actions_pass<E: PlatformEffects>(
     if !morrow_mail_engine::transport::is_online() {
         return (false, false);
     }
-    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+    if core.admit_unless_quiescent().is_err() {
         return (false, false);
     }
     let Ok(pending_accounts) = list_pending_action_accounts(core) else {
@@ -2985,9 +3045,7 @@ pub(crate) fn settle_pending_actions_pass<E: PlatformEffects>(
             .unwrap_or(true);
         if stopped
             || !morrow_mail_engine::transport::is_online()
-            || core.with_state(|state| {
-                quiescence::admit(state.updater.gate_closed(), false).is_err()
-            })
+            || core.admit_unless_quiescent().is_err()
         {
             break;
         }
@@ -3066,8 +3124,7 @@ pub(crate) fn background_action_settlement_loop<E: PlatformEffects>(core: LiveCo
         if guard.dirty {
             continue;
         }
-        let gate_closed = core
-            .with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err());
+        let gate_closed = core.admit_unless_quiescent().is_err();
         if !any_deferred || gate_closed || !morrow_mail_engine::transport::is_online() {
             backoff_failures = 0;
             guard = match core.action_wake.cv.wait(guard) {
@@ -3184,8 +3241,7 @@ fn handle_reader_open_with_mode<E: PlatformEffects>(
     payload: &Value,
     replace_existing: bool,
 ) -> Value {
-    if let Err(err) = core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false))
-    {
+    if let Err(err) = core.admit_unless_quiescent() {
         return json!({ "error": err.to_string() });
     }
     let (from_link, account_id, message_id) = if let Some(link_value) = payload.get("link") {
@@ -3359,35 +3415,12 @@ fn handle_setting_set<E: PlatformEffects>(core: &LiveCore<E>, key: &str, payload
     json!({ "value": normalized[key] })
 }
 
+pub(crate) fn apply_nofollow_flags(opts: &mut OpenOptions) {
+    super::updater::apply_nofollow_to_open_options(opts);
+}
+
 fn apply_debug_export_nofollow_flags(opts: &mut OpenOptions) {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100);
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400000);
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o100000);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let _ = opts;
+    apply_nofollow_flags(opts);
 }
 
 fn check_debug_export_single_link(meta: &fs::Metadata) -> Result<(), Value> {
@@ -3649,7 +3682,7 @@ fn handle_mail_list_copy_as_table<E: PlatformEffects>(
     payload: &Value,
 ) -> Value {
     core.with_state(|state| state.live_reads += 1);
-    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+    if core.admit_unless_quiescent().is_err() {
         return json!({ "value": { "ok": false, "message": "Close any active update confirmation and try again." } });
     }
     let dir = core.directory.clone();
@@ -3695,7 +3728,7 @@ fn handle_private_checklist<E: PlatformEffects>(
     core.with_state(|state| state.live_reads += 1);
     let unavailable =
         || json!({ "value": { "ok": false, "message": private_checklist::UNAVAILABLE } });
-    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+    if core.admit_unless_quiescent().is_err() {
         return unavailable();
     }
     let account_id = payload["accountId"]
@@ -3852,7 +3885,7 @@ fn handle_save_compose_settings<E: PlatformEffects>(core: &LiveCore<E>, payload:
 fn handle_copy_local_link<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
     core.with_state(|state| state.live_reads += 1);
     let unavailable = || json!({ "value": { "ok": false, "message": LOCAL_LINK_UNAVAILABLE } });
-    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+    if core.admit_unless_quiescent().is_err() {
         return unavailable();
     }
     if payload.get("link").is_some() || payload.get("proof").is_some_and(|v| !v.is_null()) {
@@ -4364,8 +4397,7 @@ pub(super) fn process_due_scheduled_sends<E: PlatformEffects>(core: &LiveCore<E>
             .map(|g| g.stop)
             .unwrap_or(true);
         if stopped
-            || core
-                .with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err())
+            || core.admit_unless_quiescent().is_err()
         {
             break;
         }
@@ -4422,8 +4454,7 @@ pub(super) fn scheduled_executor_loop<E: PlatformEffects>(core: LiveCore<E>) {
             guard.dirty = false;
         }
 
-        let gate_closed =
-            core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err());
+        let gate_closed = core.admit_unless_quiescent().is_err();
         if !gate_closed {
             process_due_scheduled_sends(&core);
         }
@@ -5027,7 +5058,7 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
     if !morrow_mail_engine::transport::is_online() {
         return None;
     }
-    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+    if core.admit_unless_quiescent().is_err() {
         return None;
     }
     let accounts = read_syncable_accounts_and_folders(core);
@@ -5121,9 +5152,7 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
             if stopped_inner
                 || !morrow_mail_engine::transport::is_online()
                 || core.sync_coordinator.has_user_waiting(&acct.id)
-                || core.with_state(|state| {
-                    quiescence::admit(state.updater.gate_closed(), false).is_err()
-                })
+                || core.admit_unless_quiescent().is_err()
             {
                 break;
             }
@@ -5211,7 +5240,7 @@ fn run_deferred_mail_schema_maintenance<E: PlatformEffects>(core: &LiveCore<E>) 
     if !core.live_sqlite {
         return;
     }
-    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+    if core.admit_unless_quiescent().is_err() {
         return;
     }
     let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
@@ -5328,8 +5357,7 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
 
     while !task_cancel.is_cancelled() && !core.idle_cancel.is_cancelled() {
         if !morrow_mail_engine::transport::is_online()
-            || core
-                .with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err())
+            || core.admit_unless_quiescent().is_err()
         {
             break;
         }
@@ -5499,8 +5527,7 @@ pub(crate) fn imap_idle_loop<E: PlatformEffects>(core: LiveCore<E>) {
                 break;
             }
 
-            let gate_closed = core
-                .with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err());
+            let gate_closed = core.admit_unless_quiescent().is_err();
             let online = morrow_mail_engine::transport::is_online();
             let eligible_ids: HashSet<String> = if !online || gate_closed {
                 HashSet::new()

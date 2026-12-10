@@ -1,6 +1,7 @@
 pub(crate) mod ai_draft_write;
 pub(crate) mod ai_summary_translate;
 pub mod async_ipc;
+pub(crate) mod bot_backend;
 pub mod db;
 pub mod fts_sync;
 pub mod handlers;
@@ -372,6 +373,40 @@ impl Drop for ScheduledThreadGuard {
     }
 }
 
+struct UpdaterThreadGuard {
+    wake: Arc<updater::UpdaterWake>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for UpdaterThreadGuard {
+    fn drop(&mut self) {
+        self.wake.notify_stop();
+        let handle = match self.handle.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(crate) fn app_package_version() -> &'static str {
+    static PKG_VERSION: LazyLock<String> = LazyLock::new(|| {
+        serde_json::from_str::<Value>(include_str!("../../../../package.json"))
+            .ok()
+            .and_then(|pkg| {
+                pkg.get("version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+    });
+    PKG_VERSION.as_str()
+}
+
 struct ImapIdleThreadGuard {
     cancel: ImapIdleCancelHandle,
     signal: IdleSignal,
@@ -680,6 +715,9 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) idle_cancel: ImapIdleCancelHandle,
     bg_sync_thread: Arc<Option<ScheduledThreadGuard>>,
     idle_thread: Arc<Option<ImapIdleThreadGuard>>,
+    pub(crate) updater_wake: Arc<updater::UpdaterWake>,
+    updater_thread: Arc<Mutex<Option<UpdaterThreadGuard>>>,
+    pub(crate) bot_controller: Option<Arc<morrow_bot_server::runtime_bridge::ListenerController>>,
     pub(crate) sidecar_mode: db::SidecarMode,
     pub(crate) live_sqlite: bool,
     #[cfg(test)]
@@ -714,6 +752,9 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             idle_cancel: self.idle_cancel.clone(),
             bg_sync_thread: Arc::clone(&self.bg_sync_thread),
             idle_thread: Arc::clone(&self.idle_thread),
+            updater_wake: Arc::clone(&self.updater_wake),
+            updater_thread: Arc::clone(&self.updater_thread),
+            bot_controller: self.bot_controller.clone(),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
             #[cfg(test)]
@@ -773,13 +814,19 @@ impl<E: PlatformEffects> LiveCore<E> {
         };
         let scan = effects.startup_recovery(&directory);
         let diag_override = effects.startup_diagnostic_override(&scan);
+        let sandboxed = effects
+            .secrets_status()
+            .get("sandboxed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let updater = LiveUpdater::new(
             effects.platform_tag(),
             effects.update_nonce_prefix(),
             effects.manual_update_message(),
             scan,
             diag_override,
-        );
+        )
+        .with_live_profile(directory.clone(), live_sqlite, sandboxed);
         let mut session = IpcSession::default();
         session.open_window(WindowKey::Main);
         let mut db_cache = db::DbCache::default();
@@ -787,6 +834,8 @@ impl<E: PlatformEffects> LiveCore<E> {
         let body_session = morrow_mail_engine::storage::random_hex(16);
         let now_ms = now_epoch_ms();
         let body_started_at = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let bot_controller =
+            live_sqlite.then(|| Arc::new(morrow_bot_server::runtime_bridge::ListenerController::new()));
         let mut core = Self {
             directory,
             effects: Arc::new(Mutex::new(effects)),
@@ -838,6 +887,9 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_cancel: ImapIdleCancelHandle::default(),
             bg_sync_thread: Arc::new(None),
             idle_thread: Arc::new(None),
+            updater_wake: Arc::new(updater::UpdaterWake::default()),
+            updater_thread: Arc::new(Mutex::new(None)),
+            bot_controller,
             sidecar_mode,
             live_sqlite,
             #[cfg(test)]
@@ -939,6 +991,8 @@ impl<E: PlatformEffects> LiveCore<E> {
                     handle: Mutex::new(Some(handle)),
                 }));
             }
+            core.ensure_updater_thread();
+            core.sync_bot_controller();
         }
         Ok(core)
     }
@@ -970,11 +1024,144 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_cancel: self.idle_cancel.clone(),
             bg_sync_thread: Arc::new(None),
             idle_thread: Arc::new(None),
+            updater_wake: Arc::clone(&self.updater_wake),
+            updater_thread: Arc::new(Mutex::new(None)),
+            bot_controller: None,
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
             #[cfg(test)]
             live_draft_worker_override: Arc::clone(&self.live_draft_worker_override),
         }
+    }
+
+    pub(crate) fn ensure_updater_thread(&self) {
+        if !self.live_sqlite || !self.with_state(|state| state.updater.is_enabled()) {
+            return;
+        }
+        let mut slot = match self.updater_thread.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if slot.is_some() {
+            return;
+        }
+        {
+            let w = match self.updater_wake.state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if w.stop {
+                return;
+            }
+        }
+        let upd_core = self.clone_without_scheduler();
+        let upd_wake_ref = Arc::clone(&self.updater_wake);
+        if let Ok(handle) = thread::Builder::new()
+            .name("morrow-updater".to_owned())
+            .spawn(move || updater::run_updater_loop(upd_core))
+        {
+            *slot = Some(UpdaterThreadGuard {
+                wake: upd_wake_ref,
+                handle: Mutex::new(Some(handle)),
+            });
+        }
+    }
+
+    pub(crate) fn notify_updater_check(&self) {
+        self.ensure_updater_thread();
+        self.updater_wake.notify_manual_check();
+    }
+
+    pub(crate) fn active_spokes_count(&self) -> usize {
+        self.active_spokes.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reconcile_update_gate(&self) -> bool {
+        let (closed, reopened, snap) = self.with_state(|state| {
+            let reopened = state.updater.reconcile_cancelled_quit();
+            let closed = state.updater.gate_closed();
+            let snap = reopened.then(|| state.updater.snapshot());
+            (closed, reopened, snap)
+        });
+        if reopened {
+            if let Some(state_val) = snap {
+                self.with_session(|session| {
+                    let _ = session.broadcast("host:updateState", state_val);
+                });
+                self.notify_event_wake();
+            }
+            self.notify_scheduled_wake();
+            self.notify_action_wake();
+            self.notify_bg_sync_wake();
+            if self.live_sqlite {
+                if let Some(ref ctrl) = self.bot_controller {
+                    ctrl.sync_state(&self.directory, bot_backend::make_host_mail_ops(self));
+                }
+            }
+        }
+        closed
+    }
+
+    pub(crate) fn is_update_gate_closed(&self) -> bool {
+        self.reconcile_update_gate()
+    }
+
+    pub(crate) fn admit_unless_quiescent(&self) -> Result<(), morrow_updater_policy::Error> {
+        quiescence::admit(self.is_update_gate_closed(), false)
+    }
+
+    pub fn cancel_pending_update(&self) {
+        let (resumed, snap) = self.with_state(|state| {
+            let resumed = state.updater.cancel_pending_install();
+            let snap = state.updater.snapshot();
+            (resumed, snap)
+        });
+        self.with_session(|session| {
+            let _ = session.broadcast("host:updateState", snap);
+            if let Some(nonce) = resumed {
+                let _ = session.broadcast("host:updateResume", json!({ "nonce": nonce }));
+            }
+        });
+        self.notify_event_wake();
+        self.notify_scheduled_wake();
+        self.notify_action_wake();
+        self.notify_bg_sync_wake();
+        self.sync_bot_controller();
+    }
+
+    pub(crate) fn sync_bot_controller(&self) {
+        if !self.live_sqlite || self.is_update_gate_closed() {
+            return;
+        }
+        if let Some(ref ctrl) = self.bot_controller {
+            ctrl.sync_state(&self.directory, bot_backend::make_host_mail_ops(self));
+        }
+    }
+
+    pub(crate) fn stop_bot_controller(&self) {
+        if let Some(ref ctrl) = self.bot_controller {
+            let _ = ctrl.stop_and_join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configure_test_updater(
+        &self,
+        install_env: updater::InstallEnv,
+        base_url: String,
+        current_version: String,
+        trusted_key: Option<morrow_updater_policy::manifest::TrustedKey>,
+        spctl_ok: Option<bool>,
+    ) {
+        self.with_state(|state| {
+            state.updater.configure_test_packaged(
+                install_env,
+                base_url,
+                current_version,
+                trusted_key,
+                spctl_ok,
+            );
+        });
     }
 
     pub(crate) fn live_draft_worker_enabled(&self) -> bool {
@@ -1242,7 +1429,7 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn run_fts_catch_up_slice(&self) -> Result<fts_sync::CatchUpReport, Value> {
-        if self.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+        if self.admit_unless_quiescent().is_err() {
             return Ok(fts_sync::CatchUpReport::default());
         }
         let Ok(_gate) = self.fts_sync_gate.try_lock() else {
@@ -1497,7 +1684,7 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn open_local_message_link(&self, link: Option<&str>) -> Result<Value, &'static str> {
-        if self.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+        if self.admit_unless_quiescent().is_err() {
             self.with_state(|state| {
                 state.last_link_notice = Some(LOCAL_LINK_UNAVAILABLE.to_owned())
             });
