@@ -776,37 +776,47 @@ struct PendingClaim {
     id: String,
 }
 
-struct PendingClaimGuard {
+struct PendingClaimState {
     ledger: Arc<ReceiptLedger>,
     profile_dir: PathBuf,
     claim: Mutex<Option<PendingClaim>>,
-    timed_out: Arc<AtomicBool>,
+    timed_out: AtomicBool,
 }
 
-impl PendingClaimGuard {
+impl PendingClaimState {
     fn new(ledger: Arc<ReceiptLedger>, profile_dir: PathBuf) -> Self {
         Self {
             ledger,
             profile_dir,
             claim: Mutex::new(None),
-            timed_out: Arc::new(AtomicBool::new(false)),
+            timed_out: AtomicBool::new(false),
         }
     }
 
     fn arm(&self, kind: ReceiptKind, id: String) {
-        *self.claim.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingClaim { kind, id });
+        let already_timed_out = {
+            let mut guard = self.claim.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some(PendingClaim { kind, id });
+            self.timed_out.load(Ordering::SeqCst)
+        };
+        if already_timed_out {
+            self.mark_timed_out_unknown();
+        }
     }
 
-    fn disarm(&self) {
-        *self.claim.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    fn disarm_and_check_timed_out(&self) -> bool {
+        let mut guard = self.claim.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = None;
+        self.timed_out.load(Ordering::SeqCst)
     }
-}
 
-impl Drop for PendingClaimGuard {
-    fn drop(&mut self) {
-        let pending = self.claim.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(claim) = pending {
+    fn mark_timed_out_unknown(&self) {
+        let pending = {
+            let mut guard = self.claim.lock().unwrap_or_else(|p| p.into_inner());
             self.timed_out.store(true, Ordering::SeqCst);
+            guard.take()
+        };
+        if let Some(claim) = pending {
             match claim.kind {
                 ReceiptKind::Send => {
                     let _ = self
@@ -819,6 +829,31 @@ impl Drop for PendingClaimGuard {
                         .mark_mail_action_unknown(&self.profile_dir, &claim.id);
                 }
             }
+        }
+    }
+}
+
+struct CancelClaimGuard {
+    state: Arc<PendingClaimState>,
+    armed: bool,
+}
+
+impl CancelClaimGuard {
+    fn new(state: Arc<PendingClaimState>) -> Self {
+        Self { state, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        let mut guard = self.state.claim.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = None;
+    }
+}
+
+impl Drop for CancelClaimGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.mark_timed_out_unknown();
         }
     }
 }
@@ -1073,14 +1108,20 @@ impl ReceiptLedger {
         let Some(row) = rows.iter_mut().find(|r| r.audit_id == audit_id) else {
             return Err(Failure::from("SEND_OUTCOME_UNKNOWN"));
         };
-        if preserve_unknown && row.state == "unknown" {
-            return Err(Failure {
+        if preserve_unknown && matches!(row.state.as_str(), "pending" | "claimed" | "unknown") {
+            let failure = Failure {
                 code: "SEND_OUTCOME_UNKNOWN",
                 retry_after_ms: None,
                 audit_id: Some(row.audit_id.clone()),
                 state: Some("unknown".to_owned()),
                 message_id: Some(row.message_id.clone()),
-            });
+            };
+            if row.state != "unknown" {
+                row.state = "unknown".to_owned();
+                row.finished_at = Some(observed_at_ms());
+                let _ = Self::save_send_rows(profile_dir, &mut rows);
+            }
+            return Err(failure);
         }
         row.state = "submitted".to_owned();
         if !outcome.message_id.is_empty() {
@@ -1126,14 +1167,20 @@ impl ReceiptLedger {
                 message_id: message_id_override.map(str::to_owned),
             };
         };
-        if preserve_unknown && row.state == "unknown" {
-            return Failure {
+        if preserve_unknown && matches!(row.state.as_str(), "pending" | "claimed" | "unknown") {
+            let failure = Failure {
                 code: "SEND_OUTCOME_UNKNOWN",
                 retry_after_ms: None,
                 audit_id: Some(row.audit_id.clone()),
                 state: Some("unknown".to_owned()),
                 message_id: Some(row.message_id.clone()),
             };
+            if row.state != "unknown" {
+                row.state = "unknown".to_owned();
+                row.finished_at = Some(observed_at_ms());
+                let _ = Self::save_send_rows(profile_dir, &mut rows);
+            }
+            return failure;
         }
         if let Some(mid) = message_id_override.filter(|m| !m.is_empty()) {
             row.message_id = mid.to_owned();
@@ -1274,9 +1321,16 @@ impl ReceiptLedger {
         let Some(row) = rows.iter_mut().find(|r| r.receipt_id == receipt_id) else {
             return Err(Failure::from("INTERNAL"));
         };
-        if preserve_unknown && row.state == "unknown" {
-            let (data, meta) = build_mail_action_reply_payload(row, false);
-            return Ok((data, meta));
+        if preserve_unknown && matches!(row.state.as_str(), "pending" | "claimed" | "unknown") {
+            let needs_save = row.state != "unknown";
+            if needs_save {
+                row.state = "unknown".to_owned();
+            }
+            let reply = build_mail_action_reply_payload(row, false);
+            if needs_save {
+                Self::save_action_rows(profile_dir, &mut rows)?;
+            }
+            return Ok(reply);
         }
         match result {
             Ok(outcome) => {
@@ -1308,7 +1362,7 @@ impl ReceiptLedger {
         let _guard = self.action_lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut rows = Self::load_action_rows(profile_dir)?;
         if let Some(row) = rows.iter_mut().find(|r| r.receipt_id == receipt_id) {
-            if row.state == "pending" {
+            if matches!(row.state.as_str(), "pending" | "claimed") {
                 row.state = "unknown".to_owned();
                 Self::save_action_rows(profile_dir, &mut rows)?;
             }
@@ -1751,11 +1805,12 @@ impl Backend for LiveBackend {
         let profile_dir = self.profile_dir.clone();
         let ops = Arc::clone(&self.ops);
         let receipts = Arc::clone(&self.receipts);
-        let claim_guard = Arc::new(PendingClaimGuard::new(
+        let claim_state = Arc::new(PendingClaimState::new(
             Arc::clone(&self.receipts),
             self.profile_dir.clone(),
         ));
-        let claim_guard_inner = Arc::clone(&claim_guard);
+        let mut cancel_guard = CancelClaimGuard::new(Arc::clone(&claim_state));
+        let claim_state_inner = Arc::clone(&claim_state);
         let grant_clone = grant.clone();
         let op_name = call.operation.clone();
 
@@ -1764,14 +1819,17 @@ impl Backend for LiveBackend {
                 &profile_dir,
                 &*ops,
                 &receipts,
-                &claim_guard_inner,
+                &claim_state_inner,
                 &grant_clone,
                 call,
             )
         })
         .await;
 
-        claim_guard.disarm();
+        if blocking_res.is_ok() {
+            cancel_guard.disarm();
+        }
+        drop(cancel_guard);
 
         let result = match blocking_res {
             Ok(res) => res,
@@ -1787,7 +1845,11 @@ impl Backend for LiveBackend {
 
         match result {
             Ok(mut reply) => {
-                fit_reply(&mut reply, Some(&request_id_str), &grant.installation_id);
+                fit_reply(
+                    &mut reply,
+                    (!request_id_str.is_empty()).then_some(request_id_str.as_str()),
+                    &grant.installation_id,
+                );
                 let reply_bytes = serde_json::to_vec(&json!({
                     "apiVersion": API_VERSION,
                     "requestId": if request_id_str.is_empty() { Value::Null } else { Value::String(request_id_str.clone()) },
@@ -1842,7 +1904,7 @@ fn execute_blocking(
     profile_dir: &Path,
     ops: &dyn HostMailOps,
     receipts: &ReceiptLedger,
-    claim_guard: &PendingClaimGuard,
+    claim_guard: &PendingClaimState,
     grant: &Grant,
     call: Call,
 ) -> Result<Reply, Failure> {
@@ -2139,8 +2201,7 @@ fn execute_blocking(
                 } => {
                     claim_guard.arm(ReceiptKind::Send, audit_id.clone());
                     let outcome = ops.send_mail(&account_id, req);
-                    let timed_out = claim_guard.timed_out.load(Ordering::SeqCst);
-                    claim_guard.disarm();
+                    let timed_out = claim_guard.disarm_and_check_timed_out();
                     match outcome {
                         Ok(sent) => {
                             let (data, meta) = receipts.finalize_send_success(
@@ -2222,8 +2283,7 @@ fn execute_blocking(
                 MailActionClaimOutcome::Claimed { receipt_id } => {
                     claim_guard.arm(ReceiptKind::MailAction, receipt_id.clone());
                     let outcome = ops.apply_mail_action(&account_id, action, &message_id);
-                    let timed_out = claim_guard.timed_out.load(Ordering::SeqCst);
-                    claim_guard.disarm();
+                    let timed_out = claim_guard.disarm_and_check_timed_out();
                     let (data, meta) = receipts.finalize_mail_action(
                         profile_dir,
                         &receipt_id,
@@ -3264,6 +3324,10 @@ mod tests {
         send_count: AtomicUsize,
         action_count: AtomicUsize,
         fail_send_unknown: AtomicBool,
+        panic_send: AtomicBool,
+        panic_action: AtomicBool,
+        send_started: Mutex<Option<oneshot::Sender<()>>>,
+        send_release: Mutex<Option<mpsc::Receiver<()>>>,
     }
 
     impl Default for MockMailOps {
@@ -3272,6 +3336,10 @@ mod tests {
                 send_count: AtomicUsize::new(0),
                 action_count: AtomicUsize::new(0),
                 fail_send_unknown: AtomicBool::new(false),
+                panic_send: AtomicBool::new(false),
+                panic_action: AtomicBool::new(false),
+                send_started: Mutex::new(None),
+                send_release: Mutex::new(None),
             }
         }
     }
@@ -3463,6 +3531,15 @@ mod tests {
             req: SendMailReq,
         ) -> Result<SendMailOutcome, BotOpError> {
             self.send_count.fetch_add(1, AtomicOrdering::SeqCst);
+            if self.panic_send.load(AtomicOrdering::SeqCst) {
+                panic!("simulated send_mail panic");
+            }
+            if let Some(tx) = self.send_started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.send_release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
             if self.fail_send_unknown.load(AtomicOrdering::SeqCst) {
                 return Err(BotOpError::send_outcome_unknown(Some(
                     "<unknown@example.invalid>".to_owned(),
@@ -3486,6 +3563,9 @@ mod tests {
             _message_id: &str,
         ) -> Result<MailActionOutcome, BotOpError> {
             let n = self.action_count.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            if self.panic_action.load(AtomicOrdering::SeqCst) {
+                panic!("simulated apply_mail_action panic");
+            }
             Ok(MailActionOutcome {
                 state: MailActionState::Completed,
                 action_id: Some(format!("act-{n}")),
@@ -3700,10 +3780,8 @@ mod tests {
         assert_eq!(node_info["command"], "node");
         assert_eq!(node_info["launcherAvailable"], true);
         assert_eq!(node_info["sourceCheckout"], true);
-        assert!(node_info["launcherPath"]
-            .as_str()
-            .unwrap()
-            .ends_with("scripts/morrow-mcp.js"));
+        assert!(Path::new(node_info["launcherPath"].as_str().unwrap())
+            .ends_with(Path::new("scripts").join("morrow-mcp.js")));
 
         // Windows native .exe detection.
         let win_dir = dir.0.join("win");
@@ -3935,5 +4013,234 @@ mod tests {
         .unwrap();
         assert_eq!(disabled["value"]["data"]["listen"]["listening"], false);
         assert!(TcpStream::connect(("127.0.0.1", PORT)).is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_claim_guard_marks_unknown_on_timeout_cancel_and_panic() {
+        let dir = TempDir::new("claim-guard");
+        let ops_impl = Arc::new(MockMailOps::default());
+        let (started_tx, mut started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *ops_impl.send_started.lock().unwrap() = Some(started_tx);
+        *ops_impl.send_release.lock().unwrap() = Some(release_rx);
+
+        let ops: Arc<dyn HostMailOps> = ops_impl.clone();
+        let backend = LiveBackend::new(dir.0.clone(), ops);
+        let make_grant = |client_id: &str| Grant {
+            client_id: client_id.to_owned(),
+            installation_id: "install-1".to_owned(),
+            verifier: [0u8; 32],
+            revision: 1,
+            expires_at: None,
+            account_ids: vec!["acct-1".to_owned()],
+            capabilities: vec!["mail.send".to_owned(), "mail.archive".to_owned()],
+        };
+
+        // 1. Future dropped on outer timeout while spawn_blocking is still inside send_mail.
+        let req_timeout = "11111111-1111-4111-8111-111111111111";
+        let send_call_timeout = Call {
+            request_id: Some(req_timeout.to_owned()),
+            operation: "mail.send".to_owned(),
+            params: json!({
+                "accountId": "acct-1",
+                "to": ["rcpt@example.invalid"],
+                "subject": "Timeout",
+                "bodyText": "Body",
+            }),
+        };
+        let grant_timeout = make_grant("client-timeout");
+        let mut fut = Box::pin(backend.execute(grant_timeout.clone(), send_call_timeout));
+        tokio::select! {
+            biased;
+            res = &mut fut => panic!("expected send_mail to block until released, ok={}", res.is_ok()),
+            _ = &mut started_rx => {}
+        }
+        // Dropping the future simulates tokio::time::timeout cancelling execute immediately.
+        drop(fut);
+
+        let read_send_state = |req_id: &str| -> String {
+            let parsed: Value = serde_json::from_str(
+                &fs::read_to_string(dir.0.join("bot-send-receipts.json")).unwrap(),
+            )
+            .unwrap();
+            parsed["receipts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["requestId"] == req_id)
+                .unwrap()["state"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(read_send_state(req_timeout), "unknown");
+
+        // Unblock send_mail; late finalize_send_success must preserve "unknown".
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&ops_impl) > 2 {
+            assert!(Instant::now() < deadline, "blocking task did not finish");
+            std::thread::yield_now();
+        }
+        assert_eq!(read_send_state(req_timeout), "unknown");
+
+        // 2. spawn_blocking panic on mail.send marks receipt "unknown" rather than leaving "pending".
+        ops_impl.panic_send.store(true, AtomicOrdering::SeqCst);
+        let req_panic_send = "22222222-2222-4222-8222-222222222222";
+        let Err(send_err) = backend
+            .execute(
+                make_grant("client-panic-send"),
+                Call {
+                    request_id: Some(req_panic_send.to_owned()),
+                    operation: "mail.send".to_owned(),
+                    params: json!({
+                        "accountId": "acct-1",
+                        "to": ["rcpt@example.invalid"],
+                        "subject": "Panic",
+                        "bodyText": "Body",
+                    }),
+                },
+            )
+            .await
+        else {
+            panic!("expected send panic to fail");
+        };
+        assert_eq!(send_err.code, "SEND_OUTCOME_UNKNOWN");
+        assert_eq!(read_send_state(req_panic_send), "unknown");
+        ops_impl.panic_send.store(false, AtomicOrdering::SeqCst);
+
+        // 3. spawn_blocking panic on mail.archive marks action receipt "unknown".
+        ops_impl.panic_action.store(true, AtomicOrdering::SeqCst);
+        let req_panic_action = "33333333-3333-4333-8333-333333333333";
+        let Err(action_err) = backend
+            .execute(
+                make_grant("client-panic-action"),
+                Call {
+                    request_id: Some(req_panic_action.to_owned()),
+                    operation: "mail.archive".to_owned(),
+                    params: json!({
+                        "accountId": "acct-1",
+                        "messageId": "msg-1",
+                    }),
+                },
+            )
+            .await
+        else {
+            panic!("expected archive panic to fail");
+        };
+        assert_eq!(action_err.code, "INTERNAL");
+        let action_rows: Value = serde_json::from_str(
+            &fs::read_to_string(dir.0.join("bot-mail-action-receipts.json")).unwrap(),
+        )
+        .unwrap();
+        let action_row = action_rows["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["requestId"] == req_panic_action)
+            .unwrap();
+        assert_eq!(action_row["state"], "unknown");
+
+        // 4. preserve_unknown converts still-"pending" rows to "unknown" across finalize_* helpers.
+        let ledger = ReceiptLedger::new();
+        let send_req = SendMailReq {
+            account_id: "acct-1".to_owned(),
+            from_address: Some("user@example.invalid".to_owned()),
+            to: vec!["rcpt@example.invalid".to_owned()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Pending".to_owned(),
+            body_text: "Body".to_owned(),
+            in_reply_to_message_id: None,
+        };
+        let hash = send_payload_hash(&send_req);
+        let req_fin_ok = "44444444-4444-4444-8444-444444444444";
+        let audit_ok = match ledger
+            .claim_or_replay_send(
+                &dir.0,
+                &make_grant("client-fin-ok"),
+                req_fin_ok,
+                &send_req,
+                &hash,
+                1_700_000_000_000,
+            )
+            .unwrap()
+        {
+            SendClaimOutcome::Claimed { audit_id, .. } => audit_id,
+            _ => panic!("expected fresh send claim"),
+        };
+        let fin_ok_err = ledger
+            .finalize_send_success(
+                &dir.0,
+                &audit_ok,
+                &SendMailOutcome {
+                    message_id: "<late@example.invalid>".to_owned(),
+                    from_address: "user@example.invalid".to_owned(),
+                    accepted_recipients: vec!["rcpt@example.invalid".to_owned()],
+                    rejected_recipients: Vec::new(),
+                    partial_warning: None,
+                },
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(fin_ok_err.code, "SEND_OUTCOME_UNKNOWN");
+        assert_eq!(read_send_state(req_fin_ok), "unknown");
+
+        let req_fin_fail = "55555555-5555-4555-8555-555555555555";
+        let audit_fail = match ledger
+            .claim_or_replay_send(
+                &dir.0,
+                &make_grant("client-fin-fail"),
+                req_fin_fail,
+                &send_req,
+                &hash,
+                1_700_000_000_000,
+            )
+            .unwrap()
+        {
+            SendClaimOutcome::Claimed { audit_id, .. } => audit_id,
+            _ => panic!("expected fresh send claim"),
+        };
+        let fin_fail_err =
+            ledger.finalize_send_failure(&dir.0, &audit_fail, "SEND_REJECTED", None, true);
+        assert_eq!(fin_fail_err.code, "SEND_OUTCOME_UNKNOWN");
+        assert_eq!(read_send_state(req_fin_fail), "unknown");
+
+        let req_fin_act = "66666666-6666-4666-8666-666666666666";
+        let receipt_act = match ledger
+            .claim_or_replay_mail_action(
+                &dir.0,
+                &make_grant("client-fin-act"),
+                &MailActionClaimSpec {
+                    operation: "mail.archive",
+                    account_id: "acct-1",
+                    message_id: "msg-1",
+                    req_id: req_fin_act,
+                    payload_hash: "deadbeef",
+                },
+                ops_impl.as_ref(),
+            )
+            .unwrap()
+        {
+            MailActionClaimOutcome::Claimed { receipt_id } => receipt_id,
+            _ => panic!("expected fresh action claim"),
+        };
+        let (act_data, _) = ledger
+            .finalize_mail_action(
+                &dir.0,
+                &receipt_act,
+                Ok(MailActionOutcome {
+                    state: MailActionState::Completed,
+                    action_id: Some("act-late".to_owned()),
+                    generation: Some(1),
+                    undo_op_id: Some("undo-late".to_owned()),
+                    error_code: None,
+                    warning: None,
+                }),
+                true,
+            )
+            .unwrap();
+        assert_eq!(act_data["state"], "unknown");
+        assert_eq!(act_data["providerConfirmed"], false);
     }
 }
