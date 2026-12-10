@@ -546,18 +546,104 @@ test("HTML history waits preserve authored typing and never restore edited/delet
   }
 });
 
-test("Stylesheet expansion is bounded before allocation and falls back to available body text", async t => {
-  const htmlBody = '<style>span{font-family:"' + "x".repeat(3000) + '"}</style>' + '<span>Detail</span>'.repeat(700);
-  const f = fixture(t, [{ ...first, htmlBody, textBody:"Earlier detail" }, source]);
-  await f.open();
+test("Stylesheet expansion is bounded before allocation while preserving safe HTML and inline styles in quote and preview", async t => {
+  const htmlBody = '<style>span{font-family:"' + "x".repeat(3000) + '"}</style>'
+    + '<p style="color:#193c34"><strong>Preserved</strong> <a href="https://docs.fixture.invalid/guide">Guide</a></p>'
+    + '<table><tbody><tr><td>Cell 1</td><td>Cell 2</td></tr></tbody></table>'
+    + '<script>evil()</script><img src="https://tracker.fixture.invalid/pixel">'
+    + '<span>Detail</span>'.repeat(700);
+  const f = fixture(t, [{ ...first, htmlBody, textBody: "Earlier detail" }, source]);
+  await f.open("all");
   assert.match(f.get("compose-quote-body").textContent, /HTML formatting was simplified/);
-  assert.doesNotMatch(f.payload().body, /font-family/);
-  assert.match(f.payload().body, /Earlier detail/);
+  assert.doesNotMatch(f.payload().body, /font-family|evil\(\)|tracker\.fixture/);
+  assert.match(f.payload().body, /<strong>Preserved<\/strong>/);
+  assert.match(f.payload().body, /<td>Cell 1<\/td>/);
+  assert.match(f.payload().body, /https:\/\/docs\.fixture\.invalid\/guide/);
   assert.match(f.payload().body, /Please confirm the plan/);
-  const original = fixture(t, [{ ...source, htmlBody, textBody:"Full original text is retained" }]);
-  await original.open();
-  assert.match(original.payload().body, /Full original text is retained/);
+  const editorQuote = f.get("compose-editor").querySelector("[data-compose-reply-quote]");
+  assert.equal(editorQuote.querySelector("p[style]").style.color, "rgb(25, 60, 52)");
+  assert.equal(editorQuote.querySelector("span").style.fontFamily, "");
+  assert.equal(editorQuote.querySelector("script"), null);
+  assert.equal(editorQuote.querySelector('img[src^="https:"]'), null);
+
+  // Read-only preview pane keeps safe HTML (table/strong/link) instead of clearing htmlBody to plain text.
+  const previewPane = f.get("compose-quote-body");
+  const previewSections = [...previewPane.querySelectorAll(".compose-quote-message")];
+  assert.equal(previewSections.length, 2);
+  assert.equal(previewSections[1].querySelectorAll("table").length, 1);
+  assert.equal(previewSections[1].querySelector(".body").classList.contains("is-html"), true);
+  assert.equal(previewSections[1].querySelector("strong").textContent, "Preserved");
+  assert.equal(previewSections[1].querySelector("script"), null);
+  assert.equal(previewSections[1].querySelector('img[src^="https:"]'), null);
+
+  // Original message with oversized <style> retains HTML in both editor and preview; unsupported HTML falls back to text.
+  const original = fixture(t, [{ ...source, htmlBody, textBody: "Fallback text when no HTML" }]);
+  await original.open("all");
   assert.match(original.get("compose-quote-body").textContent, /HTML formatting was simplified/);
+  assert.ok(original.get("compose-editor").querySelector("[data-compose-reply-quote] table"));
+  assert.ok(original.get("compose-quote-body").querySelector("table"));
+  assert.doesNotMatch(original.payload().body, /font-family/);
+
+  const inlineOverflow = '<p style="color:#193c34"><b>Kept</b></p>'
+    + ('<span style="padding:' + "1px ".repeat(200) + '">Row</span>').repeat(400);
+  const inlineLimited = fixture(t, [{ ...source, htmlBody: inlineOverflow, textBody: "Inline fallback" }]);
+  await inlineLimited.open("all");
+  assert.match(inlineLimited.get("compose-quote-body").textContent, /HTML formatting was simplified/);
+  assert.ok(inlineLimited.get("compose-editor").querySelector("[data-compose-reply-quote] b"));
+  assert.equal(inlineLimited.get("compose-editor").querySelector("[data-compose-reply-quote] p[style]").style.color, "rgb(25, 60, 52)");
+});
+
+test("Reply All opens Compose and focuses the editor immediately while earlier history loads progressively", async t => {
+  const historyRows = Array.from({ length: 12 }, (_, i) =>
+    message("hist" + i, "", {
+      hasBody: true,
+      htmlBody: `<style>.m${i}{color:#193c34}</style><p class="m${i}"><strong>Earlier ${i}</strong></p><table><tr><td>Row ${i}</td></tr></table>`,
+      textBody: `Earlier ${i}`,
+    }));
+  const f = fixture(t, [...historyRows, {
+    ...source,
+    htmlBody: "<p><strong>Current source message</strong></p>",
+  }]);
+  let focusCalls = 0;
+  let listStarted = false;
+  let resolveList;
+  const activeReads = { current: 0, max: 0 };
+  f.run("focusComposeBody = () => { globalThis.__focusCalls = (globalThis.__focusCalls || 0) + 1; $('compose-editor').focus(); };");
+  f.replies.list = () => {
+    listStarted = true;
+    return new Promise(done => { resolveList = done; });
+  };
+  f.replies.body = async payload => {
+    activeReads.current += 1;
+    if (activeReads.current > activeReads.max) activeReads.max = activeReads.current;
+    await new Promise(resolve => setTimeout(resolve, 10));
+    activeReads.current -= 1;
+    return { email: historyRows.find(row => row.id === payload.emailId) };
+  };
+  const pending = f.open("all");
+  focusCalls = f.run("globalThis.__focusCalls || 0");
+  assert.equal(f.get("compose").open, true, "compose dialog opens synchronously before thread IPC resolves");
+  assert.equal(focusCalls, 1, "editor is focused immediately so typing starts right away");
+  assert.equal(f.document.activeElement, f.get("compose-editor"));
+  assert.equal(listStarted, true);
+  // Original message is rendered once in the preview pane and never wiped during progressive loading.
+  const sourceSection = f.get("compose-quote-body").querySelector(".compose-quote-message");
+  assert.ok(sourceSection);
+  assert.match(sourceSection.textContent, /Current source message/);
+  assert.match(f.get("compose-quote-body").textContent, /Loading earlier conversation messages/);
+
+  // User types before thread history arrives.
+  f.get("compose-editor").firstElementChild.textContent = "Typed immediately on Reply All.";
+  f.run("syncComposePlainFromEditor(); state.composeInputVersions.body++");
+  resolveList([...historyRows, source].map(header));
+  await pending;
+  assert.equal(f.get("compose-quote-body").querySelector(".compose-quote-message"), sourceSection,
+    "source preview section is kept intact without re-rendering when earlier history streams in");
+  assert.equal(f.get("compose-quote-body").querySelectorAll(".compose-quote-message").length, 13);
+  assert.ok(activeReads.max > 1, "earlier message bodies load in concurrent batches rather than serially");
+  assert.match(f.payload().body, /Typed immediately on Reply All/);
+  assert.match(f.payload().body, /Earlier 0/);
+  assert.match(f.payload().body, /Earlier 11/);
 });
 
 test("Serialized sanitized HTML counts against the earlier-history budget", async t => {

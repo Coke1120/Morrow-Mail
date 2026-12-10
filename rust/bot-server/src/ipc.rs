@@ -1,15 +1,39 @@
-use crate::manage;
+use crate::{
+    manage,
+    runtime_bridge::{HostMailOps, ListenStatus, ListenerController},
+};
 use morrow_ipc_dispatcher::{
     domain::{error_envelope, wrap_live_result},
     spoke::SpokeHost,
     Window,
 };
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 /// Handles IPC channels owned by this domain spoke.
 /// Returns `None` when the channel belongs elsewhere or is not yet migrated.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    dispatch_inner(host, channel, payload, None)
+}
+
+/// Handles IPC channels owned by this domain spoke and reconciles the on-demand loopback listener.
+/// Returns `None` when the channel belongs elsewhere or is not yet migrated.
+pub fn dispatch_with_controller(
+    host: &mut dyn SpokeHost,
+    channel: &str,
+    payload: &Value,
+    controller: &ListenerController,
+    ops: Arc<dyn HostMailOps>,
+) -> Option<Value> {
+    dispatch_inner(host, channel, payload, Some((controller, ops)))
+}
+
+fn dispatch_inner(
+    host: &mut dyn SpokeHost,
+    channel: &str,
+    payload: &Value,
+    runtime: Option<(&ListenerController, Arc<dyn HostMailOps>)>,
+) -> Option<Value> {
     if !is_bot_channel(channel) {
         return None;
     }
@@ -27,26 +51,72 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
         }
     };
 
-    let result = match channel {
-        "bot:getAccess" => Ok(manage::snapshot(host, &profile_dir)),
-        "bot:setupText" => manage::setup_text(host, &profile_dir, payload),
-        "bot:setEnabled" => manage::set_enabled(host, &profile_dir, payload),
-        "bot:setServeHost" => manage::set_serve_host(host, &profile_dir, payload),
-        "bot:mintGrant" => manage::mint_grant(host, &profile_dir, payload),
-        "bot:configureProactive" => manage::configure_proactive(host, &profile_dir, payload),
-        "bot:rotateGrant" => manage::rotate_grant(host, &profile_dir, payload),
-        "bot:revokeGrant" => manage::revoke_or_delete_grant(host, &profile_dir, payload, false),
-        "bot:deleteGrant" => manage::revoke_or_delete_grant(host, &profile_dir, payload, true),
-        "bot:probeServe" => Ok(manage::probe_serve(host, &profile_dir)),
-        "bot:draftComposeSeed" => manage::draft_compose_seed(&profile_dir, payload),
-        "bot:dismissDraftProposal" => manage::dismiss_draft_proposal(host, &profile_dir, payload),
-        _ => return None,
+    let result = if channel == "bot:getAccess" {
+        let listen = runtime
+            .as_ref()
+            .map(|(controller, ops)| controller.sync_state(&profile_dir, Arc::clone(ops)));
+        Ok(manage::snapshot_with_listen(
+            host,
+            &profile_dir,
+            listen.as_ref(),
+        ))
+    } else {
+        let mut outcome = match channel {
+            "bot:setupText" => manage::setup_text(host, &profile_dir, payload),
+            "bot:setEnabled" => manage::set_enabled(host, &profile_dir, payload),
+            "bot:setServeHost" => manage::set_serve_host(host, &profile_dir, payload),
+            "bot:mintGrant" => manage::mint_grant(host, &profile_dir, payload),
+            "bot:configureProactive" => manage::configure_proactive(host, &profile_dir, payload),
+            "bot:rotateGrant" => manage::rotate_grant(host, &profile_dir, payload),
+            "bot:revokeGrant" => manage::revoke_or_delete_grant(host, &profile_dir, payload, false),
+            "bot:deleteGrant" => manage::revoke_or_delete_grant(host, &profile_dir, payload, true),
+            "bot:probeServe" => Ok(manage::probe_serve(host, &profile_dir)),
+            "bot:draftComposeSeed" => manage::draft_compose_seed(&profile_dir, payload),
+            "bot:dismissDraftProposal" => {
+                manage::dismiss_draft_proposal(host, &profile_dir, payload)
+            }
+            _ => return None,
+        };
+        if let (Ok(data), Some((controller, ops))) = (outcome.as_mut(), runtime.as_ref()) {
+            let status = if matches!(
+                channel,
+                "bot:setEnabled"
+                    | "bot:mintGrant"
+                    | "bot:rotateGrant"
+                    | "bot:revokeGrant"
+                    | "bot:deleteGrant"
+            ) {
+                Some(controller.sync_state(&profile_dir, Arc::clone(ops)))
+            } else if matches!(
+                channel,
+                "bot:setServeHost" | "bot:configureProactive" | "bot:dismissDraftProposal"
+            ) {
+                Some(controller.status())
+            } else {
+                None
+            };
+            if let Some(listen) = status {
+                apply_listen_status(data, &listen);
+            }
+        }
+        outcome
     };
 
     Some(match result {
         Ok(data) => wrap_live_result(Ok(data)),
         Err(message) => wrap_live_result(Err(error_envelope("bot", &message))),
     })
+}
+
+fn apply_listen_status(data: &mut Value, status: &ListenStatus) {
+    let listen_json = status.to_json();
+    if let Some(access) = data.get_mut("access").and_then(Value::as_object_mut) {
+        access.insert("listen".to_owned(), listen_json);
+    } else if let Some(obj) = data.as_object_mut() {
+        if obj.contains_key("listen") {
+            obj.insert("listen".to_owned(), listen_json);
+        }
+    }
 }
 
 fn is_bot_channel(channel: &str) -> bool {

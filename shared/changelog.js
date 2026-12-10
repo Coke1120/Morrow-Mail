@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.0": [
+      "Ship the zero-Node native Bot / MCP server (morrow-mcp-native) with an on-demand 127.0.0.1:47831 listener, 14 operations with rate budgets, idempotent receipts, audit logging, and dual-mode Settings UI.",
+      "Deliver native macOS and Windows auto-updates with RFC 1951 DEFLATE decompression, Gatekeeper preflight, macOS .app atomic swap with 20s automatic rollback, and Windows NSIS exit hooks with SHA-512 latest.yml verification.",
+      "Accelerate macOS cold startup with deferred schema maintenance and covering partial indexes, hide the main window to the Dock on Cmd+W (exiting Full Screen cleanly) while keeping Cmd+Q quit, and preserve quoted HTML with faster Reply / Reply All compose loading.",
+      "Make mark-read, star, archive, and trash actions instant and local-first with background remote settlement, and fix Gmail API OAuth reconnect when pending mail actions exist.",
+    ],
     "2.2.0": [
       "Deliver native desktop upgrades across macOS and Windows: cascaded secondary windows, Cmd+P printing and HTML-to-PDF receipts, native file and save dialogs, persistent WebKit storage, single-instance locking, and accessible modal dialogs.",
       "Add live AI draft streaming, email summarization, and multi-window translation with cancellation, ChatGPT OAuth credential alignment, automatic SecretStore migration for legacy ai.json keys, Email Brain refresh completion, and smart Compose recipient paste and chip drag-and-drop.",

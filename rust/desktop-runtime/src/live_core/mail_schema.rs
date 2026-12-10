@@ -11,6 +11,9 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use super::{db, updater, PlatformEffects, MAIL_DB};
 
 const LIVE_BUSY_TIMEOUT_MS: u64 = 5_000;
+const LARGE_MESSAGES_THRESHOLD_OFFSET: i64 = 2_000;
+const LEGACY_HEAL_STATE_KEY: &str = "legacy_heal_v1";
+const DEFERRED_INDEXES_STATE_KEY: &str = "deferred_indexes_v1";
 
 const CORE_TABLES_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS morrow_storage (
@@ -209,6 +212,11 @@ CREATE TABLE IF NOT EXISTS zip_attachments (
     filename TEXT,
     data BLOB NOT NULL,
     PRIMARY KEY (account_id, email_id, attachment_id)
+);
+
+CREATE TABLE IF NOT EXISTS mail_schema_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 "#;
 
@@ -524,12 +532,84 @@ fn heal_legacy_message_rows(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+fn is_large_messages_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages LIMIT 1 OFFSET ?1)",
+        [LARGE_MESSAGES_THRESHOLD_OFFSET],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn schema_state_flag(conn: &Connection, key: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.mail_schema_state WHERE key = ?1 AND value = '1')",
+        [key],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
+fn set_schema_state_flag(conn: &Connection, key: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO mail_schema_state (key, value) VALUES (?1, '1')",
+        [key],
+    )
+    .map_err(|err| format!("Failed to update mail_schema_state {key}: {err}"))?;
+    Ok(())
+}
+
+pub(crate) fn needs_deferred_mail_schema_maintenance(conn: &Connection) -> bool {
+    if !db::has_table(conn, "mail_schema_state") {
+        return true;
+    }
+    !(schema_state_flag(conn, LEGACY_HEAL_STATE_KEY)
+        && schema_state_flag(conn, DEFERRED_INDEXES_STATE_KEY))
+}
+
+pub(crate) fn apply_deferred_mail_schema_maintenance(conn: &mut Connection) -> Result<bool, String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("Failed to begin deferred maintenance on {MAIL_DB}: {err}"))?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mail_schema_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
+    )
+    .map_err(|err| format!("Failed to create mail_schema_state on {MAIL_DB}: {err}"))?;
+
+    let mut did_work = false;
+    if !schema_state_flag(&tx, LEGACY_HEAL_STATE_KEY) {
+        heal_legacy_message_rows(&tx)?;
+        set_schema_state_flag(&tx, LEGACY_HEAL_STATE_KEY)?;
+        did_work = true;
+    }
+    if !schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY) {
+        db::ensure_deferred_mail_indexes(&tx)?;
+        set_schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY)?;
+        did_work = true;
+    }
+
+    tx.commit()
+        .map_err(|err| format!("Failed to commit deferred maintenance on {MAIL_DB}: {err}"))?;
+    Ok(did_work)
+}
+
 /// Ensures `mail.sqlite` exists with hardened permissions (`O_NOFOLLOW` + `0o600`),
-/// `trusted_schema = OFF`, all 17 core tables, triggers, indexes, and legacy Electron
+/// `trusted_schema = OFF`, core tables, triggers, indexes, and legacy Electron
 /// column/data backfills. Must only be called when `core.live_sqlite == true`.
 pub(crate) fn ensure_live_mail_db(
     effects: &dyn PlatformEffects,
     directory: &Path,
+) -> Result<Vec<String>, String> {
+    ensure_live_mail_db_with_options(effects, directory, false)
+}
+
+pub(crate) fn ensure_live_mail_db_with_options(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    force_heal: bool,
 ) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     let canon_dir = validate_live_directory(effects, directory)?;
@@ -560,8 +640,10 @@ pub(crate) fn ensure_live_mail_db(
         .map_err(|err| format!("Failed to disable trusted_schema on {MAIL_DB}: {err}"))?;
     conn.pragma_update(None, "temp_store", "MEMORY")
         .map_err(|err| format!("Failed to configure temp_store on {MAIL_DB}: {err}"))?;
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-    if conn.pragma_update(None, "journal_mode", "DELETE").is_ok() {
+    if matches!(
+        db::ensure_delete_journal_mode(&conn, directory, MAIL_DB),
+        Ok(true)
+    ) {
         notes.push(format!("normalized {MAIL_DB} to DELETE"));
     }
 
@@ -582,12 +664,25 @@ pub(crate) fn ensure_live_mail_db(
         notes.push(format!("backfilled {added_cols} legacy columns"));
     }
 
-    heal_legacy_message_rows(&tx)?;
-
     tx.execute_batch(TRIGGERS_AND_SUPPORT_INDEXES_DDL)
         .map_err(|err| format!("Failed to install triggers/indexes on {MAIL_DB}: {err}"))?;
 
-    let indexed = db::ensure_live_mail_indexes(&tx);
+    let large_messages = is_large_messages_table(&tx);
+    let mut indexed = db::ensure_live_mail_indexes(&tx);
+    if !large_messages || added_cols > 0 {
+        heal_legacy_message_rows(&tx)?;
+        set_schema_state_flag(&tx, LEGACY_HEAL_STATE_KEY)?;
+        indexed += db::ensure_deferred_mail_indexes(&tx)?;
+        set_schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY)?;
+    } else if force_heal {
+        let _ = tx.execute(
+            "DELETE FROM mail_schema_state WHERE key = ?1",
+            [LEGACY_HEAL_STATE_KEY],
+        );
+        notes.push("queued deferred legacy message heal".to_owned());
+    } else if needs_deferred_mail_schema_maintenance(&tx) {
+        notes.push("deferred large-db legacy heal and partial indexes".to_owned());
+    }
     if indexed > 0 {
         notes.push(format!("ensured {indexed} messages indexes"));
     }

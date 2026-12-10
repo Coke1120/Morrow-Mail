@@ -140,12 +140,12 @@ function checkDesktop(load, binaries, files) {
   // shortcut: review the current process call sites and target expressions, use binary inspection
   // and a clean-machine launch to check dynamic loading and arbitrary future process APIs.
   const launches = new Map([
-    [`${mac}/src/main.rs`, ["binary", "adapter"], [
-      'dir.join("morrow-webview")', 'with_file_name("morrow-template-list")', 'macos.join(UPGRADE_WRITER)', '"morrow-startup-upgrade-fixture"',
+    [`${mac}/src/main.rs`, ['"/usr/bin/plutil"', '"/usr/bin/codesign"', '"/usr/bin/open"', "update_helper", "binary", "adapter"], [
+      'dir.join("morrow-webview")', 'with_file_name("morrow-template-list")', 'macos.join(UPGRADE_WRITER)', '"morrow-startup-upgrade-fixture"', '"--apply-staged-macos-update"',
     ]],
-    [`${win}/src/webview.rs`, ["package.join(WRITER)"], [
+    [`${win}/src/webview.rs`, ["verified_installer", "package.join(WRITER)"], [
       'with_file_name("morrow-template-list.exe")', 'with_file_name("morrow-local-folder-list.exe")',
-      '"morrow-startup-upgrade-fixture.exe"',
+      '"morrow-startup-upgrade-fixture.exe"', '"/LAUNCH"',
     ]],
     ["rust/desktop-fixture/templates.rs", ["&self.templates", 'concat!(env!("OUT_DIR"), "/morrow-webview")'], ['"morrow-local-folder-list"']],
     ["rust/desktop-fixture/local_folders.rs", ["helper"], []],

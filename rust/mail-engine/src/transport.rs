@@ -1659,7 +1659,7 @@ pub fn migrate_gmail(host: &mut dyn SpokeHost, payload: &Value) -> Value {
             "Review Gmail API migration and reauthorization before continuing.",
         );
     }
-    if gmail_migration_blockers(&db, &account.id) > 0 {
+    if account.mail_transport != "gmail_api" && gmail_migration_blockers(&db, &account.id) > 0 {
         return fail(
             "conflict",
             "Finish or resolve pending mail actions before migrating Gmail.",
@@ -1809,7 +1809,10 @@ fn connect_oauth_account(
                 "Google Desktop client changed or unavailable. Sign in again.",
             );
         }
-        if existing.is_some() && gmail_migration_blockers(&db, &id) > 0 {
+        let needs_gmail_migration = existing
+            .as_ref()
+            .is_some_and(|ex| ex.mail_transport != "gmail_api");
+        if needs_gmail_migration && gmail_migration_blockers(&db, &id) > 0 {
             return fail(
                 "conflict",
                 "Finish or resolve pending mail actions before migrating Gmail.",
@@ -2025,12 +2028,16 @@ fn connect_oauth_account(
         None
     };
 
+    let enable_gmail_api = provider == Provider::Google
+        && existing
+            .as_ref()
+            .is_none_or(|ex| ex.mail_transport != "gmail_api");
     let detached_drafts = match upsert_account_and_folders(
         &mut db,
         existing.is_some(),
         &input,
         folders_for_upsert,
-        provider == Provider::Google,
+        enable_gmail_api,
     ) {
         Ok(d) => d,
         Err(_) => {
@@ -11604,7 +11611,7 @@ pub fn clear_google_oauth_cmd(host: &dyn SpokeHost) -> Value {
 }
 
 pub fn oauth_status_cmd(host: &dyn SpokeHost) -> Value {
-    let accounts = match open_mail_db(host.profile_dir()) {
+    let accounts = match crate::storage::open_mail_db_readonly(host.profile_dir()) {
         Ok(db) => crate::storage::list_accounts(&db),
         Err(_) => Vec::new(),
     };
@@ -15515,6 +15522,210 @@ mod tests {
             )
             .unwrap();
         assert_eq!(auth_err, None, "re-auth must clear accounts.auth_error");
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gmail_api_reconnect_succeeds_with_pending_actions_while_imap_migration_conflicts() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-gmail-reconnect-deadlock-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(
+                "CREATE TABLE mail_actions (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    generation INTEGER NOT NULL DEFAULT 1,
+                    intent_json TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    receipt TEXT
+                 );
+                 CREATE TABLE gmail_messages (
+                    account_id TEXT,
+                    provider_id TEXT,
+                    local_uid INTEGER,
+                    labels_json TEXT
+                 );
+                 INSERT INTO accounts (
+                    id, email, username, profile, imap_host, imap_port, imap_tls,
+                    smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at,
+                    display_name, label, auth_kind, mail_transport, gmail_generation
+                 ) VALUES
+                    ('acct-gmail-api', 'api@gmail.com', 'api@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', 'needs_auth', 1000, 'API User', NULL, 'oauth2', 'gmail_api', 42),
+                    ('acct-gmail-imap', 'imap@gmail.com', 'imap@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', 'needs_auth', 1001, 'IMAP User', NULL, 'oauth2', 'imap', 0);
+                 INSERT INTO messages (
+                    id, account_id, folder_path, uid, uid_validity, thread_id, subject,
+                    from_addr, date_iso, list_sort_ts, is_draft, draft_pending, gmail_id
+                 ) VALUES
+                    ('m-draft', 'acct-gmail-api', 'Drafts', 10, 42, 't-draft', 'Draft', 'api@gmail.com', '2026-12-10T00:00:00Z', 100, 1, 1, 'gd-1');
+                 INSERT INTO mail_actions (id, account_id, message_id, generation, intent_json, phase, receipt) VALUES
+                    ('api-acc', 'acct-gmail-api', 'm-1', 1, '{\"kind\":\"read\",\"unread\":0}', 'accepted', NULL),
+                    ('api-unk', 'acct-gmail-api', 'm-2', 1, '{\"kind\":\"star\",\"starred\":1}', 'closed', 'unknown'),
+                    ('api-sup', 'acct-gmail-api', 'm-3', 1, '{\"kind\":\"remove\",\"destPath\":\"Trash\"}', 'closed', 'superseded'),
+                    ('imap-acc', 'acct-gmail-imap', 'm-4', 1, '{\"kind\":\"read\",\"unread\":0}', 'accepted', NULL);",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"sec"}}"#,
+        )
+        .unwrap();
+
+        let oauth_srv_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = oauth_srv_listener.local_addr().unwrap().port();
+        let use_imap_profile = Arc::new(AtomicBool::new(false));
+        let use_imap_ref = Arc::clone(&use_imap_profile);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            oauth_srv_listener.set_nonblocking(true).unwrap();
+            while !stop_ref.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = oauth_srv_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let (head, _) = read_http_req_raw(&mut tcp);
+                let email = if use_imap_ref.load(Ordering::SeqCst) {
+                    "imap@gmail.com"
+                } else {
+                    "api@gmail.com"
+                };
+                if head.starts_with("POST /token") {
+                    write_http_json_raw(
+                        &mut tcp,
+                        200,
+                        r#"{"access_token":"at-reconnected","refresh_token":"rt-reconnected","expires_in":3600,"token_type":"Bearer","scope":"openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic"}"#,
+                    );
+                } else if head.contains("/userinfo") {
+                    let body = json!({ "email": email, "name": "Test User" }).to_string();
+                    write_http_json_raw(&mut tcp, 200, &body);
+                } else if head.contains("/profile") {
+                    let body = json!({ "emailAddress": email }).to_string();
+                    write_http_json_raw(&mut tcp, 200, &body);
+                } else if head.contains("/labels") {
+                    write_http_json_raw(
+                        &mut tcp,
+                        200,
+                        r#"{"labels":[{"id":"INBOX","name":"INBOX","messagesUnread":0,"messagesTotal":0}]}"#,
+                    );
+                } else {
+                    write_http_json_raw(&mut tcp, 200, "{}");
+                }
+            }
+        });
+
+        let cfg = json!({
+            "tokenPort": port,
+            "apiPort": port,
+            "gmailPort": port,
+            "authCode": "code-reconnect"
+        })
+        .to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        let prev_blob = StoredGrantBlob {
+            provider: "google".to_owned(),
+            purpose: "imap".to_owned(),
+            refresh_token: "rt-expired".to_owned(),
+            access_token: "at-expired".to_owned(),
+            expires_at: 1,
+            expires_at_ms: 1,
+            granted_scopes: "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic".to_owned(),
+            requested_scopes: "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic".to_owned(),
+            google_client_id: Some("123.apps.googleusercontent.com".to_owned()),
+        };
+        host.secrets.insert(
+            "acct-gmail-api".to_owned(),
+            serde_json::to_string(&prev_blob).unwrap(),
+        );
+
+        // 1. Existing gmail_api reconnect (explicit expectedAccountId) succeeds despite pending/unknown/superseded mail_actions.
+        let reconnect = connect_oauth_account(&mut host, "google", Some("acct-gmail-api"), false);
+        assert_eq!(
+            reconnect["value"]["success"], true,
+            "gmail_api reconnect must not deadlock on pending mail_actions: {reconnect}"
+        );
+        let saved: StoredGrantBlob =
+            serde_json::from_str(host.secrets.get("acct-gmail-api").unwrap()).unwrap();
+        assert_eq!(saved.access_token, "at-reconnected");
+        assert_eq!(saved.refresh_token, "rt-reconnected");
+
+        // 2. Existing gmail_api reconnect via email match (expectedAccountId=None) and mail:migrateGmail also succeed.
+        let implicit_reconnect = connect_oauth_account(&mut host, "google", None, false);
+        assert_eq!(
+            implicit_reconnect["value"]["success"], true,
+            "gmail_api email-matched reconnect must succeed: {implicit_reconnect}"
+        );
+        let reauth = migrate_gmail(
+            &mut host,
+            &json!({ "accountId": "acct-gmail-api", "confirmed": true }),
+        );
+        assert_eq!(
+            reauth["value"]["success"], true,
+            "gmail_api migrate_gmail reauth must succeed: {reauth}"
+        );
+
+        // Preserves existing gmail_generation and pending Gmail draft identity on same-transport reconnect.
+        let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (auth_err, gen): (Option<String>, Option<i64>) = db
+            .query_row(
+                "SELECT auth_error, gmail_generation FROM accounts WHERE id = 'acct-gmail-api'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(auth_err, None);
+        assert_eq!(gen, Some(42));
+        let draft_gid: Option<String> = db
+            .query_row(
+                "SELECT gmail_id FROM messages WHERE id = 'm-draft'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(draft_gid.as_deref(), Some("gd-1"));
+        drop(db);
+
+        // 3. Legacy IMAP Gmail migration still fails with conflict when pending mail_actions exist.
+        use_imap_profile.store(true, Ordering::SeqCst);
+        let mig_blocked = migrate_gmail(
+            &mut host,
+            &json!({ "accountId": "acct-gmail-imap", "confirmed": true }),
+        );
+        assert_eq!(mig_blocked["value"]["success"], false);
+        assert_eq!(mig_blocked["value"]["error"]["code"], "conflict");
+        assert_eq!(
+            mig_blocked["value"]["error"]["message"],
+            "Finish or resolve pending mail actions before migrating Gmail."
+        );
+
+        // Also guard post-OAuth migration attempt via connect_oauth_account(..., true) on IMAP Gmail.
+        let direct_mig_blocked =
+            connect_oauth_account(&mut host, "google", Some("acct-gmail-imap"), true);
+        assert_eq!(direct_mig_blocked["value"]["success"], false);
+        assert_eq!(direct_mig_blocked["value"]["error"]["code"], "conflict");
+        assert_eq!(
+            direct_mig_blocked["value"]["error"]["message"],
+            "Finish or resolve pending mail actions before migrating Gmail."
+        );
 
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();

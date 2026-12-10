@@ -17,6 +17,9 @@ jobs:
   windows:
     # Pin the OS label so windows-latest cannot silently move this build.
     runs-on: windows-2022
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.artifact_name }}
+      run_attempt: ${{ steps.artifact.outputs.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,9 +57,16 @@ jobs:
         run: npm run dist:win -- --publish never
       - name: Stage Windows assets and provenance
         run: node scripts/prepare-release-assets.js --platform windows --output staging/release-windows
+      - name: Record Windows release artifact metadata
+        id: artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${GITHUB_RUN_ATTEMPT:-}"
+          printf 'artifact_name=release-windows-%s\nrun_attempt=%s\n' "$GITHUB_RUN_ATTEMPT" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: release-windows-${{ github.run_attempt }}
+          name: ${{ steps.artifact.outputs.artifact_name }}
           path: staging/release-windows/
           if-no-files-found: error
           retention-days: 7
@@ -65,6 +75,9 @@ jobs:
     # Standard GitHub-hosted ARM64 runner; public-repository compute is free.
     # Pin the OS label so macos-latest cannot silently move this build.
     runs-on: macos-15
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.artifact_name }}
+      run_attempt: ${{ steps.artifact.outputs.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -142,9 +155,16 @@ jobs:
         run: node scripts/sign-release-manifest.js
       - name: Stage macOS assets and provenance
         run: node scripts/prepare-release-assets.js --platform macos --output staging/release-macos
+      - name: Record macOS release artifact metadata
+        id: artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${GITHUB_RUN_ATTEMPT:-}"
+          printf 'artifact_name=release-macos-%s\nrun_attempt=%s\n' "$GITHUB_RUN_ATTEMPT" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-${{ github.run_attempt }}
+          name: ${{ steps.artifact.outputs.artifact_name }}
           path: staging/release-macos/
           if-no-files-found: error
           retention-days: 7
@@ -165,17 +185,28 @@ jobs:
       - run: npm ci --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
-          name: release-windows-${{ github.run_attempt }}
+          name: ${{ needs.windows.outputs.artifact_name }}
           path: staging/release-windows
       - uses: actions/download-artifact@v4
         with:
-          name: release-macos-${{ github.run_attempt }}
+          name: ${{ needs.macos.outputs.artifact_name }}
           path: staging/release-macos
       # Publication begins only after both builds and manifest authentication.
       # Publisher verifies provenance and paired assets before promoting a draft.
       - name: Publish and verify paired release
         uses: actions/github-script@v7
+        env:
+          WINDOWS_RUN_ATTEMPT: ${{ needs.windows.outputs.run_attempt }}
+          MACOS_RUN_ATTEMPT: ${{ needs.macos.outputs.run_attempt }}
         with:
           script: |
             const publish = require('./scripts/publish-release.js');
-            await publish({ github, context, artifactDirectory: 'staging' });
+            await publish({
+              github,
+              context,
+              artifactDirectory: 'staging',
+              platformRunAttempts: {
+                windows: process.env.WINDOWS_RUN_ATTEMPT,
+                macos: process.env.MACOS_RUN_ATTEMPT,
+              },
+            });

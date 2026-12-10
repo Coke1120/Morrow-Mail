@@ -97,6 +97,55 @@ function mock({ failUpload = false, corruptDownload = false, existing = false, w
       const mixedAttempts = mock();
       await assert.rejects(publish({ ...args, runAttempt: nextAttempt, github: mixedAttempts }), /provenance/);
       assert.equal(mixedAttempts.calls.length, 0, `mixing ${platform} with a previous attempt must block release writes`);
+
+      // Re-run failed jobs: only the failed job re-runs on attempt 2, while the
+      // previously succeeded job preserves its attempt 1 artifact and provenance.
+      const otherPlatform = platform === 'windows' ? 'macos' : 'windows';
+      const platformRunAttempts = { [platform]: nextAttempt, [otherPlatform]: runAttempt };
+      const rerunSuccess = mock();
+      await publish({ ...args, runAttempt: nextAttempt, platformRunAttempts, github: rerunSuccess });
+      assert.equal(rerunSuccess.calls.at(-1)[0], 'promote', `re-running failed ${platform} job succeeds when upstream job outputs bind each platform attempt`);
+
+      const wrongUpstreamAttempt = mock();
+      await assert.rejects(publish({
+        ...args,
+        runAttempt: nextAttempt,
+        platformRunAttempts: { windows: nextAttempt, macos: nextAttempt },
+        github: wrongUpstreamAttempt,
+      }), /provenance/);
+      assert.equal(wrongUpstreamAttempt.calls.length, 0, 'mismatched upstream job attempt must reject stale artifact provenance');
+
+      const futureAttempt = mock();
+      await assert.rejects(publish({
+        ...args,
+        runAttempt: nextAttempt,
+        platformRunAttempts: { ...platformRunAttempts, [otherPlatform]: '3' },
+        github: futureAttempt,
+      }), /provenance/);
+      assert.equal(futureAttempt.calls.length, 0, 'upstream attempt newer than publish attempt must be rejected');
+
+      for (const badAttempts of [
+        {},
+        { [platform]: nextAttempt },
+        { ...platformRunAttempts, [otherPlatform]: '' },
+        { ...platformRunAttempts, [otherPlatform]: '0' },
+      ]) {
+        const invalidUpstream = mock();
+        await assert.rejects(publish({
+          ...args,
+          runAttempt: nextAttempt,
+          platformRunAttempts: badAttempts,
+          github: invalidUpstream,
+        }), /provenance/);
+        assert.equal(invalidUpstream.calls.length, 0);
+      }
+
+      const crossRunProvenance = { ...JSON.parse(originalProvenance), runAttempt: nextAttempt, runId: '999' };
+      await fs.writeFile(provenanceFile, JSON.stringify(crossRunProvenance));
+      const crossRun = mock();
+      await assert.rejects(publish({ ...args, runAttempt: nextAttempt, platformRunAttempts, github: crossRun }), /provenance/);
+      assert.equal(crossRun.calls.length, 0, 'cross-run provenance must remain rejected on partial reruns');
+
       await fs.writeFile(provenanceFile, originalProvenance);
     }
 

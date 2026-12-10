@@ -549,12 +549,22 @@ const offPrep = morrow.on("host:updatePrepareForInstall", e => prepareEvents.pus
 const offResume = morrow.on("host:updateResume", e => resumeEvents.push(e));
 const offUpdState = morrow.on("host:updateState", e => stateEvents.push(e));
 const updInstall = await morrow.invoke("host:updateInstall");
-assert(updInstall?.installing === true, "host:updateInstall did not enter installing preparation");
+assert(updInstall?.installing === true && updInstall?.updateQuitAndInstall === undefined,
+  "host:updateInstall must prepare without updateQuitAndInstall in sandbox smoke");
 await wait(
   () => prepareEvents.length >= 1 && resumeEvents.length >= 1 && !document.body.inert,
   "Update quiescence prepare/resume cycle did not settle",
 );
-assert(stateEvents.some(s => s?.installing === false), "Update state did not settle after resume");
+assert(
+  stateEvents.some(s => s?.installing === false) && stateEvents.every(s => s?.updateQuitAndInstall === undefined),
+  "Update state must settle after resume without updateQuitAndInstall",
+);
+morrow.replyUpdatePreparation({ nonce: prepareEvents[0].nonce, ok: true });
+const updAfterPrep = await morrow.invoke("host:updateGetState");
+assert(
+  updAfterPrep?.updateQuitAndInstall === undefined && typeof (await morrow.invoke("app:getVersion")) === "string",
+  "Sandboxed smoke must never set updateQuitAndInstall or terminate after host:updatePrepared",
+);
 offPrep();
 offResume();
 offUpdState();
@@ -809,11 +819,52 @@ assert(cmdWRes?.matchedAction === "performClose:" && cmdWRes?.miniaturizable ===
 await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cmdWCompose.id })) === null,
   `Cmd+W did not close Compose window via windowShouldClose after ${JSON.stringify(cmdWRes)}`, 40);
 
+// macOS standard Cmd+W on main window must hide the window without stopping the app or tearing down WebView,
+// and clicking the Dock icon (applicationShouldHandleReopen:hasVisibleWindows:) must bring it back.
+const cmdWMainRes = await morrow.invoke("live:smokeWindowAction", {
+  action: "smokeMenuDispatch", target: "main", key: "w",
+});
+assert(
+  cmdWMainRes?.matchedAction === "performClose:"
+    && (cmdWMainRes.windowHandled || cmdWMainRes.menuHandled || cmdWMainRes.responderDispatched),
+  `Cmd+W dispatch on Main window failed: ${JSON.stringify(cmdWMainRes)}`,
+);
+await wait(async () => {
+  const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+  return st && st.mainVisible === false && st.shellClosed === false;
+}, `Cmd+W on Main window did not hide Main while keeping app alive after ${JSON.stringify(cmdWMainRes)}`, 40);
+const hiddenState = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+assert(hiddenState?.mainVisible === false && hiddenState?.shellClosed === false,
+  `Main window unexpectedly terminated on Cmd+W: ${JSON.stringify(hiddenState)}`);
+assert(await morrow.invoke("app:getVersion"), "IPC stopped responding after Main Cmd+W hide");
+const reopenRes = await morrow.invoke("live:smokeWindowAction", { action: "reopenApp", hasVisibleWindows: false });
+assert(reopenRes?.handled === true && reopenRes?.mainVisible === true && reopenRes?.shellClosed === false,
+  `applicationShouldHandleReopen did not restore Main window: ${JSON.stringify(reopenRes)}`);
+
 // Z2-03: Cmd+Q / terminate: must route open Compose windows through requestComposeClose instead of bypassing them.
 const cmdQCompose = await morrow.openComposeWindow({ title: "CmdQ Compose", subject: "Live Compose Assist", body: "Draft" });
 assert(cmdQCompose?.ok === true && Number.isSafeInteger(cmdQCompose.id), "Failed to open Cmd+Q Compose window");
 await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: cmdQCompose.id })) === "Live Compose Ready — Morrow Mail",
   "Cmd+Q Compose window did not become ready", 40);
+const cmdWWithCompose = await morrow.invoke("live:smokeWindowAction", {
+  action: "smokeMenuDispatch", target: "main", key: "w",
+});
+assert(
+  cmdWWithCompose?.matchedAction === "performClose:"
+    && (cmdWWithCompose.windowHandled || cmdWWithCompose.menuHandled || cmdWWithCompose.responderDispatched),
+  `Cmd+W dispatch on Main window with Compose open failed: ${JSON.stringify(cmdWWithCompose)}`,
+);
+await wait(async () => {
+  const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+  return st && st.mainVisible === false && st.shellClosed === false;
+}, "Main window did not hide on Cmd+W while Compose was open", 40);
+const reopenWithVisible = await morrow.invoke("live:smokeWindowAction", {
+  action: "reopenApp", hasVisibleWindows: true,
+});
+assert(
+  reopenWithVisible?.handled === true && reopenWithVisible?.mainVisible === true && reopenWithVisible?.shellClosed === false,
+  `applicationShouldHandleReopen(hasVisibleWindows=true) did not restore hidden Main window: ${JSON.stringify(reopenWithVisible)}`,
+);
 const termWithCompose = await morrow.invoke("live:smokeWindowAction", { action: "triggerTerminate" });
 assert(
   termWithCompose?.terminated === false && termWithCompose?.shellClosed === false,
