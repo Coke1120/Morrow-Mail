@@ -344,6 +344,46 @@ struct QuitGuard {
     handshake: Option<QuitPromptHandshake>,
     prompt_deadline: Option<Instant>,
     pending_update_install: bool,
+    pending_update_nonce: Option<String>,
+}
+
+impl QuitGuard {
+    fn cancel_pending_update_state(&mut self, live_dir: Option<&Path>) -> Option<String> {
+        self.pending_update_install = false;
+        if let Some(dir) = live_dir {
+            clear_pending_install_commit(dir);
+        }
+        self.pending_update_nonce.take()
+    }
+}
+
+fn deliver_pending_update_resume(
+    webview: &WebView,
+    quit_guard: &mut QuitGuard,
+    shell_closed: bool,
+) {
+    if let Some(nonce) = quit_guard.pending_update_nonce.take() {
+        if !shell_closed {
+            deliver_quit_prompt_event(webview, "host:updateResume", &json!({ "nonce": nonce }));
+        }
+    }
+}
+
+fn cancel_pending_update_and_resume(
+    webview: &WebView,
+    backend: &Backend,
+    quit_guard: &mut QuitGuard,
+    shell_closed: bool,
+) {
+    let live_dir = match backend {
+        Backend::Live(live) => Some(live.directory()),
+        Backend::Fixture(_) => None,
+    };
+    if let Some(nonce) = quit_guard.cancel_pending_update_state(live_dir) {
+        if !shell_closed {
+            deliver_quit_prompt_event(webview, "host:updateResume", &json!({ "nonce": nonce }));
+        }
+    }
 }
 
 fn app_version() -> String {
@@ -408,12 +448,15 @@ fn check_before_quit(
         return true;
     };
     let Ok(nonce) = random_quit_nonce_hex() else {
+        deliver_pending_update_resume(webview, quit_guard, false);
         return false;
     };
     let Ok(handshake) = QuitPromptHandshake::start(nonce.clone()) else {
+        deliver_pending_update_resume(webview, quit_guard, false);
         return false;
     };
     let Ok(mut prompt_val) = serde_json::to_value(&prompt) else {
+        deliver_pending_update_resume(webview, quit_guard, false);
         return false;
     };
     if let Some(obj) = prompt_val.as_object_mut() {
@@ -428,7 +471,20 @@ fn check_before_quit(
     }
     quit_guard.handshake = Some(handshake);
     quit_guard.prompt_deadline = Some(Instant::now() + Duration::from_secs(3));
-    deliver_quit_prompt_event(webview, "app:confirmQuitScheduled", &prompt_val);
+    let mut events = Vec::with_capacity(2);
+    if let Some(resume_nonce) = quit_guard.pending_update_nonce.take() {
+        events.push(json!({
+            "channel": "host:updateResume",
+            "payload": { "nonce": resume_nonce },
+        }));
+    }
+    events.push(json!({
+        "channel": "app:confirmQuitScheduled",
+        "payload": prompt_val,
+    }));
+    if let Ok(arg) = js_json_arg(&Value::Array(events)) {
+        let _ = webview.evaluate_script(&format!("window.__morrowDeliverEvents({arg});"));
+    }
     false
 }
 
@@ -439,17 +495,29 @@ fn try_close_main_window(
     backend: &mut Backend,
     quit_guard: &mut QuitGuard,
     smoke: bool,
-    force_close_compose_for_update: bool,
     receipt_render: &mut Option<ReceiptRenderWindow>,
     reader: &mut Option<Reader>,
-    link_notice: &Option<LinkNoticeWindow>,
+    link_notice: &mut Option<LinkNoticeWindow>,
     receipt: &mut Option<ReceiptWindow>,
     receipts: &mut ReceiptWindows,
     compose_windows: &mut HashMap<u64, ComposeWindow>,
-    translate_windows: &HashMap<u64, TranslateWindow>,
+    translate: &mut TranslateWindows,
+    translate_windows: &mut HashMap<u64, TranslateWindow>,
     shell_lifecycle: &mut ShellLifecycle,
     control: &mut ControlFlow,
 ) {
+    if quit_guard.pending_update_install && !compose_windows.is_empty() {
+        cancel_pending_update_and_resume(
+            webview,
+            backend,
+            quit_guard,
+            shell_lifecycle.is_shell_closed(),
+        );
+        for child in compose_windows.values_mut() {
+            let _ = child.request_close();
+        }
+        return;
+    }
     if !smoke {
         if let Backend::Live(live) = backend {
             if !check_before_quit(live, webview, quit_guard) {
@@ -461,11 +529,6 @@ fn try_close_main_window(
             }
         }
     }
-    if force_close_compose_for_update && quit_guard.pending_update_install {
-        for child in compose_windows.values_mut() {
-            let _ = child.request_close();
-        }
-    }
     save_window_state(window, WindowKind::Main, backend);
     drop(receipt_render.take());
     close_reader_window(reader, backend);
@@ -474,6 +537,16 @@ fn try_close_main_window(
         Backend::Live(live) => live.close_reader(),
     }
     close_receipt(receipt, receipts, backend);
+    if quit_guard.pending_update_install {
+        drop(link_notice.take());
+        for (id, child) in translate_windows.drain() {
+            drop(child);
+            translate.remove(id);
+            if let Backend::Live(live) = &*backend {
+                live.close_window(WindowKey::Translate(id));
+            }
+        }
+    }
     window.set_visible(false);
     if shell_lifecycle.close_main(child_window_counts(
         reader,
@@ -976,6 +1049,7 @@ fn finalize_bridge_reply(
     source: Source,
     id: Option<u64>,
     channel: &str,
+    update_prepared_nonce: Option<String>,
     mut reply: Value,
     close_translate: Option<u64>,
     cancel_receipt: bool,
@@ -1120,16 +1194,18 @@ fn finalize_bridge_reply(
         }
     }
     let response = reply.as_object_mut().expect("object reply");
-    let trigger_update_quit = matches!(source, Source::Main)
+    let had_update_quit_flag = matches!(source, Source::Main)
         && channel == "host:updatePrepared"
-        && !smoke
-        && matches!(&*backend, Backend::Live(live) if !live.is_sandboxed_effects())
         && response
             .remove("updateQuitAndInstall")
             .and_then(|v| v.as_bool())
             == Some(true);
+    let trigger_update_quit = had_update_quit_flag
+        && !smoke
+        && matches!(&*backend, Backend::Live(live) if !live.is_sandboxed_effects());
     if trigger_update_quit {
         quit_guard.pending_update_install = true;
+        quit_guard.pending_update_nonce = update_prepared_nonce;
         let _ = proxy.send_event(HostEvent::RequestMainQuit);
     }
     let title = response.remove("composeTitle");
@@ -1699,10 +1775,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
             if let Some(nonce) = dismissed_nonce {
                 quit_guard.handshake = None;
-                quit_guard.pending_update_install = false;
-                if let Backend::Live(live) = &backend {
-                    clear_pending_install_commit(live.directory());
-                }
+                cancel_pending_update_and_resume(
+                    &webview,
+                    &backend,
+                    &mut quit_guard,
+                    shell_lifecycle.is_shell_closed(),
+                );
                 if !shell_lifecycle.is_shell_closed() {
                     deliver_quit_prompt_event(
                         &webview,
@@ -1724,14 +1802,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &mut backend,
                     &mut quit_guard,
                     smoke,
-                    false,
                     &mut receipt_render,
                     &mut reader,
-                    &link_notice,
+                    &mut link_notice,
                     &mut receipt,
                     &mut receipts,
                     &mut compose_windows,
-                    &translate_windows,
+                    &mut translate,
+                    &mut translate_windows,
                     &mut shell_lifecycle,
                     control,
                 );
@@ -1815,14 +1893,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &mut backend,
                     &mut quit_guard,
                     smoke,
-                    true,
                     &mut receipt_render,
                     &mut reader,
-                    &link_notice,
+                    &mut link_notice,
                     &mut receipt,
                     &mut receipts,
                     &mut compose_windows,
-                    &translate_windows,
+                    &mut translate,
+                    &mut translate_windows,
                     &mut shell_lifecycle,
                     control,
                 );
@@ -1993,6 +2071,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     source,
                     id,
                     &channel,
+                    None,
                     reply,
                     None,
                     false,
@@ -2167,7 +2246,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 json!({ "value": Value::Null })
                             } else if matches!(source, Source::Main) && channel == "app:quitScheduledChoice" {
-                                quit_guard.prompt_deadline = None;
                                 if let Ok((nonce, choice)) = parse_quit_scheduled_choice(
                                     request.get("payload").unwrap_or(&Value::Null),
                                 ) {
@@ -2178,15 +2256,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     };
                                     if let Some(hs) = quit_guard.handshake.as_mut() {
                                         if let Some(res) = hs.on_choice(&nonce, rt_choice) {
+                                            quit_guard.prompt_deadline = None;
                                             quit_guard.handshake = None;
                                             if res == QuitResolution::Quit {
                                                 quit_guard.confirmed = true;
                                                 let _ = proxy.send_event(HostEvent::RequestMainQuit);
                                             } else {
-                                                quit_guard.pending_update_install = false;
-                                                if let Backend::Live(live) = &backend {
-                                                    clear_pending_install_commit(live.directory());
-                                                }
+                                                cancel_pending_update_and_resume(
+                                                    &webview,
+                                                    &backend,
+                                                    &mut quit_guard,
+                                                    shell_lifecycle.is_shell_closed(),
+                                                );
                                             }
                                         }
                                     }
@@ -2447,10 +2528,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if deferred {
                     return;
                 }
+                let update_prepared_nonce =
+                    (matches!(source, Source::Main) && channel == "host:updatePrepared")
+                        .then(|| {
+                            request
+                                .get("payload")
+                                .and_then(|p| p.get("nonce"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .flatten();
                 finalize_bridge_reply(
                     source,
                     id,
                     channel,
+                    update_prepared_nonce,
                     reply,
                     close_translate,
                     cancel_receipt,
@@ -2672,5 +2765,43 @@ mod tests {
         assert!(!script.contains('&'));
         assert!(!script.contains('\u{2028}'));
         assert!(!script.contains('\u{2029}'));
+    }
+
+    #[test]
+    fn quit_guard_cancel_clears_commit_returns_nonce_once_and_ignores_wrong_choice_nonce() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-win-qg-")
+            .tempdir()
+            .unwrap();
+        let updates = dir.path().join("updates");
+        std::fs::create_dir_all(&updates).unwrap();
+        let commit_path = updates.join("pending-install-commit.json");
+        std::fs::write(&commit_path, b"{\"schemaVersion\":1}").unwrap();
+
+        let future_deadline = Instant::now() + Duration::from_secs(3);
+        let mut qg = QuitGuard {
+            confirmed: false,
+            handshake: Some(QuitPromptHandshake::start("q-win-1".to_owned()).unwrap()),
+            prompt_deadline: Some(future_deadline),
+            pending_update_install: true,
+            pending_update_nonce: Some("win-upd-9".to_owned()),
+        };
+
+        assert!(qg
+            .handshake
+            .as_mut()
+            .unwrap()
+            .on_choice("wrong-nonce", RuntimeQuitChoice::Quit)
+            .is_none());
+        assert_eq!(qg.prompt_deadline, Some(future_deadline));
+        assert!(qg.pending_update_install);
+
+        assert_eq!(
+            qg.cancel_pending_update_state(Some(dir.path())),
+            Some("win-upd-9".to_owned())
+        );
+        assert!(!qg.pending_update_install);
+        assert!(!commit_path.exists());
+        assert_eq!(qg.cancel_pending_update_state(Some(dir.path())), None);
     }
 }

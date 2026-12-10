@@ -1178,6 +1178,7 @@ pub fn clear_pending_install_commit(profile_dir: &Path) {
 pub fn take_and_validate_macos_install_commit(
     profile_dir: &Path,
     expected_target_app: &Path,
+    current_app_version: &str,
     current_pid: u32,
     now_ms: u64,
 ) -> Result<Option<PendingMacosInstallCommit>, String> {
@@ -1270,8 +1271,12 @@ pub fn take_and_validate_macos_install_commit(
     let version = parsed["version"]
         .as_str()
         .ok_or_else(|| "Missing pending install commit version".to_owned())?;
-    morrow_updater_policy::manifest::compare_versions(version, version)
-        .map_err(|e| e.to_string())?;
+    if morrow_updater_policy::manifest::compare_versions(version, current_app_version)
+        .map_err(|e| e.to_string())?
+        != std::cmp::Ordering::Greater
+    {
+        return Err("Pending install commit is not newer than running version".to_owned());
+    }
 
     let target_str = parsed["targetPath"]
         .as_str()
@@ -2013,7 +2018,7 @@ mod tests {
         let commit_path = updates.join(PENDING_INSTALL_COMMIT_FILE);
 
         assert_eq!(
-            take_and_validate_macos_install_commit(&profile, &target_app, pid, now).unwrap(),
+            take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now).unwrap(),
             None
         );
 
@@ -2031,7 +2036,7 @@ mod tests {
         });
         write_private_atomic_file(&commit_path, &serde_json::to_vec(&valid_payload).unwrap())
             .unwrap();
-        let parsed = take_and_validate_macos_install_commit(&profile, &target_app, pid, now)
+        let parsed = take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
             .unwrap()
             .expect("valid commit");
         assert_eq!(parsed.version, "2.2.1");
@@ -2042,24 +2047,47 @@ mod tests {
             "commit must be removed on single read"
         );
 
+        // Same-version and downgrade commits must be rejected and still deleted.
+        for bad_ver in ["2.2.0", "2.1.9"] {
+            let mut non_newer = valid_payload.clone();
+            non_newer["version"] = json!(bad_ver);
+            write_private_atomic_file(&commit_path, &serde_json::to_vec(&non_newer).unwrap())
+                .unwrap();
+            assert!(
+                take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
+                    .is_err(),
+                "expected version {bad_ver} vs 2.2.0 to be rejected"
+            );
+            assert!(!commit_path.exists());
+        }
+
         // Expired and wrong-PID commits must fail and still be deleted.
         let mut expired = valid_payload.clone();
         expired["createdAtMs"] = json!(now - PENDING_INSTALL_MAX_AGE_MS - 1);
         write_private_atomic_file(&commit_path, &serde_json::to_vec(&expired).unwrap()).unwrap();
-        assert!(take_and_validate_macos_install_commit(&profile, &target_app, pid, now).is_err());
+        assert!(
+            take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
+                .is_err()
+        );
         assert!(!commit_path.exists());
 
         let mut wrong_pid = valid_payload.clone();
         wrong_pid["pid"] = json!(pid + 1);
         write_private_atomic_file(&commit_path, &serde_json::to_vec(&wrong_pid).unwrap()).unwrap();
-        assert!(take_and_validate_macos_install_commit(&profile, &target_app, pid, now).is_err());
+        assert!(
+            take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
+                .is_err()
+        );
         assert!(!commit_path.exists());
 
         // Group/world-readable commit must be rejected.
         write_private_atomic_file(&commit_path, &serde_json::to_vec(&valid_payload).unwrap())
             .unwrap();
         fs::set_permissions(&commit_path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(take_and_validate_macos_install_commit(&profile, &target_app, pid, now).is_err());
+        assert!(
+            take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
+                .is_err()
+        );
     }
 
     #[test]

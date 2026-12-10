@@ -240,6 +240,7 @@ fn serve(
         input,
         shared_output,
     )
+    .map(|_| ())
 }
 
 enum BackendRef<'a> {
@@ -296,7 +297,41 @@ struct QuitGuard {
     confirmed: bool,
     handshake: Option<QuitPromptHandshake>,
     pending_update_install: bool,
+    pending_update_nonce: Option<String>,
     queue_terminate_after_reply: bool,
+}
+
+fn emit_pending_update_resume(
+    quit_guard: &mut QuitGuard,
+    output: &Arc<Mutex<Box<dyn Write + Send>>>,
+) {
+    if let Some(nonce) = quit_guard.pending_update_nonce.take() {
+        let _ = write_host_action(
+            output,
+            json!({
+                "hostAction": "deliverEvents",
+                "windowTarget": "main",
+                "windowId": Value::Null,
+                "events": [{
+                    "channel": "host:updateResume",
+                    "payload": { "nonce": nonce },
+                }],
+            }),
+        );
+    }
+}
+
+fn validate_staged_macos_journal_version(
+    journal_version: &str,
+    candidate_app_version: &str,
+) -> Result<(), String> {
+    if morrow_updater_policy::manifest::compare_versions(journal_version, candidate_app_version)
+        .map_err(|e| e.to_string())?
+        != std::cmp::Ordering::Equal
+    {
+        return Err("Update journal version does not match staged candidate binary".to_owned());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -579,6 +614,7 @@ fn maybe_spawn_macos_update_helper(profile_dir: &Path, executable: &Path) -> Res
     let Some(commit) = live::take_and_validate_macos_install_commit(
         profile_dir,
         &app_bundle,
+        &app_version(),
         std::process::id(),
         now_epoch_ms(),
     )?
@@ -668,8 +704,7 @@ fn apply_staged_macos_update(
         .as_str()
         .ok_or_else(|| "Missing version in update journal".to_owned())?
         .to_owned();
-    morrow_updater_policy::manifest::compare_versions(&version, &version)
-        .map_err(|e| e.to_string())?;
+    validate_staged_macos_journal_version(&version, &app_version())?;
     let target_str = journal["target"]
         .as_str()
         .ok_or_else(|| "Missing target in update journal".to_owned())?;
@@ -887,6 +922,35 @@ fn write_host_action(output: &Arc<Mutex<Box<dyn Write + Send>>>, frame: Value) -
     guard.flush()
 }
 
+fn handle_quit_prompt_timeout(
+    quit_guard: &mut QuitGuard,
+    nonce: &str,
+    output: &Arc<Mutex<Box<dyn Write + Send>>>,
+) -> Value {
+    if quit_guard
+        .handshake
+        .as_mut()
+        .is_some_and(|hs| hs.nonce() == nonce && hs.on_timeout().is_some())
+    {
+        quit_guard.handshake = None;
+        emit_pending_update_resume(quit_guard, output);
+    }
+    json!({ "value": true })
+}
+
+fn handle_cancel_pending_update(
+    backend: &BackendRef<'_>,
+    quit_guard: &mut QuitGuard,
+    output: &Arc<Mutex<Box<dyn Write + Send>>>,
+) -> Value {
+    quit_guard.pending_update_install = false;
+    if let BackendRef::Live(live) = backend {
+        live::clear_pending_install_commit(live.directory());
+    }
+    emit_pending_update_resume(quit_guard, output);
+    json!({ "value": true })
+}
+
 fn handle_before_quit(backend: &mut BackendRef<'_>, quit_guard: &mut QuitGuard) -> Value {
     if quit_guard.confirmed {
         return json!({ "value": { "allowQuit": true } });
@@ -945,12 +1009,14 @@ fn handle_before_quit(backend: &mut BackendRef<'_>, quit_guard: &mut QuitGuard) 
         }
     }
     quit_guard.handshake = Some(handshake);
-    json!({
-        "value": {
-            "allowQuit": false,
-            "prompt": prompt_val,
-        }
-    })
+    let mut value = json!({
+        "allowQuit": false,
+        "prompt": prompt_val,
+    });
+    if let Some(update_nonce) = quit_guard.pending_update_nonce.take() {
+        value["updateResume"] = json!({ "nonce": update_nonce });
+    }
+    json!({ "value": value })
 }
 
 struct DispatchCtx<'a, 'b> {
@@ -1010,6 +1076,7 @@ fn try_dispatch_window(
                                 if let BackendRef::Live(live) = &*ctx.backend {
                                     live::clear_pending_install_commit(live.directory());
                                 }
+                                emit_pending_update_resume(ctx.quit_guard, ctx.output);
                             }
                         }
                     }
@@ -1088,14 +1155,20 @@ fn try_dispatch_window(
                         }
                     }
                 }
-                if window == Window::Main && channel == "host:updatePrepared" && !ctx.smoke {
+                if window == Window::Main && channel == "host:updatePrepared" {
                     let trigger_quit = reply
                         .as_object_mut()
                         .and_then(|obj| obj.remove("updateQuitAndInstall"))
                         .and_then(|v| v.as_bool())
                         == Some(true);
-                    if trigger_quit {
+                    if !ctx.smoke && !live.is_sandboxed_effects() && trigger_quit {
                         ctx.quit_guard.pending_update_install = true;
+                        ctx.quit_guard.pending_update_nonce = body
+                            .get("payload")
+                            .and_then(|p| p.get("nonce"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
                         ctx.quit_guard.queue_terminate_after_reply = true;
                     }
                 }
@@ -1118,7 +1191,7 @@ fn serve_loop(
     mut pending_startup_receipt: Option<StartupReceiptRecord>,
     input: impl BufRead,
     output: Arc<Mutex<Box<dyn Write + Send>>>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut spoke_pool = SpokePool::new(MAX_SPOKE_WORKERS);
     let mut quit_guard = QuitGuard::default();
     for request in input.lines() {
@@ -1305,14 +1378,7 @@ fn serve_loop(
             }
             Some(HostRequest::BeforeQuit) => handle_before_quit(backend, &mut quit_guard),
             Some(HostRequest::QuitPromptTimeout { nonce }) => {
-                if quit_guard
-                    .handshake
-                    .as_mut()
-                    .is_some_and(|hs| hs.nonce() == nonce && hs.on_timeout().is_some())
-                {
-                    quit_guard.handshake = None;
-                }
-                json!({ "value": true })
+                handle_quit_prompt_timeout(&mut quit_guard, &nonce, &output)
             }
             Some(HostRequest::ConfirmQuitAnyway) => {
                 quit_guard.handshake = None;
@@ -1320,11 +1386,7 @@ fn serve_loop(
                 json!({ "value": true })
             }
             Some(HostRequest::CancelPendingUpdate) => {
-                quit_guard.pending_update_install = false;
-                if let BackendRef::Live(live) = backend {
-                    live::clear_pending_install_commit(live.directory());
-                }
-                json!({ "value": true })
+                handle_cancel_pending_update(backend, &mut quit_guard, &output)
             }
             Some(HostRequest::SmokeClipboard) if smoke => match backend {
                 BackendRef::Live(live) => json!({ "value": live.smoke_clipboard_text() }),
@@ -1391,7 +1453,7 @@ fn serve_loop(
         }
     }
     spoke_pool.shutdown();
-    Ok(())
+    Ok(quit_guard.pending_update_install)
 }
 
 fn upgrade_fixture(directory: &Path, bundle: Option<&Path>, smoke: bool) -> io::Result<()> {
@@ -1801,8 +1863,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         host.kill();
     }
     let status = host.wait()?;
-    served?;
-    let mut update_profile_dir: Option<PathBuf> = None;
+    let pending_update_install = served?;
+    let mut live_profile_dir: Option<PathBuf> = None;
+    let should_install_update = !smoke
+        && pending_update_install
+        && matches!(&backend, Backend::Live(live) if !live.is_sandboxed_effects());
     match &backend {
         Backend::Fixture(desktop) => {
             let (fixture_reads, rust_reads) = desktop.counts();
@@ -1826,17 +1891,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .into());
             }
-            if !smoke && !live.is_sandboxed_effects() {
-                update_profile_dir = Some(live.directory().to_path_buf());
-            }
+            live_profile_dir = Some(live.directory().to_path_buf());
             println!("WKWebView closed; live Rust replies={live_reads}");
         }
     }
     drop(backend);
     drop(_instance_guard);
-    if let Some(profile_dir) = update_profile_dir {
-        if let Err(err) = maybe_spawn_macos_update_helper(&profile_dir, &executable) {
-            eprintln!("macOS update install skipped: {err}");
+    if let Some(profile_dir) = live_profile_dir {
+        if should_install_update {
+            if let Err(err) = maybe_spawn_macos_update_helper(&profile_dir, &executable) {
+                eprintln!("macOS update install skipped: {err}");
+            }
+        } else {
+            live::clear_pending_install_commit(&profile_dir);
         }
     }
     Ok(())
@@ -2362,5 +2429,185 @@ mod tests {
         assert_eq!(loaded["nonce"], nonce);
         assert_eq!(loaded["version"], app_version());
         assert_eq!(loaded["pid"], std::process::id());
+    }
+
+    #[test]
+    fn macos_staged_journal_version_requires_exact_match_with_candidate_app() {
+        let current = app_version();
+        assert!(validate_staged_macos_journal_version(&current, &current).is_ok());
+        assert!(validate_staged_macos_journal_version("0.0.1", "2.2.0").is_err());
+        assert!(validate_staged_macos_journal_version("2.2.1", "2.2.0").is_err());
+        assert!(validate_staged_macos_journal_version("2.2.0", "2.2.0").is_ok());
+        assert!(validate_staged_macos_journal_version("invalid", "2.2.0").is_err());
+    }
+
+    #[test]
+    fn update_quit_guard_gates_sandbox_resumes_inert_freeze_and_tracks_serve_loop_flag() {
+        use std::sync::mpsc;
+
+        struct ChannelWriter {
+            tx: mpsc::Sender<String>,
+            pending: Vec<u8>,
+        }
+        impl Write for ChannelWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(buf);
+                while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                    let _ = self.tx.send(String::from_utf8_lossy(&line).into_owned());
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE scheduled_sends (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                send_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                error TEXT,
+                message_id TEXT,
+                receipt_json TEXT,
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, created_at)
+            VALUES ('sched-upd', 'acc-1', '{\"subject\":\"Pending Update\"}', 1893456000000, 'pending', 1700000000000);",
+        )
+        .unwrap();
+        drop(db);
+
+        let updates_dir = dir.path().join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+        let commit_path = updates_dir.join(live::PENDING_INSTALL_COMMIT_FILE);
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let shared_out: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(ChannelWriter {
+                tx,
+                pending: Vec::new(),
+            })));
+        let mut live = LiveProfile::new_with_mode(dir.path().to_path_buf(), false).unwrap();
+        assert!(live.is_sandboxed_effects());
+        let mut compose = ComposeWindows::default();
+        let mut translate = TranslateWindows::default();
+        let mut backend = BackendRef::Live(&mut live);
+        let pool = SpokePool::new(1);
+
+        // 1. Sandboxed effects must never arm pending_update_install even when smoke == false.
+        let mut qg = QuitGuard::default();
+        {
+            let mut ctx = DispatchCtx {
+                backend: &mut backend,
+                compose: &mut compose,
+                translate: &mut translate,
+                quit_guard: &mut qg,
+                pending_startup_receipt: &mut None,
+                spoke_pool: &pool,
+                output: &shared_out,
+                smoke: false,
+            };
+            let prep_req = json!({
+                "operation": "send",
+                "channel": "host:updatePrepared",
+                "payload": { "nonce": "mac-upd-sandbox", "ok": true }
+            });
+            let reply =
+                try_dispatch_window(Window::Main, WindowKey::Main, &prep_req, Some(1), &mut ctx)
+                    .unwrap();
+            assert!(reply.get("updateQuitAndInstall").is_none());
+        }
+        assert!(!qg.pending_update_install);
+        assert!(qg.pending_update_nonce.is_none());
+        assert!(!qg.queue_terminate_after_reply);
+
+        // 2. BeforeQuit returns updateResume alongside prompt and clears nonce once.
+        qg.pending_update_install = true;
+        qg.pending_update_nonce = Some("mac-upd-1".to_owned());
+        live::write_private_atomic_file(&commit_path, b"{\"schemaVersion\":1}").unwrap();
+        let bq = handle_before_quit(&mut backend, &mut qg);
+        assert_eq!(bq["value"]["allowQuit"], false);
+        assert_eq!(bq["value"]["updateResume"], json!({ "nonce": "mac-upd-1" }));
+        assert!(qg.pending_update_nonce.is_none());
+        let prompt_nonce = bq["value"]["prompt"]["nonce"].as_str().unwrap().to_owned();
+
+        // 3. Stay choice clears pending_update_install and removes pending-install-commit.json.
+        {
+            let mut ctx = DispatchCtx {
+                backend: &mut backend,
+                compose: &mut compose,
+                translate: &mut translate,
+                quit_guard: &mut qg,
+                pending_startup_receipt: &mut None,
+                spoke_pool: &pool,
+                output: &shared_out,
+                smoke: false,
+            };
+            let stay = json!({
+                "operation": "send",
+                "channel": "app:quitScheduledChoice",
+                "payload": { "nonce": prompt_nonce, "choice": "stay" }
+            });
+            let _ = try_dispatch_window(Window::Main, WindowKey::Main, &stay, Some(2), &mut ctx);
+        }
+        assert!(!qg.pending_update_install);
+        assert!(!commit_path.exists());
+
+        // 4. CancelPendingUpdate emits deliverEvents(host:updateResume), clears commit & flag.
+        qg.pending_update_install = true;
+        qg.pending_update_nonce = Some("mac-upd-2".to_owned());
+        live::write_private_atomic_file(&commit_path, b"{\"schemaVersion\":1}").unwrap();
+        let cancel_res = handle_cancel_pending_update(&backend, &mut qg, &shared_out);
+        assert_eq!(cancel_res["value"], true);
+        assert!(!qg.pending_update_install);
+        assert!(qg.pending_update_nonce.is_none());
+        assert!(!commit_path.exists());
+        let cancel_frame: Value = serde_json::from_str(rx.recv().unwrap().trim()).unwrap();
+        assert_eq!(cancel_frame["hostAction"], "deliverEvents");
+        assert_eq!(cancel_frame["windowTarget"], "main");
+        assert_eq!(
+            cancel_frame["events"],
+            json!([{ "channel": "host:updateResume", "payload": { "nonce": "mac-upd-2" } }])
+        );
+
+        // 5. QuitPromptTimeout emits deliverEvents(host:updateResume) if still unresumed.
+        qg.handshake = Some(QuitPromptHandshake::start("quit-t1".to_owned()).unwrap());
+        qg.pending_update_nonce = Some("mac-upd-3".to_owned());
+        let timeout_res = handle_quit_prompt_timeout(&mut qg, "quit-t1", &shared_out);
+        assert_eq!(timeout_res["value"], true);
+        assert!(qg.handshake.is_none());
+        assert!(qg.pending_update_nonce.is_none());
+        let timeout_frame: Value = serde_json::from_str(rx.recv().unwrap().trim()).unwrap();
+        assert_eq!(
+            timeout_frame["events"],
+            json!([{ "channel": "host:updateResume", "payload": { "nonce": "mac-upd-3" } }])
+        );
+
+        // 6. Ordinary serve_loop exit returns Ok(false) (never arms update helper on Cmd+Q).
+        let version_req = json!({
+            "requestId": 10,
+            "source": "main",
+            "request": { "operation": "invoke", "channel": "app:getVersion" }
+        });
+        let should_install = serve_loop(
+            &mut backend,
+            &mut compose,
+            &mut translate,
+            false,
+            None,
+            io::Cursor::new(format!("{version_req}\n").into_bytes()),
+            shared_out,
+        )
+        .unwrap();
+        assert!(!should_install);
     }
 }
