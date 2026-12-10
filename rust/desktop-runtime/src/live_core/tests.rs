@@ -6804,3 +6804,1289 @@ fn deferred_mail_indexes_failure_does_not_mark_schema_state() {
         "deferred_indexes_v1 must stay pending when ensure_deferred_mail_indexes fails"
     );
 }
+
+struct ActionLoopbackGuard {
+    _env_lock: std::sync::MutexGuard<'static, ()>,
+    prev_loopback: Option<String>,
+    prev_online: bool,
+}
+
+impl Drop for ActionLoopbackGuard {
+    fn drop(&mut self) {
+        morrow_mail_engine::transport::set_online(self.prev_online);
+        match self.prev_loopback.as_ref() {
+            Some(v) => std::env::set_var("MORROW_MAIL_TEST_LOOPBACK_JSON", v),
+            None => std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON"),
+        }
+    }
+}
+
+fn acquire_action_loopback_guard(imap_port: u16) -> ActionLoopbackGuard {
+    let env_lock = super::handlers::lock_test_env();
+    let prev_loopback = std::env::var("MORROW_MAIL_TEST_LOOPBACK_JSON").ok();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    morrow_mail_engine::transport::set_online(true);
+    std::env::set_var(
+        "MORROW_MAIL_TEST_LOOPBACK_JSON",
+        json!({ "imapPort": imap_port, "nowMs": 1_700_000_100_000_i64 }).to_string(),
+    );
+    ActionLoopbackGuard {
+        _env_lock: env_lock,
+        prev_loopback,
+        prev_online,
+    }
+}
+
+struct MockImapActionServer {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    commands: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    release_gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl MockImapActionServer {
+    fn hold_responses(&self) {
+        let (lock, _) = &*self.release_gate;
+        let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *released = false;
+    }
+
+    fn release_responses(&self) {
+        let (lock, cv) = &*self.release_gate;
+        let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *released = true;
+        cv.notify_all();
+    }
+}
+
+impl Drop for MockImapActionServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.release_responses();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_mock_imap_action_server(
+    store_delay: std::time::Duration,
+    fail_next_seen_store: bool,
+) -> (
+    MockImapActionServer,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::{
+        io::{BufRead as _, BufReader as StdBufReader, Write as _},
+        net::{Ipv4Addr, TcpListener},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc, Condvar, Mutex,
+        },
+        time::Duration,
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+    let commands_srv = Arc::clone(&commands);
+    let seen_started = Arc::new(AtomicUsize::new(0));
+    let seen_started_srv = Arc::clone(&seen_started);
+    let fail_once = Arc::new(AtomicBool::new(fail_next_seen_store));
+    let release_gate = Arc::new((Mutex::new(true), Condvar::new()));
+    let release_gate_srv = Arc::clone(&release_gate);
+
+    let wait_for_release = |gate: &Arc<(Mutex<bool>, Condvar)>, stop: &Arc<AtomicBool>| {
+        let (lock, cv) = &**gate;
+        let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while !*released && !stop.load(Ordering::SeqCst) {
+            released = cv
+                .wait_timeout(released, Duration::from_millis(25))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    };
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let handle = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut s, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] ready\r\n");
+            let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let tr = line.trim().to_owned();
+                let mut parts = tr.splitn(2, ' ');
+                let tag = parts.next().unwrap_or("A001");
+                let cmd = parts.next().unwrap_or("").to_owned();
+                let upper = cmd.to_ascii_uppercase();
+                if upper.starts_with("LOGIN") {
+                    let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                } else if upper.starts_with("SELECT") {
+                    let _ = s.write_all(
+                        format!("* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                            .as_bytes(),
+                    );
+                } else if upper.starts_with("LIST") {
+                    let _ = s.write_all(
+                        format!(
+                            "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+                             * LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"\r\n\
+                             * LIST (\\HasNoChildren \\Trash) \"/\" \"Trash\"\r\n\
+                             {tag} OK LIST\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                } else if upper.starts_with("UID STORE") {
+                    if upper.contains("+FLAGS.SILENT (\\SEEN)") {
+                        seen_started_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    wait_for_release(&release_gate_srv, &stop_srv);
+                    if !store_delay.is_zero() {
+                        std::thread::sleep(store_delay);
+                    }
+                    commands_srv.lock().unwrap().push(cmd);
+                    if upper.contains("+FLAGS.SILENT (\\SEEN)") && fail_once.swap(false, Ordering::SeqCst) {
+                        let _ = s.write_all(format!("{tag} NO simulated stale failure\r\n").as_bytes());
+                    } else {
+                        let _ = s.write_all(format!("{tag} OK UID STORE\r\n").as_bytes());
+                    }
+                } else if upper.starts_with("UID MOVE") {
+                    wait_for_release(&release_gate_srv, &stop_srv);
+                    if !store_delay.is_zero() {
+                        std::thread::sleep(store_delay);
+                    }
+                    commands_srv.lock().unwrap().push(cmd);
+                    let _ = s.write_all(
+                        format!("* OK [COPYUID 1 103 201]\r\n{tag} OK UID MOVE\r\n").as_bytes(),
+                    );
+                } else if upper == "LOGOUT" {
+                    let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                    break;
+                } else {
+                    let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                }
+            }
+        }
+    });
+
+    (
+        MockImapActionServer {
+            port,
+            stop,
+            handle: Some(handle),
+            commands,
+            release_gate,
+        },
+        seen_started,
+    )
+}
+
+fn subscribe_action_events(core: &LiveCore<TestEffects>) {
+    for ch in [
+        "mail:actionsSettled",
+        "mail:accountsUpdated",
+        "mail:emailsUpdated",
+        "host:updatePrepareForInstall",
+    ] {
+        let sub = core.reply(
+            Window::Main,
+            &json!({ "operation": "subscribe", "channel": ch }),
+        );
+        assert!(sub["value"]["subscriptionId"].is_u64(), "{ch}: {sub}");
+    }
+}
+
+fn seed_live_action_imap_db(dir: &Path, effects: &mut TestEffects, acct_id: &str) {
+    super::mail_schema::ensure_live_mail_db(effects, dir).unwrap();
+    effects.write_secret(acct_id, "pw-action").unwrap();
+    let db = Connection::open(dir.join(MAIL_DB)).unwrap();
+    db.execute_batch(&format!(
+        "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, created_at, display_name, auth_kind, mail_transport, gmail_generation)
+         VALUES ('{acct_id}', 'user@example.test', 'user@example.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', 1700000000, 'Action Test', 'password', 'imap', 1);
+         INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, unread, total)
+         VALUES
+           ('{acct_id}', 'INBOX', 'Inbox', 'inbox', '', 1, 2, 3),
+           ('{acct_id}', 'Archive', 'Archive', 'archive', '', 1, 0, 0),
+           ('{acct_id}', 'Trash', 'Trash', 'trash', '', 1, 0, 0);
+         INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, unread, starred, is_draft)
+         VALUES
+           ('m-warm', '{acct_id}', 'INBOX', 0, 1, 'thr-warm', 'Warmup', '2026-12-09T00:00:00Z', 90, 1, 0, 0),
+           ('m-sync', '{acct_id}', 'INBOX', 101, 1, 'thr-sync', 'Sync', '2026-12-09T00:00:00Z', 100, 1, 0, 0),
+           ('m-async', '{acct_id}', 'INBOX', 102, 1, 'thr-async', 'Async', '2026-12-09T00:00:00Z', 101, 1, 0, 0),
+           ('m-arch', '{acct_id}', 'INBOX', 103, 1, 'thr-arch', 'Archive Me', '2026-12-09T00:00:00Z', 102, 0, 0, 0);"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn mailbox_state_channels_bypass_slow_spoke_pool() {
+    use super::async_ipc::{is_slow_spoke_channel, ActiveSpokeGuard, SpokePool};
+
+    let reader_fast_actions = [
+        "mail:markRead",
+        "mail:markReadBatch",
+        "mail:toggleStar",
+        "mail:archive",
+        "mail:delete",
+        "mail:moveToFolder",
+        "mail:snoozeThread",
+        "mail:unsnoozeThread",
+    ];
+    for ch in reader_fast_actions {
+        assert!(
+            !is_slow_spoke_channel(Window::Reader, &json!({ "channel": ch })),
+            "Reader action {ch} must bypass slow SpokePool"
+        );
+    }
+
+    let main_fast_actions = [
+        "mail:markRead",
+        "mail:markReadBatch",
+        "mail:toggleStar",
+        "mail:toggleStarBatch",
+        "mail:archive",
+        "mail:archiveBatch",
+        "mail:threadArchive",
+        "mail:delete",
+        "mail:deleteBatch",
+        "mail:threadTrash",
+        "mail:moveToFolder",
+        "mail:undoRemoval",
+        "mail:snoozeThread",
+        "mail:unsnoozeThread",
+    ];
+    for ch in main_fast_actions {
+        assert!(
+            !is_slow_spoke_channel(Window::Main, &json!({ "channel": ch })),
+            "Main action {ch} must bypass slow SpokePool"
+        );
+    }
+
+    // Even when SpokePool is completely saturated, mail:markRead stays off the slow pool.
+    let pool = SpokePool::new(1);
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let blocked_gate = std::sync::Arc::clone(&gate);
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active_clone = std::sync::Arc::clone(&active);
+    let _ = pool.spawn(move || {
+        let _guard = ActiveSpokeGuard::enter(&active_clone);
+        let _wait = blocked_gate.lock().unwrap();
+    });
+    assert!(!is_slow_spoke_channel(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-1", "isRead": true } })
+    ));
+    drop(held);
+    drop(pool);
+}
+
+#[test]
+fn local_first_slow_remote_mark_read_returns_before_remote_and_settles_in_background() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let store_delay = Duration::from_millis(800);
+    let (server, seen_started) = spawn_mock_imap_action_server(store_delay, false);
+    let _env_guard = acquire_action_loopback_guard(server.port);
+
+    // 1. Baseline synchronous behavior (live_sqlite == false) blocks on the 800ms remote IMAP call.
+    let dir_sync = temp_profile();
+    let mut effects_sync = TestEffects::default();
+    seed_live_action_imap_db(dir_sync.path(), &mut effects_sync, "im-slow");
+    let core_sync = LiveCore::new(dir_sync.path().to_path_buf(), effects_sync).unwrap();
+    let t_sync = Instant::now();
+    let sync_reply = core_sync.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:markRead",
+            "payload": { "emailId": "m-sync", "isRead": true }
+        }),
+    );
+    let sync_elapsed = t_sync.elapsed();
+    assert_eq!(sync_reply["value"]["success"], true, "{sync_reply}");
+    assert!(
+        sync_elapsed >= Duration::from_millis(750),
+        "expected synchronous baseline >= 750ms, got {:?}",
+        sync_elapsed
+    );
+    assert!(
+        sync_reply["value"]["data"]["pending"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "synchronous path should settle inline: {sync_reply}"
+    );
+    drop(core_sync);
+    server.commands.lock().unwrap().clear();
+    seen_started.store(0, Ordering::SeqCst);
+
+    // 2. Real live_sqlite == true returns before the held remote server is released.
+    let dir_live = temp_profile();
+    let mut effects_live = TestEffects::default();
+    seed_live_action_imap_db(dir_live.path(), &mut effects_live, "im-slow");
+    let core_live =
+        LiveCore::new_with_settlement(dir_live.path().to_path_buf(), effects_live, true).unwrap();
+    subscribe_action_events(&core_live);
+
+    // Warm up SQLite mail_actions DDL via uid=0 local action (never hits network).
+    let warmup = core_live.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:markRead",
+            "payload": { "emailId": "m-warm", "isRead": true }
+        }),
+    );
+    assert_eq!(warmup["value"]["success"], true, "{warmup}");
+    let _ = core_live.drain_all_events();
+
+    server.hold_responses();
+
+    let t_async = Instant::now();
+    let async_reply = core_live.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:markRead",
+            "payload": { "emailId": "m-async", "isRead": true }
+        }),
+    );
+    let async_elapsed = t_async.elapsed();
+    eprintln!(
+        "[latency-proof] sync_before_ms={} async_after_ms={}",
+        sync_elapsed.as_millis(),
+        async_elapsed.as_millis()
+    );
+    assert_eq!(async_reply["value"]["success"], true, "{async_reply}");
+    assert!(
+        async_elapsed < store_delay && async_elapsed < sync_elapsed,
+        "live local-first mail:markRead took {:?} (expected < {:?} and < sync {:?})",
+        async_elapsed,
+        store_delay,
+        sync_elapsed
+    );
+    let pending = async_reply["value"]["data"]["pending"]
+        .as_array()
+        .expect("pending array");
+    assert_eq!(pending.len(), 1, "{async_reply}");
+    let action_id = pending[0]["actionId"].as_str().unwrap().to_owned();
+    assert!(
+        async_reply["value"]["data"]["outcomes"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "live local-first IPC must not wait for remote outcomes: {async_reply}"
+    );
+
+    // Local SQLite reflects optimistic state immediately before remote UID STORE completes.
+    {
+        let db = Connection::open(dir_live.path().join(MAIL_DB)).unwrap();
+        let unread: i64 = db
+            .query_row(
+                "SELECT unread FROM messages WHERE id = 'm-async'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread, 0);
+    }
+
+    // Archive IPC also stays local-first without waiting for remote UID STORE / UID MOVE.
+    let t_arch = Instant::now();
+    let arch_reply = core_live.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:archive",
+            "payload": { "emailId": "m-arch" }
+        }),
+    );
+    let arch_elapsed = t_arch.elapsed();
+    assert_eq!(arch_reply["value"]["success"], true, "{arch_reply}");
+    assert!(
+        arch_elapsed < store_delay && arch_elapsed < sync_elapsed,
+        "live local-first mail:archive took {:?} (expected < {:?} and < sync {:?})",
+        arch_elapsed,
+        store_delay,
+        sync_elapsed
+    );
+
+    let arch_action_id = arch_reply["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Confirm background worker reached UID STORE while the release gate is still held,
+    // structurally proving both IPC calls returned before the remote server was allowed to reply.
+    let wait_srv = Instant::now() + Duration::from_secs(3);
+    while seen_started.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < wait_srv, "background worker never started UID STORE");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        server.commands.lock().unwrap().is_empty(),
+        "remote commands must still be blocked on release gate after both IPC replies returned"
+    );
+    server.release_responses();
+
+    // Wait for background worker ("morrow-mail-actions") to push both actions and emit events.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_actions_settled = false;
+    let mut saw_accounts_updated = false;
+    let mut saw_emails_updated = false;
+    let record_ev = |ev: &Value, settled: &mut bool, accts: &mut bool, emails: &mut bool| {
+        match ev.get("channel").and_then(Value::as_str) {
+            Some("mail:actionsSettled") => *settled = true,
+            Some("mail:accountsUpdated") => *accts = true,
+            Some("mail:emailsUpdated") => *emails = true,
+            _ => {}
+        }
+    };
+    if let Some(evs) = arch_reply.get("events").and_then(Value::as_array) {
+        for ev in evs {
+            record_ev(
+                ev,
+                &mut saw_actions_settled,
+                &mut saw_accounts_updated,
+                &mut saw_emails_updated,
+            );
+        }
+    }
+    loop {
+        for (_, evs) in core_live.drain_all_events() {
+            for ev in evs {
+                record_ev(
+                    &ev,
+                    &mut saw_actions_settled,
+                    &mut saw_accounts_updated,
+                    &mut saw_emails_updated,
+                );
+            }
+        }
+        let db = Connection::open(dir_live.path().join(MAIL_DB)).unwrap();
+        let remaining_unclosed: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE phase != 'closed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if remaining_unclosed == 0
+            && saw_actions_settled
+            && saw_accounts_updated
+            && saw_emails_updated
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for background settlement (remaining={remaining_unclosed}, settled={saw_actions_settled}, accts={saw_accounts_updated}, emails={saw_emails_updated})"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    {
+        let db = Connection::open(dir_live.path().join(MAIL_DB)).unwrap();
+        for id in [&action_id, &arch_action_id] {
+            let (phase, receipt, err): (String, Option<String>, Option<String>) = db
+                .query_row(
+                    "SELECT phase, receipt, error FROM mail_actions WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(phase, "closed", "action {id}: receipt={receipt:?}, err={err:?}");
+            assert_eq!(
+                receipt.as_deref(),
+                Some("completed"),
+                "action {id}: err={err:?}"
+            );
+        }
+    }
+
+    let cmds = server.commands.lock().unwrap().clone();
+    assert!(
+        cmds.iter()
+            .any(|c| c.contains("UID STORE 102 +FLAGS.SILENT (\\Seen)")),
+        "expected background UID STORE for m-async, got {cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| c.contains("UID MOVE 103")),
+        "expected background UID MOVE for m-arch, got {cmds:?}"
+    );
+
+    drop(core_live);
+}
+
+#[test]
+fn local_first_rapid_toggle_convergence_offline_flush_and_quiescence_gate() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    // Mock server holds UID STORE via release gate + sleeps 700ms and intentionally fails the first
+    // +FLAGS (\Seen) with NO so we prove gen=2 unread does not roll back when gen=1 is superseded.
+    let store_delay = Duration::from_millis(700);
+    let (server, seen_started) = spawn_mock_imap_action_server(store_delay, true);
+    let _env_guard = acquire_action_loopback_guard(server.port);
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-conv");
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    subscribe_action_events(&core);
+
+    // Warm up mail_actions schema locally.
+    let warmup = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-warm", "isRead": true } }),
+    );
+    assert_eq!(warmup["value"]["success"], true, "{warmup}");
+    let _ = core.drain_all_events();
+
+    // Part A: Rapid read -> unread toggle while gen=1 is deterministically held mid-flight.
+    server.hold_responses();
+
+    let t1 = Instant::now();
+    let r1 = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-async", "isRead": true } }),
+    );
+    let r1_elapsed = t1.elapsed();
+    assert!(
+        r1_elapsed < store_delay,
+        "r1 mail:markRead took {:?} (expected < {:?})",
+        r1_elapsed,
+        store_delay
+    );
+    let act1_id = r1["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Wait until background worker has sent UID STORE +FLAGS (\Seen) and is blocked on release gate.
+    let wait_srv = Instant::now() + Duration::from_secs(3);
+    while seen_started.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < wait_srv, "background worker never started UID STORE");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let t2 = Instant::now();
+    let r2 = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-async", "isRead": false } }),
+    );
+    let r2_elapsed = t2.elapsed();
+    assert!(
+        r2_elapsed < store_delay,
+        "r2 mail:markRead took {:?} (expected < {:?})",
+        r2_elapsed,
+        store_delay
+    );
+    assert!(
+        server.commands.lock().unwrap().is_empty(),
+        "both rapid toggles must return before mock server release gate opens"
+    );
+    server.release_responses();
+
+    let act2_id = r2["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let wait_conv = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let remaining: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE id IN (?1, ?2) AND phase != 'closed'",
+                [&act1_id, &act2_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if remaining == 0 {
+            break;
+        }
+        assert!(Instant::now() < wait_conv, "rapid toggles did not converge");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = core.drain_all_events();
+
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let (p1, s1): (String, Option<String>) = db
+            .query_row(
+                "SELECT phase, receipt FROM mail_actions WHERE id = ?1",
+                [&act1_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let (p2, s2): (String, Option<String>) = db
+            .query_row(
+                "SELECT phase, receipt FROM mail_actions WHERE id = ?1",
+                [&act2_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let final_unread: i64 = db
+            .query_row(
+                "SELECT unread FROM messages WHERE id = 'm-async'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((p1.as_str(), s1.as_deref()), ("closed", Some("superseded")));
+        assert_eq!((p2.as_str(), s2.as_deref()), ("closed", Some("completed")));
+        assert_eq!(final_unread, 1, "superseded gen=1 failure must not revert gen=2");
+    }
+    let cmds = server.commands.lock().unwrap().clone();
+    assert!(
+        cmds.last()
+            .is_some_and(|c| c.contains("UID STORE 102 -FLAGS.SILENT (\\Seen)")),
+        "last IMAP STORE command must be -FLAGS (\\Seen), got {cmds:?}"
+    );
+    server.commands.lock().unwrap().clear();
+
+    // Part B: Offline defer + mail:setOnline(true) automatic wake & push.
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": false } }),
+    );
+    let off_star = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:toggleStar", "payload": { "emailId": "m-async", "isStarred": true } }),
+    );
+    assert_eq!(off_star["value"]["success"], true, "{off_star}");
+    let star_id = off_star["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        server.commands.lock().unwrap().is_empty(),
+        "offline mode must defer remote action"
+    );
+    let offline_events = core.drain_all_events();
+    assert!(
+        !offline_events.iter().any(|(_, evs)| {
+            evs.iter().any(|ev| {
+                ev.get("channel").and_then(Value::as_str) == Some("mail:emailsUpdated")
+            })
+        }),
+        "deferred offline action must not emit mail:emailsUpdated: {offline_events:?}"
+    );
+
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+    );
+    let wait_online = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let phase: String = db
+            .query_row(
+                "SELECT phase FROM mail_actions WHERE id = ?1",
+                [&star_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if phase == "closed" {
+            break;
+        }
+        assert!(Instant::now() < wait_online, "setOnline(true) did not wake action settlement");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = core.drain_all_events();
+    server.commands.lock().unwrap().clear();
+
+    // Part C: Quiescence updater gate blocks settlement until gate reopens.
+    let install_reply = core.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
+    let prep_nonce = install_reply
+        .pointer("/updatePrepareForInstall/nonce")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            install_reply
+                .get("events")
+                .and_then(Value::as_array)
+                .and_then(|evs| {
+                    evs.iter().find(|ev| {
+                        ev.get("channel").and_then(Value::as_str)
+                            == Some("host:updatePrepareForInstall")
+                    })
+                })
+                .and_then(|ev| ev.pointer("/payload/nonce").and_then(Value::as_str))
+                .map(ToOwned::to_owned)
+        })
+        .expect("host:updatePrepareForInstall nonce");
+
+    let gated_star = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:toggleStar", "payload": { "emailId": "m-async", "isStarred": false } }),
+    );
+    assert_eq!(gated_star["value"]["success"], true, "{gated_star}");
+    let gated_id = gated_star["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        server.commands.lock().unwrap().is_empty(),
+        "quiescence gate must prevent remote action settlement while closed"
+    );
+
+    // Cancel update prep with the issued nonce to reopen gate_closed and verify immediate resume.
+    let prepared_reply = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:updatePrepared", "payload": { "nonce": prep_nonce, "ok": false } }),
+    );
+    assert!(
+        prepared_reply.get("error").is_none(),
+        "host:updatePrepared failed: {prepared_reply}"
+    );
+    let wait_resume = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let phase: String = db
+            .query_row(
+                "SELECT phase FROM mail_actions WHERE id = ?1",
+                [&gated_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if phase == "closed" {
+            break;
+        }
+        assert!(Instant::now() < wait_resume, "gate reopen did not resume action settlement");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        server
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("UID STORE 102 -FLAGS.SILENT (\\Flagged)")),
+        "expected unstar command after gate reopen"
+    );
+
+    drop(core);
+}
+
+#[test]
+fn local_first_needs_auth_stops_retry_and_settles_on_reconnect() {
+    use std::{
+        io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _},
+        net::{Ipv4Addr, TcpListener},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+        time::{Duration, Instant},
+    };
+
+    struct LoopbackStop {
+        stop: Arc<AtomicBool>,
+        handles: Vec<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for LoopbackStop {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            for h in self.handles.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+
+    let _env_lock = super::handlers::lock_test_env();
+    let prev_loopback = std::env::var("MORROW_MAIL_TEST_LOOPBACK_JSON").ok();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    struct EnvRestore(Option<String>, bool);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.0.as_ref() {
+                Some(v) => std::env::set_var("MORROW_MAIL_TEST_LOOPBACK_JSON", v),
+                None => std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON"),
+            }
+            morrow_mail_engine::transport::set_online(self.1);
+        }
+    }
+    let _env_restore = EnvRestore(prev_loopback, prev_online);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let allow_auth = Arc::new(AtomicBool::new(false));
+    let auth_attempts = Arc::new(AtomicUsize::new(0));
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let imap_commands = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    // Static JWT payloads with aud="https://outlook.office.com" and aud="https://graph.microsoft.com".
+    let ms_outlook_jwt =
+        "eyJhbGciOiJub25lIn0.eyJhdWQiOiJodHRwczovL291dGxvb2sub2ZmaWNlLmNvbSJ9.sig".to_owned();
+    let ms_graph_jwt =
+        "eyJhbGciOiJub25lIn0.eyJhdWQiOiJodHRwczovL2dyYXBoLm1pY3Jvc29mdC5jb20ifQ.sig".to_owned();
+
+    let tok_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let tok_port = tok_listener.local_addr().unwrap().port();
+    tok_listener.set_nonblocking(true).unwrap();
+
+    let api_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    api_listener.set_nonblocking(true).unwrap();
+
+    let im_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let im_port = im_listener.local_addr().unwrap().port();
+    im_listener.set_nonblocking(true).unwrap();
+
+    let tok_handle = {
+        let stop_srv = Arc::clone(&stop);
+        let allow_srv = Arc::clone(&allow_auth);
+        let refresh_srv = Arc::clone(&refresh_hits);
+        let outlook_jwt = ms_outlook_jwt.clone();
+        let graph_jwt = ms_graph_jwt.clone();
+        std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = tok_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(rest) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut buf = vec![0u8; len];
+                if len > 0 {
+                    let _ = reader.read_exact(&mut buf);
+                }
+                let form = String::from_utf8_lossy(&buf);
+                let (status, body) = if form.contains("grant_type=refresh_token") {
+                    refresh_srv.fetch_add(1, Ordering::SeqCst);
+                    if allow_srv.load(Ordering::SeqCst) {
+                        (
+                            "200 OK",
+                            json!({
+                                "access_token": outlook_jwt,
+                                "refresh_token": "ms-rt-refreshed",
+                                "expires_in": 3600,
+                                "scope": "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("400 Bad Request", r#"{"error":"invalid_grant"}"#.to_owned())
+                    }
+                } else if form.contains("code=ms-bundle") {
+                    (
+                        "200 OK",
+                        json!({
+                            "access_token": graph_jwt,
+                            "refresh_token": "ms-rt-bundle",
+                            "expires_in": 3600,
+                            "scope": "offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite MailboxSettings.ReadWrite Mail.Read"
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        json!({
+                            "access_token": outlook_jwt,
+                            "refresh_token": "ms-rt-fresh",
+                            "expires_in": 3600,
+                            "scope": "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
+                        })
+                        .to_string(),
+                    )
+                };
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        })
+    };
+
+    let api_handle = {
+        let stop_srv = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = api_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let resp = r#"{"mail":"bob@outlook.com","displayName":"Bob"}"#;
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        })
+    };
+
+    let im_handle = {
+        let stop_srv = Arc::clone(&stop);
+        let allow_srv = Arc::clone(&allow_auth);
+        let auth_srv = Arc::clone(&auth_attempts);
+        let cmds_srv = Arc::clone(&imap_commands);
+        std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = im_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS AUTH=XOAUTH2] ready\r\n");
+                let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let tr = line.trim().to_owned();
+                    let mut parts = tr.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("A001");
+                    let cmd = parts.next().unwrap_or("").to_owned();
+                    let upper = cmd.to_ascii_uppercase();
+                    if upper.starts_with("AUTHENTICATE XOAUTH2") {
+                        auth_srv.fetch_add(1, Ordering::SeqCst);
+                        if allow_srv.load(Ordering::SeqCst) {
+                            let _ = s.write_all(format!("{tag} OK AUTHENTICATE\r\n").as_bytes());
+                        } else {
+                            let _ = s.write_all(
+                                format!("{tag} NO [AUTHENTICATIONFAILED] token revoked\r\n")
+                                    .as_bytes(),
+                            );
+                        }
+                    } else if upper.starts_with("SELECT") {
+                        let _ = s.write_all(
+                            format!("* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.starts_with("LIST") {
+                        let _ = s.write_all(
+                            format!(
+                                "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+                                 {tag} OK LIST\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID STORE") {
+                        cmds_srv.lock().unwrap().push(cmd);
+                        let _ = s.write_all(format!("{tag} OK UID STORE\r\n").as_bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        })
+    };
+
+    let _srv_guard = LoopbackStop {
+        stop: Arc::clone(&stop),
+        handles: vec![tok_handle, api_handle, im_handle],
+    };
+
+    morrow_mail_engine::transport::set_online(true);
+    std::env::set_var(
+        "MORROW_MAIL_TEST_LOOPBACK_JSON",
+        json!({
+            "imapPort": im_port,
+            "microsoftTokenPort": tok_port,
+            "graphPort": api_port,
+            "authCode": "ms-code",
+            "secondAuthCode": "ms-bundle",
+            "nowMs": 1_700_000_100_000_i64
+        })
+        .to_string(),
+    );
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    effects
+        .write_secret(
+            "oa-auth",
+            &json!({
+                "provider": "microsoft",
+                "purpose": "imap",
+                "accessToken": "stale-tok",
+                "refreshToken": "stale-rt",
+                "grantedScopes": "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
+                "expiresAtMs": 9_999_999_999_999_i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, created_at, display_name, auth_kind, mail_transport, gmail_generation)
+             VALUES ('oa-auth', 'bob@outlook.com', 'bob@outlook.com', 'outlook', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 1700000000, 'Bob', 'oauth2', 'imap', 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, unread, total)
+             VALUES ('oa-auth', 'INBOX', 'Inbox', 'inbox', '', 1, 1, 1);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, unread, starred, is_draft)
+             VALUES ('m-oa', 'oa-auth', 'INBOX', 201, 1, 'thr-oa', 'Auth Test', '2026-12-09T00:00:00Z', 100, 1, 0, 0);",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    subscribe_action_events(&core);
+
+    let r1 = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-oa", "isRead": true } }),
+    );
+    assert_eq!(r1["value"]["success"], true, "{r1}");
+    let act1_id = r1["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Wait for first background pass to hit needs_auth and mark both DB auth_error and bg_accounts.needs_auth.
+    let wait_auth = Instant::now() + Duration::from_secs(4);
+    loop {
+        let marked = core.with_state(|s| {
+            s.bg_accounts
+                .get("oa-auth")
+                .is_some_and(|bg| bg.needs_auth)
+        });
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let auth_err: Option<String> = db
+            .query_row(
+                "SELECT auth_error FROM accounts WHERE id = 'oa-auth'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if marked && auth_err.as_deref().is_some_and(|s| !s.is_empty()) {
+            break;
+        }
+        assert!(Instant::now() < wait_auth, "needs_auth state was not persisted");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let auth_before_wake = auth_attempts.load(Ordering::SeqCst);
+    let refresh_before_wake = refresh_hits.load(Ordering::SeqCst);
+    assert_eq!(auth_before_wake, 1);
+    assert_eq!(refresh_before_wake, 1);
+
+    // Direct settlement pass must return (false, false) so background_action_settlement_loop sleeps on cv.wait
+    // rather than looping every 60s.
+    assert_eq!(
+        super::handlers::settle_pending_actions_pass(&core),
+        (false, false),
+        "needs_auth account must not mark any_deferred for transient backoff loop"
+    );
+
+    // Queue another action (which calls notify_action_wake); needs_auth account must be skipped without hitting server.
+    let r2 = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:toggleStar", "payload": { "emailId": "m-oa", "isStarred": true } }),
+    );
+    assert_eq!(r2["value"]["success"], true, "{r2}");
+    let act2_id = r2["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        auth_attempts.load(Ordering::SeqCst),
+        auth_before_wake,
+        "needs_auth account must not retry IMAP auth on wakeup"
+    );
+    assert_eq!(
+        refresh_hits.load(Ordering::SeqCst),
+        refresh_before_wake,
+        "needs_auth account must not retry OAuth token refresh on wakeup"
+    );
+
+    // Reconnect account via mail:addAccount -> clears auth_error & bg.needs_auth and wakes action settlement.
+    allow_auth.store(true, Ordering::SeqCst);
+    let reconnect = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:addAccount",
+            "payload": { "provider": "microsoft", "expectedAccountId": "oa-auth" }
+        }),
+    );
+    assert_eq!(reconnect["value"]["success"], true, "{reconnect}");
+
+    let wait_settle = Instant::now() + Duration::from_secs(5);
+    loop {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let remaining: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE id IN (?1, ?2) AND phase != 'closed'",
+                [&act1_id, &act2_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if remaining == 0 {
+            break;
+        }
+        assert!(Instant::now() < wait_settle, "reconnected account did not auto-settle pending actions");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    for id in [&act1_id, &act2_id] {
+        let (phase, receipt): (String, Option<String>) = db
+            .query_row(
+                "SELECT phase, receipt FROM mail_actions WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((phase.as_str(), receipt.as_deref()), ("closed", Some("completed")));
+    }
+    assert!(
+        !core.with_state(|s| s.bg_accounts["oa-auth"].needs_auth),
+        "reconnect must clear bg.needs_auth"
+    );
+    let cmds = imap_commands.lock().unwrap().clone();
+    assert!(
+        cmds.iter().any(|c| c.contains("UID STORE 201 +FLAGS.SILENT (\\Seen)"))
+            && cmds.iter().any(|c| c.contains("UID STORE 201 +FLAGS.SILENT (\\Flagged)")),
+        "expected both pending actions settled after reconnect, got {cmds:?}"
+    );
+
+    drop(core);
+}
+
+#[test]
+fn list_pending_action_accounts_returns_err_on_sqlite_busy_and_recovers() {
+    let _env_guard = super::handlers::lock_test_env();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    morrow_mail_engine::transport::set_online(true);
+    struct OnlineRestore(bool);
+    impl Drop for OnlineRestore {
+        fn drop(&mut self) {
+            morrow_mail_engine::transport::set_online(self.0);
+        }
+    }
+    let _online_restore = OnlineRestore(prev_online);
+
+    // 1. Missing mail.sqlite -> Ok(empty), pass returns (false, false) so worker sleeps cleanly.
+    let empty_dir = temp_profile();
+    let core_empty =
+        LiveCore::new_with_settlement(empty_dir.path().to_path_buf(), TestEffects::default(), true)
+            .unwrap();
+    assert_eq!(
+        super::handlers::list_pending_action_accounts(&core_empty),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        super::handlers::settle_pending_actions_pass(&core_empty),
+        (false, false)
+    );
+    drop(core_empty);
+
+    // 2. Existing mail.sqlite with no pending actions -> Ok(empty), pass returns (false, false).
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "im-busy");
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    assert_eq!(
+        super::handlers::list_pending_action_accounts(&core),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        super::handlers::settle_pending_actions_pass(&core),
+        (false, false)
+    );
+
+    // Enqueue one pending action while offline so it remains 'accepted'.
+    morrow_mail_engine::transport::set_online(false);
+    let reply = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "m-async", "isRead": true } }),
+    );
+    assert_eq!(reply["value"]["success"], true, "{reply}");
+    morrow_mail_engine::transport::set_online(true);
+
+    // 3a. Non-empty sidecar makes with_optional_mail_db return None while mail.sqlite exists -> Err(()) -> (true, false).
+    let journal_path = dir.path().join("mail.sqlite.journal");
+    std::fs::write(&journal_path, b"pending-journal").unwrap();
+    core.close_cached_db();
+    assert_eq!(super::handlers::list_pending_action_accounts(&core), Err(()));
+    assert_eq!(
+        super::handlers::settle_pending_actions_pass(&core),
+        (true, false),
+        "DB open failure when mail.sqlite exists must trigger retry backoff rather than permanent sleep"
+    );
+    std::fs::remove_file(&journal_path).unwrap();
+    assert_eq!(
+        super::handlers::list_pending_action_accounts(&core),
+        Ok(vec!["im-busy".to_owned()])
+    );
+
+    // 3b. SQLITE_BUSY during query on existing mail.sqlite -> Err(()) -> recovers when lock releases.
+    let ro_conn = Connection::open_with_flags(
+        dir.path().join(MAIL_DB),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    ro_conn
+        .busy_timeout(std::time::Duration::from_millis(15))
+        .unwrap();
+    let writer = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    writer
+        .execute_batch("BEGIN EXCLUSIVE; UPDATE accounts SET display_name = 'Locked' WHERE id = 'im-busy';")
+        .unwrap();
+    assert_eq!(
+        super::handlers::list_pending_action_accounts_with_conn(&ro_conn),
+        Err(()),
+        "SQLITE_BUSY on query must return Err(())"
+    );
+    writer.execute_batch("ROLLBACK;").unwrap();
+    drop(writer);
+    assert_eq!(
+        super::handlers::list_pending_action_accounts_with_conn(&ro_conn),
+        Ok(vec!["im-busy".to_owned()])
+    );
+
+    drop(ro_conn);
+    drop(core);
+}

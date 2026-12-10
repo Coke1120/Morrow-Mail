@@ -785,6 +785,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             let online = morrow_mail_engine::transport::is_online();
             if online {
                 core.notify_bg_sync_wake();
+                core.notify_action_wake();
             }
             core.notify_idle_wake();
             let body_snap = build_body_progress_snapshot(core);
@@ -967,10 +968,16 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
         }
         "host:updatePrepared" => {
             core.close_cached_db();
-            core.with_state(|state| {
+            let reply = core.with_state(|state| {
                 state.live_reads += 1;
                 state.updater.prepared(payload)
-            })
+            });
+            if core.with_state(|state| !state.updater.gate_closed()) {
+                core.notify_scheduled_wake();
+                core.notify_action_wake();
+                core.notify_bg_sync_wake();
+            }
+            reply
         }
         "host:updateStartupReady" => {
             core.with_state(|state| {
@@ -1028,6 +1035,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                     let _ = session.broadcast("mail:bodySyncStatus", body_snap);
                 });
                 core.notify_event_wake();
+                core.notify_action_wake();
                 core.notify_bg_sync_wake();
                 core.notify_idle_wake();
             }
@@ -1328,14 +1336,19 @@ fn execute_sync_scope<E: PlatformEffects>(
                     .filter(|&ts| ts > 0)
                     .or(prev_success)
                     .or_else(|| morrow_mail_engine::transport::is_online().then_some(now));
-                core.with_state(|state| {
+                let was_needs_auth = core.with_state(|state| {
                     let bg = state.bg_accounts.entry(account_id.to_owned()).or_default();
+                    let prev = bg.needs_auth;
                     bg.healthy = true;
                     bg.needs_auth = false;
                     bg.consecutive_failures = 0;
                     bg.backoff_until_ms = 0;
                     bg.paused_until_ms = 0;
+                    prev
                 });
+                if was_needs_auth {
+                    core.notify_action_wake();
+                }
                 json!({
                     "accountId": account_id,
                     "accountLabel": account_label,
@@ -1940,6 +1953,14 @@ fn dispatch_spoke<E: PlatformEffects>(
         ) && reply_val["value"]["success"] == true
         {
             core.notify_scheduled_wake();
+        }
+        if core.live_sqlite
+            && reply_val["value"]["success"] == true
+            && reply_val["value"]["data"]["pending"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty())
+        {
+            core.notify_action_wake();
         }
     }
     reply
@@ -2677,10 +2698,17 @@ fn to_remote_mail_action(
     }
 }
 
+struct SettlePendingActionsResult {
+    retry_deferred_ids: Vec<String>,
+    all_deferred_ids: Vec<String>,
+    settled_outcomes: Vec<Value>,
+    settled_op_ids: Vec<Value>,
+}
+
 fn settle_pending_action_ids<E: PlatformEffects>(
     host: &mut CoreSpokeHost<'_, E>,
     action_ids: &[String],
-) -> (Vec<String>, Vec<Value>, Vec<Value>) {
+) -> SettlePendingActionsResult {
     use morrow_mail_engine::actions::{after_publish, before_publish, Receipt};
     use morrow_mail_engine::transport::{publish_remote_mail_actions, RemoteActionOutcome};
     use morrow_mailbox_state::actions::{
@@ -2689,12 +2717,18 @@ fn settle_pending_action_ids<E: PlatformEffects>(
     };
 
     let profile_dir = host.core.directory.clone();
-    let mut deferred_ids = Vec::new();
+    let mut retry_deferred_ids = Vec::new();
+    let mut all_deferred_ids = Vec::new();
     let mut settled_outcomes = Vec::new();
     let mut settled_op_ids = Vec::new();
 
     if before_publish(false, false, false).is_some() {
-        return (action_ids.to_vec(), settled_outcomes, settled_op_ids);
+        return SettlePendingActionsResult {
+            retry_deferred_ids: action_ids.to_vec(),
+            all_deferred_ids: action_ids.to_vec(),
+            settled_outcomes,
+            settled_op_ids,
+        };
     }
 
     let mut claimed_by_account: Vec<(String, Vec<PendingMailAction>)> = Vec::new();
@@ -2722,7 +2756,8 @@ fn settle_pending_action_ids<E: PlatformEffects>(
             }
             Ok(ClaimActionOutcome::NotFound | ClaimActionOutcome::NotAccepted) => {}
             Err(_) => {
-                deferred_ids.push(action_id.clone());
+                retry_deferred_ids.push(action_id.clone());
+                all_deferred_ids.push(action_id.clone());
             }
         }
     }
@@ -2736,13 +2771,22 @@ fn settle_pending_action_ids<E: PlatformEffects>(
         for act in acts {
             let Some(out) = published_by_id.remove(&act.action_id) else {
                 let _ = release_claimed_action(&profile_dir, &act.action_id);
-                deferred_ids.push(act.action_id);
+                retry_deferred_ids.push(act.action_id.clone());
+                all_deferred_ids.push(act.action_id);
                 continue;
             };
             match out {
-                RemoteActionOutcome::Deferred { .. } => {
+                RemoteActionOutcome::Deferred { code, .. } => {
                     let _ = release_claimed_action(&profile_dir, &act.action_id);
-                    deferred_ids.push(act.action_id);
+                    if code == "needs_auth" {
+                        host.core.with_state(|state| {
+                            let bg = state.bg_accounts.entry(act.account_id.clone()).or_default();
+                            bg.needs_auth = true;
+                        });
+                    } else {
+                        retry_deferred_ids.push(act.action_id.clone());
+                    }
+                    all_deferred_ids.push(act.action_id);
                 }
                 RemoteActionOutcome::Completed {
                     new_uid,
@@ -2845,13 +2889,218 @@ fn settle_pending_action_ids<E: PlatformEffects>(
         }
     }
 
-    (deferred_ids, settled_outcomes, settled_op_ids)
+    SettlePendingActionsResult {
+        retry_deferred_ids,
+        all_deferred_ids,
+        settled_outcomes,
+        settled_op_ids,
+    }
+}
+
+const ACTION_RETRY_MAX_MS: u64 = 60_000;
+
+pub(crate) fn list_pending_action_accounts_with_conn(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<String>, ()> {
+    let has_actions_table: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_list('mail_actions') WHERE schema = 'main' AND type = 'table')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| ())?;
+    if !has_actions_table {
+        return Ok(Vec::new());
+    }
+    let has_accounts_auth_error: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('accounts', 'main') WHERE name = 'auth_error' COLLATE NOCASE)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| ())?;
+    let sql = if has_accounts_auth_error {
+        "SELECT m.account_id
+         FROM main.mail_actions m
+         LEFT JOIN main.accounts a ON a.id = m.account_id
+         WHERE m.phase = 'accepted'
+           AND (a.id IS NULL OR COALESCE(a.auth_error, '') = '')
+         GROUP BY m.account_id
+         ORDER BY MIN(m.created_at) ASC, MIN(m.generation) ASC"
+    } else {
+        "SELECT account_id
+         FROM main.mail_actions
+         WHERE phase = 'accepted'
+         GROUP BY account_id
+         ORDER BY MIN(created_at) ASC, MIN(generation) ASC"
+    };
+    let mut stmt = conn.prepare(sql).map_err(|_| ())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|_| ())?;
+    rows.collect::<Result<Vec<String>, _>>().map_err(|_| ())
+}
+
+pub(crate) fn list_pending_action_accounts<E: PlatformEffects>(
+    core: &LiveCore<E>,
+) -> Result<Vec<String>, ()> {
+    match core.with_effects(|effects| {
+        effects.open_regular_profile_file(&core.directory, super::MAIL_DB)
+    }) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(()),
+    }
+    core.with_optional_mail_db(|cached_opt| {
+        let Some(cached) = cached_opt else {
+            return Err(());
+        };
+        list_pending_action_accounts_with_conn(&cached.conn)
+    })
+}
+
+pub(crate) fn settle_pending_actions_pass<E: PlatformEffects>(
+    core: &LiveCore<E>,
+) -> (bool, bool) {
+    if !morrow_mail_engine::transport::is_online() {
+        return (false, false);
+    }
+    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+        return (false, false);
+    }
+    let Ok(pending_accounts) = list_pending_action_accounts(core) else {
+        return (true, false);
+    };
+    if pending_accounts.is_empty() {
+        return (false, false);
+    }
+    let mut any_deferred = false;
+    let mut any_settled = false;
+    for account_id in pending_accounts {
+        let stopped = core
+            .action_wake
+            .state
+            .lock()
+            .map(|g| g.stop)
+            .unwrap_or(true);
+        if stopped
+            || !morrow_mail_engine::transport::is_online()
+            || core.with_state(|state| {
+                quiescence::admit(state.updater.gate_closed(), false).is_err()
+            })
+        {
+            break;
+        }
+        let needs_auth = core.with_state(|state| {
+            state
+                .bg_accounts
+                .get(&account_id)
+                .is_some_and(|bg| bg.needs_auth)
+        });
+        if needs_auth {
+            continue;
+        }
+        let _acct_gate = core.action_publish.lock_account(&account_id);
+        let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+        let profile_dir = core.directory.clone();
+        let Ok(pending_ids) = morrow_mailbox_state::actions::list_pending_action_ids_for_account(
+            &profile_dir,
+            &account_id,
+        ) else {
+            any_deferred = true;
+            continue;
+        };
+        if pending_ids.is_empty() {
+            continue;
+        }
+        core.close_cached_db();
+        let mut host = CoreSpokeHost::new(core, Window::Main);
+        let outcome = settle_pending_action_ids(&mut host, &pending_ids);
+        core.close_cached_db();
+        if !outcome.settled_outcomes.is_empty() {
+            any_settled = true;
+            core.with_session(|session| {
+                let _ = session.broadcast(
+                    "mail:emailsUpdated",
+                    json!({ "accountId": account_id }),
+                );
+            });
+            core.notify_event_wake();
+        }
+        if !outcome.retry_deferred_ids.is_empty() {
+            any_deferred = true;
+        }
+    }
+    (any_deferred, any_settled)
+}
+
+pub(crate) fn background_action_settlement_loop<E: PlatformEffects>(core: LiveCore<E>) {
+    let mut backoff_failures: u32 = 0;
+    loop {
+        let woken = {
+            let mut guard = match core.action_wake.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if guard.stop {
+                break;
+            }
+            std::mem::replace(&mut guard.dirty, false)
+        };
+        if woken {
+            backoff_failures = 0;
+        }
+
+        let (any_deferred, any_settled) = settle_pending_actions_pass(&core);
+        if any_settled && !any_deferred {
+            backoff_failures = 0;
+        }
+
+        let mut guard = match core.action_wake.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.stop {
+            break;
+        }
+        if guard.dirty {
+            continue;
+        }
+        let gate_closed = core
+            .with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err());
+        if !any_deferred || gate_closed || !morrow_mail_engine::transport::is_online() {
+            backoff_failures = 0;
+            guard = match core.action_wake.cv.wait(guard) {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let _ = guard.stop;
+        } else {
+            if any_settled {
+                backoff_failures = 1;
+            } else {
+                backoff_failures = backoff_failures.saturating_add(1).min(8);
+            }
+            let wait_ms = morrow_mail_engine::idle::transient_backoff_ms(backoff_failures)
+                .min(ACTION_RETRY_MAX_MS);
+            let (next_guard, _) = match core
+                .action_wake
+                .cv
+                .wait_timeout(guard, Duration::from_millis(wait_ms))
+            {
+                Ok(res) => res,
+                Err(p) => p.into_inner(),
+            };
+            let _ = next_guard.stop;
+        }
+    }
 }
 
 fn flush_pending_mail_actions_for_account<E: PlatformEffects>(
     host: &mut CoreSpokeHost<'_, E>,
     account_id: &str,
 ) {
+    let _acct_gate = host.core.action_publish.lock_account(account_id);
     let profile_dir = host.core.directory.clone();
     let Ok(pending_ids) = morrow_mailbox_state::actions::list_pending_action_ids_for_account(
         &profile_dir,
@@ -2879,7 +3128,7 @@ fn dispatch_mailbox_state_live<E: PlatformEffects>(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    if pending.is_empty() {
+    if pending.is_empty() || host.core.live_sqlite {
         return Some(reply);
     }
 
@@ -2896,10 +3145,12 @@ fn dispatch_mailbox_state_live<E: PlatformEffects>(
         return Some(reply);
     }
 
-    let (deferred_ids, settled_outcomes, settled_op_ids) =
-        settle_pending_action_ids(host, &action_ids);
-    let deferred_set: std::collections::HashSet<&str> =
-        deferred_ids.iter().map(String::as_str).collect();
+    let outcome = settle_pending_action_ids(host, &action_ids);
+    let deferred_set: std::collections::HashSet<&str> = outcome
+        .all_deferred_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
     let remaining_pending: Vec<Value> = pending
         .into_iter()
         .filter(|item| {
@@ -2913,12 +3164,12 @@ fn dispatch_mailbox_state_live<E: PlatformEffects>(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    outcomes.extend(settled_outcomes);
+    outcomes.extend(outcome.settled_outcomes);
     let mut op_ids: Vec<Value> = reply["value"]["data"]["opIds"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    op_ids.extend(settled_op_ids);
+    op_ids.extend(outcome.settled_op_ids);
 
     if let Some(data_obj) = reply["value"]["data"].as_object_mut() {
         data_obj.insert("pending".to_owned(), Value::Array(remaining_pending));
@@ -8380,9 +8631,10 @@ mod transfer_to_local_tests {
             &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
         );
         let mut host = super::CoreSpokeHost::new(&core, Window::Main);
-        let (deferred, outcomes, _) =
+        let outcome =
             super::settle_pending_action_ids(&mut host, &[valid_id.clone(), invalid_id.clone()]);
-        assert!(deferred.is_empty());
+        assert!(outcome.all_deferred_ids.is_empty());
+        let outcomes = outcome.settled_outcomes;
         assert_eq!(outcomes.len(), 2);
 
         let by_id: HashMap<&str, &Value> = outcomes
