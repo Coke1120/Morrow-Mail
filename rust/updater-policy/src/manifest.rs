@@ -1,13 +1,17 @@
 use crate::{lower_hex, Error, Result, JS_SPACE};
 use base64::{engine::general_purpose, Engine};
 use regex::Regex;
-use ring::signature::{UnparsedPublicKey, ED25519};
-use serde_json::value::RawValue;
-use std::{cmp::Ordering, collections::BTreeMap, sync::LazyLock};
+use ring::{
+    digest::{Context as DigestContext, SHA512},
+    signature::{UnparsedPublicKey, ED25519},
+};
+use serde_json::{value::RawValue, Value};
+use std::{cmp::Ordering, collections::BTreeMap, io::Read, path::Path, sync::LazyLock};
 
 pub const MANIFEST_LIMIT: usize = 16_384;
 pub const ARCHIVE_LIMIT: u64 = 750 * 1024 * 1024;
 pub const RELEASE_ROOT: &str = "https://github.com/Coke1120/Morrow-Mail/releases/";
+pub const WINDOWS_SETUP_NAME: &str = "Morrow-Mail-Setup.exe";
 
 const INVALID_VERSION: Error = Error::new("A stable update version is required.");
 const INVALID_SIGNATURE: Error = Error::new("Invalid update signature.");
@@ -102,7 +106,7 @@ pub(crate) fn stable_parts(version: &str) -> Option<[&str; 3]> {
     valid.then_some(components)
 }
 
-fn version_parts(version: &str) -> Result<[&str; 3]> {
+pub(crate) fn version_parts(version: &str) -> Result<[&str; 3]> {
     if version.len() > 80 {
         return Err(INVALID_VERSION);
     }
@@ -262,9 +266,376 @@ fn decode_signature(signature: &str) -> Result<Vec<u8>> {
     BASE64.decode(&captures[1]).map_err(|_| INVALID_SIGNATURE)
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub struct WindowsFeed {
+    version: String,
+    path: String,
+    url: String,
+    size: u64,
+    sha512: String,
+}
+
+impl WindowsFeed {
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn sha512(&self) -> &str {
+        &self.sha512
+    }
+}
+
+pub fn windows_setup_url(version: &str) -> Result<String> {
+    version_parts(version)?;
+    Ok(format!("{RELEASE_ROOT}download/v{version}/{WINDOWS_SETUP_NAME}"))
+}
+
+fn decode_sha512_b64(encoded: &str) -> Result<[u8; 64]> {
+    if encoded.len() != 88
+        || !encoded.ends_with("==")
+        || !encoded[..86]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return Err(INVALID_ARTIFACT);
+    }
+    let decoded = general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| INVALID_ARTIFACT)?;
+    decoded.try_into().map_err(|_| INVALID_ARTIFACT)
+}
+
+#[derive(Default)]
+struct RawFeedFile {
+    url: Option<String>,
+    sha512: Option<String>,
+    size: Option<u64>,
+}
+
+fn unquote_yaml_scalar(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return Ok(trimmed[1..trimmed.len() - 1].replace("''", "'"));
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return serde_json::from_str::<String>(trimmed).map_err(|_| INVALID_SCHEMA);
+    }
+    if trimmed.starts_with('\'') || trimmed.starts_with('"') {
+        return Err(INVALID_SCHEMA);
+    }
+    let without_comment = match trimmed.find(" #") {
+        Some(idx) => trimmed[..idx].trim_end(),
+        None => trimmed,
+    };
+    Ok(without_comment.to_owned())
+}
+
+fn parse_yaml_kv(line: &str) -> Result<(&str, &str)> {
+    let (key, val) = line.split_once(':').ok_or(INVALID_SCHEMA)?;
+    let key = key.trim();
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(INVALID_SCHEMA);
+    }
+    Ok((key, val))
+}
+
+fn assign_yaml_file_field(entry: &mut RawFeedFile, key: &str, raw_val: &str) -> Result<()> {
+    let val = unquote_yaml_scalar(raw_val)?;
+    match key {
+        "url" => {
+            if entry.url.is_some() {
+                return Err(INVALID_SCHEMA);
+            }
+            entry.url = Some(val);
+        }
+        "sha512" => {
+            if entry.sha512.is_some() {
+                return Err(INVALID_SCHEMA);
+            }
+            entry.sha512 = Some(val);
+        }
+        "size" => {
+            if entry.size.is_some() {
+                return Err(INVALID_SCHEMA);
+            }
+            let parsed = val.parse::<u64>().map_err(|_| INVALID_ARTIFACT)?;
+            entry.size = Some(parsed);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+struct ParsedFeedFields {
+    version: String,
+    path: String,
+    sha512: String,
+    top_size: Option<u64>,
+    files: Option<Vec<RawFeedFile>>,
+}
+
+fn parse_concise_windows_yaml(text: &str) -> Result<ParsedFeedFields> {
+    let mut top: BTreeMap<String, String> = BTreeMap::new();
+    let mut files: Option<Vec<RawFeedFile>> = None;
+    let mut in_files = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" || trimmed == "..." {
+            continue;
+        }
+        if line.starts_with('\t') {
+            return Err(INVALID_SCHEMA);
+        }
+        let indent = line.bytes().take_while(|b| *b == b' ').count();
+        if indent == 0 {
+            in_files = false;
+            let (key, rest) = parse_yaml_kv(trimmed)?;
+            if key == "files" {
+                if files.is_some() || !rest.trim().is_empty() {
+                    return Err(INVALID_SCHEMA);
+                }
+                files = Some(Vec::new());
+                in_files = true;
+            } else {
+                if top.contains_key(key) {
+                    return Err(INVALID_SCHEMA);
+                }
+                let val = unquote_yaml_scalar(rest)?;
+                top.insert(key.to_owned(), val);
+            }
+        } else {
+            if !in_files {
+                return Err(INVALID_SCHEMA);
+            }
+            let list = files.as_mut().ok_or(INVALID_SCHEMA)?;
+            if trimmed == "-" {
+                list.push(RawFeedFile::default());
+            } else if let Some(after_dash) = trimmed.strip_prefix("- ") {
+                let mut entry = RawFeedFile::default();
+                let (k, v) = parse_yaml_kv(after_dash.trim_start())?;
+                assign_yaml_file_field(&mut entry, k, v)?;
+                list.push(entry);
+            } else {
+                let entry = list.last_mut().ok_or(INVALID_SCHEMA)?;
+                let (k, v) = parse_yaml_kv(trimmed)?;
+                assign_yaml_file_field(entry, k, v)?;
+            }
+        }
+    }
+
+    let version = top.get("version").ok_or(INVALID_VERSION)?.clone();
+    let path = top.get("path").ok_or(INVALID_SCHEMA)?.clone();
+    let sha512 = top.get("sha512").ok_or(INVALID_SCHEMA)?.clone();
+    let top_size = match top.get("size") {
+        None => None,
+        Some(s) => Some(s.parse::<u64>().map_err(|_| INVALID_ARTIFACT)?),
+    };
+    Ok(ParsedFeedFields {
+        version,
+        path,
+        sha512,
+        top_size,
+        files,
+    })
+}
+
+/// Verify a Windows `latest.yml` feed (JSON or concise YAML), enforcing stable `major.minor.patch`,
+/// downgrade/same-version rejection, `Morrow-Mail-Setup.exe` path, size bounds, and canonical 64-byte base64 SHA-512.
+pub fn verify_windows_feed(yml_bytes: &[u8], current_version: &str) -> Result<WindowsFeed> {
+    if yml_bytes.is_empty() || yml_bytes.len() > MANIFEST_LIMIT {
+        return Err(Error::new("Invalid update manifest size."));
+    }
+    let text = std::str::from_utf8(yml_bytes).map_err(|_| {
+        Error::coded(
+            "The encoded data was not valid for encoding utf-8",
+            "ERR_ENCODING_INVALID_ENCODED_DATA",
+        )
+    })?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+
+    let parsed = if let Ok(json_val) = serde_json::from_str::<Value>(text) {
+        let obj = json_val.as_object().ok_or(INVALID_SCHEMA)?;
+        let version = obj
+            .get("version")
+            .and_then(Value::as_str)
+            .ok_or(INVALID_VERSION)?
+            .to_owned();
+        let path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or(INVALID_SCHEMA)?
+            .to_owned();
+        let sha512 = obj
+            .get("sha512")
+            .and_then(Value::as_str)
+            .ok_or(INVALID_SCHEMA)?
+            .to_owned();
+        let top_size = match obj.get("size") {
+            None => None,
+            Some(v) => Some(v.as_u64().ok_or(INVALID_ARTIFACT)?),
+        };
+        let files = if let Some(files_val) = obj.get("files") {
+            let arr = files_val.as_array().ok_or(INVALID_SCHEMA)?;
+            let mut parsed_files = Vec::with_capacity(arr.len());
+            for item in arr {
+                let fobj = item.as_object().ok_or(INVALID_SCHEMA)?;
+                parsed_files.push(RawFeedFile {
+                    url: fobj.get("url").and_then(Value::as_str).map(str::to_owned),
+                    sha512: fobj
+                        .get("sha512")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    size: fobj.get("size").and_then(Value::as_u64),
+                });
+            }
+            Some(parsed_files)
+        } else {
+            None
+        };
+        ParsedFeedFields {
+            version,
+            path,
+            sha512,
+            top_size,
+            files,
+        }
+    } else {
+        parse_concise_windows_yaml(text)?
+    };
+    let ParsedFeedFields {
+        version,
+        path,
+        sha512,
+        top_size,
+        files,
+    } = parsed;
+
+    version_parts(&version)?;
+    if path != WINDOWS_SETUP_NAME {
+        return Err(INVALID_ARTIFACT);
+    }
+    decode_sha512_b64(&sha512)?;
+
+    let size = match files {
+        Some(entries) => {
+            if entries.len() != 1 {
+                return Err(INVALID_SCHEMA);
+            }
+            let entry = &entries[0];
+            if entry.url.as_deref() != Some(WINDOWS_SETUP_NAME)
+                || entry.sha512.as_deref() != Some(sha512.as_str())
+            {
+                return Err(INVALID_ARTIFACT);
+            }
+            let entry_size = entry.size.ok_or(INVALID_ARTIFACT)?;
+            if top_size.is_some_and(|ts| ts != entry_size) {
+                return Err(INVALID_ARTIFACT);
+            }
+            entry_size
+        }
+        None => top_size.ok_or(INVALID_SCHEMA)?,
+    };
+
+    if !(1..=ARCHIVE_LIMIT).contains(&size) {
+        return Err(INVALID_ARTIFACT);
+    }
+
+    match compare_versions(&version, current_version)? {
+        Ordering::Less => {
+            return Err(Error::coded(
+                "Update downgrade rejected.",
+                "UPDATE_DOWNGRADE",
+            ))
+        }
+        Ordering::Equal => {
+            return Err(Error::coded(
+                "This signed release is already installed.",
+                "UPDATE_NOT_NEWER",
+            ))
+        }
+        Ordering::Greater => {}
+    }
+
+    let url = windows_setup_url(&version)?;
+    Ok(WindowsFeed {
+        version,
+        path,
+        url,
+        size,
+        sha512,
+    })
+}
+
+/// Stream-verify an update artifact file against its expected byte length and standard base64 SHA-512 digest,
+/// opening with `O_NOFOLLOW` / regular non-symlink / reparse-point checks.
+pub fn verify_sha512_file(path: &Path, expected_size: u64, expected_sha512_b64: &str) -> Result<()> {
+    if !(1..=ARCHIVE_LIMIT).contains(&expected_size) {
+        return Err(Error::new("Update artifact size mismatch."));
+    }
+    let expected_digest = decode_sha512_b64(expected_sha512_b64)?;
+    let (mut file, meta) = crate::execution::open_regular_file_nofollow(path)?;
+    if meta.len() != expected_size || meta.len() > ARCHIVE_LIMIT {
+        return Err(Error::new("Update artifact size mismatch."));
+    }
+
+    let mut ctx = DigestContext::new(&SHA512);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|_| Error::new("Failed reading update artifact."))?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| Error::new("Update artifact size mismatch."))?;
+        if total > ARCHIVE_LIMIT {
+            return Err(Error::new("Update artifact size mismatch."));
+        }
+        ctx.update(&buf[..n]);
+    }
+    if total != expected_size {
+        return Err(Error::new("Update artifact size mismatch."));
+    }
+    let actual = ctx.finish();
+    if actual.as_ref().len() != expected_digest.len() {
+        return Err(Error::new("Update artifact checksum mismatch."));
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in actual.as_ref().iter().zip(&expected_digest) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(Error::new("Update artifact checksum mismatch."));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn versions_compare_entire_decimal_components() {
@@ -287,5 +658,70 @@ mod tests {
         assert!(TrustedKey::from_ed25519_spki(spki).is_some());
         assert!(TrustedKey::from_ed25519_spki(&spki[1..]).is_none());
         assert!(TrustedKey::from_ed25519_spki(&spki[..43]).is_none());
+    }
+
+    #[test]
+    fn verifies_windows_feed_and_sha512_file() {
+        let payload = b"morrow-setup-exe-fixture-bytes";
+        let digest = ring::digest::digest(&SHA512, payload);
+        let sha512 = general_purpose::STANDARD.encode(digest.as_ref());
+
+        let json_feed = serde_json::json!({
+            "version": "2.3.0",
+            "files": [{ "url": "Morrow-Mail-Setup.exe", "sha512": sha512, "size": payload.len() }],
+            "path": "Morrow-Mail-Setup.exe",
+            "sha512": sha512,
+            "releaseDate": "2026-12-10T00:00:00.000Z"
+        })
+        .to_string();
+        let parsed_json = verify_windows_feed(json_feed.as_bytes(), "2.2.0").unwrap();
+        assert_eq!(parsed_json.version(), "2.3.0");
+        assert_eq!(parsed_json.size(), payload.len() as u64);
+        assert_eq!(
+            parsed_json.url(),
+            "https://github.com/Coke1120/Morrow-Mail/releases/download/v2.3.0/Morrow-Mail-Setup.exe"
+        );
+
+        let yaml_feed = format!(
+            "version: 2.3.0\nfiles:\n  - url: Morrow-Mail-Setup.exe\n    sha512: {sha512}\n    size: {}\npath: Morrow-Mail-Setup.exe\nsha512: {sha512}\nreleaseDate: '2026-12-10T00:00:00.000Z'\n",
+            payload.len()
+        );
+        let parsed_yaml = verify_windows_feed(yaml_feed.as_bytes(), "2.2.0").unwrap();
+        assert_eq!(parsed_yaml, parsed_json);
+
+        // Downgrade & same-version & bad path / bad base64 checks
+        assert_eq!(
+            verify_windows_feed(yaml_feed.as_bytes(), "2.4.0")
+                .unwrap_err()
+                .code,
+            Some("UPDATE_DOWNGRADE")
+        );
+        assert_eq!(
+            verify_windows_feed(yaml_feed.as_bytes(), "2.3.0")
+                .unwrap_err()
+                .code,
+            Some("UPDATE_NOT_NEWER")
+        );
+        let bad_path = yaml_feed.replace("path: Morrow-Mail-Setup.exe", "path: evil.exe");
+        assert!(verify_windows_feed(bad_path.as_bytes(), "2.2.0").is_err());
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("morrow-win-sha-{}-{nanos}", std::process::id()));
+        let canonical_root = {
+            fs::create_dir_all(&root).unwrap();
+            fs::canonicalize(&root).unwrap()
+        };
+        let setup_path = canonical_root.join("Morrow-Mail-Setup.exe");
+        fs::write(&setup_path, payload).unwrap();
+        verify_sha512_file(&setup_path, payload.len() as u64, &sha512).unwrap();
+
+        let mut bad_bytes = payload.to_vec();
+        bad_bytes[0] ^= 0xff;
+        fs::write(&setup_path, &bad_bytes).unwrap();
+        assert!(verify_sha512_file(&setup_path, payload.len() as u64, &sha512).is_err());
+        let _ = fs::remove_dir_all(&canonical_root);
     }
 }

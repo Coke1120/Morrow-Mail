@@ -78,6 +78,7 @@ function generateProductionNsis({ stageDir, outputFile, iconPath, version, copyr
   return `Unicode true
 !include "LogicLib.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 
 !define PRODUCT "${PRODUCT_NAME}"
 !define INSTALL_PATH "$LOCALAPPDATA\\${PRODUCT_NAME}"
@@ -174,6 +175,13 @@ Section "Install"
   \${If} \${Errors}
     !insertmacro Fail "Could not extract all \${PRODUCT} application files."
   \${EndIf}
+  \${GetParameters} $R0
+  ClearErrors
+  \${GetOptions} $R0 "/LAUNCH" $R1
+  \${IfNot} \${Errors}
+    Exec '"$INSTDIR\\\${LAUNCHER}"'
+  \${EndIf}
+  ClearErrors
 SectionEnd
 
 Function un.onInit
@@ -285,6 +293,7 @@ function generatePortableNsis({ stageDir, outputFile, iconPath, version, copyrig
   return `Unicode true
 !include "LogicLib.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 !include "FileFunc.nsh"
 
 !define PRODUCT "${PRODUCT_NAME}"
