@@ -651,11 +651,322 @@ db.close()`,
     fs.rmSync(fakeHome, { recursive: true, force: true });
   }
 
+  await verifyIsolatedMacosAppSwapAndRollback(tempRoot);
+
   console.log("Live non-credential Rust WKWebView check passed.");
 } finally {
   if (fs.existsSync(linkProfile)) fs.unlinkSync(linkProfile);
   fs.rmSync(profile, { recursive: true, force: true });
 }
+}
+
+function resolveBuiltWebviewBinary() {
+  const buildOut = execFileSync(
+    "cargo",
+    ["build", "--locked", "--manifest-path", manifest, "--bins", "--message-format=json"],
+    { cwd: root, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+  );
+  let outDir = null;
+  for (const line of buildOut.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (msg.reason === "build-script-executed" && typeof msg.package_id === "string"
+        && msg.package_id.includes("morrow-desktop-macos") && typeof msg.out_dir === "string") {
+      outDir = msg.out_dir;
+    }
+  }
+  assert.ok(outDir, "Could not locate morrow-desktop-macos build-script out_dir for morrow-webview");
+  const webviewBin = path.join(outDir, "morrow-webview");
+  assert.ok(fs.existsSync(webviewBin), `Missing built morrow-webview at ${webviewBin}`);
+  return webviewBin;
+}
+
+function buildIsolatedAppBundle({ appPath, version, webviewBinary, markerName }) {
+  const contents = path.join(appPath, "Contents");
+  const macos = path.join(contents, "MacOS");
+  const resources = path.join(contents, "Resources");
+  fs.mkdirSync(macos, { recursive: true });
+  fs.mkdirSync(resources, { recursive: true });
+
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.coke1120.morrow-mail</string>
+  <key>CFBundleName</key>
+  <string>Morrow Mail</string>
+  <key>CFBundleDisplayName</key>
+  <string>Morrow Mail</string>
+  <key>CFBundleExecutable</key>
+  <string>morrow-desktop-macos</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${version}</string>
+  <key>CFBundleVersion</key>
+  <string>${version}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+</dict>
+</plist>
+`;
+  fs.writeFileSync(path.join(contents, "Info.plist"), plist, "utf8");
+
+  for (const dir of ["renderer", "shared", "resources"]) {
+    fs.cpSync(path.join(root, dir), path.join(resources, dir), { recursive: true });
+  }
+  for (const rel of ["rust/desktop-fixture/events.js", "rust/desktop-macos/src/preload.js"]) {
+    const dest = path.join(resources, rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(path.join(root, rel), dest);
+  }
+  fs.writeFileSync(path.join(resources, markerName), "e2e-marker\n", { mode: 0o644 });
+
+  const appExe = path.join(macos, "morrow-desktop-macos");
+  fs.copyFileSync(binary, appExe);
+  fs.chmodSync(appExe, 0o755);
+
+  const webviewDest = path.join(macos, "morrow-webview");
+  fs.copyFileSync(webviewBinary, webviewDest);
+  fs.chmodSync(webviewDest, 0o755);
+
+  execFileSync("/usr/bin/xattr", ["-cr", appPath], { cwd: root, stdio: "inherit" });
+  execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", appPath], {
+    cwd: root,
+    stdio: "inherit",
+  });
+}
+
+function listBundlePids(bundlePath) {
+  const prefix = `${bundlePath}/Contents/MacOS/`;
+  const psOut = execFileSync("/bin/ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+  const pids = [];
+  for (const line of psOut.split(/\r?\n/)) {
+    const match = line.trim().match(/^(\d+)\s+(.*)$/);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (Number.isInteger(pid) && pid > 1 && match[2].includes(prefix)) {
+      pids.push(pid);
+    }
+  }
+  return pids;
+}
+
+async function stopBundleProcesses(bundlePath) {
+  const pids = listBundlePids(bundlePath);
+  for (const pid of pids) {
+    try { process.kill(pid, "SIGTERM"); } catch {}
+  }
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    if (listBundlePids(bundlePath).length === 0) return;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  for (const pid of listBundlePids(bundlePath)) {
+    try { process.kill(pid, "SIGKILL"); } catch {}
+  }
+}
+
+function runHelperAsync(file, args, options) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", chunk => { stdout += chunk; });
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      reject(new Error(`Helper timed out: ${file} ${args.join(" ")}`));
+    }, options.timeout ?? 45_000);
+    child.once("error", err => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.once("close", (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    });
+  });
+}
+
+async function verifyIsolatedMacosAppSwapAndRollback(tempRoot) {
+  const pkgVersion = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+  assert.ok(typeof pkgVersion === "string" && /^\d+\.\d+\.\d+/.test(pkgVersion), "Invalid package.json version");
+  const webviewBinary = resolveBuiltWebviewBinary();
+
+  // Case 1: Real isolated .app atomic swap via --apply-staged-macos-update -> open -n -> receipt.json -> installed
+  const swapRoot = fs.mkdtempSync(path.join(tempRoot, "morrow-mac-e2e-swap-"));
+  fs.chmodSync(swapRoot, 0o700);
+  const swapTargetApp = path.join(swapRoot, "Morrow Mail.app");
+  try {
+    const fakeHome = path.join(swapRoot, "home");
+    const fakeTmp = path.join(swapRoot, "tmp");
+    fs.mkdirSync(fakeHome, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(fakeTmp, { recursive: true, mode: 0o700 });
+    const stagingDir = path.join(swapRoot, `.morrow-update-v${pkgVersion}`);
+    fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(stagingDir, 0o700);
+
+    buildIsolatedAppBundle({
+      appPath: swapTargetApp,
+      version: pkgVersion,
+      webviewBinary,
+      markerName: ".e2e-original-marker",
+    });
+    const candidateApp = path.join(stagingDir, "candidate.app");
+    buildIsolatedAppBundle({
+      appPath: candidateApp,
+      version: pkgVersion,
+      webviewBinary,
+      markerName: ".e2e-candidate-marker",
+    });
+    fs.writeFileSync(
+      path.join(stagingDir, "journal.json"),
+      JSON.stringify({
+        state: "staged",
+        version: pkgVersion,
+        target: swapTargetApp,
+        sha256: "aa".repeat(32),
+        size: 1024,
+        bytesWritten: 1024,
+      }),
+      { mode: 0o600 },
+    );
+
+    const oldParent = spawn("/bin/sleep", ["0.4"], { stdio: "ignore" });
+    const helperExe = path.join(candidateApp, "Contents", "MacOS", "morrow-desktop-macos");
+    const helperRes = await runHelperAsync(
+      helperExe,
+      ["--apply-staged-macos-update", stagingDir, String(oldParent.pid)],
+      {
+        cwd: swapRoot,
+        env: {
+          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+          HOME: fakeHome,
+          TMPDIR: fakeTmp,
+          LANG: "en_US.UTF-8",
+        },
+        timeout: 45_000,
+      },
+    );
+    if (helperRes.stdout) process.stdout.write(helperRes.stdout);
+    if (helperRes.stderr) process.stderr.write(helperRes.stderr);
+    assert.equal(helperRes.status, 0, "Normal macOS .app update swap helper failed");
+
+    assert.ok(fs.existsSync(path.join(swapTargetApp, "Contents", "Resources", ".e2e-candidate-marker")),
+      "Swapped target.app missing candidate marker");
+    assert.ok(fs.existsSync(path.join(stagingDir, "previous.app", "Contents", "Resources", ".e2e-original-marker")),
+      "previous.app missing original backup marker");
+    const installedJournal = JSON.parse(fs.readFileSync(path.join(stagingDir, "journal.json"), "utf8"));
+    assert.equal(installedJournal.state, "installed", `Expected installed journal state, got ${installedJournal.state}`);
+    const receipt = JSON.parse(fs.readFileSync(path.join(stagingDir, "receipt.json"), "utf8"));
+    assert.equal(receipt.schemaVersion, 1);
+    assert.equal(receipt.target, swapTargetApp);
+    assert.equal(receipt.version, pkgVersion);
+    assert.ok(Number.isInteger(receipt.pid) && receipt.pid > 1);
+  } finally {
+    await stopBundleProcesses(swapTargetApp);
+    fs.rmSync(swapRoot, { recursive: true, force: true });
+  }
+
+  // Case 2: Candidate fails startup before receipt.json (Gatekeeper/crash) -> 20s watchdog rolls back & relaunches previous.app
+  const rollbackRoot = fs.mkdtempSync(path.join(tempRoot, "morrow-mac-e2e-rollback-"));
+  fs.chmodSync(rollbackRoot, 0o700);
+  const rollbackTargetApp = path.join(rollbackRoot, "Morrow Mail.app");
+  try {
+    const fakeHome = path.join(rollbackRoot, "home");
+    const fakeTmp = path.join(rollbackRoot, "tmp");
+    const stagingDir = path.join(rollbackRoot, `.morrow-update-v${pkgVersion}`);
+    fs.mkdirSync(fakeHome, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(fakeTmp, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(stagingDir, 0o700);
+
+    const brokenWebview = path.join(rollbackRoot, "broken-morrow-webview");
+    execFileSync(
+      "/usr/bin/xcrun",
+      ["clang", "-x", "c", "-", "-o", brokenWebview],
+      { input: "int main(void) { return 1; }\n", cwd: rollbackRoot },
+    );
+
+    buildIsolatedAppBundle({
+      appPath: rollbackTargetApp,
+      version: pkgVersion,
+      webviewBinary,
+      markerName: ".e2e-original-marker",
+    });
+    const candidateApp = path.join(stagingDir, "candidate.app");
+    buildIsolatedAppBundle({
+      appPath: candidateApp,
+      version: pkgVersion,
+      webviewBinary: brokenWebview,
+      markerName: ".e2e-broken-marker",
+    });
+    fs.rmSync(brokenWebview, { force: true });
+    fs.writeFileSync(
+      path.join(stagingDir, "journal.json"),
+      JSON.stringify({
+        state: "staged",
+        version: pkgVersion,
+        target: rollbackTargetApp,
+        sha256: "bb".repeat(32),
+        size: 1024,
+        bytesWritten: 1024,
+      }),
+      { mode: 0o600 },
+    );
+
+    const oldParent = spawn("/bin/sleep", ["0.4"], { stdio: "ignore" });
+    const helperExe = path.join(candidateApp, "Contents", "MacOS", "morrow-desktop-macos");
+    const rollbackRes = await runHelperAsync(
+      helperExe,
+      ["--apply-staged-macos-update", stagingDir, String(oldParent.pid)],
+      {
+        cwd: rollbackRoot,
+        env: {
+          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+          HOME: fakeHome,
+          TMPDIR: fakeTmp,
+          LANG: "en_US.UTF-8",
+        },
+        timeout: 60_000,
+      },
+    );
+    if (rollbackRes.stdout) process.stdout.write(rollbackRes.stdout);
+    if (rollbackRes.stderr) process.stderr.write(rollbackRes.stderr);
+    assert.equal(rollbackRes.status, 0, "Gatekeeper/startup rollback helper failed");
+
+    assert.ok(fs.existsSync(path.join(rollbackTargetApp, "Contents", "Resources", ".e2e-original-marker")),
+      "Rollback did not restore original target.app");
+    assert.ok(!fs.existsSync(path.join(rollbackTargetApp, "Contents", "Resources", ".e2e-broken-marker")),
+      "Broken candidate marker still present in target.app after rollback");
+    assert.ok(fs.existsSync(path.join(stagingDir, "failed-candidate.app", "Contents", "Resources", ".e2e-broken-marker")),
+      "Rollback did not preserve failed-candidate.app for diagnostics");
+    assert.ok(!fs.existsSync(path.join(stagingDir, "receipt.json")),
+      "Unhealthy candidate must not write receipt.json");
+
+    const rollbackJournal = JSON.parse(fs.readFileSync(path.join(stagingDir, "journal.json"), "utf8"));
+    assert.equal(rollbackJournal.state, "rolled-back", `Expected rolled-back journal state, got ${rollbackJournal.state}`);
+    assert.equal(rollbackJournal.reason, "UPDATE_MANUAL_TRUST", `Expected UPDATE_MANUAL_TRUST, got ${rollbackJournal.reason}`);
+
+    // Confirm original target.app relaunched and booted into isolated fakeHome.
+    const handoffFile = path.join(fakeHome, "Library", "Application Support", "Morrow Mail", "morrow-instance.handoff");
+    const relaunchDeadline = Date.now() + 8_000;
+    while (Date.now() < relaunchDeadline && (!fs.existsSync(handoffFile) || listBundlePids(rollbackTargetApp).length === 0)) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.ok(fs.existsSync(handoffFile), "Rolled-back original target.app did not relaunch single-instance");
+    assert.ok(listBundlePids(rollbackTargetApp).length > 0, "No live process found for relaunched target.app");
+  } finally {
+    await stopBundleProcesses(rollbackTargetApp);
+    fs.rmSync(rollbackRoot, { recursive: true, force: true });
+  }
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

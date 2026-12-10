@@ -1214,6 +1214,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     self.hideMainAfterFullScreenExit = NO;
     if (self.stdinClosed) return NSTerminateNow;
     if (self.composeWindows.count) {
+        [self rustReply:@{@"source": @"cancelPendingUpdate"}];
         for (ComposeWindow *compose in self.composeWindows.allValues) {
             [compose.window performClose:nil];
         }
@@ -1223,14 +1224,19 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
         NSDictionary *check = [self rustReply:@{@"source": @"beforeQuit"}];
         NSDictionary *val = [check[@"value"] isKindOfClass:NSDictionary.class] ? check[@"value"] : nil;
         if (val && ![val[@"allowQuit"] boolValue]) {
+            NSDictionary *resume = [val[@"updateResume"] isKindOfClass:NSDictionary.class] ? val[@"updateResume"] : nil;
             NSDictionary *prompt = [val[@"prompt"] isKindOfClass:NSDictionary.class] ? val[@"prompt"] : nil;
             NSString *nonce = [prompt[@"nonce"] isKindOfClass:NSString.class] ? prompt[@"nonce"] : nil;
             if (prompt && nonce.length) {
                 self.pendingQuitNonce = nonce;
                 self.pendingQuitShown = NO;
                 [self bringMainWindowForward];
-                [self deliverBackgroundEvents:@[@{@"channel": @"app:confirmQuitScheduled", @"payload": prompt}]
-                                       target:@"main" targetId:nil];
+                NSMutableArray *events = [NSMutableArray new];
+                if (resume) {
+                    [events addObject:@{@"channel": @"host:updateResume", @"payload": resume}];
+                }
+                [events addObject:@{@"channel": @"app:confirmQuitScheduled", @"payload": prompt}];
+                [self deliverBackgroundEvents:events target:@"main" targetId:nil];
                 NSString *watchedNonce = nonce;
                 __weak MorrowWebView *weakSelf = self;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -1251,6 +1257,8 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
                     if ([alert runModal] == NSAlertSecondButtonReturn) {
                         [strongSelf rustReply:@{@"source": @"confirmQuitAnyway"}];
                         [NSApp terminate:nil];
+                    } else {
+                        [strongSelf rustReply:@{@"source": @"cancelPendingUpdate"}];
                     }
                 });
             } else {
