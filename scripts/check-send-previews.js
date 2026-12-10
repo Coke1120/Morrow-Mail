@@ -254,10 +254,14 @@ test("Only received policy grants remote resources; editable quotes enforce thei
   const blocked = f.document.createElement("div");
   assert.throws(() => sanitizer.append(blocked, html, "unknown", { remoteImages: true }), /Unknown mail HTML policy/);
   assert.equal(blocked.childNodes.length, 0);
-  f.context.longQuote = "<style>p{" + "color:red;".repeat(1000) + "}</style>" + "<p>Long quote row</p>".repeat(30);
+  f.context.longQuote = "<style>p{" + "color:red;".repeat(1000) + "}</style>" + '<p style="color:#193c34"><strong>Long quote row</strong></p>'.repeat(30);
   const quote = f.run('composeReplyQuoteMessage({ htmlBody: longQuote, textBody: "Available fallback", from: "Fixture" })');
   assert.equal(quote.quoteFormattingLimited, true);
-  assert.equal(quote.querySelector("blockquote").textContent, "Available fallback");
+  assert.equal(quote.querySelectorAll("blockquote p").length, 30);
+  assert.equal(quote.querySelector("blockquote strong").textContent, "Long quote row");
+  assert.equal(quote.querySelector("blockquote p").style.color, "rgb(25, 60, 52)");
+  const emptyFallback = f.run('composeReplyQuoteMessage({ htmlBody: "<style>p{color:red}</style><script>evil()</script>", textBody: "Available fallback", from: "Fixture" })');
+  assert.equal(emptyFallback.querySelector("blockquote").textContent, "Available fallback");
 });
 
 test("Edited rich reply and signature survive save, undo, and scheduled preview as the same body", async t => {
