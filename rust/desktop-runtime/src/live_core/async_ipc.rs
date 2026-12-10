@@ -70,6 +70,14 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "reader:copyLocalMessageLink"
                     | "reader:clearLocalMessageLink"
                     | "live:smokeWindowAction"
+                    | "mail:markRead"
+                    | "mail:markReadBatch"
+                    | "mail:toggleStar"
+                    | "mail:archive"
+                    | "mail:delete"
+                    | "mail:moveToFolder"
+                    | "mail:snoozeThread"
+                    | "mail:unsnoozeThread"
             )
         }
         Window::Main => {
@@ -121,6 +129,20 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "reader:smokeStatus"
                     | "receipt-pdf:smokeWindow"
                     | "live:smokeWindowAction"
+                    | "mail:markRead"
+                    | "mail:markReadBatch"
+                    | "mail:toggleStar"
+                    | "mail:toggleStarBatch"
+                    | "mail:archive"
+                    | "mail:archiveBatch"
+                    | "mail:threadArchive"
+                    | "mail:delete"
+                    | "mail:deleteBatch"
+                    | "mail:threadTrash"
+                    | "mail:moveToFolder"
+                    | "mail:undoRemoval"
+                    | "mail:snoozeThread"
+                    | "mail:unsnoozeThread"
             )
         }
     }
