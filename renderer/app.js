@@ -23368,7 +23368,7 @@ function cliCatalog() {
     { group: "Verify", command: "node scripts/check-windows-icon.js \"path/to/Morrow Mail.exe\"", action: "On Windows, check the installed executable icon and version strings. This does not clear the system icon cache." },
     { group: "Verify", command: "codesign --verify --deep --strict --verbose=2 \"dist/mac-arm64/Morrow Mail.app\"", action: "After a local ARM64 pack, this has to succeed. Ad hoc signing is not Developer ID or notarization." },
     { group: "Verify", command: "codesign -dv --verbose=4 \"dist/mac-arm64/Morrow Mail.app\"", action: "Print the signature. Expect Signature=adhoc and no Developer ID or TeamIdentifier." },
-    { group: "MCP", command: "node scripts/morrow-mcp.js --token-file /absolute/path/to/morrow-agent-token --installation '<installation-id-from-settings>'", action: "Source-checkout stdio adapter: npm ci and a separate Node.js 20+ runtime are required. Installed builds use the standalone adapter path from Agent access / MCP instead. Keep Morrow open and access on. No remote endpoint, secret argument or automatic retry." },
+    { group: "MCP", command: "node scripts/morrow-mcp.js --token-file /absolute/path/to/morrow-agent-token --installation '<installation-id-from-settings>'", action: "Source-checkout stdio adapter: npm ci and a separate Node.js 20+ runtime are required. Installed builds use the built-in zero-Node morrow-mcp-native adapter path from Agent access / MCP instead. Keep Morrow open and access on. No remote endpoint, secret argument or automatic retry." },
     { group: "Bot bridge", command: "node scripts/morrow-bot-call.js --token-file /path/to/morrow-bot-token --installation '<installation-id-from-settings>' --operation bridge.describe --params-file ./params.json", action: "Compatibility: call the loopback bridge while Morrow is open and agent access is on. params.json is {}. Replace placeholders; use --token-file, never --token." },
     { group: "Bot bridge", command: "node scripts/morrow-bot-call.js --endpoint https://your-mac.your-tailnet.ts.net:8443/api/bot/v1/call --token-file /path/to/morrow-bot-token --installation '<installation-id-from-settings>' --operation bridge.describe --params-file ./params.json", action: "After the Tailscale steps, use the exact paired HTTPS endpoint. TLS is verified; redirects and non-loopback plain HTTP are rejected." },
     { group: "Bot bridge", command: "node scripts/morrow-bot-call.js --token-file /path/to/morrow-bot-token --installation '<installation-id-from-settings>' --operation mail.list_cached --params-file ./list.json", action: "List the granted account's cached inbox with the list.json example above. This does not fetch new mail or mark it read." },
@@ -33188,30 +33188,65 @@ function paintBotMailActions(rows, available = true) {
   }
 }
 
+function isNativeMcpInfo(info) {
+  return Boolean(info && (info.mode === "native" || info.requiresNode === false || (typeof info.launcherPath === "string" && info.launcherPath && !/\.(?:c?js|mjs)$/i.test(info.launcherPath))));
+}
+
 function botMcpConfiguration(access, selectedId, nodeCommand, tokenFile) {
   const info = access?.mcp;
   const grant = access?.grants?.find(row => row.clientId === selectedId && row.live);
   if (!info?.launcherAvailable || !info.launcherPath) throw Error("The MCP adapter is unavailable. Use a complete installed build or run npm ci in the source checkout.");
   if (!grant || !access.installationId) throw Error("Choose an agent with valid access. MCP does not add permissions to an existing grant.");
-  const command = String(nodeCommand || "").trim(), file = String(tokenFile || "").trim();
-  if (!command || command.length > 1024 || /[\u0000-\u001f\u007f]|mmb_v1_/.test(command)) throw Error("Enter the Node command or executable path, without a secret.");
+  const isNativeMcp = isNativeMcpInfo(info);
+  const command = isNativeMcp ? info.launcherPath : String(nodeCommand || "").trim();
+  if (!isNativeMcp && (!command || command.length > 1024 || /[\u0000-\u001f\u007f]|mmb_v1_/.test(command))) {
+    throw Error("Enter the Node command or executable path, without a secret.");
+  }
+  if (isNativeMcp && /[\u0000-\u001f\u007f]|mmb_v1_/.test(command)) {
+    throw Error("The MCP adapter path is invalid.");
+  }
+  const file = String(tokenFile || "").trim();
   const absolute = info.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+\\)/.test(file) : file.startsWith("/");
   if (!absolute || file.length > 4096 || /[\u0000-\u001f\u007f]|mmb_v1_/.test(file)) throw Error("Enter an absolute private secret-file path, not the secret itself.");
-  return { mcpServers: { "morrow-mail": { command, args: [info.launcherPath, "--token-file", file, "--installation", access.installationId] } } };
+  const args = isNativeMcp
+    ? ["--token-file", file, "--installation", access.installationId]
+    : [info.launcherPath, "--token-file", file, "--installation", access.installationId];
+  return { mcpServers: { "morrow-mail": { command, args } } };
 }
 
 function paintBotMcp() {
   const config = $("bot-mcp-config"), status = $("bot-mcp-status"), button = $("bot-mcp-copy");
   if (!config || !status || !button) return;
   const info = state.botAccess?.mcp;
+  const isNativeMcp = isNativeMcpInfo(info);
+  const nodeInput = $("bot-mcp-node");
+  const nodeLabel = $("bot-mcp-node-label") || (typeof document !== "undefined" ? document.querySelector('label[for="bot-mcp-node"]') : null);
+  const nodeHelp = $("bot-mcp-node-help");
+  if (nodeLabel) nodeLabel.hidden = isNativeMcp;
+  if (nodeInput) nodeInput.hidden = isNativeMcp;
+  if (nodeHelp) nodeHelp.hidden = isNativeMcp;
+  const intro = $("bot-mcp-intro");
+  if (intro) {
+    intro.textContent = isNativeMcp
+      ? "Your MCP client starts the built-in native adapter over stdio on this computer. Keep Morrow open with access on. No Node.js runtime, port, or remote MCP address is added."
+      : "Your MCP client starts the adapter over stdio on this computer. Keep Morrow open with access on. Install Node.js 20 or newer separately; an installed Morrow app alone is not a Node runtime. No port or remote MCP address is added.";
+  }
   const launcher = $("bot-mcp-launcher");
-  if (launcher) launcher.textContent = info?.launcherAvailable
-    ? `${info.sourceCheckout ? "Source-checkout adapter (npm ci required)" : "Adapter included with this installed app"}: ${info.launcherPath}. A separate Node.js 20+ runtime is required; its availability is not checked.`
-    : "No runnable MCP adapter was found in this build.";
+  if (launcher) {
+    if (!info?.launcherAvailable) {
+      launcher.textContent = "No runnable MCP adapter was found in this build.";
+    } else if (isNativeMcp) {
+      launcher.textContent = `Built-in native MCP adapter included with this app: ${info.launcherPath}. No Node.js runtime is required.`;
+    } else {
+      launcher.textContent = `${info.sourceCheckout ? "Source-checkout adapter (npm ci required)" : "Adapter included with this installed app"}: ${info.launcherPath}. A separate Node.js 20+ runtime is required; its availability is not checked.`;
+    }
+  }
   try {
-    const value = botMcpConfiguration(state.botAccess, $("bot-setup-client").value, $("bot-mcp-node").value, $("bot-mcp-token-file").value);
+    const value = botMcpConfiguration(state.botAccess, $("bot-setup-client").value, nodeInput ? nodeInput.value : "", $("bot-mcp-token-file").value);
     config.textContent = JSON.stringify(value, null, 2); button.disabled = false;
-    status.textContent = "Configuration only; connection and Node runtime are not tested. Your client launches this on the Morrow computer.";
+    status.textContent = isNativeMcp
+      ? "Configuration ready (zero-Node native adapter). Your MCP client launches this binary over local stdio while Morrow is open with bot access listening."
+      : "Configuration only; connection and Node runtime are not tested. Your client launches this on the Morrow computer.";
   } catch (error) { config.textContent = ""; button.disabled = true; status.textContent = error.message; }
 }
 
