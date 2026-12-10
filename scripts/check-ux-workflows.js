@@ -236,6 +236,23 @@ function runMailHtmlSanitizerChecks() {
   sanitizer.append(plainRoot, fragmentHtml, "received");
   assert.equal(plainRoot.style.getPropertyValue("color"), "");
   assert.equal(plainRoot.style.getPropertyValue("background-color"), "");
+
+  // Editable quote skips oversized <style> rules without discarding safe HTML or inline styles.
+  const quoteRoot = document.createElement("div");
+  const oversizedSheetHtml = '<style>p{font-family:"' + "x".repeat(10000) + '"}</style>'
+    + '<p style="color:#193c34"><strong>Kept</strong></p>'.repeat(30)
+    + '<script>evil()</script><img src="https://tracker.invalid/px">';
+  const quoteMeta = sanitizer.append(quoteRoot, oversizedSheetHtml, "editable-quote", { remoteImages: true });
+  assert.equal(quoteMeta.formattingLimited, true);
+  assert.equal(quoteRoot.querySelectorAll("p").length, 30);
+  assert.equal(quoteRoot.querySelector("p").style.getPropertyValue("color"), "#193c34");
+  assert.equal(quoteRoot.querySelector("p").style.getPropertyValue("font-family"), "");
+  assert.equal(quoteRoot.querySelectorAll("script").length, 0);
+  assert.equal(quoteRoot.querySelectorAll("img").length, 0);
+
+  // Strict mail-template policy still throws when maxStyleChars is exceeded.
+  const templateRoot = document.createElement("div");
+  assert.throws(() => sanitizer.append(templateRoot, oversizedSheetHtml, "mail-template"), /Quoted HTML style limit exceeded/);
 }
 
 async function run() {
