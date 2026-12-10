@@ -250,6 +250,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSWindow *> *translateWindows;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *translateSmoke;
 @property(nonatomic) BOOL shellClosed;
+@property(nonatomic) BOOL terminating;
 @property(nonatomic) BOOL smokeTerminateOnFinish;
 @property(nonatomic, strong) id<NSObject> smokeActivity;
 @property(nonatomic, copy) NSString *root;
@@ -569,7 +570,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
         self.liveReaderAccountId = nil;
         self.liveReaderMessageId = nil;
         [self rustReply:@{@"source": @"readerClosed"}];
-        if (!self.shellClosed) [self.window makeKeyWindow];
+        if (!self.shellClosed && self.window.isVisible) [self.window makeKeyWindow];
     }
 }
 
@@ -662,7 +663,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
         WKWebView *view = (WKWebView *)key.contentView;
         if ([self entryForView:view]) return view;
     }
-    if (self.window && !self.shellClosed && self.webView) return self.webView;
+    if (self.window && !self.shellClosed && self.webView && self.window.isVisible) return self.webView;
     return nil;
 }
 
@@ -1082,9 +1083,20 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 
 - (BOOL)windowShouldClose:(NSWindow *)window {
     NSNumber *identifier = [self composeIDForWindow:window];
-    if (!identifier) return YES;
-    [self requestComposeClose:self.composeWindows[identifier]];
-    return NO;
+    if (identifier) {
+        [self requestComposeClose:self.composeWindows[identifier]];
+        return NO;
+    }
+    if (window == self.window && !self.terminating) {
+        if (window.attachedSheet) {
+            NSBeep();
+            return NO;
+        }
+        [self saveWindowState:self.window kind:@"main"];
+        [self.window orderOut:nil];
+        return NO;
+    }
+    return YES;
 }
 
 - (void)cancelPendingRepliesForWebView:(WKWebView *)view reason:(NSString *)reason {
@@ -1221,6 +1233,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
             return NSTerminateCancel;
         }
     }
+    self.terminating = YES;
     for (NSWindow *window in self.translateWindows.allValues) {
         [window close];
     }
@@ -1228,6 +1241,18 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
         [self.window close];
     }
     return NSTerminateNow;
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(__unused NSApplication *)sender {
+    return NO;
+}
+
+- (BOOL)applicationShouldHandleReopen:(__unused NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    if (self.shellClosed || !self.window) return NO;
+    if (!flag || !self.window.isVisible || self.window.isMiniaturized) {
+        [self bringMainWindowForward];
+    }
+    return YES;
 }
 
 - (void)stop {
@@ -1245,6 +1270,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 - (void)fail:(NSString *)message {
     fprintf(stderr, "%s\n", message.UTF8String);
     self.status = 1;
+    self.terminating = YES;
     [self clearReceiptRenderView];
     for (ComposeWindow *compose in self.composeWindows.allValues) [compose.window close];
     for (NSWindow *window in self.translateWindows.allValues) [window close];
@@ -1653,10 +1679,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     NSString *notifId = response.notification.request.identifier;
     if (notifId.length) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self.window) {
-                [NSApp activateIgnoringOtherApps:YES];
-                [self.window makeKeyAndOrderFront:nil];
-            }
+            [self bringMainWindowForward];
         });
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             [self rustReply:@{
@@ -2219,12 +2242,24 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             reply(@YES, nil);
             return;
         }
+        if (main && [action isEqual:@"reopenApp"]) {
+            BOOL hasVisible = [payload[@"hasVisibleWindows"] boolValue];
+            BOOL handled = [self applicationShouldHandleReopen:NSApp hasVisibleWindows:hasVisible];
+            reply(@{
+                @"handled": handled ? @YES : @NO,
+                @"mainVisible": (self.window && self.window.isVisible) ? @YES : @NO,
+                @"shellClosed": self.shellClosed ? @YES : @NO,
+            }, nil);
+            return;
+        }
         if (main && [action isEqual:@"receiptState"]) {
             NSMutableArray<NSString *> *composeTitles = [NSMutableArray new];
             for (ComposeWindow *compose in self.composeWindows.allValues) {
                 [composeTitles addObject:compose.window.title ?: @""];
             }
             reply(@{
+                @"mainVisible": (self.window && self.window.isVisible) ? @YES : @NO,
+                @"shellClosed": self.shellClosed ? @YES : @NO,
                 @"readerOpen": self.readerWindow ? @YES : @NO,
                 @"childWindowCount": @(self.window.childWindows.count),
                 @"composeCount": @(self.composeWindows.count),
@@ -2308,6 +2343,16 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             if (shift) flags |= NSEventModifierFlagShift;
             if (option) flags |= NSEventModifierFlagOption;
             NSString *charsIgnoring = shift ? key.uppercaseString : key.lowercaseString;
+            unsigned short keyCode = 0;
+            NSString *lowerKey = charsIgnoring.lowercaseString;
+            if ([lowerKey isEqualToString:@"z"]) keyCode = 6;
+            else if ([lowerKey isEqualToString:@"w"]) keyCode = 13;
+            else if ([lowerKey isEqualToString:@"="]) keyCode = 24;
+            else if ([lowerKey isEqualToString:@"-"]) keyCode = 27;
+            else if ([lowerKey isEqualToString:@"0"]) keyCode = 29;
+            else if ([lowerKey isEqualToString:@"p"]) keyCode = 35;
+            else if ([lowerKey isEqualToString:@","]) keyCode = 43;
+            else if ([lowerKey isEqualToString:@"n"]) keyCode = 45;
             NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown
                                               location:NSZeroPoint
                                          modifierFlags:flags
@@ -2317,7 +2362,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                                             characters:charsIgnoring
                            charactersIgnoringModifiers:charsIgnoring
                                              isARepeat:NO
-                                               keyCode:0];
+                                               keyCode:keyCode];
             NSEventModifierFlags relevantMask = NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl;
             NSMenuItem *matchedItem = nil;
             for (NSMenuItem *top in NSApp.mainMenu.itemArray) {

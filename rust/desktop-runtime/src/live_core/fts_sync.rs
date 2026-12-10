@@ -81,12 +81,7 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
         core.fts_catch_up_clean.store(false, Ordering::SeqCst);
         return;
     };
-    let mut conn = match open_mail_db_rw_for_fts(
-        &*core.effects.lock().unwrap_or_else(|p| p.into_inner()),
-        &core.directory,
-        core.sidecar_mode,
-        true,
-    ) {
+    let mut conn = match open_mail_db_rw_for_fts_core(core, true) {
         Ok(Some(conn)) => conn,
         _ => return,
     };
@@ -173,12 +168,7 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
     if core.fts_resync_needed.load(Ordering::SeqCst) {
         if let Ok(_gate2) = core.fts_sync_gate.try_lock() {
             if core.fts_resync_needed.load(Ordering::SeqCst) {
-                if let Ok(Some(mut conn2)) = open_mail_db_rw_for_fts(
-                    &*core.effects.lock().unwrap_or_else(|p| p.into_inner()),
-                    &core.directory,
-                    core.sidecar_mode,
-                    true,
-                ) {
+                if let Ok(Some(mut conn2)) = open_mail_db_rw_for_fts_core(core, true) {
                     if has_fts_tables(&conn2) {
                         drain_resync_flag(core, &mut conn2);
                     }
@@ -250,6 +240,22 @@ fn open_mail_db_rw_for_fts(
     active_writer: bool,
 ) -> Result<Option<Connection>, Value> {
     db::open_mail_db_rw_with_mode(effects, directory, mode, active_writer, true)
+}
+
+fn open_mail_db_rw_for_fts_core<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    active_writer: bool,
+) -> Result<Option<Connection>, Value> {
+    let open_file = |dir: &Path, name: &str| {
+        core.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+    };
+    db::open_mail_db_rw_with_mode_and_opener(
+        &open_file,
+        &core.directory,
+        core.sidecar_mode,
+        active_writer,
+        true,
+    )
 }
 
 fn has_fts_tables(conn: &Connection) -> bool {

@@ -882,9 +882,80 @@ pub(crate) fn ensure_live_mail_indexes(conn: &Connection) -> usize {
     count
 }
 
+pub(crate) fn ensure_deferred_mail_indexes(conn: &Connection) -> usize {
+    let has_account_id = has_column(conn, "messages", "account_id");
+    let has_folder_path = has_column(conn, "messages", "folder_path");
+    let has_id = has_column(conn, "messages", "id");
+    let has_unread = has_column(conn, "messages", "unread");
+    let has_starred = has_column(conn, "messages", "starred");
+    let has_is_draft = has_column(conn, "messages", "is_draft");
+    let has_gmail_id = has_column(conn, "messages", "gmail_id");
+    let has_thread_id = has_column(conn, "messages", "thread_id");
+    let has_has_body = has_column(conn, "messages", "has_body");
+
+    let mut ddl = String::new();
+    let mut count = 0usize;
+    if has_account_id
+        && has_folder_path
+        && has_is_draft
+        && has_gmail_id
+        && has_thread_id
+        && has_id
+        && has_unread
+    {
+        ddl.push_str(
+            "CREATE INDEX IF NOT EXISTS messages_unread_counts \
+             ON messages(account_id, folder_path, is_draft, gmail_id, thread_id, id) \
+             WHERE unread = 1;\n",
+        );
+        count += 1;
+    }
+    if has_account_id && has_starred {
+        ddl.push_str(
+            "CREATE INDEX IF NOT EXISTS messages_starred_counts \
+             ON messages(account_id) WHERE starred = 1;\n",
+        );
+        count += 1;
+    }
+    if has_id && has_has_body {
+        ddl.push_str(
+            "CREATE INDEX IF NOT EXISTS messages_body_metadata_pending \
+             ON messages(id) WHERE has_body IS NULL;\n",
+        );
+        count += 1;
+    }
+    if ddl.is_empty() || conn.execute_batch(&ddl).is_err() {
+        return 0;
+    }
+    count
+}
+
+pub(crate) fn ensure_delete_journal_mode(
+    conn: &Connection,
+    directory: &Path,
+    db_name: &str,
+) -> rusqlite::Result<bool> {
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    let has_wal = directory.join(format!("{db_name}-wal")).exists();
+    if mode.eq_ignore_ascii_case("delete") && !has_wal {
+        return Ok(false);
+    }
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    conn.pragma_update(None, "journal_mode", "DELETE")?;
+    Ok(true)
+}
+
 pub fn normalize_live_sqlite_dbs(effects: &dyn PlatformEffects, directory: &Path) -> Vec<String> {
+    normalize_live_sqlite_dbs_with_options(effects, directory, false)
+}
+
+pub(crate) fn normalize_live_sqlite_dbs_with_options(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    force_heal: bool,
+) -> Vec<String> {
     let mut notes = Vec::new();
-    match super::mail_schema::ensure_live_mail_db(effects, directory) {
+    match super::mail_schema::ensure_live_mail_db_with_options(effects, directory, force_heal) {
         Ok(mail_notes) => notes.extend(mail_notes),
         Err(err) => notes.push(err),
     }
@@ -923,8 +994,10 @@ pub fn normalize_live_sqlite_dbs(effects: &dyn PlatformEffects, directory: &Path
         {
             continue;
         }
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        if conn.pragma_update(None, "journal_mode", "DELETE").is_ok() {
+        if matches!(
+            ensure_delete_journal_mode(&conn, directory, db_name),
+            Ok(true)
+        ) {
             notes.push(format!("normalized {db_name} to DELETE"));
         }
     }
@@ -963,10 +1036,21 @@ pub(crate) fn open_mail_db_rw_with_mode(
     active_writer: bool,
     synchronous_full: bool,
 ) -> Result<Option<Connection>, Value> {
+    let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
+    open_mail_db_rw_with_mode_and_opener(&open_file, directory, mode, active_writer, synchronous_full)
+}
+
+pub(crate) fn open_mail_db_rw_with_mode_and_opener(
+    open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+    directory: &Path,
+    mode: SidecarMode,
+    active_writer: bool,
+    synchronous_full: bool,
+) -> Result<Option<Connection>, Value> {
     let start = Instant::now();
     let mut delay = Duration::from_millis(10);
     loop {
-        match check_db_sidecars_with_mode(effects, directory, MAIL_DB, mode) {
+        match check_db_sidecars_with_mode_and_opener(open_file, directory, MAIL_DB, mode) {
             Ok(()) => break,
             Err((_, true))
                 if (active_writer || mode == SidecarMode::LiveSqlite)
@@ -990,7 +1074,7 @@ pub(crate) fn open_mail_db_rw_with_mode(
             "Database path must be a regular single-link file without symlinks.",
         ));
     }
-    let Ok(file) = effects.open_regular_profile_file(directory, MAIL_DB) else {
+    let Ok(file) = open_file(directory, MAIL_DB) else {
         return Ok(None);
     };
     drop(file);
@@ -1010,7 +1094,7 @@ pub(crate) fn open_mail_db_rw_with_mode(
         .map_err(|_| error_envelope("mail_db", "Mailbox busy policy failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| error_envelope("mail_db", "Mailbox security policy failed."))?;
-    conn.pragma_update(None, "journal_mode", "DELETE")
+    ensure_delete_journal_mode(&conn, directory, MAIL_DB)
         .map_err(|_| error_envelope("mail_db", "Mailbox journal policy failed."))?;
     if synchronous_full {
         conn.pragma_update(None, "synchronous", "FULL")
@@ -2177,16 +2261,20 @@ impl MailboxFilterCaps {
         }
     }
 
-    fn unread_exclusions_sql(&self, msg_alias: &str) -> String {
+    fn unread_exclusions_sql_with_snooze(&self, msg_alias: &str, include_snooze: bool) -> String {
         let mut parts = Vec::new();
         self.push_common_non_junk(msg_alias, true, &mut parts);
-        if self.has_snooze {
+        if include_snooze && self.has_snooze {
             parts.push(format!(
                 "NOT {}",
                 active_snooze_sql(msg_alias, self.cols.has_thread_id)
             ));
         }
         parts.join(" AND ")
+    }
+
+    fn unread_exclusions_sql(&self, msg_alias: &str) -> String {
+        self.unread_exclusions_sql_with_snooze(msg_alias, true)
     }
 
     fn snoozed_inclusion_sql(&self, msg_alias: &str) -> String {
@@ -2209,50 +2297,129 @@ fn count_virtual_folder_totals(
     if !has_messages {
         return Ok((0, 0, 0, 0));
     }
-    let unread_cond = caps.unread_exclusions_sql("messages");
-    let unread_expr =
-        format!("COALESCE(SUM(CASE WHEN unread = 1 AND {unread_cond} THEN 1 ELSE 0 END), 0)");
-    let starred_expr = if caps.cols.has_starred {
-        "COALESCE(SUM(CASE WHEN starred = 1 THEN 1 ELSE 0 END), 0)"
+
+    let now_iso: Option<String> = if caps.has_snooze {
+        let now: String = db
+            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
+                row.get(0)
+            })
+            .map_err(|err| map_db_err(err, "mail_db", "Clock query failed."))?;
+        let has_active_snooze: bool = db
+            .query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM main.snooze s
+                     WHERE s.account_id COLLATE BINARY = ?1
+                       AND s.until_iso COLLATE BINARY > ?2
+                 )",
+                params![account_id, &now],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_db_err(err, "mail_db", "Snooze query failed."))?;
+        has_active_snooze.then_some(now)
     } else {
-        "0"
+        None
     };
-    let snoozed_expr = if caps.has_snooze {
-        let snoozed_cond = caps.snoozed_inclusion_sql("messages");
-        format!("COALESCE(SUM(CASE WHEN {snoozed_cond} THEN 1 ELSE 0 END), 0)")
+
+    let unread_cond = caps.unread_exclusions_sql_with_snooze("messages", now_iso.is_some());
+    let unread_sql = format!(
+        "SELECT COUNT(*)
+         FROM main.messages
+         WHERE account_id COLLATE BINARY = ?1
+           AND unread = 1
+           AND {unread_cond}"
+    );
+    let mut unread_stmt = db
+        .prepare_cached(&unread_sql)
+        .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
+    let unread_total: i64 = unread_stmt
+        .query_row([account_id], |row| row.get(0))
+        .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
+
+    let starred_total: i64 = if caps.cols.has_starred {
+        let mut starred_stmt = db
+            .prepare_cached(
+                "SELECT COUNT(*)
+                 FROM main.messages
+                 WHERE account_id COLLATE BINARY = ?1
+                   AND starred = 1",
+            )
+            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
+        starred_stmt
+            .query_row([account_id], |row| row.get(0))
+            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?
     } else {
-        "0".to_owned()
+        0
     };
-    let snoozed_inbox_unread_expr = if caps.has_snooze {
-        let active = active_snooze_sql("messages", caps.cols.has_thread_id);
+
+    let (snoozed_total, snoozed_inbox_unread_total) = if let Some(ref now) = now_iso {
+        let mut snooze_parts = Vec::new();
+        caps.push_common_non_junk("m", true, &mut snooze_parts);
+        let non_junk_cond = snooze_parts.join(" AND ");
         let inbox_folder_match = if caps.has_folder_well_known {
-            "(lower(messages.folder_path) = 'inbox' OR EXISTS (SELECT 1 FROM main.folders f WHERE f.account_id COLLATE BINARY = messages.account_id AND f.path COLLATE BINARY = messages.folder_path AND lower(COALESCE(f.well_known, '')) = 'inbox'))"
+            "(lower(m.folder_path) = 'inbox' OR EXISTS (SELECT 1 FROM main.folders f WHERE f.account_id COLLATE BINARY = m.account_id AND f.path COLLATE BINARY = m.folder_path AND lower(COALESCE(f.well_known, '')) = 'inbox'))"
         } else {
-            "lower(messages.folder_path) = 'inbox'"
+            "lower(m.folder_path) = 'inbox'"
         };
         let draft_guard = if caps.cols.has_is_draft {
-            " AND COALESCE(messages.is_draft, 0) = 0"
+            " AND COALESCE(m.is_draft, 0) = 0"
         } else {
             ""
         };
-        format!(
-            "COALESCE(SUM(CASE WHEN unread = 1{draft_guard} AND {inbox_folder_match} AND {active} THEN 1 ELSE 0 END), 0)"
-        )
+        let candidate_cte = if caps.cols.has_thread_id {
+            "WITH active_snoozes(tid) AS (
+                 SELECT DISTINCT thread_id
+                 FROM main.snooze
+                 WHERE account_id COLLATE BINARY = ?1
+                   AND until_iso COLLATE BINARY > ?2
+             ),
+             snoozed_candidates(id) AS (
+                 SELECT id FROM main.messages
+                 WHERE account_id COLLATE BINARY = ?1
+                   AND thread_id IN (SELECT tid FROM active_snoozes)
+                   AND COALESCE(thread_id, '') != ''
+                 UNION
+                 SELECT id FROM main.messages
+                 WHERE account_id COLLATE BINARY = ?1
+                   AND id IN (SELECT tid FROM active_snoozes)
+                   AND COALESCE(thread_id, '') = ''
+             )"
+        } else {
+            "WITH active_snoozes(tid) AS (
+                 SELECT DISTINCT thread_id
+                 FROM main.snooze
+                 WHERE account_id COLLATE BINARY = ?1
+                   AND until_iso COLLATE BINARY > ?2
+             ),
+             snoozed_candidates(id) AS (
+                 SELECT id FROM main.messages
+                 WHERE account_id COLLATE BINARY = ?1
+                   AND id IN (SELECT tid FROM active_snoozes)
+             )"
+        };
+        let snooze_sql = format!(
+            "{candidate_cte}
+             SELECT
+                 COALESCE(SUM(CASE WHEN {non_junk_cond} THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN m.unread = 1{draft_guard} AND {inbox_folder_match} THEN 1 ELSE 0 END), 0)
+             FROM snoozed_candidates c
+             JOIN main.messages m ON m.id = c.id AND m.account_id COLLATE BINARY = ?1"
+        );
+        let mut snooze_stmt = db
+            .prepare_cached(&snooze_sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
+        snooze_stmt
+            .query_row(params![account_id, now], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?
     } else {
-        "0".to_owned()
+        (0, 0)
     };
-    let sql = format!(
-        "SELECT {unread_expr}, {starred_expr}, {snoozed_expr}, {snoozed_inbox_unread_expr}
-         FROM main.messages
-         WHERE account_id COLLATE BINARY = ?1"
-    );
-    let mut stmt = db
-        .prepare_cached(&sql)
-        .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))?;
-    stmt.query_row([account_id], |row| {
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-    })
-    .map_err(|err| map_db_err(err, "mail_db", "Messages query failed."))
+
+    Ok((
+        unread_total,
+        starred_total,
+        snoozed_total,
+        snoozed_inbox_unread_total,
+    ))
 }
 
 fn virtual_folder_view(
