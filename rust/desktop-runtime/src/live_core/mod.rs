@@ -834,8 +834,8 @@ impl<E: PlatformEffects> LiveCore<E> {
         let body_session = morrow_mail_engine::storage::random_hex(16);
         let now_ms = now_epoch_ms();
         let body_started_at = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        let bot_controller =
-            live_sqlite.then(|| Arc::new(morrow_bot_server::runtime_bridge::ListenerController::new()));
+        let bot_controller = (live_sqlite && !sandboxed)
+            .then(|| Arc::new(morrow_bot_server::runtime_bridge::ListenerController::new()));
         let mut core = Self {
             directory,
             effects: Arc::new(Mutex::new(effects)),
@@ -1072,6 +1072,13 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.updater_wake.notify_manual_check();
     }
 
+    pub(crate) fn notify_updater_gate_watch(&self) {
+        if self.live_sqlite && self.with_state(|state| state.updater.is_watching_commit_cancel()) {
+            self.ensure_updater_thread();
+            self.updater_wake.notify_state_changed();
+        }
+    }
+
     pub(crate) fn active_spokes_count(&self) -> usize {
         self.active_spokes.load(Ordering::SeqCst)
     }
@@ -1093,6 +1100,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             self.notify_scheduled_wake();
             self.notify_action_wake();
             self.notify_bg_sync_wake();
+            self.notify_idle_wake();
             if self.live_sqlite {
                 if let Some(ref ctrl) = self.bot_controller {
                     ctrl.sync_state(&self.directory, bot_backend::make_host_mail_ops(self));
@@ -1126,6 +1134,7 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.notify_scheduled_wake();
         self.notify_action_wake();
         self.notify_bg_sync_wake();
+        self.notify_idle_wake();
         self.sync_bot_controller();
     }
 

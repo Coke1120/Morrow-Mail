@@ -945,6 +945,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                 state.updater.install()
             });
             if reply.get("error").is_none() {
+                core.updater_wake.notify_check_abort();
                 core.close_cached_db();
                 core.stop_bot_controller();
             }
@@ -1019,7 +1020,10 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                 core.notify_scheduled_wake();
                 core.notify_action_wake();
                 core.notify_bg_sync_wake();
+                core.notify_idle_wake();
                 core.sync_bot_controller();
+            } else {
+                core.notify_updater_gate_watch();
             }
             reply
         }

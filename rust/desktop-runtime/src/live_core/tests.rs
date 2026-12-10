@@ -20,13 +20,26 @@ use super::{
     MemorySandboxSecrets, PlatformEffects, MAIL_DB, TEMPLATES_DB,
 };
 
-#[derive(Default)]
 struct TestEffects {
     clipboard: Option<String>,
     external_urls: Vec<String>,
     launched_urls: Vec<String>,
     native_browser_urls: bool,
+    sandboxed: bool,
     secrets: MemorySandboxSecrets,
+}
+
+impl Default for TestEffects {
+    fn default() -> Self {
+        Self {
+            clipboard: None,
+            external_urls: Vec::new(),
+            launched_urls: Vec::new(),
+            native_browser_urls: false,
+            sandboxed: true,
+            secrets: MemorySandboxSecrets::default(),
+        }
+    }
 }
 
 impl PlatformEffects for TestEffects {
@@ -97,7 +110,7 @@ impl PlatformEffects for TestEffects {
     }
 
     fn secrets_status(&self) -> Value {
-        json!({ "mode": "memory", "sandboxed": true })
+        json!({ "mode": "memory", "sandboxed": self.sandboxed })
     }
 }
 
@@ -8392,9 +8405,40 @@ fn bu4_bot_listener_on_demand_quiescence_and_drop_lifecycle() {
         );
     }
 
-    // 2. live_sqlite == true: default enabled: false starts ZERO socket; mint+enable binds on demand.
+    // 1b. live_sqlite == true && sandboxed == true (--live-profile) must NEVER bind 127.0.0.1:47831.
+    let dir_sb = temp_profile();
+    let mut effects_sb = TestEffects::default();
+    seed_live_action_imap_db(dir_sb.path(), &mut effects_sb, "acct-1");
+    {
+        let core_sb =
+            LiveCore::new_with_options(dir_sb.path().to_path_buf(), effects_sb, false, true)
+                .unwrap();
+        let minted_sb = core_sb.reply(
+            Window::Main,
+            &json!({
+                "channel": "bot:mintGrant",
+                "payload": { "label": "SandboxLive", "platform": "grok_bot", "accountIds": ["acct-1"] }
+            }),
+        );
+        assert_eq!(minted_sb["value"]["success"], true, "{minted_sb}");
+        let en_sb = core_sb.reply(
+            Window::Main,
+            &json!({ "channel": "bot:setEnabled", "payload": { "enabled": true } }),
+        );
+        assert_eq!(en_sb["value"]["success"], true, "{en_sb}");
+        assert_eq!(en_sb["value"]["data"]["listen"]["listening"], false, "{en_sb}");
+        assert!(
+            std::net::TcpStream::connect("127.0.0.1:47831").is_err(),
+            "live_sqlite && sandboxed must never bind 127.0.0.1:47831"
+        );
+    }
+
+    // 2. live_sqlite == true && sandboxed == false: default enabled: false starts ZERO socket; mint+enable binds on demand.
     let dir_live = temp_profile();
-    let mut effects_live = TestEffects::default();
+    let mut effects_live = TestEffects {
+        sandboxed: false,
+        ..TestEffects::default()
+    };
     seed_live_action_imap_db(dir_live.path(), &mut effects_live, "acct-1");
     let core =
         LiveCore::new_with_options(dir_live.path().to_path_buf(), effects_live, false, true)
@@ -8498,7 +8542,10 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
     morrow_mail_engine::transport::set_online(true);
 
     let dir = temp_profile();
-    let mut effects = TestEffects::default();
+    let mut effects = TestEffects {
+        sandboxed: false,
+        ..TestEffects::default()
+    };
     seed_live_action_imap_db(dir.path(), &mut effects, "acct-1");
     {
         let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
@@ -8829,8 +8876,26 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
     );
     assert_eq!(st_mr, 200, "{mr_reply}");
 
-    let poll_deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    if mr_reply["data"]["state"] != "completed" {
+        let poll_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            let phase: Option<String> = db
+                .query_row(
+                    "SELECT phase FROM mail_actions WHERE account_id = 'acct-1' AND message_id = 'm-async' ORDER BY created_at DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            if phase.as_deref() == Some("closed") {
+                break;
+            }
+            assert!(
+                Instant::now() < poll_deadline,
+                "mail.mark_read mail_actions did not settle: {phase:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let (st_poll, pol) = bu4_http_call_bot(
             &full_bearer_write,
             &installation_id,
@@ -8842,11 +8907,8 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
             }),
         );
         assert_eq!(st_poll, 200, "{pol}");
-        if pol["data"]["state"] == "completed" {
-            break;
-        }
-        assert!(Instant::now() < poll_deadline, "mail.mark_read poll timed out: {pol}");
-        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(pol["data"]["state"], "completed", "{pol}");
+        assert_eq!(pol["data"]["idempotentReplay"], true, "{pol}");
     }
 
     let (st_ar, ar_reply) = bu4_http_call_bot(
@@ -8889,6 +8951,27 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
     assert_eq!(tr_rej["data"]["errorCode"], "UNSUPPORTED_OPERATION");
 
     drop(core);
+
+    // Regression: list_cached_messages(..., "drafts") on schema lacking messages.is_draft and no drafts folder must not panic.
+    let no_draft_dir = temp_profile();
+    {
+        let conn = Connection::open(no_draft_dir.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, display_name TEXT, auth_kind TEXT);
+             INSERT INTO accounts (id, email, display_name, auth_kind) VALUES ('acct-nodraft', 'nd@example.test', 'ND', 'password');
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT, well_known TEXT, provider_id TEXT);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES ('acct-nodraft', 'INBOX', 'Inbox', 'inbox', '');
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, thread_id TEXT, subject TEXT, date_iso TEXT, list_sort_ts INTEGER, unread INTEGER);"
+        )
+        .unwrap();
+    }
+    let nd_core =
+        LiveCore::new_with_options(no_draft_dir.path().to_path_buf(), TestEffects::default(), false, true)
+            .unwrap();
+    let ops = super::bot_backend::make_host_mail_ops(&nd_core);
+    let drafts_res = ops.list_cached_messages("acct-nodraft", "drafts", 10).unwrap();
+    assert!(drafts_res.items.is_empty());
+    drop(nd_core);
 }
 
 #[test]
@@ -9013,7 +9096,7 @@ fn bu4_updater_ephemeral_http_macos_preflight_cache_and_bu5_cancel_reset() {
     let canon_root = super::updater::strip_windows_verbatim(
         std::fs::canonicalize(app_root.path()).unwrap(),
     );
-    let bundle_path = canon_root.join("Morrow Mail.app");
+    let bundle_path = canon_root.join("Custom Morrow.app");
     std::fs::create_dir_all(&bundle_path).unwrap();
 
     let dir = temp_profile();
@@ -9040,7 +9123,6 @@ fn bu4_updater_ephemeral_http_macos_preflight_cache_and_bu5_cancel_reset() {
         super::updater::InstallEnv::PackagedMacApp {
             bundle_path: bundle_path.clone(),
             arch: ARCH,
-            bundle_name: "Morrow Mail.app".to_owned(),
         },
         srv.base_url.clone(),
         "2.2.0".to_owned(),
@@ -9074,6 +9156,10 @@ fn bu4_updater_ephemeral_http_macos_preflight_cache_and_bu5_cancel_reset() {
 
     // Prepare install -> closes gate & blocks #1198 background settlement until cancelled.
     let inst = core.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
+    assert!(
+        !super::updater::execute_single_check_cycle(&core),
+        "execute_single_check_cycle must abort while gate_closed || installing"
+    );
     let nonce = inst["updatePrepareForInstall"]["nonce"]
         .as_str()
         .expect("nonce")
@@ -9113,13 +9199,10 @@ fn bu4_updater_ephemeral_http_macos_preflight_cache_and_bu5_cancel_reset() {
         imap_srv.commands.lock().unwrap().is_empty(),
         "gateClosed must hold #1198 settlement until host cancels quit"
     );
+    let _ = core.drain_all_events();
     std::fs::remove_file(&commit_path).unwrap();
 
-    // Poll host:updateGetState -> reconciles cancellation cleanly, resumes #1198, allows re-install!
-    let reconciled = core.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
-    assert_eq!(reconciled["value"]["gateClosed"], false, "{reconciled}");
-    assert_eq!(reconciled["value"]["installing"], false, "{reconciled}");
-
+    // run_updater_loop 250ms commit watcher must automatically reconcile & resume #1198 WITHOUT host:updateGetState polling!
     let resume_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
@@ -9133,9 +9216,21 @@ fn bu4_updater_ephemeral_http_macos_preflight_cache_and_bu5_cancel_reset() {
         if phase == "closed" {
             break;
         }
-        assert!(Instant::now() < resume_deadline, "pending action did not resume after cancel");
+        assert!(Instant::now() < resume_deadline, "pending action did not auto-resume after BU-5 cancel");
         std::thread::sleep(Duration::from_millis(25));
     }
+    let events = core.drain_all_events();
+    assert!(
+        events.iter().any(|(_, batch)| {
+            batch.iter().any(|ev| {
+                ev["channel"] == "host:updateState" && ev["payload"]["gateClosed"] == false
+            })
+        }),
+        "auto-reconcile must broadcast host:updateState gateClosed=false: {events:?}"
+    );
+    let reconciled = core.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+    assert_eq!(reconciled["value"]["gateClosed"], false, "{reconciled}");
+    assert_eq!(reconciled["value"]["installing"], false, "{reconciled}");
 
     // Re-triggering host:updateInstall works cleanly and spctl reject sets manualRequired without commit file.
     let spki2 = bu4_decode_hex(TEST_SPKI_HEX);
@@ -9143,7 +9238,6 @@ fn bu4_updater_ephemeral_http_macos_preflight_cache_and_bu5_cancel_reset() {
         super::updater::InstallEnv::PackagedMacApp {
             bundle_path,
             arch: ARCH,
-            bundle_name: "Morrow Mail.app".to_owned(),
         },
         srv.base_url.clone(),
         "2.2.0".to_owned(),
@@ -9254,4 +9348,156 @@ fn bu4_updater_windows_nsis_latest_yml_and_sha512_preflight() {
     assert_eq!(after["value"]["gateClosed"], false);
     assert_eq!(after["value"]["installing"], false);
     drop(core);
+}
+
+#[test]
+fn bu4_updater_drop_cancels_inflight_download_without_blocking() {
+    use morrow_updater_policy::manifest::TrustedKey;
+    use std::{
+        io::{BufRead as _, BufReader as StdBufReader, Write as _},
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+        time::{Duration, Instant},
+    };
+
+    const TEST_SPKI_HEX: &str =
+        "302a300506032b65700321009239e1b113043a0610826a9aea35d9d72df6b5b276ea787f7e049b979e2c9c7f";
+    #[cfg(target_arch = "aarch64")]
+    const ARCH: &str = "arm64";
+    #[cfg(not(target_arch = "aarch64"))]
+    const ARCH: &str = "x64";
+    #[cfg(target_arch = "aarch64")]
+    const SIGNED_MANIFEST: &str = r#"{"schemaVersion":1,"platform":"darwin","arch":"arm64","version":"9.9.0","url":"https://github.com/Coke1120/Morrow-Mail/releases/download/v9.9.0/Morrow-Mail-arm64-mac.zip","size":722,"sha256":"697e8ff277829a4f980720b3e79bbec58fc55dcaa22d6befa7510dd0c7551aac"}"#;
+    #[cfg(not(target_arch = "aarch64"))]
+    const SIGNED_MANIFEST: &str = r#"{"schemaVersion":1,"platform":"darwin","arch":"x64","version":"9.9.0","url":"https://github.com/Coke1120/Morrow-Mail/releases/download/v9.9.0/Morrow-Mail-x64-mac.zip","size":722,"sha256":"a85d20584377050c4a3a65772c9287c2d6bbe0f1cc3f8b62623a27e76adc178b"}"#;
+    #[cfg(target_arch = "aarch64")]
+    const SIGNED_SIG: &str = "KN8sQ76lQGLvpcYYDP9Fy0ScOdL8Jo4iIRXTIHzZEfoW1JzNZXhr2kbwa+ao7CU5wvcGF3JqoAaiNf6RL8nTAA==";
+    #[cfg(not(target_arch = "aarch64"))]
+    const SIGNED_SIG: &str = "H9tXZKSQzVW6f5p37I7Og7e4lcwxAZ051zRXCqPVMk8cJUNbsC+bomim0+fbXVVm4E+ajPbb9cxLIzs1tum4Aw==";
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let stalled_started = Arc::new(AtomicBool::new(false));
+    let stalled_srv = Arc::clone(&stalled_started);
+    let held_sockets: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let held_srv = Arc::clone(&held_sockets);
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let srv_handle = std::thread::spawn(move || {
+        let m_path = format!("/latest/download/update-manifest-macos-{ARCH}.json");
+        let s_path = format!("{m_path}.sig");
+        let z_path = format!("/download/v9.9.0/Morrow-Mail-{ARCH}-mac.zip");
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut s, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+            let mut req_line = String::new();
+            if rdr.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            loop {
+                let mut hdr = String::new();
+                if rdr.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                    break;
+                }
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            if path == m_path {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    SIGNED_MANIFEST.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(SIGNED_MANIFEST.as_bytes());
+            } else if path == s_path {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    SIGNED_SIG.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(SIGNED_SIG.as_bytes());
+            } else if path == z_path {
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 722\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(b"PK\x03\x04partial");
+                let _ = s.flush();
+                stalled_srv.store(true, Ordering::SeqCst);
+                held_srv.lock().unwrap().push(s);
+            } else {
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+    });
+
+    struct SrvGuard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for SrvGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let _srv_guard = SrvGuard(stop, Some(srv_handle));
+
+    let app_root = temp_profile();
+    let bundle_path = app_root.path().join("Morrow Mail.app");
+    std::fs::create_dir_all(&bundle_path).unwrap();
+    let dir = temp_profile();
+    let core = LiveCore::new_with_options(dir.path().to_path_buf(), TestEffects::default(), false, true)
+        .unwrap();
+    let spki = bu4_decode_hex(TEST_SPKI_HEX);
+    let key = TrustedKey::from_ed25519_spki(&spki).unwrap();
+    core.configure_test_updater(
+        super::updater::InstallEnv::PackagedMacApp {
+            bundle_path,
+            arch: ARCH,
+        },
+        format!("http://127.0.0.1:{port}"),
+        "2.2.0".to_owned(),
+        Some(key),
+        Some(true),
+    );
+
+    let part_path = dir
+        .path()
+        .join("updates")
+        .join("v9.9.0")
+        .join(format!("Morrow-Mail-{ARCH}-mac.zip.part"));
+    let _ = core.reply(Window::Main, &json!({ "channel": "host:updateCheck" }));
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while !(stalled_started.load(Ordering::SeqCst) && part_path.exists()) {
+        if Instant::now() >= wait_deadline {
+            let st = core.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+            panic!(
+                "stalled download did not reach partial write (stalled={}, part={}, state={st})",
+                stalled_started.load(Ordering::SeqCst),
+                part_path.exists()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Dropping LiveCore while download socket is still open must abort promptly and delete .part.
+    let drop_start = Instant::now();
+    drop(core);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(3),
+        "LiveCore::drop blocked {:?} waiting on stalled download",
+        drop_start.elapsed()
+    );
+    assert!(
+        !part_path.exists(),
+        "aborted download must clean up .part file"
+    );
+    drop(held_sockets);
 }

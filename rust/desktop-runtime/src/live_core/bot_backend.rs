@@ -807,7 +807,8 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
 
         let capped_limit = limit.clamp(1, MAX_LIMIT);
         let folder_paths = resolve_canonical_folder_paths(&conn, account_id, folder)?;
-        if folder_paths.is_empty() && folder != "drafts" {
+        let cols = MsgCols::detect(&conn);
+        if folder_paths.is_empty() && !(folder == "drafts" && cols.has_is_draft) {
             return Ok(CachedMessageList {
                 items: Vec::new(),
                 more_available: false,
@@ -817,7 +818,6 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             });
         }
 
-        let cols = MsgCols::detect(&conn);
         let select_cols = cols.summary_select_exprs();
         let mut bindings: Vec<SqlValue> = Vec::new();
         bindings.push(SqlValue::Text(account_id.to_owned()));
@@ -841,7 +841,16 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
                 format!("({} OR COALESCE(m.is_draft, 0) = 1)", folder_conds[0])
             }
         } else {
-            let mut parts = vec![folder_conds.remove(0)];
+            let Some(folder_cond) = folder_conds.into_iter().next() else {
+                return Ok(CachedMessageList {
+                    items: Vec::new(),
+                    more_available: false,
+                    warnings: Vec::new(),
+                    folders,
+                    cache_stats,
+                });
+            };
+            let mut parts = vec![folder_cond];
             if cols.has_is_draft {
                 parts.push("COALESCE(m.is_draft, 0) = 0".to_owned());
             }
