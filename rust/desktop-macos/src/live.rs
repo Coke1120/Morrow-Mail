@@ -13,8 +13,9 @@ use std::{
 
 use morrow_desktop_runtime::{
     live_core::{
-        is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore,
-        MailNotificationRequest, MemorySandboxSecrets, NotificationDelivery, PlatformEffects,
+        is_allowed_readable_file, now_epoch_ms, scan_startup_recovery, ClipboardOutput,
+        ExternalUrlOutput, LiveCore, MailNotificationRequest, MemorySandboxSecrets,
+        NotificationDelivery, PlatformEffects, RecoveryScan,
     },
     paths::{
         resolve as resolve_runtime_paths, select_default_user_data_dir, Environment, Platform,
@@ -549,6 +550,16 @@ impl PlatformEffects for MacOsEffects {
             }),
         }
     }
+
+    fn startup_recovery(&self, directory: &Path) -> RecoveryScan {
+        let bundle_and_parent = current_app_bundle_and_parent();
+        startup_recovery_with_bundle(
+            directory,
+            bundle_and_parent
+                .as_ref()
+                .map(|(bundle, parent)| (bundle.as_path(), parent.as_path())),
+        )
+    }
 }
 
 fn validate_profile_dir_under(directory: &Path, temp: &Path) -> io::Result<PathBuf> {
@@ -867,6 +878,11 @@ impl LiveProfile {
         self.core.directory()
     }
 
+    pub fn is_sandboxed_effects(&self) -> bool {
+        self.core
+            .with_effects(|effects| matches!(effects.secrets, MacOsSecrets::Memory(_)))
+    }
+
     pub fn open_external_url(&self, url: &str) -> Result<ExternalUrlOutput, String> {
         self.core
             .with_effects(|effects| effects.open_external_url(url))
@@ -912,6 +928,544 @@ impl LiveProfile {
             Err(msg) => json!({ "error": msg }),
         }
     }
+}
+
+pub const PENDING_INSTALL_COMMIT_FILE: &str = "pending-install-commit.json";
+pub const PENDING_INSTALL_MAX_AGE_MS: u64 = 120_000;
+const MAX_COMMIT_BYTES: u64 = 32 * 1024;
+const MAX_UPDATE_JSON_BYTES: u64 = 16 * 1024;
+const MACOS_APP_ID: &str = "com.coke1120.morrow-mail";
+const MACOS_EXECUTABLE_NAME: &str = "morrow-desktop-macos";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMacosInstallCommit {
+    pub version: String,
+    pub target_path: PathBuf,
+    pub staging_dir: PathBuf,
+    pub artifact_path: PathBuf,
+    pub expected_digest: String,
+    pub expected_size: u64,
+}
+
+pub fn current_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+pub fn app_bundle_and_parent_from_exe(executable: &Path) -> Option<(PathBuf, PathBuf)> {
+    let macos_dir = executable
+        .parent()
+        .filter(|dir| dir.ends_with("Contents/MacOS"))?;
+    let contents_dir = macos_dir.parent()?;
+    let bundle = contents_dir.parent()?;
+    let name = bundle.file_name()?.to_str()?;
+    if !name.ends_with(".app") || name == ".app" {
+        return None;
+    }
+    let parent = bundle.parent()?.to_path_buf();
+    Some((bundle.to_path_buf(), parent))
+}
+
+pub fn current_app_bundle_and_parent() -> Option<(PathBuf, PathBuf)> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    app_bundle_and_parent_from_exe(&exe)
+}
+
+pub fn ensure_clean_abs_path(path: &Path) -> Result<(), String> {
+    morrow_updater_policy::execution::ensure_clean_path(path).map_err(|e| e.to_string())
+}
+
+pub fn write_private_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::io::Write as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    ensure_clean_abs_path(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Missing parent directory".to_owned())?;
+    let parent_meta =
+        fs::symlink_metadata(parent).map_err(|_| "Missing parent directory".to_owned())?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err("Unsafe parent directory".to_owned());
+    }
+    if let Ok(existing) = fs::symlink_metadata(path) {
+        if existing.file_type().is_symlink() || !existing.is_file() {
+            return Err("Unsafe existing target file".to_owned());
+        }
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Invalid filename".to_owned())?;
+    let seq = now_epoch_ms();
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let fd = open(
+        &tmp,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(|e| format!("Failed creating temporary file: {e}"))?;
+    let mut file = File::from(fd);
+    let fmeta = file.metadata().map_err(|e| e.to_string())?;
+    if !fmeta.is_file() || fmeta.nlink() != 1 || (fmeta.mode() & 0o077) != 0 {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err("Unsafe temporary file permissions".to_owned());
+    }
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed writing temporary file: {err}"));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed committing atomic file: {err}"));
+    }
+    Ok(())
+}
+
+pub fn read_private_json_nofollow(
+    path: &Path,
+    expected_uid: u32,
+    max_bytes: u64,
+) -> Result<Value, String> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    ensure_clean_abs_path(path)?;
+    let lmeta = fs::symlink_metadata(path).map_err(|_| "Missing private JSON file".to_owned())?;
+    if lmeta.file_type().is_symlink()
+        || !lmeta.is_file()
+        || lmeta.nlink() != 1
+        || lmeta.uid() != expected_uid
+        || (lmeta.mode() & 0o077) != 0
+        || lmeta.len() == 0
+        || lmeta.len() > max_bytes
+    {
+        return Err("Unsafe private JSON metadata".to_owned());
+    }
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| "Failed opening private JSON safely".to_owned())?;
+    let file = File::from(fd);
+    let fmeta = file
+        .metadata()
+        .map_err(|_| "Failed stating JSON file".to_owned())?;
+    if !fmeta.is_file()
+        || fmeta.nlink() != 1
+        || fmeta.uid() != expected_uid
+        || (fmeta.mode() & 0o077) != 0
+        || fmeta.dev() != lmeta.dev()
+        || fmeta.ino() != lmeta.ino()
+        || fmeta.len() != lmeta.len()
+    {
+        return Err("Private JSON identity mismatch".to_owned());
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Failed reading private JSON".to_owned())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err("Private JSON exceeds size limit".to_owned());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "Invalid private JSON".to_owned())
+}
+
+pub fn verify_private_staging_dir(dir: &Path, expected_uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    ensure_clean_abs_path(dir)?;
+    let meta = fs::symlink_metadata(dir).map_err(|_| "Missing staging directory".to_owned())?;
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || meta.uid() != expected_uid
+        || (meta.mode() & 0o077) != 0
+    {
+        return Err("Unsafe update staging directory permissions".to_owned());
+    }
+    if fs::canonicalize(dir).map_err(|_| "Invalid staging directory".to_owned())? != dir {
+        return Err("Staging directory traverses symlink".to_owned());
+    }
+    Ok(())
+}
+
+pub fn verify_macho_64_executable(exe_path: &Path, expected_arch: &str) -> Result<(), String> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    ensure_clean_abs_path(exe_path)?;
+    let lmeta =
+        fs::symlink_metadata(exe_path).map_err(|_| "Missing bundle executable".to_owned())?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() || lmeta.len() < 32 {
+        return Err("Invalid bundle executable".to_owned());
+    }
+    let fd = open(
+        exe_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| "Failed opening bundle executable".to_owned())?;
+    let mut file = File::from(fd);
+    let fmeta = file
+        .metadata()
+        .map_err(|_| "Invalid bundle executable".to_owned())?;
+    if !fmeta.is_file() || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+        return Err("Bundle executable identity mismatch".to_owned());
+    }
+    let mut header = [0u8; 32];
+    file.read_exact(&mut header)
+        .map_err(|_| "Invalid bundle Mach-O header".to_owned())?;
+    let expected_cputype: u32 = match expected_arch {
+        "arm64" => 0x0100_000c,
+        "x64" => 0x0100_0007,
+        _ => return Err("Unsupported architecture".to_owned()),
+    };
+    let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
+    let (cputype, filetype) = match magic {
+        0xfeed_facf => (
+            u32::from_le_bytes(header[4..8].try_into().unwrap()),
+            u32::from_le_bytes(header[12..16].try_into().unwrap()),
+        ),
+        0xcffa_edfe => (
+            u32::from_be_bytes(header[4..8].try_into().unwrap()),
+            u32::from_be_bytes(header[12..16].try_into().unwrap()),
+        ),
+        _ => return Err("Unsupported Mach-O architecture".to_owned()),
+    };
+    if cputype != expected_cputype || filetype != 2 {
+        return Err("Mach-O architecture or executable type mismatch".to_owned());
+    }
+    Ok(())
+}
+
+pub fn validate_plist_json(plist: &Value, expected_version: &str) -> Result<(), String> {
+    if plist["CFBundleIdentifier"].as_str() != Some(MACOS_APP_ID) {
+        return Err("Application bundle identifier mismatch".to_owned());
+    }
+    if plist["CFBundleShortVersionString"].as_str() != Some(expected_version) {
+        return Err("Application bundle version mismatch".to_owned());
+    }
+    if plist["CFBundleExecutable"].as_str() != Some(MACOS_EXECUTABLE_NAME) {
+        return Err("Application bundle executable mismatch".to_owned());
+    }
+    Ok(())
+}
+
+pub fn clear_pending_install_commit(profile_dir: &Path) {
+    let updates_dir = profile_dir.join("updates");
+    let Ok(dir_meta) = fs::symlink_metadata(&updates_dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let commit_path = updates_dir.join(PENDING_INSTALL_COMMIT_FILE);
+    let Ok(file_meta) = fs::symlink_metadata(&commit_path) else {
+        return;
+    };
+    if !file_meta.file_type().is_symlink() && file_meta.is_file() {
+        let _ = fs::remove_file(&commit_path);
+    }
+}
+
+pub fn take_and_validate_macos_install_commit(
+    profile_dir: &Path,
+    expected_target_app: &Path,
+    current_app_version: &str,
+    current_pid: u32,
+    now_ms: u64,
+) -> Result<Option<PendingMacosInstallCommit>, String> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let updates_dir = profile_dir.join("updates");
+    let dir_meta = match fs::symlink_metadata(&updates_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("Failed inspecting updates directory: {err}")),
+    };
+    let uid = current_uid();
+    if dir_meta.file_type().is_symlink()
+        || !dir_meta.is_dir()
+        || dir_meta.uid() != uid
+        || (dir_meta.mode() & 0o077) != 0
+    {
+        return Err("Unsafe updates directory permissions".to_owned());
+    }
+
+    let commit_path = updates_dir.join(PENDING_INSTALL_COMMIT_FILE);
+    let lmeta = match fs::symlink_metadata(&commit_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("Failed inspecting pending install commit: {err}")),
+    };
+    if lmeta.file_type().is_symlink()
+        || !lmeta.is_file()
+        || lmeta.nlink() != 1
+        || lmeta.uid() != uid
+        || (lmeta.mode() & 0o077) != 0
+    {
+        return Err("Unsafe pending install commit metadata".to_owned());
+    }
+    if lmeta.len() == 0 || lmeta.len() > MAX_COMMIT_BYTES {
+        let _ = fs::remove_file(&commit_path);
+        return Err("Pending install commit size out of bounds".to_owned());
+    }
+
+    let fd = open(
+        &commit_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| "Failed opening pending install commit safely".to_owned())?;
+    let file = File::from(fd);
+    let fmeta = file
+        .metadata()
+        .map_err(|_| "Failed stating pending install commit".to_owned())?;
+    if !fmeta.is_file()
+        || fmeta.nlink() != 1
+        || fmeta.uid() != uid
+        || (fmeta.mode() & 0o077) != 0
+        || fmeta.dev() != lmeta.dev()
+        || fmeta.ino() != lmeta.ino()
+        || fmeta.len() != lmeta.len()
+    {
+        return Err("Pending install commit identity mismatch".to_owned());
+    }
+    let mut bytes = Vec::new();
+    let read_res = file.take(MAX_COMMIT_BYTES + 1).read_to_end(&mut bytes);
+    let _ = fs::remove_file(&commit_path);
+    read_res.map_err(|_| "Failed reading pending install commit".to_owned())?;
+    if bytes.len() as u64 > MAX_COMMIT_BYTES {
+        return Err("Pending install commit exceeds size limit".to_owned());
+    }
+
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "Invalid pending install commit JSON".to_owned())?;
+    if parsed["schemaVersion"].as_u64() != Some(1) {
+        return Err("Unsupported pending install commit schema".to_owned());
+    }
+    if parsed["pid"].as_u64() != Some(u64::from(current_pid)) {
+        return Err("Pending install commit PID mismatch".to_owned());
+    }
+    if parsed["platform"].as_str() != Some("darwin") {
+        return Err("Pending install commit platform mismatch".to_owned());
+    }
+    let created_at_ms = parsed["createdAtMs"]
+        .as_u64()
+        .ok_or_else(|| "Missing pending install commit timestamp".to_owned())?;
+    if now_ms.saturating_sub(created_at_ms) > PENDING_INSTALL_MAX_AGE_MS
+        || created_at_ms.saturating_sub(now_ms) > 5_000
+    {
+        return Err("Expired pending install commit".to_owned());
+    }
+
+    let version = parsed["version"]
+        .as_str()
+        .ok_or_else(|| "Missing pending install commit version".to_owned())?;
+    if morrow_updater_policy::manifest::compare_versions(version, current_app_version)
+        .map_err(|e| e.to_string())?
+        != std::cmp::Ordering::Greater
+    {
+        return Err("Pending install commit is not newer than running version".to_owned());
+    }
+
+    let target_str = parsed["targetPath"]
+        .as_str()
+        .ok_or_else(|| "Missing targetPath".to_owned())?;
+    let staging_str = parsed["stagingDir"]
+        .as_str()
+        .ok_or_else(|| "Missing stagingDir".to_owned())?;
+    let artifact_str = parsed["artifactPath"]
+        .as_str()
+        .ok_or_else(|| "Missing artifactPath".to_owned())?;
+    let expected_digest = parsed["expectedDigest"]
+        .as_str()
+        .ok_or_else(|| "Missing expectedDigest".to_owned())?;
+    let expected_size = parsed["expectedSize"]
+        .as_u64()
+        .filter(|&sz| (1..=morrow_updater_policy::manifest::ARCHIVE_LIMIT).contains(&sz))
+        .ok_or_else(|| "Invalid expectedSize".to_owned())?;
+    if expected_digest.len() != 64
+        || !expected_digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("Invalid expectedDigest".to_owned());
+    }
+
+    let target_path = PathBuf::from(target_str);
+    let staging_dir = PathBuf::from(staging_str);
+    let artifact_path = PathBuf::from(artifact_str);
+    ensure_clean_abs_path(&target_path)?;
+    ensure_clean_abs_path(&staging_dir)?;
+    ensure_clean_abs_path(&artifact_path)?;
+
+    let canon_expected_target = fs::canonicalize(expected_target_app)
+        .map_err(|_| "Invalid running application bundle".to_owned())?;
+    let canon_target = fs::canonicalize(&target_path)
+        .map_err(|_| "Invalid target application bundle".to_owned())?;
+    if canon_target != canon_expected_target {
+        return Err("Pending install target does not match running bundle".to_owned());
+    }
+
+    let canon_target_str = canon_target
+        .to_str()
+        .ok_or_else(|| "Invalid target UTF-8 path".to_owned())?;
+    let canon_staging =
+        fs::canonicalize(&staging_dir).map_err(|_| "Missing staging directory".to_owned())?;
+    let canon_staging_str = canon_staging
+        .to_str()
+        .ok_or_else(|| "Invalid staging UTF-8 path".to_owned())?;
+    morrow_updater_policy::launcher::validate_staging_location(canon_staging_str, canon_target_str)
+        .map_err(|e| e.to_string())?;
+    verify_private_staging_dir(&canon_staging, uid)?;
+
+    let art_meta =
+        fs::symlink_metadata(&artifact_path).map_err(|_| "Missing update artifact".to_owned())?;
+    if art_meta.file_type().is_symlink() || !art_meta.is_file() || art_meta.len() != expected_size {
+        return Err("Invalid update artifact metadata".to_owned());
+    }
+
+    Ok(Some(PendingMacosInstallCommit {
+        version: version.to_owned(),
+        target_path: canon_target,
+        staging_dir: canon_staging,
+        artifact_path,
+        expected_digest: expected_digest.to_owned(),
+        expected_size,
+    }))
+}
+
+fn read_rolled_back_manual_trust_reason(dir: &Path, expected_target: Option<&Path>) -> bool {
+    let Ok(canon_base) = fs::canonicalize(dir) else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(&canon_base) else {
+        return false;
+    };
+    let uid = current_uid();
+    let mut newest: Option<(std::time::SystemTime, Value)> = None;
+    for entry in entries.flatten().take(100) {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".morrow-update-") {
+            continue;
+        }
+        let staging = canon_base.join(name_str);
+        let Ok(meta) = fs::symlink_metadata(&staging) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let journal_path = staging.join("journal.json");
+        let Ok(jmeta) = fs::symlink_metadata(&journal_path) else {
+            continue;
+        };
+        let Ok(journal) = read_private_json_nofollow(&journal_path, uid, MAX_UPDATE_JSON_BYTES)
+        else {
+            continue;
+        };
+        if let Some(target) = expected_target {
+            if journal["target"].as_str() != target.to_str() {
+                continue;
+            }
+        }
+        let modified = jmeta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if newest.as_ref().is_none_or(|(prev, _)| modified > *prev) {
+            newest = Some((modified, journal));
+        }
+    }
+    newest.is_some_and(|(_, j)| {
+        j["state"].as_str() == Some("rolled-back")
+            && j["reason"].as_str() == Some("UPDATE_MANUAL_TRUST")
+    })
+}
+
+pub fn startup_recovery_with_bundle(
+    profile_dir: &Path,
+    app_bundle_and_parent: Option<(&Path, &Path)>,
+) -> RecoveryScan {
+    let mut scan = scan_startup_recovery(profile_dir, "darwin");
+    let canon_profile = fs::canonicalize(profile_dir).ok();
+    if let Some((app_bundle, app_parent)) = app_bundle_and_parent {
+        let canon_parent = fs::canonicalize(app_parent).ok();
+        let canon_bundle = fs::canonicalize(app_bundle).ok();
+        if canon_parent.is_some() && canon_parent != canon_profile {
+            let parent_scan = scan_startup_recovery(app_parent, "darwin");
+            let bundle_str = canon_bundle
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .map(str::to_owned);
+            let mut merged: Vec<Value> = Vec::new();
+            if let Some(Value::Array(items)) = parent_scan.records {
+                for item in items {
+                    let staging_name = item["staging"].as_str().unwrap_or_default();
+                    let matches_bundle = bundle_str.as_deref().is_some_and(|target| {
+                        read_private_json_nofollow(
+                            &app_parent.join(staging_name).join("journal.json"),
+                            current_uid(),
+                            MAX_UPDATE_JSON_BYTES,
+                        )
+                        .ok()
+                        .and_then(|j| j["target"].as_str().map(|s| s == target))
+                        .unwrap_or(false)
+                    });
+                    if matches_bundle {
+                        merged.push(item);
+                    }
+                }
+            }
+            if let Some(Value::Array(items)) = scan.records {
+                merged.extend(items);
+            }
+            scan.records = (!merged.is_empty()).then_some(Value::Array(merged));
+            if scan.diagnostic.is_none() {
+                let has_matching_record = scan
+                    .records
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty());
+                if has_matching_record {
+                    scan.diagnostic = parent_scan.diagnostic;
+                }
+            }
+        }
+        let has_recovered = scan
+            .records
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|r| r["recovered"] == true));
+        if !has_recovered
+            && read_rolled_back_manual_trust_reason(
+                app_parent,
+                canon_bundle.as_deref().or(Some(app_bundle)),
+            )
+        {
+            scan.diagnostic =
+                Some(morrow_updater_policy::execution::MANUAL_TRUST_MESSAGE.to_owned());
+        }
+    }
+    if scan
+        .diagnostic
+        .as_ref()
+        .is_some_and(|d| d.contains("rolled-back"))
+        && read_rolled_back_manual_trust_reason(profile_dir, None)
+    {
+        scan.diagnostic = Some(morrow_updater_policy::execution::MANUAL_TRUST_MESSAGE.to_owned());
+    }
+    scan
 }
 
 pub fn website_data_store_uuid(profile_dir: &Path) -> io::Result<String> {
@@ -1437,5 +1991,163 @@ mod tests {
         let plain_res = live.prepare_receipt_pdf("syn-1", "m-1", "plain");
         let plain_doc = plain_res["value"]["html"].as_str().unwrap();
         assert!(plain_doc.contains("<div class=\"plain\""));
+    }
+
+    #[test]
+    fn macos_pending_install_commit_consumes_once_and_rejects_tamper() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_profile();
+        let canon_root = fs::canonicalize(root.path()).unwrap();
+        let profile = canon_root.join("profile");
+        let updates = profile.join("updates");
+        fs::create_dir_all(&updates).unwrap();
+        fs::set_permissions(&updates, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let target_app = canon_root.join("Morrow Mail.app");
+        let staging = canon_root.join(".morrow-update-v2.2.1");
+        fs::create_dir_all(&target_app).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let artifact = updates.join("Morrow-Mail-arm64-mac.zip");
+        fs::write(&artifact, b"zip-bytes").unwrap();
+
+        let now = 1_796_880_000_000u64;
+        let pid = std::process::id();
+        let commit_path = updates.join(PENDING_INSTALL_COMMIT_FILE);
+
+        assert_eq!(
+            take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now).unwrap(),
+            None
+        );
+
+        let valid_payload = json!({
+            "schemaVersion": 1,
+            "pid": pid,
+            "createdAtMs": now - 5_000,
+            "platform": "darwin",
+            "version": "2.2.1",
+            "targetPath": target_app,
+            "stagingDir": staging,
+            "artifactPath": artifact,
+            "expectedDigest": "a".repeat(64),
+            "expectedSize": 9
+        });
+        write_private_atomic_file(&commit_path, &serde_json::to_vec(&valid_payload).unwrap())
+            .unwrap();
+        let parsed = take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
+            .unwrap()
+            .expect("valid commit");
+        assert_eq!(parsed.version, "2.2.1");
+        assert_eq!(parsed.target_path, target_app);
+        assert_eq!(parsed.staging_dir, staging);
+        assert!(
+            !commit_path.exists(),
+            "commit must be removed on single read"
+        );
+
+        // Same-version and downgrade commits must be rejected and still deleted.
+        for bad_ver in ["2.2.0", "2.1.9"] {
+            let mut non_newer = valid_payload.clone();
+            non_newer["version"] = json!(bad_ver);
+            write_private_atomic_file(&commit_path, &serde_json::to_vec(&non_newer).unwrap())
+                .unwrap();
+            assert!(
+                take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
+                    .is_err(),
+                "expected version {bad_ver} vs 2.2.0 to be rejected"
+            );
+            assert!(!commit_path.exists());
+        }
+
+        // Expired and wrong-PID commits must fail and still be deleted.
+        let mut expired = valid_payload.clone();
+        expired["createdAtMs"] = json!(now - PENDING_INSTALL_MAX_AGE_MS - 1);
+        write_private_atomic_file(&commit_path, &serde_json::to_vec(&expired).unwrap()).unwrap();
+        assert!(
+            take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
+                .is_err()
+        );
+        assert!(!commit_path.exists());
+
+        let mut wrong_pid = valid_payload.clone();
+        wrong_pid["pid"] = json!(pid + 1);
+        write_private_atomic_file(&commit_path, &serde_json::to_vec(&wrong_pid).unwrap()).unwrap();
+        assert!(
+            take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
+                .is_err()
+        );
+        assert!(!commit_path.exists());
+
+        // Group/world-readable commit must be rejected.
+        write_private_atomic_file(&commit_path, &serde_json::to_vec(&valid_payload).unwrap())
+            .unwrap();
+        fs::set_permissions(&commit_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn macos_startup_recovery_scans_bundle_parent_for_manual_trust_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_profile();
+        let canon_root = fs::canonicalize(root.path()).unwrap();
+        let profile = canon_root.join("profile");
+        let apps_dir = canon_root.join("apps");
+        let target_app = apps_dir.join("Morrow Mail.app");
+        let other_app = apps_dir.join("Other.app");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&target_app).unwrap();
+        fs::create_dir_all(&other_app).unwrap();
+
+        let our_staging = apps_dir.join(".morrow-update-v2.2.1");
+        let other_staging = apps_dir.join(".morrow-update-v9.9.9");
+        fs::create_dir_all(&our_staging).unwrap();
+        fs::create_dir_all(&other_staging).unwrap();
+        fs::set_permissions(&our_staging, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&other_staging, fs::Permissions::from_mode(0o700)).unwrap();
+
+        write_private_atomic_file(
+            &our_staging.join("journal.json"),
+            &serde_json::to_vec(&json!({
+                "state": "rolled-back",
+                "version": "2.2.1",
+                "target": target_app,
+                "sha256": "0".repeat(64),
+                "size": 100,
+                "bytesWritten": 100,
+                "reason": "UPDATE_MANUAL_TRUST"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        write_private_atomic_file(
+            &other_staging.join("journal.json"),
+            &serde_json::to_vec(&json!({
+                "state": "failed",
+                "version": "9.9.9",
+                "target": other_app,
+                "sha256": "1".repeat(64),
+                "size": 100,
+                "bytesWritten": 100
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let scan = startup_recovery_with_bundle(&profile, Some((&target_app, &apps_dir)));
+        assert_eq!(
+            scan.diagnostic.as_deref(),
+            Some(morrow_updater_policy::execution::MANUAL_TRUST_MESSAGE)
+        );
+        let recs = scan.records.unwrap();
+        let arr = recs.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["staging"], ".morrow-update-v2.2.1");
+        assert_eq!(arr[0]["state"], "rolled-back");
     }
 }

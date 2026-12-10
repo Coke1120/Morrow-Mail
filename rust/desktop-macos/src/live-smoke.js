@@ -549,12 +549,22 @@ const offPrep = morrow.on("host:updatePrepareForInstall", e => prepareEvents.pus
 const offResume = morrow.on("host:updateResume", e => resumeEvents.push(e));
 const offUpdState = morrow.on("host:updateState", e => stateEvents.push(e));
 const updInstall = await morrow.invoke("host:updateInstall");
-assert(updInstall?.installing === true, "host:updateInstall did not enter installing preparation");
+assert(updInstall?.installing === true && updInstall?.updateQuitAndInstall === undefined,
+  "host:updateInstall must prepare without updateQuitAndInstall in sandbox smoke");
 await wait(
   () => prepareEvents.length >= 1 && resumeEvents.length >= 1 && !document.body.inert,
   "Update quiescence prepare/resume cycle did not settle",
 );
-assert(stateEvents.some(s => s?.installing === false), "Update state did not settle after resume");
+assert(
+  stateEvents.some(s => s?.installing === false) && stateEvents.every(s => s?.updateQuitAndInstall === undefined),
+  "Update state must settle after resume without updateQuitAndInstall",
+);
+morrow.replyUpdatePreparation({ nonce: prepareEvents[0].nonce, ok: true });
+const updAfterPrep = await morrow.invoke("host:updateGetState");
+assert(
+  updAfterPrep?.updateQuitAndInstall === undefined && typeof (await morrow.invoke("app:getVersion")) === "string",
+  "Sandboxed smoke must never set updateQuitAndInstall or terminate after host:updatePrepared",
+);
 offPrep();
 offResume();
 offUpdState();
