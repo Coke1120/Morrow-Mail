@@ -283,6 +283,18 @@ async function main() {
         .filter(line => /^live_core::tests::w1_a_.*: test$/.test(line));
       assert.ok(w1aTests.length >= 4, `Expected >=4 w1_a_ unit tests, found ${w1aTests.length}`);
 
+      const listedBu4 = spawnCargo([
+        "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),
+        "--", "live_core::tests::bu4_", "--list",
+      ], { encoding: "utf8", timeout: 120_000 });
+      if (listedBu4.error) throw listedBu4.error;
+      assert.equal(listedBu4.status, 0, listedBu4.stderr);
+      const bu4Tests = listedBu4.stdout
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(line => /^live_core::tests::bu4_.*: test$/.test(line));
+      assert.ok(bu4Tests.length >= 5, `Expected >=5 bu4_ wiring tests, found ${bu4Tests.length}`);
+
       const unit = spawnCargo([
         "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),
       ], { stdio: "inherit", timeout: 180_000 });

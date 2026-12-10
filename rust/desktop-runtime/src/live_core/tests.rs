@@ -20,13 +20,26 @@ use super::{
     MemorySandboxSecrets, PlatformEffects, MAIL_DB, TEMPLATES_DB,
 };
 
-#[derive(Default)]
 struct TestEffects {
     clipboard: Option<String>,
     external_urls: Vec<String>,
     launched_urls: Vec<String>,
     native_browser_urls: bool,
+    sandboxed: bool,
     secrets: MemorySandboxSecrets,
+}
+
+impl Default for TestEffects {
+    fn default() -> Self {
+        Self {
+            clipboard: None,
+            external_urls: Vec::new(),
+            launched_urls: Vec::new(),
+            native_browser_urls: false,
+            sandboxed: true,
+            secrets: MemorySandboxSecrets::default(),
+        }
+    }
 }
 
 impl PlatformEffects for TestEffects {
@@ -97,7 +110,7 @@ impl PlatformEffects for TestEffects {
     }
 
     fn secrets_status(&self) -> Value {
-        json!({ "mode": "memory", "sandboxed": true })
+        json!({ "mode": "memory", "sandboxed": self.sandboxed })
     }
 }
 
@@ -8089,4 +8102,1402 @@ fn list_pending_action_accounts_returns_err_on_sqlite_busy_and_recovers() {
 
     drop(ro_conn);
     drop(core);
+}
+
+fn bu4_bot_listener_lock() -> std::sync::MutexGuard<'static, ()> {
+    static BOT_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    BOT_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+fn bu4_decode_base64(input: &str) -> Vec<u8> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks(4) {
+        if chunk.len() < 4 {
+            break;
+        }
+        let a = val(chunk[0]).unwrap();
+        let b = val(chunk[1]).unwrap();
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).unwrap();
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]).unwrap();
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    out
+}
+
+fn bu4_decode_hex(hex: &str) -> Vec<u8> {
+    let bytes = hex.as_bytes();
+    (0..bytes.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(std::str::from_utf8(&bytes[i..i + 2]).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn bu4_http_call_bot(bearer: &str, installation_id: &str, body: &Value) -> (u16, Value) {
+    let mut payload = body.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.entry("installationId".to_owned())
+            .or_insert_with(|| json!(installation_id));
+        obj.entry("requestId".to_owned())
+            .or_insert_with(|| json!("11111111-1111-4111-8111-111111111111"));
+    }
+    let body_text = payload.to_string();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        for attempt in 0..3 {
+            let resp = client
+                .post("http://127.0.0.1:47831/api/bot/v1/call")
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, "application/json")
+                .header(
+                    "tailscale-app-capabilities",
+                    r#"{"com.coke1120.morrow-mail/bot-access":[{"readBridge":true}]}"#,
+                )
+                .body(body_text.clone())
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let bytes = resp.bytes().await.unwrap();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            if status == 429 && attempt < 2 {
+                let wait_ms = val["error"]["retryAfterMs"]
+                    .as_u64()
+                    .unwrap_or(1000)
+                    .min(2000)
+                    + 50;
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                continue;
+            }
+            return (status, val);
+        }
+        unreachable!()
+    })
+}
+
+struct Bu4MockSmtpServer {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Bu4MockSmtpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn bu4_spawn_mock_smtp_server() -> Bu4MockSmtpServer {
+    use std::{
+        io::{BufRead as _, BufReader as StdBufReader, Write as _},
+        net::{Ipv4Addr, TcpListener},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+        time::Duration,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log_srv = Arc::clone(&log);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let handle = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut s, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let _ = s.write_all(b"220 smtp.example.test ESMTP\r\n");
+            let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+            let mut in_data = false;
+            let mut data_buf = String::new();
+            loop {
+                let mut line = String::new();
+                if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if in_data {
+                    if line == ".\r\n" {
+                        log_srv.lock().unwrap().push(data_buf.clone());
+                        data_buf.clear();
+                        in_data = false;
+                        let _ = s.write_all(b"250 2.0.0 OK queued\r\n");
+                    } else {
+                        data_buf.push_str(&line);
+                    }
+                    continue;
+                }
+                let tr = line.trim();
+                let upper = tr.to_ascii_uppercase();
+                log_srv.lock().unwrap().push(tr.to_owned());
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    let _ = s.write_all(b"250-smtp.example.test\r\n250 AUTH PLAIN\r\n");
+                } else if upper.starts_with("AUTH ") {
+                    let _ = s.write_all(b"235 2.7.0 Authentication succeeded\r\n");
+                } else if upper.starts_with("MAIL FROM:") || upper.starts_with("RCPT TO:") {
+                    let _ = s.write_all(b"250 2.1.0 OK\r\n");
+                } else if upper == "DATA" {
+                    in_data = true;
+                    let _ = s.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n");
+                } else if upper == "QUIT" {
+                    let _ = s.write_all(b"221 Bye\r\n");
+                    break;
+                } else {
+                    let _ = s.write_all(b"250 OK\r\n");
+                }
+            }
+        }
+    });
+    Bu4MockSmtpServer {
+        port,
+        stop,
+        log,
+        handle: Some(handle),
+    }
+}
+
+struct Bu4HttpFixture {
+    base_url: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    zip_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for Bu4HttpFixture {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn bu4_spawn_update_http_server(
+    routes: Vec<(String, Vec<u8>)>,
+    zip_path_prefix: String,
+) -> Bu4HttpFixture {
+    use std::{
+        io::{BufRead as _, BufReader as StdBufReader, Write as _},
+        net::{Ipv4Addr, TcpListener},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let zip_hits = Arc::new(AtomicUsize::new(0));
+    let zip_hits_srv = Arc::clone(&zip_hits);
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let handle = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut s, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+            let mut req_line = String::new();
+            if rdr.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            loop {
+                let mut hdr = String::new();
+                if rdr.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                    break;
+                }
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            if path == zip_path_prefix {
+                zip_hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some((_, body)) = routes.iter().find(|(p, _)| p == path) {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(header.as_bytes());
+                let _ = s.write_all(body);
+            } else {
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+    });
+
+    Bu4HttpFixture {
+        base_url: format!("http://127.0.0.1:{port}"),
+        stop,
+        handle: Some(handle),
+        zip_hits,
+    }
+}
+
+#[test]
+fn bu4_bot_listener_on_demand_quiescence_and_drop_lifecycle() {
+    let _bot_lock = bu4_bot_listener_lock();
+    let dir = temp_profile();
+
+    // 1. live_sqlite == false (--smoke-readonly / synthetic) never starts HTTP listener even if toggled.
+    seed_synthetic_db(dir.path());
+    {
+        let core_syn = LiveCore::new(dir.path().to_path_buf(), TestEffects::default()).unwrap();
+        let minted = core_syn.reply(
+            Window::Main,
+            &json!({
+                "channel": "bot:mintGrant",
+                "payload": { "label": "Syn", "platform": "grok_bot", "accountIds": ["syn-1"] }
+            }),
+        );
+        assert_eq!(minted["value"]["success"], true, "{minted}");
+        let en = core_syn.reply(
+            Window::Main,
+            &json!({ "channel": "bot:setEnabled", "payload": { "enabled": true } }),
+        );
+        assert_eq!(en["value"]["success"], true, "{en}");
+        assert!(
+            std::net::TcpStream::connect("127.0.0.1:47831").is_err(),
+            "live_sqlite == false must never bind 127.0.0.1:47831"
+        );
+        let _ = core_syn.reply(
+            Window::Main,
+            &json!({ "channel": "bot:setEnabled", "payload": { "enabled": false } }),
+        );
+    }
+
+    // 1b. live_sqlite == true && sandboxed == true (--live-profile) must NEVER bind 127.0.0.1:47831.
+    let dir_sb = temp_profile();
+    let mut effects_sb = TestEffects::default();
+    seed_live_action_imap_db(dir_sb.path(), &mut effects_sb, "acct-1");
+    {
+        let core_sb =
+            LiveCore::new_with_options(dir_sb.path().to_path_buf(), effects_sb, false, true)
+                .unwrap();
+        let minted_sb = core_sb.reply(
+            Window::Main,
+            &json!({
+                "channel": "bot:mintGrant",
+                "payload": { "label": "SandboxLive", "platform": "grok_bot", "accountIds": ["acct-1"] }
+            }),
+        );
+        assert_eq!(minted_sb["value"]["success"], true, "{minted_sb}");
+        let en_sb = core_sb.reply(
+            Window::Main,
+            &json!({ "channel": "bot:setEnabled", "payload": { "enabled": true } }),
+        );
+        assert_eq!(en_sb["value"]["success"], true, "{en_sb}");
+        assert_eq!(en_sb["value"]["data"]["listen"]["listening"], false, "{en_sb}");
+        assert!(
+            std::net::TcpStream::connect("127.0.0.1:47831").is_err(),
+            "live_sqlite && sandboxed must never bind 127.0.0.1:47831"
+        );
+    }
+
+    // 2. live_sqlite == true && sandboxed == false: default enabled: false starts ZERO socket; mint+enable binds on demand.
+    let dir_live = temp_profile();
+    let mut effects_live = TestEffects {
+        sandboxed: false,
+        ..TestEffects::default()
+    };
+    seed_live_action_imap_db(dir_live.path(), &mut effects_live, "acct-1");
+    let core =
+        LiveCore::new_with_options(dir_live.path().to_path_buf(), effects_live, false, true)
+            .unwrap();
+
+    let access0 = core.reply(Window::Main, &json!({ "channel": "bot:getAccess" }));
+    assert_eq!(access0["value"]["success"], true, "{access0}");
+    assert_eq!(access0["value"]["data"]["listen"]["listening"], false);
+    assert!(std::net::TcpStream::connect("127.0.0.1:47831").is_err());
+
+    let minted = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "bot:mintGrant",
+            "payload": { "label": "Live", "platform": "grok_bot", "accountIds": ["acct-1"] }
+        }),
+    );
+    assert_eq!(minted["value"]["success"], true, "{minted}");
+    let client_id = minted["value"]["data"]["grant"]["clientId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let en = core.reply(
+        Window::Main,
+        &json!({ "channel": "bot:setEnabled", "payload": { "enabled": true } }),
+    );
+    assert_eq!(en["value"]["success"], true, "{en}");
+    assert_eq!(en["value"]["data"]["listen"]["listening"], true, "{en}");
+    assert!(std::net::TcpStream::connect("127.0.0.1:47831").is_ok());
+
+    // Revoking sole live grant immediately stops listener.
+    let rev = core.reply(
+        Window::Main,
+        &json!({ "channel": "bot:revokeGrant", "payload": { "clientId": client_id } }),
+    );
+    assert_eq!(rev["value"]["success"], true, "{rev}");
+    assert_eq!(rev["value"]["data"]["listen"]["listening"], false, "{rev}");
+    assert!(std::net::TcpStream::connect("127.0.0.1:47831").is_err());
+
+    // Re-mint -> listener comes back up automatically since enabled == true.
+    let minted2 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "bot:mintGrant",
+            "payload": { "label": "Live2", "platform": "grok_bot", "accountIds": ["acct-1"] }
+        }),
+    );
+    assert_eq!(
+        minted2["value"]["data"]["access"]["listen"]["listening"], true,
+        "{minted2}"
+    );
+    assert!(std::net::TcpStream::connect("127.0.0.1:47831").is_ok());
+
+    // Quiescence host:updateInstall immediately stops listener; cancel restores it.
+    let inst = core.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
+    let prep_nonce = inst["updatePrepareForInstall"]["nonce"]
+        .as_str()
+        .expect("nonce")
+        .to_owned();
+    assert!(
+        std::net::TcpStream::connect("127.0.0.1:47831").is_err(),
+        "host:updateInstall must stop Bot listener cleanly"
+    );
+
+    let cancel = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:updatePrepared", "payload": { "nonce": prep_nonce, "ok": false } }),
+    );
+    assert!(cancel.get("error").is_none(), "{cancel}");
+    assert!(
+        std::net::TcpStream::connect("127.0.0.1:47831").is_ok(),
+        "cancelling update must restart enabled Bot listener"
+    );
+
+    // Dropping LiveCore cleanly shuts down listener and releases :47831.
+    drop(core);
+    assert!(
+        std::net::TcpStream::connect("127.0.0.1:47831").is_err(),
+        "LiveCore::drop must release 127.0.0.1:47831"
+    );
+}
+
+#[test]
+fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
+    use std::time::{Duration, Instant};
+
+    let _bot_lock = bu4_bot_listener_lock();
+    let (imap_server, _seen_started) = spawn_mock_imap_action_server(Duration::ZERO, false);
+    let smtp_srv = bu4_spawn_mock_smtp_server();
+    let smtp_log = std::sync::Arc::clone(&smtp_srv.log);
+    let _env_lock = super::handlers::lock_test_env();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    struct OnlineRestore(bool);
+    impl Drop for OnlineRestore {
+        fn drop(&mut self) {
+            morrow_mail_engine::transport::set_online(self.0);
+        }
+    }
+    let _restore = OnlineRestore(prev_online);
+    morrow_mail_engine::transport::set_online(true);
+
+    let dir = temp_profile();
+    let mut effects = TestEffects {
+        sandboxed: false,
+        ..TestEffects::default()
+    };
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-1");
+    {
+        let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let long_subj = "S".repeat(600);
+        let atts = json!([{ "filename": "invoice.pdf", "mimeType": "application/pdf", "size": 4321, "inline": false }]).to_string();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS snooze (account_id TEXT NOT NULL, thread_id TEXT NOT NULL, until_iso TEXT NOT NULL, PRIMARY KEY (account_id, thread_id));
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, synced_at, initial_sync_done)
+             VALUES ('acct-1', 'Sent', 'Sent', 'sent', '', 1780000090000, 1);
+             UPDATE folders SET synced_at = 1780000090000, initial_sync_done = 1 WHERE account_id = 'acct-1';
+             INSERT INTO snooze VALUES ('acct-1', 'thr-async', '2099-01-01T00:00:00.000Z');
+             UPDATE messages SET snippet = 'quarterly invoice body keyword', text_body = 'Hello cached body text.', from_addr = 'Alice <alice@example.invalid>', from_address = 'alice@example.invalid', from_display_name = 'Alice', to_json = '[\"user@example.test\"]', body_complete = 1, has_body = 1 WHERE id = 'm-async';"
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE accounts SET imap_port = ?1, smtp_port = ?2 WHERE id = 'acct-1'",
+            rusqlite::params![i64::from(imap_server.port), i64::from(smtp_srv.port)],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE messages SET subject = ?1, attachments_json = ?2, has_attachments = 1 WHERE id = 'm-async'",
+            rusqlite::params![long_subj, atts],
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.path().join("agent.json"),
+        json!({
+            "proposals": [{
+                "id": "prop-1",
+                "accountId": "acct-1",
+                "messageId": "m-async",
+                "labelName": "Finance",
+                "status": "pending",
+                "createdAt": "2026-12-10T00:00:00.000Z"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let core =
+        LiveCore::new_with_options(dir.path().to_path_buf(), effects, false, true).unwrap();
+
+    let all_caps = vec![
+        "accounts.read",
+        "agent.proposals.read",
+        "draft.proposals.create",
+        "health.read",
+        "mail.archive",
+        "mail.attachments.read",
+        "mail.bodies.read",
+        "mail.headers.read",
+        "mail.read_state.write",
+        "mail.send",
+        "mail.trash",
+    ];
+    let minted_full = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "bot:mintGrant",
+            "payload": {
+                "label": "Full Bot",
+                "platform": "mcp_agent",
+                "accountIds": ["acct-1"],
+                "capabilities": all_caps,
+                "mailActionConsent": {
+                    "accountIds": ["acct-1"],
+                    "capabilities": ["mail.archive", "mail.read_state.write", "mail.trash"],
+                }
+            }
+        }),
+    );
+    assert_eq!(minted_full["value"]["success"], true, "{minted_full}");
+    let installation_id = minted_full["value"]["data"]["access"]["installationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let full_bearer = minted_full["value"]["data"]["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let minted_write = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "bot:mintGrant",
+            "payload": {
+                "label": "Full Bot Write",
+                "platform": "mcp_agent",
+                "accountIds": ["acct-1"],
+                "capabilities": all_caps,
+                "mailActionConsent": {
+                    "accountIds": ["acct-1"],
+                    "capabilities": ["mail.archive", "mail.read_state.write", "mail.trash"],
+                }
+            }
+        }),
+    );
+    assert_eq!(minted_write["value"]["success"], true, "{minted_write}");
+    let full_bearer_write = minted_write["value"]["data"]["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let minted_no_att = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "bot:mintGrant",
+            "payload": {
+                "label": "Read No Attach",
+                "platform": "mcp_agent",
+                "accountIds": ["acct-1"],
+                "capabilities": ["accounts.read", "mail.headers.read", "mail.bodies.read"]
+            }
+        }),
+    );
+    let no_att_bearer = minted_no_att["value"]["data"]["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let enabled = core.reply(
+        Window::Main,
+        &json!({ "channel": "bot:setEnabled", "payload": { "enabled": true } }),
+    );
+    assert_eq!(enabled["value"]["data"]["listen"]["listening"], true, "{enabled}");
+
+    // 1. bridge.describe
+    let (st, desc) = bu4_http_call_bot(
+        &full_bearer,
+        &installation_id,
+        &json!({ "apiVersion": "1.0", "operation": "bridge.describe", "params": {} }),
+    );
+    assert_eq!(st, 200, "{desc}");
+    assert_eq!(desc["data"]["appVersion"], super::app_package_version());
+    assert_eq!(desc["data"]["operations"].as_array().unwrap().len(), 14);
+
+    // 2. accounts.list
+    let (st, accts) = bu4_http_call_bot(
+        &full_bearer,
+        &installation_id,
+        &json!({ "apiVersion": "1.0", "operation": "accounts.list", "params": {} }),
+    );
+    assert_eq!(st, 200, "{accts}");
+    assert_eq!(accts["data"]["accounts"][0]["accountId"], "acct-1");
+
+    // 3. mail.list_cached (checks snoozed + fieldTruncation)
+    let (st, listed) = bu4_http_call_bot(
+        &full_bearer,
+        &installation_id,
+        &json!({ "apiVersion": "1.0", "operation": "mail.list_cached", "params": { "accountId": "acct-1", "folder": "inbox", "limit": 10 } }),
+    );
+    assert_eq!(st, 200, "{listed}");
+    let async_row = listed["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["messageId"] == "m-async")
+        .unwrap();
+    assert_eq!(async_row["snoozed"], true);
+    assert_eq!(async_row["fieldTruncation"], true);
+    assert_eq!(async_row["attachmentCount"], 1);
+
+    // 4. mail.search_cached
+    let (st, searched) = bu4_http_call_bot(
+        &full_bearer,
+        &installation_id,
+        &json!({ "apiVersion": "1.0", "operation": "mail.search_cached", "params": { "accountId": "acct-1", "query": "invoice", "limit": 10 } }),
+    );
+    assert_eq!(st, 200, "{searched}");
+    assert!(searched["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["messageId"] == "m-async"));
+    assert!(searched["meta"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w == "LOCAL_SEARCH_ONLY"));
+
+    // 5. mail.get_cached (with attachment capability + truncated body, then without attachment capability)
+    let (st, got) = bu4_http_call_bot(
+        &full_bearer,
+        &installation_id,
+        &json!({ "apiVersion": "1.0", "operation": "mail.get_cached", "params": { "accountId": "acct-1", "messageId": "m-async", "maxBodyBytes": 5 } }),
+    );
+    assert_eq!(st, 200, "{got}");
+    assert_eq!(got["data"]["body"]["text"], "Hello");
+    assert_eq!(got["data"]["body"]["truncated"], true);
+    assert_eq!(got["data"]["message"]["attachments"][0]["filename"], "invoice.pdf");
+
+    let (st, got_no_att) = bu4_http_call_bot(
+        &no_att_bearer,
+        &installation_id,
+        &json!({ "apiVersion": "1.0", "operation": "mail.get_cached", "params": { "accountId": "acct-1", "messageId": "m-async", "maxBodyBytes": 50 } }),
+    );
+    assert_eq!(st, 200, "{got_no_att}");
+    assert!(got_no_att["data"]["message"].get("attachments").is_none());
+
+    // 6. mail.attachment.get (index 0 ok, index 1 -> ATTACHMENT_NOT_IN_CACHE)
+    let (st, att0) = bu4_http_call_bot(
+        &full_bearer,
+        &installation_id,
+        &json!({ "apiVersion": "1.0", "operation": "mail.attachment.get", "params": { "accountId": "acct-1", "messageId": "m-async", "index": 0 } }),
+    );
+    assert_eq!(st, 200, "{att0}");
+    assert_eq!(att0["data"]["attachment"]["filename"], "invoice.pdf");
+    let (st_miss, att_miss) = bu4_http_call_bot(
+        &full_bearer,
+        &installation_id,
+        &json!({ "apiVersion": "1.0", "operation": "mail.attachment.get", "params": { "accountId": "acct-1", "messageId": "m-async", "index": 99 } }),
+    );
+    assert_eq!(st_miss, 404);
+    assert_eq!(att_miss["error"]["code"], "ATTACHMENT_NOT_IN_CACHE");
+
+    // 7. health.get
+    let (st, health) = bu4_http_call_bot(
+        &full_bearer,
+        &installation_id,
+        &json!({ "apiVersion": "1.0", "operation": "health.get", "params": { "accountId": "acct-1" } }),
+    );
+    assert_eq!(st, 200, "{health}");
+    assert_eq!(health["data"]["sync"]["state"], "ok");
+
+    // 8. agent.proposals.list
+    let (st, props) = bu4_http_call_bot(
+        &full_bearer_write,
+        &installation_id,
+        &json!({ "apiVersion": "1.0", "operation": "agent.proposals.list", "params": { "accountId": "acct-1", "limit": 10 } }),
+    );
+    assert_eq!(st, 200, "{props}");
+    assert_eq!(props["data"]["items"][0]["proposalId"], "prop-1");
+
+    // 9 & 10. draft.proposals.submit & draft.proposals.list
+    let (st, dsub) = bu4_http_call_bot(
+        &full_bearer_write,
+        &installation_id,
+        &json!({
+            "apiVersion": "1.0",
+            "operation": "draft.proposals.submit",
+            "params": {
+                "accountId": "acct-1",
+                "idempotencyKey": "bu4-draft-key-0001",
+                "to": ["bob@example.invalid"],
+                "cc": [],
+                "bcc": [],
+                "subject": "Bot Draft",
+                "bodyText": "Draft body",
+                "inReplyToMessageId": "m-async"
+            }
+        }),
+    );
+    assert_eq!(st, 200, "{dsub}");
+    let (st, dlist) = bu4_http_call_bot(
+        &full_bearer_write,
+        &installation_id,
+        &json!({ "apiVersion": "1.0", "operation": "draft.proposals.list", "params": { "accountId": "acct-1", "limit": 10 } }),
+    );
+    assert_eq!(st, 200, "{dlist}");
+    assert_eq!(dlist["data"]["items"].as_array().unwrap().len(), 1);
+
+    // 11. mail.send (real SMTP mock + unauthorized alias rejection)
+    let (st_rej, send_bad) = bu4_http_call_bot(
+        &full_bearer_write,
+        &installation_id,
+        &json!({
+            "apiVersion": "1.0",
+            "operation": "mail.send",
+            "requestId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+            "params": {
+                "accountId": "acct-1",
+                "fromAddress": "spoof@evil.invalid",
+                "to": ["bob@example.invalid"],
+                "cc": [],
+                "bcc": [],
+                "subject": "Bad From",
+                "bodyText": "Nope",
+                "inReplyToMessageId": null
+            }
+        }),
+    );
+    assert_eq!(st_rej, 400, "{send_bad}");
+    assert_eq!(send_bad["error"]["code"], "SEND_REJECTED");
+
+    let (st_send, sent_ok) = bu4_http_call_bot(
+        &full_bearer_write,
+        &installation_id,
+        &json!({
+            "apiVersion": "1.0",
+            "operation": "mail.send",
+            "requestId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+            "params": {
+                "accountId": "acct-1",
+                "fromAddress": "user@example.test",
+                "to": ["bob@example.invalid"],
+                "cc": [],
+                "bcc": [],
+                "subject": "Bot Sent Real",
+                "bodyText": "Hello via live SMTP",
+                "inReplyToMessageId": "m-async"
+            }
+        }),
+    );
+    assert_eq!(st_send, 200, "{sent_ok}");
+    assert_eq!(sent_ok["data"]["state"], "submitted");
+    assert!(
+        smtp_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("Subject: Bot Sent Real") && l.contains("SGVsbG8gdmlhIGxpdmUgU01UUA==")),
+        "SMTP mock must receive real email body"
+    );
+
+    // 12, 13, 14. mail.mark_read, mail.archive, mail.trash + receipt polling via requestId replay
+    let mark_req = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+    let (st_mr, mr_reply) = bu4_http_call_bot(
+        &full_bearer_write,
+        &installation_id,
+        &json!({
+            "apiVersion": "1.0",
+            "operation": "mail.mark_read",
+            "requestId": mark_req,
+            "params": { "accountId": "acct-1", "messageId": "m-async", "isRead": true }
+        }),
+    );
+    assert_eq!(st_mr, 200, "{mr_reply}");
+
+    if mr_reply["data"]["state"] != "completed" {
+        let poll_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            let phase: Option<String> = db
+                .query_row(
+                    "SELECT phase FROM mail_actions WHERE account_id = 'acct-1' AND message_id = 'm-async' ORDER BY created_at DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            if phase.as_deref() == Some("closed") {
+                break;
+            }
+            assert!(
+                Instant::now() < poll_deadline,
+                "mail.mark_read mail_actions did not settle: {phase:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let (st_poll, pol) = bu4_http_call_bot(
+            &full_bearer_write,
+            &installation_id,
+            &json!({
+                "apiVersion": "1.0",
+                "operation": "mail.mark_read",
+                "requestId": mark_req,
+                "params": { "accountId": "acct-1", "messageId": "m-async", "isRead": true }
+            }),
+        );
+        assert_eq!(st_poll, 200, "{pol}");
+        assert_eq!(pol["data"]["state"], "completed", "{pol}");
+        assert_eq!(pol["data"]["idempotentReplay"], true, "{pol}");
+    }
+
+    let (st_ar, ar_reply) = bu4_http_call_bot(
+        &full_bearer_write,
+        &installation_id,
+        &json!({
+            "apiVersion": "1.0",
+            "operation": "mail.archive",
+            "requestId": "cccccccc-cccc-4ccc-8ccc-ccccccccccc1",
+            "params": { "accountId": "acct-1", "messageId": "m-arch" }
+        }),
+    );
+    assert_eq!(st_ar, 200, "{ar_reply}");
+
+    let trash_req = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
+    let (st_tr, tr_reply) = bu4_http_call_bot(
+        &full_bearer_write,
+        &installation_id,
+        &json!({
+            "apiVersion": "1.0",
+            "operation": "mail.trash",
+            "requestId": trash_req,
+            "params": { "accountId": "acct-1", "messageId": "m-async" }
+        }),
+    );
+    assert_eq!(st_tr, 200, "{tr_reply}");
+    // Second distinct trash request on already-trashed message must refuse permanent deletion.
+    let (st_tr2, tr_rej) = bu4_http_call_bot(
+        &full_bearer_write,
+        &installation_id,
+        &json!({
+            "apiVersion": "1.0",
+            "operation": "mail.trash",
+            "requestId": "dddddddd-dddd-4ddd-8ddd-ddddddddddd2",
+            "params": { "accountId": "acct-1", "messageId": "m-async" }
+        }),
+    );
+    assert_eq!(st_tr2, 200, "{tr_rej}");
+    assert_eq!(tr_rej["data"]["state"], "failed");
+    assert_eq!(tr_rej["data"]["errorCode"], "UNSUPPORTED_OPERATION");
+
+    drop(core);
+
+    // Regression: list_cached_messages(..., "drafts") on schema lacking messages.is_draft and no drafts folder must not panic.
+    let no_draft_dir = temp_profile();
+    {
+        let conn = Connection::open(no_draft_dir.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, display_name TEXT, auth_kind TEXT);
+             INSERT INTO accounts (id, email, display_name, auth_kind) VALUES ('acct-nodraft', 'nd@example.test', 'ND', 'password');
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT, well_known TEXT, provider_id TEXT);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES ('acct-nodraft', 'INBOX', 'Inbox', 'inbox', '');
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, thread_id TEXT, subject TEXT, date_iso TEXT, list_sort_ts INTEGER, unread INTEGER);"
+        )
+        .unwrap();
+    }
+    let nd_core =
+        LiveCore::new_with_options(no_draft_dir.path().to_path_buf(), TestEffects::default(), false, true)
+            .unwrap();
+    let ops = super::bot_backend::make_host_mail_ops(&nd_core);
+    let drafts_res = ops.list_cached_messages("acct-nodraft", "drafts", 10).unwrap();
+    assert!(drafts_res.items.is_empty());
+    drop(nd_core);
+}
+
+#[test]
+fn bu4_updater_environment_detection_and_sandbox_gate() {
+    use super::updater::{detect_install_env, InstallEnv};
+
+    // Sandbox / smoke always stays Disabled (enabled: false, preserving live-smoke.js:538).
+    let root = temp_profile();
+    let app = root.path().join("Morrow Mail.app");
+    let macos_bin = app.join("Contents").join("MacOS").join("morrow-desktop-macos");
+    std::fs::create_dir_all(macos_bin.parent().unwrap()).unwrap();
+    std::fs::write(&macos_bin, b"").unwrap();
+    std::fs::write(
+        app.join("Contents").join("Info.plist"),
+        "<plist><dict><key>CFBundleIdentifier</key><string>com.coke1120.morrow-mail</string></dict></plist>",
+    )
+    .unwrap();
+
+    assert!(matches!(
+        detect_install_env("darwin", false, false, Some(&macos_bin), None),
+        InstallEnv::Disabled { .. }
+    ));
+    assert!(matches!(
+        detect_install_env("darwin", true, true, Some(&macos_bin), None),
+        InstallEnv::Disabled { .. }
+    ));
+    assert!(matches!(
+        detect_install_env("darwin", true, false, Some(&macos_bin), None),
+        InstallEnv::PackagedMacApp { .. }
+    ));
+
+    // Dev .app bundle (.rust-dev) stays Disabled.
+    std::fs::write(
+        app.join("Contents").join("Info.plist"),
+        "<plist><dict><key>CFBundleIdentifier</key><string>com.coke1120.morrow-mail.rust-dev</string></dict></plist>",
+    )
+    .unwrap();
+    assert!(matches!(
+        detect_install_env("darwin", true, false, Some(&macos_bin), None),
+        InstallEnv::Disabled { .. }
+    ));
+
+    // Windows Portable vs NSIS detection.
+    let win_dir = root.path().join("MorrowWin");
+    std::fs::create_dir_all(&win_dir).unwrap();
+    let win_exe = win_dir.join("Morrow Mail.exe");
+    std::fs::write(&win_exe, b"exe").unwrap();
+    std::fs::write(win_dir.join("Uninstall.exe"), b"uninst").unwrap();
+    assert!(matches!(
+        detect_install_env("win32", true, false, Some(&win_exe), None),
+        InstallEnv::PackagedWindowsNsis { .. }
+    ));
+    assert!(matches!(
+        detect_install_env("win32", true, false, Some(&win_exe), Some("C:\\Portable")),
+        InstallEnv::WindowsPortable
+    ));
+    std::fs::create_dir_all(win_dir.join("morrow-portable-data")).unwrap();
+    assert!(matches!(
+        detect_install_env("win32", true, false, Some(&win_exe), None),
+        InstallEnv::WindowsPortable
+    ));
+}
+
+#[test]
+fn bu4_updater_ephemeral_http_macos_preflight_cache_and_bu5_cancel_reset() {
+    use morrow_updater_policy::manifest::TrustedKey;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    const TEST_SPKI_HEX: &str =
+        "302a300506032b65700321009239e1b113043a0610826a9aea35d9d72df6b5b276ea787f7e049b979e2c9c7f";
+    #[cfg(target_arch = "aarch64")]
+    const ARCH: &str = "arm64";
+    #[cfg(not(target_arch = "aarch64"))]
+    const ARCH: &str = "x64";
+
+    #[cfg(target_arch = "aarch64")]
+    const ZIP_B64: &str = "UEsDBBQAAAAAAAAAAACwAk7NWAEAAFgBAAAjAAAATW9ycm93IE1haWwuYXBwL0NvbnRlbnRzL0luZm8ucGxpc3Q8P3htbCB2ZXJzaW9uPSIxLjAiIGVuY29kaW5nPSJVVEYtOCI/Pgo8cGxpc3QgdmVyc2lvbj0iMS4wIj48ZGljdD4KICA8a2V5PkNGQnVuZGxlSWRlbnRpZmllcjwva2V5PjxzdHJpbmc+Y29tLmNva2UxMTIwLm1vcnJvdy1tYWlsPC9zdHJpbmc+CiAgPGtleT5DRkJ1bmRsZUV4ZWN1dGFibGU8L2tleT48c3RyaW5nPm1vcnJvdy1kZXNrdG9wLW1hY29zPC9zdHJpbmc+CiAgPGtleT5DRkJ1bmRsZVNob3J0VmVyc2lvblN0cmluZzwva2V5PjxzdHJpbmc+OS45LjA8L3N0cmluZz4KICA8a2V5PkxTTWluaW11bVN5c3RlbVZlcnNpb248L2tleT48c3RyaW5nPjEzLjA8L3N0cmluZz4KPC9kaWN0PjwvcGxpc3Q+ClBLAwQUAAAAAAAAAAAAed574iAAAAAgAAAAMwAAAE1vcnJvdyBNYWlsLmFwcC9Db250ZW50cy9NYWNPUy9tb3Jyb3ctZGVza3RvcC1tYWNvc8/67f4MAAABAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAUEsBAh4DFAAAAAAAAAAAALACTs1YAQAAWAEAACMAAAAAAAAAAAAAAKSBAAAAAE1vcnJvdyBNYWlsLmFwcC9Db250ZW50cy9JbmZvLnBsaXN0UEsBAh4DFAAAAAAAAAAAAHnee+IgAAAAIAAAADMAAAAAAAAAAAAAAO2BmQEAAE1vcnJvdyBNYWlsLmFwcC9Db250ZW50cy9NYWNPUy9tb3Jyb3ctZGVza3RvcC1tYWNvc1BLBQYAAAAAAgACALIAAAAKAgAAAAA=";
+    #[cfg(not(target_arch = "aarch64"))]
+    const ZIP_B64: &str = "UEsDBBQAAAAAAAAAAACwAk7NWAEAAFgBAAAjAAAATW9ycm93IE1haWwuYXBwL0NvbnRlbnRzL0luZm8ucGxpc3Q8P3htbCB2ZXJzaW9uPSIxLjAiIGVuY29kaW5nPSJVVEYtOCI/Pgo8cGxpc3QgdmVyc2lvbj0iMS4wIj48ZGljdD4KICA8a2V5PkNGQnVuZGxlSWRlbnRpZmllcjwva2V5PjxzdHJpbmc+Y29tLmNva2UxMTIwLm1vcnJvdy1tYWlsPC9zdHJpbmc+CiAgPGtleT5DRkJ1bmRsZUV4ZWN1dGFibGU8L2tleT48c3RyaW5nPm1vcnJvdy1kZXNrdG9wLW1hY29zPC9zdHJpbmc+CiAgPGtleT5DRkJ1bmRsZVNob3J0VmVyc2lvblN0cmluZzwva2V5PjxzdHJpbmc+OS45LjA8L3N0cmluZz4KICA8a2V5PkxTTWluaW11bVN5c3RlbVZlcnNpb248L2tleT48c3RyaW5nPjEzLjA8L3N0cmluZz4KPC9kaWN0PjwvcGxpc3Q+ClBLAwQUAAAAAAAAAAAAtjEK7SAAAAAgAAAAMwAAAE1vcnJvdyBNYWlsLmFwcC9Db250ZW50cy9NYWNPUy9tb3Jyb3ctZGVza3RvcC1tYWNvc8/67f4HAAABAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAUEsBAh4DFAAAAAAAAAAAALACTs1YAQAAWAEAACMAAAAAAAAAAAAAAKSBAAAAAE1vcnJvdyBNYWlsLmFwcC9Db250ZW50cy9JbmZvLnBsaXN0UEsBAh4DFAAAAAAAAAAAALYxCu0gAAAAIAAAADMAAAAAAAAAAAAAAO2BmQEAAE1vcnJvdyBNYWlsLmFwcC9Db250ZW50cy9NYWNPUy9tb3Jyb3ctZGVza3RvcC1tYWNvc1BLBQYAAAAAAgACALIAAAAKAgAAAAA=";
+
+    #[cfg(target_arch = "aarch64")]
+    const MANIFEST: &str = r#"{"schemaVersion":1,"platform":"darwin","arch":"arm64","version":"9.9.0","url":"https://github.com/Coke1120/Morrow-Mail/releases/download/v9.9.0/Morrow-Mail-arm64-mac.zip","size":722,"sha256":"697e8ff277829a4f980720b3e79bbec58fc55dcaa22d6befa7510dd0c7551aac"}"#;
+    #[cfg(not(target_arch = "aarch64"))]
+    const MANIFEST: &str = r#"{"schemaVersion":1,"platform":"darwin","arch":"x64","version":"9.9.0","url":"https://github.com/Coke1120/Morrow-Mail/releases/download/v9.9.0/Morrow-Mail-x64-mac.zip","size":722,"sha256":"a85d20584377050c4a3a65772c9287c2d6bbe0f1cc3f8b62623a27e76adc178b"}"#;
+
+    #[cfg(target_arch = "aarch64")]
+    const SIG: &str = "KN8sQ76lQGLvpcYYDP9Fy0ScOdL8Jo4iIRXTIHzZEfoW1JzNZXhr2kbwa+ao7CU5wvcGF3JqoAaiNf6RL8nTAA==";
+    #[cfg(not(target_arch = "aarch64"))]
+    const SIG: &str = "H9tXZKSQzVW6f5p37I7Og7e4lcwxAZ051zRXCqPVMk8cJUNbsC+bomim0+fbXVVm4E+ajPbb9cxLIzs1tum4Aw==";
+
+    let zip_bytes = bu4_decode_base64(ZIP_B64);
+    let zip_route = format!("/download/v9.9.0/Morrow-Mail-{ARCH}-mac.zip");
+    let srv = bu4_spawn_update_http_server(
+        vec![
+            (
+                format!("/latest/download/update-manifest-macos-{ARCH}.json"),
+                MANIFEST.as_bytes().to_vec(),
+            ),
+            (
+                format!("/latest/download/update-manifest-macos-{ARCH}.json.sig"),
+                SIG.as_bytes().to_vec(),
+            ),
+            (zip_route.clone(), zip_bytes),
+        ],
+        zip_route,
+    );
+
+    let (imap_srv, _seen) = spawn_mock_imap_action_server(Duration::ZERO, false);
+    let _env_lock = super::handlers::lock_test_env();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    struct UpdOnlineRestore(bool);
+    impl Drop for UpdOnlineRestore {
+        fn drop(&mut self) {
+            morrow_mail_engine::transport::set_online(self.0);
+        }
+    }
+    let _online_restore = UpdOnlineRestore(prev_online);
+    morrow_mail_engine::transport::set_online(true);
+
+    let app_root = temp_profile();
+    let canon_root = super::updater::strip_windows_verbatim(
+        std::fs::canonicalize(app_root.path()).unwrap(),
+    );
+    let bundle_path = canon_root.join("Custom Morrow.app");
+    std::fs::create_dir_all(&bundle_path).unwrap();
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_live_action_imap_db(dir.path(), &mut effects, "acct-upd");
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "UPDATE accounts SET imap_port = ?1 WHERE id = 'acct-upd'",
+            [i64::from(imap_srv.port)],
+        )
+        .unwrap();
+    }
+    let core =
+        LiveCore::new_with_options(dir.path().to_path_buf(), effects, false, true).unwrap();
+
+    // Default test effects keep enabled: false.
+    let st0 = core.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+    assert_eq!(st0["value"]["enabled"], false);
+
+    let spki = bu4_decode_hex(TEST_SPKI_HEX);
+    let key = TrustedKey::from_ed25519_spki(&spki).unwrap();
+    core.configure_test_updater(
+        super::updater::InstallEnv::PackagedMacApp {
+            bundle_path: bundle_path.clone(),
+            arch: ARCH,
+        },
+        srv.base_url.clone(),
+        "2.2.0".to_owned(),
+        Some(key),
+        Some(true),
+    );
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "host:updateState" }),
+    );
+    let _ = core.drain_all_events();
+
+    let chk = core.reply(Window::Main, &json!({ "channel": "host:updateCheck" }));
+    assert_eq!(chk["value"]["enabled"], true, "{chk}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = core.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+        if st["value"]["downloaded"] == true {
+            assert_eq!(st["value"]["version"], "9.9.0");
+            assert_eq!(st["value"]["progress"], 100);
+            break;
+        }
+        assert!(Instant::now() < deadline, "updater download did not finish: {st}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(srv.zip_hits.load(Ordering::SeqCst), 1);
+
+    // Cache reuse on second check cycle avoids re-downloading the verified zip.
+    assert!(super::updater::execute_single_check_cycle(&core));
+    assert_eq!(srv.zip_hits.load(Ordering::SeqCst), 1);
+
+    // Prepare install -> closes gate & blocks #1198 background settlement until cancelled.
+    let inst = core.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
+    assert!(
+        !super::updater::execute_single_check_cycle(&core),
+        "execute_single_check_cycle must abort while gate_closed || installing"
+    );
+    let nonce = inst["updatePrepareForInstall"]["nonce"]
+        .as_str()
+        .expect("nonce")
+        .to_owned();
+
+    let gated_act = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:toggleStar", "payload": { "emailId": "m-async", "isStarred": true } }),
+    );
+    assert_eq!(gated_act["value"]["success"], true);
+    let gated_id = gated_act["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let prep = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:updatePrepared", "payload": { "nonce": nonce, "ok": true } }),
+    );
+    assert_eq!(prep["updateQuitAndInstall"], true, "{prep}");
+    assert!(prep.get("updateResume").is_none(), "{prep}");
+    assert_eq!(prep["updateState"]["gateClosed"], true);
+    assert_eq!(prep["updateState"]["installing"], true);
+
+    let commit_path = dir.path().join("updates").join("pending-install-commit.json");
+    let commit: Value =
+        serde_json::from_slice(&std::fs::read(&commit_path).unwrap()).unwrap();
+    assert_eq!(commit["schemaVersion"], 1);
+    assert_eq!(commit["platform"], "darwin");
+    assert_eq!(commit["version"], "9.9.0");
+    assert_eq!(commit["pid"], std::process::id());
+    assert!(canon_root.join(".morrow-update-v9.9.0").join("candidate.app").is_dir());
+
+    // Simulate BU-5 host cancelling update quit (Compose/Prompt Stay): delete commit file.
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        imap_srv.commands.lock().unwrap().is_empty(),
+        "gateClosed must hold #1198 settlement until host cancels quit"
+    );
+    let _ = core.drain_all_events();
+    std::fs::remove_file(&commit_path).unwrap();
+
+    // run_updater_loop 250ms commit watcher must automatically reconcile & resume #1198 WITHOUT host:updateGetState polling!
+    let resume_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let phase: String = db
+            .query_row(
+                "SELECT phase FROM mail_actions WHERE id = ?1",
+                [&gated_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if phase == "closed" {
+            break;
+        }
+        assert!(Instant::now() < resume_deadline, "pending action did not auto-resume after BU-5 cancel");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let events = core.drain_all_events();
+    assert!(
+        events.iter().any(|(_, batch)| {
+            batch.iter().any(|ev| {
+                ev["channel"] == "host:updateState" && ev["payload"]["gateClosed"] == false
+            })
+        }),
+        "auto-reconcile must broadcast host:updateState gateClosed=false: {events:?}"
+    );
+    let reconciled = core.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+    assert_eq!(reconciled["value"]["gateClosed"], false, "{reconciled}");
+    assert_eq!(reconciled["value"]["installing"], false, "{reconciled}");
+
+    // Re-triggering host:updateInstall works cleanly and spctl reject sets manualRequired without commit file.
+    let spki2 = bu4_decode_hex(TEST_SPKI_HEX);
+    core.configure_test_updater(
+        super::updater::InstallEnv::PackagedMacApp {
+            bundle_path,
+            arch: ARCH,
+        },
+        srv.base_url.clone(),
+        "2.2.0".to_owned(),
+        TrustedKey::from_ed25519_spki(&spki2),
+        Some(false),
+    );
+    let inst2 = core.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
+    let nonce2 = inst2["updatePrepareForInstall"]["nonce"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let prep_gatekeeper = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:updatePrepared", "payload": { "nonce": nonce2, "ok": true } }),
+    );
+    assert!(prep_gatekeeper.get("updateQuitAndInstall").is_none());
+    assert!(prep_gatekeeper.get("updateResume").is_some());
+    assert_eq!(prep_gatekeeper["updateState"]["manualRequired"], true);
+    assert_eq!(prep_gatekeeper["updateState"]["gateClosed"], false);
+    assert!(!commit_path.exists());
+
+    drop(core);
+}
+
+#[test]
+fn bu4_updater_windows_nsis_latest_yml_and_sha512_preflight() {
+    use std::time::{Duration, Instant};
+
+    const WIN_EXE: &[u8] = b"morrow-win-setup-v9.9.0-payload-bytes";
+    const WIN_SHA512: &str = "0qhz57FRVi5bUpv/mdczvP3p7BFzx3r7Gwvwb2btCTLuDXlKdJ8iuWJY9fi5W9dSS6sHs9a1u1O/9GDlJbEwng==";
+    let latest_yml = json!({
+        "version": "9.9.0",
+        "files": [{ "url": "Morrow-Mail-Setup.exe", "sha512": WIN_SHA512, "size": WIN_EXE.len() }],
+        "path": "Morrow-Mail-Setup.exe",
+        "sha512": WIN_SHA512,
+        "releaseDate": "2026-12-10T00:00:00.000Z",
+    })
+    .to_string();
+
+    let exe_route = "/download/v9.9.0/Morrow-Mail-Setup.exe".to_owned();
+    let srv = bu4_spawn_update_http_server(
+        vec![
+            ("/latest/download/latest.yml".to_owned(), latest_yml.into_bytes()),
+            (exe_route.clone(), WIN_EXE.to_vec()),
+        ],
+        exe_route,
+    );
+
+    let win_root = temp_profile();
+    let install_dir = super::updater::strip_windows_verbatim(
+        std::fs::canonicalize(win_root.path()).unwrap(),
+    );
+    let exe_path = install_dir.join("Morrow Mail.exe");
+    std::fs::write(&exe_path, b"installed-launcher").unwrap();
+    std::fs::write(install_dir.join("Uninstall.exe"), b"uninstaller").unwrap();
+
+    let dir = temp_profile();
+    let effects = TestEffects::default();
+    let core =
+        LiveCore::new_with_options(dir.path().to_path_buf(), effects, false, true).unwrap();
+    core.configure_test_updater(
+        super::updater::InstallEnv::PackagedWindowsNsis {
+            install_dir,
+            exe_path,
+        },
+        srv.base_url.clone(),
+        "2.2.0".to_owned(),
+        None,
+        None,
+    );
+
+    let chk = core.reply(Window::Main, &json!({ "channel": "host:updateCheck" }));
+    assert_eq!(chk["value"]["enabled"], true, "{chk}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = core.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+        if st["value"]["downloaded"] == true {
+            break;
+        }
+        assert!(Instant::now() < deadline, "windows setup download timed out: {st}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let inst = core.reply(Window::Main, &json!({ "channel": "host:updateInstall" }));
+    let nonce = inst["updatePrepareForInstall"]["nonce"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let prep = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:updatePrepared", "payload": { "nonce": nonce, "ok": true } }),
+    );
+    assert_eq!(prep["updateQuitAndInstall"], true, "{prep}");
+    let commit_path = dir.path().join("updates").join("pending-install-commit.json");
+    let commit: Value = serde_json::from_slice(&std::fs::read(&commit_path).unwrap()).unwrap();
+    assert_eq!(commit["platform"], "win32");
+    assert_eq!(commit["version"], "9.9.0");
+    assert_eq!(commit["expectedDigest"], WIN_SHA512);
+    assert!(commit["artifactPath"]
+        .as_str()
+        .unwrap()
+        .ends_with("Morrow-Mail-Setup.exe"));
+
+    // Explicit cancel_pending_update clears commit & resets gate/installing cleanly.
+    core.cancel_pending_update();
+    assert!(!commit_path.exists());
+    let after = core.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+    assert_eq!(after["value"]["gateClosed"], false);
+    assert_eq!(after["value"]["installing"], false);
+    drop(core);
+}
+
+#[test]
+fn bu4_updater_drop_cancels_inflight_download_without_blocking() {
+    use morrow_updater_policy::manifest::TrustedKey;
+    use std::{
+        io::{BufRead as _, BufReader as StdBufReader, Write as _},
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+        time::{Duration, Instant},
+    };
+
+    const TEST_SPKI_HEX: &str =
+        "302a300506032b65700321009239e1b113043a0610826a9aea35d9d72df6b5b276ea787f7e049b979e2c9c7f";
+    #[cfg(target_arch = "aarch64")]
+    const ARCH: &str = "arm64";
+    #[cfg(not(target_arch = "aarch64"))]
+    const ARCH: &str = "x64";
+    #[cfg(target_arch = "aarch64")]
+    const SIGNED_MANIFEST: &str = r#"{"schemaVersion":1,"platform":"darwin","arch":"arm64","version":"9.9.0","url":"https://github.com/Coke1120/Morrow-Mail/releases/download/v9.9.0/Morrow-Mail-arm64-mac.zip","size":722,"sha256":"697e8ff277829a4f980720b3e79bbec58fc55dcaa22d6befa7510dd0c7551aac"}"#;
+    #[cfg(not(target_arch = "aarch64"))]
+    const SIGNED_MANIFEST: &str = r#"{"schemaVersion":1,"platform":"darwin","arch":"x64","version":"9.9.0","url":"https://github.com/Coke1120/Morrow-Mail/releases/download/v9.9.0/Morrow-Mail-x64-mac.zip","size":722,"sha256":"a85d20584377050c4a3a65772c9287c2d6bbe0f1cc3f8b62623a27e76adc178b"}"#;
+    #[cfg(target_arch = "aarch64")]
+    const SIGNED_SIG: &str = "KN8sQ76lQGLvpcYYDP9Fy0ScOdL8Jo4iIRXTIHzZEfoW1JzNZXhr2kbwa+ao7CU5wvcGF3JqoAaiNf6RL8nTAA==";
+    #[cfg(not(target_arch = "aarch64"))]
+    const SIGNED_SIG: &str = "H9tXZKSQzVW6f5p37I7Og7e4lcwxAZ051zRXCqPVMk8cJUNbsC+bomim0+fbXVVm4E+ajPbb9cxLIzs1tum4Aw==";
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let stalled_started = Arc::new(AtomicBool::new(false));
+    let stalled_srv = Arc::clone(&stalled_started);
+    let held_sockets: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let held_srv = Arc::clone(&held_sockets);
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let srv_handle = std::thread::spawn(move || {
+        let m_path = format!("/latest/download/update-manifest-macos-{ARCH}.json");
+        let s_path = format!("{m_path}.sig");
+        let z_path = format!("/download/v9.9.0/Morrow-Mail-{ARCH}-mac.zip");
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut s, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+            let mut req_line = String::new();
+            if rdr.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            loop {
+                let mut hdr = String::new();
+                if rdr.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                    break;
+                }
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            if path == m_path {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    SIGNED_MANIFEST.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(SIGNED_MANIFEST.as_bytes());
+            } else if path == s_path {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    SIGNED_SIG.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(SIGNED_SIG.as_bytes());
+            } else if path == z_path {
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 722\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(b"PK\x03\x04partial");
+                let _ = s.flush();
+                stalled_srv.store(true, Ordering::SeqCst);
+                held_srv.lock().unwrap().push(s);
+            } else {
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+    });
+
+    struct SrvGuard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for SrvGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let _srv_guard = SrvGuard(stop, Some(srv_handle));
+
+    let app_root = temp_profile();
+    let bundle_path = app_root.path().join("Morrow Mail.app");
+    std::fs::create_dir_all(&bundle_path).unwrap();
+    let dir = temp_profile();
+    let core = LiveCore::new_with_options(dir.path().to_path_buf(), TestEffects::default(), false, true)
+        .unwrap();
+    let spki = bu4_decode_hex(TEST_SPKI_HEX);
+    let key = TrustedKey::from_ed25519_spki(&spki).unwrap();
+    core.configure_test_updater(
+        super::updater::InstallEnv::PackagedMacApp {
+            bundle_path,
+            arch: ARCH,
+        },
+        format!("http://127.0.0.1:{port}"),
+        "2.2.0".to_owned(),
+        Some(key),
+        Some(true),
+    );
+
+    let part_path = dir
+        .path()
+        .join("updates")
+        .join("v9.9.0")
+        .join(format!("Morrow-Mail-{ARCH}-mac.zip.part"));
+    let _ = core.reply(Window::Main, &json!({ "channel": "host:updateCheck" }));
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while !(stalled_started.load(Ordering::SeqCst) && part_path.exists()) {
+        if Instant::now() >= wait_deadline {
+            let st = core.reply(Window::Main, &json!({ "channel": "host:updateGetState" }));
+            panic!(
+                "stalled download did not reach partial write (stalled={}, part={}, state={st})",
+                stalled_started.load(Ordering::SeqCst),
+                part_path.exists()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Dropping LiveCore while download socket is still open must abort promptly and delete .part.
+    let drop_start = Instant::now();
+    drop(core);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(3),
+        "LiveCore::drop blocked {:?} waiting on stalled download",
+        drop_start.elapsed()
+    );
+    assert!(
+        !part_path.exists(),
+        "aborted download must clean up .part file"
+    );
+    drop(held_sockets);
 }
