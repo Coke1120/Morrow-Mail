@@ -6,10 +6,30 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { namesFor, digest, validateFeed, validateMacManifest } = require('./prepare-release-assets');
 const { compareVersions } = require('./lib/update-manifest');
-async function verifyInputs({ artifactDirectory, version, sha, runId, runAttempt, publicKey }) {
+function parsePositiveAttempt(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const text = String(value);
+  return /^[1-9]\d*$/.test(text) ? text : null;
+}
+function expectedAttemptFor(platform, currentAttempt, platformRunAttempts) {
+  if (platformRunAttempts === undefined) return currentAttempt;
+  if (!platformRunAttempts || typeof platformRunAttempts !== 'object' || Array.isArray(platformRunAttempts) || !Object.hasOwn(platformRunAttempts, platform)) {
+    throw Error('Unpaired release provenance.');
+  }
+  const expected = parsePositiveAttempt(platformRunAttempts[platform]);
+  if (!expected || BigInt(expected) > BigInt(currentAttempt)) {
+    throw Error('Unpaired release provenance.');
+  }
+  return expected;
+}
+async function verifyInputs({ artifactDirectory, version, sha, runId, runAttempt, platformRunAttempts, publicKey }) {
   if (!publicKey || crypto.createPublicKey(publicKey).asymmetricKeyType !== 'ed25519') throw Error('Approved release public key required.');
+  const currentRunId = String(runId ?? '');
+  const currentAttempt = parsePositiveAttempt(runAttempt);
+  if (!/^\d+$/.test(currentRunId) || !currentAttempt) throw Error('Unpaired release provenance.');
   const assets = [];
   for (const platform of ['windows', 'macos']) {
+    const expectedAttempt = expectedAttemptFor(platform, currentAttempt, platformRunAttempts);
     const directory = path.join(artifactDirectory, `release-${platform}`);
     const name = `release-provenance-${platform}.json`;
     const bytes = await fs.readFile(path.join(directory, name));
@@ -17,7 +37,7 @@ async function verifyInputs({ artifactDirectory, version, sha, runId, runAttempt
     const provenance = JSON.parse(bytes);
     const expected = namesFor(platform, version);
     if (provenance.schemaVersion !== 1 || provenance.platform !== platform || provenance.version !== version ||
-        provenance.commit !== sha || provenance.runId !== String(runId) || provenance.runAttempt !== String(runAttempt) ||
+        provenance.commit !== sha || provenance.runId !== currentRunId || provenance.runAttempt !== expectedAttempt ||
         !Array.isArray(provenance.files) || provenance.files.length !== expected.length ||
         provenance.files.map(file => file.name).sort().join() !== expected.slice().sort().join()) throw Error('Unpaired release provenance.');
     if ((await fs.readdir(directory)).sort().join() !== [...expected, name].sort().join()) throw Error('Unexpected staged release file.');
@@ -37,12 +57,12 @@ async function verifyInputs({ artifactDirectory, version, sha, runId, runAttempt
 async function maybe(call) { try { return (await call()).data; } catch (error) { if (error.status === 404) return null; throw error; } }
 async function publishRelease({ github, context, artifactDirectory = 'staging',
   version = require('../package.json').version, publicKey = require('./lib/update-trust').publicKey,
-  runId = process.env.GITHUB_RUN_ID, runAttempt = process.env.GITHUB_RUN_ATTEMPT }) {
+  runId = process.env.GITHUB_RUN_ID, runAttempt = process.env.GITHUB_RUN_ATTEMPT, platformRunAttempts }) {
   const { owner, repo } = context.repo;
   if (owner !== 'Coke1120' || repo !== 'Morrow-Mail' || !/^[a-f0-9]{40}$/.test(context.sha || '') ||
       !['push', 'workflow_dispatch'].includes(context.eventName) ||
       (context.eventName === 'push' ? context.ref !== `refs/tags/v${version}` : context.ref !== 'refs/heads/main')) throw Error('Release context rejected.');
-  const assets = await verifyInputs({ artifactDirectory, version, sha: context.sha, publicKey, runId, runAttempt });
+  const assets = await verifyInputs({ artifactDirectory, version, sha: context.sha, publicKey, runId, runAttempt, platformRunAttempts });
   const tag = `v${version}`;
   const releaseName = version === '0.4.0' ? 'v0.4' : version;
   const existing = await maybe(() => github.rest.repos.getReleaseByTag({ owner, repo, tag }));
