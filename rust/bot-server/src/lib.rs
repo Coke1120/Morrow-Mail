@@ -2,6 +2,7 @@
 
 pub mod ipc;
 mod manage;
+pub mod runtime_bridge;
 mod strict_json;
 
 use bytes::Bytes;
@@ -30,39 +31,39 @@ use tokio::time::timeout;
 pub const PORT: u16 = 47831;
 const PATH: &str = "/api/bot/v1/call";
 pub(crate) const API_VERSION: &str = "1.0";
-const CAPABILITY: &str = "com.coke1120.morrow-mail/bot-access";
+pub(crate) const CAPABILITY: &str = "com.coke1120.morrow-mail/bot-access";
 const MAX_TRANSPORT: usize = 48 * 1024;
 const MAX_REQUEST: usize = 8 * 1024;
 const MAX_HEADERS: usize = 16 * 1024;
-const MAX_RESPONSE: usize = 128 * 1024;
+pub(crate) const MAX_RESPONSE: usize = 128 * 1024;
 const BODY_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 32;
 
 #[derive(Deserialize)]
-struct Contract {
-    operations: BTreeMap<String, Operation>,
-    errors: BTreeMap<String, ErrorSpec>,
+pub(crate) struct Contract {
+    pub(crate) operations: BTreeMap<String, Operation>,
+    pub(crate) errors: BTreeMap<String, ErrorSpec>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Operation {
-    caps: Vec<String>,
-    params: Vec<String>,
-    request_bytes: usize,
-    response_timeout_ms: u64,
-    request_id: String,
+pub(crate) struct Operation {
+    pub(crate) caps: Vec<String>,
+    pub(crate) params: Vec<String>,
+    pub(crate) request_bytes: usize,
+    pub(crate) response_timeout_ms: u64,
+    pub(crate) request_id: String,
 }
 
 #[derive(Deserialize)]
-struct ErrorSpec {
+pub(crate) struct ErrorSpec {
     status: u16,
     message: String,
     retryable: bool,
     action: Option<String>,
 }
 
-fn contract() -> &'static Contract {
+pub(crate) fn contract() -> &'static Contract {
     static CONTRACT: OnceLock<Contract> = OnceLock::new();
     CONTRACT.get_or_init(|| {
         serde_json::from_str(include_str!("../contract.json")).expect("valid bot contract")
@@ -96,6 +97,7 @@ pub struct Reply {
 }
 
 /// Stable public error code with optional receipt fields. Never pass internal error details.
+#[derive(Debug)]
 pub struct Failure {
     pub code: &'static str,
     pub retry_after_ms: Option<u64>,

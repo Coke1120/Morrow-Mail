@@ -10,14 +10,14 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn, execFile, execFileSync } = require("node:child_process");
 const { spawnCargo } = require("./fixtures/rust-parity/cargo-run");
-const { resolveTargetDir } = require("./lib/cargo-target-dir");
+const { resolveTargetDir, parseExecutableArtifacts } = require("./lib/cargo-target-dir");
 
 const run = require("node:util").promisify(execFile);
 
 const root = path.resolve(__dirname, "..");
 const rust = path.join(root, "rust/bot-server");
 const target = resolveTargetDir(root, "rust/bot-server");
-const { ERRORS } = require("./fixtures/rust-parity/bot/constants");
+const { ERRORS, PORT } = require("./fixtures/rust-parity/bot/constants");
 const catalog = require("./fixtures/rust-parity/bot/catalog");
 const contract = require("../rust/bot-server/contract.json");
 
@@ -54,6 +54,280 @@ function call(port, body, headers) {
     req.on("error", reject);
     req.end(body);
   });
+}
+
+function createLineReader(stream) {
+  let buf = "";
+  const lines = [];
+  const waiters = [];
+  stream.setEncoding("utf8");
+  stream.on("data", chunk => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, idx).replace(/\r$/, "");
+      buf = buf.slice(idx + 1);
+      if (waiters.length > 0) waiters.shift().resolve(line);
+      else lines.push(line);
+    }
+  });
+  stream.on("close", () => {
+    if (buf.length > 0) {
+      const line = buf.replace(/\r$/, "");
+      buf = "";
+      if (waiters.length > 0) waiters.shift().resolve(line);
+      else lines.push(line);
+    }
+    while (waiters.length > 0) {
+      waiters.shift().reject(new Error("Smoke host stdout closed unexpectedly"));
+    }
+  });
+  return () => {
+    if (lines.length > 0) return Promise.resolve(lines.shift());
+    return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+  };
+}
+
+function assertPortRefused(port) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1");
+    socket.setTimeout(2000, () => {
+      socket.destroy();
+      reject(new Error(`Expected 127.0.0.1:${port} to refuse connections`));
+    });
+    socket.once("connect", () => {
+      socket.destroy();
+      reject(new Error(`Expected 127.0.0.1:${port} to be closed, but connection succeeded`));
+    });
+    socket.once("error", () => resolve());
+  });
+}
+
+async function runListenerControllerSmoke() {
+  const buildJson = execFileSync(
+    "cargo",
+    [
+      "test",
+      "--locked",
+      "--no-run",
+      "--message-format=json",
+      "--manifest-path",
+      path.join(rust, "Cargo.toml"),
+      "--target-dir",
+      target,
+    ],
+    { cwd: root, encoding: "utf8" }
+  );
+  const artifact = parseExecutableArtifacts(buildJson).find(
+    ev => ev.profile?.test && (ev.target?.name === "morrow-bot-server" || ev.target?.name === "morrow_bot_server")
+  );
+  const testExe = artifact ? artifact.executable : null;
+  assert.ok(testExe && fs.existsSync(testExe), "Missing morrow-bot-server test executable for controller smoke");
+
+  const smokeDir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-bot-controller-smoke-"));
+  let child;
+  let exited;
+  try {
+    child = spawn(
+      testExe,
+      ["--exact", "runtime_bridge::tests::listener_controller_lifecycle_and_14_ops_smoke", "--nocapture"],
+      {
+        cwd: root,
+        env: { ...process.env, MORROW_BOT_SERVER_SMOKE_DIR: smokeDir },
+        stdio: ["pipe", "pipe", "inherit"],
+      }
+    );
+    exited = new Promise(resolve => {
+      child.once("error", error => resolve({ error }));
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+    const nextLine = createLineReader(child.stdout);
+
+    const readyDeadline = Date.now() + 8000;
+    let readyLine = "";
+    while (readyLine !== "READY") {
+      assert.ok(Date.now() < readyDeadline, "Timed out waiting for Rust smoke host READY");
+      readyLine = await Promise.race([
+        nextLine(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Smoke READY timeout")), 8000).unref()),
+      ]);
+    }
+
+    async function ipcCall(channel, payload = null) {
+      child.stdin.write(JSON.stringify({ channel, payload }) + "\n");
+      const line = await Promise.race([
+        nextLine(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`IPC timeout for ${channel}`)), 8000).unref()),
+      ]);
+      const reply = JSON.parse(line);
+      assert.equal(reply?.value?.success, true, `IPC ${channel} rejected: ${line}`);
+      return reply.value.data;
+    }
+
+    const initial = await ipcCall("bot:getAccess");
+    assert.equal(initial.listen.listening, false);
+    assert.equal(initial.mcp.mode, "node");
+    assert.equal(initial.mcp.requiresNode, true);
+    await assertPortRefused(PORT);
+
+    const allCaps = [
+      "accounts.read",
+      "agent.proposals.read",
+      "draft.proposals.create",
+      "health.read",
+      "mail.archive",
+      "mail.attachments.read",
+      "mail.bodies.read",
+      "mail.headers.read",
+      "mail.read_state.write",
+      "mail.send",
+      "mail.trash",
+    ];
+    const minted = await ipcCall("bot:mintGrant", {
+      label: "Node Controller Smoke Bot",
+      platform: "mcp_agent",
+      accountIds: ["acct-1"],
+      capabilities: allCaps,
+      mailActionConsent: {
+        accountIds: ["acct-1"],
+        capabilities: ["mail.archive", "mail.read_state.write", "mail.trash"],
+      },
+    });
+    assert.equal(minted.access.listen.listening, false);
+    await assertPortRefused(PORT);
+
+    const secret = minted.secret;
+    const installationId = minted.access.installationId;
+    const enabled = await ipcCall("bot:setEnabled", { enabled: true });
+    assert.equal(enabled.listen.listening, true);
+    assert.equal(enabled.listen.port, PORT);
+    assert.equal(enabled.listen.address, "127.0.0.1");
+    assert.equal(enabled.endpoints.local, `http://127.0.0.1:${PORT}/api/bot/v1/call`);
+
+    const headers = {
+      Host: "127.0.0.1",
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      Authorization: `Bearer ${secret}`,
+      "Tailscale-App-Capabilities": catalog.markerJson(),
+    };
+    const sendHttp = async (operation, params, requestId = crypto.randomUUID()) =>
+      call(PORT, JSON.stringify({ apiVersion: "1.0", requestId, installationId, operation, params }), headers);
+
+    // Batch 1 (6 calls)
+    for (const [op, params] of [
+      ["bridge.describe", {}],
+      ["accounts.list", {}],
+      ["mail.list_cached", { accountId: "acct-1", folder: "inbox", limit: 5 }],
+      ["mail.search_cached", { accountId: "acct-1", query: "Smoke", limit: 5 }],
+      ["mail.get_cached", { accountId: "acct-1", messageId: "msg-1", maxBodyBytes: 1024 }],
+      ["mail.attachment.get", { accountId: "acct-1", messageId: "msg-1", index: 0 }],
+    ]) {
+      const res = await sendHttp(op, params);
+      assert.equal(res.status, 200, `${op} failed: ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.ok, true);
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 1050));
+
+    // Batch 2 (5 calls, including draft idempotent replay)
+    for (const [op, params] of [
+      ["health.get", { accountId: "acct-1" }],
+      ["agent.proposals.list", { accountId: "acct-1", limit: 5 }],
+    ]) {
+      const res = await sendHttp(op, params);
+      assert.equal(res.status, 200, `${op} failed`);
+      assert.equal(res.body.ok, true);
+    }
+    const draftParams = {
+      accountId: "acct-1",
+      idempotencyKey: "node-smoke-draft-1",
+      to: ["rcpt@example.invalid"],
+      subject: "Node Smoke Draft",
+      bodyText: "Draft body",
+    };
+    const draft1 = await sendHttp("draft.proposals.submit", draftParams);
+    assert.equal(draft1.status, 200);
+    assert.equal(draft1.body.data.idempotentReplay, false);
+    const draft2 = await sendHttp("draft.proposals.submit", draftParams);
+    assert.equal(draft2.status, 200);
+    assert.equal(draft2.body.data.idempotentReplay, true);
+    assert.equal(draft2.body.data.proposalId, draft1.body.data.proposalId);
+
+    const draftList = await sendHttp("draft.proposals.list", { accountId: "acct-1", limit: 5 });
+    assert.equal(draftList.status, 200);
+    assert.equal(draftList.body.data.items.length, 1);
+
+    await new Promise(resolve => setTimeout(resolve, 1050));
+
+    // Batch 3 (9 calls: 4 write ops + 4 idempotent replays + 1 mismatch INVALID_REQUEST)
+    const sendReqId = crypto.randomUUID();
+    const sendParams = {
+      accountId: "acct-1",
+      to: ["rcpt@example.invalid"],
+      subject: "Node Smoke Send",
+      bodyText: "Send body",
+    };
+    const send1 = await sendHttp("mail.send", sendParams, sendReqId);
+    assert.equal(send1.status, 200);
+    assert.equal(send1.body.data.state, "submitted");
+    assert.equal(send1.body.data.idempotentReplay, false);
+    const sendReplay = await sendHttp("mail.send", sendParams, sendReqId);
+    assert.equal(sendReplay.status, 200);
+    assert.equal(sendReplay.body.data.idempotentReplay, true);
+    assert.equal(sendReplay.body.data.auditId, send1.body.data.auditId);
+
+    const sendMismatch = await sendHttp("mail.send", { ...sendParams, subject: "Tampered" }, sendReqId);
+    assert.equal(sendMismatch.status, 400);
+    assert.equal(sendMismatch.body.error.code, "INVALID_REQUEST");
+
+    for (const [op, params] of [
+      ["mail.archive", { accountId: "acct-1", messageId: "msg-1" }],
+      ["mail.mark_read", { accountId: "acct-1", messageId: "msg-1", isRead: false }],
+      ["mail.trash", { accountId: "acct-1", messageId: "msg-1" }],
+    ]) {
+      const reqId = crypto.randomUUID();
+      const first = await sendHttp(op, params, reqId);
+      assert.equal(first.status, 200, `${op} failed: ${JSON.stringify(first.body)}`);
+      assert.equal(first.body.data.state, "completed");
+      assert.equal(first.body.data.providerConfirmed, true);
+      const replay = await sendHttp(op, params, reqId);
+      assert.equal(replay.status, 200, `${op} replay failed`);
+      assert.equal(replay.body.data.idempotentReplay, true);
+    }
+
+    const after = await ipcCall("bot:getAccess");
+    assert.equal(after.sends.length, 1);
+    assert.equal(after.mailActions.length, 3);
+    assert.equal(after.drafts.length, 1);
+    assert.equal(after.audit.length, 8);
+
+    const auditLog = fs.readFileSync(path.join(smokeDir, "bot-audit.log"), "utf8");
+    const auditLines = auditLog.trim().split(/\r?\n/).filter(Boolean);
+    assert.ok(auditLines.length >= 19, `Expected >= 19 audit lines, got ${auditLines.length}`);
+    assert.ok(!auditLog.includes("mmb_v1_"));
+    assert.ok(!auditLog.includes("Bearer "));
+
+    const disabled = await ipcCall("bot:setEnabled", { enabled: false });
+    assert.equal(disabled.listen.listening, false);
+    await assertPortRefused(PORT);
+
+    child.stdin.write("QUIT\n");
+    child.stdin.end();
+    const outcome = await Promise.race([
+      exited,
+      new Promise(resolve => setTimeout(resolve, 5000, null).unref()),
+    ]);
+    assert.ok(outcome !== null, "Rust controller smoke process failed to exit cleanly");
+    assert.deepEqual(outcome, { code: 0, signal: null });
+    console.log("Rust ListenerController smoke passed: on-demand 127.0.0.1:47831 bind/stop, 14 HTTP ops, idempotency replay, and secret-filtered audit.");
+  } finally {
+    if (child && !child.killed && child.exitCode === null) {
+      child.kill();
+      await exited;
+    }
+    fs.rmSync(smokeDir, { recursive: true, force: true });
+  }
 }
 
 function partialHeader(port) {
@@ -249,6 +523,8 @@ async function main() {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+
+  await runListenerControllerSmoke();
 
   for (const args of [
     ["test", "--locked", "--manifest-path", path.join(rust, "Cargo.toml"), "--target-dir", target],
