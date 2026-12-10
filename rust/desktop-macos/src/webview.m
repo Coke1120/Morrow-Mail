@@ -251,6 +251,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *translateSmoke;
 @property(nonatomic) BOOL shellClosed;
 @property(nonatomic) BOOL terminating;
+@property(nonatomic) BOOL hideMainAfterFullScreenExit;
 @property(nonatomic) BOOL smokeTerminateOnFinish;
 @property(nonatomic, strong) id<NSObject> smokeActivity;
 @property(nonatomic, copy) NSString *root;
@@ -696,6 +697,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 
 - (void)bringMainWindowForward {
     if (!self.window || self.shellClosed) return;
+    self.hideMainAfterFullScreenExit = NO;
     if (self.window.isMiniaturized) [self.window deminiaturize:nil];
     if (!self.smoke.length) [NSApp activateIgnoringOtherApps:YES];
     [self.window makeKeyAndOrderFront:nil];
@@ -1092,11 +1094,34 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
             NSBeep();
             return NO;
         }
+        if (window.styleMask & NSWindowStyleMaskFullScreen) {
+            if (!self.hideMainAfterFullScreenExit) {
+                self.hideMainAfterFullScreenExit = YES;
+                [window toggleFullScreen:nil];
+            }
+            return NO;
+        }
         [self saveWindowState:self.window kind:@"main"];
         [self.window orderOut:nil];
         return NO;
     }
     return YES;
+}
+
+- (void)windowDidExitFullScreen:(NSNotification *)notification {
+    if (notification.object != self.window) return;
+    BOOL shouldHide = self.hideMainAfterFullScreenExit;
+    self.hideMainAfterFullScreenExit = NO;
+    if (shouldHide && !self.shellClosed && !self.terminating && !self.window.attachedSheet) {
+        [self saveWindowState:self.window kind:@"main"];
+        [self.window orderOut:nil];
+    }
+}
+
+- (void)windowDidFailToExitFullScreen:(NSWindow *)window {
+    if (window == self.window) {
+        self.hideMainAfterFullScreenExit = NO;
+    }
 }
 
 - (void)cancelPendingRepliesForWebView:(WKWebView *)view reason:(NSString *)reason {
@@ -1186,6 +1211,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(__unused NSApplication *)sender {
+    self.hideMainAfterFullScreenExit = NO;
     if (self.stdinClosed) return NSTerminateNow;
     if (self.composeWindows.count) {
         for (ComposeWindow *compose in self.composeWindows.allValues) {
@@ -1271,6 +1297,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     fprintf(stderr, "%s\n", message.UTF8String);
     self.status = 1;
     self.terminating = YES;
+    self.hideMainAfterFullScreenExit = NO;
     [self clearReceiptRenderView];
     for (ComposeWindow *compose in self.composeWindows.allValues) [compose.window close];
     for (NSWindow *window in self.translateWindows.allValues) [window close];

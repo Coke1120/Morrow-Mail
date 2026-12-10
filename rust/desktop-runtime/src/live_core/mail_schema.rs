@@ -586,7 +586,7 @@ pub(crate) fn apply_deferred_mail_schema_maintenance(conn: &mut Connection) -> R
         did_work = true;
     }
     if !schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY) {
-        db::ensure_deferred_mail_indexes(&tx);
+        db::ensure_deferred_mail_indexes(&tx)?;
         set_schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY)?;
         did_work = true;
     }
@@ -672,7 +672,7 @@ pub(crate) fn ensure_live_mail_db_with_options(
     if !large_messages || added_cols > 0 {
         heal_legacy_message_rows(&tx)?;
         set_schema_state_flag(&tx, LEGACY_HEAL_STATE_KEY)?;
-        indexed += db::ensure_deferred_mail_indexes(&tx);
+        indexed += db::ensure_deferred_mail_indexes(&tx)?;
         set_schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY)?;
     } else if force_heal {
         let _ = tx.execute(
@@ -680,7 +680,7 @@ pub(crate) fn ensure_live_mail_db_with_options(
             [LEGACY_HEAL_STATE_KEY],
         );
         notes.push("queued deferred legacy message heal".to_owned());
-    } else {
+    } else if needs_deferred_mail_schema_maintenance(&tx) {
         notes.push("deferred large-db legacy heal and partial indexes".to_owned());
     }
     if indexed > 0 {

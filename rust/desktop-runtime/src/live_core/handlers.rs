@@ -4936,7 +4936,7 @@ fn wait_for_startup_ready_or_timeout<E: PlatformEffects>(core: &LiveCore<E>) -> 
         if core.with_state(|state| state.updater.startup_ready()) {
             return true;
         }
-        let guard = match core.bg_sync_wake.state.lock() {
+        let mut guard = match core.bg_sync_wake.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -4944,7 +4944,9 @@ fn wait_for_startup_ready_or_timeout<E: PlatformEffects>(core: &LiveCore<E>) -> 
             return false;
         }
         if guard.dirty {
-            return true;
+            guard.dirty = false;
+            drop(guard);
+            continue;
         }
         let now = std::time::Instant::now();
         if now >= deadline {
@@ -4958,6 +4960,10 @@ fn run_deferred_mail_schema_maintenance<E: PlatformEffects>(core: &LiveCore<E>) 
     if !core.live_sqlite {
         return;
     }
+    if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
+        return;
+    }
+    let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
     let needs = core.with_optional_mail_db(|cached_opt| {
         cached_opt.is_some_and(|cached| {
             super::mail_schema::needs_deferred_mail_schema_maintenance(&cached.conn)
@@ -5302,6 +5308,13 @@ pub(crate) fn imap_idle_loop<E: PlatformEffects>(core: LiveCore<E>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+pub(crate) fn lock_test_env() -> std::sync::MutexGuard<'static, ()> {
+    transfer_to_local_tests::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
 }
 
 #[cfg(test)]

@@ -882,7 +882,7 @@ pub(crate) fn ensure_live_mail_indexes(conn: &Connection) -> usize {
     count
 }
 
-pub(crate) fn ensure_deferred_mail_indexes(conn: &Connection) -> usize {
+pub(crate) fn ensure_deferred_mail_indexes(conn: &Connection) -> Result<usize, String> {
     let has_account_id = has_column(conn, "messages", "account_id");
     let has_folder_path = has_column(conn, "messages", "folder_path");
     let has_id = has_column(conn, "messages", "id");
@@ -924,10 +924,12 @@ pub(crate) fn ensure_deferred_mail_indexes(conn: &Connection) -> usize {
         );
         count += 1;
     }
-    if ddl.is_empty() || conn.execute_batch(&ddl).is_err() {
-        return 0;
+    if ddl.is_empty() {
+        return Ok(0);
     }
-    count
+    conn.execute_batch(&ddl)
+        .map_err(|err| format!("Failed to ensure deferred mail indexes: {err}"))?;
+    Ok(count)
 }
 
 pub(crate) fn ensure_delete_journal_mode(
