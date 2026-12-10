@@ -14920,9 +14920,17 @@ function accountFolderKey(account) {
 async function loadAccounts(preferredId, supplied) {
   const gen = ++accountGen;
   const previous = selectedAccount();
-  const data = supplied || await call("mail:listAccounts");
+  let data = supplied;
   if (!supplied) {
-    try { await loadLocalFolders(); } catch (error) { showStatus("Local Folders could not be opened. " + error.message, true); }
+    const [accountsResult, localFoldersResult] = await Promise.allSettled([
+      call("mail:listAccounts"),
+      loadLocalFolders(),
+    ]);
+    if (accountsResult.status === "rejected") throw accountsResult.reason;
+    data = accountsResult.value;
+    if (localFoldersResult.status === "rejected") {
+      showStatus("Local Folders could not be opened. " + localFoldersResult.reason.message, true);
+    }
   }
   if (gen !== accountGen) return;
   acceptBodyAccounts(Array.isArray(data) ? data : []);

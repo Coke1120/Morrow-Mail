@@ -11604,7 +11604,7 @@ pub fn clear_google_oauth_cmd(host: &dyn SpokeHost) -> Value {
 }
 
 pub fn oauth_status_cmd(host: &dyn SpokeHost) -> Value {
-    let accounts = match open_mail_db(host.profile_dir()) {
+    let accounts = match crate::storage::open_mail_db_readonly(host.profile_dir()) {
         Ok(db) => crate::storage::list_accounts(&db),
         Err(_) => Vec::new(),
     };

@@ -679,21 +679,24 @@ impl<E: PlatformEffects> LiveCore<E> {
         live_sqlite: bool,
     ) -> io::Result<Self> {
         let directory = effects.validate_profile_dir(&directory)?;
-        let settlement_note = if settle_legacy {
+        let (settlement_note, replayed_legacy_wal) = if settle_legacy {
             match morrow_sqlite_fts::settle_legacy_checkpoint(&directory) {
-                Ok(morrow_sqlite_fts::LegacySettlement::NoOp) => None,
+                Ok(morrow_sqlite_fts::LegacySettlement::NoOp) => (None, false),
                 Ok(morrow_sqlite_fts::LegacySettlement::Settled {
                     replayed_frames,
                     removed_sidecars,
                     sequence,
-                }) => Some(format!(
-                    "settled frames={replayed_frames} sidecars={removed_sidecars} seq={}",
-                    sequence.map_or_else(|| "none".to_owned(), |s| s.to_string())
-                )),
-                Err(err) => Some(format!("legacy settlement failed: {err}")),
+                }) => (
+                    Some(format!(
+                        "settled frames={replayed_frames} sidecars={removed_sidecars} seq={}",
+                        sequence.map_or_else(|| "none".to_owned(), |s| s.to_string())
+                    )),
+                    replayed_frames > 0,
+                ),
+                Err(err) => (Some(format!("legacy settlement failed: {err}")), true),
             }
         } else {
-            None
+            (None, false)
         };
         let sidecar_mode = if live_sqlite {
             db::SidecarMode::LiveSqlite
@@ -701,7 +704,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             db::SidecarMode::StrictSynthetic
         };
         let norm_notes = if live_sqlite {
-            db::normalize_live_sqlite_dbs(&effects, &directory)
+            db::normalize_live_sqlite_dbs_with_options(&effects, &directory, replayed_legacy_wal)
         } else {
             Vec::new()
         };
