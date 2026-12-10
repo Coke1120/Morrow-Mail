@@ -5679,6 +5679,19 @@ function quoteStateFromSeed(fields) {
   };
 }
 
+const REPLY_HISTORY_BATCH_SIZE = 6;
+const REPLY_HISTORY_YIELD_MS = 10;
+
+function composeNow() {
+  return typeof performance === "object" && performance && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+function yieldComposeFrame() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 // Keep the source captured by the reply action. Local history reads neither
 // download mail nor mark older messages read, and never follow later selection.
 async function fillComposeReplyHistory(fields, session) {
@@ -5689,7 +5702,7 @@ async function fillComposeReplyHistory(fields, session) {
       || (source.accountId && source.accountId !== fields.accountId) || (source.threadId && source.threadId !== fields.threadId)) return;
   const current = () => state.composeSession === session && state.composeQuote === quote;
   quote.historyNote = "Loading earlier conversation messages…";
-  paintQuoteBody();
+  syncQuotePreviewNote($("compose-quote-body"), quote);
   try {
     const rows = await call("mail:listThreadMessages", {
       accountId: fields.accountId, threadId: fields.threadId, emailId: source.id, headersOnly: true,
@@ -5714,50 +5727,98 @@ async function fillComposeReplyHistory(fields, session) {
     const unquote = value => String(value).replace(/\r\n?/g, "\n").replace(/^[ \t]*(?:>[ \t]?)+/gm, "").trim();
     const includedBodies = [quote.inEditor ? quote.editorBodyText : readable(source)];
     let chars = text.length + (source.htmlBody || "").length + (source.textBody || "").length + (quote.editorHtml || "").length;
+    const candidates = earlier.slice(0, 100);
     let omitted = Math.max(0, earlier.length - 100), unavailable = 0, unsupported = 0;
     let incomplete = source.bodyComplete === false || source.bodyWarning || source.encodingWarning ? 1 : 0;
-    for (const header of earlier.slice(0, 100)) {
-      if (header.bodyEpoch !== epoch) throw new Error("The mailbox connection changed.");
-      let email = header;
-      if (header.hasBody !== false) {
+    let sliceStart = composeNow();
+    const flushPreviewBatch = (batchEntries) => {
+      if (!batchEntries.length) return;
+      quote.messages = messages;
+      appendQuotePreviewMessages(quote, batchEntries);
+      syncQuotePreviewNote($("compose-quote-body"), quote);
+      paintComposeChrome();
+    };
+    for (let start = 0; start < candidates.length; start += REPLY_HISTORY_BATCH_SIZE) {
+      if (!current()) return;
+      const batch = candidates.slice(start, start + REPLY_HISTORY_BATCH_SIZE);
+      for (const header of batch) {
+        if (header.bodyEpoch !== epoch) throw new Error("The mailbox connection changed.");
+      }
+      const loaded = await Promise.all(batch.map(async (header) => {
+        if (header.hasBody === false) return { header, email: header };
         const data = await call("mail:readCachedBody", { accountId: fields.accountId, emailId: header.id, bodyEpoch: epoch });
-        if (!current()) return;
-        email = data && data.email;
+        const email = data && data.email;
         if (!email || email.id !== header.id || email.accountId !== fields.accountId
-            || email.threadId !== fields.threadId || email.bodyEpoch !== epoch) throw new Error("An earlier message changed.");
+            || email.threadId !== fields.threadId || email.bodyEpoch !== epoch) {
+          throw new Error("An earlier message changed.");
+        }
+        return { header, email };
+      }));
+      if (!current()) return;
+      sliceStart = composeNow();
+      let batchPreview = [];
+      for (const { header, email } of loaded) {
+        if (!current()) return;
+        if (!email.textBody && !email.htmlBody) {
+          const entry = { ...quoteSource(header), historyUnavailable: true };
+          messages.push(entry);
+          batchPreview.push(entry);
+          unavailable++;
+        } else {
+          const block = replyBody(email);
+          let cost = block.length + (email.htmlBody || "").length + (email.textBody || "").length;
+          if (chars + cost > 2000000) { omitted++; continue; }
+          // Sanitize in a separate subtree: an older message's stylesheet must not
+          // restyle the original quote, attribution, signature or authored reply.
+          const rich = quote.inEditor ? composeReplyQuoteMessage(email) : null;
+          if (quote.inEditor && !rich) {
+            const entry = { ...quoteSource(email), historyUnsupported: true };
+            messages.push(entry);
+            batchPreview.push(entry);
+            unsupported++;
+          } else {
+            const bodyHtml = rich ? rich.lastElementChild.innerHTML : "";
+            const bodyText = rich ? plainFromComposeHtml(bodyHtml) : readable(email);
+            const attrText = rich ? rich.firstElementChild.textContent : "";
+            const attributed = rich ? attrText + "\n" + bodyText : block;
+            // Compare the representation actually included, not an alternate plain
+            // part absent from its HTML. Ignore our own added attribution so distinct
+            // unquoted deliveries from the same sender remain distinct.
+            const textual = bodyText.trim() && !(rich && rich.querySelector("img,a,table"));
+            if (textual && attributed.trim() && includedBodies.some(body => unquote(body).includes(unquote(attributed)))) continue;
+            cost += rich ? ((chars + cost + bodyHtml.length > 1800000) ? rich.outerHTML.length : bodyHtml.length + attrText.length + 100) : 0;
+            if (chars + cost > 2000000) { omitted++; continue; }
+            chars += cost;
+            text = outgoingBody(text, block);
+            if (rich) additions.push(rich);
+            if (rich && rich.quoteFormattingLimited) quote.formattingNote = composeQuoteFormattingNote();
+            includedBodies.push(bodyText);
+            const entry = { ...quoteSource(email), quoteFormattingLimited: !!(rich && rich.quoteFormattingLimited) };
+            messages.push(entry);
+            batchPreview.push(entry);
+            if (email.bodyComplete === false || email.bodyWarning || email.encodingWarning) incomplete++;
+          }
+        }
+        if (composeNow() - sliceStart >= REPLY_HISTORY_YIELD_MS) {
+          flushPreviewBatch(batchPreview);
+          batchPreview = [];
+          await yieldComposeFrame();
+          if (!current()) return;
+          sliceStart = composeNow();
+        }
       }
-      if (!email.textBody && !email.htmlBody) {
-        messages.push({ ...quoteSource(header), historyUnavailable: true });
-        unavailable++;
-        continue;
+      if (batchPreview.length) {
+        flushPreviewBatch(batchPreview);
+        if (composeNow() - sliceStart >= REPLY_HISTORY_YIELD_MS) {
+          await yieldComposeFrame();
+          if (!current()) return;
+          sliceStart = composeNow();
+        }
       }
-      const block = replyBody(email);
-      let cost = block.length + (email.htmlBody || "").length + (email.textBody || "").length;
-      if (chars + cost > 2000000) { omitted++; continue; }
-      // Sanitize in a separate subtree: an older message's stylesheet must not
-      // restyle the original quote, attribution, signature or authored reply.
-      const rich = quote.inEditor ? composeReplyQuoteMessage(email) : null;
-      if (quote.inEditor && !rich) {
-        messages.push({ ...quoteSource(email), historyUnsupported: true });
-        unsupported++;
-        continue;
+      if (chars >= 2000000) {
+        omitted += candidates.length - (start + batch.length);
+        break;
       }
-      const bodyText = rich ? plainFromComposeHtml(rich.lastElementChild.innerHTML) : readable(email);
-      const attributed = rich ? rich.firstElementChild.textContent + "\n" + bodyText : block;
-      // Compare the representation actually included, not an alternate plain
-      // part absent from its HTML. Ignore our own added attribution so distinct
-      // unquoted deliveries from the same sender remain distinct.
-      const textual = bodyText.trim() && !(rich && rich.querySelector("img,a,table"));
-      if (textual && attributed.trim() && includedBodies.some(body => unquote(body).includes(unquote(attributed)))) continue;
-      cost += rich ? rich.outerHTML.length : 0;
-      if (chars + cost > 2000000) { omitted++; continue; }
-      chars += cost;
-      text = outgoingBody(text, block);
-      if (rich) additions.push(rich);
-      if (rich && rich.quoteFormattingLimited) quote.formattingNote = composeQuoteFormattingNote();
-      includedBodies.push(bodyText);
-      messages.push({ ...quoteSource(email), quoteFormattingLimited: !!(rich && rich.quoteFormattingLimited) });
-      if (email.bodyComplete === false || email.bodyWarning || email.encodingWarning) incomplete++;
     }
     if (!current()) return;
     // The editor owns outgoing reply text. Only extend its original quote when
@@ -5766,7 +5827,9 @@ async function fillComposeReplyHistory(fields, session) {
     if (quote.inEditor && additions.length) {
       const node = composeReplyQuoteNode();
       if (node && node.innerHTML === quote.editorHtml) {
-        for (const rich of additions) node.appendChild(rich);
+        const frag = document.createDocumentFragment();
+        for (const rich of additions) frag.appendChild(rich);
+        node.appendChild(frag);
       } else {
         quote.historyEditNote = "Earlier messages were not added to Message because its quoted text changed while loading. The original preview below is for reference.";
       }
@@ -5782,13 +5845,26 @@ async function fillComposeReplyHistory(fields, session) {
     ].filter(Boolean).join(" ");
   } catch {
     if (!current()) return;
+    delete quote.messages;
+    if (quote.email && quote.email.quoteFormattingLimited) quote.formattingNote = composeQuoteFormattingNote();
+    else delete quote.formattingNote;
     quote.historyNote = "Earlier conversation messages could not be loaded. Only the quoted original is included. Close and reopen this reply to retry.";
+    paintQuoteBody();
+    paintComposeChrome();
+    if (!Object.values(state.composeInputVersions).some(Boolean)) state.composeBaseline = fields.body ? "" : composeSnapshot();
+    return;
   }
   if (!current()) return;
   // History is initial content. An untouched reply can still close without
   // a discard prompt while the independent sender-identity check is pending.
   if (!Object.values(state.composeInputVersions).some(Boolean)) state.composeBaseline = fields.body ? "" : composeSnapshot();
-  paintQuoteBody();
+  const root = $("compose-quote-body");
+  if (root && typeof root.querySelectorAll === "function"
+      && root.querySelectorAll(".compose-quote-message").length === (quote.messages ? quote.messages.length : 1)) {
+    syncQuotePreviewNote(root, quote);
+  } else {
+    paintQuoteBody();
+  }
   paintComposeChrome();
 }
 
@@ -18306,10 +18382,11 @@ function composeReplyQuoteMessage(email) {
   // Never inherit the reader's remote-content permission. Only inert HTML and
   // embedded raster images may enter editable/outgoing quoted content.
   if (email.htmlBody) {
-    try { window.morrowMailSanitizer.append(body, email.htmlBody, "editable-quote"); }
-    catch {
-      // Stop stylesheet expansion while it is bounded, not after constructing
-      // a potentially enormous serialized subtree. Keep the available text.
+    try {
+      const result = window.morrowMailSanitizer.append(body, email.htmlBody, "editable-quote");
+      if (result && result.formattingLimited) formattingLimited = true;
+    } catch {
+      // Fall back to available plain text only when HTML cannot be parsed.
       body = document.createElement("blockquote");
       formattingLimited = true;
     }
@@ -20865,6 +20942,103 @@ function quoteImagesOn(email) {
   return remoteVisible(state.prefs.images, false);
 }
 
+function syncQuotePreviewNote(container, quote) {
+  if (!container || !quote || typeof container.prepend !== "function") return;
+  const text = [quote.formattingNote, quote.historyNote].filter(Boolean).join(" ");
+  const first = container.firstElementChild;
+  const existing = first && first.classList && first.classList.contains("compose-history-note")
+    && first.getAttribute("role") === "status" ? first : null;
+  if (!text) {
+    if (existing) existing.remove();
+    return;
+  }
+  if (existing) {
+    existing.textContent = text;
+    return;
+  }
+  const note = document.createElement("p");
+  note.className = "hint compose-history-note";
+  note.setAttribute("role", "status");
+  note.textContent = text;
+  container.prepend(note);
+}
+
+function buildQuotePreviewMessage(email, quoteKind) {
+  const section = document.createElement("section");
+  section.className = "compose-quote-message";
+  const head = document.createElement("div");
+  head.className = "compose-quote-meta";
+  const from = document.createElement("p");
+  from.className = "meta";
+  from.textContent = email.from || "";
+  head.appendChild(from);
+  if (email.date) {
+    const when = document.createElement("p");
+    when.className = "meta";
+    const date = new Date(email.date);
+    when.textContent = Number.isNaN(date.getTime()) ? String(email.date) : shownWhen(date);
+    head.appendChild(when);
+  }
+  if (email.subject) {
+    const subject = document.createElement("p");
+    subject.className = "meta";
+    subject.textContent = email.subject;
+    head.appendChild(subject);
+  }
+  for (const pair of [["To", email.to], ["Cc", email.cc]]) {
+    const text = people(pair[1]);
+    if (!text) continue;
+    const line = document.createElement("p");
+    line.className = "meta";
+    line.textContent = pair[0] + " " + text;
+    head.appendChild(line);
+  }
+  section.appendChild(head);
+  const imagesOn = quoteImagesOn(email);
+  if (!imagesOn) {
+    appendRemoteImageGate(section, email, () => {
+      if (email.id) {
+        state.remoteAllowed[email.id] = true;
+        if (state.email && state.email.id === email.id) renderReader(false);
+      } else if (state.composeQuote) {
+        state.composeQuote.images = true;
+      }
+      paintQuoteBody();
+    });
+  }
+  if (email.historyUnavailable || email.historyUnsupported) {
+    const missing = document.createElement("p");
+    missing.className = "hint compose-history-note";
+    missing.textContent = email.historyUnsupported
+      ? "No supported body content. This message is not included in the reply."
+      : "Body not downloaded. This message is not included in the reply.";
+    section.appendChild(missing);
+  } else appendMessageBody(section, email, { imagesOn });
+  const files = quoteKind === "forward" ? attachmentNote(email) : "";
+  if (files) {
+    const line = document.createElement("p");
+    line.className = "meta";
+    line.textContent = files;
+    section.appendChild(line);
+  }
+  return section;
+}
+
+function appendQuotePreviewMessages(quote, batchMessages) {
+  if (!batchMessages.length) return;
+  const root = $("compose-quote-body");
+  if (!root || state.composeQuote !== quote || typeof root.querySelectorAll !== "function") return;
+  const existing = root.querySelectorAll(".compose-quote-message").length;
+  const total = quote.messages ? quote.messages.length : 1;
+  if (existing !== total - batchMessages.length) {
+    paintQuoteBody();
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const email of batchMessages) frag.appendChild(buildQuotePreviewMessage(email, quote.kind));
+  root.appendChild(frag);
+}
+
 function paintQuoteBody() {
   const root = $("compose-quote-body");
   if (!root) return;
@@ -20877,75 +21051,12 @@ function paintQuoteBody() {
     appendMessageBody(root, { textBody: text }, { literalText: true });
     return;
   }
-  if (quote.historyNote || quote.formattingNote) {
-    const note = document.createElement("p");
-    note.className = "hint compose-history-note";
-    note.setAttribute("role", "status");
-    note.textContent = [quote.formattingNote, quote.historyNote].filter(Boolean).join(" ");
-    root.appendChild(note);
-  }
-  const container = root;
+  syncQuotePreviewNote(root, quote);
+  const frag = document.createDocumentFragment();
   for (const email of quote.messages || [quote.email]) {
-    const root = document.createElement("section");
-    root.className = "compose-quote-message";
-    container.appendChild(root);
-    const head = document.createElement("div");
-    head.className = "compose-quote-meta";
-    const from = document.createElement("p");
-    from.className = "meta";
-    from.textContent = email.from || "";
-    head.appendChild(from);
-    if (email.date) {
-      const when = document.createElement("p");
-      when.className = "meta";
-      const date = new Date(email.date);
-      when.textContent = Number.isNaN(date.getTime()) ? String(email.date) : shownWhen(date);
-      head.appendChild(when);
-    }
-    if (email.subject) {
-      const subject = document.createElement("p");
-      subject.className = "meta";
-      subject.textContent = email.subject;
-      head.appendChild(subject);
-    }
-    for (const pair of [["To", email.to], ["Cc", email.cc]]) {
-      const text = people(pair[1]);
-      if (!text) continue;
-      const line = document.createElement("p");
-      line.className = "meta";
-      line.textContent = pair[0] + " " + text;
-      head.appendChild(line);
-    }
-    root.appendChild(head);
-    const imagesOn = quoteImagesOn(email);
-    if (!imagesOn) {
-      appendRemoteImageGate(root, email, () => {
-        if (email.id) {
-          state.remoteAllowed[email.id] = true;
-          if (state.email && state.email.id === email.id) renderReader(false);
-        } else if (state.composeQuote) {
-          state.composeQuote.images = true;
-        }
-        paintQuoteBody();
-      });
-    }
-    if (email.historyUnavailable || email.historyUnsupported) {
-      const missing = document.createElement("p");
-      missing.className = "hint compose-history-note";
-      missing.textContent = email.historyUnsupported
-        ? "No supported body content. This message is not included in the reply."
-        : "Body not downloaded. This message is not included in the reply.";
-      root.appendChild(missing);
-    } else appendMessageBody(root, email.quoteFormattingLimited
-      ? { ...email, htmlBody: "", textBody: readable({ ...email, snippet: "" }) } : email, { imagesOn });
-    const files = quote.kind === "forward" ? attachmentNote(email) : "";
-    if (files) {
-      const line = document.createElement("p");
-      line.className = "meta";
-      line.textContent = files;
-      root.appendChild(line);
-    }
+    frag.appendChild(buildQuotePreviewMessage(email, quote.kind));
   }
+  root.appendChild(frag);
 }
 
 function paintComposeChrome() {
@@ -21838,11 +21949,19 @@ async function openCompose(seed) {
     if (control) control.hidden = false;
   }
   scheduleComposeLayout();
-  // Start both before the user can type: identity resolution snapshots the
-  // recipient edit versions and must not mistake edits during history loading
-  // for its initial recipients.
+  // Start all background lookups before placing cursor focus so identity
+  // snapshots recipient edit versions before any user input arrives.
   const history = fillComposeReplyHistory(fields, replySession);
-  try { await initializeComposeIdentity(fields); }
+  const replyTodoTask = !fields.partialReceipt && !state.agentReplyTodo && freshReplyTodoSeed(fields)
+    ? call("nativeAgent:home:replyTarget", freshReplyTodoSeed(fields)).catch(() => null)
+    : null;
+  const identityTask = initializeComposeIdentity(fields);
+  if (!fields.partialReceipt) {
+    closeComposeAi();
+    if ($("compose-to").value.trim()) focusComposeBody();
+    else $("compose-to").focus();
+  }
+  try { await identityTask; }
   catch (error) {
     if (replySession !== state.composeSession) return;
     state.composeIdentityError = true;
@@ -21855,11 +21974,9 @@ async function openCompose(seed) {
   if (!fields.partialReceipt) await fillSignatures(!!fields.draftId || !!fields.recoveredSnapshot || fields.preserveDraftWording === true
     || fields.unsubscribeDraft === true || state.composeInputVersions.body > 0);
   if (replySession !== state.composeSession) return;
-  if (replySession === state.composeSession && !state.agentReplyTodo && freshReplyTodoSeed(fields)) {
-    try {
-      const target = await call("nativeAgent:home:replyTarget", freshReplyTodoSeed(fields));
-      if (replySession === state.composeSession) state.agentReplyTodo = explicitAgentTodo(target);
-    } catch { /* the reply can still send; this todo stays open */ }
+  if (replyTodoTask && replySession === state.composeSession && !state.agentReplyTodo) {
+    const target = await replyTodoTask;
+    if (replySession === state.composeSession && target) state.agentReplyTodo = explicitAgentTodo(target);
   }
   if (replySession !== state.composeSession) return;
   state.composeInitializing = false;
@@ -21890,14 +22007,20 @@ async function openCompose(seed) {
   setAiMode(defaultAiMode(fields));
   $("compose-schedule-tools").open = false;
   showComposeSuggestions(fields).catch(() => {});
+  const userTouched = Object.values(state.composeInputVersions).some(Boolean);
+  const active = document.activeElement;
+  const compose = $("compose");
+  const activeInCompose = !!(compose && active && active !== compose && active !== document.body && compose.contains(active));
   if (opensAiWrite(fields, state.prefs)) {
-    openComposeAi();
+    openComposeAi({ focus: !userTouched && (!activeInCompose || active === $("compose-editor")) });
     finishComposeOpen(fields);
     return;
   }
   closeComposeAi();
-  if ($("compose-to").value.trim()) focusComposeBody();
-  else $("compose-to").focus();
+  if (!userTouched && (!activeInCompose || (active === $("compose-to") && $("compose-to").value.trim()))) {
+    if ($("compose-to").value.trim()) focusComposeBody();
+    else $("compose-to").focus();
+  }
   finishComposeOpen(fields);
 }
 
