@@ -12,10 +12,13 @@ use zeroize::Zeroizing;
 #[cfg(target_os = "macos")]
 mod macos {
     use super::{StoreError, StoreErrorKind, Zeroizing, MAX_SECRET_BYTES};
+    use core_foundation::array::{CFArray, CFArrayRef};
     use core_foundation::base::{CFType, TCFType};
     use core_foundation::boolean::CFBoolean;
     use core_foundation::data::CFData;
-    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::dictionary::{
+        CFDictionary, CFDictionaryGetValueIfPresent, CFDictionaryRef,
+    };
     use core_foundation::string::CFString;
     use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFTypeRef, OSStatus};
     use core_foundation_sys::data::CFDataRef;
@@ -25,7 +28,7 @@ mod macos {
     };
     use security_framework_sys::item::{
         kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecMatchLimit,
-        kSecReturnData, kSecValueData,
+        kSecMatchLimitAll, kSecReturnAttributes, kSecReturnData, kSecValueData,
     };
     use security_framework_sys::keychain_item::{
         SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate,
@@ -186,6 +189,145 @@ mod macos {
         Err(map_os_status(status, "macOS Keychain store failed"))
     }
 
+    pub(crate) fn keychain_add_if_absent(
+        service: &str,
+        account: &str,
+        secret: &[u8],
+    ) -> Result<bool, StoreError> {
+        if secret.len() > MAX_SECRET_BYTES {
+            return Err(StoreError::new(
+                StoreErrorKind::SecretTooLarge,
+                "macOS Keychain item exceeds maximum secret size",
+            ));
+        }
+        let [c, s, a] = base_query_pairs(service, account);
+        // SAFETY: `kSecValueData` is a static CoreFoundation string constant exported by Security.framework.
+        let value_key = unsafe { CFString::wrap_under_get_rule(kSecValueData) };
+        let value_data = CFData::from_buffer(secret).into_CFType();
+
+        let add_pairs = [c, s, a, (value_key, value_data)];
+        let add_attrs = CFDictionary::from_CFType_pairs(&add_pairs);
+        let mut result: CFTypeRef = std::ptr::null();
+        // SAFETY: `add_attrs` is a valid CFDictionary and `result` receives at most one retained CFTypeRef.
+        let status = unsafe { SecItemAdd(add_attrs.as_concrete_TypeRef(), &mut result) };
+        let _guard = CfRefGuard(result);
+
+        if status == errSecSuccess {
+            return Ok(true);
+        }
+        if status == errSecDuplicateItem {
+            return Ok(false);
+        }
+        Err(map_os_status(status, "macOS Keychain add failed"))
+    }
+
+    pub(crate) fn keychain_list_accounts(service: &str) -> Result<Vec<String>, StoreError> {
+        // SAFETY: `kSecClass`, `kSecClassGenericPassword`, `kSecAttrService`, `kSecReturnAttributes`,
+        // `kSecMatchLimit`, and `kSecMatchLimitAll` are static CoreFoundation string constants.
+        // We omit `kSecReturnData` so Keychain attributes are listed without decrypting values.
+        let pairs = unsafe {
+            [
+                (
+                    CFString::wrap_under_get_rule(kSecClass),
+                    CFString::wrap_under_get_rule(kSecClassGenericPassword).into_CFType(),
+                ),
+                (
+                    CFString::wrap_under_get_rule(kSecAttrService),
+                    CFString::new(service).into_CFType(),
+                ),
+                (
+                    CFString::wrap_under_get_rule(kSecReturnAttributes),
+                    CFBoolean::true_value().into_CFType(),
+                ),
+                (
+                    CFString::wrap_under_get_rule(kSecMatchLimit),
+                    CFString::wrap_under_get_rule(kSecMatchLimitAll).into_CFType(),
+                ),
+            ]
+        };
+        let query = CFDictionary::from_CFType_pairs(&pairs);
+        let mut result: CFTypeRef = std::ptr::null();
+        // SAFETY: `query` is a valid CFDictionary and `result` receives a Create-rule CFTypeRef on success.
+        let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
+        if status == errSecItemNotFound {
+            let _guard = CfRefGuard(result);
+            return Ok(Vec::new());
+        }
+        if status != errSecSuccess {
+            let _guard = CfRefGuard(result);
+            return Err(map_os_status(
+                status,
+                "macOS Keychain attribute list failed",
+            ));
+        }
+        if result.is_null() {
+            return Err(StoreError::new(
+                StoreErrorKind::CorruptRecord,
+                "macOS Keychain returned null attribute list",
+            ));
+        }
+
+        // SAFETY: `result` is non-null; `CFGetTypeID` inspects its runtime CoreFoundation type.
+        let type_id = unsafe { CFGetTypeID(result) };
+        let dict_type_id = CFDictionary::<CFType, CFType>::type_id();
+        let array_type_id = CFArray::<*const std::ffi::c_void>::type_id();
+
+        let mut accounts = Vec::new();
+        if type_id == array_type_id {
+            // SAFETY: `SecItemCopyMatching` follows the Create rule on `result`, and we verified
+            // its CFTypeID equals `CFArray::type_id()`.
+            let items = unsafe {
+                CFArray::<*const std::ffi::c_void>::wrap_under_create_rule(result as CFArrayRef)
+            };
+            for elem in items.iter() {
+                let raw_dict = *elem as CFTypeRef;
+                if raw_dict.is_null() || unsafe { CFGetTypeID(raw_dict) } != dict_type_id {
+                    continue;
+                }
+                if let Some(account) =
+                    unsafe { extract_account_from_attrs(raw_dict as CFDictionaryRef) }
+                {
+                    accounts.push(account);
+                }
+            }
+        } else if type_id == dict_type_id {
+            let _guard = CfRefGuard(result);
+            if let Some(account) = unsafe { extract_account_from_attrs(result as CFDictionaryRef) }
+            {
+                accounts.push(account);
+            }
+        } else {
+            let _guard = CfRefGuard(result);
+            return Err(StoreError::new(
+                StoreErrorKind::CorruptRecord,
+                "macOS Keychain returned unexpected attribute type",
+            ));
+        }
+
+        accounts.sort();
+        accounts.dedup();
+        Ok(accounts)
+    }
+
+    /// SAFETY: `dict_ref` must be a valid non-null `CFDictionaryRef`.
+    unsafe fn extract_account_from_attrs(dict_ref: CFDictionaryRef) -> Option<String> {
+        let mut raw_val: *const std::ffi::c_void = std::ptr::null();
+        let present = CFDictionaryGetValueIfPresent(
+            dict_ref,
+            kSecAttrAccount as *const std::ffi::c_void,
+            &mut raw_val,
+        );
+        if present == 0 || raw_val.is_null() {
+            return None;
+        }
+        let val_ref = raw_val as CFTypeRef;
+        if CFGetTypeID(val_ref) != CFString::type_id() {
+            return None;
+        }
+        let cf_str = CFString::wrap_under_get_rule(val_ref as CFStringRef);
+        Some(cf_str.to_string())
+    }
+
     pub(crate) fn keychain_delete(service: &str, account: &str) -> Result<bool, StoreError> {
         let pairs = base_query_pairs(service, account);
         let query = CFDictionary::from_CFType_pairs(&pairs);
@@ -201,7 +343,9 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{keychain_delete, keychain_get, keychain_set};
+pub(crate) use macos::{
+    keychain_add_if_absent, keychain_delete, keychain_get, keychain_list_accounts, keychain_set,
+};
 
 #[cfg(windows)]
 mod windows_dpapi {

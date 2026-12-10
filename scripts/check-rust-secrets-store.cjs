@@ -68,13 +68,19 @@ async function main() {
 
   const libSrc = readFileSync(path.join(repo, "rust/secrets-store/src/lib.rs"), "utf8");
   const ffiSrc = readFileSync(path.join(repo, "rust/secrets-store/src/os_ffi.rs"), "utf8");
-  for (const src of [libSrc, ffiSrc]) {
+  const vaultSrc = readFileSync(path.join(repo, "rust/secrets-store/src/vault.rs"), "utf8");
+  assert.match(vaultSrc, /^#!\[forbid\(unsafe_code\)\]/m, "vault.rs must enforce #![forbid(unsafe_code)]");
+  for (const src of [libSrc, ffiSrc, vaultSrc]) {
     assert.doesNotMatch(src, /\bCommand\s*::\s*new\b/, "Native secrets-store must not spawn CLI processes");
-    assert.doesNotMatch(src, /\b(?:add-generic-password|find-generic-password|powershell\.exe)\b/,
-      "Native secrets-store must not pass secrets via CLI");
+    assert.doesNotMatch(
+      src,
+      /(?:["']security["']|["']powershell(?:\.exe)?["']|["']PowerShell(?:\.exe)?["']|\b(?:add-generic-password|find-generic-password|delete-generic-password)\b)/,
+      "Native secrets-store must not pass secrets via CLI",
+    );
   }
   for (const required of [
     "SecItemAdd", "SecItemCopyMatching", "SecItemUpdate", "SecItemDelete",
+    "kSecReturnAttributes", "kSecMatchLimitAll",
     "CryptProtectData", "CryptUnprotectData", "CRYPTPROTECT_UI_FORBIDDEN", "LocalFree", "Zeroizing",
   ]) {
     assert.ok(ffiSrc.includes(required), `Missing native OS FFI symbol/guard: ${required}`);
@@ -82,7 +88,10 @@ async function main() {
 
   const unit = spawnSync("cargo", [
     "test", "--locked", "--manifest-path", path.join(repo, "rust/secrets-store/Cargo.toml"),
-  ], { encoding: "utf8" });
+  ], {
+    encoding: "utf8",
+    env: { ...process.env, MORROW_MAIL_SECRETS: "memory" },
+  });
   if (unit.stdout?.includes("synthetic-sec02") || unit.stderr?.includes("synthetic-sec02")) {
     throw new Error("Rust test process emitted synthetic secret");
   }
