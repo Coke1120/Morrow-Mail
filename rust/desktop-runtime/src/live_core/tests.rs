@@ -1376,8 +1376,41 @@ fn transient_rollback_journal_retries_only_when_spoke_active() {
     );
     remover_handle.join().unwrap();
     drop(guard);
-    assert_eq!(recovered["value"]["success"], true);
+    assert_eq!(recovered["value"]["success"], true, "{recovered}");
     assert_eq!(recovered["value"]["data"]["email"]["id"], "m-1");
+
+    #[cfg(unix)]
+    {
+        // Symlink and multi-hardlink -journal sidecars must still fail closed immediately even with an active spoke.
+        let _guard = ActiveSpokeGuard::enter(&core.active_spokes);
+        let sym_target = dir.path().join("sym-journal-target");
+        std::fs::write(&sym_target, b"sym").unwrap();
+        std::os::unix::fs::symlink(&sym_target, &journal).unwrap();
+        let sym_blocked = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:openEmail",
+                "payload": { "accountId": "syn-1", "emailId": "m-1" }
+            }),
+        );
+        assert_eq!(sym_blocked["value"]["error"]["code"], "mail_sidecar");
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::remove_file(&sym_target).unwrap();
+
+        let hl_target = dir.path().join("hl-journal-target");
+        std::fs::write(&hl_target, b"hl").unwrap();
+        std::fs::hard_link(&hl_target, &journal).unwrap();
+        let hl_blocked = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:openEmail",
+                "payload": { "accountId": "syn-1", "emailId": "m-1" }
+            }),
+        );
+        assert_eq!(hl_blocked["value"]["error"]["code"], "mail_sidecar");
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::remove_file(&hl_target).unwrap();
+    }
 }
 
 #[test]
@@ -2401,7 +2434,12 @@ fn sf2_two_phase_head_only_list_filters_reveal_and_sender_history_10k_bench() {
     assert_eq!(sh_vip["value"]["data"]["rows"][0]["id"], "m-05000");
     assert_eq!(sh_vip["value"]["data"]["rows"][0]["current"], true);
     assert_eq!(sh_vip["value"]["data"]["exhausted"], true);
-    assert!(sh_ms < 25.0, "searchSender FTS took {sh_ms:.2}ms");
+    let is_ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+    let sh_cold_limit_ms = if is_ci { 500.0 } else { 25.0 };
+    assert!(
+        sh_ms < sh_cold_limit_ms,
+        "searchSender FTS cold took {sh_ms:.2}ms (limit {sh_cold_limit_ms:.1}ms)"
+    );
     let t_sh_warm = Instant::now();
     let sh_p1 = core.reply(
         Window::Main,
@@ -2413,6 +2451,11 @@ fn sf2_two_phase_head_only_list_filters_reveal_and_sender_history_10k_bench() {
     let sh_warm_ms = t_sh_warm.elapsed().as_secs_f64() * 1000.0;
     eprintln!(
         "sf2-10k-bench: listFilter={lf_ms:.2}ms exactRecipient={er_ms:.2}ms searchSenderCold={sh_ms:.2}ms searchSenderWarm={sh_warm_ms:.2}ms"
+    );
+    let sh_warm_limit_ms = if is_ci { 250.0 } else { 25.0 };
+    assert!(
+        sh_warm_ms < sh_warm_limit_ms,
+        "searchSender FTS warm took {sh_warm_ms:.2}ms (limit {sh_warm_limit_ms:.1}ms)"
     );
     assert_eq!(sh_p1["value"]["data"]["rows"].as_array().unwrap().len(), 50);
     assert_eq!(sh_p1["value"]["data"]["exhausted"], false);

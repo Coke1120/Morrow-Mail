@@ -24,7 +24,9 @@ use morrow_desktop_runtime::{
 use morrow_ipc_dispatcher::session::WindowKey;
 #[cfg(test)]
 use morrow_ipc_dispatcher::Window;
-use morrow_secrets_store::{KeychainStore, SecretKey, SecretStore, VaultRecord};
+use morrow_secrets_store::{
+    MacKeychainVaultStore, SecretKey, SecretStore, VaultRecord, MACOS_MASTER_KEY_SERVICE, SERVICE,
+};
 use serde_json::{json, Value};
 
 pub use morrow_desktop_runtime::live_core::WindowKind;
@@ -288,7 +290,7 @@ fn env_secrets_is_memory() -> bool {
 
 enum MacOsSecrets {
     Memory(MemorySandboxSecrets),
-    Keychain(KeychainStore),
+    Vault(MacKeychainVaultStore),
 }
 
 pub struct MacOsEffects {
@@ -303,14 +305,15 @@ pub struct MacOsEffects {
 
 impl MacOsEffects {
     #[cfg(test)]
-    fn new(smoke: bool) -> Self {
-        Self::new_with_options(ProfileMode::SandboxedTemp, smoke)
+    fn new(smoke: bool, profile_dir: &Path) -> Self {
+        Self::new_with_options(ProfileMode::SandboxedTemp, smoke, profile_dir)
     }
 
     fn new_with_options_and_memory(
         profile_mode: ProfileMode,
         smoke: bool,
         force_memory: bool,
+        profile_dir: &Path,
     ) -> Self {
         let use_memory = profile_mode == ProfileMode::SandboxedTemp || smoke || force_memory;
         Self {
@@ -333,15 +336,18 @@ impl MacOsEffects {
             secrets: if use_memory {
                 MacOsSecrets::Memory(MemorySandboxSecrets::default())
             } else {
-                MacOsSecrets::Keychain(KeychainStore::default_store())
+                MacOsSecrets::Vault(MacKeychainVaultStore::new(
+                    profile_dir.join("secrets"),
+                    SERVICE,
+                ))
             },
             window_pipe: None,
             reader_open: false,
         }
     }
 
-    fn new_with_options(profile_mode: ProfileMode, smoke: bool) -> Self {
-        Self::new_with_options_and_memory(profile_mode, smoke, env_secrets_is_memory())
+    fn new_with_options(profile_mode: ProfileMode, smoke: bool, profile_dir: &Path) -> Self {
+        Self::new_with_options_and_memory(profile_mode, smoke, env_secrets_is_memory(), profile_dir)
     }
 
     fn attach_window_pipe(&mut self, pipe: Arc<Mutex<Box<dyn io::Write + Send>>>) {
@@ -494,7 +500,7 @@ impl PlatformEffects for MacOsEffects {
     fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
         match &self.secrets {
             MacOsSecrets::Memory(store) => store.get_raw(account),
-            MacOsSecrets::Keychain(store) => {
+            MacOsSecrets::Vault(store) => {
                 let key = SecretKey::new(account.to_owned())
                     .map_err(|_| "Invalid secret key".to_owned())?;
                 store
@@ -508,7 +514,7 @@ impl PlatformEffects for MacOsEffects {
     fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
         match &mut self.secrets {
             MacOsSecrets::Memory(store) => store.set_raw(account, secret_json),
-            MacOsSecrets::Keychain(store) => {
+            MacOsSecrets::Vault(store) => {
                 let key = SecretKey::new(account.to_owned())
                     .map_err(|_| "Invalid secret key".to_owned())?;
                 store
@@ -521,7 +527,7 @@ impl PlatformEffects for MacOsEffects {
     fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
         match &mut self.secrets {
             MacOsSecrets::Memory(store) => store.delete_raw(account),
-            MacOsSecrets::Keychain(store) => {
+            MacOsSecrets::Vault(store) => {
                 let key = SecretKey::new(account.to_owned())
                     .map_err(|_| "Invalid secret key".to_owned())?;
                 store.delete(&key).map_err(|err| err.to_string())
@@ -532,7 +538,7 @@ impl PlatformEffects for MacOsEffects {
     fn secrets_service(&self) -> &str {
         match &self.secrets {
             MacOsSecrets::Memory(store) => store.service(),
-            MacOsSecrets::Keychain(store) => store.service(),
+            MacOsSecrets::Vault(store) => store.service(),
         }
     }
 
@@ -543,8 +549,10 @@ impl PlatformEffects for MacOsEffects {
                 "sandboxed": true,
                 "service": store.service(),
             }),
-            MacOsSecrets::Keychain(store) => json!({
+            MacOsSecrets::Vault(store) => json!({
                 "mode": "keychain",
+                "envelope": "master-key-aead-v1",
+                "masterKeyService": MACOS_MASTER_KEY_SERVICE,
                 "sandboxed": false,
                 "service": store.service(),
             }),
@@ -728,34 +736,29 @@ pub struct LiveProfile {
 
 impl LiveProfile {
     pub fn new_with_mode(directory: PathBuf, smoke: bool) -> io::Result<Self> {
+        let effects = MacOsEffects::new_with_options(ProfileMode::SandboxedTemp, smoke, &directory);
         Ok(Self {
-            core: LiveCore::new_with_options(
-                directory,
-                MacOsEffects::new_with_options(ProfileMode::SandboxedTemp, smoke),
-                false,
-                !smoke,
-            )?,
+            core: LiveCore::new_with_options(directory, effects, false, !smoke)?,
         })
     }
 
     pub fn new_default(directory: PathBuf, smoke: bool) -> io::Result<Self> {
+        let effects = MacOsEffects::new_with_options(ProfileMode::DefaultUser, smoke, &directory);
         Ok(Self {
-            core: LiveCore::new_with_settlement(
-                directory,
-                MacOsEffects::new_with_options(ProfileMode::DefaultUser, smoke),
-                !smoke,
-            )?,
+            core: LiveCore::new_with_settlement(directory, effects, !smoke)?,
         })
     }
 
     #[cfg(test)]
     pub fn new_default_memory_for_test(directory: PathBuf, smoke: bool) -> io::Result<Self> {
+        let effects = MacOsEffects::new_with_options_and_memory(
+            ProfileMode::DefaultUser,
+            smoke,
+            true,
+            &directory,
+        );
         Ok(Self {
-            core: LiveCore::new_with_settlement(
-                directory,
-                MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, smoke, true),
-                !smoke,
-            )?,
+            core: LiveCore::new_with_settlement(directory, effects, !smoke)?,
         })
     }
 
@@ -766,11 +769,14 @@ impl LiveProfile {
 
     #[cfg(test)]
     pub fn new_native_pipe_for_test(directory: PathBuf) -> io::Result<Self> {
+        let effects = MacOsEffects::new_with_options_and_memory(
+            ProfileMode::DefaultUser,
+            false,
+            false,
+            &directory,
+        );
         Ok(Self {
-            core: LiveCore::new(
-                directory,
-                MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, false),
-            )?,
+            core: LiveCore::new(directory, effects)?,
         })
     }
 
@@ -1586,7 +1592,8 @@ mod tests {
 
     #[test]
     fn macos_external_url_fence_records_in_smoke_and_streams_over_pipe_in_native_mode() {
-        let mut smoke = MacOsEffects::new(true);
+        let dir = tempfile::tempdir().unwrap();
+        let mut smoke = MacOsEffects::new(true, dir.path());
         assert_eq!(
             smoke.open_external_url("https://accounts.google.com/o/oauth2/auth"),
             Ok(ExternalUrlOutput::Recorded)
@@ -1604,8 +1611,12 @@ mod tests {
             ]
         );
 
-        let mut native_unattached =
-            MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, false);
+        let mut native_unattached = MacOsEffects::new_with_options_and_memory(
+            ProfileMode::DefaultUser,
+            false,
+            false,
+            dir.path(),
+        );
         assert!(native_unattached
             .open_external_url("https://auth.openai.com/oauth/authorize")
             .is_err());
@@ -1625,8 +1636,12 @@ mod tests {
         let buf = SharedBuf::default();
         let pipe: Arc<Mutex<Box<dyn io::Write + Send>>> =
             Arc::new(Mutex::new(Box::new(buf.clone())));
-        let mut native =
-            MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, false);
+        let mut native = MacOsEffects::new_with_options_and_memory(
+            ProfileMode::DefaultUser,
+            false,
+            false,
+            dir.path(),
+        );
         native.attach_host_pipe(pipe);
         assert!(native
             .open_external_url("http://127.0.0.1:4321/callback?code=1")
@@ -1683,7 +1698,9 @@ mod tests {
 
     #[test]
     fn macos_secrets_fence_isolates_sandbox_and_smoke_from_keychain() {
-        let sandboxed = MacOsEffects::new_with_options(ProfileMode::SandboxedTemp, false);
+        let dir = tempfile::tempdir().unwrap();
+        let sandboxed =
+            MacOsEffects::new_with_options(ProfileMode::SandboxedTemp, false, dir.path());
         assert_eq!(
             sandboxed.secrets_service(),
             morrow_secrets_store::MEMORY_SERVICE
@@ -1691,7 +1708,8 @@ mod tests {
         assert_eq!(sandboxed.secrets_status()["mode"], "memory");
         assert_eq!(sandboxed.secrets_status()["sandboxed"], true);
 
-        let default_smoke = MacOsEffects::new_with_options(ProfileMode::DefaultUser, true);
+        let default_smoke =
+            MacOsEffects::new_with_options(ProfileMode::DefaultUser, true, dir.path());
         assert_eq!(
             default_smoke.secrets_service(),
             morrow_secrets_store::MEMORY_SERVICE
@@ -1700,20 +1718,94 @@ mod tests {
         assert_eq!(default_smoke.secrets_status()["sandboxed"], true);
 
         if !env_secrets_is_memory() {
-            let default_live = MacOsEffects::new_with_options(ProfileMode::DefaultUser, false);
-            assert_eq!(
-                default_live.secrets_service(),
-                morrow_secrets_store::SERVICE
-            );
+            let default_live =
+                MacOsEffects::new_with_options(ProfileMode::DefaultUser, false, dir.path());
+            assert_eq!(default_live.secrets_service(), SERVICE);
             assert_eq!(default_live.secrets_status()["mode"], "keychain");
+            assert_eq!(
+                default_live.secrets_status()["envelope"],
+                "master-key-aead-v1"
+            );
+            assert_eq!(
+                default_live.secrets_status()["masterKeyService"],
+                MACOS_MASTER_KEY_SERVICE
+            );
             assert_eq!(default_live.secrets_status()["sandboxed"], false);
+        }
+        assert!(!dir.path().join("secrets").exists());
+    }
+
+    #[test]
+    fn macos_vault_envelope_status_and_sandbox_fence_remain_lazy() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected_secrets_dir = dir.path().join("secrets");
+
+        let vault_live = MacOsEffects::new_with_options_and_memory(
+            ProfileMode::DefaultUser,
+            false,
+            false,
+            dir.path(),
+        );
+        assert_eq!(vault_live.secrets_service(), SERVICE);
+        assert_eq!(
+            vault_live.secrets_status(),
+            json!({
+                "mode": "keychain",
+                "envelope": "master-key-aead-v1",
+                "masterKeyService": MACOS_MASTER_KEY_SERVICE,
+                "sandboxed": false,
+                "service": SERVICE,
+            })
+        );
+        assert!(matches!(
+            &vault_live.secrets,
+            MacOsSecrets::Vault(store) if store.dir() == expected_secrets_dir
+        ));
+        assert!(
+            !expected_secrets_dir.exists(),
+            "Vault construction must remain lazy with zero directory or Keychain writes"
+        );
+
+        let memory_cases = [
+            MacOsEffects::new_with_options_and_memory(
+                ProfileMode::SandboxedTemp,
+                false,
+                false,
+                dir.path(),
+            ),
+            MacOsEffects::new_with_options_and_memory(
+                ProfileMode::DefaultUser,
+                true,
+                false,
+                dir.path(),
+            ),
+            MacOsEffects::new_with_options_and_memory(
+                ProfileMode::DefaultUser,
+                false,
+                true,
+                dir.path(),
+            ),
+        ];
+        for effects in memory_cases {
+            assert_eq!(effects.secrets_service(), MEMORY_SERVICE);
+            let status = effects.secrets_status();
+            assert_eq!(status["mode"], "memory");
+            assert_eq!(status["sandboxed"], true);
+            assert!(status.get("envelope").is_none());
+            assert!(matches!(effects.secrets, MacOsSecrets::Memory(_)));
+            assert!(!expected_secrets_dir.exists());
         }
     }
 
     #[test]
     fn macos_sandboxed_and_memory_secrets_fence_external_urls_and_clipboard() {
-        let mut sandboxed =
-            MacOsEffects::new_with_options_and_memory(ProfileMode::SandboxedTemp, false, false);
+        let dir = tempfile::tempdir().unwrap();
+        let mut sandboxed = MacOsEffects::new_with_options_and_memory(
+            ProfileMode::SandboxedTemp,
+            false,
+            false,
+            dir.path(),
+        );
         assert_eq!(
             sandboxed.open_external_url("https://accounts.google.com/o/oauth2/auth"),
             Ok(ExternalUrlOutput::Recorded)
@@ -1724,8 +1816,12 @@ mod tests {
         ));
         assert_eq!(sandboxed.smoke_clipboard_text(), Some("sandboxed-clip"));
 
-        let mut mem_default =
-            MacOsEffects::new_with_options_and_memory(ProfileMode::DefaultUser, false, true);
+        let mut mem_default = MacOsEffects::new_with_options_and_memory(
+            ProfileMode::DefaultUser,
+            false,
+            true,
+            dir.path(),
+        );
         assert_eq!(
             mem_default.open_external_url("https://accounts.google.com/o/oauth2/auth"),
             Ok(ExternalUrlOutput::Recorded)
@@ -2018,7 +2114,8 @@ mod tests {
         let commit_path = updates.join(PENDING_INSTALL_COMMIT_FILE);
 
         assert_eq!(
-            take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now).unwrap(),
+            take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
+                .unwrap(),
             None
         );
 
@@ -2036,9 +2133,10 @@ mod tests {
         });
         write_private_atomic_file(&commit_path, &serde_json::to_vec(&valid_payload).unwrap())
             .unwrap();
-        let parsed = take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
-            .unwrap()
-            .expect("valid commit");
+        let parsed =
+            take_and_validate_macos_install_commit(&profile, &target_app, "2.2.0", pid, now)
+                .unwrap()
+                .expect("valid commit");
         assert_eq!(parsed.version, "2.2.1");
         assert_eq!(parsed.target_path, target_app);
         assert_eq!(parsed.staging_dir, staging);

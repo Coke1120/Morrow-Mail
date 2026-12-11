@@ -621,12 +621,15 @@ fn is_single_link_open_handle_meta(meta: &fs::Metadata) -> bool {
     true
 }
 
-fn verify_path_regular_single_link(path: &Path) -> Result<(), ()> {
+fn verify_path_regular_single_link(path: &Path) -> Result<(), bool> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if is_single_link_regular_meta(&meta) => Ok(()),
-        Ok(_) => Err(()),
+        // nlink == 0 occurs when an active writer unlinks a transient sidecar concurrently.
+        Ok(meta) if is_single_link_open_handle_meta(&meta) => Ok(()),
+        Ok(_) => Err(false),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(()),
+        #[cfg(windows)]
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(true),
+        Err(_) => Err(false),
     }
 }
 
@@ -662,17 +665,28 @@ fn check_db_sidecars_with_mode_and_opener(
             }
             Ok(file) => {
                 let path = directory.join(&sidecar_name);
-                if verify_path_regular_single_link(&path).is_err()
-                    || !file
-                        .metadata()
-                        .is_ok_and(|meta| is_single_link_open_handle_meta(&meta))
-                {
+                let handle_ok = file
+                    .metadata()
+                    .is_ok_and(|meta| is_single_link_open_handle_meta(&meta));
+                if !handle_ok {
                     return Err((
                         error_envelope(
                             "mail_sidecar",
                             "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
                         ),
                         false,
+                    ));
+                }
+                if let Err(delete_pending) = verify_path_regular_single_link(&path) {
+                    let transient = delete_pending
+                        && !journal
+                        && (mode == SidecarMode::LiveSqlite || suffix == "-journal");
+                    return Err((
+                        error_envelope(
+                            "mail_sidecar",
+                            "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+                        ),
+                        transient,
                     ));
                 }
                 if journal {

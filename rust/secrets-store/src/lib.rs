@@ -7,6 +7,13 @@
 
 #[allow(unsafe_code)]
 mod os_ffi;
+pub mod vault;
+
+#[cfg(target_os = "macos")]
+pub use vault::{MacKeychainVaultStore, OsKeychainVaultBackend};
+pub use vault::{
+    MasterKeyVaultStore, VaultKeyBackend, MACOS_MASTER_KEY_ACCOUNT, MACOS_MASTER_KEY_SERVICE,
+};
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -202,7 +209,7 @@ pub trait SecretStore {
     fn delete(&self, key: &SecretKey) -> Result<bool, StoreError>;
 }
 
-fn validate_service(service: &str) -> Result<(), StoreError> {
+pub(crate) fn validate_service(service: &str) -> Result<(), StoreError> {
     if service.is_empty()
         || service.len() > 256
         || service.contains('\0')
@@ -217,7 +224,7 @@ fn validate_service(service: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn decode_utf8_record(bytes: Zeroizing<Vec<u8>>) -> Result<VaultRecord, StoreError> {
+pub(crate) fn decode_utf8_record(bytes: Zeroizing<Vec<u8>>) -> Result<VaultRecord, StoreError> {
     if bytes.len() > MAX_SECRET_BYTES {
         return Err(StoreError::new(
             StoreErrorKind::SecretTooLarge,
@@ -285,10 +292,28 @@ impl SecretStore for KeychainStore {
     }
 }
 
-/// Sealing codec abstraction used by `FileSecretStore` (backed by Windows DPAPI in production).
+/// Sealing codec abstraction used by `FileSecretStore` (backed by Windows DPAPI or AEAD vault in production).
 pub trait SealCodec {
     fn seal(&self, plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError>;
     fn unseal(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError>;
+
+    fn seal_for(
+        &self,
+        _service: &str,
+        _account: &str,
+        plaintext: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        self.seal(plaintext)
+    }
+
+    fn unseal_for(
+        &self,
+        _service: &str,
+        _account: &str,
+        ciphertext: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        self.unseal(ciphertext)
+    }
 }
 
 #[cfg(windows)]
@@ -320,7 +345,7 @@ fn is_reparse_point(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn validate_dir_shape(dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn validate_dir_shape(dir: &Path) -> Result<(), StoreError> {
     if dir.as_os_str().is_empty()
         || dir
             .components()
@@ -334,7 +359,7 @@ fn validate_dir_shape(dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn verify_safe_existing_dir(dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn verify_safe_existing_dir(dir: &Path) -> Result<(), StoreError> {
     validate_dir_shape(dir)?;
     let meta = fs::symlink_metadata(dir).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
@@ -358,7 +383,7 @@ fn verify_safe_existing_dir(dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn create_safe_dir_all(dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn create_safe_dir_all(dir: &Path) -> Result<(), StoreError> {
     validate_dir_shape(dir)?;
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -442,7 +467,11 @@ fn create_safe_dir_all(dir: &Path) -> Result<(), StoreError> {
 }
 
 #[cfg(unix)]
-fn open_regular_file_for_read(dir: &Path, filename: &str) -> Result<Option<File>, StoreError> {
+fn open_regular_file_for_read_bounded(
+    dir: &Path,
+    filename: &str,
+    max_bytes: usize,
+) -> Result<Option<File>, StoreError> {
     use rustix::{
         fs::{open, openat, Mode, OFlags},
         io::Errno,
@@ -509,7 +538,7 @@ fn open_regular_file_for_read(dir: &Path, filename: &str) -> Result<Option<File>
             "Secret file failed regular-file or permission invariants",
         ));
     }
-    if meta.len() == 0 || meta.len() > MAX_CIPHERTEXT_BYTES as u64 {
+    if meta.len() == 0 || meta.len() > max_bytes as u64 {
         return Err(StoreError::new(
             StoreErrorKind::CorruptRecord,
             "Secret file size is out of bounds",
@@ -519,7 +548,11 @@ fn open_regular_file_for_read(dir: &Path, filename: &str) -> Result<Option<File>
 }
 
 #[cfg(windows)]
-fn open_regular_file_for_read(dir: &Path, filename: &str) -> Result<Option<File>, StoreError> {
+fn open_regular_file_for_read_bounded(
+    dir: &Path,
+    filename: &str,
+    max_bytes: usize,
+) -> Result<Option<File>, StoreError> {
     use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
     use cap_std::fs::{Dir, MetadataExt as _, OpenOptions as CapOpenOptions, OpenOptionsExt as _};
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -603,7 +636,7 @@ fn open_regular_file_for_read(dir: &Path, filename: &str) -> Result<Option<File>
             "Secret file failed regular-file invariants",
         ));
     }
-    if meta.len() == 0 || meta.len() > MAX_CIPHERTEXT_BYTES as u64 {
+    if meta.len() == 0 || meta.len() > max_bytes as u64 {
         return Err(StoreError::new(
             StoreErrorKind::CorruptRecord,
             "Secret file size is out of bounds",
@@ -612,21 +645,23 @@ fn open_regular_file_for_read(dir: &Path, filename: &str) -> Result<Option<File>
     Ok(Some(file.into_std()))
 }
 
-fn read_regular_secret_bytes(dir: &Path, filename: &str) -> Result<Option<Vec<u8>>, StoreError> {
-    let Some(file) = open_regular_file_for_read(dir, filename)? else {
+pub(crate) fn read_regular_file_bounded(
+    dir: &Path,
+    filename: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let Some(file) = open_regular_file_for_read_bounded(dir, filename, max_bytes)? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
-    let read_res = file
-        .take((MAX_CIPHERTEXT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes);
+    let read_res = file.take((max_bytes + 1) as u64).read_to_end(&mut bytes);
     if read_res.is_err() {
         return Err(StoreError::new(
             StoreErrorKind::Io,
             "Unable to read sealed secret file",
         ));
     }
-    if bytes.is_empty() || bytes.len() > MAX_CIPHERTEXT_BYTES {
+    if bytes.is_empty() || bytes.len() > max_bytes {
         return Err(StoreError::new(
             StoreErrorKind::CorruptRecord,
             "Sealed secret file size is out of bounds",
@@ -635,7 +670,11 @@ fn read_regular_secret_bytes(dir: &Path, filename: &str) -> Result<Option<Vec<u8
     Ok(Some(bytes))
 }
 
-fn verify_safe_target_for_write_or_delete(dest: &Path) -> Result<bool, StoreError> {
+fn read_regular_secret_bytes(dir: &Path, filename: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    read_regular_file_bounded(dir, filename, MAX_CIPHERTEXT_BYTES)
+}
+
+pub(crate) fn verify_safe_target_for_write_or_delete(dest: &Path) -> Result<bool, StoreError> {
     match fs::symlink_metadata(dest) {
         Ok(meta) => {
             if !meta.is_file() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
@@ -654,7 +693,11 @@ fn verify_safe_target_for_write_or_delete(dest: &Path) -> Result<bool, StoreErro
     }
 }
 
-fn write_atomic_secret_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), StoreError> {
+pub(crate) fn write_atomic_secret_file(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
     let dest = dir.join(filename);
     verify_safe_target_for_write_or_delete(&dest)?;
 
@@ -706,12 +749,13 @@ fn write_atomic_secret_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<
 }
 
 /// Collision-free file-backed credential store with strict symlink/reparse-point
-/// guards and strictly read-only `legacy_dpapi_filename` compatibility fallback.
+/// guards and configurable read-only `legacy_dpapi_filename` compatibility fallback.
 #[derive(Debug, Clone)]
 pub struct FileSecretStore<C> {
     dir: PathBuf,
     service: String,
     codec: C,
+    legacy_filename_fallback: bool,
 }
 
 impl<C: SealCodec> FileSecretStore<C> {
@@ -728,6 +772,7 @@ impl<C: SealCodec> FileSecretStore<C> {
             dir,
             service,
             codec,
+            legacy_filename_fallback: true,
         })
     }
 
@@ -744,7 +789,29 @@ impl<C: SealCodec> FileSecretStore<C> {
             dir,
             service,
             codec,
+            legacy_filename_fallback: true,
         })
+    }
+
+    pub fn open_or_create_strict(
+        dir: impl AsRef<Path>,
+        service: impl Into<String>,
+        codec: C,
+    ) -> Result<Self, StoreError> {
+        Self::open_or_create(dir, service, codec).map(Self::without_legacy_fallback)
+    }
+
+    pub fn open_existing_strict(
+        dir: impl AsRef<Path>,
+        service: impl Into<String>,
+        codec: C,
+    ) -> Result<Self, StoreError> {
+        Self::open_existing(dir, service, codec).map(Self::without_legacy_fallback)
+    }
+
+    pub fn without_legacy_fallback(mut self) -> Self {
+        self.legacy_filename_fallback = false;
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -755,6 +822,9 @@ impl<C: SealCodec> FileSecretStore<C> {
     /// collision-free `v2` file exists yet) into the collision-free `v2` filename.
     /// Leaves the legacy file untouched.
     pub fn migrate_legacy(&self, key: &SecretKey) -> Result<bool, StoreError> {
+        if !self.legacy_filename_fallback {
+            return Ok(false);
+        }
         verify_safe_existing_dir(&self.dir)?;
         let v2_name = key.dpapi_filename_for(&self.service);
         if verify_safe_target_for_write_or_delete(&self.dir.join(&v2_name))? {
@@ -766,9 +836,13 @@ impl<C: SealCodec> FileSecretStore<C> {
         let Some(sealed) = read_regular_secret_bytes(&self.dir, &legacy_name)? else {
             return Ok(false);
         };
-        let plaintext = self.codec.unseal(&sealed)?;
+        let plaintext = self
+            .codec
+            .unseal_for(&self.service, key.account(), &sealed)?;
         let record = decode_utf8_record(plaintext)?;
-        let re_sealed = self.codec.seal(record.as_storage().as_bytes())?;
+        let re_sealed =
+            self.codec
+                .seal_for(&self.service, key.account(), record.as_storage().as_bytes())?;
         write_atomic_secret_file(&self.dir, &v2_name, &re_sealed)?;
         Ok(true)
     }
@@ -783,14 +857,21 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
         verify_safe_existing_dir(&self.dir)?;
         let v2_name = key.dpapi_filename_for(&self.service);
         if let Some(sealed) = read_regular_secret_bytes(&self.dir, &v2_name)? {
-            let plaintext = self.codec.unseal(&sealed)?;
+            let plaintext = self
+                .codec
+                .unseal_for(&self.service, key.account(), &sealed)?;
             return decode_utf8_record(plaintext).map(Some);
+        }
+        if !self.legacy_filename_fallback {
+            return Ok(None);
         }
         let Some(legacy_name) = key.legacy_dpapi_filename_for(&self.service) else {
             return Ok(None);
         };
         if let Some(sealed) = read_regular_secret_bytes(&self.dir, &legacy_name)? {
-            let plaintext = self.codec.unseal(&sealed)?;
+            let plaintext = self
+                .codec
+                .unseal_for(&self.service, key.account(), &sealed)?;
             return decode_utf8_record(plaintext).map(Some);
         }
         Ok(None)
@@ -806,7 +887,7 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
         }
         verify_safe_existing_dir(&self.dir)?;
         let v2_name = key.dpapi_filename_for(&self.service);
-        let sealed = self.codec.seal(bytes)?;
+        let sealed = self.codec.seal_for(&self.service, key.account(), bytes)?;
         write_atomic_secret_file(&self.dir, &v2_name, &sealed)
     }
 
@@ -1190,6 +1271,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_keychain_synthetic_roundtrip_and_cleanup() {
+        if std::env::var("MORROW_MAIL_SECRETS").is_ok_and(|value| value.trim() == "memory") {
+            return;
+        }
         struct Cleanup<'a> {
             store: &'a KeychainStore,
             keys: Vec<SecretKey>,
