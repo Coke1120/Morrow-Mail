@@ -33,11 +33,19 @@ const baselineDigests = require("./fixtures/rust-parity/baseline-digests.json");
 
 const root = path.resolve(__dirname, "..");
 const isWindows = process.platform === "win32";
+const WIN_TARGET = "x86_64-pc-windows-msvc";
+const buildTarget = crate => (isWindows && process.arch === "x64" && crate === "desktop-windows" ? WIN_TARGET : null);
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const binary = (crate, name = "morrow-" + crate, stage) => {
   const key = `${crate}:${name}`;
   if (stage?.bins.has(key)) return stage.bins.get(key);
-  return path.join(resolveTargetDir(root, path.join("rust", crate)), "release", name + (isWindows ? ".exe" : ""));
+  const target = buildTarget(crate);
+  return path.join(
+    resolveTargetDir(root, path.join("rust", crate)),
+    ...(target ? [target] : []),
+    "release",
+    name + (isWindows ? ".exe" : ""),
+  );
 };
 const json = data => Buffer.from(JSON.stringify(data));
 const u32 = value => {
@@ -163,10 +171,12 @@ async function rustCliWork(name, dir) {
 function build(crate, example, stage) {
   const crateRel = path.join("rust", crate);
   const targetDir = resolveTargetDir(root, crateRel);
+  const target = buildTarget(crate);
   const res = run(crate + " build", process.env.CARGO || "cargo", [
-    "build", "--locked", "--release", "--manifest-path", path.join(root, crateRel, "Cargo.toml"),
+    "build", "--locked", "--release", ...(target ? ["--target", target] : []),
+    "--manifest-path", path.join(root, crateRel, "Cargo.toml"),
     "--target-dir", targetDir, ...(example ? ["--example", example] : ["--bins"]), "--message-format=json",
-  ]);
+  ], { timeout: 600_000 });
   if (stage) {
     const baseDir = path.join(stage.dir, crate);
     for (const ev of parseExecutableArtifacts(res.stdout)) {
