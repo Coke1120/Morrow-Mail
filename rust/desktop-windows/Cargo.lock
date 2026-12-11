@@ -2140,10 +2140,12 @@ dependencies = [
 name = "morrow-secrets-store"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "cap-fs-ext",
  "cap-std",
  "core-foundation",
  "core-foundation-sys",
+ "getrandom 0.2.17",
  "rustix",
  "security-framework-sys",
  "sha2 0.11.3",
