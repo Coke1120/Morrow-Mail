@@ -7,6 +7,10 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.1": [
+      "Introduce a macOS single-master-key Keychain vault with profile-local AES-256-GCM credential storage and one-way legacy Keychain migration so future ad-hoc updates prompt at most once per launch.",
+      "Stabilize concurrent SQLite rollback -journal unlink handling while keeping fail-closed symlink and multi-hardlink protections intact.",
+    ],
     "2.3.0": [
       "Ship the zero-Node native Bot / MCP server (morrow-mcp-native) with an on-demand 127.0.0.1:47831 listener, 14 operations with rate budgets, idempotent receipts, audit logging, and dual-mode Settings UI.",
       "Deliver native macOS and Windows auto-updates with RFC 1951 DEFLATE decompression, Gatekeeper preflight, macOS .app atomic swap with 20s automatic rollback, and Windows NSIS exit hooks with SHA-512 latest.yml verification.",
