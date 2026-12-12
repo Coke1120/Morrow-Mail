@@ -560,6 +560,24 @@ fn upsert_one_message_fts(
     Ok(true)
 }
 
+pub(crate) fn index_restored_messages<E: PlatformEffects>(core: &LiveCore<E>, ids: &[String]) {
+    if ids.is_empty()
+        || core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err())
+    {
+        return;
+    }
+    let Ok(_gate) = core.fts_sync_gate.try_lock() else {
+        core.fts_resync_needed.store(true, Ordering::SeqCst);
+        core.fts_catch_up_clean.store(false, Ordering::SeqCst);
+        return;
+    };
+    if let Ok(Some(mut conn)) = open_mail_db_rw_for_fts_core(core, true) {
+        if has_fts_tables(&conn) {
+            let _ = index_message_ids(&mut conn, ids);
+        }
+    }
+}
+
 pub(crate) fn index_message_ids(conn: &mut Connection, ids: &[String]) -> rusqlite::Result<usize> {
     if ids.is_empty() {
         return Ok(0);

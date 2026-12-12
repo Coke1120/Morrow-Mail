@@ -1063,4 +1063,278 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn w2a_verify_permanent_delete_failed_and_unknown_restore_full_row() {
+        let mut host = TestHost::new("perm-delete-rollback");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE folders ADD COLUMN total INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE messages ADD COLUMN subject TEXT NOT NULL DEFAULT '';
+             ALTER TABLE messages ADD COLUMN text_body TEXT DEFAULT '';
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, gmail_id, unread, starred, is_draft, subject, text_body)
+             VALUES ('m_perm_fail', 'a1', 'Trash', 55, 1, 't55', '<55@x>', '', 1, 1, 0, 'Keep On Fail', 'Important receipt body'),
+                    ('m_perm_unk', 'a1', 'Trash', 56, 1, 't56', '<56@x>', '', 1, 0, 0, 'Keep On Unknown', 'Important unknown body');
+             UPDATE folders SET unread = 2, total = 3 WHERE account_id = 'a1' AND path = 'Trash';",
+        )
+        .unwrap();
+        drop(conn);
+
+        let res = dispatch(
+            &mut host,
+            "mail:deleteBatch",
+            &json!({
+                "folderWellKnownName": "deleteditems",
+                "items": [
+                    { "emailId": "m_perm_fail" },
+                    { "emailId": "m_perm_unk" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["value"]["success"], true, "{res}");
+        let pending = res["value"]["data"]["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 2);
+        let fail_aid = pending[0]["actionId"].as_str().unwrap().to_owned();
+        let unk_aid = pending[1]["actionId"].as_str().unwrap().to_owned();
+
+        // While pending, optimistic projection removes rows from Trash and snapshots prior_row_json.
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let remaining_trash: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id IN ('m_perm_fail', 'm_perm_unk')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_trash, 0);
+        drop(conn);
+
+        // Settle first as Failed (e.g. server rejected or lacks UIDPLUS) and second as Unknown (UID EXPUNGE disconnect).
+        let _ = crate::actions::claim_pending_action(&host.dir, &fail_aid, &mut |_, _| {}).unwrap();
+        let fail_out = crate::actions::settle_claimed_action(
+            &host.dir,
+            &fail_aid,
+            crate::actions::MailActionSettlementKind::Failed {
+                error: "Server does not support UIDPLUS".into(),
+            },
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fail_out["status"], "failed");
+
+        let _ = crate::actions::claim_pending_action(&host.dir, &unk_aid, &mut |_, _| {}).unwrap();
+        let unk_out = crate::actions::settle_claimed_action(
+            &host.dir,
+            &unk_aid,
+            crate::actions::MailActionSettlementKind::Unknown {
+                error: "UID EXPUNGE disconnected".into(),
+            },
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(unk_out["status"], "unknown");
+
+        // Both rows must be restored with full metadata/body and Trash counts!
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (fp1, uid1, subj1, body1, star1): (String, i64, String, String, i64) = conn
+            .query_row(
+                "SELECT folder_path, uid, subject, text_body, starred FROM messages WHERE id = 'm_perm_fail'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .expect("m_perm_fail must be restored after Failed permanent delete");
+        assert_eq!(
+            (fp1.as_str(), uid1, subj1.as_str(), body1.as_str(), star1),
+            ("Trash", 55, "Keep On Fail", "Important receipt body", 1)
+        );
+        let (fp2, uid2, subj2, body2): (String, i64, String, String) = conn
+            .query_row(
+                "SELECT folder_path, uid, subject, text_body FROM messages WHERE id = 'm_perm_unk'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("m_perm_unk must be restored after Unknown permanent delete");
+        assert_eq!(
+            (fp2.as_str(), uid2, subj2.as_str(), body2.as_str()),
+            ("Trash", 56, "Keep On Unknown", "Important unknown body")
+        );
+        let (trash_unread, trash_total): (i64, i64) = conn
+            .query_row(
+                "SELECT unread, total FROM folders WHERE account_id = 'a1' AND path = 'Trash'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((trash_unread, trash_total), (2, 3));
+    }
+
+    #[test]
+    fn w2a_permanent_delete_completed_and_reconciled_identity_guards() {
+        let mut host = TestHost::new("perm-ok-and-guards");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, gmail_id, unread, starred, is_draft)
+             VALUES ('m_trash_ok', 'a1', 'Trash', 77, 1, 't77', '<77@x>', '', 0, 0, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. Permanent delete Completed keeps message deleted and clears prior_row_json snapshot.
+        let del = dispatch(
+            &mut host,
+            "mail:deleteBatch",
+            &json!({
+                "folderWellKnownName": "deleteditems",
+                "items": [{ "emailId": "m_trash_ok" }]
+            }),
+        )
+        .unwrap();
+        let del_aid = del["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        {
+            let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+            let has_snap: bool = conn
+                .query_row(
+                    "SELECT prior_row_json IS NOT NULL FROM mail_actions WHERE id = ?1",
+                    [&del_aid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has_snap, "prior_row_json must be saved while pending");
+        }
+        let _ = crate::actions::claim_pending_action(&host.dir, &del_aid, &mut |_, _| {}).unwrap();
+        let ok_out = crate::actions::settle_claimed_action(
+            &host.dir,
+            &del_aid,
+            crate::actions::MailActionSettlementKind::Completed {
+                new_uid: None,
+                new_uid_validity: None,
+                gmail_labels: None,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok_out["status"], "completed");
+        {
+            let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+            let exists_msg: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE id = 'm_trash_ok')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!exists_msg);
+            let snap_cleared: bool = conn
+                .query_row(
+                    "SELECT prior_row_json IS NULL FROM mail_actions WHERE id = ?1",
+                    [&del_aid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(snap_cleared, "prior_row_json must be cleared on Completed");
+        }
+
+        // 2. Unknown move blocks m_uid5 BEFORE reconciliation, and unblocks once reconciled_at > 0.
+        let mv = dispatch(&mut host, "mail:archive", &json!({ "emailId": "m_uid5" })).unwrap();
+        let mv_aid = mv["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _ = crate::actions::claim_pending_action(&host.dir, &mv_aid, &mut |_, _| {}).unwrap();
+        let _ = crate::actions::settle_claimed_action(
+            &host.dir,
+            &mv_aid,
+            crate::actions::MailActionSettlementKind::Unknown {
+                error: "dropped".into(),
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        let blocked_before = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "m_uid5", "isRead": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            blocked_before["value"]["data"]["outcomes"][0]["status"],
+            "failed"
+        );
+        assert!(blocked_before["value"]["data"]["outcomes"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Refresh the source and destination folders"));
+
+        // Mark reconciled_at -> m_uid5 is unblocked!
+        {
+            let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+            conn.execute(
+                "UPDATE mail_actions SET reconciled_at = 12345 WHERE id = ?1",
+                [&mv_aid],
+            )
+            .unwrap();
+        }
+        let unblocked_after = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "m_uid5", "isRead": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            unblocked_after["value"]["data"]["pending"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "reconciled unknown move must unblock subsequent actions: {unblocked_after}"
+        );
+
+        // 3. Active publishing move NEVER bypassed even if reconciled_at > 0, and superseded + newer completed unblocks.
+        {
+            let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+            conn.execute_batch(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, gmail_id, unread, starred, is_draft)
+                 VALUES ('m_sup_ok', 'a1', 'INBOX', 88, 1, 't88', '<88@x>', '', 1, 0, 0),
+                        ('m_pub_lock', 'a1', 'INBOX', 89, 1, 't89', '<89@x>', '', 1, 0, 0);
+                 INSERT INTO mail_actions VALUES
+                    ('sup-1', 'b1', 'm_sup_ok', 'a1', 1, '{\"kind\":\"remove\",\"destPath\":\"Archive\"}', '{}', NULL, '{}', 'closed', 'superseded', NULL, NULL, 10, NULL),
+                    ('cmp-2', 'b2', 'm_sup_ok', 'a1', 2, '{\"kind\":\"remove\",\"destPath\":\"Archive\"}', '{}', NULL, '{}', 'closed', 'completed', NULL, NULL, 11, NULL),
+                    ('pub-1', 'b3', 'm_pub_lock', 'a1', 1, '{\"kind\":\"remove\",\"destPath\":\"Archive\"}', '{}', NULL, '{}', 'publishing', NULL, NULL, NULL, 12, 999);",
+            )
+            .unwrap();
+        }
+        let sup_unblocked = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "m_sup_ok", "isRead": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            sup_unblocked["value"]["data"]["pending"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "superseded move resolved by newer completed move must not lock message"
+        );
+        let pub_blocked = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "m_pub_lock", "isRead": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            pub_blocked["value"]["data"]["outcomes"][0]["status"], "failed",
+            "active publishing move must remain blocked even if reconciled_at were set"
+        );
+    }
 }
