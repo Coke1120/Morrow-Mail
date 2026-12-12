@@ -1379,7 +1379,67 @@ fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "isStarred": row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
         "isDraft": row.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0,
         "hasAttachments": row.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0,
+        "actionGeneration": 0,
     }))
+}
+
+fn load_action_generations(db: &Connection, ids: &[String]) -> Result<HashMap<String, i64>, Value> {
+    let mut gens = HashMap::new();
+    if ids.is_empty() || !has_table(db, "mail_actions") {
+        return Ok(gens);
+    }
+    for chunk in ids.chunks(500) {
+        let placeholders = (1..=chunk.len())
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT message_id, COALESCE(MAX(generation), 0)
+             FROM main.mail_actions
+             WHERE message_id COLLATE BINARY IN ({placeholders})
+             GROUP BY message_id"
+        );
+        let mut stmt = db
+            .prepare(&sql)
+            .map_err(|err| map_db_err(err, "mail_db", "Action generation lookup failed."))?;
+        let mut rows = stmt
+            .query(params_from_iter(chunk.iter()))
+            .map_err(|err| map_db_err(err, "mail_db", "Action generation lookup failed."))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| map_db_err(err, "mail_db", "Action generation lookup failed."))?
+        {
+            let id: String = row.get(0).unwrap_or_default();
+            let gen: i64 = row.get(1).unwrap_or(0);
+            if !id.is_empty() && gen > 0 {
+                gens.entry(id)
+                    .and_modify(|cur: &mut i64| *cur = (*cur).max(gen))
+                    .or_insert(gen);
+            }
+        }
+    }
+    Ok(gens)
+}
+
+fn attach_action_generations(db: &Connection, items: &mut [Value]) -> Result<(), Value> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect();
+    let gens = load_action_generations(db, &ids)?;
+    if !gens.is_empty() {
+        for item in items.iter_mut() {
+            if let Some(id) = item["id"].as_str() {
+                if let Some(&gen) = gens.get(id) {
+                    item["actionGeneration"] = json!(gen);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn read_full_email(
@@ -1565,6 +1625,10 @@ pub fn read_full_email(
     } else {
         String::new()
     };
+    let action_generation = load_action_generations(db, std::slice::from_ref(&row_id))?
+        .get(&row_id)
+        .copied()
+        .unwrap_or(0);
     Ok(Some(json!({
         "id": row_id,
         "accountId": row_account_id,
@@ -1601,6 +1665,7 @@ pub fn read_full_email(
         "unsubscribeChecked": unsubscribe_checked,
         "unsubscribe": unsubscribe,
         "bodyEpoch": 0,
+        "actionGeneration": action_generation,
     })))
 }
 
@@ -1619,11 +1684,12 @@ pub fn read_thread(
     let mut stmt = db
         .prepare_cached(&thread_sql)
         .map_err(|_| error_envelope("mail_db", "Thread query failed."))?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(params![account_id, thread_id], map_summary_row)
         .map_err(|_| error_envelope("mail_db", "Thread query failed."))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| error_envelope("mail_db", "Thread query failed."))?;
+    attach_action_generations(db, &mut rows)?;
     Ok(rows)
 }
 
@@ -3669,6 +3735,7 @@ pub(crate) fn handle_list_from_cache_with_db(
                 out.push(item);
             }
         }
+        attach_action_generations(&cached.conn, &mut out)?;
         out
     };
 
@@ -4064,6 +4131,7 @@ fn handle_search_inner(
                 Err(_) => {}
             }
         }
+        attach_action_generations(&tx, &mut out)?;
         out
     };
     drop(tx);
@@ -4893,6 +4961,7 @@ fn handle_search_sender_inner(
                 Err(_) => {}
             }
         }
+        attach_action_generations(&tx, &mut out)?;
         out
     };
 
@@ -6343,5 +6412,119 @@ mod inbox_attachment_review_tests {
         )
         .unwrap();
         assert_eq!(changed_confirm["value"]["success"], false);
+    }
+
+    #[test]
+    fn live_queries_attach_action_generation_from_mail_actions() {
+        let (conn, _rev) = setup_inbox_review_db();
+        register_sqlite_functions(&conn).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE messages ADD COLUMN has_body INTEGER DEFAULT 1;
+            CREATE TABLE mail_actions (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                intent_json TEXT NOT NULL,
+                prior_json TEXT NOT NULL,
+                prior_row_json TEXT,
+                source_json TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                receipt TEXT,
+                error TEXT,
+                undo_op_id TEXT,
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO messages (
+                id, account_id, folder_path, uid, uid_validity, thread_id, subject,
+                from_addr, date_iso, list_sort_ts, unread, starred
+            ) VALUES
+                ('m-gen', 'acct-1', 'INBOX', 10, 7, 'thr-gen', 'Alpha action', 'Sender <sender@example.invalid>', '2026-12-10T01:00:00Z', 9001, 1, 0),
+                ('m-none', 'acct-1', 'INBOX', 11, 7, 'thr-gen', 'Alpha untouched', 'Sender <sender@example.invalid>', '2026-12-10T02:00:00Z', 9002, 1, 0);
+            INSERT INTO mail_actions (
+                id, batch_id, message_id, account_id, generation, intent_json, prior_json,
+                prior_row_json, source_json, phase, receipt, error, undo_op_id, created_at
+            ) VALUES
+                ('act-1', 'b1', 'm-gen', 'acct-1', 1, '{}', '{}', NULL, '{}', 'closed', 'completed', NULL, NULL, 1),
+                ('act-2', 'b2', 'm-gen', 'acct-1', 3, '{}', '{}', NULL, '{}', 'closed', 'failed', 'err', NULL, 2);",
+        )
+        .unwrap();
+
+        let mut cache = CachedDb {
+            conn,
+            fingerprint: FileFingerprint {
+                len: 0,
+                modified_ns: None,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                nlink: 1,
+            },
+            data_version: 0,
+            count_cache: Vec::new(),
+            summary_cols: SummaryColumns::default(),
+            db_identity: None,
+            has_fts: false,
+            has_fts_doc: false,
+            fts_doc_complete: None,
+        };
+        cache.summary_cols = SummaryColumns::detect(&cache.conn);
+
+        let list_res = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({ "accountId": "acct-1", "folderId": "INBOX", "limit": 10, "offset": 0 }),
+        )
+        .unwrap();
+        let list_emails = list_res["emails"].as_array().unwrap();
+        assert_eq!(list_emails[0]["id"], "m-none");
+        assert_eq!(list_emails[0]["actionGeneration"], 0);
+        assert_eq!(list_emails[1]["id"], "m-gen");
+        assert_eq!(list_emails[1]["actionGeneration"], 3);
+
+        let search_res = handle_search_with_cache(
+            &mut cache,
+            &json!({ "query": "Alpha", "accountId": "acct-1" }),
+        )
+        .unwrap();
+        let search_rows = search_res.as_array().unwrap();
+        let gen_search = search_rows.iter().find(|r| r["id"] == "m-gen").unwrap();
+        let none_search = search_rows.iter().find(|r| r["id"] == "m-none").unwrap();
+        assert_eq!(gen_search["actionGeneration"], 3);
+        assert_eq!(none_search["actionGeneration"], 0);
+
+        let sender_res = handle_search_sender_with_cache(
+            &mut cache,
+            &json!({ "address": "sender@example.invalid" }),
+        )
+        .unwrap();
+        let sender_rows = sender_res["rows"].as_array().unwrap();
+        assert_eq!(
+            sender_rows.iter().find(|r| r["id"] == "m-gen").unwrap()["actionGeneration"],
+            3
+        );
+        assert_eq!(
+            sender_rows.iter().find(|r| r["id"] == "m-none").unwrap()["actionGeneration"],
+            0
+        );
+
+        let opened = handle_open_email_with_db(
+            &cache.conn,
+            &json!({ "accountId": "acct-1", "emailId": "m-gen", "includeThread": true }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(opened["email"]["actionGeneration"], 3);
+        assert_eq!(
+            opened["threadMessages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == "m-gen")
+                .unwrap()["actionGeneration"],
+            3
+        );
     }
 }
