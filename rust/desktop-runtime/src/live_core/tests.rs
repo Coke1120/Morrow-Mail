@@ -9965,6 +9965,10 @@ fn w2a_e2e_permanent_delete_rollback_warm_sync_and_unknown_reconcile_unblock() {
 
     let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
     core.with_state(|s| {
+        s.bg_accounts
+            .entry("im-e2e".to_owned())
+            .or_default()
+            .paused_until_ms = u64::MAX;
         s.updater.mark_startup_ready();
     });
 
