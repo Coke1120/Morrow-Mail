@@ -1698,6 +1698,7 @@ pub struct SyncedMessage<'a> {
     pub attachments_json: Option<&'a str>,
     pub body_complete: bool,
     pub gmail_id: Option<&'a str>,
+    pub list_unsubscribe_json: Option<&'a str>,
 }
 
 fn normalized_recipient_headers_json(raw: &str) -> &str {
@@ -1779,6 +1780,9 @@ fn prepare_and_run_upsert<'a>(
     if mcols.contains("gmail_id") {
         values.push(msg.gmail_id.map(str::to_owned).into());
     }
+    if mcols.contains("list_unsubscribe_json") {
+        values.push(msg.list_unsubscribe_json.map(str::to_owned).into());
+    }
     let mut stmt = conn.prepare_cached(sql)?;
     stmt.execute(rusqlite::params_from_iter(values))
 }
@@ -1814,6 +1818,7 @@ fn build_compact_upsert_synced_sql(mcols: &HashSet<String>) -> String {
         "body_complete",
         "has_body",
         "gmail_id",
+        "list_unsubscribe_json",
     ] {
         if mcols.contains(opt) {
             cols.push(opt);
@@ -1892,6 +1897,12 @@ fn build_compact_upsert_synced_sql(mcols: &HashSet<String>) -> String {
     }
     if mcols.contains("gmail_id") {
         updates.push("gmail_id = COALESCE(excluded.gmail_id, messages.gmail_id)".to_owned());
+    }
+    if mcols.contains("list_unsubscribe_json") {
+        updates.push(
+            "list_unsubscribe_json = COALESCE(excluded.list_unsubscribe_json, messages.list_unsubscribe_json)"
+                .to_owned(),
+        );
     }
     let pending_guard = if mcols.contains("draft_pending") {
         " WHERE COALESCE(messages.draft_pending, 0) = 0"
@@ -2447,6 +2458,13 @@ pub fn reconcile_gmail_folder_sync(
                             "attachments_json = CASE WHEN ?{p} != '[]' AND ?{p} != '' THEN ?{p} ELSE COALESCE(attachments_json, '[]') END"
                         ));
                         vals.push(msg.attachments_json.unwrap_or("[]").to_owned().into());
+                    }
+                    if mcols.contains("list_unsubscribe_json") {
+                        let p = vals.len() + 1;
+                        sets.push(format!(
+                            "list_unsubscribe_json = COALESCE(?{p}, list_unsubscribe_json)"
+                        ));
+                        vals.push(msg.list_unsubscribe_json.map(str::to_owned).into());
                     }
                     let update_sql =
                         format!("UPDATE messages SET {} WHERE id = ?16", sets.join(", "));
@@ -3138,6 +3156,7 @@ pub fn file_sent_message_locally(db: &Connection, info: &SentMessageLocal<'_>) -
         }),
         body_complete: true,
         gmail_id: info.gmail_id,
+        list_unsubscribe_json: None,
     };
     if upsert_synced_message(db, &msg).is_err() {
         return None;
@@ -3324,6 +3343,7 @@ mod tests {
                 attachments_json: None,
                 body_complete: true,
                 gmail_id: Some(gid),
+                list_unsubscribe_json: None,
             })
             .collect();
         assert_eq!(upsert_synced_messages_batch(&mut db, &batch).unwrap(), 25);
@@ -3567,6 +3587,7 @@ mod tests {
             attachments_json: None,
             body_complete: false,
             gmail_id: Some("gm-1"),
+            list_unsubscribe_json: None,
         };
         upsert_synced_message(&db, &msg_update).unwrap();
 
@@ -3764,5 +3785,218 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gmail_migration_blockers(&db, "g1"), 0);
+    }
+
+    #[test]
+    fn w3_p2_reconcile_gmail_folder_sync_persists_list_unsubscribe_on_actual_row_ids() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE folders (
+                account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+                well_known TEXT, provider_id TEXT, unread INTEGER DEFAULT 0,
+                total INTEGER DEFAULT 0, synced_at INTEGER,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+                subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+                to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL DEFAULT '',
+                list_sort_ts INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1,
+                starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                draft_pending INTEGER NOT NULL DEFAULT 0, body_complete INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0, attachments_json TEXT NOT NULL DEFAULT '[]',
+                html_body TEXT, text_body TEXT, gmail_id TEXT, list_unsubscribe_json TEXT
+             );
+             INSERT INTO folders (account_id, path, name, well_known, provider_id)
+             VALUES ('g1', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+                    ('g1', 'Sent', 'Sent', 'sentitems', 'SENT');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, gmail_id, list_unsubscribe_json)
+             VALUES ('g1:gm-shared', 'g1', 'INBOX', 1, 1, 't1', 'In Inbox', '2026-12-10T00:00:00Z', 100, 'gm-shared', '{\"version\":1,\"urls\":[\"https://inbox.example/u\"],\"oneClick\":true}'),
+                    ('g1:Sent:gm-collide', 'g1', 'Sent', 2, 1, 't2', 'Old Other', '2026-12-10T00:00:00Z', 101, 'gm-other', NULL),
+                    ('g1:Sent:gm-pend', 'g1', 'Sent', 3, 1, 't3', 'Pending Draft', '2026-12-10T00:00:00Z', 102, 'gm-pend', '{\"version\":1,\"urls\":[\"https://keep.example/u\"],\"oneClick\":false}');
+             UPDATE messages SET draft_pending = 1 WHERE id = 'g1:Sent:gm-pend';",
+        )
+        .unwrap();
+
+        let lu_shared =
+            "{\"version\":1,\"urls\":[\"https://sent.example/shared\"],\"oneClick\":false}";
+        let lu_collide =
+            "{\"version\":1,\"urls\":[\"https://sent.example/collide\"],\"oneClick\":true}";
+        let lu_pend =
+            "{\"version\":1,\"urls\":[\"https://overwrite.example/bad\"],\"oneClick\":false}";
+        let msgs = vec![
+            SyncedMessage {
+                id: "g1:gm-shared",
+                account_id: "g1",
+                folder_path: "Sent",
+                uid: 10,
+                uid_validity: 1,
+                thread_id: "t1",
+                rfc_message_id: None,
+                in_reply_to: None,
+                subject: "In Sent",
+                snippet: "s",
+                from_addr: "a@ex",
+                from_address: "a@ex",
+                from_display_name: "",
+                to_json: "[]",
+                cc_json: "[]",
+                recipient_headers_json: "{\"replyTo\":[]}",
+                date_iso: "2026-12-10T00:00:00Z",
+                list_sort_ts: 100,
+                unread: false,
+                is_draft: false,
+                text_body: Some("s"),
+                html_body: None,
+                has_attachments: false,
+                attachments_json: None,
+                body_complete: false,
+                gmail_id: Some("gm-shared"),
+                list_unsubscribe_json: Some(lu_shared),
+            },
+            SyncedMessage {
+                id: "g1:gm-collide",
+                account_id: "g1",
+                folder_path: "Sent",
+                uid: 11,
+                uid_validity: 1,
+                thread_id: "t2",
+                rfc_message_id: None,
+                in_reply_to: None,
+                subject: "Collision",
+                snippet: "s",
+                from_addr: "a@ex",
+                from_address: "a@ex",
+                from_display_name: "",
+                to_json: "[]",
+                cc_json: "[]",
+                recipient_headers_json: "{\"replyTo\":[]}",
+                date_iso: "2026-12-10T00:00:00Z",
+                list_sort_ts: 101,
+                unread: false,
+                is_draft: false,
+                text_body: Some("s"),
+                html_body: None,
+                has_attachments: false,
+                attachments_json: None,
+                body_complete: false,
+                gmail_id: Some("gm-collide"),
+                list_unsubscribe_json: Some(lu_collide),
+            },
+            SyncedMessage {
+                id: "g1:gm-pend",
+                account_id: "g1",
+                folder_path: "Sent",
+                uid: 12,
+                uid_validity: 1,
+                thread_id: "t3",
+                rfc_message_id: None,
+                in_reply_to: None,
+                subject: "Remote",
+                snippet: "s",
+                from_addr: "a@ex",
+                from_address: "a@ex",
+                from_display_name: "",
+                to_json: "[]",
+                cc_json: "[]",
+                recipient_headers_json: "{\"replyTo\":[]}",
+                date_iso: "2026-12-10T00:00:00Z",
+                list_sort_ts: 102,
+                unread: false,
+                is_draft: true,
+                text_body: Some("s"),
+                html_body: None,
+                has_attachments: false,
+                attachments_json: None,
+                body_complete: false,
+                gmail_id: Some("gm-pend"),
+                list_unsubscribe_json: Some(lu_pend),
+            },
+        ];
+        reconcile_gmail_folder_sync(
+            &mut db,
+            "g1",
+            "Sent",
+            "SENT",
+            false,
+            false,
+            &HashSet::new(),
+            &[],
+            &[],
+            &msgs,
+        )
+        .unwrap();
+
+        let inbox_lu: Option<String> = db
+            .query_row(
+                "SELECT list_unsubscribe_json FROM messages WHERE id = 'g1:gm-shared'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sent_shared_lu: Option<String> = db
+            .query_row(
+                "SELECT list_unsubscribe_json FROM messages WHERE id = 'g1:Sent:gm-shared'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sent_collide_lu: Option<String> = db
+            .query_row(
+                "SELECT list_unsubscribe_json FROM messages WHERE id = 'g1:Sent:gm-collide:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let pend_lu: Option<String> = db
+            .query_row(
+                "SELECT list_unsubscribe_json FROM messages WHERE id = 'g1:Sent:gm-pend'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        assert_eq!(
+            inbox_lu.as_deref(),
+            Some("{\"version\":1,\"urls\":[\"https://inbox.example/u\"],\"oneClick\":true}")
+        );
+        assert_eq!(sent_shared_lu.as_deref(), Some(lu_shared));
+        assert_eq!(sent_collide_lu.as_deref(), Some(lu_collide));
+        assert_eq!(
+            pend_lu.as_deref(),
+            Some("{\"version\":1,\"urls\":[\"https://keep.example/u\"],\"oneClick\":false}")
+        );
+
+        // Existing kept_id update path (extended=true) also updates list_unsubscribe_json on g1:Sent:gm-shared.
+        let lu_updated = "{\"version\":1,\"urls\":[\"https://sent.example/v2\"],\"oneClick\":true}";
+        let update_msg = vec![SyncedMessage {
+            list_unsubscribe_json: Some(lu_updated),
+            ..msgs[0].clone()
+        }];
+        reconcile_gmail_folder_sync(
+            &mut db,
+            "g1",
+            "Sent",
+            "SENT",
+            false,
+            false,
+            &HashSet::new(),
+            &[],
+            &[],
+            &update_msg,
+        )
+        .unwrap();
+        let sent_v2: Option<String> = db
+            .query_row(
+                "SELECT list_unsubscribe_json FROM messages WHERE id = 'g1:Sent:gm-shared'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sent_v2.as_deref(), Some(lu_updated));
     }
 }
