@@ -316,6 +316,20 @@ async fn upgrade_tls_stream(
     Ok(Box::new(tls))
 }
 
+fn is_imap_untagged_ok(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let Some(rest) = trimmed.strip_prefix('*') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.get(..2)
+        .is_some_and(|kw| kw.eq_ignore_ascii_case("OK"))
+        && rest
+            .as_bytes()
+            .get(2)
+            .is_none_or(|&b| b == b' ' || b == b'\t' || b == b'[')
+}
+
 async fn connect_imap_stream(
     host: &str,
     effective_port: u16,
@@ -341,7 +355,7 @@ async fn connect_imap_stream(
             .await
             .map_err(|_| "IMAP greeting timed out.".to_owned())?
             .map_err(|_| "IMAP greeting failed.".to_owned())?;
-        if !greeting.starts_with("* OK") {
+        if !is_imap_untagged_ok(&greeting) {
             return Err("IMAP server did not greet with OK.".to_owned());
         }
         let caps = extract_imap_capabilities(&[greeting]);
@@ -356,7 +370,7 @@ async fn connect_imap_stream(
         .await
         .map_err(|_| "IMAP greeting timed out.".to_owned())?
         .map_err(|_| "IMAP greeting failed.".to_owned())?;
-    if !greeting.starts_with("* OK") {
+    if !is_imap_untagged_ok(&greeting) {
         return Err("IMAP server did not greet with OK.".to_owned());
     }
     let mut caps = extract_imap_capabilities(&[greeting]);
@@ -873,12 +887,27 @@ fn build_folder_specs_from_list(list_lines: &[String]) -> (String, Vec<FolderSpe
     (delimiter, folders)
 }
 
+fn parse_imap_tagged_status(trimmed: &str, tag: &str) -> Option<bool> {
+    let head = trimmed.get(..tag.len())?;
+    if !head.eq_ignore_ascii_case(tag) || trimmed.as_bytes().get(tag.len()) != Some(&b' ') {
+        return None;
+    }
+    let after_tag = trimmed.get(tag.len() + 1..)?;
+    let is_ok = after_tag
+        .get(..2)
+        .is_some_and(|s| s.eq_ignore_ascii_case("OK"))
+        && after_tag
+            .as_bytes()
+            .get(2)
+            .is_none_or(|&b| b == b' ' || b == b'\t' || b == b'[');
+    Some(is_ok)
+}
+
 async fn read_imap_tagged<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     tag: &str,
 ) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
-    let prefix = format!("{tag} ");
     for _ in 0..512 {
         let mut line = String::new();
         let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
@@ -889,8 +918,8 @@ async fn read_imap_tagged<R: AsyncBufReadExt + Unpin>(
             return Err("IMAP server closed the connection.".to_owned());
         }
         let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-        if trimmed.starts_with(&prefix) {
-            if !trimmed.starts_with(&format!("{tag} OK")) {
+        if let Some(ok) = parse_imap_tagged_status(&trimmed, tag) {
+            if !ok {
                 return Err("IMAP server rejected the request.".to_owned());
             }
             lines.push(trimmed);
@@ -1013,18 +1042,24 @@ async fn read_smtp_reply_lines_async<R: AsyncBufReadExt + Unpin>(
             return None;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() < 3 {
+        let code_str = trimmed.get(..3)?;
+        if !code_str.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let code = trimmed[..3].parse::<u16>().ok()?;
-        let sep = trimmed.as_bytes().get(3).copied().unwrap_or(b' ');
-        let text = if trimmed.len() > 4 {
-            trimmed[4..].trim_start().to_owned()
+        let code = code_str.parse::<u16>().ok()?;
+        let sep = match trimmed.as_bytes().get(3).copied() {
+            None => None,
+            Some(b' ') => Some(b' '),
+            Some(b'-') => Some(b'-'),
+            Some(_) => return None,
+        };
+        let text = if sep.is_some() {
+            trimmed.get(4..)?.trim_start().to_owned()
         } else {
             String::new()
         };
         lines.push(text);
-        if sep != b'-' {
+        if sep != Some(b'-') {
             return Some((code, lines));
         }
     }
@@ -5349,8 +5384,8 @@ async fn authenticate_imap_session_with_caps<
             return Err(("auth", "IMAP server closed the connection.".to_owned()));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-        if trimmed.starts_with("A001 ") {
-            if trimmed.starts_with("A001 OK") {
+        if let Some(ok) = parse_imap_tagged_status(&trimmed, "A001") {
+            if ok {
                 return Ok((trimmed, untagged));
             }
             return Err(("auth", "IMAP authentication rejected.".to_owned()));
@@ -5393,7 +5428,6 @@ async fn read_imap_tagged_bounded_timeout<R: AsyncBufReadExt + Unpin>(
 ) -> Result<(bool, String, Vec<String>), String> {
     let mut lines = Vec::new();
     let mut total_bytes = 0usize;
-    let prefix = format!("{tag} ");
     for _ in 0..2048 {
         let mut buf = Vec::new();
         let n = tokio::time::timeout(line_timeout, reader.read_until(b'\n', &mut buf))
@@ -5410,8 +5444,7 @@ async fn read_imap_tagged_bounded_timeout<R: AsyncBufReadExt + Unpin>(
         let trimmed = String::from_utf8_lossy(&buf)
             .trim_end_matches(['\r', '\n'])
             .to_owned();
-        if trimmed.starts_with(&prefix) {
-            let ok = trimmed.starts_with(&format!("{tag} OK"));
+        if let Some(ok) = parse_imap_tagged_status(&trimmed, tag) {
             return Ok((ok, trimmed, lines));
         }
         lines.push(trimmed);
@@ -5443,15 +5476,46 @@ fn extract_imap_uidvalidity(lines: &[String]) -> Option<i64> {
     None
 }
 
+fn parse_imap_select_exists(lines: &[String]) -> Option<i64> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.split_ascii_whitespace();
+            if parts.next()? != "*" {
+                return None;
+            }
+            let count = parts.next()?.parse::<i64>().ok()?;
+            let kw = parts.next()?;
+            if !kw.eq_ignore_ascii_case("EXISTS") || parts.next().is_some() || count < 0 {
+                return None;
+            }
+            Some(count)
+        })
+        .last()
+}
+
 fn parse_imap_search_uids(lines: &[String]) -> Vec<i64> {
     let mut out = Vec::new();
     for line in lines {
-        if let Some(rest) = line.strip_prefix("* SEARCH") {
-            for tok in rest.split_whitespace() {
-                if let Ok(uid) = tok.parse::<i64>() {
-                    if uid > 0 {
-                        out.push(uid);
-                    }
+        let trimmed = line.trim();
+        let Some(after_star) = trimmed.strip_prefix('*') else {
+            continue;
+        };
+        let after_star = after_star.trim_start();
+        let Some(kw) = after_star.get(..6) else {
+            continue;
+        };
+        if !kw.eq_ignore_ascii_case("SEARCH") {
+            continue;
+        }
+        let rest = &after_star[6..];
+        if !rest.is_empty() && !rest.as_bytes()[0].is_ascii_whitespace() {
+            continue;
+        }
+        for tok in rest.split_whitespace() {
+            if let Ok(uid) = tok.parse::<i64>() {
+                if uid > 0 {
+                    out.push(uid);
                 }
             }
         }
@@ -5591,7 +5655,6 @@ async fn read_imap_fetch_items_bounded<R: AsyncBufReadExt + Unpin>(
     tag: &str,
     max_response_bytes: usize,
 ) -> Result<(bool, Vec<ImapFetchedRaw>), String> {
-    let tag_prefix = format!("{tag} ");
     let mut items = Vec::new();
     let mut current: Option<ImapFetchedRaw> = None;
     let mut total_bytes = 0usize;
@@ -5614,13 +5677,12 @@ async fn read_imap_fetch_items_bounded<R: AsyncBufReadExt + Unpin>(
         }
         let line = String::from_utf8_lossy(&line_buf);
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.starts_with(&tag_prefix) {
+        if let Some(ok) = parse_imap_tagged_status(trimmed, tag) {
             if let Some(prev) = current.take() {
                 if prev.uid > 0 {
                     items.push(prev);
                 }
             }
-            let ok = trimmed.starts_with(&format!("{tag} OK"));
             return Ok((ok, items));
         }
         let upper = trimmed.to_ascii_uppercase();
@@ -5728,18 +5790,25 @@ fn parse_tz_offset_secs(tok: &str) -> i64 {
         .trim_end_matches([',', ';'])
         .trim_start_matches('(')
         .trim_end_matches(')');
-    if (trimmed.starts_with('+') || trimmed.starts_with('-'))
-        && (trimmed.len() == 5 || (trimmed.len() == 6 && &trimmed[3..4] == ":"))
-    {
-        let digits = if trimmed.len() == 6 {
-            format!("{}{}", &trimmed[1..3], &trimmed[4..6])
+    let bytes = trimmed.as_bytes();
+    if trimmed.is_ascii() && matches!(bytes.first(), Some(b'+' | b'-')) {
+        let sign = if bytes[0] == b'-' { -1 } else { 1 };
+        let hh_mm = if bytes.len() == 5 {
+            trimmed.get(1..3).zip(trimmed.get(3..5))
+        } else if bytes.len() == 6 && bytes.get(3) == Some(&b':') {
+            trimmed.get(1..3).zip(trimmed.get(4..6))
         } else {
-            trimmed[1..5].to_owned()
+            None
         };
-        if let (Ok(hh), Ok(mm)) = (digits[0..2].parse::<i64>(), digits[2..4].parse::<i64>()) {
-            if hh <= 23 && mm <= 59 {
-                let sign = if trimmed.starts_with('-') { -1 } else { 1 };
-                return sign * (hh * 3600 + mm * 60);
+        if let Some((hh_s, mm_s)) = hh_mm {
+            if hh_s.bytes().all(|b| b.is_ascii_digit())
+                && mm_s.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let (Ok(hh), Ok(mm)) = (hh_s.parse::<i64>(), mm_s.parse::<i64>()) {
+                    if hh <= 23 && mm <= 59 {
+                        return sign * (hh * 3600 + mm * 60);
+                    }
+                }
             }
         }
     }
@@ -6794,6 +6863,9 @@ fn reconcile_imap_folder_sync_detailed(
     initial_sync_done_opt: Option<bool>,
     synced_at_ms: i64,
 ) -> Result<(), String> {
+    if exists_count < 0 {
+        return Err("Invalid IMAP EXISTS count.".to_owned());
+    }
     ensure_messages_sync_columns(db);
     let tx = db
         .transaction()
@@ -7642,13 +7714,13 @@ fn sync_imap_folder(
                 ));
             }
 
-            let exists_count: i64 = select_lines
-                .iter()
-                .find_map(|l| {
-                    let rest = l.strip_prefix("* ")?;
-                    rest.strip_suffix(" EXISTS")?.trim().parse::<i64>().ok()
-                })
-                .unwrap_or(0);
+            let Some(exists_count) = parse_imap_select_exists(&select_lines) else {
+                let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
+                let _ = wr.flush().await;
+                return Err(ImapSyncAttemptError::Other(
+                    "IMAP SELECT response omitted EXISTS count.".to_owned(),
+                ));
+            };
             let server_uv = extract_imap_uidvalidity(&select_lines).unwrap_or(0);
             let uv_changed = prev_uv > 0 && server_uv > 0 && prev_uv != server_uv;
             let is_warm_incremental = !uv_changed
@@ -20377,5 +20449,228 @@ mod tests {
         assert_eq!(full.decoded_attachments.len(), 1);
         assert_eq!(full.decoded_attachments[0].filename, "report.csv");
         assert_eq!(full.decoded_attachments[0].data, csv_bytes);
+    }
+
+    #[test]
+    fn w1b_parse_tz_offset_secs_handles_non_ascii_without_panic() {
+        assert_eq!(parse_tz_offset_secs("+1\u{e9}0"), 0);
+        assert_eq!(parse_tz_offset_secs("+1\u{80}0"), 0);
+        assert_eq!(parse_tz_offset_secs("+12\u{e9}0"), 0);
+        assert_eq!(parse_tz_offset_secs("+0800"), 8 * 3600);
+        assert_eq!(parse_tz_offset_secs("+08:30"), 8 * 3600 + 30 * 60);
+    }
+
+    #[test]
+    fn w1b_read_smtp_reply_lines_handles_non_ascii_without_panic() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut bad1 = tokio::io::BufReader::new("é€\r\n".as_bytes());
+            assert_eq!(read_smtp_reply_lines_async(&mut bad1).await, None);
+            let mut bad2 = tokio::io::BufReader::new("250é\r\n".as_bytes());
+            assert_eq!(read_smtp_reply_lines_async(&mut bad2).await, None);
+            let mut ok = tokio::io::BufReader::new("250-Hello\r\n250 OK\r\n".as_bytes());
+            assert_eq!(
+                read_smtp_reply_lines_async(&mut ok).await,
+                Some((250, vec!["Hello".to_owned(), "OK".to_owned()]))
+            );
+        });
+    }
+
+    #[test]
+    fn w1b_imap_case_insensitive_search_and_tagged_ok() {
+        assert_eq!(
+            parse_imap_search_uids(&["* search 10 20".to_owned()]),
+            vec![10, 20]
+        );
+        assert_eq!(
+            parse_imap_search_uids(&["* Search 30".to_owned()]),
+            vec![30]
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut r1 =
+                tokio::io::BufReader::new("A002 ok [READ-WRITE] SELECT completed\r\n".as_bytes());
+            let (ok1, _, _) =
+                read_imap_tagged_bounded_timeout(&mut r1, "A002", Duration::from_secs(2))
+                    .await
+                    .unwrap();
+            assert!(ok1, "lowercase ok must be accepted");
+
+            let mut r2 = tokio::io::BufReader::new("A002 OKAY\r\n".as_bytes());
+            let (ok2, _, _) =
+                read_imap_tagged_bounded_timeout(&mut r2, "A002", Duration::from_secs(2))
+                    .await
+                    .unwrap();
+            assert!(!ok2, "OKAY is not IMAP OK");
+        });
+    }
+
+    #[test]
+    fn w1b_imap_lowercase_exists_search_and_missing_exists_preserve_cache() {
+        use std::io::{BufRead, BufReader as StdBufReader, Write};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-w1b-imap-sync-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, auth_kind, mail_transport, gmail_generation)
+                 VALUES ('im-w1b','u@imap.example','u@imap.example','custom','127.0.0.1',143,0,'',0,0,'/',NULL,1000,'IMAP','password','imap',0);
+                 INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, unread, total, synced_at)
+                 VALUES ('im-w1b','INBOX','INBOX','inbox',NULL,88,0,2,1000);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts)
+                 VALUES ('im-w1b:imap:88:10','im-w1b','INBOX',10,88,'t10','Msg 10','2026-12-08T10:00:00.000Z',1000),
+                        ('im-w1b:imap:88:11','im-w1b','INBOX',11,88,'t11','Msg 11','2026-12-08T10:01:00.000Z',1001);",
+            )
+            .unwrap();
+        }
+
+        // mode 0 = missing EXISTS in SELECT (must error and preserve 2 cached msgs)
+        // mode 1 = lowercase "* 2 exists", "* search 10 11", and "{tag} ok" (must succeed and preserve 2 cached msgs)
+        let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let imap_port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let greet_kw = if mode_srv.load(Ordering::SeqCst) == 0 {
+                    "OK"
+                } else {
+                    "ok"
+                };
+                let _ = s.write_all(format!("* {greet_kw} imap-w1b\r\n").as_bytes());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let ok_kw = if mode_srv.load(Ordering::SeqCst) == 0 { "OK" } else { "ok" };
+                        let _ = s.write_all(format!("{tag} {ok_kw} LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        if mode_srv.load(Ordering::SeqCst) == 0 {
+                            let _ = s.write_all(
+                                format!("* OK [UIDVALIDITY 88] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                    .as_bytes(),
+                            );
+                        } else {
+                            let _ = s.write_all(
+                                format!("* 2 exists\r\n* ok [uidvalidity 88] ok\r\n{tag} ok [read-write] SELECT\r\n")
+                                    .as_bytes(),
+                            );
+                        }
+                    } else if upper == "UID SEARCH ALL" {
+                        let _ = s.write_all(
+                            format!("* search 10 11\r\n{tag} ok UID SEARCH\r\n").as_bytes(),
+                        );
+                    } else if let Some(after) = upper.strip_prefix("UID FETCH ") {
+                        let req_spec = after.split_whitespace().next().unwrap_or("");
+                        let req_uids: Vec<i64> = req_spec
+                            .split(',')
+                            .filter_map(|p| p.parse::<i64>().ok())
+                            .collect();
+                        for (idx, &uid) in req_uids.iter().enumerate() {
+                            let hdr = format!("From: A <a@example>\r\nSubject: Msg {uid}\r\nMessage-ID: <m{uid}@ex>\r\nDate: Tue, 08 Dec 2026 10:00:00 -0500\r\n\r\n");
+                            let _ = s.write_all(
+                                format!(
+                                    "* {} FETCH (UID {uid} FLAGS () RFC822.SIZE 100 BODY[HEADER] {{{}}}\r\n{hdr} BODY[TEXT]<0> {{2}}\r\nhi)\r\n",
+                                    idx + 1,
+                                    hdr.len()
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                        let _ = s.write_all(format!("{tag} ok UID FETCH\r\n").as_bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let cfg = json!({ "imapPort": imap_port, "nowMs": 1_765_200_000_000_i64 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut secrets = HashMap::new();
+        secrets.insert("im-w1b".to_owned(), "pw".to_owned());
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        // Phase 1: SELECT omitting EXISTS must fail sync (sync.state == "error") and preserve cache.
+        let r1 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "im-w1b", "folderId": "INBOX", "limit": 50 }),
+        );
+        assert_eq!(
+            r1["value"]["data"]["sync"]["state"], "error",
+            "missing EXISTS in SELECT must return sync error instead of treating folder as empty: {r1}"
+        );
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let cnt: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE account_id = 'im-w1b' AND folder_path = 'INBOX'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt, 2, "missing EXISTS must not wipe local cached messages");
+        }
+
+        // Phase 2: lowercase `* 2 exists`, `* search 10 11`, and `{tag} ok` must succeed and retain both messages.
+        mode.store(1, Ordering::SeqCst);
+        let r2 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "im-w1b", "folderId": "INBOX", "limit": 50 }),
+        );
+        assert_eq!(
+            r2["value"]["data"]["sync"]["state"], "done",
+            "lowercase IMAP responses should sync cleanly: {r2}"
+        );
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let cnt: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE account_id = 'im-w1b' AND folder_path = 'INBOX'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt, 2, "lowercase EXISTS/SEARCH must not wipe cached messages");
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

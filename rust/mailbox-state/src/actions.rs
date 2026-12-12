@@ -1766,6 +1766,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 fn parse_iso8601_millis(raw: &str) -> Option<i64> {
     let s = raw.trim();
+    if !s.is_ascii() {
+        return None;
+    }
     let (date_part, rest) = s.split_once('T')?;
     let mut d = date_part.split('-');
     let year: i64 = d.next()?.parse().ok()?;
@@ -1798,7 +1801,10 @@ fn parse_iso8601_millis(raw: &str) -> Option<i64> {
     if t.next().is_some() || hour > 23 || min > 59 || sec > 59 {
         return None;
     }
-    let ms_padded = format!("{:0<3}", &ms_str[..ms_str.len().min(3)]);
+    if !ms_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ms_padded = format!("{:0<3}", ms_str.get(..ms_str.len().min(3))?);
     let ms: i64 = ms_padded.parse().ok()?;
 
     let days = days_from_civil(year, month, day);
@@ -2701,5 +2707,13 @@ mod tests {
             "fail-closed calls must leave mail.sqlite untouched"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w1b_parse_iso8601_millis_handles_non_ascii_without_panic() {
+        assert_eq!(parse_iso8601_millis("2026-12-1é"), None);
+        assert_eq!(parse_iso8601_millis("2026-12-12T00:00:00.1é0Z"), None);
+        assert_eq!(parse_iso8601_millis("2026-12-12T00:00:00.é€Z"), None);
+        assert!(parse_iso8601_millis("2026-12-12T00:00:00.1234Z").is_some());
     }
 }
