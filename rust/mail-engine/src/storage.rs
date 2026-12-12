@@ -944,20 +944,37 @@ pub fn reconcile_imap_folder_list(
     Ok(())
 }
 
+pub(crate) fn ensure_mail_actions_reconciled_column(db: &Connection) {
+    if table_exists(db, "mail_actions")
+        && !table_columns(db, "mail_actions").contains("reconciled_at")
+    {
+        let _ = db.execute(
+            "ALTER TABLE mail_actions ADD COLUMN reconciled_at INTEGER",
+            [],
+        );
+    }
+}
+
 fn flag_held(
     db: &Connection,
     account_id: &str,
     message_id: &str,
     kind: &str,
     has_generation: bool,
+    has_reconciled_at: bool,
 ) -> bool {
     let order_by = if has_generation {
         "ORDER BY generation DESC, rowid DESC"
     } else {
         "ORDER BY rowid DESC"
     };
+    let reconciled_expr = if has_reconciled_at {
+        "COALESCE(reconciled_at, 0)"
+    } else {
+        "0"
+    };
     let sql = format!(
-        "SELECT phase, receipt, intent_json FROM mail_actions
+        "SELECT phase, receipt, intent_json, {reconciled_expr} FROM mail_actions
          WHERE account_id = ?1 AND message_id = ?2 {order_by}"
     );
     let Ok(mut stmt) = db.prepare(&sql) else {
@@ -968,21 +985,79 @@ fn flag_held(
             r.get::<_, Option<String>>(0)?.unwrap_or_default(),
             r.get::<_, Option<String>>(1)?,
             r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            r.get::<_, i64>(3).unwrap_or(0),
         ))
     }) else {
         return true;
     };
-    for (phase, receipt, intent_raw) in rows.flatten() {
+    for (phase, receipt, intent_raw, reconciled_at) in rows.flatten() {
         let Ok(intent) = serde_json::from_str::<Value>(&intent_raw) else {
             continue;
         };
         if intent.get("kind").and_then(Value::as_str) != Some(kind)
             || receipt.as_deref() == Some("superseded")
+            || (phase == "closed" && reconciled_at > 0)
         {
             continue;
         }
         return matches!(phase.as_str(), "accepted" | "publishing")
             || receipt.as_deref() == Some("unknown");
+    }
+    false
+}
+
+fn move_resolved_by_newer_completed(
+    db: &Connection,
+    account_id: &str,
+    message_id: &str,
+    superseded_generation: i64,
+    has_reconciled_at: bool,
+) -> bool {
+    let reconciled_expr = if has_reconciled_at {
+        "COALESCE(reconciled_at, 0)"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT generation, phase, receipt, intent_json, {reconciled_expr}
+         FROM mail_actions
+         WHERE account_id = ?1 AND message_id = ?2
+         ORDER BY generation DESC, rowid DESC"
+    );
+    let Ok(mut stmt) = db.prepare(&sql) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map(params![account_id, message_id], |r| {
+        Ok((
+            r.get::<_, i64>(0).unwrap_or(0),
+            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            r.get::<_, i64>(4).unwrap_or(0),
+        ))
+    }) else {
+        return false;
+    };
+    for (gen, phase, receipt, intent_raw, reconciled_at) in rows.flatten() {
+        let Ok(intent) = serde_json::from_str::<Value>(&intent_raw) else {
+            continue;
+        };
+        let kind = intent.get("kind").and_then(Value::as_str);
+        if !matches!(kind, Some("remove" | "undo")) {
+            continue;
+        }
+        if gen <= superseded_generation {
+            break;
+        }
+        if matches!(phase.as_str(), "accepted" | "publishing") {
+            return false;
+        }
+        if receipt.as_deref() == Some("unknown") && reconciled_at == 0 {
+            return false;
+        }
+        if phase == "closed" && receipt.as_deref() == Some("completed") {
+            return true;
+        }
     }
     false
 }
@@ -993,21 +1068,36 @@ pub fn gmail_migration_blockers(db: &Connection, account_id: &str) -> i64 {
         let cols = table_columns(db, "mail_actions");
         if cols.contains("receipt") {
             let has_generation = cols.contains("generation");
-            if let Ok(mut stmt) = db.prepare(
-                "SELECT message_id, phase, receipt, intent_json FROM mail_actions
-                 WHERE account_id = ?1 AND (phase IN ('accepted', 'publishing') OR receipt IN ('unknown', 'superseded'))",
-            ) {
+            let has_reconciled_at = cols.contains("reconciled_at");
+            let gen_expr = if has_generation { "generation" } else { "0" };
+            let rec_expr = if has_reconciled_at {
+                "COALESCE(reconciled_at, 0)"
+            } else {
+                "0"
+            };
+            let sql = format!(
+                "SELECT message_id, phase, receipt, intent_json, {gen_expr}, {rec_expr} FROM mail_actions
+                 WHERE account_id = ?1 AND (phase IN ('accepted', 'publishing') OR receipt IN ('unknown', 'superseded'))"
+            );
+            if let Ok(mut stmt) = db.prepare(&sql) {
                 if let Ok(rows) = stmt.query_map([account_id], |r| {
                     Ok((
                         r.get::<_, Option<String>>(0)?.unwrap_or_default(),
                         r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        r.get::<_, i64>(4).unwrap_or(0),
+                        r.get::<_, i64>(5).unwrap_or(0),
                     ))
                 }) {
-                    for (message_id, phase, receipt, intent_raw) in rows.flatten() {
+                    for (message_id, phase, receipt, intent_raw, generation, reconciled_at) in
+                        rows.flatten()
+                    {
                         if matches!(phase.as_str(), "accepted" | "publishing") {
                             blockers += 1;
+                            continue;
+                        }
+                        if reconciled_at > 0 {
                             continue;
                         }
                         let kind = serde_json::from_str::<Value>(&intent_raw)
@@ -1016,10 +1106,33 @@ pub fn gmail_migration_blockers(db: &Connection, account_id: &str) -> i64 {
                         match kind.as_deref() {
                             Some(k @ ("read" | "star")) => {
                                 if receipt.as_deref() != Some("superseded")
-                                    && flag_held(db, account_id, &message_id, k, has_generation)
+                                    && flag_held(
+                                        db,
+                                        account_id,
+                                        &message_id,
+                                        k,
+                                        has_generation,
+                                        has_reconciled_at,
+                                    )
                                 {
                                     blockers += 1;
                                 }
+                            }
+                            Some("remove" | "undo") => {
+                                if receipt.as_deref() == Some("superseded")
+                                    && has_generation
+                                    && generation > 0
+                                    && move_resolved_by_newer_completed(
+                                        db,
+                                        account_id,
+                                        &message_id,
+                                        generation,
+                                        has_reconciled_at,
+                                    )
+                                {
+                                    continue;
+                                }
+                                blockers += 1;
                             }
                             _ => blockers += 1,
                         }
@@ -1963,6 +2076,171 @@ pub(crate) fn delete_matching_ids_unless_protected(
     }
 }
 
+struct GmailActionCandidate {
+    action_id: String,
+    gmail_id: String,
+    src_folder: String,
+}
+
+fn load_unreconciled_gmail_candidates(
+    conn: &Connection,
+    account_id: &str,
+) -> Vec<GmailActionCandidate> {
+    if !table_exists(conn, "mail_actions") {
+        return Vec::new();
+    }
+    let cols = table_columns(conn, "mail_actions");
+    if !cols.contains("receipt") {
+        return Vec::new();
+    }
+    let has_source = cols.contains("source_json");
+    let has_reconciled = cols.contains("reconciled_at");
+    let has_msg_gid =
+        table_exists(conn, "messages") && table_columns(conn, "messages").contains("gmail_id");
+    let source_expr = if has_source {
+        "COALESCE(ma.source_json, '{}')"
+    } else {
+        "'{}'"
+    };
+    let rec_filter = if has_reconciled {
+        "AND COALESCE(ma.reconciled_at, 0) = 0"
+    } else {
+        ""
+    };
+    let sql = if has_msg_gid {
+        format!(
+            "SELECT ma.id, {source_expr}, COALESCE(m.gmail_id, ''), COALESCE(m.folder_path, '')
+             FROM mail_actions ma
+             LEFT JOIN messages m ON m.id = ma.message_id
+             WHERE ma.account_id = ?1 AND ma.phase = 'closed' AND ma.receipt IN ('unknown', 'superseded') {rec_filter}"
+        )
+    } else {
+        format!(
+            "SELECT ma.id, {source_expr}, '', ''
+             FROM mail_actions ma
+             WHERE ma.account_id = ?1 AND ma.phase = 'closed' AND ma.receipt IN ('unknown', 'superseded') {rec_filter}"
+        )
+    };
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([account_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .map(|(action_id, src_raw, msg_gid, msg_fp)| {
+            let src: Value = serde_json::from_str(&src_raw).unwrap_or(Value::Null);
+            let gmail_id = src
+                .get("gmailId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&msg_gid)
+                .to_owned();
+            let src_folder = src
+                .get("folderPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&msg_fp)
+                .to_owned();
+            GmailActionCandidate {
+                action_id,
+                gmail_id,
+                src_folder,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn load_unreconciled_gmail_probe_gids(
+    db: &Connection,
+    account_id: &str,
+    folder_id: &str,
+) -> Vec<String> {
+    if !table_exists(db, "mail_actions") {
+        return Vec::new();
+    }
+    let cols = table_columns(db, "mail_actions");
+    if !cols.contains("receipt") {
+        return Vec::new();
+    }
+    let has_source = cols.contains("source_json");
+    let has_reconciled = cols.contains("reconciled_at");
+    let has_msg_gid =
+        table_exists(db, "messages") && table_columns(db, "messages").contains("gmail_id");
+    let source_expr = if has_source {
+        "COALESCE(ma.source_json, '{}')"
+    } else {
+        "'{}'"
+    };
+    let rec_filter = if has_reconciled {
+        "AND COALESCE(ma.reconciled_at, 0) = 0"
+    } else {
+        ""
+    };
+    let sql = if has_msg_gid {
+        format!(
+            "SELECT {source_expr}, COALESCE(ma.intent_json, '{{}}'), COALESCE(m.gmail_id, ''), COALESCE(m.folder_path, '')
+             FROM mail_actions ma
+             LEFT JOIN messages m ON m.id = ma.message_id
+             WHERE ma.account_id = ?1 AND ma.phase = 'closed' AND ma.receipt IN ('unknown', 'superseded') {rec_filter}"
+        )
+    } else {
+        format!(
+            "SELECT {source_expr}, COALESCE(ma.intent_json, '{{}}'), '', ''
+             FROM mail_actions ma
+             WHERE ma.account_id = ?1 AND ma.phase = 'closed' AND ma.receipt IN ('unknown', 'superseded') {rec_filter}"
+        )
+    };
+    let Ok(mut stmt) = db.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([account_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut gids = Vec::new();
+    for (src_raw, intent_raw, msg_gid, msg_fp) in rows.flatten() {
+        let src: Value = serde_json::from_str(&src_raw).unwrap_or(Value::Null);
+        let intent: Value = serde_json::from_str(&intent_raw).unwrap_or(Value::Null);
+        let gid = src
+            .get("gmailId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&msg_gid);
+        if gid.is_empty() {
+            continue;
+        }
+        let src_folder = src.get("folderPath").and_then(Value::as_str).unwrap_or("");
+        let dest_folder = intent
+            .get("destPath")
+            .or_else(|| intent.get("restore").and_then(|r| r.get("folderPath")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let relevant = src_folder == folder_id
+            || dest_folder == folder_id
+            || msg_fp == folder_id
+            || src_folder.is_empty();
+        if relevant && seen.insert(gid.to_owned()) {
+            gids.push(gid.to_owned());
+        }
+    }
+    gids
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_gmail_folder_sync(
     db: &mut Connection,
@@ -1980,6 +2258,7 @@ pub fn reconcile_gmail_folder_sync(
         return Ok(());
     }
     ensure_messages_sync_columns(db);
+    ensure_mail_actions_reconciled_column(db);
     let mcols = table_columns(db, "messages");
     let has_gmail_id = mcols.contains("gmail_id");
     let has_pending = mcols.contains("draft_pending");
@@ -1995,6 +2274,7 @@ pub fn reconcile_gmail_folder_sync(
         .transaction()
         .map_err(|_| fail("mail_db", "Could not start Gmail sync transaction."))?;
     let guards = load_pending_action_guards(&tx, account_id, folder_id);
+    let action_candidates = load_unreconciled_gmail_candidates(&tx, account_id);
 
     if has_gmail_messages && !label_updates.is_empty() {
         let has_local_uid = gcols.contains("local_uid");
@@ -2398,6 +2678,32 @@ pub fn reconcile_gmail_folder_sync(
                 fsets.join(", ")
             );
             let _ = tx.execute(&fsql, rusqlite::params_from_iter(fvals));
+        }
+    }
+
+    if !action_candidates.is_empty() && table_columns(&tx, "mail_actions").contains("reconciled_at")
+    {
+        let mut checked_gids: HashSet<&str> = HashSet::new();
+        for (gid, _) in label_updates {
+            checked_gids.insert(gid.as_str());
+        }
+        for msg in msgs {
+            checked_gids.insert(msg.gmail_id.unwrap_or(msg.id));
+        }
+        for gid in excluded_gids {
+            checked_gids.insert(gid.as_str());
+        }
+        let reconciled_ts = now_ms().max(1);
+        for cand in action_candidates {
+            let gid_confirmed =
+                !cand.gmail_id.is_empty() && checked_gids.contains(cand.gmail_id.as_str());
+            let folder_confirmed = complete_list && cand.src_folder == folder_id;
+            if gid_confirmed || folder_confirmed {
+                let _ = tx.execute(
+                    "UPDATE mail_actions SET reconciled_at = ?1 WHERE id = ?2 AND phase = 'closed'",
+                    params![reconciled_ts, cand.action_id],
+                );
+            }
         }
     }
 
@@ -3366,5 +3672,97 @@ mod tests {
             )
             .unwrap();
         assert_eq!(gmail_migration_blockers(&min_db, "g2"), 1);
+    }
+
+    #[test]
+    fn w2a_gmail_migration_blockers_clears_after_reconciliation_and_completed_move_while_blocking_active(
+    ) {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE folders (
+                account_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                well_known TEXT,
+                provider_id TEXT,
+                unread INTEGER DEFAULT 0,
+                total INTEGER DEFAULT 0,
+                synced_at INTEGER,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+                subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+                to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL DEFAULT '',
+                list_sort_ts INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1,
+                starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                draft_pending INTEGER NOT NULL DEFAULT 0, body_complete INTEGER NOT NULL DEFAULT 1,
+                has_attachments INTEGER NOT NULL DEFAULT 0, attachments_json TEXT NOT NULL DEFAULT '[]',
+                html_body TEXT, text_body TEXT, gmail_id TEXT
+             );
+             CREATE TABLE gmail_messages (
+                account_id TEXT NOT NULL, provider_id TEXT NOT NULL, local_uid INTEGER, labels_json TEXT NOT NULL,
+                PRIMARY KEY (account_id, provider_id)
+             );
+             CREATE TABLE mail_actions (
+                id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                account_id TEXT NOT NULL, generation INTEGER NOT NULL,
+                intent_json TEXT NOT NULL, prior_json TEXT NOT NULL, prior_row_json TEXT,
+                source_json TEXT NOT NULL, phase TEXT NOT NULL, receipt TEXT, error TEXT,
+                undo_op_id TEXT, created_at INTEGER NOT NULL
+             );
+             INSERT INTO folders (account_id, path, name, well_known, provider_id)
+             VALUES ('g1', 'INBOX', 'Inbox', 'inbox', 'INBOX');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, gmail_id)
+             VALUES ('g1:gm1', 'g1', 'INBOX', 1, 1, 't1', 'Subj', '2026-12-10T00:00:00Z', 100, 'gm1');
+             INSERT INTO gmail_messages VALUES ('g1', 'gm1', 1, '[\"INBOX\"]');
+             INSERT INTO mail_actions VALUES
+                ('a-unk-move', 'b1', 'g1:gm1', 'g1', 1, '{\"kind\":\"remove\",\"destPath\":\"Trash\"}', '{}', NULL, '{\"folderPath\":\"INBOX\",\"gmailId\":\"gm1\"}', 'closed', 'unknown', NULL, NULL, 1),
+                ('a-sup-undo', 'b2', 'g1:m2', 'g1', 1, '{\"kind\":\"undo\",\"restore\":{\"folderPath\":\"INBOX\"}}', '{}', NULL, '{\"folderPath\":\"Trash\"}', 'closed', 'superseded', NULL, NULL, 2),
+                ('a-ok-undo', 'b3', 'g1:m2', 'g1', 2, '{\"kind\":\"undo\",\"restore\":{\"folderPath\":\"INBOX\"}}', '{}', NULL, '{\"folderPath\":\"Trash\"}', 'closed', 'completed', NULL, NULL, 3),
+                ('a-active', 'b4', 'g1:m3', 'g1', 1, '{\"kind\":\"remove\",\"destPath\":\"Archive\"}', '{}', NULL, '{\"folderPath\":\"INBOX\"}', 'publishing', NULL, NULL, NULL, 4);",
+        )
+        .unwrap();
+
+        // a-sup-undo is already resolved by a-ok-undo (newer completed move); a-unk-move and a-active still block.
+        assert_eq!(gmail_migration_blockers(&db, "g1"), 2);
+
+        // Reconcile INBOX with gm1 label_updates -> clears a-unk-move, while active publishing a-active STILL blocks.
+        let mut listed = HashSet::new();
+        listed.insert("gm1".to_owned());
+        reconcile_gmail_folder_sync(
+            &mut db,
+            "g1",
+            "INBOX",
+            "INBOX",
+            false,
+            true,
+            &listed,
+            &[],
+            &[("gm1".to_owned(), "[\"INBOX\"]".to_owned())],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(gmail_migration_blockers(&db, "g1"), 1);
+
+        // Even if reconciled_at were somehow populated on an active phase, active phase NEVER bypasses blockers.
+        db.execute(
+            "UPDATE mail_actions SET reconciled_at = 999 WHERE id = 'a-active'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(gmail_migration_blockers(&db, "g1"), 1);
+
+        // Closing the active action drops blockers to 0.
+        db.execute(
+            "UPDATE mail_actions SET phase = 'closed', receipt = 'completed' WHERE id = 'a-active'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(gmail_migration_blockers(&db, "g1"), 0);
     }
 }

@@ -1045,6 +1045,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                     | "mail:connectImapSmtp"
                     | "mail:removeAccount"
                     | "mail:setAccountLabel"
+                    | "mail:migrateGmail"
                     | "mail:importGoogleOauth"
                     | "mail:clearGoogleOauth"
             ) && reply["value"]["success"] == true
@@ -1062,7 +1063,10 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                     }
                 } else if matches!(
                     channel,
-                    "mail:addAccount" | "mail:connectImapSmtp" | "mail:importGoogleOauth"
+                    "mail:addAccount"
+                        | "mail:connectImapSmtp"
+                        | "mail:migrateGmail"
+                        | "mail:importGoogleOauth"
                 ) {
                     let now = now_epoch_ms();
                     core.with_state(|state| {
@@ -3080,6 +3084,18 @@ pub(crate) fn settle_pending_actions_pass<E: PlatformEffects>(
         let outcome = settle_pending_action_ids(&mut host, &pending_ids);
         core.close_cached_db();
         if !outcome.settled_outcomes.is_empty() {
+            let restored_ids: Vec<String> = outcome
+                .settled_outcomes
+                .iter()
+                .filter(|o| {
+                    o["kind"].as_str() == Some("remove")
+                        && matches!(o["status"].as_str(), Some("failed" | "unknown"))
+                })
+                .filter_map(|o| o["id"].as_str().map(str::to_owned))
+                .collect();
+            if !restored_ids.is_empty() {
+                fts_sync::index_restored_messages(core, &restored_ids);
+            }
             any_settled = true;
             core.with_session(|session| {
                 let _ = session.broadcast(
