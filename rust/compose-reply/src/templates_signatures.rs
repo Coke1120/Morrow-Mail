@@ -8,6 +8,7 @@ use crate::storage::{
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -121,8 +122,11 @@ fn ensure_signatures_tables(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Rejects active HTML markup, disallowed tags/attributes, unsafe `href`, and
-/// CSS expression/url escapes matching `host/mail/engine.js:5514-5533`.
+/// CSS expression/url escapes matching `rust/template-list/src/main.rs`.
 pub fn has_clean_template_markup(html: &str) -> bool {
+    if html.contains('\0') {
+        return false;
+    }
     let bytes = html.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -130,7 +134,7 @@ pub fn has_clean_template_markup(html: &str) -> bool {
             i += 1;
             continue;
         }
-        if bytes[i..].starts_with(b"<!--") || bytes[i..].starts_with(b"<!") {
+        if bytes[i..].starts_with(b"<!") {
             return false;
         }
         let mut cursor = i + 1;
@@ -152,60 +156,62 @@ pub fn has_clean_template_markup(html: &str) -> bool {
         if !TEMPLATE_TAGS.contains(&tag.as_str()) {
             return false;
         }
-        let tag_end = find_tag_end(html, cursor);
-        let Some(end) = tag_end else {
+        if closing {
+            let mut pos = cursor;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bytes.len() || bytes[pos] != b'>' {
+                return false;
+            }
+            i = pos + 1;
+            continue;
+        }
+        let Some(end) = scan_open_tag_end(&tag, &html[cursor..]) else {
             return false;
         };
-        if !closing && !validate_tag_attributes(&tag, &html[cursor..end]) {
-            return false;
-        }
-        i = end + 1;
+        i = cursor + end + 1;
     }
     true
 }
 
-fn find_tag_end(html: &str, start: usize) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let mut i = start;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        match quote {
-            Some(q) if bytes[i] == q => quote = None,
-            Some(_) => {}
-            None if bytes[i] == b'"' || bytes[i] == b'\'' => quote = Some(bytes[i]),
-            None if bytes[i] == b'>' => return Some(i),
-            None => {}
-        }
-        i += 1;
-    }
-    None
+fn scan_open_tag_end(tag: &str, rest: &str) -> Option<usize> {
+    parse_attrs(tag, rest)
 }
 
-fn validate_tag_attributes(tag: &str, raw_attrs: &str) -> bool {
-    let mut rest = raw_attrs.trim();
-    if let Some(stripped) = rest.strip_suffix('/') {
-        rest = stripped.trim();
-    }
-    let bytes = rest.as_bytes();
+fn parse_attrs(tag: &str, input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
     let mut i = 0;
+    if i >= bytes.len() || (!bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'/' | b'>')) {
+        return None;
+    }
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if i >= bytes.len() {
-            break;
+            return None;
+        }
+        if bytes[i] == b'>' {
+            return Some(i);
+        }
+        if bytes[i] == b'/' {
+            return if bytes.get(i + 1) == Some(&b'>') {
+                Some(i + 1)
+            } else {
+                None
+            };
         }
         let key_start = i;
         while i < bytes.len()
             && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
+            && !matches!(bytes[i], b'=' | b'/' | b'>' | b'<' | b'"' | b'\'' | b'`')
         {
             i += 1;
         }
-        let attr_name = rest[key_start..i].to_ascii_lowercase();
+        let attr_name = input[key_start..i].to_ascii_lowercase();
         if attr_name.is_empty() || !TEMPLATE_ATTRS.contains(&attr_name.as_str()) {
-            return false;
+            return None;
         }
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -216,7 +222,10 @@ fn validate_tag_attributes(tag: &str, raw_attrs: &str) -> bool {
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+            if i >= bytes.len() {
+                return None;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
                 let q = bytes[i];
                 i += 1;
                 let v_start = i;
@@ -224,30 +233,56 @@ fn validate_tag_attributes(tag: &str, raw_attrs: &str) -> bool {
                     i += 1;
                 }
                 if i >= bytes.len() {
-                    return false;
+                    return None;
                 }
-                attr_val = &rest[v_start..i];
+                attr_val = &input[v_start..i];
                 i += 1;
+                if i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'/' | b'>')
+                {
+                    return None;
+                }
             } else {
                 let v_start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'>')
+                {
+                    if matches!(bytes[i], b'"' | b'\'' | b'<' | b'`') {
+                        return None;
+                    }
                     i += 1;
                 }
-                attr_val = &rest[v_start..i];
+                attr_val = &input[v_start..i];
+                if attr_val.is_empty() || attr_val == "/" {
+                    return None;
+                }
             }
         }
         if attr_name == "href" && (tag != "a" || !is_safe_href(attr_val)) {
-            return false;
+            return None;
         }
         if attr_name == "style" && has_unsafe_style(attr_val) {
-            return false;
+            return None;
         }
     }
-    true
+    None
 }
 
 fn is_safe_href(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
+    let has_forbidden = |s: &str| {
+        s.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
+    };
+    if has_forbidden(value) {
+        return false;
+    }
+    let decoded = decode_html_entities(value);
+    if has_forbidden(&decoded) {
+        return false;
+    }
+    let lower = decoded.to_ascii_lowercase();
     let rest = if let Some(r) = lower.strip_prefix("https://") {
         r
     } else if let Some(r) = lower.strip_prefix("http://") {
@@ -258,17 +293,25 @@ fn is_safe_href(value: &str) -> bool {
         return false;
     };
     !rest.is_empty()
-        && !value
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
 }
 
 fn has_unsafe_style(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
+    if value.contains('\0') {
+        return true;
+    }
+    let decoded = decode_html_entities(value);
+    if decoded.contains('\0')
+        || decoded
+            .bytes()
+            .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7f)
+    {
+        return true;
+    }
+    let lower = decoded.to_ascii_lowercase();
     if lower.contains('\\') || lower.contains("/*") || lower.contains('@') {
         return true;
     }
-    for kw in ["url", "image-set"] {
+    for kw in ["url", "image-set", "expression"] {
         let mut search = lower.as_str();
         while let Some(pos) = search.find(kw) {
             let after = search[pos + kw.len()..].trim_start();
@@ -279,6 +322,144 @@ fn has_unsafe_style(value: &str) -> bool {
         }
     }
     false
+}
+
+fn decode_html_entities(input: &str) -> Cow<'_, str> {
+    if !input.contains('&') {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'&' {
+                i += 1;
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
+        if let Some((ch, next_idx)) = decode_entity_at(input, i) {
+            out.push(ch);
+            i = next_idx;
+        } else {
+            out.push('&');
+            i += 1;
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn decode_entity_at(input: &str, start: usize) -> Option<(char, usize)> {
+    let bytes = input.as_bytes();
+    let after_amp = start + 1;
+    if after_amp >= bytes.len() {
+        return None;
+    }
+    if bytes[after_amp] == b'#' {
+        let mut idx = after_amp + 1;
+        if idx >= bytes.len() {
+            return None;
+        }
+        let (radix, digit_start) = if matches!(bytes[idx], b'x' | b'X') {
+            idx += 1;
+            (16u32, idx)
+        } else {
+            (10u32, idx)
+        };
+        let mut cp: u32 = 0;
+        let mut count = 0usize;
+        while idx < bytes.len() {
+            let d = match radix {
+                16 if bytes[idx].is_ascii_hexdigit() => (bytes[idx] as char).to_digit(16)?,
+                10 if bytes[idx].is_ascii_digit() => u32::from(bytes[idx] - b'0'),
+                _ => break,
+            };
+            cp = cp.saturating_mul(radix).saturating_add(d).min(0x11_0000);
+            count += 1;
+            idx += 1;
+        }
+        if count == 0 || idx == digit_start {
+            return None;
+        }
+        if idx < bytes.len() && bytes[idx] == b';' {
+            idx += 1;
+        }
+        let ch = if cp == 0 || (0xD800..=0xDFFF).contains(&cp) || cp > 0x10_FFFF {
+            '\u{FFFD}'
+        } else {
+            char::from_u32(cp).unwrap_or('\u{FFFD}')
+        };
+        return Some((ch, idx));
+    }
+
+    let mut idx = after_amp;
+    while idx < bytes.len() && bytes[idx].is_ascii_alphanumeric() && idx - after_amp < 24 {
+        idx += 1;
+    }
+    let name = &input[after_amp..idx];
+    if name.is_empty() {
+        return None;
+    }
+    if idx < bytes.len() && bytes[idx] == b';' {
+        if let Some(ch) = named_ascii_entity(name) {
+            return Some((ch, idx + 1));
+        }
+    }
+    // HTML5 legacy attribute entities without ';' are ignored if followed by '=' or alphanumeric.
+    let next_blocks_legacy =
+        idx < bytes.len() && (bytes[idx] == b'=' || bytes[idx].is_ascii_alphanumeric());
+    if !next_blocks_legacy {
+        let ch = match name {
+            "AMP" | "amp" => '&',
+            "LT" | "lt" => '<',
+            "GT" | "gt" => '>',
+            "QUOT" | "quot" => '"',
+            _ => return None,
+        };
+        return Some((ch, idx));
+    }
+    None
+}
+
+fn named_ascii_entity(name: &str) -> Option<char> {
+    Some(match name {
+        "AMP" | "amp" => '&',
+        "LT" | "lt" => '<',
+        "GT" | "gt" => '>',
+        "QUOT" | "quot" => '"',
+        "apos" => '\'',
+        "Tab" => '\t',
+        "NewLine" => '\n',
+        "excl" => '!',
+        "num" => '#',
+        "dollar" => '$',
+        "percnt" => '%',
+        "lpar" => '(',
+        "rpar" => ')',
+        "ast" | "midast" => '*',
+        "plus" => '+',
+        "comma" => ',',
+        "period" => '.',
+        "sol" => '/',
+        "colon" => ':',
+        "semi" => ';',
+        "equals" => '=',
+        "quest" => '?',
+        "commat" => '@',
+        "lbrack" | "lsqb" => '[',
+        "bsol" => '\\',
+        "rbrack" | "rsqb" => ']',
+        "Hat" => '^',
+        "lowbar" | "UnderBar" => '_',
+        "grave" | "DiacriticalGrave" => '`',
+        "lbrace" | "lcub" => '{',
+        "verbar" | "vert" | "VerticalLine" => '|',
+        "rbrace" | "rcub" => '}',
+        _ => return None,
+    })
 }
 
 fn is_valid_uuid_lower(id: &str) -> bool {
@@ -945,4 +1126,40 @@ pub fn handle_delete_signature(host: &mut dyn SpokeHost, payload: &Value) -> Val
         return fail("mail_db", "Could not delete signature.");
     }
     ok(json!(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w2b_template_markup_filter_blocks_unquoted_attr_and_css_entity_bypasses() {
+        for bad in [
+            "<p title=x\"><script>alert(1)</script>x=\">Hello</p>",
+            "<p title=x'><script>alert(1)</script>x='>Hello</p>",
+            "<p title=x<script>>Hello</p>",
+            "<p title=x`>Hello</p>",
+            "<p title=x><script>alert(1)</script></p>",
+            "</p title=\"x>\">",
+            "<p title=/>Hello</p>",
+            "<p/class=\"x\">Hello</p>",
+            "<p style=\"background:url&#40;https://example.com&#41;\">Hello</p>",
+            "<p style=\"background:url&#x28;https://example.com&#x29;\">Hello</p>",
+            "<p style=\"background:url&#x28https://example.com&#x29\">Hello</p>",
+            "<p style=\"background:url&lpar;https://example.com&rpar;\">Hello</p>",
+            "<p style=\"background:&#117;rl&Tab;&#40;https://example.com&#41;\">Hello</p>",
+            "<p style=\"background:image-set&#40;https://example.com&#41;\">Hello</p>",
+            "<p style=\"width:expression&#40;alert(1)&#41;\">Hello</p>",
+            "<p style=\"background:&bsol;75rl(https://example.com)\">Hello</p>",
+            "<p style=\"background:u&sol;&ast;&ast;&sol;rl(https://example.com)\">Hello</p>",
+            "<p style=\"&commat;import 'https://example.com'\">Hello</p>",
+            "<a href=\"&#106;avascript:alert(1)\">X</a>",
+        ] {
+            assert!(!has_clean_template_markup(bad), "expected rejection: {bad}");
+        }
+
+        assert!(has_clean_template_markup(
+            "<p title=plain>Hi<br/></p><p title=\"a > b\" style=\"color: #193C34; font-family: &quot;Segoe UI&quot;, sans-serif;\"><a href=\"https://example.test/?a=1&amp;b=2\">Go</a></p>"
+        ));
+    }
 }

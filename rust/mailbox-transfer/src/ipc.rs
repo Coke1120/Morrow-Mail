@@ -2690,4 +2690,405 @@ mod tests {
                 && r.body["destinationId"] == "graph-arch"
         }));
     }
+
+    fn b64url_test_encode(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        let mut i = 0;
+        while i + 3 <= bytes.len() {
+            let n =
+                ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+            out.push(T[((n >> 18) & 63) as usize] as char);
+            out.push(T[((n >> 12) & 63) as usize] as char);
+            out.push(T[((n >> 6) & 63) as usize] as char);
+            out.push(T[(n & 63) as usize] as char);
+            i += 3;
+        }
+        if i + 1 == bytes.len() {
+            let n = (bytes[i] as u32) << 16;
+            out.push(T[((n >> 18) & 63) as usize] as char);
+            out.push(T[((n >> 12) & 63) as usize] as char);
+        } else if i + 2 == bytes.len() {
+            let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+            out.push(T[((n >> 18) & 63) as usize] as char);
+            out.push(T[((n >> 12) & 63) as usize] as char);
+            out.push(T[((n >> 6) & 63) as usize] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn w2b_gmail_move_without_raw_mime_preserves_verified_copy_when_dest_adds_transport_headers() {
+        let raw_src =
+            b"From: src@gmail.com\r\nSubject: Verify Move\r\nDate: Fri, 12 Dec 2026 10:00:00 +0000\r\n\r\nBody text\r\n";
+        let raw_b64 = b64url_test_encode(raw_src);
+        let mut with_transport =
+            b"Delivered-To: dst@gmail.com\r\nReceived: by mx.google.com with SMTP id abc\r\n"
+                .to_vec();
+        with_transport.extend_from_slice(raw_src);
+        let dst_b64_expected = b64url_test_encode(&with_transport);
+        let src_labels = Arc::new(Mutex::new(vec![
+            "INBOX".to_string(),
+            "Label_Clients".to_string(),
+            "UNREAD".to_string(),
+        ]));
+        let src_labels_srv = src_labels.clone();
+        type ImportedState = Option<(String, Vec<String>)>;
+        let imported: Arc<Mutex<ImportedState>> = Arc::new(Mutex::new(None));
+        let imp_srv = imported.clone();
+        let raw_b64_srv = raw_b64.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Some((method, path, body_bytes)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let body_val: Value = if body_bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body_bytes).unwrap_or(Value::Null)
+                };
+                let reply_json = |code: &str, body: Value| -> Vec<u8> {
+                    let s = body.to_string();
+                    format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        s.len(),
+                        s
+                    )
+                    .into_bytes()
+                };
+                if method == "GET" && path == "/gmail/v1/users/me/messages/gm-src-1?format=raw" {
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-src-1", "raw": raw_b64_srv }),
+                    ));
+                } else if method == "POST" && path.starts_with("/gmail/v1/users/me/messages/import")
+                {
+                    assert_eq!(body_val["raw"].as_str(), Some(raw_b64_srv.as_str()));
+                    let lbls: Vec<String> = body_val["labelIds"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    *imp_srv.lock().unwrap() = Some((dst_b64_expected.clone(), lbls));
+                    let _ = stream.write_all(&reply_json("200 OK", json!({ "id": "gm-dst-1" })));
+                } else if method == "GET"
+                    && path == "/gmail/v1/users/me/messages/gm-dst-1?format=raw"
+                {
+                    let dst_b64 = imp_srv
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|x| x.0.clone())
+                        .unwrap_or_default();
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-dst-1", "raw": dst_b64 }),
+                    ));
+                } else if method == "GET"
+                    && path == "/gmail/v1/users/me/messages/gm-dst-1?format=metadata"
+                {
+                    let lbls = imp_srv
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|x| x.1.clone())
+                        .unwrap_or_default();
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-dst-1", "labelIds": lbls }),
+                    ));
+                } else if method == "POST" && path == "/gmail/v1/users/me/messages/gm-src-1/modify"
+                {
+                    let rem: Vec<String> = body_val["removeLabelIds"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    let mut guard = src_labels_srv.lock().unwrap();
+                    guard.retain(|l| !rem.contains(l));
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-src-1", "labelIds": *guard }),
+                    ));
+                } else if method == "GET"
+                    && path == "/gmail/v1/users/me/messages/gm-src-1?format=metadata"
+                {
+                    let guard = src_labels_srv.lock().unwrap().clone();
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-src-1", "labelIds": guard }),
+                    ));
+                } else {
+                    let _ = stream.write_all(&reply_json(
+                        "404 Not Found",
+                        json!({ "error": "not found", "method": method, "path": path }),
+                    ));
+                }
+            }
+        });
+
+        let _guard = LoopbackGuard::set(json!({ "gmailPort": port, "destGmailPort": port }));
+        let mut host = TestHost::new("gmail-move-no-raw-mime");
+        host.secrets.insert(
+            "g-src".into(),
+            json!({ "accessToken": "tok-s" }).to_string(),
+        );
+        host.secrets.insert(
+            "g-dst".into(),
+            json!({ "accessToken": "tok-d" }).to_string(),
+        );
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN unread INTEGER DEFAULT 0;
+             ALTER TABLE folders ADD COLUMN total INTEGER DEFAULT 0;
+             DROP TABLE messages;
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                 uid_validity INTEGER, rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '',
+                 unread INTEGER DEFAULT 1, starred INTEGER DEFAULT 0, is_draft INTEGER DEFAULT 0,
+                 draft_pending INTEGER DEFAULT 0, date_iso TEXT DEFAULT '2026-01-01T00:00:00.000Z'
+             );
+             INSERT INTO accounts (id, email, profile, auth_kind, mail_transport)
+               VALUES ('g-src', 'src@gmail.com', 'gmail', 'oauth2', 'gmail_api'),
+                      ('g-dst', 'dst@gmail.com', 'gmail', 'oauth2', 'gmail_api');
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total)
+               VALUES ('g-src', 'Clients', 'Clients', '', 'Label_Clients', 1, 1),
+                      ('g-src', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 1),
+                      ('g-dst', 'Archive', 'Archive', '', 'Label_Archive', 0, 0);
+             INSERT INTO gmail_messages (account_id, provider_id, labels_json)
+               VALUES ('g-src', 'gm-src-1', '[\"INBOX\",\"Label_Clients\",\"UNREAD\"]');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, gmail_id, unread, starred)
+               VALUES ('m-clients', 'g-src', 'Clients', 10, 1, '<c1@example.invalid>', 'gm-src-1', 1, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let c_rev = dispatch(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "review", "items": [{ "emailId": "m-clients", "accountId": "g-src" }], "destinationAccountId": "g-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        let c_rev_id = c_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let copy_res = dispatch(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "copy", "reviewId": c_rev_id, "emailId": "m-clients", "accountId": "g-src" }),
+        )
+        .unwrap();
+        assert_eq!(copy_res["value"]["data"]["status"], "copied", "{copy_res}");
+        assert_eq!(copy_res["value"]["data"]["phase"], "verified", "{copy_res}");
+
+        let m_rev = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "review", "items": [{ "emailId": "m-clients", "accountId": "g-src" }], "destinationAccountId": "g-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        let m_rev_id = m_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let move_res = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "move", "reviewId": m_rev_id, "emailId": "m-clients", "accountId": "g-src", "confirmed": true }),
+        )
+        .unwrap();
+        assert_eq!(move_res["value"]["success"], true, "{move_res}");
+        assert_eq!(move_res["value"]["data"]["status"], "moved", "{move_res}");
+
+        let copy_db = Connection::open(host.dir.join("copy-recovery.sqlite")).unwrap();
+        let phase_after: String = copy_db
+            .query_row("SELECT phase FROM mailbox_copies LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(phase_after, "verified");
+    }
+
+    #[test]
+    fn w2b_gmail_move_without_raw_mime_keeps_verified_receipt_on_source_fetch_failure_and_blocks_tamper(
+    ) {
+        let raw_src =
+            b"From: src@gmail.com\r\nSubject: Verify Guard\r\nDate: Fri, 12 Dec 2026 10:00:00 +0000\r\n\r\nOriginal body\r\n";
+        let raw_b64 = b64url_test_encode(raw_src);
+        let mut with_transport = b"Delivered-To: dst@gmail.com\r\n".to_vec();
+        with_transport.extend_from_slice(raw_src);
+        let dst_ok_b64 = b64url_test_encode(&with_transport);
+        let dst_tampered_b64 = b64url_test_encode(
+            b"From: src@gmail.com\r\nSubject: Verify Guard\r\nDate: Fri, 12 Dec 2026 10:00:00 +0000\r\n\r\nTampered body\r\n",
+        );
+
+        let fail_src_fetch = Arc::new(AtomicBool::new(false));
+        let fail_src_srv = fail_src_fetch.clone();
+        let tamper_dst_readback = Arc::new(AtomicBool::new(false));
+        let tamper_dst_srv = tamper_dst_readback.clone();
+        let modify_calls = Arc::new(AtomicUsize::new(0));
+        let modify_srv = modify_calls.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Some((method, path, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let reply_json = |code: &str, body: Value| -> Vec<u8> {
+                    let s = body.to_string();
+                    format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        s.len(),
+                        s
+                    )
+                    .into_bytes()
+                };
+                if method == "GET" && path == "/gmail/v1/users/me/messages/gm-src-1?format=raw" {
+                    if fail_src_srv.load(Ordering::SeqCst) {
+                        let _ = stream.write_all(&reply_json(
+                            "503 Service Unavailable",
+                            json!({ "error": "temporary source outage" }),
+                        ));
+                    } else {
+                        let _ = stream.write_all(&reply_json(
+                            "200 OK",
+                            json!({ "id": "gm-src-1", "raw": raw_b64 }),
+                        ));
+                    }
+                } else if method == "POST" && path.starts_with("/gmail/v1/users/me/messages/import")
+                {
+                    let _ = stream.write_all(&reply_json("200 OK", json!({ "id": "gm-dst-1" })));
+                } else if method == "GET"
+                    && path == "/gmail/v1/users/me/messages/gm-dst-1?format=raw"
+                {
+                    let b64 = if tamper_dst_srv.load(Ordering::SeqCst) {
+                        &dst_tampered_b64
+                    } else {
+                        &dst_ok_b64
+                    };
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-dst-1", "raw": b64 }),
+                    ));
+                } else if method == "GET"
+                    && path == "/gmail/v1/users/me/messages/gm-dst-1?format=metadata"
+                {
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-dst-1", "labelIds": ["Label_Archive", "UNREAD"] }),
+                    ));
+                } else if method == "POST" && path == "/gmail/v1/users/me/messages/gm-src-1/modify"
+                {
+                    modify_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(&reply_json(
+                        "200 OK",
+                        json!({ "id": "gm-src-1", "labelIds": ["INBOX", "UNREAD"] }),
+                    ));
+                } else {
+                    let _ = stream.write_all(&reply_json("404 Not Found", json!({})));
+                }
+            }
+        });
+
+        let _guard = LoopbackGuard::set(json!({ "gmailPort": port, "destGmailPort": port }));
+        let mut host = TestHost::new("gmail-move-guard-no-raw-mime");
+        host.secrets.insert(
+            "g-src".into(),
+            json!({ "accessToken": "tok-s" }).to_string(),
+        );
+        host.secrets.insert(
+            "g-dst".into(),
+            json!({ "accessToken": "tok-d" }).to_string(),
+        );
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "DROP TABLE messages;
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                 uid_validity INTEGER, rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '',
+                 unread INTEGER DEFAULT 1, starred INTEGER DEFAULT 0, is_draft INTEGER DEFAULT 0,
+                 draft_pending INTEGER DEFAULT 0, date_iso TEXT DEFAULT '2026-01-01T00:00:00.000Z'
+             );
+             INSERT INTO accounts (id, email, profile, auth_kind, mail_transport)
+               VALUES ('g-src', 'src@gmail.com', 'gmail', 'oauth2', 'gmail_api'),
+                      ('g-dst', 'dst@gmail.com', 'gmail', 'oauth2', 'gmail_api');
+             INSERT INTO folders (account_id, path, name, well_known, provider_id)
+               VALUES ('g-src', 'Clients', 'Clients', '', 'Label_Clients'),
+                      ('g-dst', 'Archive', 'Archive', '', 'Label_Archive');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, gmail_id, unread, starred)
+               VALUES ('m-clients', 'g-src', 'Clients', 10, 1, '<c1@example.invalid>', 'gm-src-1', 1, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let c_rev = dispatch(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "review", "items": [{ "emailId": "m-clients", "accountId": "g-src" }], "destinationAccountId": "g-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        let c_rev_id = c_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let copy_res = dispatch(
+            &mut host,
+            "mail:crossMailboxCopy",
+            &json!({ "action": "copy", "reviewId": c_rev_id, "emailId": "m-clients", "accountId": "g-src" }),
+        )
+        .unwrap();
+        assert_eq!(copy_res["value"]["data"]["phase"], "verified", "{copy_res}");
+
+        // 1. Transient source fetch failure during Move must NOT overwrite verified copy receipt to unknown.
+        fail_src_fetch.store(true, Ordering::SeqCst);
+        let m_rev = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "review", "items": [{ "emailId": "m-clients", "accountId": "g-src" }], "destinationAccountId": "g-dst", "folderId": "Archive" }),
+        )
+        .unwrap();
+        let m_rev_id = m_rev["value"]["data"]["reviewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let move_err = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "move", "reviewId": m_rev_id, "emailId": "m-clients", "accountId": "g-src", "confirmed": true }),
+        )
+        .unwrap();
+        assert_eq!(move_err["value"]["success"], false);
+        let copy_db = Connection::open(host.dir.join("copy-recovery.sqlite")).unwrap();
+        let phase_mid: String = copy_db
+            .query_row("SELECT phase FROM mailbox_copies LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(phase_mid, "verified");
+
+        // 2. Real destination tamper IS detected once source recovers, transitioning receipt to unknown without unlabeling source.
+        fail_src_fetch.store(false, Ordering::SeqCst);
+        tamper_dst_readback.store(true, Ordering::SeqCst);
+        let move_tamper = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({ "action": "move", "reviewId": m_rev_id, "emailId": "m-clients", "accountId": "g-src", "confirmed": true }),
+        )
+        .unwrap();
+        assert_eq!(move_tamper["value"]["success"], false);
+        assert_eq!(move_tamper["value"]["error"]["code"], "copy_unverified");
+        let phase_tampered: String = copy_db
+            .query_row("SELECT phase FROM mailbox_copies LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(phase_tampered, "unknown");
+        assert_eq!(modify_calls.load(Ordering::SeqCst), 0);
+    }
 }
