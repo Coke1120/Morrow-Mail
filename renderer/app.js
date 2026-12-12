@@ -14003,6 +14003,14 @@ const settledActionGeneration = new Map();
 const pendingFlagBatches = new Set();
 const settledFlagOutcomes = new Map();
 
+function isFlagErrorStatus(status) {
+  return !!status && status !== "completed" && status !== "superseded";
+}
+
+function isFlagFailureStatus(status) {
+  return status === "failed" || status === "not_attempted" || status === "unknown";
+}
+
 function flagOutcomeKey(row) {
   if (!row || !row.id) return "";
   if (row.actionId) return "act:" + String(row.actionId);
@@ -14012,10 +14020,16 @@ function flagOutcomeKey(row) {
 
 function recordSettledFlagOutcome(outcome) {
   if (!outcome || !outcome.id) return;
+  const kind = outcome.kind ? String(outcome.kind) : "";
   if (outcome.actionId) settledFlagOutcomes.set("act:" + String(outcome.actionId), outcome);
   if (typeof outcome.generation === "number") {
-    settledFlagOutcomes.set("gen:" + String(outcome.id) + ":" + outcome.generation, outcome);
-    const latestKey = "latest:" + String(outcome.id);
+    const genKey = kind
+      ? "gen:" + kind + ":" + String(outcome.id) + ":" + outcome.generation
+      : "gen:" + String(outcome.id) + ":" + outcome.generation;
+    settledFlagOutcomes.set(genKey, outcome);
+    const latestKey = kind
+      ? "latest:" + kind + ":" + String(outcome.id)
+      : "latest:" + String(outcome.id);
     const prev = settledFlagOutcomes.get(latestKey);
     if (!prev || typeof prev.generation !== "number" || outcome.generation >= prev.generation) {
       settledFlagOutcomes.set(latestKey, outcome);
@@ -14028,17 +14042,25 @@ function recordSettledFlagOutcome(outcome) {
   }
 }
 
-function findEarlyFlagSettlement(row) {
+function findEarlyFlagSettlement(row, kind) {
   if (!row || !row.id) return null;
+  const expectedKind = kind ? String(kind) : (row.kind ? String(row.kind) : "");
   if (row.actionId) {
     const byAct = settledFlagOutcomes.get("act:" + String(row.actionId));
-    if (byAct) return byAct;
+    if (byAct && (!expectedKind || !byAct.kind || byAct.kind === expectedKind)) return byAct;
   }
   if (typeof row.generation === "number") {
-    const byGen = settledFlagOutcomes.get("gen:" + String(row.id) + ":" + row.generation);
-    if (byGen) return byGen;
-    const latest = settledFlagOutcomes.get("latest:" + String(row.id));
-    if (latest && typeof latest.generation === "number" && latest.generation >= row.generation) {
+    const byGen = (expectedKind && settledFlagOutcomes.get("gen:" + expectedKind + ":" + String(row.id) + ":" + row.generation))
+      || settledFlagOutcomes.get("gen:" + String(row.id) + ":" + row.generation);
+    if (byGen && (!expectedKind || !byGen.kind || byGen.kind === expectedKind)) return byGen;
+    const latest = (expectedKind && settledFlagOutcomes.get("latest:" + expectedKind + ":" + String(row.id)))
+      || settledFlagOutcomes.get("latest:" + String(row.id));
+    if (
+      latest
+      && (!expectedKind || !latest.kind || latest.kind === expectedKind)
+      && typeof latest.generation === "number"
+      && latest.generation >= row.generation
+    ) {
       return latest;
     }
   }
@@ -14072,7 +14094,7 @@ function trackPendingFlagBatch(label, kind, rows, quiet = false) {
   for (const row of rows || []) {
     if (!row || !row.id) continue;
     if (row.phase === "accepted") {
-      const early = findEarlyFlagSettlement(row);
+      const early = findEarlyFlagSettlement(row, kind);
       if (early) {
         batch.settled.push(early);
       } else {
@@ -14088,7 +14110,7 @@ function trackPendingFlagBatch(label, kind, rows, quiet = false) {
     }
   }
   const statusOutcomes = flagBatchOutcomes(batch);
-  const hasBad = statusOutcomes.some((row) => row && row.status && row.status !== "completed");
+  const hasBad = statusOutcomes.some((row) => row && isFlagErrorStatus(row.status));
   const statusText = receiptText(label, { outcomes: statusOutcomes });
   batch.lastStatusText = statusText;
   if (batch.pending.size > 0) pendingFlagBatches.add(batch);
@@ -14164,8 +14186,47 @@ function applyActionSettlement(batch) {
       optimisticRemovals.delete(outcome.id);
     }
     if (outcome.kind === "remove" || outcome.kind === "undo") moved = true;
+    if (outcome.kind === "read" || outcome.kind === "star" || !outcome.kind) {
+      recordSettledFlagOutcome(outcome);
+    }
+    let matchedBatch = null;
+    for (const pendingBatch of pendingFlagBatches) {
+      let matchedKey = "";
+      for (const [key, item] of pendingBatch.pending) {
+        const sameId = item.id === String(outcome.id);
+        const hasBothActionIds = !!(item.actionId && outcome.actionId);
+        const actMatch = hasBothActionIds && item.actionId === String(outcome.actionId);
+        const kindOk = !outcome.kind || outcome.kind === pendingBatch.kind;
+        const genOk = typeof outcome.generation !== "number" || typeof item.generation !== "number" || outcome.generation >= item.generation;
+        const supersededByNewer = sameId && kindOk && typeof outcome.generation === "number" && typeof item.generation === "number" && outcome.generation > item.generation;
+        if ((actMatch && kindOk) || (!hasBothActionIds && sameId && kindOk && genOk) || supersededByNewer) {
+          matchedKey = key;
+          break;
+        }
+      }
+      if (matchedKey) {
+        pendingBatch.pending.delete(matchedKey);
+        pendingBatch.settled.push(outcome);
+        flagBatchOwned.add(outcome);
+        touchedFlagBatches.add(pendingBatch);
+        matchedBatch = pendingBatch;
+      }
+    }
     const memory = actionGeneration.get(outcome.id) || 0;
-    if (typeof outcome.generation === "number" && outcome.generation < memory) continue;
+    if (typeof outcome.generation === "number" && outcome.generation < memory) {
+      if (flagBatchOwned.has(outcome)) {
+        if (isFlagFailureStatus(outcome.status)) {
+          flagReload = true;
+        } else if (
+          (outcome.status === "completed" || outcome.status === "superseded")
+          && (!matchedBatch || matchedBatch.pending.size === 0)
+          && isUnreadOrFlaggedView()
+        ) {
+          flagReload = true;
+        }
+      }
+      continue;
+    }
     if (typeof outcome.generation === "number") {
       actionGeneration.set(outcome.id, outcome.generation);
       if ((settledActionGeneration.get(outcome.id) || 0) <= outcome.generation) {
@@ -14177,32 +14238,11 @@ function applyActionSettlement(batch) {
     } else if (outcome.status !== "superseded") {
       pendingActionGeneration.delete(outcome.id);
     }
-    if (outcome.kind === "read" || outcome.kind === "star" || !outcome.kind) {
-      recordSettledFlagOutcome(outcome);
-    }
-    for (const pendingBatch of pendingFlagBatches) {
-      let matchedKey = "";
-      for (const [key, item] of pendingBatch.pending) {
-        const sameId = item.id === String(outcome.id);
-        const actMatch = item.actionId && outcome.actionId && item.actionId === String(outcome.actionId);
-        const kindOk = !outcome.kind || outcome.kind === pendingBatch.kind;
-        const genOk = typeof outcome.generation !== "number" || typeof item.generation !== "number" || outcome.generation >= item.generation;
-        const supersededByNewer = sameId && kindOk && typeof outcome.generation === "number" && typeof item.generation === "number" && outcome.generation > item.generation;
-        if (actMatch || (sameId && kindOk && genOk) || supersededByNewer) {
-          matchedKey = key;
-          break;
-        }
-      }
-      if (matchedKey) {
-        pendingBatch.pending.delete(matchedKey);
-        pendingBatch.settled.push(outcome);
-        flagBatchOwned.add(outcome);
-        touchedFlagBatches.add(pendingBatch);
-      }
-    }
     const projection = outcome.projection;
-    if (projection && typeof paintAgentReadProjection === "function") paintAgentReadProjection(outcome.id, !!projection.unread);
-    if ((outcome.status === "failed" || outcome.status === "not_attempted" || outcome.status === "unknown") && projection) {
+    if (projection && outcome.status !== "superseded" && typeof paintAgentReadProjection === "function") {
+      paintAgentReadProjection(outcome.id, !!projection.unread);
+    }
+    if (isFlagFailureStatus(outcome.status) && projection) {
       eachStarRow({ id: outcome.id }, (row) => {
         if ("unread" in projection) {
           row.unread = !!projection.unread;
@@ -14218,10 +14258,13 @@ function applyActionSettlement(batch) {
     }
     const isFlagOutcome = outcome.kind === "read" || outcome.kind === "star" || flagBatchOwned.has(outcome);
     if (isFlagOutcome) {
-      if (outcome.status === "failed" || outcome.status === "not_attempted" || outcome.status === "unknown") {
+      if (isFlagFailureStatus(outcome.status)) {
         const inList = (state.emails || []).some((row) => row && row.id === outcome.id);
         if (isUnreadOrFlaggedView() || !inList || !projection) flagReload = true;
-      } else if (outcome.status === "completed" && isUnreadOrFlaggedView()) {
+      } else if (
+        (outcome.status === "completed" || (flagBatchOwned.has(outcome) && outcome.status === "superseded"))
+        && isUnreadOrFlaggedView()
+      ) {
         const ownedBatch = [...touchedFlagBatches].find((pendingBatch) => pendingBatch.settled.includes(outcome));
         if (!ownedBatch || ownedBatch.pending.size === 0) flagReload = true;
       }
@@ -14229,7 +14272,7 @@ function applyActionSettlement(batch) {
   }
   for (const pendingBatch of touchedFlagBatches) {
     const rows = flagBatchOutcomes(pendingBatch);
-    const hasBad = rows.some((row) => row && row.status && row.status !== "completed");
+    const hasBad = rows.some((row) => row && isFlagErrorStatus(row.status));
     const nextText = receiptText(pendingBatch.label, { outcomes: rows });
     const owns = flagBatchOwnsStatus(pendingBatch);
     if (pendingBatch.pending.size === 0) {
@@ -14254,7 +14297,7 @@ function applyActionSettlement(batch) {
     }
   };
   const visibleOutcomes = outcomes.filter((row) => !receiptOwnedReads.has(row) && !flagBatchOwned.has(row));
-  const bad = visibleOutcomes.some((row) => row.status && row.status !== "completed");
+  const bad = visibleOutcomes.some((row) => row && isFlagErrorStatus(row.status));
   const receipt = receiptText("Mailbox", { outcomes: visibleOutcomes });
   if (settleUndoInflight(batch)) {
     if (!undoBusy && !undoPending.size) flushUndoSettleQueue();
@@ -14300,14 +14343,16 @@ async function toggleStar(email, focus = true) {
     paintStars([email], previous, focus);
     throw error;
   }
-  const rejected = data?.outcomes?.find((row) => row.status !== "completed");
-  if (rejected) applyActionSettlement(data);
+  const rejected = data?.outcomes?.find((row) => isFlagErrorStatus(row?.status));
+  const supersededOutcome = !rejected && data?.outcomes?.find((row) => row?.status === "superseded");
+  if (rejected || supersededOutcome) applyActionSettlement(data);
   if (rejected) throw new Error(rejected.error || "The mailbox did not confirm the star change. Refresh before retrying.");
+  if (supersededOutcome) return;
   const pendingRows = Array.isArray(data?.pending) ? data.pending.filter((row) => row && row.id) : [];
   const hasOutcomes = Array.isArray(data?.outcomes) && data.outcomes.length > 0;
   if (pendingRows.length && !hasOutcomes && typeof trackPendingFlagBatch === "function") {
     const tracked = trackPendingFlagBatch(next ? "Star" : "Unstar", "star", pendingRows.map((row) => ({ ...row, status: "completed", phase: "accepted" })), false);
-    const earlyBad = tracked.batch.settled.find((row) => row && row.status && row.status !== "completed");
+    const earlyBad = tracked.batch.settled.find((row) => row && isFlagErrorStatus(row.status));
     if (earlyBad) {
       const starred = earlyBad.projection && "isStarred" in earlyBad.projection ? !!earlyBad.projection.isStarred : previous;
       paintStars([email], starred, focus);
@@ -14317,6 +14362,7 @@ async function toggleStar(email, focus = true) {
       showStatus(tracked.statusText, false);
       return;
     }
+    if (tracked.batch.settled.some((row) => row && row.status === "superseded")) return;
   }
   showStatus(next ? "Starred." : "Removed the star.");
   await settleOpenView();
@@ -14369,25 +14415,30 @@ async function setRead(email, isRead) {
     throw error;
   }
   finally { if (readWrites.get(email.id) === write) readWrites.delete(email.id); }
-  const rejected = data?.outcomes?.find((row) => row.status !== "completed");
-  if (rejected) {
+  const rejected = data?.outcomes?.find((row) => isFlagErrorStatus(row?.status));
+  const supersededOutcome = !rejected && data?.outcomes?.find((row) => row?.status === "superseded");
+  if (rejected || supersededOutcome) {
     if (typeof applyActionSettlement === "function") applyActionSettlement(data);
-    else if (rejected.projection) paint(!!rejected.projection.unread);
+    else if (rejected && rejected.projection) paint(!!rejected.projection.unread);
+  }
+  if (rejected) {
     if (typeof applyUnreadHold === "function" && state.unreadHold === appliedHold) state.unreadHold = priorHold;
     renderList();
     throw new Error(rejected.error || "The mailbox did not confirm the read change. Refresh before retrying.");
   }
+  if (supersededOutcome) return data;
   const pendingRows = Array.isArray(data?.pending) ? data.pending.filter((row) => row && row.id) : [];
   const hasOutcomes = Array.isArray(data?.outcomes) && data.outcomes.length > 0;
   if (pendingRows.length && !hasOutcomes && typeof trackPendingFlagBatch === "function") {
     const tracked = trackPendingFlagBatch(isRead ? "Mark read" : "Mark unread", "read", pendingRows.map((row) => ({ ...row, status: "completed", phase: "accepted" })), true);
-    const earlyBad = tracked.batch.settled.find((row) => row && row.status && row.status !== "completed");
+    const earlyBad = tracked.batch.settled.find((row) => row && isFlagErrorStatus(row.status));
     if (earlyBad) {
       if (typeof applyUnreadHold === "function" && state.unreadHold === appliedHold) state.unreadHold = priorHold;
       paint(earlyBad.projection && "unread" in earlyBad.projection ? !!earlyBad.projection.unread : previous);
       throw new Error(earlyBad.error || "The mailbox did not confirm the read change. Refresh before retrying.");
     }
     if (tracked.pendingCount > 0) return data;
+    if (tracked.batch.settled.some((row) => row && row.status === "superseded")) return data;
   }
   // Re-paint after success so a list reload during the network wait still gets the confirmed unread flag.
   paint(!isRead);
@@ -16645,7 +16696,7 @@ async function runBulk(calls, removalEpoch, strict = false) {
       outcome.error = message;
     }
     outcome.outcomes.push(...rows);
-    const unresolved = rows.find((row) => row.status !== "completed");
+    const unresolved = rows.find((row) => row.status !== "completed" && row.status !== "superseded");
     if (unresolved) {
       stopped = true;
       outcome.error = unresolved.error || outcome.error || "Some changes could not be verified.";
@@ -16788,7 +16839,7 @@ async function bulkSetRead(isRead, messages = selectedMessages()) {
   if (typeof rememberActionGeneration === "function") rememberActionGeneration(outcome.outcomes);
   const tracked = trackPendingFlagBatch(isRead ? "Mark read" : "Mark unread", "read", outcome.outcomes, false);
   const keepOptimistic = new Set([
-    ...tracked.batch.settled.filter((row) => row && row.status === "completed").map((row) => row.id),
+    ...tracked.batch.settled.filter((row) => row && (row.status === "completed" || row.status === "superseded")).map((row) => row.id),
     ...[...tracked.batch.pending.values()].map((row) => row.id),
   ]);
   const completed = new Set(tracked.batch.settled.filter((row) => row && row.status === "completed").map((row) => row.id));
@@ -16815,7 +16866,7 @@ async function bulkStar(isStarred, messages = selectedMessages()) {
   if (typeof rememberActionGeneration === "function") rememberActionGeneration(outcome.outcomes);
   const tracked = trackPendingFlagBatch(isStarred ? "Star" : "Unstar", "star", outcome.outcomes, false);
   const keepOptimistic = new Set([
-    ...tracked.batch.settled.filter((row) => row && row.status === "completed").map((row) => row.id),
+    ...tracked.batch.settled.filter((row) => row && (row.status === "completed" || row.status === "superseded")).map((row) => row.id),
     ...[...tracked.batch.pending.values()].map((row) => row.id),
   ]);
   const completed = new Set(tracked.batch.settled.filter((row) => row && row.status === "completed").map((row) => row.id));

@@ -625,7 +625,10 @@ test('takeEmails only shields still-pending generations and unknown settlements 
   assert.equal(f.run('state.emails[0].unread'), false);
 
   // While action is still pending, an omit-generation or older-generation reload keeps optimistic state.
-  f.run(`takeEmails([{ id: 'm1', accountId: 'acc1', folderId: 'INBOX', unread: true, isStarred: false, subject: 'Alpha' }], 1, '')`);
+  f.run(`state.emails = takeEmails([{ id: 'm1', accountId: 'acc1', folderId: 'INBOX', unread: true, isStarred: false, subject: 'Alpha' }]);`);
+  assert.equal(f.run('state.emails[0].unread'), false);
+  assert.equal(f.run('state.emails[0].actionGeneration'), 1);
+  f.run(`state.emails = takeEmails([{ id: 'm1', accountId: 'acc1', folderId: 'INBOX', unread: true, isStarred: false, subject: 'Alpha', actionGeneration: 0 }]);`);
   assert.equal(f.run('state.emails[0].unread'), false);
 
   // Stale unknown settlement from an older generation is ignored; current generation applies projection and clears pending.
@@ -789,4 +792,282 @@ test('async markRead and toggleStar keep pending rows until settlement, clear bu
   f.run(`applyActionSettlement({ outcomes: [{ id: 'a1', actionId: 'b-5-a1', generation: 5, kind: 'read', status: 'failed', error: 'err', projection: { unread: true, isStarred: false, folderId: 'INBOX' } }], opIds: [] })`);
   assert.deepEqual(f.json('loadCalls'), []);
   assert.equal(f.run('mailListDirty'), true);
+});
+
+test('cross-kind concurrency settles FIFO pendingFlagBatches without leaking or losing reloads', async () => {
+  const f = fixture();
+  f.run(`
+    clearUndo();
+    globalThis.loadCalls = [];
+    state.view = 'mail';
+    state.accountId = 'acc1';
+    state.accounts = [{
+      id: 'acc1',
+      email: 'user@example.com',
+      folders: {
+        primary: [
+          { id: 'INBOX', label: 'Inbox' },
+          { id: 'view:unread', label: 'Unread', view: { unread: true } },
+        ],
+        more: [],
+      },
+    }];
+    state.folderId = 'view:unread';
+    state.emails = [
+      { id: 'm1', accountId: 'acc1', folderId: 'INBOX', unread: true, isStarred: false, subject: 'One' },
+      { id: 'm2', accountId: 'acc1', folderId: 'INBOX', unread: true, isStarred: false, subject: 'Two' },
+    ];
+    state.selectedIds = ['m1', 'm2'];
+    renderList = () => {};
+    renderReader = () => {};
+    refreshMeta = async () => {};
+    loadList = async (reset) => { globalThis.loadCalls.push([state.folderId, !!reset]); };
+    call = async (channel, payload) => {
+      if (channel === 'mail:markReadBatch') {
+        return {
+          pending: payload.items.map((item) => ({
+            id: item.emailId,
+            actionId: 'read-' + item.emailId,
+            generation: 1,
+            kind: 'read',
+            phase: 'accepted',
+          })),
+          outcomes: [],
+        };
+      }
+      if (channel === 'mail:toggleStar') {
+        return {
+          pending: [{ id: payload.emailId, actionId: 'star-' + payload.emailId, generation: 2, kind: 'star', phase: 'accepted' }],
+          outcomes: [],
+        };
+      }
+      return { outcomes: [] };
+    };
+  `);
+
+  // (a1) bulkSetRead([m1, m2]) gen 1 followed by toggleStar(m1) gen 2; gen 1 failure on m1 still clears batch, reports failure, preserves star, and reloads.
+  await f.run(`bulkSetRead(true, state.emails)`);
+  await f.run(`toggleStar(state.emails[0])`);
+  assert.equal(f.run('actionGeneration.get("m1")'), 2);
+  assert.equal(f.run('pendingFlagBatches.size'), 2);
+  assert.deepEqual(f.json('loadCalls'), []);
+
+  f.run(`applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'read-m1', generation: 1, kind: 'read', status: 'failed', error: 'read err', projection: { unread: true, isStarred: false, folderId: 'INBOX' } }], opIds: [] })`);
+  assert.equal(f.run('state.emails[0].isStarred'), true);
+  assert.equal(f.run('statusIsError'), true);
+  assert.match(f.run("document.getElementById('status').textContent"), /1 failed/);
+  assert.match(f.run("document.getElementById('status').textContent"), /1 awaiting confirmation/);
+  assert.deepEqual(f.json('loadCalls'), [['view:unread', false]]);
+
+  f.run(`loadCalls.length = 0;`);
+  f.run(`applyActionSettlement({ outcomes: [{ id: 'm2', actionId: 'read-m2', generation: 1, kind: 'read', status: 'completed', projection: { unread: false, isStarred: false, folderId: 'INBOX' } }], opIds: [] })`);
+  assert.equal(f.run('pendingFlagBatches.size'), 1);
+  assert.doesNotMatch(f.run("document.getElementById('status').textContent"), /awaiting confirmation/);
+  assert.match(f.run("document.getElementById('status').textContent"), /1 completed · 1 failed/);
+
+  f.run(`applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'star-m1', generation: 2, kind: 'star', status: 'completed', projection: { unread: true, isStarred: true, folderId: 'INBOX' } }], opIds: [] })`);
+  assert.equal(f.run('pendingFlagBatches.size'), 0);
+
+  // (a2) bulkSetRead([m1, m2]) gen 1 + remove(m1) gen 2: completing m2 then m1 empties batch at gen < memory and triggers reload in Unread view.
+  f.run(`
+    clearUndo();
+    loadCalls.length = 0;
+    actionGeneration.clear();
+    pendingActionGeneration.clear();
+    settledActionGeneration.clear();
+    settledFlagOutcomes.clear();
+    state.emails = [
+      { id: 'm1', accountId: 'acc1', folderId: 'INBOX', unread: true, isStarred: false, subject: 'One' },
+      { id: 'm2', accountId: 'acc1', folderId: 'INBOX', unread: true, isStarred: false, subject: 'Two' },
+    ];
+  `);
+  await f.run(`bulkSetRead(true, state.emails)`);
+  f.run(`
+    beginRemovalRequest([state.emails[0]], 'archive');
+    rememberActionGeneration([{ id: 'm1', actionId: 'rm-m1', generation: 2, kind: 'remove', phase: 'accepted' }], true);
+    rememberRemovalReceipt({ pending: [{ id: 'm1', actionId: 'rm-m1', generation: 2, kind: 'remove' }] }, undoEpoch);
+  `);
+  assert.equal(f.run('actionGeneration.get("m1")'), 2);
+  f.run(`applyActionSettlement({ outcomes: [{ id: 'm2', actionId: 'read-m2', generation: 1, kind: 'read', status: 'completed', projection: { unread: false, isStarred: false, folderId: 'INBOX' } }], opIds: [] })`);
+  assert.equal(f.run('pendingFlagBatches.size'), 1);
+  assert.deepEqual(f.json('loadCalls'), []);
+  f.run(`applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'read-m1', generation: 1, kind: 'read', status: 'completed', projection: { unread: false, isStarred: false, folderId: 'INBOX' } }], opIds: [] })`);
+  assert.equal(f.run('pendingFlagBatches.size'), 0);
+  assert.doesNotMatch(f.run("document.getElementById('status').textContent"), /awaiting confirmation/);
+  assert.deepEqual(f.json('loadCalls'), [['view:unread', false]]);
+
+  // (a3) In non-filtered INBOX, gen 1 failure with gen < memory still schedules reload to reconcile SQLite.
+  f.run(`
+    loadCalls.length = 0;
+    state.folderId = 'INBOX';
+    actionGeneration.clear();
+    pendingActionGeneration.clear();
+    settledActionGeneration.clear();
+    settledFlagOutcomes.clear();
+    state.emails = [
+      { id: 'm1', accountId: 'acc1', folderId: 'INBOX', unread: true, isStarred: false, subject: 'Inbox One' },
+    ];
+  `);
+  await f.run(`bulkSetRead(true, state.emails)`);
+  await f.run(`toggleStar(state.emails[0])`);
+  f.run(`applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'read-m1', generation: 1, kind: 'read', status: 'unknown', projection: { unread: true, isStarred: false, folderId: 'INBOX' } }], opIds: [] })`);
+  assert.deepEqual(f.json('loadCalls'), [['INBOX', false]]);
+  f.run(`applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'star-m1', generation: 2, kind: 'star', status: 'completed', projection: { unread: true, isStarred: true, folderId: 'INBOX' } }], opIds: [] })`);
+  assert.equal(f.run('pendingFlagBatches.size'), 0);
+});
+
+test('early flag settlement cache isolates read vs star outcomes by kind', async () => {
+  const f = fixture();
+  f.run(`
+    clearUndo();
+    globalThis.loadCalls = [];
+    state.view = 'mail';
+    state.accountId = 'acc1';
+    state.folderId = 'INBOX';
+    state.emails = [{ id: 'm1', accountId: 'acc1', folderId: 'INBOX', unread: true, isStarred: false, subject: 'Early' }];
+    renderList = () => {};
+    renderReader = () => {};
+    refreshMeta = async () => {};
+    loadList = async () => { globalThis.loadCalls.push('reload'); };
+    call = (channel) => new Promise((resolve) => {
+      if (channel === 'mail:markRead') globalThis.resolveRead = resolve;
+      else if (channel === 'mail:toggleStar') globalThis.resolveStar = resolve;
+      else resolve({ outcomes: [] });
+    });
+  `);
+
+  const readPromise = f.run(`setRead(state.emails[0], true)`);
+  // Early star settlement (same-gen 1 and newer gen 2) must NOT match pending read batch.
+  f.run(`applyActionSettlement({ outcomes: [
+    { id: 'm1', actionId: 's-1', generation: 1, kind: 'star', status: 'completed', projection: { unread: false, isStarred: true, folderId: 'INBOX' } },
+    { id: 'm1', actionId: 's-2', generation: 2, kind: 'star', status: 'completed', projection: { unread: false, isStarred: true, folderId: 'INBOX' } },
+  ], opIds: [] })`);
+  f.run(`resolveRead({ pending: [{ id: 'm1', actionId: 'r-1', generation: 1, kind: 'read', phase: 'accepted' }], outcomes: [] })`);
+  await readPromise;
+  assert.equal(f.run('pendingFlagBatches.size'), 1);
+
+  f.run(`applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'r-1', generation: 1, kind: 'read', status: 'failed', error: 'late read fail', projection: { unread: true, isStarred: true, folderId: 'INBOX' } }], opIds: [] })`);
+  assert.equal(f.run('pendingFlagBatches.size'), 0);
+  assert.equal(f.run('statusIsError'), true);
+  assert.deepEqual(f.json('loadCalls'), ['reload']);
+
+  // Same-kind early settlement still hits findEarlyFlagSettlement by kind.
+  f.run(`
+    state.emails[0].unread = true;
+    globalThis.resolveRead = null;
+  `);
+  const earlyReadPromise = f.run(`setRead(state.emails[0], true)`);
+  f.run(`applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'r-4', generation: 4, kind: 'read', status: 'completed', projection: { unread: false, isStarred: true, folderId: 'INBOX' } }], opIds: [] })`);
+  f.run(`resolveRead({ pending: [{ id: 'm1', actionId: 'r-3', generation: 3, kind: 'read', phase: 'accepted' }], outcomes: [] })`);
+  await earlyReadPromise;
+  assert.equal(f.run('pendingFlagBatches.size'), 0);
+});
+
+test('superseded flag settlements clear pending batches without red error state or reverting newer UI state', async () => {
+  const f = fixture();
+  f.run(`
+    clearUndo();
+    state.view = 'mail';
+    state.accountId = 'acc1';
+    state.folderId = 'INBOX';
+    state.emails = [
+      { id: 'm1', accountId: 'acc1', folderId: 'INBOX', unread: true, isStarred: false, subject: 'One' },
+      { id: 'm2', accountId: 'acc1', folderId: 'INBOX', unread: true, isStarred: false, subject: 'Two' },
+    ];
+    renderList = () => {};
+    renderReader = () => {};
+    refreshMeta = async () => {};
+    loadList = async () => {};
+    call = async (channel, payload) => {
+      if (channel === 'mail:markReadBatch') {
+        return {
+          pending: payload.items.map((item) => ({ id: item.emailId, actionId: 'br-' + item.emailId, generation: 1, kind: 'read', phase: 'accepted' })),
+          outcomes: [],
+        };
+      }
+      if (channel === 'mail:toggleStarBatch') {
+        return {
+          pending: payload.items.map((item) => ({ id: item.emailId, actionId: 'bs-' + item.emailId, generation: 2, kind: 'star', phase: 'accepted' })),
+          outcomes: [],
+        };
+      }
+      if (channel === 'mail:markRead') {
+        return { pending: [{ id: payload.emailId, actionId: 'sr-3', generation: 3, kind: 'read', phase: 'accepted' }], outcomes: [] };
+      }
+      if (channel === 'mail:toggleStar') {
+        return { pending: [{ id: payload.emailId, actionId: 'ss-4', generation: 4, kind: 'star', phase: 'accepted' }], outcomes: [] };
+      }
+      return { outcomes: [] };
+    };
+  `);
+
+  // 1. Live pendingFlagBatches settling with status === 'superseded'.
+  await f.run(`bulkSetRead(true, state.emails)`);
+  f.run(`applyActionSettlement({ outcomes: [
+    { id: 'm1', actionId: 'br-m1', generation: 1, kind: 'read', status: 'superseded', projection: { unread: true, isStarred: false, folderId: 'INBOX' } },
+    { id: 'm2', actionId: 'br-m2', generation: 1, kind: 'read', status: 'completed', projection: { unread: false, isStarred: false, folderId: 'INBOX' } },
+  ], opIds: [] })`);
+  assert.equal(f.run('pendingFlagBatches.size'), 0);
+  assert.equal(f.run('statusIsError'), false);
+  assert.doesNotMatch(f.run("document.getElementById('status').textContent"), /awaiting confirmation/);
+
+  // 2. Early superseded for bulkSetRead and bulkStar keeps live optimistic state and sets no error.
+  f.run(`
+    applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'br-m1', generation: 1, kind: 'read', status: 'superseded', projection: { unread: true, isStarred: false, folderId: 'INBOX' } }], opIds: [] });
+    state.emails[0].unread = true;
+    state.emails[1].unread = true;
+    call = async (channel, payload) => {
+      if (channel === 'mail:markReadBatch') {
+        const res = {
+          pending: payload.items.map((item) => ({ id: item.emailId, actionId: 'er-' + item.emailId, generation: 5, kind: 'read', phase: 'accepted' })),
+          outcomes: [],
+        };
+        applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'er-m1', generation: 5, kind: 'read', status: 'superseded', projection: { unread: true, isStarred: false, folderId: 'INBOX' } }], opIds: [] });
+        return res;
+      }
+      if (channel === 'mail:toggleStarBatch') {
+        const res = {
+          pending: payload.items.map((item) => ({ id: item.emailId, actionId: 'es-' + item.emailId, generation: 6, kind: 'star', phase: 'accepted' })),
+          outcomes: [],
+        };
+        applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'es-m1', generation: 6, kind: 'star', status: 'superseded', projection: { unread: false, isStarred: false, folderId: 'INBOX' } }], opIds: [] });
+        return res;
+      }
+      if (channel === 'mail:markRead') {
+        applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'sr-7', generation: 7, kind: 'read', status: 'superseded', projection: { unread: true, isStarred: false, folderId: 'INBOX' } }], opIds: [] });
+        state.emails[0].unread = true;
+        return { pending: [{ id: 'm1', actionId: 'sr-7', generation: 7, kind: 'read', phase: 'accepted' }], outcomes: [] };
+      }
+      if (channel === 'mail:toggleStar') {
+        applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'ss-8', generation: 8, kind: 'star', status: 'superseded', projection: { unread: false, isStarred: false, folderId: 'INBOX' } }], opIds: [] });
+        showStatus('Removed the star.', false);
+        return { pending: [{ id: 'm1', actionId: 'ss-8', generation: 8, kind: 'star', phase: 'accepted' }], outcomes: [] };
+      }
+      return { outcomes: [] };
+    };
+  `);
+
+  await f.run(`bulkSetRead(true, state.emails)`);
+  assert.equal(f.run('statusIsError'), false);
+  // m1 kept optimistic (unread false from bulkSetRead or not rolled back to projection), while m2 pending.
+  assert.equal(f.run('state.emails[0].unread'), false);
+
+  f.run(`pendingFlagBatches.clear(); state.emails[0].isStarred = false;`);
+  await f.run(`bulkStar(true, state.emails)`);
+  assert.equal(f.run('statusIsError'), false);
+  assert.equal(f.run('state.emails[0].isStarred'), true);
+
+  // 3. Single setRead and toggleStar early superseded settlements must not throw, overwrite newer state, or paint error status.
+  f.run(`pendingFlagBatches.clear(); state.emails[0].unread = true;`);
+  await f.run(`setRead(state.emails[0], true)`);
+  assert.equal(f.run('statusIsError'), false);
+  assert.equal(f.run('state.emails[0].unread'), true);
+
+  await f.run(`toggleStar(state.emails[0])`);
+  assert.equal(f.run('statusIsError'), false);
+  assert.equal(f.run("document.getElementById('status').textContent"), 'Removed the star.');
+
+  // 4. Standalone superseded outcome via applyActionSettlement never raises error status.
+  f.run(`applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'r-alone', generation: 9, kind: 'read', status: 'superseded', projection: { unread: true, isStarred: false, folderId: 'INBOX' } }], opIds: [] })`);
+  assert.equal(f.run('statusIsError'), false);
 });
