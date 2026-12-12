@@ -4377,6 +4377,144 @@ fn fetch_gmail_message_detail_with_retry(
 }
 
 #[allow(clippy::too_many_arguments)]
+struct ImapActionCandidate {
+    action_id: String,
+    src_folder: String,
+    src_uid: i64,
+    src_uv: i64,
+}
+
+fn load_unreconciled_imap_candidates(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+) -> Vec<ImapActionCandidate> {
+    if !table_exists(conn, "mail_actions") {
+        return Vec::new();
+    }
+    let cols = table_columns(conn, "mail_actions");
+    if !cols.contains("receipt") {
+        return Vec::new();
+    }
+    let has_source = cols.contains("source_json");
+    let has_reconciled = cols.contains("reconciled_at");
+    let has_msgs = table_exists(conn, "messages");
+    let source_expr = if has_source {
+        "COALESCE(ma.source_json, '{}')"
+    } else {
+        "'{}'"
+    };
+    let rec_filter = if has_reconciled {
+        "AND COALESCE(ma.reconciled_at, 0) = 0"
+    } else {
+        ""
+    };
+    let sql = if has_msgs {
+        format!(
+            "SELECT ma.id, {source_expr}, COALESCE(m.folder_path, ''), COALESCE(m.uid, 0), COALESCE(m.uid_validity, 0)
+             FROM mail_actions ma
+             LEFT JOIN messages m ON m.id = ma.message_id
+             WHERE ma.account_id = ?1 AND ma.phase = 'closed' AND ma.receipt IN ('unknown', 'superseded') {rec_filter}"
+        )
+    } else {
+        format!(
+            "SELECT ma.id, {source_expr}, '', 0, 0
+             FROM mail_actions ma
+             WHERE ma.account_id = ?1 AND ma.phase = 'closed' AND ma.receipt IN ('unknown', 'superseded') {rec_filter}"
+        )
+    };
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([account_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3).unwrap_or(0),
+            r.get::<_, i64>(4).unwrap_or(0),
+        ))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .map(|(action_id, src_raw, msg_fp, msg_uid, msg_uv)| {
+            let src: Value = serde_json::from_str(&src_raw).unwrap_or(Value::Null);
+            let src_folder = src
+                .get("folderPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&msg_fp)
+                .to_owned();
+            let src_uid = src
+                .get("uid")
+                .and_then(Value::as_i64)
+                .filter(|&u| u > 0)
+                .unwrap_or(msg_uid);
+            let src_uv = src
+                .get("uidValidity")
+                .and_then(Value::as_i64)
+                .filter(|&v| v > 0)
+                .unwrap_or(msg_uv);
+            ImapActionCandidate {
+                action_id,
+                src_folder,
+                src_uid,
+                src_uv,
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_unreconciled_gmail_gids(
+    host: &mut dyn SpokeHost,
+    db: &mut rusqlite::Connection,
+    account: &AccountRecord,
+    folder_id: &str,
+    key: &str,
+    blob: &mut StoredGrantBlob,
+    overrides: &TestLoopbackEndpoints,
+    session: &HttpSession,
+    refreshed_401: &mut bool,
+    base: &str,
+    is_loopback: bool,
+    listed_gids: &mut HashSet<String>,
+    deleted_gids: &mut Vec<String>,
+    details: &mut Vec<(String, Value)>,
+) {
+    let probe_gids = crate::storage::load_unreconciled_gmail_probe_gids(db, &account.id, folder_id);
+    for gid in probe_gids {
+        if listed_gids.contains(&gid) || deleted_gids.iter().any(|d| d == &gid) {
+            continue;
+        }
+        match fetch_gmail_message_detail_with_retry(
+            host,
+            db,
+            account,
+            key,
+            blob,
+            overrides,
+            session,
+            refreshed_401,
+            base,
+            &gid,
+            "full",
+            Some(GMAIL_SYNC_DETAIL_FIELDS),
+            MAX_HTTP_BODY_BYTES,
+            is_loopback,
+        ) {
+            Ok(Some(detail)) => {
+                listed_gids.insert(gid.clone());
+                details.push((gid, detail));
+            }
+            Ok(None) => {
+                deleted_gids.push(gid);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 fn persist_gmail_details_batch(
     db: &mut rusqlite::Connection,
     account: &AccountRecord,
@@ -4900,6 +5038,25 @@ fn sync_gmail_folder(
                 }
             }
 
+            if next_page_token.is_empty() {
+                probe_unreconciled_gmail_gids(
+                    host,
+                    db,
+                    account,
+                    folder_id,
+                    &key,
+                    &mut blob,
+                    &overrides,
+                    &session,
+                    &mut refreshed_401,
+                    &base,
+                    is_loopback,
+                    &mut listed_gids,
+                    &mut deleted_gids,
+                    &mut details,
+                );
+            }
+
             persist_gmail_details_batch(
                 db,
                 account,
@@ -5106,6 +5263,25 @@ fn sync_gmail_folder(
 
         let complete_list =
             started_from_empty_token && next_page_token.is_empty() && committed_ok == total_listed;
+
+        if next_page_token.is_empty() && !complete_list {
+            probe_unreconciled_gmail_gids(
+                host,
+                db,
+                account,
+                folder_id,
+                &key,
+                &mut blob,
+                &overrides,
+                &session,
+                &mut refreshed_401,
+                &base,
+                is_loopback,
+                &mut listed_gids,
+                &mut deleted_gids,
+                &mut details,
+            );
+        }
 
         persist_gmail_details_batch(
             db,
@@ -6867,10 +7043,12 @@ fn reconcile_imap_folder_sync_detailed(
         return Err("Invalid IMAP EXISTS count.".to_owned());
     }
     ensure_messages_sync_columns(db);
+    crate::storage::ensure_mail_actions_reconciled_column(db);
     let tx = db
         .transaction()
         .map_err(|_| "Could not start IMAP sync transaction.".to_owned())?;
     let guards = crate::storage::load_pending_action_guards(&tx, account_id, folder_id);
+    let action_candidates = load_unreconciled_imap_candidates(&tx, account_id);
     let folder_is_drafts = table_exists(&tx, "folders")
         && tx
             .query_row(
@@ -7545,6 +7723,31 @@ fn reconcile_imap_folder_sync_detailed(
         }
     }
 
+    if !action_candidates.is_empty() && table_columns(&tx, "mail_actions").contains("reconciled_at")
+    {
+        let reconciled_ts = synced_at_ms.max(1);
+        for cand in action_candidates {
+            if cand.src_folder != folder_id {
+                continue;
+            }
+            let uv_changed = (prev_uv > 0 && eff_uv > 0 && prev_uv != eff_uv)
+                || (cand.src_uv > 0 && eff_uv > 0 && cand.src_uv != eff_uv);
+            let folder_empty = exists_count == 0;
+            let full_list_confirmed = search_all_ok;
+            let warm_uid_confirmed = window_reconciled
+                && cand.src_uid > 0
+                && (flag_updates.iter().any(|&(u, _, _)| u == cand.src_uid)
+                    || deleted_window_uids.contains(&cand.src_uid)
+                    || rows.iter().any(|r| r.uid == cand.src_uid));
+            if uv_changed || folder_empty || full_list_confirmed || warm_uid_confirmed {
+                let _ = tx.execute(
+                    "UPDATE mail_actions SET reconciled_at = ?1 WHERE id = ?2 AND phase = 'closed'",
+                    params![reconciled_ts, cand.action_id],
+                );
+            }
+        }
+    }
+
     tx.commit()
         .map_err(|_| "Could not commit IMAP sync transaction.".to_owned())?;
     Ok(())
@@ -7602,7 +7805,7 @@ fn sync_imap_folder(
     let prev_synced_at = folder_meta.as_ref().and_then(|f| f.synced_at);
     let prev_initial_done = folder_meta.as_ref().is_none_or(|f| f.initial_sync_done);
 
-    let cached_window_uids: Vec<i64> = if table_exists(db, "messages") && prev_cursor > 0 {
+    let mut cached_window_uids: Vec<i64> = if table_exists(db, "messages") && prev_cursor > 0 {
         let mcols = table_columns(db, "messages");
         let not_pending = if mcols.contains("draft_pending") {
             "COALESCE(draft_pending, 0) = 0"
@@ -7630,6 +7833,17 @@ fn sync_imap_folder(
     } else {
         Vec::new()
     };
+    if prev_cursor > 0 {
+        for cand in load_unreconciled_imap_candidates(db, &account.id) {
+            if cand.src_folder == folder_id
+                && cand.src_uid > 0
+                && (cand.src_uv <= 0 || prev_uv <= 0 || cand.src_uv == prev_uv)
+                && !cached_window_uids.contains(&cand.src_uid)
+            {
+                cached_window_uids.push(cand.src_uid);
+            }
+        }
+    }
     let min_cached_uid: i64 = if table_exists(db, "messages") && prev_uv > 0 {
         db.query_row(
             "SELECT MIN(uid) FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND uid > 0 AND uid_validity = ?3",
@@ -20667,6 +20881,419 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(cnt, 2, "lowercase EXISTS/SEARCH must not wipe cached messages");
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2a_verify_reconciled_unknown_remove_and_imap_gmail_migration_unblocked() {
+        use std::io::{BufRead as _, Write as _};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-w2a-mig-reconcile-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"sec"}}"#,
+        )
+        .unwrap();
+
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(
+                "CREATE TABLE mail_actions (
+                    id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    intent_json TEXT NOT NULL,
+                    prior_json TEXT NOT NULL,
+                    prior_row_json TEXT,
+                    source_json TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    receipt TEXT,
+                    error TEXT,
+                    undo_op_id TEXT,
+                    created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE gmail_messages (
+                    account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT
+                 );
+                 INSERT INTO accounts (
+                    id, email, username, profile, imap_host, imap_port, imap_tls,
+                    smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at,
+                    display_name, label, auth_kind, mail_transport, gmail_generation
+                 ) VALUES (
+                    'acct-mig-rec', 'mig@gmail.com', 'mig@gmail.com', 'gmail', '127.0.0.1', 993, 0,
+                    '127.0.0.1', 465, 0, '/', NULL, 1000, 'Mig', NULL, 'oauth2', 'imap', 0
+                 );
+                 ALTER TABLE folders ADD COLUMN uid_cursor INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE folders ADD COLUMN initial_sync_done INTEGER NOT NULL DEFAULT 1;
+                 INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, uid_cursor, synced_at, initial_sync_done)
+                 VALUES ('acct-mig-rec', 'INBOX', 'Inbox', 'inbox', '', 1, 42, 1000, 1);
+                 INSERT INTO messages (
+                    id, account_id, folder_path, uid, uid_validity, thread_id, subject,
+                    from_addr, date_iso, list_sort_ts, unread, starred, is_draft
+                 ) VALUES (
+                    'acct-mig-rec:imap:1:42', 'acct-mig-rec', 'INBOX', 42, 1, 't-42', 'Stay',
+                    's@example.test', '2026-12-10T00:00:00Z', 100, 1, 0, 0
+                 );
+                 INSERT INTO mail_actions (
+                    id, batch_id, message_id, account_id, generation, intent_json, prior_json,
+                    prior_row_json, source_json, phase, receipt, error, undo_op_id, created_at
+                 ) VALUES (
+                    'act-unk-move', 'b1', 'acct-mig-rec:imap:1:42', 'acct-mig-rec', 1,
+                    '{\"kind\":\"remove\",\"permanent\":false,\"destPath\":\"Trash\"}',
+                    '{\"folderPath\":\"INBOX\",\"uid\":42,\"uidValidity\":1}',
+                    NULL,
+                    '{\"folderPath\":\"INBOX\",\"uid\":42,\"uidValidity\":1,\"confirmed\":true}',
+                    'closed', 'unknown', 'Disconnected after UID MOVE', NULL, 1
+                 ), (
+                    'act-sup-undo', 'b2', 'acct-mig-rec:imap:1:42', 'acct-mig-rec', 2,
+                    '{\"kind\":\"undo\",\"restore\":{\"folderPath\":\"INBOX\",\"uid\":42,\"uidValidity\":1}}',
+                    '{\"folderPath\":\"INBOX\",\"uid\":42,\"uidValidity\":1}',
+                    NULL,
+                    '{\"folderPath\":\"INBOX\",\"uid\":42,\"uidValidity\":1,\"confirmed\":true}',
+                    'closed', 'superseded', NULL, NULL, 2
+                 );",
+            )
+            .unwrap();
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_imap = Arc::clone(&stop);
+        let imap_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        imap_listener.set_nonblocking(true).unwrap();
+        let imap_srv = std::thread::spawn(move || {
+            while !stop_imap.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2] ready\r\n");
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let tr = line.trim().to_owned();
+                    let mut parts = tr.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("A001");
+                    let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if upper.starts_with("AUTHENTICATE") || upper.starts_with("LOGIN") {
+                        let _ = s.write_all(format!("{tag} OK auth\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT") {
+                        let _ = s.write_all(
+                            format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID SEARCH") {
+                        let _ = s.write_all(format!("* SEARCH\r\n{tag} OK SEARCH\r\n").as_bytes());
+                    } else if upper.starts_with("UID FETCH 42 (UID FLAGS)") {
+                        let _ = s.write_all(
+                            format!("* 1 FETCH (UID 42 FLAGS ())\r\n{tag} OK UID FETCH\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper.starts_with("LIST") {
+                        let _ = s.write_all(
+                            format!(
+                                "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let stop_http = Arc::clone(&stop);
+        let http_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        http_listener.set_nonblocking(true).unwrap();
+        let http_srv = std::thread::spawn(move || {
+            while !stop_http.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = http_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let (head, _) = read_http_req_raw(&mut tcp);
+                if head.starts_with("POST /token") {
+                    write_http_json_raw(
+                        &mut tcp,
+                        200,
+                        r#"{"access_token":"at-mig","refresh_token":"rt-mig","expires_in":3600,"token_type":"Bearer","scope":"openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic"}"#,
+                    );
+                } else if head.contains("/userinfo") {
+                    write_http_json_raw(&mut tcp, 200, r#"{"email":"mig@gmail.com","name":"Mig"}"#);
+                } else if head.contains("/profile") {
+                    write_http_json_raw(&mut tcp, 200, r#"{"emailAddress":"mig@gmail.com"}"#);
+                } else {
+                    write_http_json_raw(&mut tcp, 200, "{}");
+                }
+            }
+        });
+
+        let cfg = json!({
+            "imapPort": imap_port,
+            "tokenPort": http_port,
+            "apiPort": http_port,
+            "gmailPort": http_port,
+            "authCode": "code-mig",
+            "nowMs": 200_000
+        })
+        .to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "acct-mig-rec".to_owned(),
+            serde_json::to_string(&StoredGrantBlob {
+                provider: "google".to_owned(),
+                purpose: "imap".to_owned(),
+                refresh_token: "rt-old".to_owned(),
+                access_token: "at-old".to_owned(),
+                expires_at: 9_999_999_999,
+                expires_at_ms: 9_999_999_999_000,
+                granted_scopes: "openid email https://mail.google.com/".to_owned(),
+                requested_scopes: "openid email https://mail.google.com/".to_owned(),
+                google_client_id: Some("123.apps.googleusercontent.com".to_owned()),
+            })
+            .unwrap(),
+        );
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        // Before folder reconciliation, unresolved unknown/superseded moves still block migration.
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            assert_eq!(gmail_migration_blockers(&db, "acct-mig-rec"), 2);
+        }
+
+        // Refresh INBOX -> server confirms UID 42 is still in INBOX (warm reconciliation).
+        let sync_res = list_from_network(
+            &mut host,
+            &json!({ "accountId": "acct-mig-rec", "folderId": "INBOX", "limit": 50 }),
+        );
+        assert_eq!(
+            sync_res["value"]["data"]["sync"]["state"], "done",
+            "{sync_res}"
+        );
+
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            assert_eq!(
+                gmail_migration_blockers(&db, "acct-mig-rec"),
+                0,
+                "folder reconciliation confirming UID 42 must clear stale unknown/superseded move blockers"
+            );
+        }
+
+        let mig = migrate_gmail(
+            &mut host,
+            &json!({ "accountId": "acct-mig-rec", "confirmed": true }),
+        );
+        assert_eq!(
+            mig["value"]["success"], true,
+            "migrate_gmail must succeed once stale unknown/superseded moves were reconciled: {mig}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        imap_srv.join().unwrap();
+        http_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2a_gmail_history_sync_probes_unreconciled_unknown_action_and_clears_blocker() {
+        use std::sync::atomic::AtomicUsize;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-w2a-gmail-hist-probe-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"sec"}}"#,
+        )
+        .unwrap();
+
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(
+                "CREATE TABLE gmail_messages (
+                    account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT
+                 );
+                 CREATE TABLE mail_actions (
+                    id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    intent_json TEXT NOT NULL,
+                    prior_json TEXT NOT NULL,
+                    prior_row_json TEXT,
+                    source_json TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    receipt TEXT,
+                    error TEXT,
+                    undo_op_id TEXT,
+                    created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO accounts (
+                    id, email, username, profile, imap_host, imap_port, imap_tls,
+                    smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at,
+                    display_name, label, auth_kind, mail_transport, gmail_generation
+                 ) VALUES (
+                    'g-hist', 'hist@gmail.com', 'hist@gmail.com', 'gmail', 'imap.gmail.com', 993, 1,
+                    'smtp.gmail.com', 465, 1, '/', NULL, 1000, 'Hist', NULL, 'oauth2', 'gmail_api', 1
+                 );
+                 INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, synced_at)
+                 VALUES ('g-hist', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 1000);
+                 INSERT INTO messages (
+                    id, account_id, folder_path, uid, uid_validity, thread_id, subject,
+                    from_addr, date_iso, list_sort_ts, unread, starred, is_draft, gmail_id
+                 ) VALUES (
+                    'g-hist:gm-9', 'g-hist', 'INBOX', 9, 1, 'tg9', 'Moved On Server',
+                    's@example.test', '2026-12-10T00:00:00Z', 100, 1, 0, 0, 'gm-9'
+                 );
+                 INSERT INTO gmail_messages VALUES ('g-hist', 'gm-9', 1, '[\"INBOX\"]');
+                 INSERT INTO mail_actions VALUES (
+                    'act-g-unk', 'b1', 'g-hist:gm-9', 'g-hist', 1,
+                    '{\"kind\":\"remove\",\"destPath\":\"Trash\"}',
+                    '{\"folderPath\":\"INBOX\",\"uid\":9,\"uidValidity\":1}',
+                    NULL,
+                    '{\"folderPath\":\"INBOX\",\"uid\":9,\"uidValidity\":1,\"gmailId\":\"gm-9\",\"confirmed\":true}',
+                    'closed', 'unknown', 'HTTP 500', NULL, 1
+                 );",
+            )
+            .unwrap();
+            save_gmail_folder_sync_state(
+                &db,
+                "g-hist",
+                "INBOX",
+                &crate::storage::GmailFolderSyncState {
+                    history_id: "500".into(),
+                    page_token: String::new(),
+                    initial_sync_done: true,
+                    horizon_days: None,
+                    has_stored_horizon: true,
+                },
+                1000,
+            );
+        }
+
+        let probe_hits = Arc::new(AtomicUsize::new(0));
+        let probe_hits_srv = Arc::clone(&probe_hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let (head, _) = read_http_req_raw(&mut tcp);
+                if head.contains("/history") {
+                    write_http_json_raw(&mut tcp, 200, r#"{"historyId":"501","history":[]}"#);
+                } else if head.contains("/messages/gm-9") {
+                    probe_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    write_http_json_raw(
+                        &mut tcp,
+                        200,
+                        r#"{"id":"gm-9","threadId":"tg9","labelIds":["TRASH"],"internalDate":"1765200000000","payload":{"headers":[{"name":"Subject","value":"Moved On Server"},{"name":"From","value":"s@example.test"},{"name":"Date","value":"Tue, 08 Dec 2026 10:00:00 +0000"}]}}"#,
+                    );
+                } else {
+                    write_http_json_raw(&mut tcp, 200, "{}");
+                }
+            }
+        });
+
+        let cfg = json!({
+            "tokenPort": port,
+            "apiPort": port,
+            "gmailPort": port,
+            "nowMs": 300_000
+        })
+        .to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "g-hist".to_owned(),
+            serde_json::to_string(&StoredGrantBlob {
+                provider: "google".to_owned(),
+                purpose: "imap".to_owned(),
+                refresh_token: "rt-h".to_owned(),
+                access_token: "at-h".to_owned(),
+                expires_at: 9_999_999_999,
+                expires_at_ms: 9_999_999_999_000,
+                granted_scopes: "openid email https://www.googleapis.com/auth/gmail.modify"
+                    .to_owned(),
+                requested_scopes: "openid email https://www.googleapis.com/auth/gmail.modify"
+                    .to_owned(),
+                google_client_id: Some("123.apps.googleusercontent.com".to_owned()),
+            })
+            .unwrap(),
+        );
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            assert_eq!(gmail_migration_blockers(&db, "g-hist"), 1);
+        }
+
+        let res = list_from_network(
+            &mut host,
+            &json!({ "accountId": "g-hist", "folderId": "INBOX", "limit": 50 }),
+        );
+        assert_eq!(res["value"]["data"]["sync"]["state"], "done", "{res}");
+        assert_eq!(probe_hits.load(Ordering::SeqCst), 1);
+
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            assert_eq!(gmail_migration_blockers(&db, "g-hist"), 0);
+            let in_inbox: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE id = 'g-hist:gm-9' AND folder_path = 'INBOX'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                in_inbox, 0,
+                "probed TRASH label must prune stale INBOX copy"
+            );
         }
 
         stop.store(true, Ordering::SeqCst);

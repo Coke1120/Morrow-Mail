@@ -9544,3 +9544,594 @@ fn bu4_updater_drop_cancels_inflight_download_without_blocking() {
     );
     drop(held_sockets);
 }
+
+#[test]
+fn w2a_verify_migrate_gmail_clears_bg_needs_auth_and_wakes_loops() {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let _env_guard = super::handlers::lock_test_env();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    morrow_mail_engine::transport::set_online(true);
+
+    let modify_hits = Arc::new(AtomicUsize::new(0));
+    let modify_hits_srv = Arc::clone(&modify_hits);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut tcp, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            tcp.set_nonblocking(false).unwrap();
+            let mut rdr = std::io::BufReader::new(tcp.try_clone().unwrap());
+            let mut head = String::new();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix("Content-Length:") {
+                    content_len = rest.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            if content_len > 0 {
+                let mut buf = vec![0u8; content_len];
+                let _ = rdr.read_exact(&mut buf);
+            }
+            let first = head.lines().next().unwrap_or("");
+            let body = if first.starts_with("POST /token") {
+                r#"{"access_token":"at-fresh","refresh_token":"rt-fresh","expires_in":3600,"token_type":"Bearer","scope":"openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic"}"#.to_owned()
+            } else if first.contains("/userinfo") {
+                r#"{"email":"reauth@gmail.com","name":"Reauth User"}"#.to_owned()
+            } else if first.contains("/profile") {
+                r#"{"emailAddress":"reauth@gmail.com"}"#.to_owned()
+            } else if first.contains("/modify") {
+                modify_hits_srv.fetch_add(1, Ordering::SeqCst);
+                r#"{"id":"gm-w2a","labelIds":["INBOX"]}"#.to_owned()
+            } else {
+                "{}".to_owned()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes());
+        }
+    });
+
+    struct Guard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>, bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+            std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            morrow_mail_engine::transport::set_online(self.2);
+        }
+    }
+    let _srv_guard = Guard(stop, Some(srv), prev_online);
+
+    std::env::set_var(
+        "MORROW_MAIL_TEST_LOOPBACK_JSON",
+        json!({
+            "tokenPort": port,
+            "apiPort": port,
+            "gmailPort": port,
+            "authCode": "code-w2a-mig",
+            "nowMs": 1_765_300_000_000_i64
+        })
+        .to_string(),
+    );
+
+    let dir = temp_profile();
+    std::fs::write(
+        dir.path().join("google-oauth.json"),
+        r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"sec"}}"#,
+    )
+    .unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
+             INSERT INTO morrow_storage VALUES (1, 'gen-w2a-mig', 1);
+             CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, gmail_id TEXT);
+             CREATE TABLE gmail_messages (account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT);
+             CREATE TABLE mail_actions (
+                id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                account_id TEXT NOT NULL, generation INTEGER NOT NULL,
+                intent_json TEXT NOT NULL, prior_json TEXT NOT NULL, prior_row_json TEXT,
+                source_json TEXT NOT NULL, phase TEXT NOT NULL, receipt TEXT, error TEXT,
+                undo_op_id TEXT, created_at INTEGER NOT NULL
+             );
+             INSERT INTO accounts VALUES (
+                'g-reauth', 'reauth@gmail.com', 'reauth@gmail.com', 'gmail', 'imap.gmail.com', 993, 1,
+                'smtp.gmail.com', 465, 1, '/', 'needs_auth', 1000, 'Reauth', NULL, 'oauth2', 'gmail_api', 1
+             );
+             INSERT INTO folders VALUES ('g-reauth', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 1);
+             INSERT INTO messages VALUES (
+                'g-reauth:gm-w2a', 'g-reauth', 'INBOX', 10, 1, 't1', '<m@x>', NULL, 'Subj', '',
+                's@x', '[]', '[]', '[]', '2026-12-10T00:00:00Z', 'header', 100, 0, 0, 0, 0, 'gm-w2a'
+             );
+             INSERT INTO gmail_messages VALUES ('g-reauth', 'gm-w2a', 1, '[\"INBOX\"]');
+             INSERT INTO mail_actions VALUES (
+                'act-pending-read', 'b1', 'g-reauth:gm-w2a', 'g-reauth', 1,
+                '{\"kind\":\"read\",\"unread\":0}', '{\"unread\":1}', NULL,
+                '{\"folderPath\":\"INBOX\",\"uid\":10,\"uidValidity\":1}',
+                'accepted', NULL, NULL, NULL, 1
+             );",
+        )
+        .unwrap();
+    }
+
+    let effects = TestEffects::default();
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    core.with_state(|state| {
+        state
+            .bg_accounts
+            .entry("g-reauth".to_owned())
+            .or_default()
+            .needs_auth = true;
+    });
+
+    let mig = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:migrateGmail",
+            "payload": { "accountId": "g-reauth", "confirmed": true }
+        }),
+    );
+    assert_eq!(mig["value"]["success"], true, "{mig}");
+    assert!(
+        !core.with_state(|s| s.bg_accounts["g-reauth"].needs_auth),
+        "mail:migrateGmail must clear bg.needs_auth on success"
+    );
+
+    // Waking action settlement must automatically publish the pending action without manual restart.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let phase: String = db
+            .query_row(
+                "SELECT phase FROM mail_actions WHERE id = 'act-pending-read'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if phase == "closed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mail:migrateGmail did not wake background action settlement loop (phase={phase}, modify_hits={})",
+            modify_hits.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(modify_hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn w2a_e2e_permanent_delete_rollback_warm_sync_and_unknown_reconcile_unblock() {
+    use std::io::{BufRead as _, Write as _};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let _env_guard = super::handlers::lock_test_env();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    morrow_mail_engine::transport::set_online(true);
+
+    // Phase 0: IMAP server drops connection on UID EXPUNGE (producing Unknown) for uid 55,
+    // then in Phase 1 returns UID 55 in Trash and UID 42 in INBOX on warm sync,
+    // and drops connection on UID MOVE 42 (producing Unknown) before confirming UID 42 still in INBOX.
+    let drop_next_expunge = Arc::new(AtomicBool::new(true));
+    let drop_next_move = Arc::new(AtomicBool::new(true));
+    let drop_exp_srv = Arc::clone(&drop_next_expunge);
+    let drop_mv_srv = Arc::clone(&drop_next_move);
+    let imap_stop = Arc::new(AtomicBool::new(false));
+    let imap_stop_srv = Arc::clone(&imap_stop);
+    let imap_listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let imap_port = imap_listener.local_addr().unwrap().port();
+    imap_listener.set_nonblocking(true).unwrap();
+
+    let imap_srv = std::thread::spawn(move || {
+        while !imap_stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut s, _)) = imap_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            s.set_nonblocking(false).unwrap();
+            let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS AUTH=XOAUTH2] ready\r\n");
+            let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+            let mut selected = String::new();
+            loop {
+                let mut line = String::new();
+                if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let tr = line.trim().to_owned();
+                let mut parts = tr.splitn(2, ' ');
+                let tag = parts.next().unwrap_or("A001");
+                let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                if upper.starts_with("AUTHENTICATE") || upper.starts_with("LOGIN") {
+                    let _ = s.write_all(format!("{tag} OK auth\r\n").as_bytes());
+                } else if upper.starts_with("SELECT \"TRASH\"") {
+                    selected = "Trash".into();
+                    let _ = s.write_all(
+                        format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                            .as_bytes(),
+                    );
+                } else if upper.starts_with("SELECT \"INBOX\"") {
+                    selected = "INBOX".into();
+                    let _ = s.write_all(
+                        format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                            .as_bytes(),
+                    );
+                } else if upper.starts_with("UID STORE") {
+                    let _ = s.write_all(format!("{tag} OK UID STORE\r\n").as_bytes());
+                } else if upper.starts_with("UID EXPUNGE") {
+                    if drop_exp_srv.swap(false, Ordering::SeqCst) {
+                        drop(s);
+                        break;
+                    }
+                    let _ = s.write_all(format!("{tag} OK EXPUNGE\r\n").as_bytes());
+                } else if upper.starts_with("UID MOVE") {
+                    if drop_mv_srv.swap(false, Ordering::SeqCst) {
+                        drop(s);
+                        break;
+                    }
+                    let _ = s.write_all(format!("{tag} OK [COPYUID 2 42 99] MOVE\r\n").as_bytes());
+                } else if upper.starts_with("UID SEARCH") {
+                    let _ = s.write_all(format!("* SEARCH\r\n{tag} OK SEARCH\r\n").as_bytes());
+                } else if upper.starts_with("UID FETCH") {
+                    if selected == "Trash" {
+                        let _ = s.write_all(
+                            format!("* 1 FETCH (UID 55 FLAGS ())\r\n{tag} OK FETCH\r\n").as_bytes(),
+                        );
+                    } else {
+                        let _ = s.write_all(
+                            format!("* 1 FETCH (UID 42 FLAGS ())\r\n{tag} OK FETCH\r\n").as_bytes(),
+                        );
+                    }
+                } else if upper.starts_with("LIST") {
+                    let _ = s.write_all(
+                        format!(
+                            "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\Trash) \"/\" \"Trash\"\r\n{tag} OK LIST\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                } else if upper == "LOGOUT" {
+                    let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                    break;
+                } else {
+                    let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                }
+            }
+        }
+    });
+
+    let http_stop = Arc::new(AtomicBool::new(false));
+    let http_stop_srv = Arc::clone(&http_stop);
+    let gmail_list_hits = Arc::new(AtomicUsize::new(0));
+    let gmail_list_hits_srv = Arc::clone(&gmail_list_hits);
+    let http_listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    http_listener.set_nonblocking(true).unwrap();
+    let http_srv = std::thread::spawn(move || {
+        use std::io::Read as _;
+        while !http_stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut tcp, _)) = http_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            tcp.set_nonblocking(false).unwrap();
+            let mut rdr = std::io::BufReader::new(tcp.try_clone().unwrap());
+            let mut head = String::new();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix("Content-Length:") {
+                    content_len = rest.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            if content_len > 0 {
+                let mut buf = vec![0u8; content_len];
+                let _ = rdr.read_exact(&mut buf);
+            }
+            let first = head.lines().next().unwrap_or("");
+            let body = if first.starts_with("POST /token") {
+                r#"{"access_token":"at-e2e","refresh_token":"rt-e2e","expires_in":3600,"token_type":"Bearer","scope":"openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic"}"#.to_owned()
+            } else if first.contains("/userinfo") {
+                r#"{"email":"e2e@gmail.com","name":"E2E"}"#.to_owned()
+            } else if first.contains("/profile") {
+                r#"{"emailAddress":"e2e@gmail.com"}"#.to_owned()
+            } else if first.contains("/messages") {
+                gmail_list_hits_srv.fetch_add(1, Ordering::SeqCst);
+                r#"{"messages":[],"resultSizeEstimate":0}"#.to_owned()
+            } else {
+                "{}".to_owned()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes());
+        }
+    });
+
+    struct Guard(
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+        Option<std::thread::JoinHandle<()>>,
+        Option<std::thread::JoinHandle<()>>,
+        bool,
+    );
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            self.1.store(true, Ordering::SeqCst);
+            if let Some(h) = self.2.take() {
+                let _ = h.join();
+            }
+            if let Some(h) = self.3.take() {
+                let _ = h.join();
+            }
+            std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            morrow_mail_engine::transport::set_online(self.4);
+        }
+    }
+    let _srv_guard = Guard(
+        imap_stop,
+        http_stop,
+        Some(imap_srv),
+        Some(http_srv),
+        prev_online,
+    );
+
+    std::env::set_var(
+        "MORROW_MAIL_TEST_LOOPBACK_JSON",
+        json!({
+            "imapPort": imap_port,
+            "tokenPort": http_port,
+            "apiPort": http_port,
+            "gmailPort": http_port,
+            "authCode": "code-e2e",
+            "nowMs": 1_765_400_000_000_i64
+        })
+        .to_string(),
+    );
+
+    let dir = temp_profile();
+    std::fs::write(
+        dir.path().join("google-oauth.json"),
+        r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"sec"}}"#,
+    )
+    .unwrap();
+    let mut effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    effects
+        .write_secret(
+            "im-e2e",
+            &json!({
+                "provider": "google",
+                "purpose": "imap",
+                "accessToken": "at-old",
+                "refreshToken": "rt-old",
+                "grantedScopes": "openid email https://mail.google.com/",
+                "requestedScopes": "openid email https://mail.google.com/",
+                "expiresAtMs": 9_999_999_999_999_i64,
+                "googleClientId": "123.apps.googleusercontent.com"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, auth_kind, mail_transport, gmail_generation)
+             VALUES ('im-e2e', 'e2e@gmail.com', 'e2e@gmail.com', 'gmail', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', NULL, 1000, 'E2E', 'oauth2', 'imap', 0);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, uid_cursor, synced_at, unread, total, initial_sync_done)
+             VALUES ('im-e2e', 'INBOX', 'Inbox', 'inbox', '', 1, 42, 1000, 1, 1, 1),
+                    ('im-e2e', 'Trash', 'Trash', 'deleteditems', '', 1, 55, 1000, 1, 1, 1);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread, starred, is_draft, text_body, body_complete)
+             VALUES ('im-e2e:imap:1:42', 'im-e2e', 'INBOX', 42, 1, 't42', 'Keep Me Move', 'Keep Move', 'a@x', '2026-12-10T00:00:00Z', 100, 1, 0, 0, 'Body 42', 1),
+                    ('im-e2e:imap:Trash:1:55', 'im-e2e', 'Trash', 55, 1, 't55', 'UniquePermDeleteNeedle', 'Keep Trash', 'b@x', '2026-12-10T00:00:00Z', 101, 1, 0, 0, 'Restored body 55', 1);",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    core.with_state(|s| {
+        s.updater.mark_startup_ready();
+    });
+
+    // 1. Permanent delete of Trash uid 55 disconnects on UID EXPUNGE -> Unknown -> row restored + FTS reindexed.
+    let del = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:deleteBatch",
+            "payload": {
+                "folderWellKnownName": "deleteditems",
+                "items": [{ "emailId": "im-e2e:imap:Trash:1:55" }]
+            }
+        }),
+    );
+    assert_eq!(del["value"]["success"], true, "{del}");
+    let del_aid = del["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Move of INBOX uid 42 disconnects on UID MOVE -> Unknown.
+    let mv = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:delete", "payload": { "emailId": "im-e2e:imap:1:42" } }),
+    );
+    assert_eq!(mv["value"]["success"], true, "{mv}");
+    let mv_aid = mv["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let open_cnt: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE id IN (?1, ?2) AND phase != 'closed'",
+                [&del_aid, &mv_aid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if open_cnt == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "actions did not settle");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Both rows must exist locally and FTS must still match the restored Trash row!
+    let search_restored = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchLocal", "payload": { "accountId": "im-e2e", "query": "UniquePermDeleteNeedle" } }),
+    );
+    assert_eq!(
+        search_restored["value"]["data"].as_array().unwrap().len(),
+        1,
+        "restored permanent delete row must be searchable in FTS: {search_restored}"
+    );
+
+    // Before refresh, m42 is blocked by assert_identity_ready and migration is blocked.
+    let read_blocked = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "im-e2e:imap:1:42", "isRead": true } }),
+    );
+    assert_eq!(
+        read_blocked["value"]["data"]["outcomes"][0]["status"],
+        "failed"
+    );
+    let mig_blocked = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:migrateGmail", "payload": { "accountId": "im-e2e", "confirmed": true } }),
+    );
+    assert_eq!(mig_blocked["value"]["success"], false);
+    assert_eq!(mig_blocked["value"]["error"]["code"], "conflict");
+
+    // Warm sync Trash & INBOX -> Trash uid 55 survives & reconciles; INBOX uid 42 reconciles!
+    let sync_trash = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listFromNetwork", "payload": { "accountId": "im-e2e", "folderId": "Trash", "limit": 20 } }),
+    );
+    assert_eq!(
+        sync_trash["value"]["data"]["sync"]["state"], "done",
+        "{sync_trash}"
+    );
+    let sync_inbox = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:listFromNetwork", "payload": { "accountId": "im-e2e", "folderId": "INBOX", "limit": 20 } }),
+    );
+    assert_eq!(
+        sync_inbox["value"]["data"]["sync"]["state"], "done",
+        "{sync_inbox}"
+    );
+
+    // Restored Trash row must still be in Trash after warm sync.
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let trash_exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id = 'im-e2e:imap:Trash:1:55')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(trash_exists, "restored Trash row must survive warm sync");
+    }
+
+    // Subsequent markRead on INBOX message is unblocked after INBOX reconciliation and settles cleanly!
+    let read_ok = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:markRead", "payload": { "emailId": "im-e2e:imap:1:42", "isRead": true } }),
+    );
+    assert_eq!(
+        read_ok["value"]["data"]["pending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "markRead must succeed after folder reconciliation cleared unknown move lock: {read_ok}"
+    );
+    let read_ok_aid = read_ok["value"]["data"]["pending"][0]["actionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let read_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let phase: String = db
+            .query_row(
+                "SELECT phase FROM mail_actions WHERE id = ?1",
+                [&read_ok_aid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if phase == "closed" {
+            break;
+        }
+        assert!(
+            Instant::now() < read_deadline,
+            "follow-up markRead did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Re-mark needs_auth = true to also prove mail:migrateGmail clears it and wakes background sync loop.
+    core.with_state(|s| {
+        s.bg_accounts
+            .entry("im-e2e".to_owned())
+            .or_default()
+            .needs_auth = true;
+    });
+    let mig_ok = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:migrateGmail", "payload": { "accountId": "im-e2e", "confirmed": true } }),
+    );
+    assert_eq!(mig_ok["value"]["success"], true, "{mig_ok}");
+    assert!(
+        !core.with_state(|s| s.bg_accounts["im-e2e"].needs_auth),
+        "mail:migrateGmail must clear bg.needs_auth after IMAP->Gmail API migration"
+    );
+
+    // Wait for woken background_sync_loop to hit Gmail API /messages endpoint automatically.
+    let wake_deadline = Instant::now() + Duration::from_secs(5);
+    while gmail_list_hits.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < wake_deadline,
+            "mail:migrateGmail must wake background_sync_loop"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
