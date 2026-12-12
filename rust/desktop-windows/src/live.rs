@@ -1737,10 +1737,36 @@ mod tests {
         assert_eq!(left.height, 900.0);
         assert_eq!(right.height, 900.0);
     }
+
+    #[test]
+    fn live_profile_new_with_mode_respects_smoke_flag_for_live_sqlite() {
+        let live_dir = temp_profile();
+        let live = LiveProfile::new_with_mode(live_dir.path().to_owned(), false).unwrap();
+        assert!(live.is_sandboxed_effects());
+        assert!(
+            live_dir.path().join(MAIL_DB).is_file(),
+            "--live-profile without --smoke must open live_sqlite == true and initialize mail.sqlite"
+        );
+        let accounts = live.reply_for_key(
+            WindowKey::Main,
+            &json!({ "operation": "invoke", "channel": "mail:listAccounts" }),
+        );
+        assert_eq!(accounts["value"]["success"], true);
+
+        let smoke_dir = temp_profile();
+        let smoke = LiveProfile::new_with_mode(smoke_dir.path().to_owned(), true).unwrap();
+        assert!(smoke.is_sandboxed_effects());
+        assert!(
+            !smoke_dir.path().join(MAIL_DB).exists(),
+            "--live-profile --smoke must keep live_sqlite == false without creating mail.sqlite"
+        );
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_PENDING_INSTALL_COMMIT_FILE: &str = "pending-install-commit.json";
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_PENDING_INSTALL_RECOVERY_FILE: &str = "pending-install-recovery.json";
 #[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_PENDING_INSTALL_MAX_AGE_MS: u64 = 120_000;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1748,6 +1774,11 @@ const WINDOWS_MAX_COMMIT_BYTES: u64 = 16 * 1024;
 #[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_UNINSTALL_REG_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MorrowMail";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_wait_pid_arg(pid: u32) -> String {
+    format!("/WAIT_PID={pid}")
+}
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub trait InstallLocationRegistry {
@@ -1876,27 +1907,51 @@ pub fn clear_pending_install_commit(profile_dir: &Path) {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn take_and_verify_windows_install_commit(
-    profile_dir: &Path,
-    current_exe: &Path,
-    current_app_version: &str,
-    registry: &dyn InstallLocationRegistry,
-) -> Result<Option<VerifiedWindowsInstaller>, String> {
-    let has_portable_env = std::env::var_os("PORTABLE_EXECUTABLE_FILE").is_some();
-    let now_ms = morrow_desktop_runtime::live_core::now_epoch_ms();
-    take_and_verify_windows_install_commit_with_env(
-        profile_dir,
-        current_exe,
-        current_app_version,
-        std::process::id(),
-        now_ms,
-        has_portable_env,
-        registry,
-    )
+fn remove_regular_updates_file_if_present(path: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("Failed inspecting updates file: {err}")),
+    };
+    if !meta.is_file() || has_reparse_or_symlink(&meta) {
+        return Err("Refusing to remove non-regular or reparse-point updates file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 || (meta.mode() & 0o077) != 0 {
+            return Err("Refusing to remove updates file with unsafe permissions".to_owned());
+        }
+    }
+    fs::remove_file(path).map_err(|err| format!("Failed removing updates file: {err}"))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn take_and_verify_windows_install_commit_with_env(
+fn read_verified_commit_json(path: &Path, lmeta: &fs::Metadata) -> Result<Value, String> {
+    use std::io::Read as _;
+
+    if lmeta.len() == 0 || lmeta.len() > WINDOWS_MAX_COMMIT_BYTES {
+        return Err("Pending install commit size out of bounds".to_owned());
+    }
+    let file = open_commit_file_nofollow(path)?;
+    let fmeta = file
+        .metadata()
+        .map_err(|_| "Failed reading commit file metadata".to_owned())?;
+    if !fmeta.is_file() || has_reparse_or_symlink(&fmeta) || fmeta.len() != lmeta.len() {
+        return Err("Pending install commit identity mismatch".to_owned());
+    }
+    let mut bytes = Vec::new();
+    file.take(WINDOWS_MAX_COMMIT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Failed reading pending install commit".to_owned())?;
+    if bytes.len() as u64 > WINDOWS_MAX_COMMIT_BYTES {
+        return Err("Pending install commit exceeds size limit".to_owned());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "Invalid pending install commit JSON".to_owned())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn verify_windows_install_commit_with_env(
     profile_dir: &Path,
     current_exe: &Path,
     current_app_version: &str,
@@ -1905,8 +1960,6 @@ pub fn take_and_verify_windows_install_commit_with_env(
     has_portable_env: bool,
     registry: &dyn InstallLocationRegistry,
 ) -> Result<Option<VerifiedWindowsInstaller>, String> {
-    use std::io::Read as _;
-
     let updates_dir = profile_dir.join("updates");
     let dir_meta = match fs::symlink_metadata(&updates_dir) {
         Ok(meta) => meta,
@@ -1940,148 +1993,275 @@ pub fn take_and_verify_windows_install_commit_with_env(
             return Err("Unsafe pending install commit permissions".to_owned());
         }
     }
-    if lmeta.len() == 0 || lmeta.len() > WINDOWS_MAX_COMMIT_BYTES {
-        let _ = fs::remove_file(&commit_path);
-        return Err("Pending install commit size out of bounds".to_owned());
-    }
 
-    let file = open_commit_file_nofollow(&commit_path)?;
-    let fmeta = file
-        .metadata()
-        .map_err(|_| "Failed reading commit file metadata".to_owned())?;
-    if !fmeta.is_file() || has_reparse_or_symlink(&fmeta) || fmeta.len() != lmeta.len() {
-        return Err("Pending install commit identity mismatch".to_owned());
-    }
-    let mut bytes = Vec::new();
-    let read_res = file
-        .take(WINDOWS_MAX_COMMIT_BYTES + 1)
-        .read_to_end(&mut bytes);
-    let _ = fs::remove_file(&commit_path);
-    read_res.map_err(|_| "Failed reading pending install commit".to_owned())?;
-    if bytes.len() as u64 > WINDOWS_MAX_COMMIT_BYTES {
-        return Err("Pending install commit exceeds size limit".to_owned());
-    }
+    let validate = || -> Result<VerifiedWindowsInstaller, String> {
+        let parsed = read_verified_commit_json(&commit_path, &lmeta)?;
 
-    if has_portable_env {
-        return Err("Portable executable builds do not auto-install updates".to_owned());
-    }
+        if has_portable_env {
+            return Err("Portable executable builds do not auto-install updates".to_owned());
+        }
 
-    let parsed: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "Invalid pending install commit JSON".to_owned())?;
-    if parsed["schemaVersion"].as_u64() != Some(1) {
-        return Err("Unsupported pending install commit schema".to_owned());
-    }
-    if parsed["pid"].as_u64() != Some(u64::from(current_pid)) {
-        return Err("Pending install commit PID mismatch".to_owned());
-    }
-    if !matches!(parsed["platform"].as_str(), Some("win32" | "windows")) {
-        return Err("Pending install commit platform mismatch".to_owned());
-    }
-    let created_at_ms = parsed["createdAtMs"]
-        .as_u64()
-        .ok_or_else(|| "Missing pending install commit timestamp".to_owned())?;
-    if now_ms.saturating_sub(created_at_ms) > WINDOWS_PENDING_INSTALL_MAX_AGE_MS
-        || created_at_ms.saturating_sub(now_ms) > 5_000
-    {
-        return Err("Expired pending install commit".to_owned());
-    }
+        if parsed["schemaVersion"].as_u64() != Some(1) {
+            return Err("Unsupported pending install commit schema".to_owned());
+        }
+        if parsed["pid"].as_u64() != Some(u64::from(current_pid)) {
+            return Err("Pending install commit PID mismatch".to_owned());
+        }
+        if !matches!(parsed["platform"].as_str(), Some("win32" | "windows")) {
+            return Err("Pending install commit platform mismatch".to_owned());
+        }
+        let created_at_ms = parsed["createdAtMs"]
+            .as_u64()
+            .ok_or_else(|| "Missing pending install commit timestamp".to_owned())?;
+        if now_ms.saturating_sub(created_at_ms) > WINDOWS_PENDING_INSTALL_MAX_AGE_MS
+            || created_at_ms.saturating_sub(now_ms) > 5_000
+        {
+            return Err("Expired pending install commit".to_owned());
+        }
 
-    let version = parsed["version"]
-        .as_str()
-        .ok_or_else(|| "Missing pending install commit version".to_owned())?;
-    if morrow_updater_policy::manifest::compare_versions(version, current_app_version)
-        .map_err(|e| e.to_string())?
-        != std::cmp::Ordering::Greater
-    {
-        return Err("Pending install commit is not newer than running version".to_owned());
+        let version = parsed["version"]
+            .as_str()
+            .ok_or_else(|| "Missing pending install commit version".to_owned())?;
+        if morrow_updater_policy::manifest::compare_versions(version, current_app_version)
+            .map_err(|e| e.to_string())?
+            != std::cmp::Ordering::Greater
+        {
+            return Err("Pending install commit is not newer than running version".to_owned());
+        }
+
+        let canon_exe = verify_clean_existing_path(current_exe)?;
+        let exe_dir = canon_exe
+            .parent()
+            .ok_or_else(|| "Running executable has no parent directory".to_owned())?;
+        let canon_exe_dir = verify_clean_existing_path(exe_dir)?;
+        validate_safe_cli_dir_string(&canon_exe_dir)?;
+
+        let uninstall_exe = canon_exe_dir.join("Uninstall.exe");
+        let uninstall_meta = fs::symlink_metadata(&uninstall_exe)
+            .map_err(|_| "Missing Uninstall.exe beside running executable".to_owned())?;
+        if !uninstall_meta.is_file() || has_reparse_or_symlink(&uninstall_meta) {
+            return Err("Invalid Uninstall.exe beside running executable".to_owned());
+        }
+
+        let raw_install_loc = registry
+            .read_uninstall_install_location()?
+            .ok_or_else(|| "Missing HKCU Uninstall InstallLocation".to_owned())?;
+        let trimmed_install_loc = raw_install_loc.trim_end_matches(['\\', '/']);
+        let install_loc_path = Path::new(trimmed_install_loc);
+        validate_safe_cli_dir_string(install_loc_path)?;
+        let canon_reg_dir = verify_clean_existing_path(install_loc_path)?;
+        if canon_reg_dir != canon_exe_dir {
+            return Err("HKCU InstallLocation does not match running directory".to_owned());
+        }
+
+        let target_str = parsed["targetPath"]
+            .as_str()
+            .ok_or_else(|| "Missing targetPath".to_owned())?;
+        let staging_str = parsed["stagingDir"]
+            .as_str()
+            .ok_or_else(|| "Missing stagingDir".to_owned())?;
+        let artifact_str = parsed["artifactPath"]
+            .as_str()
+            .ok_or_else(|| "Missing artifactPath".to_owned())?;
+        let expected_digest = parsed["expectedDigest"]
+            .as_str()
+            .ok_or_else(|| "Missing expectedDigest".to_owned())?;
+        let expected_size = parsed["expectedSize"]
+            .as_u64()
+            .filter(|&sz| (1..=morrow_updater_policy::manifest::ARCHIVE_LIMIT).contains(&sz))
+            .ok_or_else(|| "Invalid expectedSize".to_owned())?;
+
+        let canon_target = verify_clean_existing_path(Path::new(target_str))?;
+        if canon_target != canon_exe && canon_target != canon_exe_dir {
+            return Err("Pending install target does not match running installation".to_owned());
+        }
+
+        let canon_updates_dir = verify_clean_existing_path(&updates_dir)?;
+        let canon_staging = verify_clean_existing_path(Path::new(staging_str))?;
+        let staging_meta = fs::symlink_metadata(&canon_staging)
+            .map_err(|_| "Missing update staging directory".to_owned())?;
+        if !staging_meta.is_dir()
+            || has_reparse_or_symlink(&staging_meta)
+            || !canon_staging.starts_with(&canon_updates_dir)
+            || canon_staging == canon_updates_dir
+        {
+            return Err("Invalid update staging directory".to_owned());
+        }
+
+        let canon_artifact = verify_clean_existing_path(Path::new(artifact_str))?;
+        if canon_artifact.file_name().and_then(|n| n.to_str())
+            != Some(morrow_updater_policy::manifest::WINDOWS_SETUP_NAME)
+            || canon_artifact.parent() != Some(canon_staging.as_path())
+        {
+            return Err("Update installer path outside verified staging directory".to_owned());
+        }
+        let art_meta = fs::symlink_metadata(&canon_artifact)
+            .map_err(|_| "Missing update installer executable".to_owned())?;
+        if !art_meta.is_file() || has_reparse_or_symlink(&art_meta) {
+            return Err("Invalid update installer file type".to_owned());
+        }
+
+        morrow_updater_policy::manifest::verify_sha512_file(
+            &canon_artifact,
+            expected_size,
+            expected_digest,
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(VerifiedWindowsInstaller {
+            version: version.to_owned(),
+            artifact_path: canon_artifact,
+            install_dir: canon_exe_dir,
+            expected_size,
+            expected_digest: expected_digest.to_owned(),
+        })
+    };
+
+    match validate() {
+        Ok(verified) => Ok(Some(verified)),
+        Err(err) => {
+            clear_pending_install_commit(profile_dir);
+            Err(err)
+        }
     }
+}
 
-    let canon_exe = verify_clean_existing_path(current_exe)?;
-    let exe_dir = canon_exe
-        .parent()
-        .ok_or_else(|| "Running executable has no parent directory".to_owned())?;
-    let canon_exe_dir = verify_clean_existing_path(exe_dir)?;
-    validate_safe_cli_dir_string(&canon_exe_dir)?;
-
-    let uninstall_exe = canon_exe_dir.join("Uninstall.exe");
-    let uninstall_meta = fs::symlink_metadata(&uninstall_exe)
-        .map_err(|_| "Missing Uninstall.exe beside running executable".to_owned())?;
-    if !uninstall_meta.is_file() || has_reparse_or_symlink(&uninstall_meta) {
-        return Err("Invalid Uninstall.exe beside running executable".to_owned());
-    }
-
-    let raw_install_loc = registry
-        .read_uninstall_install_location()?
-        .ok_or_else(|| "Missing HKCU Uninstall InstallLocation".to_owned())?;
-    let trimmed_install_loc = raw_install_loc.trim_end_matches(['\\', '/']);
-    let install_loc_path = Path::new(trimmed_install_loc);
-    validate_safe_cli_dir_string(install_loc_path)?;
-    let canon_reg_dir = verify_clean_existing_path(install_loc_path)?;
-    if canon_reg_dir != canon_exe_dir {
-        return Err("HKCU InstallLocation does not match running directory".to_owned());
-    }
-
-    let target_str = parsed["targetPath"]
-        .as_str()
-        .ok_or_else(|| "Missing targetPath".to_owned())?;
-    let staging_str = parsed["stagingDir"]
-        .as_str()
-        .ok_or_else(|| "Missing stagingDir".to_owned())?;
-    let artifact_str = parsed["artifactPath"]
-        .as_str()
-        .ok_or_else(|| "Missing artifactPath".to_owned())?;
-    let expected_digest = parsed["expectedDigest"]
-        .as_str()
-        .ok_or_else(|| "Missing expectedDigest".to_owned())?;
-    let expected_size = parsed["expectedSize"]
-        .as_u64()
-        .filter(|&sz| (1..=morrow_updater_policy::manifest::ARCHIVE_LIMIT).contains(&sz))
-        .ok_or_else(|| "Invalid expectedSize".to_owned())?;
-
-    let canon_target = verify_clean_existing_path(Path::new(target_str))?;
-    if canon_target != canon_exe && canon_target != canon_exe_dir {
-        return Err("Pending install target does not match running installation".to_owned());
-    }
-
-    let canon_updates_dir = verify_clean_existing_path(&updates_dir)?;
-    let canon_staging = verify_clean_existing_path(Path::new(staging_str))?;
-    let staging_meta = fs::symlink_metadata(&canon_staging)
-        .map_err(|_| "Missing update staging directory".to_owned())?;
-    if !staging_meta.is_dir()
-        || has_reparse_or_symlink(&staging_meta)
-        || !canon_staging.starts_with(&canon_updates_dir)
-        || canon_staging == canon_updates_dir
-    {
-        return Err("Invalid update staging directory".to_owned());
-    }
-
-    let canon_artifact = verify_clean_existing_path(Path::new(artifact_str))?;
-    if canon_artifact.file_name().and_then(|n| n.to_str())
-        != Some(morrow_updater_policy::manifest::WINDOWS_SETUP_NAME)
-        || canon_artifact.parent() != Some(canon_staging.as_path())
-    {
-        return Err("Update installer path outside verified staging directory".to_owned());
-    }
-    let art_meta = fs::symlink_metadata(&canon_artifact)
-        .map_err(|_| "Missing update installer executable".to_owned())?;
-    if !art_meta.is_file() || has_reparse_or_symlink(&art_meta) {
-        return Err("Invalid update installer file type".to_owned());
-    }
-
-    morrow_updater_policy::manifest::verify_sha512_file(
-        &canon_artifact,
-        expected_size,
-        expected_digest,
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn dispatch_windows_install_commit<F>(
+    profile_dir: &Path,
+    current_exe: &Path,
+    current_app_version: &str,
+    registry: &dyn InstallLocationRegistry,
+    spawn_installer: F,
+) -> Result<Option<VerifiedWindowsInstaller>, String>
+where
+    F: FnOnce(&VerifiedWindowsInstaller) -> io::Result<()>,
+{
+    let has_portable_env = std::env::var_os("PORTABLE_EXECUTABLE_FILE").is_some();
+    let now_ms = morrow_desktop_runtime::live_core::now_epoch_ms();
+    dispatch_windows_install_commit_with_env(
+        profile_dir,
+        current_exe,
+        current_app_version,
+        std::process::id(),
+        now_ms,
+        has_portable_env,
+        registry,
+        spawn_installer,
     )
-    .map_err(|e| e.to_string())?;
+}
 
-    Ok(Some(VerifiedWindowsInstaller {
-        version: version.to_owned(),
-        artifact_path: canon_artifact,
-        install_dir: canon_exe_dir,
-        expected_size,
-        expected_digest: expected_digest.to_owned(),
-    }))
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_windows_install_commit_with_env<F>(
+    profile_dir: &Path,
+    current_exe: &Path,
+    current_app_version: &str,
+    current_pid: u32,
+    now_ms: u64,
+    has_portable_env: bool,
+    registry: &dyn InstallLocationRegistry,
+    spawn_installer: F,
+) -> Result<Option<VerifiedWindowsInstaller>, String>
+where
+    F: FnOnce(&VerifiedWindowsInstaller) -> io::Result<()>,
+{
+    let Some(verified) = verify_windows_install_commit_with_env(
+        profile_dir,
+        current_exe,
+        current_app_version,
+        current_pid,
+        now_ms,
+        has_portable_env,
+        registry,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    if let Err(err) = spawn_installer(&verified) {
+        return Err(format!(
+            "Failed spawning Windows update installer (pending commit preserved): {err}"
+        ));
+    }
+
+    let updates_dir = profile_dir.join("updates");
+    let commit_path = updates_dir.join(WINDOWS_PENDING_INSTALL_COMMIT_FILE);
+    let recovery_path = updates_dir.join(WINDOWS_PENDING_INSTALL_RECOVERY_FILE);
+    remove_regular_updates_file_if_present(&recovery_path)?;
+    fs::rename(&commit_path, &recovery_path).map_err(|err| {
+        format!("Installer spawned, but failed recording install recovery marker: {err}")
+    })?;
+    Ok(Some(verified))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn reconcile_windows_install_recovery(
+    profile_dir: &Path,
+    current_app_version: &str,
+) -> Result<Option<String>, String> {
+    let updates_dir = profile_dir.join("updates");
+    let dir_meta = match fs::symlink_metadata(&updates_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("Failed inspecting updates directory: {err}")),
+    };
+    if !dir_meta.is_dir() || has_reparse_or_symlink(&dir_meta) {
+        return Err("Unsafe updates directory".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (dir_meta.mode() & 0o077) != 0 {
+            return Err("Unsafe updates directory permissions".to_owned());
+        }
+    }
+
+    let recovery_path = updates_dir.join(WINDOWS_PENDING_INSTALL_RECOVERY_FILE);
+    let lmeta = match fs::symlink_metadata(&recovery_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("Failed inspecting install recovery file: {err}")),
+    };
+    if !lmeta.is_file() || has_reparse_or_symlink(&lmeta) {
+        return Err("Unsafe install recovery file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if lmeta.nlink() != 1 || (lmeta.mode() & 0o077) != 0 {
+            return Err("Unsafe install recovery file permissions".to_owned());
+        }
+    }
+
+    let parsed = match read_verified_commit_json(&recovery_path, &lmeta) {
+        Ok(val) => val,
+        Err(err) => {
+            let _ = remove_regular_updates_file_if_present(&recovery_path);
+            return Err(err);
+        }
+    };
+    let Some(target_version) = parsed["version"].as_str() else {
+        let _ = remove_regular_updates_file_if_present(&recovery_path);
+        return Err("Missing version in Windows install recovery file".to_owned());
+    };
+    let cmp = match morrow_updater_policy::manifest::compare_versions(
+        current_app_version,
+        target_version,
+    ) {
+        Ok(cmp) => cmp,
+        Err(err) => {
+            let _ = remove_regular_updates_file_if_present(&recovery_path);
+            return Err(err.to_string());
+        }
+    };
+    if cmp != std::cmp::Ordering::Less {
+        remove_regular_updates_file_if_present(&recovery_path)?;
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "Previous Windows update to v{target_version} did not complete (running v{current_app_version})."
+    )))
 }
 
 #[cfg(test)]
@@ -2158,7 +2338,10 @@ mod updater_commit_tests {
         set_private_mode(&commit_path, 0o600);
 
         let reg = StubRegistry(Ok(Some(install_dir.to_string_lossy().into_owned())));
-        let verified = take_and_verify_windows_install_commit_with_env(
+        let recovery_path = updates_dir.join(WINDOWS_PENDING_INSTALL_RECOVERY_FILE);
+
+        // 1. Verify alone does NOT delete commit_path before installer spawn.
+        let pre_verified = verify_windows_install_commit_with_env(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2169,15 +2352,14 @@ mod updater_commit_tests {
         )
         .unwrap()
         .expect("verified installer");
-        assert_eq!(verified.version, "2.3.0");
-        assert_eq!(verified.expected_size, installer_bytes.len() as u64);
+        assert_eq!(pre_verified.version, "2.3.0");
         assert!(
-            !commit_path.exists(),
-            "commit file must be single-shot consumed"
+            commit_path.exists(),
+            "commit file must remain until installer spawn succeeds"
         );
 
-        // Second call sees no pending commit.
-        assert!(take_and_verify_windows_install_commit_with_env(
+        // 2. Spawn failure preserves commit_path for retry without irreversible deletion.
+        let spawn_fail = dispatch_windows_install_commit_with_env(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2185,6 +2367,68 @@ mod updater_commit_tests {
             1_796_880_010_000,
             false,
             &reg,
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "spawn blocked")),
+        );
+        assert!(spawn_fail.is_err());
+        assert!(
+            commit_path.exists(),
+            "failed spawn must not delete pending-install-commit.json"
+        );
+        assert!(!recovery_path.exists());
+
+        // 3. Successful spawn consumes commit_path into recovery marker & prevents replay.
+        let mut spawned_args: Option<(PathBuf, String)> = None;
+        let verified = dispatch_windows_install_commit_with_env(
+            &profile_dir,
+            &exe_path,
+            "2.2.0",
+            4242,
+            1_796_880_010_000,
+            false,
+            &reg,
+            |v| {
+                spawned_args = Some((v.install_dir.clone(), windows_wait_pid_arg(4242)));
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("verified installer");
+        assert_eq!(verified.version, "2.3.0");
+        assert_eq!(verified.expected_size, installer_bytes.len() as u64);
+        assert_eq!(
+            spawned_args,
+            Some((verified.install_dir.clone(), "/WAIT_PID=4242".to_owned()))
+        );
+        assert!(
+            !commit_path.exists(),
+            "commit file must be single-shot consumed after spawn"
+        );
+        assert!(
+            recovery_path.exists(),
+            "recovery marker must be kept until new version boots"
+        );
+
+        // Recovery reconciliation warns while still running old version and clears on new version.
+        assert!(reconcile_windows_install_recovery(&profile_dir, "2.2.0")
+            .unwrap()
+            .is_some());
+        assert!(recovery_path.exists());
+        assert_eq!(
+            reconcile_windows_install_recovery(&profile_dir, "2.3.0").unwrap(),
+            None
+        );
+        assert!(!recovery_path.exists());
+
+        // Second dispatch call sees no pending commit.
+        assert!(dispatch_windows_install_commit_with_env(
+            &profile_dir,
+            &exe_path,
+            "2.2.0",
+            4242,
+            1_796_880_010_000,
+            false,
+            &reg,
+            |_| Ok(()),
         )
         .unwrap()
         .is_none());
@@ -2193,7 +2437,7 @@ mod updater_commit_tests {
         fs::write(&commit_path, commit_payload.to_string()).unwrap();
         set_private_mode(&commit_path, 0o600);
         let wrong_reg = StubRegistry(Ok(Some(root.path().to_string_lossy().into_owned())));
-        assert!(take_and_verify_windows_install_commit_with_env(
+        assert!(dispatch_windows_install_commit_with_env(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2201,6 +2445,7 @@ mod updater_commit_tests {
             1_796_880_010_000,
             false,
             &wrong_reg,
+            |_| Ok(()),
         )
         .is_err());
         assert!(!commit_path.exists());
@@ -2208,7 +2453,7 @@ mod updater_commit_tests {
         // Portable env variable rejects & consumes commit file.
         fs::write(&commit_path, commit_payload.to_string()).unwrap();
         set_private_mode(&commit_path, 0o600);
-        assert!(take_and_verify_windows_install_commit_with_env(
+        assert!(dispatch_windows_install_commit_with_env(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2216,6 +2461,7 @@ mod updater_commit_tests {
             1_796_880_010_000,
             true,
             &reg,
+            |_| Ok(()),
         )
         .is_err());
         assert!(!commit_path.exists());
@@ -2224,7 +2470,7 @@ mod updater_commit_tests {
         fs::write(&installer_path, b"corrupted-nsis-bytes-same-len-ish!").unwrap();
         fs::write(&commit_path, commit_payload.to_string()).unwrap();
         set_private_mode(&commit_path, 0o600);
-        assert!(take_and_verify_windows_install_commit_with_env(
+        assert!(dispatch_windows_install_commit_with_env(
             &profile_dir,
             &exe_path,
             "2.2.0",
@@ -2232,6 +2478,7 @@ mod updater_commit_tests {
             1_796_880_010_000,
             false,
             &reg,
+            |_| Ok(()),
         )
         .is_err());
         assert!(!commit_path.exists());

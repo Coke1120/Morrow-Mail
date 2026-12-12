@@ -171,8 +171,12 @@ fn write_handoff_file(profile_dir: &Path, port: u16, token: &str) -> io::Result<
     let tmp = profile_dir.join(format!("{HANDOFF_FILE}.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let payload = SecretBuf(
-        serde_json::to_vec(&json!({ "port": port, "token": token }))
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
+        serde_json::to_vec(&json!({
+            "port": port,
+            "token": token,
+            "pid": std::process::id(),
+        }))
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
     );
     let fd = open(
         &tmp,
@@ -194,7 +198,7 @@ fn write_handoff_file(profile_dir: &Path, port: u16, token: &str) -> io::Result<
     Ok(dest)
 }
 
-fn read_handoff_file(profile_dir: &Path) -> io::Result<(u16, SecretBuf)> {
+fn read_handoff_record(profile_dir: &Path) -> io::Result<(u16, SecretBuf, Option<u32>)> {
     validate_dir(profile_dir)?;
     let path = profile_dir.join(HANDOFF_FILE);
     let meta = fs::symlink_metadata(&path)?;
@@ -241,7 +245,114 @@ fn read_handoff_file(profile_dir: &Path) -> io::Result<(u16, SecretBuf)> {
         .as_str()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid handoff token"))?;
-    Ok((port, SecretBuf(token.as_bytes().to_vec())))
+    let pid = parsed["pid"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&p| p > 1);
+    Ok((port, SecretBuf(token.as_bytes().to_vec()), pid))
+}
+
+fn read_handoff_file(profile_dir: &Path) -> io::Result<(u16, SecretBuf)> {
+    let (port, token, _) = read_handoff_record(profile_dir)?;
+    Ok((port, token))
+}
+
+pub fn read_handoff_pid(profile_dir: &Path) -> io::Result<Option<u32>> {
+    match read_handoff_record(profile_dir) {
+        Ok((_, _, pid)) => Ok(pid),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn open_existing_lock_for_probe(lock_path: &Path) -> io::Result<Option<File>> {
+    let lmeta = match fs::symlink_metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if lmeta.file_type().is_symlink()
+        || !lmeta.file_type().is_file()
+        || lmeta.nlink() != 1
+        || (lmeta.mode() & 0o077) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Instance lock file must be a private single-link regular file",
+        ));
+    }
+    let fd = open(
+        lock_path,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = File::from(fd);
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file()
+        || fmeta.nlink() != 1
+        || (fmeta.mode() & 0o077) != 0
+        || fmeta.dev() != lmeta.dev()
+        || fmeta.ino() != lmeta.ino()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Instance lock file identity mismatch",
+        ));
+    }
+    Ok(Some(file))
+}
+
+pub fn is_instance_lock_free(profile_dir: &Path) -> io::Result<bool> {
+    validate_dir(profile_dir)?;
+    let lock_path = profile_dir.join(LOCK_FILE);
+    let Some(file) = open_existing_lock_for_probe(&lock_path)? else {
+        return Ok(true);
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            drop(file);
+            Ok(true)
+        }
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+pub fn wait_for_instance_lock_released(profile_dir: &Path, timeout: Duration) -> io::Result<bool> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if is_instance_lock_free(profile_dir)? {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= deadline {
+            return is_instance_lock_free(profile_dir);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub fn remove_stale_handoff_if_lock_free(profile_dir: &Path) -> io::Result<bool> {
+    if !is_instance_lock_free(profile_dir)? {
+        return Ok(false);
+    }
+    let handoff_path = profile_dir.join(HANDOFF_FILE);
+    let meta = match fs::symlink_metadata(&handoff_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.nlink() != 1
+        || (meta.mode() & 0o077) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unsafe stale handoff file metadata or permissions",
+        ));
+    }
+    fs::remove_file(&handoff_path)?;
+    Ok(true)
 }
 
 fn parse_handoff_request(line: &str, expected_token: &[u8]) -> Option<Vec<String>> {
@@ -455,5 +566,43 @@ mod tests {
         assert!(constant_time_eq(a.as_bytes(), a.as_bytes()));
         assert!(!constant_time_eq(a.as_bytes(), b.as_bytes()));
         assert!(!constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn instance_lock_probe_and_stale_handoff_cleanup_respect_active_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(is_instance_lock_free(dir.path()).unwrap());
+        assert!(!dir.path().join(LOCK_FILE).exists());
+
+        let guard = match acquire_or_handoff(dir.path(), &[], |_| {}).unwrap() {
+            AcquireOutcome::Primary(guard) => guard,
+            AcquireOutcome::SecondaryForwarded => panic!("Expected primary outcome"),
+        };
+
+        assert_eq!(read_handoff_pid(dir.path()).unwrap(), Some(std::process::id()));
+        assert!(!is_instance_lock_free(dir.path()).unwrap());
+        assert!(!wait_for_instance_lock_released(dir.path(), Duration::from_millis(120)).unwrap());
+        assert!(!remove_stale_handoff_if_lock_free(dir.path()).unwrap());
+        assert!(dir.path().join(HANDOFF_FILE).exists());
+
+        // Simulate abrupt death leaving morrow-instance.handoff behind while releasing lock.
+        let mut guard = guard;
+        let lock_file = guard.lock_file.take();
+        let handoff_path = guard.handoff_path.clone();
+        guard.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, guard.port)),
+            Duration::from_millis(200),
+        );
+        if let Some(handle) = guard.listener_thread.take() {
+            let _ = handle.join();
+        }
+        std::mem::forget(guard);
+        drop(lock_file);
+
+        assert!(handoff_path.exists());
+        assert!(wait_for_instance_lock_released(dir.path(), Duration::from_millis(250)).unwrap());
+        assert!(remove_stale_handoff_if_lock_free(dir.path()).unwrap());
+        assert!(!handoff_path.exists());
     }
 }
