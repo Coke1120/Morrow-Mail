@@ -4673,6 +4673,7 @@ fn persist_gmail_details_batch(
             attachments_json: Some(&row.attachments_json),
             body_complete: false,
             gmail_id: Some(&row.gid),
+            list_unsubscribe_json: Some(&row.list_unsubscribe_json),
         })
         .collect();
 
@@ -4689,28 +4690,6 @@ fn persist_gmail_details_batch(
         &batch,
     )
     .map_err(|_| SyncError::sync("Could not persist synced messages."))?;
-    if !rows.is_empty() && table_exists(db, "messages") {
-        let mcols = table_columns(db, "messages");
-        if mcols.contains("list_unsubscribe_json") {
-            let pending_guard = if mcols.contains("draft_pending") {
-                " AND COALESCE(draft_pending, 0) = 0"
-            } else {
-                ""
-            };
-            let update_sql = format!(
-                "UPDATE messages SET list_unsubscribe_json = ?1 WHERE id = ?2 AND account_id = ?3{pending_guard}"
-            );
-            if let Ok(tx) = db.transaction() {
-                if let Ok(mut stmt) = tx.prepare(&update_sql) {
-                    for row in &rows {
-                        let _ =
-                            stmt.execute(params![row.list_unsubscribe_json, row.id, account.id]);
-                    }
-                }
-                let _ = tx.commit();
-            }
-        }
-    }
     Ok(())
 }
 
@@ -6542,6 +6521,66 @@ struct ExtractedMimeParts {
     unclosed_multipart: bool,
 }
 
+struct MimeDelimiter {
+    start: usize,
+    is_closing: bool,
+    body_start: usize,
+}
+
+/// Finds RFC 2046 §5.1.1 MIME multipart delimiter lines (`--boundary` at line start
+/// followed by optional LWSP and CRLF/LF, or `--` + optional LWSP + CRLF/LF/EOF).
+fn find_imap_mime_delimiters(raw_body: &[u8], boundary: &str) -> Vec<MimeDelimiter> {
+    if boundary.is_empty() {
+        return Vec::new();
+    }
+    let marker = format!("--{boundary}");
+    let marker_bytes = marker.as_bytes();
+    let mut delims = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = find_bytes(&raw_body[search_from..], marker_bytes) {
+        let abs = search_from + rel;
+        if abs != 0 && raw_body[abs - 1] != b'\n' {
+            search_from = abs + 1;
+            continue;
+        }
+        let after_marker = abs + marker_bytes.len();
+        let (is_closing, tail_start) = if raw_body.get(after_marker..after_marker + 2) == Some(b"--")
+        {
+            (true, after_marker + 2)
+        } else {
+            (false, after_marker)
+        };
+        let mut lwsp_end = tail_start;
+        while let Some(&b) = raw_body.get(lwsp_end) {
+            if b == b' ' || b == b'\t' {
+                lwsp_end += 1;
+            } else {
+                break;
+            }
+        }
+        let body_start = if raw_body[lwsp_end..].starts_with(b"\r\n") {
+            lwsp_end + 2
+        } else if raw_body[lwsp_end..].starts_with(b"\n") {
+            lwsp_end + 1
+        } else if is_closing && lwsp_end == raw_body.len() {
+            lwsp_end
+        } else {
+            search_from = abs + 1;
+            continue;
+        };
+        delims.push(MimeDelimiter {
+            start: abs,
+            is_closing,
+            body_start,
+        });
+        if is_closing {
+            break;
+        }
+        search_from = body_start;
+    }
+    delims
+}
+
 fn extract_imap_mime_recursive(
     headers: &[(String, String)],
     raw_body: &[u8],
@@ -6568,33 +6607,19 @@ fn extract_imap_mime_recursive(
 
     if mime_base.starts_with("multipart/") {
         if let Some(boundary) = extract_header_param(ct, "boundary") {
-            let marker = format!("--{boundary}");
-            let marker_bytes = marker.as_bytes();
-            let mut search_from = 0usize;
-            let mut starts = Vec::new();
-            while let Some(rel) = find_bytes(&raw_body[search_from..], marker_bytes) {
-                let abs = search_from + rel;
-                starts.push(abs);
-                search_from = abs + marker_bytes.len();
-            }
-            if starts.is_empty() {
+            let delims = find_imap_mime_delimiters(raw_body, &boundary);
+            if delims.is_empty() {
                 out.unclosed_multipart = true;
                 return;
             }
             let mut saw_closing = false;
-            for (i, &start_pos) in starts.iter().enumerate() {
-                let after_marker = start_pos + marker_bytes.len();
-                if raw_body.get(after_marker..after_marker + 2) == Some(b"--") {
+            for (i, delim) in delims.iter().enumerate() {
+                if delim.is_closing {
                     saw_closing = true;
                     break;
                 }
-                let part_end = starts.get(i + 1).copied().unwrap_or(raw_body.len());
-                let mut slice = &raw_body[after_marker..part_end];
-                if let Some(stripped) = slice.strip_prefix(b"\r\n") {
-                    slice = stripped;
-                } else if let Some(stripped) = slice.strip_prefix(b"\n") {
-                    slice = stripped;
-                }
+                let part_end = delims.get(i + 1).map_or(raw_body.len(), |next| next.start);
+                let mut slice = &raw_body[delim.body_start..part_end];
                 if let Some(stripped) = slice.strip_suffix(b"\r\n") {
                     slice = stripped;
                 } else if let Some(stripped) = slice.strip_suffix(b"\n") {
@@ -16978,6 +17003,7 @@ mod tests {
                 attachments_json: None,
                 body_complete: true,
                 gmail_id: Some("gm1"),
+                list_unsubscribe_json: None,
             },
             SyncedMessage {
                 id: "g-1:gm2",
@@ -17006,6 +17032,7 @@ mod tests {
                 attachments_json: None,
                 body_complete: true,
                 gmail_id: Some("gm2"),
+                list_unsubscribe_json: None,
             },
         ];
         reconcile_gmail_folder_sync(
@@ -21299,5 +21326,265 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w3_p2_verify_gmail_non_inbox_list_unsubscribe_row_id() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT,
+                imap_host TEXT, imap_port INTEGER, imap_tls INTEGER,
+                smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER,
+                delimiter TEXT, auth_error TEXT, created_at INTEGER,
+                display_name TEXT, label TEXT, auth_kind TEXT,
+                mail_transport TEXT, gmail_generation INTEGER
+             );
+             CREATE TABLE folders (
+                account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+                well_known TEXT, provider_id TEXT, unread INTEGER DEFAULT 0,
+                total INTEGER DEFAULT 0, synced_at INTEGER,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+                subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+                to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                bcc_json TEXT NOT NULL DEFAULT '[]', recipient_headers_json TEXT,
+                date_iso TEXT NOT NULL DEFAULT '', list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0, attachments_json TEXT NOT NULL DEFAULT '[]',
+                html_body TEXT, text_body TEXT, body_complete INTEGER NOT NULL DEFAULT 0,
+                has_body INTEGER NOT NULL DEFAULT 0, gmail_id TEXT, list_unsubscribe_json TEXT
+             );
+             INSERT INTO accounts (id, email, username, profile, auth_kind, mail_transport, created_at, gmail_generation)
+             VALUES ('g-unsub', 'u@gmail.com', 'u@gmail.com', 'gmail', 'oauth2', 'gmail_api', 1000, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id)
+             VALUES ('g-unsub', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+                    ('g-unsub', 'Archive', 'Archive', 'archive', 'ARCHIVE');",
+        )
+        .unwrap();
+
+        let account = crate::storage::account_by_id(&db, "g-unsub").unwrap();
+        let overrides = TestLoopbackEndpoints::default();
+
+        let inbox_detail = json!({
+            "id": "gm-shared",
+            "threadId": "tg-shared",
+            "labelIds": ["INBOX"],
+            "internalDate": "1765200001000",
+            "snippet": "inbox copy",
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    { "name": "Subject", "value": "Newsletter" },
+                    { "name": "From", "value": "News <news@example.com>" },
+                    { "name": "List-Unsubscribe", "value": "<https://inbox.example.com/unsub>" },
+                    { "name": "List-Unsubscribe-Post", "value": "List-Unsubscribe=One-Click" }
+                ]
+            }
+        });
+        let inbox_listed: HashSet<String> = ["gm-shared".to_owned()].into_iter().collect();
+        persist_gmail_details_batch(
+            &mut db,
+            &account,
+            "INBOX",
+            "INBOX",
+            false,
+            true,
+            &inbox_listed,
+            Vec::new(),
+            vec![("gm-shared".to_owned(), inbox_detail)],
+            &overrides,
+        )
+        .unwrap();
+
+        let archive_shared_detail = json!({
+            "id": "gm-shared",
+            "threadId": "tg-shared",
+            "labelIds": ["ARCHIVE"],
+            "internalDate": "1765200001000",
+            "snippet": "archive copy",
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    { "name": "Subject", "value": "Newsletter" },
+                    { "name": "From", "value": "News <news@example.com>" },
+                    { "name": "List-Unsubscribe", "value": "<https://archive.example.com/shared>" }
+                ]
+            }
+        });
+        let archive_only_detail = json!({
+            "id": "gm-arch-only",
+            "threadId": "tg-arch",
+            "labelIds": ["ARCHIVE"],
+            "internalDate": "1765200002000",
+            "snippet": "archive only",
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    { "name": "Subject", "value": "Archive Only" },
+                    { "name": "From", "value": "List <list@example.com>" },
+                    { "name": "List-Unsubscribe", "value": "<https://archive.example.com/only>" }
+                ]
+            }
+        });
+        let archive_listed: HashSet<String> = ["gm-shared".to_owned(), "gm-arch-only".to_owned()]
+            .into_iter()
+            .collect();
+        persist_gmail_details_batch(
+            &mut db,
+            &account,
+            "Archive",
+            "ARCHIVE",
+            false,
+            true,
+            &archive_listed,
+            Vec::new(),
+            vec![
+                ("gm-shared".to_owned(), archive_shared_detail),
+                ("gm-arch-only".to_owned(), archive_only_detail),
+            ],
+            &overrides,
+        )
+        .unwrap();
+
+        let inbox_lu: Option<String> = db
+            .query_row(
+                "SELECT list_unsubscribe_json FROM messages WHERE id = 'g-unsub:gm-shared'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let archive_shared_lu: Option<String> = db
+            .query_row(
+                "SELECT list_unsubscribe_json FROM messages WHERE id = 'g-unsub:Archive:gm-shared'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let archive_only_lu: Option<String> = db
+            .query_row(
+                "SELECT list_unsubscribe_json FROM messages WHERE id = 'g-unsub:Archive:gm-arch-only'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        assert!(
+            archive_only_lu
+                .as_deref()
+                .is_some_and(|s| s.contains("https://archive.example.com/only")),
+            "non-INBOX row must receive list_unsubscribe_json, got {archive_only_lu:?}"
+        );
+        assert!(
+            archive_shared_lu
+                .as_deref()
+                .is_some_and(|s| s.contains("https://archive.example.com/shared")),
+            "non-INBOX shared row must receive list_unsubscribe_json, got {archive_shared_lu:?}"
+        );
+        assert!(
+            inbox_lu
+                .as_deref()
+                .is_some_and(|s| s.contains("https://inbox.example.com/unsub")),
+            "INBOX row must not be overwritten by Archive sync, got {inbox_lu:?}"
+        );
+    }
+
+    #[test]
+    fn w3_p2_verify_imap_mime_boundary_line_start_and_tail() {
+        let raw_mime = concat!(
+            "preamble --bnd\r\n",
+            "--bnd \t\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "Intro with inline --bnd mid-line\r\n",
+            "  --bnd\r\n",
+            "--bnd--foo on line start\r\n",
+            "--bnd_extra also not a boundary\r\n",
+            "Final line\r\n",
+            "--bnd\t \r\n",
+            "Content-Type: multipart/alternative; boundary=\"bnd_alt\"\r\n",
+            "\r\n",
+            "--bnd_alt\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>Nested HTML</p>\r\n",
+            "--bnd_alt--\r\n",
+            "--bnd\n",
+            "Content-Type: application/pdf; name=\"doc.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"doc.pdf\"\r\n",
+            "\r\n",
+            "PDFDATA\r\n",
+            "--bnd--  \r\n",
+            "epilogue\r\n"
+        );
+        let hdrs = vec![(
+            "content-type".to_owned(),
+            "multipart/mixed; boundary=\"bnd\"".to_owned(),
+        )];
+        let parsed =
+            extract_imap_mime_parts_with_cid(&hdrs, raw_mime.as_bytes(), 1024 * 1024, false);
+        assert!(
+            !parsed.unclosed_multipart,
+            "valid closing boundary with LWSP+CRLF must close"
+        );
+        assert!(
+            parsed.text_body.contains("inline --bnd mid-line")
+                && parsed.text_body.contains("  --bnd")
+                && parsed.text_body.contains("--bnd--foo on line start")
+                && parsed.text_body.contains("--bnd_extra also not a boundary")
+                && parsed.text_body.contains("Final line"),
+            "text_body truncated or mis-split: {:?}",
+            parsed.text_body
+        );
+        assert_eq!(parsed.html_body.as_deref(), Some("<p>Nested HTML</p>"));
+        assert_eq!(
+            parsed.attachments.len(),
+            1,
+            "attachment dropped: {:?}",
+            parsed.attachments
+        );
+        assert_eq!(parsed.attachments[0]["filename"], "doc.pdf");
+
+        // Closing delimiter at EOF without trailing newline and with LWSP must also close cleanly.
+        let eof_close_mime = concat!(
+            "--bnd\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "EOF body\r\n",
+            "--bnd-- \t"
+        );
+        let parsed_eof =
+            extract_imap_mime_parts_with_cid(&hdrs, eof_close_mime.as_bytes(), 1024 * 1024, false);
+        assert!(
+            !parsed_eof.unclosed_multipart,
+            "closing boundary at EOF with LWSP must close"
+        );
+        assert_eq!(parsed_eof.text_body.trim(), "EOF body");
+
+        // Only a bogus --bnd--foo line and no valid closing delimiter leaves unclosed_multipart=true.
+        let bogus_close_mime = concat!(
+            "--bnd\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "--bnd--foo\r\n",
+            "after bogus\r\n"
+        );
+        let parsed_unclosed = extract_imap_mime_parts_with_cid(
+            &hdrs,
+            bogus_close_mime.as_bytes(),
+            1024 * 1024,
+            false,
+        );
+        assert!(
+            parsed_unclosed.unclosed_multipart,
+            "bogus closing suffix must not mark closed"
+        );
+        assert!(parsed_unclosed.text_body.contains("after bogus"));
     }
 }
