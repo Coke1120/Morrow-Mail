@@ -135,6 +135,30 @@ Function .onInit
   !insertmacro CheckWebView2Runtime
 FunctionEnd
 
+!macro WaitForUnlockedFile FILE_PATH
+  \${If} \${FileExists} "\${FILE_PATH}"
+    System::Call 'kernel32::GetFileAttributesW(w "\${FILE_PATH}") i.r2'
+    IntOp $2 $2 & 0x410
+    \${If} $2 != 0
+      !insertmacro Fail "Refusing to overwrite reparse point or directory: \${FILE_PATH}"
+    \${EndIf}
+    StrCpy $R3 0
+    \${Do}
+      System::Call 'kernel32::CreateFileW(w "\${FILE_PATH}", i 0x40000000, i 0, p 0, i 3, i 0x00200080, p 0) p.r0'
+      \${If} $0 != -1
+      \${AndIf} $0 != 0
+        System::Call 'kernel32::CloseHandle(p r0)'
+        \${ExitDo}
+      \${EndIf}
+      IntOp $R3 $R3 + 1
+      \${If} $R3 >= 60
+        !insertmacro Fail "Close \${PRODUCT} and retry installation."
+      \${EndIf}
+      Sleep 250
+    \${Loop}
+  \${EndIf}
+!macroend
+
 Section "Install"
   System::Call 'kernel32::CreateDirectoryW(w "$INSTDIR", p 0) i.r0'
   \${If} $0 == 0
@@ -148,19 +172,34 @@ Section "Install"
       !insertmacro Fail "Refusing to upgrade over a reparse point or non-directory: $INSTDIR"
     \${EndIf}
   \${EndIf}
+
+  \${GetParameters} $R0
+  ClearErrors
+  \${GetOptions} $R0 "/WAIT_PID=" $R2
+  \${IfNot} \${Errors}
+    IntOp $R2 $R2 + 0
+    \${If} $R2 > 1
+      System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i $R2) p.r0'
+      \${If} $0 != 0
+        System::Call 'kernel32::WaitForSingleObject(p r0, i 30000) i.r1'
+        System::Call 'kernel32::CloseHandle(p r0)'
+        \${If} $1 != 0
+          !insertmacro Fail "Close \${PRODUCT} and retry installation."
+        \${EndIf}
+      \${EndIf}
+    \${EndIf}
+  \${EndIf}
+  ClearErrors
+
+  !insertmacro WaitForUnlockedFile "$INSTDIR\\\${LAUNCHER}"
+  !insertmacro WaitForUnlockedFile "$INSTDIR\\\${UNINSTALLER}"
+  !insertmacro WaitForUnlockedFile "$INSTDIR\\morrow-template-list.exe"
+  !insertmacro WaitForUnlockedFile "$INSTDIR\\morrow-local-folder-list.exe"
+  !insertmacro WaitForUnlockedFile "$INSTDIR\\morrow-mcp-native.exe"
+  !insertmacro WaitForUnlockedFile "$INSTDIR\\\${UPGRADE_WRITER}"
+
   SetOutPath "$INSTDIR"
   ClearErrors
-  WriteUninstaller "$INSTDIR\\\${UNINSTALLER}"
-  WriteRegStr HKCU "\${UNINSTALL_KEY}" "DisplayName" "\${PRODUCT}"
-  WriteRegStr HKCU "\${UNINSTALL_KEY}" "DisplayVersion" "${version}"
-  WriteRegStr HKCU "\${UNINSTALL_KEY}" "Publisher" "Leo Ho"
-  WriteRegStr HKCU "\${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "\${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\\\${LAUNCHER}"
-  WriteRegStr HKCU "\${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\\\${UNINSTALLER}"'
-  \${If} \${Errors}
-    !insertmacro Fail "Could not register \${PRODUCT} installation under $INSTDIR."
-  \${EndIf}
-
   File "\${STAGE_DIR}\\morrow-template-list.exe"
   File "\${STAGE_DIR}\\morrow-local-folder-list.exe"
   File "\${STAGE_DIR}\\morrow-mcp-native.exe"
@@ -175,6 +214,19 @@ Section "Install"
   \${If} \${Errors}
     !insertmacro Fail "Could not extract all \${PRODUCT} application files."
   \${EndIf}
+
+  ClearErrors
+  WriteUninstaller "$INSTDIR\\\${UNINSTALLER}"
+  WriteRegStr HKCU "\${UNINSTALL_KEY}" "DisplayName" "\${PRODUCT}"
+  WriteRegStr HKCU "\${UNINSTALL_KEY}" "DisplayVersion" "${version}"
+  WriteRegStr HKCU "\${UNINSTALL_KEY}" "Publisher" "Leo Ho"
+  WriteRegStr HKCU "\${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "\${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\\\${LAUNCHER}"
+  WriteRegStr HKCU "\${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\\\${UNINSTALLER}"'
+  \${If} \${Errors}
+    !insertmacro Fail "Could not register \${PRODUCT} installation under $INSTDIR."
+  \${EndIf}
+
   \${GetParameters} $R0
   ClearErrors
   \${GetOptions} $R0 "/LAUNCH" $R1
@@ -515,6 +567,7 @@ async function packNativeWindows(options = {}) {
       const setupExe = path.join(scratch, SETUP_NAME);
       const portableExe = path.join(scratch, PORTABLE_NAME);
       const productionNsi = generateProductionNsis({ stageDir, outputFile: setupExe, iconPath, version, copyright });
+      assertProductionNsisLockContract(productionNsi);
       const portableNsi = generatePortableNsis({ stageDir, outputFile: portableExe, iconPath, version, copyright });
       return { dryRun: true, version, productionNsi, portableNsi };
     } finally {
@@ -550,7 +603,9 @@ async function packNativeWindows(options = {}) {
     const portablePath = path.join(outDir, PORTABLE_NAME);
     const prodNsiPath = path.join(scratch, "production.nsi");
     const portNsiPath = path.join(scratch, "portable.nsi");
-    fs.writeFileSync(prodNsiPath, generateProductionNsis({ stageDir, outputFile: setupPath, iconPath, version, copyright }), "utf8");
+    const productionNsi = generateProductionNsis({ stageDir, outputFile: setupPath, iconPath, version, copyright });
+    assertProductionNsisLockContract(productionNsi);
+    fs.writeFileSync(prodNsiPath, productionNsi, "utf8");
     fs.writeFileSync(portNsiPath, generatePortableNsis({ stageDir, outputFile: portablePath, iconPath, version, copyright }), "utf8");
 
     execFileSync(makensis, [prodNsiPath], { cwd: ROOT, stdio: "inherit" });
@@ -632,6 +687,30 @@ if (require.main === module) {
     });
 }
 
+function assertProductionNsisLockContract(script) {
+  const assert = require("node:assert/strict");
+  assert.ok(script.includes("!macro WaitForUnlockedFile FILE_PATH"), "production.nsi missing WaitForUnlockedFile macro");
+  assert.ok(script.includes('${GetOptions} $R0 "/WAIT_PID=" $R2'), "production.nsi missing /WAIT_PID= parsing");
+  assert.ok(script.includes("kernel32::OpenProcess(i 0x00100000, i 0, i $R2)"), "production.nsi missing OpenProcess wait");
+  assert.ok(script.includes("kernel32::WaitForSingleObject(p r0, i 30000)"), "production.nsi missing WaitForSingleObject");
+  assert.ok(
+    script.includes("kernel32::CreateFileW(w \"${FILE_PATH}\", i 0x40000000, i 0, p 0, i 3, i 0x00200080, p 0)"),
+    "production.nsi missing exclusive CreateFileW lock probe",
+  );
+  const installSection = script.slice(script.indexOf('Section "Install"'), script.indexOf("Function un.onInit"));
+  const waitPidIdx = installSection.indexOf("/WAIT_PID=");
+  const waitLauncherIdx = installSection.indexOf('!insertmacro WaitForUnlockedFile "$INSTDIR\\${LAUNCHER}"');
+  const waitUninstIdx = installSection.indexOf('!insertmacro WaitForUnlockedFile "$INSTDIR\\${UNINSTALLER}"');
+  const appExtractIdx = installSection.indexOf('File /r "${STAGE_DIR}\\app"');
+  const launcherExtractIdx = installSection.indexOf('File "${STAGE_DIR}\\${LAUNCHER}"');
+  const writeUninstIdx = installSection.indexOf('WriteUninstaller "$INSTDIR\\${UNINSTALLER}"');
+  const writeVerIdx = installSection.indexOf('WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion"');
+  assert.ok(waitPidIdx >= 0 && waitLauncherIdx > waitPidIdx && waitUninstIdx > waitPidIdx, "WaitForUnlockedFile must run after /WAIT_PID wait");
+  assert.ok(waitLauncherIdx < appExtractIdx && waitUninstIdx < appExtractIdx, "Lock checks must run before extracting app/");
+  assert.ok(launcherExtractIdx > appExtractIdx && writeUninstIdx > launcherExtractIdx && writeVerIdx > launcherExtractIdx,
+    "Uninstall.exe and DisplayVersion must be written only after extracting Morrow Mail.exe");
+}
+
 module.exports = {
   INSTALLED_LAUNCHER,
   PORTABLE_NAME,
@@ -641,6 +720,7 @@ module.exports = {
   WEBVIEW2_CLIENT_GUID,
   WINDOWS_CRATES,
   WIN_TARGET,
+  assertProductionNsisLockContract,
   bakeWindowsCandidateExecutable,
   generatePortableNsis,
   generateProductionNsis,
