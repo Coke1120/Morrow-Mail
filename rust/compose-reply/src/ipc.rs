@@ -445,6 +445,29 @@ mod tests {
         .unwrap();
         assert_eq!(xss["value"]["error"]["code"], "template_markup");
 
+        for bypass in [
+            "<p title=x\"><script>alert(1)</script>x=\">Hello</p>",
+            "<p style=\"background:url&#40;https://example.com&#41;\">Hello</p>",
+            "<p style=\"background:url&#x28;https://example.com&#x29;\">Hello</p>",
+            "<p style=\"background:url&lpar;https://example.com&rpar;\">Hello</p>",
+        ] {
+            let blocked = dispatch(
+                &mut host,
+                "mail:saveTemplate",
+                &json!({
+                    "accountId": "acct-1",
+                    "name": "BadBypass",
+                    "subject": "Subj",
+                    "htmlBody": bypass
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                blocked["value"]["error"]["code"], "template_markup",
+                "{bypass}"
+            );
+        }
+
         let tpl = dispatch(
             &mut host,
             "mail:saveTemplate",

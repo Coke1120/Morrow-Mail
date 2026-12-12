@@ -5276,47 +5276,15 @@ pub fn handle_cross_mailbox_copy_with_transport(
             let raw_bytes = if let Some(bytes) = msg.raw_bytes.clone().filter(|b| !b.is_empty()) {
                 bytes
             } else {
-                let src_acc = src_acc.as_ref().unwrap();
-                if src_acc.mail_transport == "gmail_api" {
-                    if src_gmail_id.is_empty() {
-                        return Err(OpError::new(
-                            "copy_rejected",
-                            "Gmail message identifier is missing; sync the folder first.",
-                        ));
-                    }
-                    let src_secret = read_provider_secret(read_secret, &src_acc.id, "google")?;
-                    check_google_secret_binding(profile_dir, &src_secret)?;
-                    let src_base = resolve_transfer_gmail_base(&src_secret, false, &overrides)?;
-                    let res = http_json(
-                        "GET",
-                        &format!(
-                            "{src_base}/messages/{}?format=raw",
-                            percent_encode_segment(&src_gmail_id)
-                        ),
-                        src_secret.access_token.as_deref().unwrap_or(""),
-                        None,
-                    );
-                    if !res.status.is_some_and(|s| (200..300).contains(&s)) {
-                        return Err(OpError::new(
-                            "copy_rejected",
-                            "Could not download the original message from Gmail.",
-                        ));
-                    }
-                    let raw_b64 = res
-                        .body
-                        .as_ref()
-                        .and_then(|b| b.get("raw").and_then(Value::as_str))
-                        .ok_or_else(|| {
-                            OpError::new("copy_rejected", "Gmail did not return raw MIME bytes.")
-                        })?;
-                    base64_url_decode(raw_b64)?
-                } else {
-                    let mut client = ImapClient::connect_and_auth(src_acc, false, transport)?;
-                    client.select_folder(&msg.folder_path, msg.uid_validity, false)?;
-                    let res = client.fetch_raw(msg.uid, MAX_COPY_SINGLE_BYTES);
-                    client.logout();
-                    res?.0
-                }
+                fetch_source_raw_bytes(
+                    profile_dir,
+                    src_acc.as_ref().unwrap(),
+                    &msg,
+                    &src_gmail_id,
+                    &overrides,
+                    read_secret,
+                    transport,
+                )?
             };
             if raw_bytes.len() > MAX_COPY_SINGLE_BYTES {
                 return Err(OpError::new(
@@ -5392,6 +5360,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
                         msg.starred,
                         read_secret,
                         transport,
+                        None,
                         true,
                     );
                 }
@@ -5762,6 +5731,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
                 msg.starred,
                 read_secret,
                 transport,
+                None,
                 false,
             )
         }
@@ -5807,6 +5777,55 @@ fn verify_imap_readback(
     Ok(())
 }
 
+fn fetch_source_raw_bytes(
+    profile_dir: &Path,
+    src_acc: &AccountRow,
+    msg: &MessageRow,
+    src_gmail_id: &str,
+    overrides: &TestLoopbackEndpoints,
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    transport: &mut dyn CrossMailboxImapTransport,
+) -> Result<Vec<u8>, OpError> {
+    if src_acc.mail_transport == "gmail_api" {
+        if src_gmail_id.is_empty() {
+            return Err(OpError::new(
+                "copy_rejected",
+                "Gmail message identifier is missing; sync the folder first.",
+            ));
+        }
+        let src_secret = read_provider_secret(read_secret, &src_acc.id, "google")?;
+        check_google_secret_binding(profile_dir, &src_secret)?;
+        let src_base = resolve_transfer_gmail_base(&src_secret, false, overrides)?;
+        let res = http_json(
+            "GET",
+            &format!(
+                "{src_base}/messages/{}?format=raw",
+                percent_encode_segment(src_gmail_id)
+            ),
+            src_secret.access_token.as_deref().unwrap_or(""),
+            None,
+        );
+        if !res.status.is_some_and(|s| (200..300).contains(&s)) {
+            return Err(OpError::new(
+                "copy_rejected",
+                "Could not download the original message from Gmail.",
+            ));
+        }
+        let raw_b64 = res
+            .body
+            .as_ref()
+            .and_then(|b| b.get("raw").and_then(Value::as_str))
+            .ok_or_else(|| OpError::new("copy_rejected", "Gmail did not return raw MIME bytes."))?;
+        base64_url_decode(raw_b64)
+    } else {
+        let mut client = ImapClient::connect_and_auth(src_acc, false, transport)?;
+        client.select_folder(&msg.folder_path, msg.uid_validity, false)?;
+        let res = client.fetch_raw(msg.uid, MAX_COPY_SINGLE_BYTES);
+        client.logout();
+        res.map(|(bytes, _, _)| bytes)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn readback_and_verify_copy(
     profile_dir: &Path,
@@ -5822,6 +5841,7 @@ fn readback_and_verify_copy(
     expected_starred: bool,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
     transport: &mut dyn CrossMailboxImapTransport,
+    source_for_raw: Option<(&AccountRow, &MessageRow, &str)>,
     is_reused: bool,
 ) -> Result<Value, OpError> {
     let copy_key = receipt_body["copyKey"].as_str().unwrap_or("").to_string();
@@ -5924,7 +5944,38 @@ fn readback_and_verify_copy(
         let Ok(fetched_raw) = base64_url_decode(fetched_b64) else {
             return mark_unknown("Gmail readback returned invalid raw bytes.");
         };
-        if !readback_gmail_raw_matches(expected_raw, expected_sha, &fetched_raw) {
+        let refetched_src_raw: Vec<u8>;
+        let effective_expected_raw: &[u8] = if !expected_raw.is_empty()
+            || sha256_hex(&fetched_raw) == expected_sha
+        {
+            expected_raw
+        } else if let Some((src_acc, src_msg, src_gmail_id)) = source_for_raw {
+            // Production mail.sqlite omits raw_mime: re-fetch from source before header comparison
+            // instead of feeding empty bytes into readback_gmail_raw_matches and poisoning receipt.
+            let src_raw = fetch_source_raw_bytes(
+                profile_dir,
+                src_acc,
+                src_msg,
+                src_gmail_id,
+                &overrides,
+                read_secret,
+                transport,
+            )?;
+            if src_raw.len() > MAX_COPY_SINGLE_BYTES || sha256_hex(&src_raw) != expected_sha {
+                return Err(OpError::new(
+                    "copy_unverified",
+                    "Could not re-verify source message bytes against the copy receipt; destination copy and source were kept intact.",
+                ));
+            }
+            refetched_src_raw = src_raw;
+            &refetched_src_raw
+        } else {
+            return Err(OpError::new(
+                "copy_unverified",
+                "Original message bytes are unavailable to re-verify Gmail destination headers; destination copy and source were kept intact.",
+            ));
+        };
+        if !readback_gmail_raw_matches(effective_expected_raw, expected_sha, &fetched_raw) {
             return mark_unknown(
                 "Gmail destination readback did not preserve original headers or body.",
             );
@@ -6772,6 +6823,7 @@ pub fn handle_cross_mailbox_move_with_transport(
                 msg.starred,
                 read_secret,
                 transport,
+                Some((&src_acc, &msg, &src_gmail_id)),
                 false,
             )?;
             if verify_res["phase"] != "verified" {
