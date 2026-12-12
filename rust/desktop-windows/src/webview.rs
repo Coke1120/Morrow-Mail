@@ -3,9 +3,10 @@ use crate::{
     dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
     fixture_ipc::{admit, max_payload_bytes},
     live::{
-        clear_pending_install_commit, take_and_verify_windows_install_commit, ClipboardSink,
-        ExternalUrlSink, LiveProfile, NotificationSink, ProtocolRegistrar,
-        VerifiedWindowsInstaller, Win32InstallRegistry, WindowKind, LOCAL_LINK_UNAVAILABLE,
+        clear_pending_install_commit, dispatch_windows_install_commit,
+        reconcile_windows_install_recovery, windows_wait_pid_arg, ClipboardSink, ExternalUrlSink,
+        LiveProfile, NotificationSink, ProtocolRegistrar, VerifiedWindowsInstaller,
+        Win32InstallRegistry, WindowKind, LOCAL_LINK_UNAVAILABLE,
     },
     receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
@@ -588,6 +589,7 @@ fn spawn_verified_windows_installer(verified: &VerifiedWindowsInstaller) -> io::
     }
     command
         .args(["/S", "/LAUNCH"])
+        .arg(windows_wait_pid_arg(std::process::id()))
         .raw_arg(format!("/D={}", verified.install_dir.display()));
     let _child = command.spawn()?;
     Ok(())
@@ -1499,7 +1501,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let templates = executable.with_file_name("morrow-template-list.exe");
     let local_folders = executable.with_file_name("morrow-local-folder-list.exe");
     let mut backend = if let Some(dir) = live_dir {
-        Backend::Live(Box::new(LiveProfile::new(dir)?))
+        Backend::Live(Box::new(open_sandboxed_live_profile(dir, live_smoke_flag)?))
     } else if default_live || default_live_smoke {
         let dir = crate::live::resolve_default_profile_dir()?;
         Backend::Live(Box::new(LiveProfile::new_default(dir, default_live_smoke)?))
@@ -1529,6 +1531,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut instance_guard: Option<SingleInstanceGuard> = None;
     if let Backend::Live(live) = &mut backend {
         if !live_smoke && !live.is_sandboxed_effects() {
+            match reconcile_windows_install_recovery(live.directory(), &app_version()) {
+                Ok(Some(msg)) => eprintln!("{msg}"),
+                Ok(None) => {}
+                Err(err) => eprintln!("Windows update recovery check warning: {err}"),
+            }
             live.set_clipboard_sink(Box::new(WindowsClipboardSink));
             live.set_external_url_sink(Box::new(WindowsExternalUrlSink));
             live.set_notification_sink(Box::new(WindowsNotificationSink));
@@ -2643,16 +2650,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(profile_dir) = live_profile_dir {
         if should_install_update {
             let current_exe = env::current_exe()?;
-            match take_and_verify_windows_install_commit(
+            match dispatch_windows_install_commit(
                 &profile_dir,
                 &current_exe,
                 &app_version(),
                 &Win32InstallRegistry,
+                spawn_verified_windows_installer,
             ) {
-                Ok(Some(verified)) => {
-                    spawn_verified_windows_installer(&verified)?;
-                }
-                Ok(None) => {}
+                Ok(Some(_)) | Ok(None) => {}
                 Err(err) => {
                     eprintln!("Skipped Windows update installer launch: {err}");
                 }
@@ -2662,6 +2667,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn open_sandboxed_live_profile(dir: PathBuf, smoke: bool) -> io::Result<LiveProfile> {
+    LiveProfile::new_with_mode(dir, smoke)
 }
 
 /// Serialize a JSON value into a `JSON.parse("...")` argument for `evaluate_script`,
@@ -2803,5 +2812,24 @@ mod tests {
         assert!(!qg.pending_update_install);
         assert!(!commit_path.exists());
         assert_eq!(qg.cancel_pending_update_state(Some(dir.path())), None);
+    }
+
+    #[test]
+    fn open_sandboxed_live_profile_forwards_smoke_flag_to_live_sqlite() {
+        let live_dir = tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap();
+        let live = open_sandboxed_live_profile(live_dir.path().to_path_buf(), false).unwrap();
+        assert!(live.is_sandboxed_effects());
+        assert!(live_dir.path().join("mail.sqlite").is_file());
+
+        let smoke_dir = tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap();
+        let smoke = open_sandboxed_live_profile(smoke_dir.path().to_path_buf(), true).unwrap();
+        assert!(smoke.is_sandboxed_effects());
+        assert!(!smoke_dir.path().join("mail.sqlite").exists());
     }
 }
