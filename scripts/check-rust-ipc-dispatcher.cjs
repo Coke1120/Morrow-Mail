@@ -285,7 +285,11 @@ async function check(decide) {
     "mail:toggleStarBatch",
     "mail:archiveBatch",
     "mail:deleteBatch",
+    "mail:undoRemoval",
     "mail:importGoogleOauth",
+    "emailBrain:saveComposeSettings",
+    "morrow:configSetSidebarCollapsedFolders",
+    "timeline:prepare",
     "reader:privateChecklist",
   ]) {
     const cap = await decide({ request: "inspectMaxPayload", channel: largeCh });

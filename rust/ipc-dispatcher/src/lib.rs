@@ -51,20 +51,24 @@ pub fn max_payload_bytes(channel: &str) -> usize {
             | MailToggleStarBatch
             | MailArchiveBatch
             | MailDeleteBatch
+            | MailUndoRemoval
             | MailImportGoogleOauth
             | AiDraftWriteStart
             | AiDraftWriteReplySuggestions
             | HostAiSaveConfig
             | HostAiTest
+            | EmailBrainSaveComposeSettings
             | EmailBrainSaveCustomSkill
             | EmailBrainAddWritingRule
             | EmailBrainSetWritingRule
             | EmailBrainSaveCategories
             | EmailBrainAddCategoryViaPrompt
             | EmailBrainRunSkill
+            | MorrowConfigSetSidebarCollapsedFolders
             | NativeAgentChat
             | NativeAgentMemorySet
             | NativeAgentTriage
+            | TimelinePrepare
             | TimelineGenerate
             | TimelineExport
             | CalendarCreateEvent
@@ -341,7 +345,11 @@ mod tests {
             "mail:toggleStarBatch",
             "mail:archiveBatch",
             "mail:deleteBatch",
+            "mail:undoRemoval",
             "mail:importGoogleOauth",
+            "emailBrain:saveComposeSettings",
+            "morrow:configSetSidebarCollapsedFolders",
+            "timeline:prepare",
             "reader:privateChecklist",
         ] {
             assert_eq!(max_payload_bytes(ch), LARGE_MAX_PAYLOAD_BYTES, "{ch}");
