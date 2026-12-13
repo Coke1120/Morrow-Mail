@@ -14,7 +14,6 @@ function resolvePlaywright() {
   const candidates = [
     process.env.MORROW_PLAYWRIGHT_MODULE,
     "playwright",
-    "/Users/leoho/hermes3d/node_modules/playwright",
   ].filter(Boolean);
   for (const id of candidates) {
     try {
@@ -30,7 +29,6 @@ function resolveChromiumExecutable() {
     process.env.CHROMIUM_PATH,
     "/usr/bin/chromium",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Users/leoho/Library/Caches/ms-playwright/chromium-1255/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
   ].filter(Boolean);
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;
