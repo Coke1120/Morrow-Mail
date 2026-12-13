@@ -589,6 +589,7 @@ dependencies = [
  "morrow-ipc-dispatcher",
  "regex",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

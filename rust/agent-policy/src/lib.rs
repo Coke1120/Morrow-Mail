@@ -13,6 +13,7 @@ pub mod persona;
 pub mod provider;
 pub mod refresh;
 
+mod chatgpt;
 mod js;
 mod runtime;
 
