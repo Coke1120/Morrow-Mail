@@ -6,7 +6,7 @@ use std::{
     slice,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -21,8 +21,8 @@ use morrow_calendar_dates::dates::local_timezone;
 use morrow_compose_assist::translate::language;
 use morrow_ipc_dispatcher::{
     domain, normalize_error,
-    session::WindowKey,
-    spoke::{validate_external_url, HttpsProbeTransport, SpokeHost},
+    session::{IpcSession, WindowKey},
+    spoke::{validate_external_url, AsyncEventSink, HttpsProbeTransport, SpokeHost},
     Window,
 };
 use morrow_mail_engine::transport::{
@@ -52,17 +52,46 @@ static DEBUG_EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
     pub(super) core: &'a LiveCore<E>,
-    pub(super) window: Window,
+    pub(super) window_key: WindowKey,
     pub(super) reader_seed: Option<Value>,
 }
 
 impl<'a, E: PlatformEffects> CoreSpokeHost<'a, E> {
-    pub(super) fn new(core: &'a LiveCore<E>, window: Window) -> Self {
+    pub(super) fn new(core: &'a LiveCore<E>, window_key: WindowKey) -> Self {
         let reader_seed = core.with_state(|state| state.reader_seed.clone());
         Self {
             core,
-            window,
+            window_key,
             reader_seed,
+        }
+    }
+}
+
+fn publish_window_event(
+    session: &Mutex<IpcSession>,
+    event_wake: &Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    window_key: WindowKey,
+    channel: &str,
+    payload: Value,
+) {
+    let published = {
+        let mut guard = match session.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.document_for(window_key).is_none() {
+            false
+        } else {
+            guard.publish_to_window(window_key, channel, payload).is_ok()
+        }
+    };
+    if published {
+        let wake = match event_wake.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(cb) = wake {
+            cb();
         }
     }
 }
@@ -73,7 +102,7 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
     }
 
     fn window(&self) -> Window {
-        self.window
+        self.window_key.window()
     }
 
     fn reader_seed(&self) -> Option<&Value> {
@@ -81,10 +110,29 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
     }
 
     fn emit_event(&mut self, channel: &str, payload: Value) {
+        if channel == "timeline:progress" {
+            publish_window_event(
+                &self.core.session,
+                &self.core.event_wake,
+                self.window_key,
+                channel,
+                payload,
+            );
+            return;
+        }
         self.core.with_session(|session| {
             let _ = session.broadcast(channel, payload);
         });
         self.core.notify_event_wake();
+    }
+
+    fn async_event_sink(&self) -> Option<AsyncEventSink> {
+        let session = Arc::clone(&self.core.session);
+        let event_wake = Arc::clone(&self.core.event_wake);
+        let window_key = self.window_key;
+        Some(Arc::new(move |channel, payload| {
+            publish_window_event(&session, &event_wake, window_key, channel, payload);
+        }))
     }
 
     fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
@@ -139,7 +187,7 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
 
 struct LiveCoreTransferTransport<'a, E: PlatformEffects> {
     core: &'a LiveCore<E>,
-    window: Window,
+    window_key: WindowKey,
 }
 
 impl<E: PlatformEffects> morrow_mbox_archive::ipc::TransferTransport
@@ -149,7 +197,7 @@ impl<E: PlatformEffects> morrow_mbox_archive::ipc::TransferTransport
         &mut self,
         req: &morrow_mbox_archive::ipc::TransferFetchRequest,
     ) -> Result<Vec<u8>, morrow_mbox_archive::ipc::TransferFetchError> {
-        let mut transport_host = CoreSpokeHost::new(self.core, self.window);
+        let mut transport_host = CoreSpokeHost::new(self.core, self.window_key);
         let engine_req = morrow_mail_engine::transfer_io::TransferFetchRequest {
             account_id: req.account_id.clone(),
             folder_path: req.folder_path.clone(),
@@ -174,7 +222,7 @@ impl<E: PlatformEffects> morrow_mbox_archive::ipc::TransferTransport
         &mut self,
         req: &morrow_mbox_archive::ipc::TransferRemoveRequest,
     ) -> morrow_mbox_archive::ipc::TransferRemoveOutcome {
-        let mut transport_host = CoreSpokeHost::new(self.core, self.window);
+        let mut transport_host = CoreSpokeHost::new(self.core, self.window_key);
         let engine_req = morrow_mail_engine::transfer_io::TransferRemoveRequest {
             account_id: req.account_id.clone(),
             email_id: req.email_id.clone(),
@@ -208,7 +256,7 @@ impl<E: PlatformEffects> morrow_mbox_archive::ipc::TransferTransport
 
 struct LiveCoreCrossMailboxTransport<'a, E: PlatformEffects> {
     core: &'a LiveCore<E>,
-    window: Window,
+    window_key: WindowKey,
 }
 
 impl<E: PlatformEffects> morrow_mailbox_transfer::ipc::CrossMailboxImapTransport
@@ -221,7 +269,7 @@ impl<E: PlatformEffects> morrow_mailbox_transfer::ipc::CrossMailboxImapTransport
         morrow_mailbox_transfer::ipc::ImapStreamSession,
         morrow_mailbox_transfer::ipc::OpError,
     > {
-        let mut transport_host = CoreSpokeHost::new(self.core, self.window);
+        let mut transport_host = CoreSpokeHost::new(self.core, self.window_key);
         let engine_req = morrow_mail_engine::transfer_io::CrossMailboxImapRequest {
             account_id: req.account_id.clone(),
             username: req.username.clone(),
@@ -443,7 +491,7 @@ fn reply_translate_boot<E: PlatformEffects>(
 }
 
 fn reply_ai_setup<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
-    if let Some(val) = dispatch_spoke(core, Window::AiSetup, channel, payload) {
+    if let Some(val) = dispatch_spoke(core, WindowKey::AiSetup, channel, payload) {
         return val;
     }
     json!({ "error": "Unsupported channel" })
@@ -510,11 +558,11 @@ fn reply_compose<E: PlatformEffects>(
             core.wrap_result(res)
         }
         "mail:readCachedBody" => handle_read_cached_body_live(core, payload),
-        "mail:openEmail" => handle_open_email_live(core, Window::Compose, payload, true),
+        "mail:openEmail" => handle_open_email_live(core, window_key, payload, true),
         "mail:previewAttachmentData" => {
-            handle_preview_attachment_data_live(core, Window::Compose, None, payload)
+            handle_preview_attachment_data_live(core, window_key, None, payload)
         }
-        _ => dispatch_spoke(core, Window::Compose, channel, payload)
+        _ => dispatch_spoke(core, window_key, channel, payload)
             .unwrap_or_else(|| json!({ "error": "Unsupported channel" })),
     }
 }
@@ -550,7 +598,7 @@ fn reply_reader<E: PlatformEffects>(
         }
         "reader:privateChecklist" => handle_private_checklist(core, Some(&seed), payload),
         "mail:localFolders" | "mail:listSnoozed" => {
-            spoke_or(core, Window::Reader, channel, payload, |core| {
+            spoke_or(core, window_key, channel, payload, |core| {
                 core.with_state(|state| state.live_reads += 1);
                 json!({ "value": { "success": true, "data": null } })
             })
@@ -560,7 +608,7 @@ fn reply_reader<E: PlatformEffects>(
                 return json!({ "error": "Unknown message" });
             }
             let allow_thread = payload.get("includeThread").and_then(Value::as_bool) == Some(true);
-            handle_open_email_live(core, Window::Reader, payload, allow_thread)
+            handle_open_email_live(core, window_key, payload, allow_thread)
         }
         "mail:readCachedBody" => {
             if !matches_reader_email(&seed, payload, "emailId") {
@@ -569,7 +617,7 @@ fn reply_reader<E: PlatformEffects>(
             handle_read_cached_body_live(core, payload)
         }
         "mail:previewAttachmentData" => {
-            handle_preview_attachment_data_live(core, Window::Reader, Some(&seed), payload)
+            handle_preview_attachment_data_live(core, window_key, Some(&seed), payload)
         }
         "mail:searchSender" => handle_search_sender_live(core, payload),
         "reader:open" => {
@@ -578,7 +626,7 @@ fn reply_reader<E: PlatformEffects>(
             }
             handle_reader_open_with_mode(core, payload, true)
         }
-        "mail:grantRules" => handle_reader_grant_rules(core, &seed, payload),
+        "mail:grantRules" => handle_reader_grant_rules(core, window_key, &seed, payload),
         "mail:prepareSummary" => {
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
@@ -610,7 +658,7 @@ fn reply_reader<E: PlatformEffects>(
             core.with_state(|state| state.live_reads += 1);
             json!({ "value": null })
         }
-        _ => dispatch_spoke(core, Window::Reader, channel, payload)
+        _ => dispatch_spoke(core, window_key, channel, payload)
             .unwrap_or_else(|| json!({ "error": "Unsupported channel" })),
     }
 }
@@ -665,7 +713,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
         }
         "mail:listTemplates" => {
             if core.live_sqlite {
-                dispatch_spoke(core, Window::Main, channel, payload)
+                dispatch_spoke(core, WindowKey::Main, channel, payload)
                     .unwrap_or_else(|| json!({ "error": "Unsupported channel" }))
             } else {
                 let res = core.with_templates_db(|cached| {
@@ -767,7 +815,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
         }
         "mail:listFromNetwork" => handle_list_from_network(core, payload),
         "mail:setOnline" => {
-            let reply = dispatch_spoke(core, Window::Main, channel, payload)
+            let reply = dispatch_spoke(core, WindowKey::Main, channel, payload)
                 .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
             let online = morrow_mail_engine::transport::is_online();
             if online {
@@ -811,10 +859,10 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             );
             core.wrap_result(res)
         }
-        "mail:openEmail" => handle_open_email_live(core, Window::Main, payload, true),
+        "mail:openEmail" => handle_open_email_live(core, WindowKey::Main, payload, true),
         "mail:readCachedBody" => handle_read_cached_body_live(core, payload),
         "mail:previewAttachmentData" => {
-            handle_preview_attachment_data_live(core, Window::Main, None, payload)
+            handle_preview_attachment_data_live(core, WindowKey::Main, None, payload)
         }
         "mail:listThreadMessages" => {
             let res = core.with_mail_db(|cached| {
@@ -845,20 +893,20 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             );
             core.wrap_result(res)
         }
-        "mail:listSnoozed" => spoke_or(core, Window::Main, channel, payload, |core| {
+        "mail:listSnoozed" => spoke_or(core, WindowKey::Main, channel, payload, |core| {
             let res =
                 core.with_mail_db(|cached| db::handle_list_snoozed_with_db(&cached.conn, payload));
             core.wrap_result(res)
         }),
         "mail-list:copyAsTable" => handle_mail_list_copy_as_table(core, payload),
         "reader:privateChecklist" => handle_private_checklist(core, None, payload),
-        "mail:localFolders" => spoke_or(core, Window::Main, channel, payload, |core| {
+        "mail:localFolders" => spoke_or(core, WindowKey::Main, channel, payload, |core| {
             let res = core.with_effects(|effects| {
                 local_archive_read::handle_local_folders(effects, &core.directory, payload)
             });
             core.wrap_result(res)
         }),
-        "mail:getSyncStatus" => spoke_or(core, Window::Main, channel, payload, |core| {
+        "mail:getSyncStatus" => spoke_or(core, WindowKey::Main, channel, payload, |core| {
             core.with_state(|state| state.live_reads += 1);
             let req_acct = payload["accountId"].as_str().unwrap_or("").trim();
             let req_folder = payload["folderId"].as_str().unwrap_or("").trim();
@@ -881,12 +929,12 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             });
             json!({ "value": { "success": true, "data": data } })
         }),
-        "mail:getBodySyncStatus" => spoke_or(core, Window::Main, channel, payload, |core| {
+        "mail:getBodySyncStatus" => spoke_or(core, WindowKey::Main, channel, payload, |core| {
             core.with_state(|state| state.live_reads += 1);
             let snap = build_body_progress_snapshot(core);
             json!({ "value": { "success": true, "data": snap } })
         }),
-        "mail:takeNotificationTarget" => spoke_or(core, Window::Main, channel, payload, |core| {
+        "mail:takeNotificationTarget" => spoke_or(core, WindowKey::Main, channel, payload, |core| {
             let target = core.with_state(|state| {
                 state.live_reads += 1;
                 state.pending_notification_target.take()
@@ -900,7 +948,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             });
             json!({ "value": { "success": true, "data": data } })
         }),
-        "bot:getAccess" => spoke_or(core, Window::Main, channel, payload, |core| {
+        "bot:getAccess" => spoke_or(core, WindowKey::Main, channel, payload, |core| {
             core.with_state(|state| state.live_reads += 1);
             core.with_optional_mail_db(|cached_opt| {
                 db::handle_bot_get_access_with_db(cached_opt.map(|c| &c.conn))
@@ -1049,7 +1097,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             json!({ "value": Value::Null })
         }
         _ => {
-            let reply = dispatch_spoke(core, Window::Main, channel, payload)
+            let reply = dispatch_spoke(core, WindowKey::Main, channel, payload)
                 .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
             if matches!(
                 channel,
@@ -1318,7 +1366,7 @@ fn execute_sync_scope<E: PlatformEffects>(
         store_and_broadcast_sync_status(core, &syncing);
     }
 
-    let mut reply = dispatch_spoke(core, Window::Main, "mail:listFromNetwork", payload)
+    let mut reply = dispatch_spoke(core, WindowKey::Main, "mail:listFromNetwork", payload)
         .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
 
     let arrivals: Vec<morrow_mail_engine::transport::InboxArrival> = reply["value"]["data"]
@@ -1522,10 +1570,11 @@ fn execute_sync_scope<E: PlatformEffects>(
 
 fn handle_open_email_live<E: PlatformEffects>(
     core: &LiveCore<E>,
-    window: Window,
+    window_key: WindowKey,
     payload: &Value,
     allow_thread: bool,
 ) -> Value {
+    let window = window_key.window();
     let is_local = if window == Window::Reader {
         core.with_state(|state| {
             state
@@ -1626,7 +1675,7 @@ fn handle_open_email_live<E: PlatformEffects>(
     });
 
     core.close_cached_db();
-    let mut host = CoreSpokeHost::new(core, window);
+    let mut host = CoreSpokeHost::new(core, window_key);
     let fetch_res = morrow_mail_engine::transport::fetch_full_email_body(
         &mut host,
         &target_acct,
@@ -1736,12 +1785,12 @@ fn handle_open_email_live<E: PlatformEffects>(
 
 pub(super) fn spoke_or<E: PlatformEffects>(
     core: &LiveCore<E>,
-    window: Window,
+    window_key: WindowKey,
     channel: &str,
     payload: &Value,
     fallback: impl FnOnce(&LiveCore<E>) -> Value,
 ) -> Value {
-    dispatch_spoke(core, window, channel, payload).unwrap_or_else(|| fallback(core))
+    dispatch_spoke(core, window_key, channel, payload).unwrap_or_else(|| fallback(core))
 }
 
 pub(super) type SpokeDispatch = fn(&mut dyn SpokeHost, &str, &Value) -> Option<Value>;
@@ -1857,10 +1906,11 @@ fn should_route_folder_management_to_mail_engine<E: PlatformEffects>(
 
 fn dispatch_spoke<E: PlatformEffects>(
     core: &LiveCore<E>,
-    window: Window,
+    window_key: WindowKey,
     channel: &str,
     payload: &Value,
 ) -> Option<Value> {
+    let window = window_key.window();
     let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
     if core.live_sqlite && !core.directory.join(super::MAIL_DB).exists() {
         core.close_cached_db();
@@ -1883,9 +1933,9 @@ fn dispatch_spoke<E: PlatformEffects>(
     if release_cache {
         core.close_cached_db();
     }
-    let mut host = CoreSpokeHost::new(core, window);
+    let mut host = CoreSpokeHost::new(core, window_key);
     let reply = if window == Window::Main && channel == "mail:transferToLocal" {
-        let mut transport = LiveCoreTransferTransport { core, window };
+        let mut transport = LiveCoreTransferTransport { core, window_key };
         let res = morrow_mbox_archive::ipc::dispatch_transfer_to_local_with_transport(
             &mut host,
             payload,
@@ -1898,7 +1948,7 @@ fn dispatch_spoke<E: PlatformEffects>(
     } else if window == Window::Main
         && matches!(channel, "mail:crossMailboxCopy" | "mail:crossMailboxMove")
     {
-        let mut transport = LiveCoreCrossMailboxTransport { core, window };
+        let mut transport = LiveCoreCrossMailboxTransport { core, window_key };
         let res = morrow_mailbox_transfer::ipc::dispatch_cross_mailbox_with_transport(
             &mut host,
             channel,
@@ -1977,7 +2027,7 @@ fn dispatch_spoke<E: PlatformEffects>(
     } else if window == Window::Main && channel == "mail:folderManagement" {
         dispatch_folder_management_live(&mut host, payload)
     } else if matches!(window, Window::Main | Window::Reader) && channel == "mail:unsubscribe" {
-        dispatch_unsubscribe_live(core, window, payload)
+        dispatch_unsubscribe_live(core, window_key, payload)
     } else if matches!(
         channel,
         "mail:fetchAttachmentBytes"
@@ -2112,10 +2162,11 @@ fn handle_read_cached_body_live<E: PlatformEffects>(core: &LiveCore<E>, payload:
 
 fn handle_preview_attachment_data_live<E: PlatformEffects>(
     core: &LiveCore<E>,
-    window: Window,
+    window_key: WindowKey,
     seed: Option<&Value>,
     payload: &Value,
 ) -> Value {
+    let window = window_key.window();
     let is_local = if window == Window::Reader {
         seed.is_some_and(|s| s["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID))
     } else {
@@ -2139,7 +2190,7 @@ fn handle_preview_attachment_data_live<E: PlatformEffects>(
         if err["error"]["code"].as_str() == Some("not-found") && core.live_sqlite && is_online() {
             if let Ok(query) = domain::parse_preview_attachment_request(seed, payload) {
                 core.close_cached_db();
-                let mut host = CoreSpokeHost::new(core, window);
+                let mut host = CoreSpokeHost::new(core, window_key);
                 let att_id = query.attachment_id.to_owned();
                 let _ = ensure_attachment_bytes_cached(
                     &mut host,
@@ -2171,6 +2222,7 @@ fn handle_search_sender_live<E: PlatformEffects>(core: &LiveCore<E>, payload: &V
 
 fn handle_reader_grant_rules<E: PlatformEffects>(
     core: &LiveCore<E>,
+    window_key: WindowKey,
     seed: &Value,
     payload: &Value,
 ) -> Value {
@@ -2188,7 +2240,7 @@ fn handle_reader_grant_rules<E: PlatformEffects>(
         )));
     }
     core.close_cached_db();
-    let mut host = CoreSpokeHost::new(core, Window::Reader);
+    let mut host = CoreSpokeHost::new(core, window_key);
     let reply = grant_rules(&mut host, payload);
     core.with_state(|state| state.live_reads += 1);
     reply
@@ -2480,7 +2532,7 @@ fn prefetch_remote_attachments_if_needed<E: PlatformEffects>(
 
 fn dispatch_unsubscribe_live<E: PlatformEffects>(
     core: &LiveCore<E>,
-    window: Window,
+    window_key: WindowKey,
     payload: &Value,
 ) -> Option<Value> {
     let overrides = TestLoopbackEndpoints::from_env();
@@ -2492,7 +2544,7 @@ fn dispatch_unsubscribe_live<E: PlatformEffects>(
         .now_ms
         .map(|ms| u64::try_from((ms / 1000).max(0)).unwrap_or(0));
 
-    let mut host = CoreSpokeHost::new(core, window);
+    let mut host = CoreSpokeHost::new(core, window_key);
     let mut load_fallback = |account_id: &str,
                              email_id: &str|
      -> Result<SourceRecord, UnsubscribeError> {
@@ -2582,7 +2634,7 @@ fn dispatch_unsubscribe_live<E: PlatformEffects>(
             return None;
         }
         core.close_cached_db();
-        let mut raw_host = CoreSpokeHost::new(core, window);
+        let mut raw_host = CoreSpokeHost::new(core, window_key);
         fetch_raw_message_for_unsubscribe(&mut raw_host, &record.account_id, &record.email_id).ok()
     };
 
@@ -3126,7 +3178,7 @@ pub(crate) fn settle_pending_actions_pass<E: PlatformEffects>(
             continue;
         }
         core.close_cached_db();
-        let mut host = CoreSpokeHost::new(core, Window::Main);
+        let mut host = CoreSpokeHost::new(core, WindowKey::Main);
         let outcome = settle_pending_action_ids(&mut host, &pending_ids);
         core.close_cached_db();
         if !outcome.settled_outcomes.is_empty() {
@@ -4376,7 +4428,7 @@ impl<E: PlatformEffects> morrow_mailbox_transfer::ops::FolderSecretProvider
         force_refresh: bool,
         failed_token: Option<&str>,
     ) -> Result<String, morrow_mailbox_transfer::ops::OpError> {
-        let mut host = CoreSpokeHost::new(&self.core, Window::Main);
+        let mut host = CoreSpokeHost::new(&self.core, WindowKey::Main);
         let payload = json!({ "accountId": account_id });
         let prepared = morrow_mail_engine::transport::prepare_organize_secret(&mut host, &payload)
             .map_err(|err_val| prepare_organize_err_to_op(&err_val))?;
@@ -4751,7 +4803,7 @@ pub(super) fn process_due_scheduled_sends<E: PlatformEffects>(core: &LiveCore<E>
             core.notify_event_wake();
         }
 
-        let mut host = CoreSpokeHost::new(core, Window::Main);
+        let mut host = CoreSpokeHost::new(core, WindowKey::Main);
         let send_reply = morrow_mail_engine::transport::send_mail(&mut host, &send_payload);
         core.close_cached_db();
         settle_scheduled_send(core, &claimed, &send_payload, &send_reply);
@@ -5755,7 +5807,7 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                 }
             }
             Next::Connect => {
-                let mut host = CoreSpokeHost::new(&core, Window::Main);
+                let mut host = CoreSpokeHost::new(&core, WindowKey::Main);
                 let target = match prepare_imap_idle_target(&mut host, &account_id, None) {
                     Ok(target) => target,
                     Err((code, _)) => {
@@ -5800,7 +5852,7 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                     }
                     ImapIdleStopReason::AuthFailed(_) => {
                         let retry_target = if target.is_oauth2 && !oauth_auth_retried {
-                            let mut retry_host = CoreSpokeHost::new(&core, Window::Main);
+                            let mut retry_host = CoreSpokeHost::new(&core, WindowKey::Main);
                             prepare_imap_idle_target(
                                 &mut retry_host,
                                 &account_id,
@@ -9025,7 +9077,7 @@ mod transfer_to_local_tests {
             Window::Main,
             &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
         );
-        let mut host = super::CoreSpokeHost::new(&core, Window::Main);
+        let mut host = super::CoreSpokeHost::new(&core, WindowKey::Main);
         let outcome =
             super::settle_pending_action_ids(&mut host, &[valid_id.clone(), invalid_id.clone()]);
         assert!(outcome.all_deferred_ids.is_empty());

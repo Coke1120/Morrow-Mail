@@ -1,12 +1,13 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { execFileSync, spawnSync } = require("node:child_process");
+const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
+const { seedSyntheticLiveProfile } = require("./lib/windows-live-seed");
 
 const root = path.resolve(__dirname, "..");
 const crate = "rust/desktop-windows";
@@ -178,116 +179,6 @@ async function checkLivePreload() {
   console.log("Windows live preload contract passed");
 }
 
-function minimalZipBytes() {
-  const name = Buffer.from("hello.txt", "utf8");
-  const local = Buffer.alloc(30 + name.length);
-  local.writeUInt32LE(0x04034b50, 0);
-  local.writeUInt16LE(20, 4);
-  local.writeUInt16LE(0x0800, 6);
-  local.writeUInt16LE(name.length, 26);
-  name.copy(local, 30);
-
-  const cd = Buffer.alloc(46 + name.length);
-  cd.writeUInt32LE(0x02014b50, 0);
-  cd.writeUInt16LE(20, 4);
-  cd.writeUInt16LE(20, 6);
-  cd.writeUInt16LE(0x0800, 8);
-  cd.writeUInt32LE(5, 24);
-  cd.writeUInt16LE(name.length, 28);
-  name.copy(cd, 46);
-
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(1, 8);
-  eocd.writeUInt16LE(1, 10);
-  eocd.writeUInt32LE(cd.length, 12);
-  eocd.writeUInt32LE(local.length, 16);
-  return Buffer.concat([local, cd, eocd]);
-}
-
-function seedSyntheticProfile(mailDbPath, templatesDbPath) {
-  const zipHex = minimalZipBytes().toString("hex");
-  const py = `
-import sqlite3, sys
-mail_db, tpl_db, zip_hex = sys.argv[1], sys.argv[2], sys.argv[3]
-db = sqlite3.connect(mail_db)
-db.executescript("""
-CREATE TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER);
-INSERT INTO morrow_storage VALUES (1, '01234567-89ab-cdef-0123-456789abcdef', 1);
-CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
-INSERT INTO accounts VALUES ('syn-live', 'owner@example.invalid', 'Synthetic Live', 'custom');
-INSERT INTO accounts VALUES ('syn-other', 'other@example.invalid', 'Other Account', 'custom');
-CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
-INSERT INTO folders VALUES ('syn-live', 'INBOX', 'Inbox', 'inbox');
-INSERT INTO folders VALUES ('syn-live', 'Archive', 'Archive', 'archive');
-INSERT INTO folders VALUES ('syn-other', 'INBOX', 'Inbox', 'inbox');
-CREATE TABLE messages (
-  id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT,
-  from_addr TEXT, from_address TEXT, from_display_name TEXT,
-  date_iso TEXT, date_source TEXT, list_sort_ts INTEGER, unread INTEGER,
-  has_body INTEGER, body_complete INTEGER, body_warning TEXT,
-  thread_id TEXT, snippet TEXT, text_body TEXT, html_body TEXT,
-  to_json TEXT, cc_json TEXT, bcc_json TEXT, attachments_json TEXT,
-  is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT,
-  list_unsubscribe_json TEXT
-);
-CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);
-CREATE TABLE zip_attachments (account_id TEXT, email_id TEXT, attachment_id TEXT, filename TEXT, data BLOB);
-INSERT INTO messages VALUES (
-  'msg-1', 'syn-live', 'INBOX', 'Quarterly Invoice — 東京 🌱',
-  'alice@example.invalid', 'alice@example.invalid', 'Alice',
-  '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '',
-  'thr-live', 'Invoice attached', 'Please review invoice #42.\\nSecond line.', NULL,
-  '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m1@example.invalid>', NULL, NULL
-);
-INSERT INTO messages VALUES (
-  'msg-2', 'syn-live', 'Archive', 'Followup Notes 東京',
-  'bob@example.invalid', 'bob@example.invalid', 'Bob',
-  '2026-08-05T12:00:00Z', 'header', 1785931200000, 0, 1, 1, '',
-  'thr-live', 'Archived body', 'Archived item body.', NULL,
-  '["someone-else@example.invalid"]', '[]', '[]',
-  '[{"id":"att-txt","filename":"notes.txt","size":11,"contentType":"text/plain"},{"id":"att-bat","filename":"script.bat","size":9,"contentType":"application/x-bat"},{"id":"att-lnk","filename":"shortcut.lnk","size":9,"contentType":"application/octet-stream"}]',
-  0, 0, '<m2@example.invalid>', NULL,
-  '{"urls":["https://unsubscribe.example.invalid/optout","mailto:leave@example.invalid?subject=Bye"],"oneClick":true}'
-);
-INSERT INTO messages VALUES (
-  'msg-3', 'syn-live', 'INBOX', 'Incomplete Message',
-  'carol@example.invalid', 'carol@example.invalid', 'Carol',
-  '2026-07-15T09:00:00Z', 'header', 1784106000000, 1, 0, 0, '',
-  NULL, '', '', NULL,
-  '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m3@example.invalid>', NULL, NULL
-);
-INSERT INTO message_fts VALUES ('quarterly', 'msg-1', 'subject');
-INSERT INTO message_fts VALUES ('invoice', 'msg-1', 'subject');
-INSERT INTO message_fts VALUES ('東京', 'msg-1', 'subject');
-INSERT INTO message_fts VALUES ('東京', 'msg-2', 'subject');
-INSERT INTO message_fts VALUES ('followup', 'msg-2', 'subject');
-""")
-db.execute("INSERT INTO zip_attachments VALUES ('syn-live', 'msg-1', 'att-zip', 'bundle.zip', ?)", (bytes.fromhex(zip_hex),))
-db.execute("INSERT INTO zip_attachments VALUES ('syn-live', 'msg-2', 'att-txt', 'notes.txt', ?)", (b"hello notes",))
-db.execute("INSERT INTO zip_attachments VALUES ('syn-live', 'msg-2', 'att-bat', 'script.bat', ?)", (b"@echo off",))
-db.execute("INSERT INTO zip_attachments VALUES ('syn-live', 'msg-2', 'att-lnk', 'shortcut.lnk', ?)", (b"fake-lnk!",))
-db.commit()
-db.close()
-
-tdb = sqlite3.connect(tpl_db)
-tdb.executescript("""
-CREATE TABLE accounts (id TEXT PRIMARY KEY);
-INSERT INTO accounts VALUES ('syn-live');
-CREATE TABLE mail_templates (id TEXT PRIMARY KEY, account_id TEXT, name TEXT, subject TEXT, html_body TEXT);
-INSERT INTO mail_templates VALUES ('tpl-1', 'syn-live', 'Greeting', 'Hello', '<p>Hi</p>');
-""")
-tdb.commit()
-tdb.close()
-`;
-  const python = ["python3", "python"].find(candidate => {
-    const probe = spawnSync(candidate, ["-c", "import sqlite3"], { stdio: "ignore" });
-    return !probe.error && probe.status === 0;
-  });
-  assert.ok(python, "Expected python3 or python with sqlite3 support");
-  execFileSync(python, ["-c", py, mailDbPath, templatesDbPath, zipHex], { stdio: "inherit" });
-}
-
 function hasWebView2() {
   if (process.env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER) return true;
   const client = "\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
@@ -314,14 +205,8 @@ function checkWindowsLive() {
     run("cargo", ["test", "--locked", "--target", target, "--manifest-path", manifest], env, 600_000);
     run("cargo", ["build", "--locked", "--target", target, "--manifest-path", manifest, "--bins"], env, 240_000);
 
-    fs.writeFileSync(
-      path.join(profile, "settings.json"),
-      JSON.stringify({ theme: "light", accent: "#193C34", timeFormat: "24h" }),
-      "utf8",
-    );
-    const mailDb = path.join(profile, "mail.sqlite");
+    const mailDb = seedSyntheticLiveProfile(profile, "windows");
     const templatesDb = path.join(profile, "templates.sqlite");
-    seedSyntheticProfile(mailDb, templatesDb);
     const beforeMailSha = sha256(mailDb);
     const beforeTemplatesSha = sha256(templatesDb);
 
@@ -384,14 +269,8 @@ function checkWindowsLive() {
       const defaultProfile = fs.mkdtempSync(path.join(tempRoot, "morrow-default-live-"));
       const defaultLink = path.join(tempRoot, `morrow-default-live-link-${process.pid}`);
       try {
-        fs.writeFileSync(
-          path.join(defaultProfile, "settings.json"),
-          JSON.stringify({ theme: "light", accent: "#193C34", timeFormat: "24h" }),
-          "utf8",
-        );
-        const defaultMailDb = path.join(defaultProfile, "mail.sqlite");
+        const defaultMailDb = seedSyntheticLiveProfile(defaultProfile, "windows");
         const defaultTemplatesDb = path.join(defaultProfile, "templates.sqlite");
-        seedSyntheticProfile(defaultMailDb, defaultTemplatesDb);
         const beforeDefaultMailSha = sha256(defaultMailDb);
         const beforeDefaultTemplatesSha = sha256(defaultTemplatesDb);
 
@@ -454,15 +333,8 @@ function checkWindowsLive() {
         fs.mkdirSync(path.join(standardDir, "webview2-ebwebview"), { recursive: true });
         fs.writeFileSync(path.join(standardDir, "window-state.json"), JSON.stringify({ width: 900, height: 600 }), "utf8");
         fs.writeFileSync(path.join(standardDir, "morrow-instance.lock"), "999", "utf8");
-        fs.mkdirSync(legacyDir, { recursive: true });
-        fs.writeFileSync(
-          path.join(legacyDir, "settings.json"),
-          JSON.stringify({ theme: "light", accent: "#193C34", timeFormat: "24h" }),
-          "utf8",
-        );
-        const legacyMailDb = path.join(legacyDir, "mail.sqlite");
+        const legacyMailDb = seedSyntheticLiveProfile(legacyDir, "windows");
         const legacyTemplatesDb = path.join(legacyDir, "templates.sqlite");
-        seedSyntheticProfile(legacyMailDb, legacyTemplatesDb);
         const beforeLegacyMailSha = sha256(legacyMailDb);
         const beforeLegacyTemplatesSha = sha256(legacyTemplatesDb);
 

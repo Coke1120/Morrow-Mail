@@ -1203,6 +1203,24 @@ fn execute_winrt_shell_action(action: &ShellActionKind) -> Result<(), String> {
     }
 }
 
+fn resolve_external_open_reply(reply: &mut Value) -> Option<(ShellActionKind, bool)> {
+    if reply.get("value").and_then(|v| v.get("success")) != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let planned = reply
+        .get("value")
+        .and_then(|v| v.get("data"))
+        .and_then(|d| d.get("path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw_path| plan_external_open_action(Path::new(raw_path)));
+    if planned.is_none() {
+        let mut err = dialog_error_envelope("That attachment could not be opened.");
+        reply["value"] = err["value"].take();
+    }
+    planned
+}
+
 fn dispatch_or_record_shell_action(
     channel: &str,
     action: ShellActionKind,
@@ -1453,7 +1471,17 @@ fn finalize_bridge_reply(
         }
     }
     if matches!(source, Source::Main | Source::Reader(_)) {
-        if let Some(data) = reply
+        if channel == "mail:openAttachmentExternally" {
+            if let Some((action, downgraded)) = resolve_external_open_reply(&mut reply) {
+                dispatch_or_record_shell_action(
+                    channel,
+                    action,
+                    downgraded,
+                    smoke,
+                    last_shell_action,
+                );
+            }
+        } else if let Some(data) = reply
             .get("value")
             .filter(|v| v.get("success") == Some(&Value::Bool(true)))
             .and_then(|v| v.get("data"))
@@ -1473,37 +1501,19 @@ fn finalize_bridge_reply(
                 if let (Some(tok), Some(path)) = (token, saved_path) {
                     saved_locations.insert(tok.to_owned(), path);
                 }
-            } else if channel == "mail:revealSavedAttachment" {
-                if data.get("revealed") == Some(&Value::Bool(true)) {
-                    if let Some(action) =
-                        plan_reveal_saved_action(saved_locations, reveal_token.as_deref())
-                    {
-                        dispatch_or_record_shell_action(
-                            channel,
-                            action,
-                            true,
-                            smoke,
-                            last_shell_action,
-                        );
-                    }
-                }
-            } else if channel == "mail:openAttachmentExternally" {
-                if let Some(raw_path) = data
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+            } else if channel == "mail:revealSavedAttachment"
+                && data.get("revealed") == Some(&Value::Bool(true))
+            {
+                if let Some(action) =
+                    plan_reveal_saved_action(saved_locations, reveal_token.as_deref())
                 {
-                    if let Some((action, downgraded)) =
-                        plan_external_open_action(Path::new(raw_path))
-                    {
-                        dispatch_or_record_shell_action(
-                            channel,
-                            action,
-                            downgraded,
-                            smoke,
-                            last_shell_action,
-                        );
-                    }
+                    dispatch_or_record_shell_action(
+                        channel,
+                        action,
+                        true,
+                        smoke,
+                        last_shell_action,
+                    );
                 }
             }
         }
@@ -3406,5 +3416,53 @@ mod tests {
         let smoke = open_sandboxed_live_profile(smoke_dir.path().to_path_buf(), true).unwrap();
         assert!(smoke.is_sandboxed_effects());
         assert!(!smoke_dir.path().join("mail.sqlite").exists());
+    }
+
+    #[test]
+    fn external_open_reply_rejects_when_plan_returns_none_instead_of_returning_success() {
+        let tmp = tempfile::Builder::new()
+            .prefix("morrow-win-open-")
+            .tempdir()
+            .unwrap();
+        let safe_txt = tmp.path().join("notes.txt");
+        std::fs::write(&safe_txt, b"hello").unwrap();
+
+        for mut reply in [
+            json!({ "value": { "success": true, "data": { "path": tmp.path().join("bad.").to_string_lossy() } } }),
+            json!({ "value": { "success": true, "data": { "path": tmp.path().join("bad ").to_string_lossy() } } }),
+            json!({ "value": { "success": true, "data": { "path": tmp.path().join("missing.txt").to_string_lossy() } } }),
+            json!({ "value": { "success": true, "data": {} } }),
+            json!({ "value": { "success": true } }),
+        ] {
+            assert_eq!(resolve_external_open_reply(&mut reply), None);
+            assert_eq!(reply["value"]["success"], false, "{reply}");
+            assert_eq!(reply["value"]["error"]["code"], "invalid", "{reply}");
+            assert!(
+                reply["value"]["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| !m.is_empty()),
+                "{reply}"
+            );
+        }
+
+        let mut backend_err = json!({
+            "value": {
+                "success": false,
+                "error": { "code": "not-found", "message": "Missing attachment" }
+            }
+        });
+        assert_eq!(resolve_external_open_reply(&mut backend_err), None);
+        assert_eq!(backend_err["value"]["success"], false);
+        assert_eq!(backend_err["value"]["error"]["code"], "not-found");
+
+        let mut ok_reply = json!({
+            "value": { "success": true, "data": { "path": safe_txt.to_string_lossy() } }
+        });
+        let expected_clean = normalize_clean_path(&safe_txt).unwrap();
+        assert_eq!(
+            resolve_external_open_reply(&mut ok_reply),
+            Some((ShellActionKind::LaunchFile(expected_clean), false))
+        );
+        assert_eq!(ok_reply["value"]["success"], true);
     }
 }

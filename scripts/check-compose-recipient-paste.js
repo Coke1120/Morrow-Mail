@@ -7,6 +7,8 @@ const path = require("node:path");
 const { JSDOM } = require("jsdom");
 const { renderer } = require("./check-ux-workflows");
 const pasteApi = require("../renderer/compose-recipient-paste");
+const composePolicy = require("../shared/compose-policy");
+const recipientSuggest = require("../shared/recipient-suggest");
 const windowScripts = require("../renderer/window-scripts");
 
 const indexHtml = fs.readFileSync(path.join(__dirname, "../renderer/index.html"), "utf8");
@@ -126,6 +128,40 @@ test("parseBatch, stripTrailingBlankLines, and parseRecipientTokens handle valid
   const oversized = pasteApi.parseBatch("a@example.com\n".repeat(5000), "", "To");
   assert.match(oversized.error, /64,000/);
   assert.equal(oversized.valid.length, 0);
+});
+
+test("recipientSuggest.applyChoice quotes RFC 5322 specials and backslashes across parseRecipientTokens and composePolicy.addresses", () => {
+  const cases = [
+    { name: "Ops: Team", email: "ops@example.com" },
+    { name: "Ops @ HQ", email: "ops@example.com" },
+    { name: "Jane (Work)", email: "jane@example.com" },
+    { name: "Jane (Work", email: "jane@example.com" },
+    { name: "Jane )", email: "jane@example.com" },
+    { name: "A\\B", email: "ab@example.com" },
+    { name: "Dr. Jane", email: "jane@example.com" },
+    { name: "Team [Ops]", email: "ops@example.com" },
+    { name: 'Doe, "J"', email: "jdoe@example.com" },
+    { name: "Team <Ops>", email: "ops@example.com" },
+    { name: "Team; Ops", email: "ops@example.com" },
+    { name: "Alice Wong", email: "alice@example.com" },
+  ];
+  for (const choice of cases) {
+    const endValue = recipientSuggest.applyChoice("existing@example.com, q", choice);
+    const endTokens = pasteApi.parseRecipientTokens(endValue);
+    assert.equal(endTokens.remainder, "", `end remainder for ${choice.name}`);
+    assert.deepStrictEqual(endTokens.chips.map(c => c.email), ["existing@example.com", choice.email]);
+    assert.deepStrictEqual(composePolicy.addresses(endValue), ["existing@example.com", choice.email]);
+
+    const midText = "existing@example.com, q, tail@example.com";
+    const midValue = recipientSuggest.applyChoice(midText, choice, recipientSuggest.recipientAt(midText, 23));
+    const midTokens = pasteApi.parseRecipientTokens(midValue);
+    assert.equal(midTokens.remainder, "", `mid remainder for ${choice.name}`);
+    assert.deepStrictEqual(midTokens.chips.map(c => c.email), ["existing@example.com", choice.email, "tail@example.com"]);
+    assert.deepStrictEqual(composePolicy.addresses(midValue), ["existing@example.com", choice.email, "tail@example.com"]);
+  }
+  assert.match(recipientSuggest.applyChoice("q", { name: "Ops: Team", email: "ops@example.com" }), /^"Ops: Team" <ops@example\.com>, $/);
+  assert.match(recipientSuggest.applyChoice("q", { name: "A\\B", email: "ab@example.com" }), /^"A\\\\B" <ab@example\.com>, $/);
+  assert.match(recipientSuggest.applyChoice("q", { name: "Alice Wong", email: "alice@example.com" }), /^Alice Wong <alice@example\.com>, $/);
 });
 
 test("window manifest isolates recipient paste/move scripts to compose/main, removes legacy triggers, and obeys CSP safety", () => {

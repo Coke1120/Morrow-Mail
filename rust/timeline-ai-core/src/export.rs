@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use crate::extract::{validate_document, MAX_DOC_BYTES};
+pub use crate::pdf::{export_pdf_bytes, export_pdf_bytes_with_font_data};
 
 const CASE_SECTIONS: [(&str, &str); 4] = [
     (
@@ -129,7 +130,7 @@ fn case_lines(doc: &Value) -> Vec<String> {
     lines
 }
 
-fn plain_lines(doc: &Value) -> Result<Vec<String>, &'static str> {
+pub(crate) fn plain_lines(doc: &Value) -> Result<Vec<String>, &'static str> {
     validate_document(doc)?;
     let cov = &doc["coverage"];
     let title = doc["title"].as_str().unwrap_or("Timeline");
@@ -483,53 +484,4 @@ pub fn export_html(doc: &Value) -> Result<String, &'static str> {
         content = content,
         appendix = appendix,
     ))
-}
-
-pub fn export_pdf_bytes(doc: &Value) -> Result<Vec<u8>, &'static str> {
-    let lines = plain_lines(doc)?;
-    let escaped_lines: Vec<String> = lines
-        .into_iter()
-        .take(45)
-        .enumerate()
-        .map(|(i, line)| {
-            let safe: String = line
-                .chars()
-                .filter(|c| c.is_ascii() && !c.is_control())
-                .map(|c| match c {
-                    '\\' | '(' | ')' => ' ',
-                    _ => c,
-                })
-                .take(90)
-                .collect();
-            let y = 760 - (i as i32 * 14);
-            format!("BT /F1 10 Tf 50 {y} Td ({safe}) Tj ET")
-        })
-        .collect();
-    let stream = escaped_lines.join("\n");
-    let obj1 = "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_string();
-    let obj2 = "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_string();
-    let obj3 = "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n".to_string();
-    let obj4 = format!(
-        "4 0 obj << /Length {} >> stream\n{stream}\nendstream endobj\n",
-        stream.len()
-    );
-    let obj5 =
-        "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n".to_string();
-
-    let mut pdf = String::from("%PDF-1.4\n");
-    let mut offsets = Vec::new();
-    for obj in [obj1, obj2, obj3, obj4, obj5] {
-        offsets.push(pdf.len());
-        pdf.push_str(&obj);
-    }
-    let xref_offset = pdf.len();
-    pdf.push_str("xref\n0 6\n0000000000 65535 f \n");
-    for off in offsets {
-        let _ = writeln!(pdf, "{off:010} 00000 n ");
-    }
-    let _ = write!(
-        pdf,
-        "trailer << /Size 6 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
-    );
-    Ok(pdf.into_bytes())
 }

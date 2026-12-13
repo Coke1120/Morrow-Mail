@@ -2495,70 +2495,87 @@ fn submit_draft_proposal(
         let mut store = manage::load_drafts_store(profile_dir)
             .map_err(|e| Failure::from(map_draft_error(&e)))?;
         let now_ms = unix_ms_i128();
-        let arr = store["proposals"]
-            .as_array_mut()
-            .ok_or_else(|| Failure::from("STORE_UNAVAILABLE"))?;
-        for row in arr.iter_mut() {
-            if row["status"] == "pending" && manage::draft_expired(row, now_ms) {
-                row["status"] = json!("expired");
+        let mut changed = false;
+        let existing_view = {
+            let arr = store["proposals"]
+                .as_array_mut()
+                .ok_or_else(|| Failure::from("STORE_UNAVAILABLE"))?;
+            for row in arr.iter_mut() {
+                if row["status"] == "pending" && manage::draft_expired(row, now_ms) {
+                    row["status"] = json!("expired");
+                    changed = true;
+                }
             }
-        }
-        if let Some(existing) = arr.iter().find(|row| {
-            row["clientId"].as_str() == Some(grant.client_id.as_str())
-                && row["idempotencyKey"].as_str() == Some(idempotency_key.as_str())
-        }) {
-            if existing["contentHash"].as_str() != Some(hash.as_str()) {
-                return Err(Failure::from("INVALID_REQUEST"));
+            if let Some(existing) = arr.iter().find(|row| {
+                row["clientId"].as_str() == Some(grant.client_id.as_str())
+                    && row["idempotencyKey"].as_str() == Some(idempotency_key.as_str())
+            }) {
+                if existing["contentHash"].as_str() != Some(hash.as_str()) {
+                    return Err(Failure::from("INVALID_REQUEST"));
+                }
+                Some(draft_remote_view(existing))
+            } else {
+                None
             }
-            let view = draft_remote_view(existing);
-            manage::save_drafts_store(profile_dir, &store)
-                .map_err(|e| Failure::from(map_draft_error(&e)))?;
+        };
+        if let Some(view) = existing_view {
+            if changed {
+                manage::save_drafts_store(profile_dir, &mut store)
+                    .map_err(|e| Failure::from(map_draft_error(&e)))?;
+            }
             return Ok(DraftWrite::Existing(view));
         }
-        let today = manage::today_utc();
-        let day_count = arr
-            .iter()
-            .filter(|row| {
-                row["clientId"].as_str() == Some(grant.client_id.as_str())
-                    && row["createdAt"].as_str().and_then(|s| s.get(..10)) == Some(today.as_str())
-            })
-            .count();
-        if day_count >= DRAFTS_PER_DAY {
-            return Err(Failure::from("RATE_LIMITED"));
-        }
-        let pending_count = arr
-            .iter()
-            .filter(|row| {
-                row["clientId"].as_str() == Some(grant.client_id.as_str())
-                    && row["status"] == "pending"
-            })
-            .count();
-        if pending_count >= DRAFTS_PENDING {
-            return Err(Failure::from("RATE_LIMITED"));
-        }
-        let id_hex = Uuid::new_v4().simple().to_string();
-        let row = json!({
-            "id": format!("dprop-{}", &id_hex[..18]),
-            "accountId": account_id,
-            "clientId": grant.client_id,
-            "to": to,
-            "cc": cc,
-            "bcc": bcc,
-            "subject": subject,
-            "bodyText": body_text,
-            "inReplyToMessageId": in_reply_to,
-            "idempotencyKey": idempotency_key,
-            "contentHash": hash,
-            "status": "pending",
-            "revision": 1,
-            "createdAt": observed_at_ms(),
-            "expiresAt": iso_after_ms(now_ms + DRAFT_TTL_MS as i128),
-            "openedAt": Value::Null,
-            "reviewHash": Value::Null,
-        });
-        let view = draft_remote_view(&row);
-        arr.push(row);
-        manage::save_drafts_store(profile_dir, &store)
+        let view = {
+            let arr = store["proposals"]
+                .as_array_mut()
+                .ok_or_else(|| Failure::from("STORE_UNAVAILABLE"))?;
+            let today = manage::today_utc();
+            let day_count = arr
+                .iter()
+                .filter(|row| {
+                    row["clientId"].as_str() == Some(grant.client_id.as_str())
+                        && row["createdAt"].as_str().and_then(|s| s.get(..10))
+                            == Some(today.as_str())
+                })
+                .count();
+            if day_count >= DRAFTS_PER_DAY {
+                return Err(Failure::from("RATE_LIMITED"));
+            }
+            let pending_count = arr
+                .iter()
+                .filter(|row| {
+                    row["clientId"].as_str() == Some(grant.client_id.as_str())
+                        && row["status"] == "pending"
+                })
+                .count();
+            if pending_count >= DRAFTS_PENDING {
+                return Err(Failure::from("RATE_LIMITED"));
+            }
+            let id_hex = Uuid::new_v4().simple().to_string();
+            let row = json!({
+                "id": format!("dprop-{}", &id_hex[..18]),
+                "accountId": account_id,
+                "clientId": grant.client_id,
+                "to": to,
+                "cc": cc,
+                "bcc": bcc,
+                "subject": subject,
+                "bodyText": body_text,
+                "inReplyToMessageId": in_reply_to,
+                "idempotencyKey": idempotency_key,
+                "contentHash": hash,
+                "status": "pending",
+                "revision": 1,
+                "createdAt": observed_at_ms(),
+                "expiresAt": iso_after_ms(now_ms + DRAFT_TTL_MS as i128),
+                "openedAt": Value::Null,
+                "reviewHash": Value::Null,
+            });
+            let view = draft_remote_view(&row);
+            arr.push(row);
+            view
+        };
+        manage::save_drafts_store(profile_dir, &mut store)
             .map_err(|e| Failure::from(map_draft_error(&e)))?;
         Ok(DraftWrite::Created(view))
     })?;
@@ -2587,27 +2604,34 @@ fn list_draft_proposals(
         let mut store = manage::load_drafts_store(profile_dir)
             .map_err(|e| Failure::from(map_draft_error(&e)))?;
         let now_ms = unix_ms_i128();
-        let arr = store["proposals"]
-            .as_array_mut()
-            .ok_or_else(|| Failure::from("STORE_UNAVAILABLE"))?;
-        for row in arr.iter_mut() {
-            if row["status"] == "pending" && manage::draft_expired(row, now_ms) {
-                row["status"] = json!("expired");
+        let mut changed = false;
+        let (items, more) = {
+            let arr = store["proposals"]
+                .as_array_mut()
+                .ok_or_else(|| Failure::from("STORE_UNAVAILABLE"))?;
+            for row in arr.iter_mut() {
+                if row["status"] == "pending" && manage::draft_expired(row, now_ms) {
+                    row["status"] = json!("expired");
+                    changed = true;
+                }
             }
+            let matching: Vec<Value> = arr
+                .iter()
+                .filter(|row| {
+                    row["clientId"].as_str() == Some(grant.client_id.as_str())
+                        && row["accountId"].as_str() == Some(account_id)
+                        && row["status"] == "pending"
+                })
+                .map(draft_remote_view)
+                .collect();
+            let more = matching.len() > limit;
+            let items = matching.into_iter().take(limit).collect();
+            (items, more)
+        };
+        if changed {
+            manage::save_drafts_store(profile_dir, &mut store)
+                .map_err(|e| Failure::from(map_draft_error(&e)))?;
         }
-        let matching: Vec<Value> = arr
-            .iter()
-            .filter(|row| {
-                row["clientId"].as_str() == Some(grant.client_id.as_str())
-                    && row["accountId"].as_str() == Some(account_id)
-                    && row["status"] == "pending"
-            })
-            .map(draft_remote_view)
-            .collect();
-        let more = matching.len() > limit;
-        let items = matching.into_iter().take(limit).collect();
-        manage::save_drafts_store(profile_dir, &store)
-            .map_err(|e| Failure::from(map_draft_error(&e)))?;
         Ok((items, more))
     })?;
     let mut meta = host_meta();
@@ -4394,5 +4418,182 @@ mod tests {
                 .unwrap()["state"],
             "unknown"
         );
+    }
+
+    #[test]
+    fn draft_store_prunes_terminal_rows_near_cap_and_list_skips_unchanged_rewrite() {
+        let dir = TempDir::new("draft-prune");
+        let ops = MockMailOps::default();
+        let grant = Grant {
+            client_id: "client-drafts".to_owned(),
+            installation_id: "install-1".to_owned(),
+            verifier: [0u8; 32],
+            revision: 1,
+            expires_at: None,
+            account_ids: vec!["acct-1".to_owned()],
+            capabilities: vec![
+                "draft.proposals.create".to_owned(),
+                "agent.proposals.read".to_owned(),
+            ],
+        };
+        let chunk = "x".repeat(MAX_BODY_BYTES);
+        let make_row = |id: &str, status: &str, expires_at: &str| {
+            json!({
+                "id": id,
+                "accountId": "acct-1",
+                "clientId": "client-drafts",
+                "to": ["rcpt@example.invalid"],
+                "cc": [],
+                "bcc": [],
+                "subject": id,
+                "bodyText": chunk,
+                "inReplyToMessageId": "",
+                "idempotencyKey": format!("key-{id}"),
+                "contentHash": "hash",
+                "status": status,
+                "revision": 1,
+                "createdAt": "2020-01-01T00:00:00Z",
+                "expiresAt": expires_at,
+                "openedAt": Value::Null,
+                "reviewHash": Value::Null,
+            })
+        };
+
+        // Case 1: Store near DRAFT_STORE_CAP with expired terminal rows + 1 active pending row.
+        let mut rows = vec![make_row("dprop-keep-pending", "pending", "2099-01-01T00:00:00Z")];
+        let statuses = ["expired", "opened", "dismissed"];
+        let mut idx = 0usize;
+        loop {
+            let candidate = make_row(
+                &format!("dprop-old-{idx:03}"),
+                statuses[idx % statuses.len()],
+                "2020-01-02T00:00:00Z",
+            );
+            rows.push(candidate);
+            let serialized = format!("{}\n", json!({ "version": 1, "proposals": rows }));
+            if serialized.len() > manage::DRAFT_STORE_CAP - MAX_BODY_BYTES / 2 {
+                if serialized.len() > manage::DRAFT_STORE_CAP {
+                    rows.pop();
+                }
+                break;
+            }
+            idx += 1;
+        }
+        let store_path = dir.0.join("bot-draft-proposals.json");
+        let initial_bytes = format!("{}\n", json!({ "version": 1, "proposals": rows }));
+        assert!(initial_bytes.len() <= manage::DRAFT_STORE_CAP);
+        assert!(initial_bytes.len() + MAX_BODY_BYTES > manage::DRAFT_STORE_CAP);
+        fs::write(&store_path, &initial_bytes).unwrap();
+
+        // list_draft_proposals with no state transitions must not rewrite disk.
+        let listed_before = list_draft_proposals(&dir.0, &grant, "acct-1", 20).unwrap();
+        assert_eq!(listed_before.data["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            listed_before.data["items"][0]["proposalId"],
+            "dprop-keep-pending"
+        );
+        assert_eq!(fs::read_to_string(&store_path).unwrap(), initial_bytes);
+
+        // Submitting a new max-body draft must prune expired terminal rows instead of failing with REQUEST_TOO_LARGE.
+        let submitted = submit_draft_proposal(
+            &dir.0,
+            &ops,
+            &grant,
+            "acct-1",
+            &json!({
+                "accountId": "acct-1",
+                "idempotencyKey": "new-near-cap-1",
+                "to": ["rcpt@example.invalid"],
+                "subject": "Fresh Draft",
+                "bodyText": chunk,
+            }),
+        )
+        .unwrap();
+        assert_eq!(submitted.data["status"], "pending");
+        let after_submit: Value =
+            serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
+        let kept_ids: Vec<&str> = after_submit["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(kept_ids.len(), 2);
+        assert!(kept_ids.contains(&"dprop-keep-pending"));
+        let listed_after = list_draft_proposals(&dir.0, &grant, "acct-1", 20).unwrap();
+        assert_eq!(listed_after.data["items"].as_array().unwrap().len(), 2);
+
+        // Case 2: Store near DRAFT_STORE_CAP with unexpired opened/dismissed rows + 1 pending row trims oldest terminal rows.
+        let mut unexpired_rows = vec![
+            make_row("dprop-term-oldest", "opened", "2099-01-01T00:00:00Z"),
+            make_row("dprop-keep-active", "pending", "2099-01-01T00:00:00Z"),
+        ];
+        let mut j = 0usize;
+        loop {
+            let candidate = make_row(
+                &format!("dprop-term-{j:03}"),
+                if j.is_multiple_of(2) { "opened" } else { "dismissed" },
+                "2099-01-01T00:00:00Z",
+            );
+            unexpired_rows.push(candidate);
+            let serialized = format!("{}\n", json!({ "version": 1, "proposals": unexpired_rows }));
+            if serialized.len() > manage::DRAFT_STORE_CAP - MAX_BODY_BYTES / 2 {
+                if serialized.len() > manage::DRAFT_STORE_CAP {
+                    unexpired_rows.pop();
+                }
+                break;
+            }
+            j += 1;
+        }
+        let unexpired_bytes = format!("{}\n", json!({ "version": 1, "proposals": unexpired_rows }));
+        assert!(unexpired_bytes.len() <= manage::DRAFT_STORE_CAP);
+        assert!(unexpired_bytes.len() + MAX_BODY_BYTES > manage::DRAFT_STORE_CAP);
+        fs::write(&store_path, &unexpired_bytes).unwrap();
+
+        submit_draft_proposal(
+            &dir.0,
+            &ops,
+            &grant,
+            "acct-1",
+            &json!({
+                "accountId": "acct-1",
+                "idempotencyKey": "new-near-cap-2",
+                "to": ["rcpt@example.invalid"],
+                "subject": "Fresh Draft 2",
+                "bodyText": chunk,
+            }),
+        )
+        .unwrap();
+        let trimmed_raw = fs::read_to_string(&store_path).unwrap();
+        assert!(trimmed_raw.len() <= manage::DRAFT_STORE_CAP);
+        let trimmed: Value = serde_json::from_str(&trimmed_raw).unwrap();
+        let trimmed_ids: Vec<&str> = trimmed["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert!(trimmed_ids.contains(&"dprop-keep-active"));
+        assert!(!trimmed_ids.contains(&"dprop-term-oldest"));
+
+        // Case 3: list_draft_proposals transitions newly expired pending rows and prunes them on disk.
+        let mixed = json!({
+            "version": 1,
+            "proposals": [
+                make_row("dprop-just-expired", "pending", "2020-01-01T00:00:00Z"),
+                make_row("dprop-still-valid", "pending", "2099-01-01T00:00:00Z"),
+            ]
+        });
+        fs::write(&store_path, format!("{mixed}\n")).unwrap();
+        let listed_mixed = list_draft_proposals(&dir.0, &grant, "acct-1", 20).unwrap();
+        assert_eq!(listed_mixed.data["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            listed_mixed.data["items"][0]["proposalId"],
+            "dprop-still-valid"
+        );
+        let cleaned: Value =
+            serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
+        assert_eq!(cleaned["proposals"].as_array().unwrap().len(), 1);
+        assert_eq!(cleaned["proposals"][0]["id"], "dprop-still-valid");
     }
 }
