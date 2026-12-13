@@ -516,35 +516,103 @@ fn form_encode(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn build_http1_request(
+    method: &str,
+    host_header: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+    accept_identity: bool,
+) -> Result<String, ApiError> {
+    if !is_http_token(method) {
+        return Err(ApiError::new("invalid", "Invalid HTTP method."));
+    }
+    if host_header.is_empty()
+        || host_header
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '?' | '#'))
+    {
+        return Err(ApiError::new("invalid", "Invalid provider host."));
+    }
+    if !path.starts_with('/')
+        || path
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '#')
+    {
+        return Err(ApiError::new("invalid", "Invalid provider URL path."));
+    }
+    let payload = body.unwrap_or("");
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
+    if accept_identity {
+        req.push_str("Accept-Encoding: identity\r\n");
+    }
+    for (k, v) in headers {
+        if !is_http_token(k) || v.chars().any(char::is_control) {
+            return Err(ApiError::new("invalid", "Invalid HTTP header."));
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !payload.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    req.push_str(payload);
+    Ok(req)
+}
+
 pub fn http_request(
     url: &str,
     method: &str,
     headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> Result<ApiResponse, ApiError> {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '#')
+    {
+        return Err(ApiError::new("invalid", "Invalid provider URL."));
+    }
     if let Some(rest) = url.strip_prefix("http://127.0.0.1:") {
-        let (port_str, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let (port_str, raw_path) = rest.split_once('/').unwrap_or((rest, ""));
         let port: u16 = port_str
             .parse()
-            .map_err(|_| ApiError::new("invalid", "Invalid loopback port"))?;
-        let path = format!("/{path}");
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| ApiError::new("invalid", "Invalid loopback port"))?;
+        let path = format!("/{raw_path}");
+        let host_header = format!("127.0.0.1:{port}");
+        let req = build_http1_request(method, &host_header, &path, headers, body, false)?;
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT).map_err(|_| {
             ApiError::new("provider", "Could not connect to provider endpoint.").retryable(true)
         })?;
         let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
         let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
-        let payload = body.unwrap_or("");
-        let mut req =
-            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
-        for (k, v) in headers {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-        if !payload.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
-            req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
-        }
-        req.push_str("\r\n");
-        req.push_str(payload);
         stream
             .write_all(req.as_bytes())
             .and_then(|()| stream.flush())
@@ -570,11 +638,20 @@ pub fn http_request(
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| ApiError::new("invalid", "Provider URLs must use HTTPS."))?;
-    let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = host_port
-        .split_once(':')
-        .map_or((host_port, 443u16), |(h, p)| (h, p.parse().unwrap_or(443)));
-    let path = format!("/{path}");
+    let (host_port, raw_path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => {
+            let parsed = p
+                .parse::<u16>()
+                .ok()
+                .filter(|&n| n != 0)
+                .ok_or_else(|| ApiError::new("invalid", "Invalid provider port."))?;
+            (h, parsed)
+        }
+        None => (host_port, 443u16),
+    };
+    let path = format!("/{raw_path}");
+    let req = build_http1_request(method, host, &path, headers, body, true)?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -609,19 +686,6 @@ pub fn http_request(
             .await
             .map_err(|_| ApiError::new("provider", "TLS handshake timed out.").retryable(true))?
             .map_err(|_| ApiError::new("provider", "TLS handshake failed."))?;
-
-        let payload = body.unwrap_or("");
-        let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
-        );
-        for (k, v) in headers {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-        if !payload.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
-            req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
-        }
-        req.push_str("\r\n");
-        req.push_str(payload);
 
         tokio::time::timeout(HTTP_TIMEOUT, async {
             tls.write_all(req.as_bytes()).await?;
@@ -1081,10 +1145,12 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    pub(crate) static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     struct LocalRulesHost {
         dir: std::path::PathBuf,
@@ -1139,6 +1205,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
+            let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -1366,5 +1433,52 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_request_rejects_request_splitting_in_url_method_and_headers() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            }
+        });
+
+        let split_url =
+            format!("http://127.0.0.1:{port}/v1.0/me/rules HTTP/1.1\r\nX-Injected: 1\r\n\r\n");
+        let err_url = http_request(&split_url, "DELETE", &[], None).unwrap_err();
+        assert_eq!(err_url.code, "invalid");
+
+        let ok_url = format!("http://127.0.0.1:{port}/v1.0/me/rules");
+        let err_method = http_request(&ok_url, "DELETE /evil HTTP/1.1\r\n", &[], None).unwrap_err();
+        assert_eq!(err_method.code, "invalid");
+
+        let err_hdr =
+            http_request(&ok_url, "GET", &[("X-Test", "ok\r\nEvil: 1")], None).unwrap_err();
+        assert_eq!(err_hdr.code, "invalid");
+
+        let err_https = http_request(
+            "https://graph.microsoft.com/v1.0/me/rules HTTP/1.1\r\nX-Evil: 1",
+            "GET",
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_https.code, "invalid");
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }

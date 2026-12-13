@@ -683,4 +683,66 @@ mod tests {
             11
         );
     }
+
+    #[test]
+    fn upload_attachment_fails_explicitly_on_readonly_or_locked_sqlite_without_orphan_upload() {
+        // Case A: read-only mail.sqlite must fail explicitly and not retain an in-memory upload.
+        let dir_ro = TempDirGuard::new("upload-ro");
+        seed_test_db(dir_ro.path(), b"From: a@b\r\nSubject: Hi\r\n\r\nBody");
+        let db_ro = dir_ro.path().join("mail.sqlite");
+        let mut perms = fs::metadata(&db_ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&db_ro, perms).unwrap();
+
+        let mut compose_ro = StubHost::new(dir_ro.path().to_path_buf(), Window::Compose, None);
+        let res_ro = dispatch(
+            &mut compose_ro,
+            "mail:uploadAttachment",
+            &json!({
+                "filename": "ro.txt",
+                "mimeType": "text/plain",
+                "fileBytes": STANDARD.encode(b"readonly-should-fail")
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            res_ro["value"]["success"], false,
+            "upload to read-only mail.sqlite must fail: {res_ro}"
+        );
+        assert_eq!(res_ro["value"]["error"]["code"], "mail_db");
+        assert_eq!(
+            store::uploaded_blob_count(dir_ro.path()),
+            0,
+            "failed upload must not leave orphan entry in uploads map"
+        );
+
+        // Case B: SQLite locked by another EXCLUSIVE writer must fail explicitly without orphan upload.
+        let dir_lock = TempDirGuard::new("upload-locked");
+        seed_test_db(dir_lock.path(), b"From: a@b\r\nSubject: Hi\r\n\r\nBody");
+        let locker = Connection::open(dir_lock.path().join("mail.sqlite")).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let mut compose_lock = StubHost::new(dir_lock.path().to_path_buf(), Window::Compose, None);
+        let res_lock = dispatch(
+            &mut compose_lock,
+            "mail:uploadAttachment",
+            &json!({
+                "filename": "locked.txt",
+                "mimeType": "text/plain",
+                "fileBytes": STANDARD.encode(b"locked-should-fail")
+            }),
+        )
+        .unwrap();
+        drop(locker);
+        assert_eq!(
+            res_lock["value"]["success"], false,
+            "upload to locked mail.sqlite must fail: {res_lock}"
+        );
+        assert_eq!(res_lock["value"]["error"]["code"], "mail_db");
+        assert_eq!(
+            store::uploaded_blob_count(dir_lock.path()),
+            0,
+            "locked upload failure must not leave orphan entry in uploads map"
+        );
+    }
 }

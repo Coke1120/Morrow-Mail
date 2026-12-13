@@ -5,7 +5,7 @@ use crate::net::{
     api_json, gate_account, now_ms, run_managesieve, AccountRow, ApiError, TestLoopbackEndpoints,
 };
 use crate::rules_store::{
-    account_by_id, annotate_rule_kinds, assert_not_self_block, backend_for,
+    account_by_id, annotate_rule_kinds, assert_not_self_block, backend_for, clean_rule_id,
     create_graph_rule_with_sequence, delete_blocked_sender_rule, delete_gmail_rule,
     delete_graph_rule, delete_local_rule, enable_local_rule, folders_for,
     is_equivalent_block_sender_rule, list_blocked_sender_rules_map, list_gmail_destinations,
@@ -1074,17 +1074,20 @@ fn handle_delete_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value 
     let Some(account) = account_by_id(&db, account_id_param(payload)) else {
         return fail("no_account", "Connect the mailbox first.");
     };
-    let rule_id = payload["ruleId"]
+    let raw_rule_id = payload["ruleId"]
         .as_str()
         .or_else(|| payload["id"].as_str())
-        .unwrap_or("")
-        .trim();
-    if rule_id.is_empty() {
+        .unwrap_or("");
+    if raw_rule_id.trim().is_empty() {
         return fail("invalid", "Choose a rule.");
+    }
+    let rule_id = clean_rule_id(raw_rule_id);
+    if rule_id.is_empty() {
+        return fail("invalid", "That rule id is not valid.");
     }
     let backend = backend_for(&account);
     if backend == "imap" {
-        return match delete_local_rule(&db, &account.id, rule_id) {
+        return match delete_local_rule(&db, &account.id, &rule_id) {
             Ok(()) => ok(json!({ "id": rule_id, "deleted": true })),
             Err(err) => fail_api(err),
         };
@@ -1112,13 +1115,13 @@ fn handle_delete_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value 
     };
 
     let res = if backend == "gmail" {
-        delete_gmail_rule(host, &account, rule_id, check_current)
+        delete_gmail_rule(host, &account, &rule_id, check_current)
     } else {
-        delete_graph_rule(host, &account, rule_id, check_current)
+        delete_graph_rule(host, &account, &rule_id, check_current)
     };
     match res {
         Ok(()) => {
-            if let Err(err) = delete_blocked_sender_rule(&db, &account.id, rule_id) {
+            if let Err(err) = delete_blocked_sender_rule(&db, &account.id, &rule_id) {
                 return fail_api(err);
             }
             ok(json!({ "id": rule_id, "deleted": true }))
@@ -1135,10 +1138,11 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    use crate::net::tests::ENV_LOCK;
 
     struct TestHost {
         dir: PathBuf,
@@ -2459,6 +2463,212 @@ mod tests {
         assert_eq!(
             posted[0]["displayName"],
             "Blocked sender: fallback@spam.example"
+        );
+    }
+
+    #[test]
+    fn delete_inbox_rule_rejects_path_traversal_and_request_splitting_without_outbound_http() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut host = TestHost::new("delete-rule-id-sec");
+        {
+            let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+                 VALUES ('g-sec', 'ada@gmail.com', 'ada@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 100, 'oauth2', 'gmail_api')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, auth_kind, mail_transport)
+                 VALUES ('m-sec', 'bob@outlook.com', 'bob@outlook.com', 'outlook', 'outlook.office365.com', 993, 1, 'smtp.office365.com', 587, 1, 100, 'oauth2', 'imap')",
+                [],
+            )
+            .unwrap();
+        }
+        let cid = "sec-client.apps.googleusercontent.com";
+        host.write_secret(
+            "g-sec",
+            &json!({
+                "provider": "google",
+                "purpose": "imap",
+                "accessToken": "at-g",
+                "refreshToken": "rt-g",
+                "expiresAtMs": 9_999_999_999_999i64,
+                "grantedScopes": "https://www.googleapis.com/auth/gmail.settings.basic https://www.googleapis.com/auth/gmail.modify",
+                "googleClientId": cid,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        host.write_secret(
+            "m-sec:bundle",
+            &json!({
+                "provider": "microsoft",
+                "purpose": "bundle",
+                "accessToken": "at-m",
+                "refreshToken": "rt-m",
+                "expiresAtMs": 9_999_999_999_999i64,
+                "grantedScopes": "offline_access User.Read Mail.ReadWrite MailboxSettings.ReadWrite",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = api_srv.local_addr().unwrap().port();
+        api_srv.set_nonblocking(true).unwrap();
+        let seen_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_requests);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let a_handle = thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut s, _)) = api_srv.accept() else {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+
+        std::fs::write(
+            host.dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": cid, "client_secret": "g-sec" } }).to_string(),
+        )
+        .unwrap();
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": api_port, "graphPort": api_port, "nowMs": 10_000 }).to_string(),
+        );
+
+        let malicious_ids = [
+            "../messages/msg-1",
+            "r1/sub",
+            "r1\\sub",
+            "..",
+            ".",
+            "%2e%2e",
+            "r1?alt=json",
+            "r1#frag",
+            "r1 HTTP/1.1\r\nX-Injected: 1",
+            "r1\nInjected",
+            "r1\tTab",
+            "r1 ",
+            " r1",
+            "r1\u{7f}",
+            "r1\u{85}",
+        ];
+        for acct in ["g-sec", "m-sec"] {
+            for bad in malicious_ids {
+                let res = dispatch(
+                    &mut host,
+                    "mail:deleteInboxRule",
+                    &json!({ "accountId": acct, "ruleId": bad }),
+                )
+                .unwrap();
+                assert_eq!(
+                    res["value"]["success"], false,
+                    "expected reject for account={acct} ruleId={bad:?}, got {res}"
+                );
+                assert_eq!(
+                    res["value"]["error"]["code"], "invalid",
+                    "expected invalid code for account={acct} ruleId={bad:?}, got {res}"
+                );
+
+                let save_res = dispatch(
+                    &mut host,
+                    "mail:saveInboxRule",
+                    &json!({
+                        "accountId": acct,
+                        "rule": {
+                            "id": bad,
+                            "name": "Bad ID Rule",
+                            "match": { "from": "a@example.test" },
+                            "actions": { "markRead": true }
+                        }
+                    }),
+                )
+                .unwrap();
+                assert_eq!(
+                    save_res["value"]["success"], false,
+                    "expected save reject for account={acct} rule.id={bad:?}, got {save_res}"
+                );
+                assert_eq!(save_res["value"]["error"]["code"], "invalid");
+            }
+        }
+
+        // Direct store helpers also reject unsafe rule IDs before outbound HTTP.
+        let g_acct = AccountRow {
+            id: "g-sec".to_owned(),
+            email: "ada@gmail.com".to_owned(),
+            username: "ada@gmail.com".to_owned(),
+            profile: "gmail".to_owned(),
+            auth_kind: "oauth2".to_owned(),
+            mail_transport: "gmail_api".to_owned(),
+            imap_host: "imap.gmail.com".to_owned(),
+            imap_port: 993,
+            imap_tls: true,
+            created_at: 100,
+            gmail_generation: Some(1),
+        };
+        assert_eq!(
+            delete_gmail_rule(&mut host, &g_acct, "../evil", |_| Ok(()))
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
+        assert_eq!(
+            delete_graph_rule(&mut host, &g_acct, "r1\r\nHost: evil", |_| Ok(()))
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
+
+        // IMAP folder move destinations with '/' and spaces still validate cleanly.
+        {
+            let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+                 VALUES ('imap-slash', 'u@example.test', 'u@example.test', 'custom', '127.0.0.1', 993, 1, '127.0.0.1', 465, 1, 100)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO folders (account_id, path, name, well_known, uid_cursor)
+                 VALUES ('imap-slash', 'Archive/2026', '2026', '', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let imap_save = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "accountId": "imap-slash",
+                "rule": {
+                    "name": "Nested Folder Rule",
+                    "match": { "from": "a@example.test" },
+                    "actions": { "moveToId": "Archive/2026" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(imap_save["value"]["success"], true, "{imap_save}");
+
+        std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        a_handle.join().unwrap();
+        assert!(
+            seen_requests.lock().unwrap().is_empty(),
+            "malicious ruleId must not issue outbound HTTP requests: {:?}",
+            *seen_requests.lock().unwrap()
         );
     }
 }
