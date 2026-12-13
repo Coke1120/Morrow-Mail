@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::{
     compose::{ComposeWindows, Origin, MAX_COMPOSE_BYTES},
     dev_profile::{LaunchMode, ISOLATED_MAIL_FLAG, WRITER_SNAPSHOT_FLAG},
@@ -1082,6 +1084,65 @@ fn spawn_winrt_shell_action(action: ShellActionKind) {
             eprintln!("Windows attachment shell action failed: {err}");
         }
     });
+}
+
+struct PendingNativeDialog {
+    token: u64,
+    source: Source,
+    id: Option<u64>,
+    channel: String,
+    request: Value,
+    spec: NativeDialogKind,
+}
+
+struct DialogCompletionGuard {
+    proxy: EventLoopProxy<HostEvent>,
+    pending: Option<PendingNativeDialog>,
+}
+
+impl DialogCompletionGuard {
+    fn complete(&mut self, outcome: NativeDialogOutcome) {
+        if let Some(pending) = self.pending.take() {
+            let _ = self.proxy.send_event(HostEvent::NativeDialogCompleted {
+                token: pending.token,
+                source: pending.source,
+                id: pending.id,
+                channel: pending.channel,
+                request: pending.request,
+                spec: pending.spec,
+                outcome,
+            });
+        }
+    }
+}
+
+impl Drop for DialogCompletionGuard {
+    fn drop(&mut self) {
+        self.complete(NativeDialogOutcome::Cancelled);
+    }
+}
+
+fn spawn_native_dialog_thread(
+    proxy: EventLoopProxy<HostEvent>,
+    owner_hwnd: isize,
+    pending: PendingNativeDialog,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("morrow-win-dialog".to_owned())
+        .spawn(move || {
+            let mut guard = DialogCompletionGuard {
+                proxy,
+                pending: Some(pending),
+            };
+            let outcome = guard
+                .pending
+                .as_ref()
+                .map_or(NativeDialogOutcome::Cancelled, |item| {
+                    crate::os_dialogs_ffi::run_native_dialog(owner_hwnd, &item.spec)
+                });
+            guard.complete(outcome);
+        })
+        .map(|_| ())
 }
 
 fn execute_winrt_shell_action(action: &ShellActionKind) -> Result<(), String> {
@@ -2732,29 +2793,42 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             "A native dialog is already open for this window.",
                                         )
                                     } else {
-                                        dialog_seq = dialog_seq.wrapping_add(1);
-                                        let token = dialog_seq;
-                                        active_dialogs.insert(slot, (token, reader_gen));
-                                        // S1 non-blocking state machine: complete asynchronously as Cancelled
-                                        // (including fail-closed confirmed=false on mail:unsubscribe) until S2
-                                        // wires the STA Win32 COM dialog thread.
-                                        if proxy
-                                            .send_event(HostEvent::NativeDialogCompleted {
-                                                token,
-                                                source,
-                                                id,
-                                                channel: channel.to_owned(),
-                                                request: request.clone(),
-                                                spec,
-                                                outcome: NativeDialogOutcome::Cancelled,
-                                            })
-                                            .is_ok()
-                                        {
-                                            deferred = true;
-                                            Value::Null
-                                        } else {
-                                            active_dialogs.remove(&slot);
+                                        let owner_hwnd = match source {
+                                            Source::Main => window.hwnd(),
+                                            Source::Reader(gen_id) => reader
+                                                .as_ref()
+                                                .filter(|r| r.generation == gen_id)
+                                                .map_or(0, |r| r.window.hwnd()),
+                                            _ => 0,
+                                        };
+                                        if owner_hwnd == 0 {
                                             dialog_error_envelope("Window closed")
+                                        } else {
+                                            dialog_seq = dialog_seq.wrapping_add(1);
+                                            let token = dialog_seq;
+                                            active_dialogs.insert(slot, (token, reader_gen));
+                                            if spawn_native_dialog_thread(
+                                                proxy.clone(),
+                                                owner_hwnd,
+                                                PendingNativeDialog {
+                                                    token,
+                                                    source,
+                                                    id,
+                                                    channel: channel.to_owned(),
+                                                    request: request.clone(),
+                                                    spec,
+                                                },
+                                            )
+                                            .is_ok()
+                                            {
+                                                deferred = true;
+                                                Value::Null
+                                            } else {
+                                                active_dialogs.remove(&slot);
+                                                dialog_error_envelope(
+                                                    "Failed to start native dialog.",
+                                                )
+                                            }
                                         }
                                     }
                                 }
