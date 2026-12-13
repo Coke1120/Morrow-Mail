@@ -1500,24 +1500,23 @@ pub(crate) fn resolve_draft_backend<E: PlatformEffects>(
         return Err("Add an API key in Morrow Mail → AI Setup.".to_owned());
     }
 
-    let model = if let Some(env_model) = env.model.as_deref() {
-        env_model.to_owned()
-    } else if let Some(file_model) = ai_json.get("model").and_then(Value::as_str) {
-        file_model.trim().to_owned()
-    } else {
-        DEFAULT_MODEL.to_owned()
-    };
-    if model.is_empty() {
-        return Err("Choose a model in Morrow Mail → AI Setup.".to_owned());
-    }
+    let model = ai_json
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env.model.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(DEFAULT_MODEL)
+        .to_owned();
 
-    let base_url = env
-        .base_url
-        .as_deref()
+    let base_url = ai_json
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .or_else(|| {
-            ai_json
-                .get("baseUrl")
-                .and_then(Value::as_str)
+            env.base_url
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
@@ -1536,10 +1535,6 @@ fn resolve_api_key<E: PlatformEffects>(
     env: &EnvOverrides,
     ai_json: &Value,
 ) -> Result<String, String> {
-    if let Some(key) = env.api_key.as_deref().filter(|s| !s.is_empty()) {
-        return Ok(key.to_owned());
-    }
-
     if let Some(raw) = core
         .with_effects(|effects| effects.read_secret(API_KEY_SECRET))
         .map_err(|_| KEYCHAIN_LOCKED_MSG.to_owned())?
@@ -1558,10 +1553,29 @@ fn resolve_api_key<E: PlatformEffects>(
         }
     }
 
-    Ok(ai_json
+    if let Some(raw) = core
+        .with_effects(|effects| effects.read_secret("ai:apiKey"))
+        .map_err(|_| KEYCHAIN_LOCKED_MSG.to_owned())?
+    {
+        if let Some(key) = parse_api_key_secret(&raw, true) {
+            return Ok(key);
+        }
+    }
+
+    if let Some(key) = ai_json
         .get("apiKey")
         .and_then(Value::as_str)
         .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(key.to_owned());
+    }
+
+    Ok(env
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("")
         .to_owned())
 }
@@ -2696,6 +2710,116 @@ mod tests {
                 label,
                 format!("API / custom endpoint · {expected_label_host}")
             );
+        }
+    }
+
+    #[test]
+    fn r5_a1_resolve_draft_backend_prefers_saved_config_over_env_overrides() {
+        let dir = temp_profile();
+        let env = super::EnvOverrides {
+            base_url: Some("https://env-override.invalid/v1".to_owned()),
+            model: Some("env-model".to_owned()),
+            api_key: Some("sk-env-override".to_owned()),
+        };
+
+        // 1. Saved ai.json + SecretStore win over EnvOverrides in api_key mode.
+        fs::write(
+            dir.path().join("ai.json"),
+            json!({
+                "authMode": "api_key",
+                "baseUrl": "https://saved.example.invalid/v1",
+                "model": "saved-model",
+                "apiKey": "sk-file-key"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut effects = DraftTestEffects::default();
+        effects
+            .write_secret("ai:api_key", &json!({ "apiKey": "sk-secret-key" }).to_string())
+            .unwrap();
+        let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+        match super::resolve_draft_backend(&core, &env).unwrap() {
+            super::DraftBackend::ApiKey {
+                url,
+                model,
+                api_key,
+            } => {
+                assert_eq!(url, "https://saved.example.invalid/v1/chat/completions");
+                assert_eq!(model, "saved-model");
+                assert_eq!(api_key, "sk-secret-key");
+            }
+            super::DraftBackend::ChatGpt { .. } => {
+                panic!("expected ApiKey backend")
+            }
+        }
+
+        // 2. When ai.json omits baseUrl/model and SecretStore lacks key, fall back to EnvOverrides.
+        fs::write(
+            dir.path().join("ai.json"),
+            json!({ "authMode": "api_key" }).to_string(),
+        )
+        .unwrap();
+        let core_empty = LiveCore::new(dir.path().to_owned(), DraftTestEffects::default()).unwrap();
+        match super::resolve_draft_backend(&core_empty, &env).unwrap() {
+            super::DraftBackend::ApiKey {
+                url,
+                model,
+                api_key,
+            } => {
+                assert_eq!(url, "https://env-override.invalid/v1/chat/completions");
+                assert_eq!(model, "env-model");
+                assert_eq!(api_key, "sk-env-override");
+            }
+            super::DraftBackend::ChatGpt { .. } => {
+                panic!("expected ApiKey backend")
+            }
+        }
+
+        // 3. chatgpt mode completely ignores EnvOverrides.
+        fs::write(
+            dir.path().join("ai.json"),
+            json!({
+                "authMode": "chatgpt",
+                "chatgptModel": "gpt-5.4",
+                "chatgptEndpoint": "http://127.0.0.1:1/v1/responses"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut cg_effects = DraftTestEffects::default();
+        cg_effects
+            .write_secret(
+                "ai:chatgpt_credentials",
+                &json!({
+                    "version": 1,
+                    "hostId": "urn:uuid:test",
+                    "activeId": "acc-1",
+                    "registrations": [{
+                        "id": "acc-1",
+                        "connected": true,
+                        "scopes": ["resource.invoke", "chatgpt.tokens.use.direct"],
+                        "accessToken": "chatgpt-tok",
+                        "expiresAt": 4_102_444_800_000i64
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let core_cg = LiveCore::new(dir.path().to_owned(), cg_effects).unwrap();
+        match super::resolve_draft_backend(&core_cg, &env).unwrap() {
+            super::DraftBackend::ChatGpt {
+                url,
+                model,
+                access_token,
+            } => {
+                assert_eq!(url, "http://127.0.0.1:1/v1/responses");
+                assert_eq!(model, "gpt-5.4");
+                assert_eq!(access_token, "chatgpt-tok");
+            }
+            super::DraftBackend::ApiKey { .. } => {
+                panic!("expected ChatGpt backend")
+            }
         }
     }
 }

@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat};
-use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_ipc_dispatcher::spoke::{AsyncEventSink, SpokeHost};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -1455,6 +1455,9 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         let events_buf = Arc::clone(&lock.pending_events);
         (cloned, ns, focus, plan, job_id, cancelled, notify, events_buf)
     };
+    let async_sink = host.async_event_sink();
+    let start_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_bg = Arc::clone(&start_gate);
     let st_bg = Arc::clone(&st);
     let tok_bg = tok.clone();
     let job_id_bg = job_id.clone();
@@ -1473,6 +1476,8 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
                 cancelled,
                 notify,
                 events_buf,
+                async_sink,
+                gate_bg,
             );
         })
         .is_err()
@@ -1501,6 +1506,13 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         }),
     );
 
+    {
+        let (lock, cvar) = &*start_gate;
+        let mut started = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *started = true;
+        cvar.notify_all();
+    }
+
     Ok(json!({ "jobId": job_id }))
 }
 
@@ -1517,10 +1529,34 @@ fn run_generation_worker(
     cancelled: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
     events_buf: Arc<Mutex<Vec<Value>>>,
+    async_sink: Option<AsyncEventSink>,
+    start_gate: Arc<(Mutex<bool>, Condvar)>,
 ) {
+    {
+        let (lock, cvar) = &*start_gate;
+        let mut started = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !*started {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, timeout_res) = cvar
+                .wait_timeout(started, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            started = guard;
+            if timeout_res.timed_out() && !*started {
+                break;
+            }
+        }
+    }
+
     let push_event = |val: Value| {
-        let mut q = events_buf.lock().unwrap_or_else(|e| e.into_inner());
-        q.push(val);
+        if let Some(ref sink) = async_sink {
+            sink("timeline:progress", val);
+        } else {
+            let mut q = events_buf.lock().unwrap_or_else(|e| e.into_inner());
+            q.push(val);
+        }
     };
 
     let mut calls = 0usize;
