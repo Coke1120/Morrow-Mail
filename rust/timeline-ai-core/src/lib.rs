@@ -7,10 +7,12 @@ mod db_store;
 mod export;
 mod extract;
 pub mod ipc;
+pub mod pdf;
 mod service;
 mod summary;
 mod timeline;
 
+pub use export::{export_pdf_bytes, export_pdf_bytes_with_font_data};
 pub use summary::{
     message_input, summary_input, validate_summary, Headers, Mail, Message, Summary, SummaryInput,
 };

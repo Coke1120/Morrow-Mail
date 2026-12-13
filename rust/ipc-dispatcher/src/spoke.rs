@@ -1,8 +1,11 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use serde_json::Value;
 
 use crate::Window;
+
+/// Thread-safe callback for pushing asynchronous events from background spoke workers.
+pub type AsyncEventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 /// Result of a bounded, no-redirect HTTPS GET transport probe performed by the desktop host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +20,9 @@ pub trait SpokeHost {
     fn window(&self) -> Window;
     fn reader_seed(&self) -> Option<&Value>;
     fn emit_event(&mut self, channel: &str, payload: Value);
+    fn async_event_sink(&self) -> Option<AsyncEventSink> {
+        None
+    }
     fn read_secret(&self, account: &str) -> Result<Option<String>, String>;
     fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String>;
     fn delete_secret(&mut self, account: &str) -> Result<bool, String>;
