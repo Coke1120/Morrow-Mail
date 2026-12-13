@@ -15,6 +15,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const INTENT_JOURNAL_MAGIC: &[u8; 8] = b"MORROWJ1";
 const JOURNAL_FILE: &str = "mail-writes.morrowj1";
 const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
+const COMPACT_JOURNAL_TARGET_BYTES: usize = 12 * 1024 * 1024;
+const MAX_JOURNAL_FRAME_BYTES: usize = 1024 * 1024;
+static OUTBOX_JOURNAL_IO_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
 
 pub fn ok(data: Value) -> Value {
     json!({ "value": { "success": true, "data": data } })
@@ -225,7 +229,10 @@ fn open_append_regular_file(path: &Path) -> Result<File, &'static str> {
     Ok(file)
 }
 
-fn open_mail_db_with_flags(profile_dir: Option<&Path>, readonly: bool) -> Result<Connection, Value> {
+fn open_mail_db_with_flags(
+    profile_dir: Option<&Path>,
+    readonly: bool,
+) -> Result<Connection, Value> {
     let dir = profile_dir.ok_or_else(|| {
         fail(
             "mail_not_ready",
@@ -2820,27 +2827,150 @@ pub struct OutboxIntent {
 #[derive(Debug, Default)]
 pub struct OutboxJournal {
     records: BTreeMap<String, OutboxIntent>,
+    record_order: BTreeMap<String, u64>,
+    next_seq: u64,
     quarantined_ids: BTreeSet<String>,
     quarantined_tuples: BTreeSet<(String, String, String)>,
 }
 
 impl OutboxJournal {
+    fn encode_frame(rec: &OutboxIntent) -> Result<Vec<u8>, Value> {
+        let json = serde_json::to_vec(rec)
+            .map_err(|_| fail("storage", "Could not encode outbox intent."))?;
+        if json.len() > MAX_JOURNAL_FRAME_BYTES {
+            return Err(fail("storage", "Outbox intent frame too large."));
+        }
+        let len = u32::try_from(json.len())
+            .map_err(|_| fail("storage", "Outbox intent frame too large."))?;
+        let mut frame = Vec::with_capacity(12 + json.len());
+        frame.extend_from_slice(INTENT_JOURNAL_MAGIC);
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&json);
+        Ok(frame)
+    }
+
+    fn write_compacted_file_atomic(&self, dir: &Path, path: &Path) -> Result<(), ()> {
+        let mut must_keep: Vec<(u64, &OutboxIntent)> = Vec::new();
+        let mut confirmed: Vec<(u64, &OutboxIntent)> = Vec::new();
+        for (req_id, rec) in &self.records {
+            let seq = self.record_order.get(req_id).copied().unwrap_or(0);
+            match rec.state {
+                OutboxState::Unknown | OutboxState::IntentLogged => must_keep.push((seq, rec)),
+                OutboxState::Confirmed => confirmed.push((seq, rec)),
+                OutboxState::FailedPreSend => {}
+            }
+        }
+        must_keep.sort_by_key(|(seq, _)| *seq);
+        // Keep newest Confirmed records first up to target budget so older entries compact cleanly.
+        confirmed.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+        let mut must_frames = Vec::new();
+        let mut used_bytes = 0usize;
+        for (_, rec) in must_keep {
+            if let Ok(frame) = Self::encode_frame(rec) {
+                used_bytes = used_bytes.saturating_add(frame.len());
+                must_frames.push(frame);
+            }
+        }
+        let mut kept_confirmed: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (seq, rec) in confirmed {
+            if let Ok(frame) = Self::encode_frame(rec) {
+                if used_bytes.saturating_add(frame.len()) > COMPACT_JOURNAL_TARGET_BYTES {
+                    break;
+                }
+                used_bytes = used_bytes.saturating_add(frame.len());
+                kept_confirmed.push((seq, frame));
+            }
+        }
+        kept_confirmed.sort_by_key(|(seq, _)| *seq);
+
+        let nonce = try_random_hex(8).map_err(|_| ())?;
+        let tmp_path = dir.join(format!("{JOURNAL_FILE}.compact.{nonce}"));
+        check_regular_file_metadata(&tmp_path, true, None).map_err(|_| ())?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        apply_nofollow_flags(&mut opts);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts.open(&tmp_path).map_err(|_| ())?;
+        let write_res = (|| -> std::io::Result<()> {
+            for frame in &must_frames {
+                tmp_file.write_all(frame)?;
+            }
+            for (_, frame) in &kept_confirmed {
+                tmp_file.write_all(frame)?;
+            }
+            tmp_file.sync_all()
+        })();
+        drop(tmp_file);
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(());
+        }
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(());
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(dir_file) = File::open(dir) {
+                let _ = dir_file.sync_all();
+            }
+        }
+        Ok(())
+    }
+
     pub fn load(profile_dir: Option<&Path>) -> Self {
         let mut journal = Self::default();
         let Some(dir) = profile_dir else {
             return journal;
         };
+        let _io_guard = OUTBOX_JOURNAL_IO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = dir.join(JOURNAL_FILE);
-        let Ok(bytes) = read_bounded_regular_file(&path, MAX_JOURNAL_BYTES) else {
+        let Ok(Some(lmeta)) = check_regular_file_metadata(&path, true, None) else {
             return journal;
         };
-        let mut cursor = bytes.as_slice();
-        while cursor.len() >= 12 && &cursor[..8] == INTENT_JOURNAL_MAGIC {
-            let len = u32::from_be_bytes([cursor[8], cursor[9], cursor[10], cursor[11]]) as usize;
-            if cursor.len() < 12 + len {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        apply_nofollow_flags(&mut opts);
+        let Ok(file) = opts.open(&path) else {
+            return journal;
+        };
+        let Ok(fmeta) = file.metadata() else {
+            return journal;
+        };
+        if !fmeta.is_file() || !check_single_link(&fmeta) {
+            return journal;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+                return journal;
+            }
+        }
+        let _ = lmeta;
+        let file_len = fmeta.len();
+        let mut reader = std::io::BufReader::new(file);
+        let mut header = [0u8; 12];
+        while reader.read_exact(&mut header).is_ok() {
+            if &header[..8] != INTENT_JOURNAL_MAGIC {
                 break;
             }
-            if let Ok(rec) = serde_json::from_slice::<OutboxIntent>(&cursor[12..12 + len]) {
+            let len = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+            if len == 0 || len > MAX_JOURNAL_FRAME_BYTES {
+                break;
+            }
+            let mut payload = vec![0u8; len];
+            if reader.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if let Ok(rec) = serde_json::from_slice::<OutboxIntent>(&payload) {
                 if rec.state == OutboxState::Unknown {
                     journal.quarantined_ids.insert(rec.request_id.clone());
                     journal.quarantined_tuples.insert((
@@ -2849,9 +2979,16 @@ impl OutboxJournal {
                         rec.payload_sha256.clone(),
                     ));
                 }
+                journal.next_seq = journal.next_seq.saturating_add(1);
+                journal
+                    .record_order
+                    .insert(rec.request_id.clone(), journal.next_seq);
                 journal.records.insert(rec.request_id.clone(), rec);
             }
-            cursor = &cursor[12 + len..];
+        }
+        drop(reader);
+        if file_len > MAX_JOURNAL_BYTES as u64 {
+            let _ = journal.write_compacted_file_atomic(dir, &path);
         }
         journal
     }
@@ -2860,15 +2997,13 @@ impl OutboxJournal {
         let Some(dir) = profile_dir else {
             return Ok(());
         };
-        let json = serde_json::to_vec(rec)
-            .map_err(|_| fail("storage", "Could not encode outbox intent."))?;
-        let len = u32::try_from(json.len())
-            .map_err(|_| fail("storage", "Outbox intent frame too large."))?;
+        let frame = Self::encode_frame(rec)?;
+        let _io_guard = OUTBOX_JOURNAL_IO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut file = open_append_regular_file(&dir.join(JOURNAL_FILE))
             .map_err(|_| fail("storage", "Could not open outbox intent journal."))?;
-        file.write_all(INTENT_JOURNAL_MAGIC)
-            .and_then(|()| file.write_all(&len.to_be_bytes()))
-            .and_then(|()| file.write_all(&json))
+        file.write_all(&frame)
             .and_then(|()| file.sync_data())
             .map_err(|_| fail("storage", "Could not persist outbox intent journal."))?;
         Ok(())
@@ -2911,9 +3046,26 @@ impl OutboxJournal {
                     "requestId cannot be reused for a different account, operation, or payload.",
                 ));
             }
+            if existing.state == OutboxState::IntentLogged {
+                return Err(fail(
+                    "unknown_mutation_quarantined",
+                    "Previous send intent has not settled; automatic retry and requestId reissue are blocked.",
+                ));
+            }
             if existing.state == OutboxState::Confirmed {
                 return Ok(existing.clone());
             }
+        }
+        if self.records.values().any(|rec| {
+            rec.state == OutboxState::IntentLogged
+                && rec.account_id == account_id
+                && rec.op == op
+                && rec.payload_sha256 == payload_sha256
+        }) {
+            return Err(fail(
+                "unknown_mutation_quarantined",
+                "Previous send intent has not settled; automatic retry and requestId reissue are blocked.",
+            ));
         }
         let rec = OutboxIntent {
             request_id: request_id.to_owned(),
@@ -2924,6 +3076,9 @@ impl OutboxJournal {
             receipt_id: None,
         };
         Self::append_frame(profile_dir, &rec)?;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.record_order
+            .insert(request_id.to_owned(), self.next_seq);
         self.records.insert(request_id.to_owned(), rec.clone());
         Ok(rec)
     }
@@ -2948,7 +3103,11 @@ impl OutboxJournal {
         }
         rec.state = state;
         rec.receipt_id = receipt_id;
-        Self::append_frame(profile_dir, rec)
+        let rec_clone = rec.clone();
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.record_order
+            .insert(request_id.to_owned(), self.next_seq);
+        Self::append_frame(profile_dir, &rec_clone)
     }
 }
 
@@ -3998,5 +4157,194 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sent_v2.as_deref(), Some(lu_updated));
+    }
+
+    #[test]
+    fn r3_w2b_outbox_journal_over_16mib_preserves_keys_and_blocks_intent_logged() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r3-w2b-journal-{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Seed a journal > 16 MiB (16 MiB + 1B) containing an early Unknown quarantine,
+        //    an unsettled IntentLogged entry, filler Confirmed entries, and a recent Confirmed entry.
+        let mut seed_frames = Vec::new();
+        let push_frame = |buf: &mut Vec<u8>, rec: &OutboxIntent| {
+            let json = serde_json::to_vec(rec).unwrap();
+            let len = u32::try_from(json.len()).unwrap();
+            buf.extend_from_slice(INTENT_JOURNAL_MAGIC);
+            buf.extend_from_slice(&len.to_be_bytes());
+            buf.extend_from_slice(&json);
+        };
+        let unk_hash = sha256_hex(b"unk-payload");
+        push_frame(
+            &mut seed_frames,
+            &OutboxIntent {
+                request_id: "req-unk-early".to_owned(),
+                account_id: "acct-j".to_owned(),
+                op: "smtp.send".to_owned(),
+                payload_sha256: unk_hash,
+                state: OutboxState::Unknown,
+                receipt_id: None,
+            },
+        );
+        let inflight_hash = sha256_hex(b"inflight-payload");
+        push_frame(
+            &mut seed_frames,
+            &OutboxIntent {
+                request_id: "req-inflight-early".to_owned(),
+                account_id: "acct-j".to_owned(),
+                op: "smtp.send".to_owned(),
+                payload_sha256: inflight_hash,
+                state: OutboxState::IntentLogged,
+                receipt_id: None,
+            },
+        );
+        let mut idx = 0usize;
+        while seed_frames.len() <= MAX_JOURNAL_BYTES + 1 {
+            let filler_id = format!("req-old-{idx:06}");
+            push_frame(
+                &mut seed_frames,
+                &OutboxIntent {
+                    request_id: filler_id,
+                    account_id: "acct-j".to_owned(),
+                    op: "smtp.send".to_owned(),
+                    payload_sha256: format!("{idx:064x}"),
+                    state: OutboxState::Confirmed,
+                    receipt_id: Some(format!("rcpt-{idx}")),
+                },
+            );
+            idx += 1;
+        }
+        let recent_confirmed_hash = sha256_hex(b"recent-confirmed-payload");
+        push_frame(
+            &mut seed_frames,
+            &OutboxIntent {
+                request_id: "req-confirmed-recent".to_owned(),
+                account_id: "acct-j".to_owned(),
+                op: "smtp.send".to_owned(),
+                payload_sha256: recent_confirmed_hash,
+                state: OutboxState::Confirmed,
+                receipt_id: Some("rcpt-recent".to_owned()),
+            },
+        );
+        let journal_path = dir.join(JOURNAL_FILE);
+        fs::write(&journal_path, &seed_frames).unwrap();
+        assert!(fs::metadata(&journal_path).unwrap().len() > MAX_JOURNAL_BYTES as u64);
+
+        // 2. Loading > 16 MiB journal must NOT silently return an empty journal; it must preserve
+        //    Unknown quarantine, IntentLogged isolation, and recent Confirmed idempotency keys,
+        //    and compact the file below MAX_JOURNAL_BYTES.
+        let mut loaded = OutboxJournal::load(Some(&dir));
+        let unk_retry = loaded.prepare(
+            Some(&dir),
+            "req-unk-reissue",
+            "acct-j",
+            "smtp.send",
+            b"unk-payload",
+        );
+        assert!(
+            unk_retry.is_err(),
+            "Unknown quarantine must survive > 16 MiB journal load"
+        );
+        let recent_replay = loaded
+            .prepare(
+                Some(&dir),
+                "req-confirmed-recent",
+                "acct-j",
+                "smtp.send",
+                b"recent-confirmed-payload",
+            )
+            .expect("recent Confirmed idempotency key must survive > 16 MiB load");
+        assert_eq!(recent_replay.state, OutboxState::Confirmed);
+        assert_eq!(recent_replay.receipt_id.as_deref(), Some("rcpt-recent"));
+
+        // 3. Unsettled IntentLogged must block both same requestId and reissued requestId with same tuple.
+        let same_inflight = loaded.prepare(
+            Some(&dir),
+            "req-inflight-early",
+            "acct-j",
+            "smtp.send",
+            b"inflight-payload",
+        );
+        assert!(
+            same_inflight.is_err(),
+            "unsettled IntentLogged must block duplicate send on same requestId"
+        );
+        let reissue_inflight = loaded.prepare(
+            Some(&dir),
+            "req-inflight-reissue",
+            "acct-j",
+            "smtp.send",
+            b"inflight-payload",
+        );
+        assert!(
+            reissue_inflight.is_err(),
+            "unsettled IntentLogged must block duplicate send on reissued requestId"
+        );
+        assert!(
+            fs::metadata(&journal_path).unwrap().len() <= MAX_JOURNAL_BYTES as u64,
+            "compacted journal on disk must fit within MAX_JOURNAL_BYTES"
+        );
+
+        // 4. Reloading the compacted journal from disk preserves all keys and FailedPreSend allows retry.
+        let mut reloaded = OutboxJournal::load(Some(&dir));
+        assert!(reloaded
+            .prepare(
+                Some(&dir),
+                "req-unk-reissue-2",
+                "acct-j",
+                "smtp.send",
+                b"unk-payload",
+            )
+            .is_err());
+        assert!(reloaded
+            .prepare(
+                Some(&dir),
+                "req-inflight-reissue-2",
+                "acct-j",
+                "smtp.send",
+                b"inflight-payload",
+            )
+            .is_err());
+        let recent_replay_2 = reloaded
+            .prepare(
+                Some(&dir),
+                "req-confirmed-recent",
+                "acct-j",
+                "smtp.send",
+                b"recent-confirmed-payload",
+            )
+            .unwrap();
+        assert_eq!(recent_replay_2.state, OutboxState::Confirmed);
+
+        let pre_send = reloaded
+            .prepare(
+                Some(&dir),
+                "req-fail-pre",
+                "acct-j",
+                "smtp.send",
+                b"pre-send-payload",
+            )
+            .unwrap();
+        assert_eq!(pre_send.state, OutboxState::IntentLogged);
+        reloaded
+            .record_outcome(Some(&dir), "req-fail-pre", OutboxState::FailedPreSend, None)
+            .unwrap();
+        let retried_after_pre = reloaded
+            .prepare(
+                Some(&dir),
+                "req-fail-pre",
+                "acct-j",
+                "smtp.send",
+                b"pre-send-payload",
+            )
+            .unwrap();
+        assert_eq!(retried_after_pre.state, OutboxState::IntentLogged);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

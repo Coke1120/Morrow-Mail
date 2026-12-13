@@ -1,10 +1,12 @@
-use crate::oauth_google::{
-    load_google_client, select_secret_key, StoredGrantBlob, MICROSOFT_CLIENT_ID,
-};
+use crate::oauth_google::{load_google_client, select_secret_key, StoredGrantBlob};
 use crate::storage::{
-    account_by_id, folders_for, now_ms, open_mail_db, table_columns, table_exists, AccountRecord,
+    account_by_id, folders_for, open_mail_db, table_columns, table_exists, AccountRecord,
 };
-use crate::transport::{is_online, TestLoopbackEndpoints};
+use crate::transport::{
+    is_online, read_bounded_line_bytes_timeout, read_bounded_line_timeout,
+    refresh_oauth_token_for_transfer, TestLoopbackEndpoints, MAX_IMAP_FETCH_HEADER_LINE_BYTES,
+    MAX_IMAP_PROTOCOL_LINE_BYTES,
+};
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use morrow_ipc_dispatcher::spoke::SpokeHost;
@@ -54,12 +56,12 @@ pub enum TransferRemoveOutcome {
         detail: String,
     },
 }
-use morrow_mail_client::oauth_flow::{
-    refresh_loopback, validate_google_client_id, ImapLoginRetry, Provider,
-};
+use morrow_mail_client::oauth_flow::{ImapLoginRetry, Provider};
 use reqwest::redirect::Policy;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -207,10 +209,6 @@ async fn read_bounded_text(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn effective_now_ms(overrides: &TestLoopbackEndpoints) -> i64 {
-    overrides.now_ms.unwrap_or_else(now_ms)
-}
-
 fn xoauth2_sasl_base64(user: &str, access_token: &str) -> String {
     let raw = format!("user={user}\x01auth=Bearer {access_token}\x01\x01");
     BASE64_STD.encode(raw.as_bytes())
@@ -304,9 +302,10 @@ fn verify_source_still_present(
     Ok(())
 }
 
-fn ensure_fresh_oauth_for_transfer(
+fn resolve_oauth_for_transfer(
     host: &mut dyn SpokeHost,
     account: &AccountRecord,
+    failed_access_token: Option<&str>,
     overrides: &TestLoopbackEndpoints,
 ) -> Result<(String, StoredGrantBlob), String> {
     let provider = match account.provider() {
@@ -324,107 +323,29 @@ fn ensure_fresh_oauth_for_transfer(
     let cid = configured_google.as_ref().map(|c| c.client_id.as_str());
     let (key, blob_opt) = select_secret_key(host, account, "imap", cid);
     let blob = blob_opt.ok_or_else(|| "Mailbox OAuth credentials are unavailable.".to_owned())?;
-    if let Some(ref cfg) = configured_google {
-        validate_google_client_id(blob.google_client_id.as_deref(), Some(&cfg.client_id))
-            .map_err(|_| "Google Desktop client changed. Sign in again.".to_owned())?;
-    }
+    let refreshed = refresh_oauth_token_for_transfer(
+        host,
+        account,
+        &key,
+        &blob,
+        failed_access_token,
+        overrides,
+    )
+    .map_err(|err| {
+        err["value"]["error"]["message"]
+            .as_str()
+            .unwrap_or("Could not refresh OAuth access token.")
+            .to_owned()
+    })?;
+    Ok((key, refreshed))
+}
 
-    let now = effective_now_ms(overrides);
-    if !blob.to_oauth_grant().needs_refresh(now) && !blob.access_token.is_empty() {
-        return Ok((key, blob));
-    }
-
-    let (client_id, client_secret) = match &configured_google {
-        Some(cfg) => (cfg.client_id.clone(), Some(cfg.client_secret.clone())),
-        None => (MICROSOFT_CLIENT_ID.to_owned(), None),
-    };
-    let oauth_grant = blob.to_oauth_grant();
-    let token_port = match provider {
-        Provider::Google => overrides.token_port,
-        Provider::Microsoft => overrides.microsoft_token_port.or(overrides.token_port),
-    };
-    let renewed = if let Some(port) = token_port {
-        refresh_loopback(
-            port,
-            provider,
-            &oauth_grant,
-            &client_id,
-            client_secret.as_deref(),
-            now,
-        )
-        .map_err(|_| "Could not refresh OAuth access token.".to_owned())?
-    } else {
-        let token_url = match provider {
-            Provider::Google => "https://oauth2.googleapis.com/token",
-            Provider::Microsoft => "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-        };
-        let mut form = vec![
-            ("grant_type", "refresh_token".to_owned()),
-            ("refresh_token", oauth_grant.refresh_token.clone()),
-            ("client_id", client_id),
-        ];
-        if let Some(ref s) = client_secret {
-            form.push(("client_secret", s.clone()));
-        }
-        if provider == Provider::Microsoft && !oauth_grant.granted_scopes.is_empty() {
-            form.push(("scope", oauth_grant.granted_scopes.clone()));
-        }
-        let rt = tokio_rt()?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .redirect(Policy::none())
-            .build()
-            .map_err(|_| "HTTP client setup failed.".to_owned())?;
-        let (st, txt) = rt.block_on(async {
-            let resp = client
-                .post(token_url)
-                .form(&form)
-                .send()
-                .await
-                .map_err(|_| "OAuth token refresh failed.".to_owned())?;
-            let st = resp.status().as_u16();
-            let txt = read_bounded_text(resp, MAX_HTTP_JSON_BYTES)
-                .await
-                .map_err(|_| "OAuth token refresh response exceeded size limit.".to_owned())?;
-            Ok::<(u16, String), String>((st, txt))
-        })?;
-        let parsed: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
-        if !(200..300).contains(&st) {
-            return Err("Sign in again to reconnect this mailbox.".to_owned());
-        }
-        let new_access = parsed["access_token"].as_str().unwrap_or("").to_owned();
-        let new_refresh = parsed["refresh_token"].as_str().map(ToOwned::to_owned);
-        let exp = parsed["expires_in"].as_i64().unwrap_or(3600);
-        let sc = parsed["scope"].as_str().map(ToOwned::to_owned);
-        oauth_grant
-            .apply_refresh(new_access, new_refresh, exp, sc, now)
-            .map_err(|_| "OAuth token refresh failed.".to_owned())?
-    };
-
-    // Re-open mail.sqlite briefly after network refresh to verify incarnation before storing token.
-    {
-        let db = open_mail_db(host.profile_dir())
-            .map_err(|_| "Local mail is still opening.".to_owned())?;
-        let current = account_by_id(&db, &account.id)
-            .ok_or_else(|| "This mailbox was removed.".to_owned())?;
-        if current.created_at != account.created_at
-            || current.auth_kind != account.auth_kind
-            || current.mail_transport != account.mail_transport
-        {
-            return Err("Mailbox connection changed during token refresh.".to_owned());
-        }
-    }
-
-    let updated = StoredGrantBlob::from_oauth_grant(
-        account.provider(),
-        &blob.purpose,
-        &blob.requested_scopes,
-        &renewed,
-    );
-    let json_str = serde_json::to_string(&updated).unwrap_or_default();
-    host.write_secret(&key, &json_str)
-        .map_err(|_| "Could not persist refreshed OAuth grant.".to_owned())?;
-    Ok((key, updated))
+fn ensure_fresh_oauth_for_transfer(
+    host: &mut dyn SpokeHost,
+    account: &AccountRecord,
+    overrides: &TestLoopbackEndpoints,
+) -> Result<(String, StoredGrantBlob), String> {
+    resolve_oauth_for_transfer(host, account, None, overrides)
 }
 
 fn gmail_api_base(overrides: &TestLoopbackEndpoints) -> String {
@@ -551,14 +472,18 @@ async fn authenticate_imap_session<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt 
     let mut lines = Vec::new();
     let mut continuations = 0usize;
     for _ in 0..1024 {
-        let mut line = String::new();
-        let n = tokio::time::timeout(IMAP_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .map_err(|_| "IMAP server timed out.".to_owned())?
-            .map_err(|_| "IMAP connection closed unexpectedly.".to_owned())?;
-        if n == 0 {
+        let Some(line) = read_bounded_line_timeout(
+            reader,
+            IMAP_TIMEOUT,
+            MAX_IMAP_PROTOCOL_LINE_BYTES,
+            "IMAP server timed out.",
+            "IMAP connection closed unexpectedly.",
+            "IMAP authentication line exceeded size limit.",
+        )
+        .await?
+        else {
             return Err("IMAP server closed the connection.".to_owned());
-        }
+        };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.starts_with("A001 ") {
             let ok = trimmed.starts_with("A001 OK");
@@ -587,15 +512,24 @@ async fn read_imap_tagged_lines<R: AsyncBufReadExt + Unpin>(
     tag: &str,
 ) -> Result<(bool, String, Vec<String>), String> {
     let mut lines = Vec::new();
+    let mut total_bytes = 0usize;
     let prefix = format!("{tag} ");
     for _ in 0..1024 {
-        let mut line = String::new();
-        let n = tokio::time::timeout(IMAP_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .map_err(|_| "IMAP server timed out.".to_owned())?
-            .map_err(|_| "IMAP connection closed unexpectedly.".to_owned())?;
-        if n == 0 {
+        let Some(line) = read_bounded_line_timeout(
+            reader,
+            IMAP_TIMEOUT,
+            MAX_IMAP_PROTOCOL_LINE_BYTES,
+            "IMAP server timed out.",
+            "IMAP connection closed unexpectedly.",
+            "IMAP response exceeded size limit.",
+        )
+        .await?
+        else {
             return Err("IMAP server closed the connection.".to_owned());
+        };
+        total_bytes = total_bytes.saturating_add(line.len());
+        if total_bytes > MAX_HTTP_JSON_BYTES {
+            return Err("IMAP response exceeded size limit.".to_owned());
         }
         let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
         if trimmed.starts_with(&prefix) {
@@ -732,11 +666,17 @@ async fn read_imap_fetch_raw<R: AsyncBufReadExt + Unpin>(
     let mut non_body_literal_bytes = 0usize;
     for _ in 0..1024 {
         let mut line_buf = Vec::new();
-        let n = tokio::time::timeout(IMAP_TIMEOUT, reader.read_until(b'\n', &mut line_buf))
-            .await
-            .map_err(|_| "IMAP server timed out reading message.".to_owned())?
-            .map_err(|_| "IMAP connection dropped while reading message.".to_owned())?;
-        if n == 0 {
+        if !read_bounded_line_bytes_timeout(
+            reader,
+            &mut line_buf,
+            IMAP_TIMEOUT,
+            MAX_IMAP_FETCH_HEADER_LINE_BYTES,
+            "IMAP server timed out reading message.",
+            "IMAP connection dropped while reading message.",
+            "IMAP FETCH response exceeded line size limit.",
+        )
+        .await?
+        {
             return Err("IMAP server closed the connection before finishing FETCH.".to_owned());
         }
         let line = String::from_utf8_lossy(&line_buf);
@@ -820,17 +760,20 @@ async fn read_imap_fetch_raw<R: AsyncBufReadExt + Unpin>(
 fn build_imap_auth_command(
     host: &mut dyn SpokeHost,
     account: &AccountRecord,
+    failed_access_token: Option<&str>,
     overrides: &TestLoopbackEndpoints,
-) -> Result<(String, bool), String> {
+) -> Result<(String, Option<String>), String> {
     if account.auth_kind == "oauth2" {
-        let (_key, blob) = ensure_fresh_oauth_for_transfer(host, account, overrides)?;
+        let (_key, blob) =
+            resolve_oauth_for_transfer(host, account, failed_access_token, overrides)?;
         if account.username.contains(['\r', '\n']) || blob.access_token.contains(['\r', '\n']) {
             return Err("Credentials contain unsupported line breaks.".to_owned());
         }
         let xoauth2 = xoauth2_sasl_base64(&account.username, &blob.access_token);
+        let used_token = (!blob.refresh_token.is_empty()).then(|| blob.access_token.clone());
         Ok((
             format!("A001 AUTHENTICATE XOAUTH2 {xoauth2}\r\n"),
-            !blob.refresh_token.is_empty(),
+            used_token,
         ))
     } else {
         let pw = host
@@ -848,23 +791,9 @@ fn build_imap_auth_command(
                 escape_imap_quoted(&account.username),
                 escape_imap_quoted(&pw)
             ),
-            false,
+            None,
         ))
     }
-}
-
-fn force_oauth_expiry_for_retry(host: &mut dyn SpokeHost, account: &AccountRecord) -> bool {
-    let cfg = load_google_client(host.profile_dir());
-    let cid = cfg.as_ref().map(|c| c.client_id.as_str());
-    let (key, blob_opt) = select_secret_key(host, account, "imap", cid);
-    let Some(mut b) = blob_opt else {
-        return false;
-    };
-    b.expires_at = 1;
-    b.expires_at_ms = 1;
-    serde_json::to_string(&b)
-        .ok()
-        .is_some_and(|s| host.write_secret(&key, &s).is_ok())
 }
 
 fn fetch_imap_raw(
@@ -882,13 +811,20 @@ fn fetch_imap_raw(
     let is_loopback = overrides.imap_port.is_some() || snap.account.imap_host == "127.0.0.1";
     let port = overrides.imap_port.unwrap_or(snap.account.imap_port);
     let mut retry = ImapLoginRetry::default();
+    let mut failed_oauth_token: Option<String> = None;
 
     loop {
-        let (auth_cmd, can_renew) = build_imap_auth_command(host, &snap.account, overrides)
-            .map_err(|msg| TransferFetchError::Failed {
-                code: "auth",
-                message: msg,
-            })?;
+        let (auth_cmd, used_oauth_token) = build_imap_auth_command(
+            host,
+            &snap.account,
+            failed_oauth_token.as_deref(),
+            overrides,
+        )
+        .map_err(|msg| TransferFetchError::Failed {
+            code: "auth",
+            message: msg,
+        })?;
+        let can_renew = used_oauth_token.is_some();
 
         let rt = tokio_rt().map_err(|msg| TransferFetchError::Failed {
             code: "local_copy",
@@ -906,11 +842,17 @@ fn fetch_imap_raw(
             let (rd, mut wr) = tokio::io::split(stream);
             let mut reader = BufReader::new(rd);
 
-            let mut greeting = String::new();
-            tokio::time::timeout(IMAP_TIMEOUT, reader.read_line(&mut greeting))
-                .await
-                .map_err(|_| ("greet", "IMAP greeting timed out.".to_owned()))?
-                .map_err(|_| ("greet", "IMAP greeting failed.".to_owned()))?;
+            let greeting = read_bounded_line_timeout(
+                &mut reader,
+                IMAP_TIMEOUT,
+                MAX_IMAP_PROTOCOL_LINE_BYTES,
+                "IMAP greeting timed out.",
+                "IMAP greeting failed.",
+                "IMAP greeting exceeded size limit.",
+            )
+            .await
+            .map_err(|msg| ("greet", msg))?
+            .ok_or_else(|| ("greet", "IMAP greeting failed.".to_owned()))?;
             if !greeting.starts_with("* OK") {
                 return Err(("greet", "IMAP greeting failed.".to_owned()));
             }
@@ -969,13 +911,8 @@ fn fetch_imap_raw(
 
         match res {
             Ok(raw) => return Ok(raw),
-            Err(("auth", msg)) if retry.on_login_rejected(can_renew) => {
-                if !force_oauth_expiry_for_retry(host, &snap.account) {
-                    return Err(TransferFetchError::Failed {
-                        code: "auth",
-                        message: msg,
-                    });
-                }
+            Err(("auth", _)) if retry.on_login_rejected(can_renew) => {
+                failed_oauth_token = used_oauth_token;
             }
             Err((_, msg)) => {
                 return Err(TransferFetchError::Failed {
@@ -1531,6 +1468,7 @@ fn remove_imap_source(
     let is_loopback = overrides.imap_port.is_some() || snap.account.imap_host == "127.0.0.1";
     let port = overrides.imap_port.unwrap_or(snap.account.imap_port);
     let mut retry = ImapLoginRetry::default();
+    let mut failed_oauth_token: Option<String> = None;
 
     enum ImapMoveOutcome {
         Moved,
@@ -1540,7 +1478,12 @@ fn remove_imap_source(
     }
 
     loop {
-        let (auth_cmd, can_renew) = match build_imap_auth_command(host, &snap.account, overrides) {
+        let (auth_cmd, used_oauth_token) = match build_imap_auth_command(
+            host,
+            &snap.account,
+            failed_oauth_token.as_deref(),
+            overrides,
+        ) {
             Ok(v) => v,
             Err(msg) => {
                 return TransferRemoveOutcome::NotRemoved {
@@ -1548,6 +1491,7 @@ fn remove_imap_source(
                 };
             }
         };
+        let can_renew = used_oauth_token.is_some();
         let rt = match tokio_rt() {
             Ok(rt) => rt,
             Err(msg) => {
@@ -1572,12 +1516,21 @@ fn remove_imap_source(
             let (rd, mut wr) = tokio::io::split(stream);
             let mut reader = BufReader::new(rd);
 
-            let mut greeting = String::new();
-            if tokio::time::timeout(IMAP_TIMEOUT, reader.read_line(&mut greeting))
-                .await
-                .is_err()
-                || !greeting.starts_with("* OK")
-            {
+            let Ok(Some(greeting)) = read_bounded_line_timeout(
+                &mut reader,
+                IMAP_TIMEOUT,
+                MAX_IMAP_PROTOCOL_LINE_BYTES,
+                "IMAP greeting timed out.",
+                "IMAP greeting failed.",
+                "IMAP greeting exceeded size limit.",
+            )
+            .await
+            else {
+                return ImapMoveOutcome::NotMoved(
+                    "Local copy saved. IMAP greeting failed.".to_owned(),
+                );
+            };
+            if !greeting.starts_with("* OK") {
                 return ImapMoveOutcome::NotMoved(
                     "Local copy saved. IMAP greeting failed.".to_owned(),
                 );
@@ -1709,12 +1662,8 @@ fn remove_imap_source(
                     ),
                 };
             }
-            ImapMoveOutcome::RetryAuth(msg) if retry.on_login_rejected(can_renew) => {
-                if !force_oauth_expiry_for_retry(host, &snap.account) {
-                    return TransferRemoveOutcome::NotRemoved {
-                        detail: format!("Local copy saved. {msg}"),
-                    };
-                }
+            ImapMoveOutcome::RetryAuth(_) if retry.on_login_rejected(can_renew) => {
+                failed_oauth_token = used_oauth_token;
             }
             ImapMoveOutcome::RetryAuth(msg) => {
                 return TransferRemoveOutcome::NotRemoved {
@@ -1803,6 +1752,11 @@ pub fn connect_cross_mailbox_imap(
         ));
     }
 
+    thread_local! {
+        static LAST_CROSS_MAILBOX_TOKENS: RefCell<HashMap<String, String>> =
+            RefCell::new(HashMap::new());
+    }
+
     let (credential, can_retry_oauth) = if req.auth_kind == "oauth2" {
         let account = {
             let db = open_mail_db(host.profile_dir()).map_err(|_| {
@@ -1812,19 +1766,46 @@ pub fn connect_cross_mailbox_imap(
                 CrossMailboxImapError::new("auth", "That mailbox is no longer connected.")
             })?
         };
-        if req.force_oauth_refresh && !force_oauth_expiry_for_retry(host, &account) {
-            return Err(CrossMailboxImapError::new(
-                "auth",
-                "Mailbox OAuth credentials are unavailable.",
-            ));
-        }
-        let (_key, blob) = ensure_fresh_oauth_for_transfer(host, &account, &overrides)
-            .map_err(|msg| CrossMailboxImapError::new("auth", msg))?;
+        let failed_tok = if req.force_oauth_refresh {
+            let prior =
+                LAST_CROSS_MAILBOX_TOKENS.with(|cell| cell.borrow_mut().remove(&account.id));
+            if prior.is_some() {
+                prior
+            } else {
+                let cfg = load_google_client(host.profile_dir());
+                let cid = cfg.as_ref().map(|c| c.client_id.as_str());
+                let (_k, current_blob) = select_secret_key(host, &account, "imap", cid);
+                Some(
+                    current_blob
+                        .ok_or_else(|| {
+                            CrossMailboxImapError::new(
+                                "auth",
+                                "Mailbox OAuth credentials are unavailable.",
+                            )
+                        })?
+                        .access_token,
+                )
+            }
+        } else {
+            None
+        };
+        let (_key, blob) =
+            resolve_oauth_for_transfer(host, &account, failed_tok.as_deref(), &overrides)
+                .map_err(|msg| CrossMailboxImapError::new("auth", msg))?;
         if blob.access_token.contains(['\r', '\n', '\0']) {
             return Err(CrossMailboxImapError::new(
                 "auth",
                 "Credentials contain unsupported control characters.",
             ));
+        }
+        if !req.force_oauth_refresh {
+            LAST_CROSS_MAILBOX_TOKENS.with(|cell| {
+                let mut map = cell.borrow_mut();
+                if map.len() >= 32 {
+                    map.clear();
+                }
+                map.insert(account.id.clone(), blob.access_token.clone());
+            });
         }
         let can_retry = !req.force_oauth_refresh && !blob.refresh_token.is_empty();
         (blob.access_token, can_retry)
@@ -3231,5 +3212,349 @@ mod tests {
             .block_on(read_imap_fetch_raw(&mut reader, "A003", 42, 1024 * 1024))
             .expect("multi-line continuation literal must succeed");
         assert_eq!(got, raw_msg);
+    }
+
+    #[test]
+    fn r3_w2b_transfer_oauth_singleflight_api_base_url_and_bounded_imap_line() {
+        use std::sync::{atomic::AtomicUsize, Mutex};
+
+        struct SharedHost {
+            dir: PathBuf,
+            secrets: Arc<Mutex<HashMap<String, String>>>,
+        }
+        impl SpokeHost for SharedHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                Ok(self.secrets.lock().unwrap().get(account).cloned())
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.secrets
+                    .lock()
+                    .unwrap()
+                    .insert(account.to_owned(), secret_json.to_owned());
+                Ok(())
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                Ok(self.secrets.lock().unwrap().remove(account).is_some())
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-r3-w2b-transfer-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": "cid-1.apps.googleusercontent.com", "client_secret": "sec-1" } }).to_string(),
+        )
+        .unwrap();
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, rfc_message_id TEXT, gmail_id TEXT, is_draft INTEGER, draft_pending INTEGER);
+             INSERT INTO accounts VALUES ('t-oa','u@gmail.com','u@gmail.com','gmail','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1700000000,'U',NULL,'oauth2','imap',NULL);
+             INSERT INTO messages VALUES ('m1','t-oa','INBOX',1,1,'<m1@ex>',NULL,0,0);",
+        )
+        .unwrap();
+        let account = account_by_id(&db, "t-oa").unwrap();
+        drop(db);
+
+        let secrets = Arc::new(Mutex::new(HashMap::new()));
+        secrets.lock().unwrap().insert(
+            "t-oa".to_owned(),
+            json!({
+                "provider": "google",
+                "purpose": "imap",
+                "googleClientId": "cid-1.apps.googleusercontent.com",
+                "accessToken": "expired-tok",
+                "refreshToken": "rt-init",
+                "grantedScopes": "https://mail.google.com/",
+                "expiresAt": 1,
+                "expiresAtMs": 1,
+                "apiBaseUrl": "https://custom-api.example.test/v1"
+            })
+            .to_string(),
+        );
+
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_srv = Arc::clone(&token_hits);
+        let fail_token = Arc::new(AtomicBool::new(false));
+        let fail_token_srv = Arc::clone(&fail_token);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let tok_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tok_port = tok_listener.local_addr().unwrap().port();
+        tok_listener.set_nonblocking(true).unwrap();
+        let tok_srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = tok_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(val) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                if fail_token_srv.load(Ordering::SeqCst) {
+                    let body = r#"{"error":"temporarily_unavailable"}"#;
+                    let http = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(http.as_bytes());
+                } else {
+                    let n = token_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                    let resp = json!({
+                        "access_token": format!("fresh-tok-{n}"),
+                        "refresh_token": format!("rt-rot-{n}"),
+                        "expires_in": 3600
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                    let _ = s.write_all(http.as_bytes());
+                }
+            }
+        });
+
+        // 1. Concurrent dual-thread OAuth refresh must execute single-flight and preserve apiBaseUrl.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let d = dir.clone();
+            let s = Arc::clone(&secrets);
+            let acc = account.clone();
+            let br = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut h = SharedHost { dir: d, secrets: s };
+                let overrides = TestLoopbackEndpoints {
+                    token_port: Some(tok_port),
+                    now_ms: Some(1_000_000),
+                    ..Default::default()
+                };
+                br.wait();
+                ensure_fresh_oauth_for_transfer(&mut h, &acc, &overrides)
+                    .unwrap()
+                    .1
+                    .access_token
+            }));
+        }
+        let tokens: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(tokens, vec!["fresh-tok-1", "fresh-tok-1"]);
+        assert_eq!(
+            token_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent transfer_io OAuth refreshes must execute single-flight"
+        );
+        let saved_val: Value =
+            serde_json::from_str(secrets.lock().unwrap().get("t-oa").unwrap()).unwrap();
+        assert_eq!(
+            saved_val.get("apiBaseUrl").and_then(Value::as_str),
+            Some("https://custom-api.example.test/v1"),
+            "apiBaseUrl must be preserved across OAuth token refresh"
+        );
+
+        // 2. Failing forced refresh during IMAP retry must NOT clobber Keychain with expiresAt=1.
+        fail_token.store(true, Ordering::SeqCst);
+        let imap_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let stop_imap = Arc::clone(&stop);
+        imap_listener.set_nonblocking(true).unwrap();
+        let imap_srv = std::thread::spawn(move || {
+            while !stop_imap.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(b"* OK ready\r\n");
+                let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                if rdr.read_line(&mut line).unwrap_or(0) > 0 {
+                    let _ = s.write_all(b"A001 NO [AUTHENTICATIONFAILED] rejected\r\n");
+                }
+            }
+        });
+        {
+            let mut h = SharedHost {
+                dir: dir.clone(),
+                secrets: Arc::clone(&secrets),
+            };
+            let _loopback = LoopbackGuard::set(
+                json!({ "imapPort": imap_port, "tokenPort": tok_port, "nowMs": 1_000_000 }),
+            );
+            let _ = fetch_source_raw(
+                &mut h,
+                &TransferFetchRequest {
+                    account_id: "t-oa".into(),
+                    folder_path: "INBOX".into(),
+                    uid: 1,
+                    uid_validity: 1,
+                    gmail_id: None,
+                    max_bytes: 1024 * 1024,
+                },
+            );
+        }
+        let after_retry_val: Value =
+            serde_json::from_str(secrets.lock().unwrap().get("t-oa").unwrap()).unwrap();
+        assert!(
+            after_retry_val["expiresAtMs"].as_i64().unwrap_or(0) > 1,
+            "failed IMAP retry must not overwrite Keychain with expiresAt=1: {after_retry_val}"
+        );
+        assert_eq!(
+            after_retry_val.get("apiBaseUrl").and_then(Value::as_str),
+            Some("https://custom-api.example.test/v1")
+        );
+
+        // 2b. connect_cross_mailbox_imap retry reuses token already refreshed by another worker without calling /token.
+        fail_token.store(false, Ordering::SeqCst);
+        let hits_before_cross = token_hits.load(Ordering::SeqCst);
+        {
+            let mut h = SharedHost {
+                dir: dir.clone(),
+                secrets: Arc::clone(&secrets),
+            };
+            let _loopback = LoopbackGuard::set(
+                json!({ "imapPort": imap_port, "tokenPort": tok_port, "nowMs": 1_000_000 }),
+            );
+            let sess0 = connect_cross_mailbox_imap(
+                &mut h,
+                &CrossMailboxImapRequest {
+                    account_id: "t-oa".into(),
+                    username: "u@gmail.com".into(),
+                    imap_host: "127.0.0.1".into(),
+                    imap_port: 993,
+                    imap_tls: false,
+                    auth_kind: "oauth2".into(),
+                    is_dest: false,
+                    force_oauth_refresh: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(sess0.credential, "fresh-tok-1");
+            assert!(sess0.can_retry_oauth);
+
+            // Simulate another concurrent worker having already rotated Keychain to fresh-tok-2.
+            {
+                let mut guard = secrets.lock().unwrap();
+                let mut cur: Value = serde_json::from_str(guard.get("t-oa").unwrap()).unwrap();
+                cur["accessToken"] = json!("fresh-tok-2");
+                cur["refreshToken"] = json!("rt-rot-2");
+                guard.insert("t-oa".to_owned(), cur.to_string());
+            }
+
+            let sess1 = connect_cross_mailbox_imap(
+                &mut h,
+                &CrossMailboxImapRequest {
+                    account_id: "t-oa".into(),
+                    username: "u@gmail.com".into(),
+                    imap_host: "127.0.0.1".into(),
+                    imap_port: 993,
+                    imap_tls: false,
+                    auth_kind: "oauth2".into(),
+                    is_dest: false,
+                    force_oauth_refresh: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(sess1.credential, "fresh-tok-2");
+            assert!(!sess1.can_retry_oauth);
+        }
+        assert_eq!(
+            token_hits.load(Ordering::SeqCst),
+            hits_before_cross,
+            "retry after concurrent refresh must reuse Keychain token without hitting /token"
+        );
+
+        // 3. Unterminated oversized protocol line must abort immediately instead of buffering until timeout.
+        let flood_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let flood_port = flood_listener.local_addr().unwrap().port();
+        let flood_srv = std::thread::spawn(move || {
+            let (mut s, _) = flood_listener.accept().unwrap();
+            let chunk = vec![b'A'; 128 * 1024];
+            let _ = s.write_all(b"* OK ");
+            let _ = s.write_all(&chunk);
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        {
+            let mut h = SharedHost {
+                dir: dir.clone(),
+                secrets: Arc::clone(&secrets),
+            };
+            h.secrets.lock().unwrap().insert("t-pw".into(), "pw".into());
+            {
+                let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+                db.execute(
+                    "INSERT INTO accounts VALUES ('t-pw','p@ex','p@ex','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1700000000,'P',NULL,'password','imap',NULL)",
+                    [],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO messages VALUES ('m2','t-pw','INBOX',2,1,'<m2@ex>',NULL,0,0)",
+                    [],
+                )
+                .unwrap();
+            }
+            let _loopback = LoopbackGuard::set(json!({ "imapPort": flood_port }));
+            let started = std::time::Instant::now();
+            let err = fetch_source_raw(
+                &mut h,
+                &TransferFetchRequest {
+                    account_id: "t-pw".into(),
+                    folder_path: "INBOX".into(),
+                    uid: 2,
+                    uid_validity: 1,
+                    gmail_id: None,
+                    max_bytes: 1024 * 1024,
+                },
+            );
+            assert!(err.is_err());
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "oversized unterminated greeting must abort immediately (took {:?})",
+                started.elapsed()
+            );
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = flood_srv.join();
+        imap_srv.join().unwrap();
+        tok_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
