@@ -525,6 +525,9 @@ async fn handle<B: Backend>(
         }
         Ok(Err(failure)) => fail(failure),
         Err(_) if operation == "mail.send" => fail("SEND_OUTCOME_UNKNOWN".into()),
+        Err(_) if matches!(operation, "mail.archive" | "mail.mark_read" | "mail.trash") => {
+            fail("WRITE_OUTCOME_UNCONFIRMED".into())
+        }
         Err(_) => fail("HOST_NOT_READY".into()),
     }
 }
@@ -558,5 +561,110 @@ mod tests {
         );
         assert!(bearer(&format!("bearer {token}")).is_none());
         assert!(bearer(&format!("{input}.")).is_none());
+    }
+
+    #[tokio::test]
+    async fn mail_write_timeouts_return_unconfirmed_non_retryable_while_reads_stay_host_not_ready() {
+        struct SlowBackend {
+            grant: Grant,
+        }
+        impl Backend for SlowBackend {
+            fn grant(&self, key_id: &str) -> Option<Grant> {
+                (key_id == "fixture1").then(|| self.grant.clone())
+            }
+            async fn execute(&self, _grant: Grant, _call: Call) -> Result<Reply, Failure> {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Err("INTERNAL".into())
+            }
+        }
+
+        let token = format!("mmb_v1_fixture1.{}", "x".repeat(43));
+        let (_, digest) = bearer(&format!("Bearer {token}")).unwrap();
+        let install_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_owned();
+        let grant = Grant {
+            client_id: "client-1".to_owned(),
+            installation_id: install_id.clone(),
+            verifier: digest,
+            revision: 1,
+            expires_at: None,
+            account_ids: vec!["acct-1".to_owned()],
+            capabilities: vec![
+                "draft.proposals.create".to_owned(),
+                "mail.archive".to_owned(),
+                "mail.read_state.write".to_owned(),
+                "mail.trash".to_owned(),
+            ],
+        };
+        let listener = bind(0).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve(
+            listener,
+            SlowBackend { grant },
+            async {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let send_call = |operation: &'static str, params: Value| {
+            let token = token.clone();
+            let install_id = install_id.clone();
+            tokio::task::spawn_blocking(move || {
+                use std::io::{Read, Write};
+                let body = json!({
+                    "apiVersion": API_VERSION,
+                    "requestId": "11111111-1111-4111-8111-111111111111",
+                    "installationId": install_id,
+                    "operation": operation,
+                    "params": params,
+                })
+                .to_string();
+                let req = format!(
+                    "POST {PATH} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAccept: application/json\r\nAuthorization: Bearer {token}\r\nTailscale-App-Capabilities: {{\"com.coke1120.morrow-mail/bot-access\":[{{\"readBridge\":true}}]}}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                stream.write_all(req.as_bytes()).unwrap();
+                let mut raw = String::new();
+                stream.read_to_string(&mut raw).unwrap();
+                let (head, json_body) = raw.split_once("\r\n\r\n").unwrap();
+                let status: u16 = head
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let parsed: Value = serde_json::from_str(json_body).unwrap();
+                (status, parsed)
+            })
+        };
+
+        let (arch, mark, trash, read) = tokio::join!(
+            send_call("mail.archive", json!({ "accountId": "acct-1", "messageId": "m1" })),
+            send_call("mail.mark_read", json!({ "accountId": "acct-1", "messageId": "m1", "isRead": true })),
+            send_call("mail.trash", json!({ "accountId": "acct-1", "messageId": "m1" })),
+            send_call("draft.proposals.list", json!({ "accountId": "acct-1", "limit": 5 })),
+        );
+        let (arch, mark, trash, read) = (
+            arch.unwrap(),
+            mark.unwrap(),
+            trash.unwrap(),
+            read.unwrap(),
+        );
+
+        let _ = stop_tx.send(());
+        let _ = server.await;
+
+        for (label, (status, body)) in [("archive", arch), ("mark_read", mark), ("trash", trash)] {
+            assert_eq!(status, 409, "{label}: {body}");
+            assert_eq!(body["error"]["code"], "WRITE_OUTCOME_UNCONFIRMED", "{label}: {body}");
+            assert_eq!(body["error"]["retryable"], false, "{label}: {body}");
+        }
+        assert_eq!(read.0, 503);
+        assert_eq!(read.1["error"]["code"], "HOST_NOT_READY");
+        assert_eq!(read.1["error"]["retryable"], true);
     }
 }

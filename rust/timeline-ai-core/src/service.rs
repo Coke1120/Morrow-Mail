@@ -89,31 +89,40 @@ struct ProfileTimelineState {
 }
 
 impl ProfileTimelineState {
-    fn new() -> Self {
-        Self {
-            session_nonce: new_uuid_v4(),
+    fn try_new() -> Result<Self, TimelineError> {
+        Ok(Self {
+            session_nonce: new_uuid_v4()
+                .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?,
             manifests: HashMap::new(),
             jobs: HashMap::new(),
             pending_events: Arc::new(Mutex::new(Vec::new())),
-        }
+        })
     }
 }
 
-fn state_for_profile(profile_dir: Option<&Path>) -> Arc<Mutex<ProfileTimelineState>> {
+fn state_for_profile(
+    profile_dir: Option<&Path>,
+) -> Result<Arc<Mutex<ProfileTimelineState>>, TimelineError> {
+    use std::collections::hash_map::Entry;
     let key = match profile_dir {
         Some(p) => std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
         None => PathBuf::from("__memory__"),
     };
     let map = RUNTIME.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(ProfileTimelineState::new())))
-        .clone()
+    match guard.entry(key) {
+        Entry::Occupied(entry) => Ok(entry.get().clone()),
+        Entry::Vacant(entry) => {
+            let state = Arc::new(Mutex::new(ProfileTimelineState::try_new()?));
+            Ok(entry.insert(state).clone())
+        }
+    }
 }
 
 pub fn drain_progress_events(host: &mut dyn SpokeHost) {
-    let st = state_for_profile(host.profile_dir());
+    let Ok(st) = state_for_profile(host.profile_dir()) else {
+        return;
+    };
     let queue = {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&lock.pending_events)
@@ -458,7 +467,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         .to_path_buf();
     let conn = open_timeline_db(&profile_dir)?;
 
-    let st = state_for_profile(Some(&profile_dir));
+    let st = state_for_profile(Some(&profile_dir))?;
     let secret_reader = |acct: &str| host.read_secret(acct);
     let session_nonce = {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -808,7 +817,8 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         }
 
         sources.push(SourceItem {
-            event_id: new_uuid_v4(),
+            event_id: new_uuid_v4()
+                .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?,
             source_thread_id: thread_pub_id,
             source_message_id: msg_pub_id,
             occurred_at: ev_date.date,
@@ -928,7 +938,8 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
                 .map(|(_, st, _)| st.clone())
         });
 
-    let manifest_token = new_uuid_v4();
+    let manifest_token = new_uuid_v4()
+        .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?;
     let expires_instant = Instant::now() + MANIFEST_TTL;
     let expires_epoch = now_epoch_millis() + 300_000;
 
@@ -1044,7 +1055,7 @@ pub fn handle_check(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, 
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
     let conn = open_timeline_db(profile_dir)?;
-    let st = state_for_profile(Some(profile_dir));
+    let st = state_for_profile(Some(profile_dir))?;
     let lock = st.lock().unwrap_or_else(|e| e.into_inner());
     let _ = get_live_manifest(&conn, &lock.manifests, &tok)?;
     Ok(json!({ "valid": true }))
@@ -1071,7 +1082,7 @@ pub fn handle_search(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
     let conn = open_timeline_db_readonly(profile_dir)?;
-    let st = state_for_profile(Some(profile_dir));
+    let st = state_for_profile(Some(profile_dir))?;
     let root_account_id = {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
         let entry = get_live_manifest(&conn, &lock.manifests, &tok)?;
@@ -1123,7 +1134,7 @@ pub fn handle_source(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
     let conn = open_timeline_db(profile_dir)?;
-    let st = state_for_profile(Some(profile_dir));
+    let st = state_for_profile(Some(profile_dir))?;
 
     let row = if let Some(tok_val) = obj.get("manifestToken") {
         if obj.contains_key("id") || obj.contains_key("sourceMessageId") {
@@ -1226,7 +1237,7 @@ pub fn handle_download(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
     let conn = open_timeline_db(profile_dir)?;
-    let st = state_for_profile(Some(profile_dir));
+    let st = state_for_profile(Some(profile_dir))?;
 
     let entry = {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -1354,7 +1365,7 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         .to_path_buf();
     let conn = open_timeline_db(&profile_dir)?;
     let secret_reader = |acct: &str| host.read_secret(acct);
-    let st = state_for_profile(Some(&profile_dir));
+    let st = state_for_profile(Some(&profile_dir))?;
     let session_nonce = {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
         lock.session_nonce.clone()
@@ -1367,7 +1378,7 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         ));
     }
 
-    let (entry, job_id, cancelled, notify, events_buf) = {
+    let (entry, ns, focus, plan, job_id, cancelled, notify, events_buf) = {
         let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
         let active_entry = get_live_manifest(&conn, &lock.manifests, &tok)?;
         if active_entry.context_only
@@ -1410,7 +1421,20 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
             ));
         }
 
-        let job_id = new_uuid_v4();
+        let ns = namespace(&conn)?;
+        let lang = active_entry.options["language"]
+            .as_str()
+            .unwrap_or("en")
+            .to_string();
+        let focus = json!({
+            "keywords": active_entry.options.get("keywords").and_then(Value::as_str).unwrap_or(""),
+            "contact_emails": active_entry.options.get("contactEmails").cloned().unwrap_or_else(|| json!([])),
+        });
+        let case_mode = active_entry.case_scope.is_some();
+        let plan = plan_chunks(&active_entry.sources, &lang, Some(&focus), case_mode)?;
+
+        let job_id = new_uuid_v4()
+            .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?;
         start_job(&conn, &job_id, 1, &now_iso_utc())?;
 
         let cloned = {
@@ -1429,20 +1453,43 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
             },
         );
         let events_buf = Arc::clone(&lock.pending_events);
-        (cloned, job_id, cancelled, notify, events_buf)
+        (cloned, ns, focus, plan, job_id, cancelled, notify, events_buf)
     };
+    let st_bg = Arc::clone(&st);
+    let tok_bg = tok.clone();
+    let job_id_bg = job_id.clone();
+    if std::thread::Builder::new()
+        .name("timeline-ai-worker".to_owned())
+        .spawn(move || {
+            run_generation_worker(
+                profile_dir,
+                st_bg,
+                tok_bg,
+                job_id_bg,
+                entry,
+                ns,
+                ai_status,
+                focus,
+                cancelled,
+                notify,
+                events_buf,
+            );
+        })
+        .is_err()
+    {
+        finish_job(&conn, &job_id, "failed", 0);
+        let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
+        lock.jobs.remove(&job_id);
+        if let Some(m) = lock.manifests.get_mut(&tok) {
+            m.consumed = false;
+            m.expires_at = Instant::now() + MANIFEST_TTL;
+        }
+        return Err(TimelineError::new(
+            "timeline-failed",
+            "Failed to start timeline worker.",
+        ));
+    }
 
-    let ns = namespace(&conn)?;
-    let lang = entry.options["language"]
-        .as_str()
-        .unwrap_or("en")
-        .to_string();
-    let focus = json!({
-        "keywords": entry.options.get("keywords").and_then(Value::as_str).unwrap_or(""),
-        "contact_emails": entry.options.get("contactEmails").cloned().unwrap_or_else(|| json!([])),
-    });
-    let case_mode = entry.case_scope.is_some();
-    let plan = plan_chunks(&entry.sources, &lang, Some(&focus), case_mode)?;
     host.emit_event(
         "timeline:progress",
         json!({
@@ -1453,25 +1500,6 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
             "calls": 0,
         }),
     );
-
-    let st_bg = Arc::clone(&st);
-    let tok_bg = tok.clone();
-    let job_id_bg = job_id.clone();
-    std::thread::spawn(move || {
-        run_generation_worker(
-            profile_dir,
-            st_bg,
-            tok_bg,
-            job_id_bg,
-            entry,
-            ns,
-            ai_status,
-            focus,
-            cancelled,
-            notify,
-            events_buf,
-        );
-    });
 
     Ok(json!({ "jobId": job_id }))
 }
@@ -1629,7 +1657,8 @@ fn run_generation_worker(
         sort_events(&mut events);
 
         let schema_version = if case_mode { "1.1.0" } else { "1.0.0" };
-        let timeline_id = new_uuid_v4();
+        let timeline_id = new_uuid_v4()
+            .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?;
         let events_json: Vec<Value> = entry
             .sources
             .iter()
@@ -1806,6 +1835,42 @@ fn run_generation_worker(
     }
 }
 
+async fn read_timeline_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_wire_bytes: usize,
+    notify: &tokio::sync::Notify,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>, TimelineError> {
+    let mut out = Vec::new();
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(TimelineError::new("timeline-cancelled", "Cancelled."));
+        }
+        let next_chunk = tokio::select! {
+            _ = notify.notified() => {
+                return Err(TimelineError::new("timeline-cancelled", "Cancelled."));
+            }
+            res = resp.chunk() => {
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err(TimelineError::new("timeline-cancelled", "Cancelled."));
+                }
+                res.map_err(|_| TimelineError::new("timeline-failed", "AI response read failed."))?
+            }
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        if out.len().saturating_add(chunk.len()) > max_wire_bytes {
+            return Err(TimelineError::new(
+                "timeline-failed",
+                "AI response exceeds output limit.",
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 #[derive(Default)]
 struct ExtractionUsage {
     calls: usize,
@@ -1941,23 +2006,23 @@ async fn call_model_with_retry<T>(
             return Err(TimelineError::new("timeline-failed", "AI request failed."));
         }
 
-        let body_bytes = tokio::select! {
-            _ = notify.notified() => {
-                return Err(TimelineError::new("timeline-cancelled", "Cancelled."));
-            }
-            res = resp.bytes() => res.map_err(|_| TimelineError::new("timeline-failed", "AI response read failed."))?,
-        };
         let max_wire_bytes = if is_chatgpt {
             2 * 1024 * 1024
         } else {
             160 * 1024
         };
-        if body_bytes.len() > max_wire_bytes {
+        if resp
+            .content_length()
+            .is_some_and(|len| len > max_wire_bytes as u64)
+        {
             return Err(TimelineError::new(
                 "timeline-failed",
                 "AI response exceeds output limit.",
             ));
         }
+
+        let body_bytes =
+            read_timeline_bounded_bytes(resp, max_wire_bytes, notify, cancelled).await?;
 
         let (text_owned, finish_reason, prompt_toks, comp_toks) = if is_chatgpt {
             parse_chatgpt_responses_body(&body_bytes)?
@@ -2150,7 +2215,7 @@ pub fn handle_cancel(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
         .ok_or_else(|| TimelineError::new("timeline-input", "Invalid request."))?;
     check_allowed_keys(obj, &["jobId"], &["jobId"])?;
     let job_id = validate_token_str(obj.get("jobId"))?;
-    let st = state_for_profile(host.profile_dir());
+    let st = state_for_profile(host.profile_dir())?;
     let lock = st.lock().unwrap_or_else(|e| e.into_inner());
     let Some(job) = lock.jobs.get(&job_id) else {
         return Err(TimelineError::new(
@@ -2814,5 +2879,250 @@ mod tests {
         assert_eq!(body["input"][0]["role"], "developer");
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn handle_generate_namespace_failure_does_not_leak_timeline_busy_lock() {
+        let profile = TestProfile::new();
+        let db_path = profile.0.join("mail.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, created_at INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid', 1000);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 body_complete INTEGER NOT NULL DEFAULT 1, date_source TEXT,
+                 body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT, gmail_id TEXT
+             );
+             INSERT INTO messages (
+                 id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+                 from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete,
+                 date_source, from_display_name, from_address
+             ) VALUES (
+                 'm-ns-1', 'acct-1', 'INBOX', 1, 1, 'th-ns-1', 'Namespace lock check',
+                 'Snippet.', 'Alice <alice@example.invalid>', '[\"owner@example.invalid\"]',
+                 '[]', '2026-06-01T10:00:00Z', 1780308000000,
+                 'Body for namespace failure test.', 1, 'header', 'Alice', 'alice@example.invalid'
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        std::fs::write(
+            profile.0.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "api_key",
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "model": "synthetic-model",
+                "apiKey": "sk-synthetic"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+
+        let prep = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-ns-1" }], "expandThreads": false },
+                "options": { "title": "Namespace Lock", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+
+        // Force plan_chunks(&entry.sources, ...) inside handle_generate to return Err("timeline-partial").
+        {
+            let st = state_for_profile(Some(&profile.0)).unwrap();
+            let mut lock = st.lock().unwrap();
+            let entry = lock
+                .manifests
+                .get_mut(prep["manifestToken"].as_str().unwrap())
+                .unwrap();
+            entry.sources[0].text.clear();
+            entry.sources[0].extraction_text = Some(String::new());
+        }
+
+        let err1 = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep["manifestToken"],
+                "optionsDigest": prep["optionsDigest"],
+                "acceptPartial": true,
+                "reviewed": true,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err1.code, "timeline-partial");
+
+        // Second attempt with a valid manifest must NOT be trapped in "timeline-busy".
+        let prep2 = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-ns-1" }], "expandThreads": false },
+                "options": { "title": "Namespace Lock 2", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let err2 = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep2["manifestToken"],
+                "optionsDigest": prep2["optionsDigest"],
+                "acceptPartial": true,
+                "reviewed": true,
+            }),
+        );
+        if let Err(ref e) = err2 {
+            assert_ne!(
+                e.code, "timeline-busy",
+                "handle_generate leaked lock.jobs after early error: {:?}",
+                e.code
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_model_response_streams_and_aborts_early_above_wire_limit() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let streamed_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let streamed_ref = Arc::clone(&streamed_bytes);
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 16 * 1024];
+                let _ = stream.read(&mut req_buf);
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if stream.write_all(header.as_bytes()).is_err() {
+                    return;
+                }
+                let chunk_payload = vec![b'x'; 32 * 1024];
+                let chunk_frame = format!("{:x}\r\n", chunk_payload.len());
+                // Attempt to stream 2 MiB (well over 160 KiB non-chatgpt wire cap) slowly enough to observe early disconnect.
+                for _ in 0..64 {
+                    if stream.write_all(chunk_frame.as_bytes()).is_err()
+                        || stream.write_all(&chunk_payload).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                    {
+                        break;
+                    }
+                    streamed_ref.fetch_add(chunk_payload.len(), Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+            }
+        });
+
+        let profile = TestProfile::new();
+        std::fs::write(
+            profile.0.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "api_key",
+                "baseUrl": format!("http://{addr}/v1"),
+                "model": "synthetic-model",
+                "apiKey": "sk-synthetic"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let db_path = profile.0.join("mail.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, created_at INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid', 1000);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 body_complete INTEGER NOT NULL DEFAULT 1, date_source TEXT,
+                 body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT, gmail_id TEXT
+             );
+             INSERT INTO messages (
+                 id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+                 from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete,
+                 date_source, from_display_name, from_address
+             ) VALUES (
+                 'm-wire-1', 'acct-1', 'INBOX', 1, 1, 'th-wire-1', 'Wire cap test',
+                 'Snippet.', 'Alice <alice@example.invalid>', '[\"owner@example.invalid\"]',
+                 '[]', '2026-06-01T10:00:00Z', 1780308000000,
+                 'Body for wire cap test.', 1, 'header', 'Alice', 'alice@example.invalid'
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+        let prep = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-wire-1" }], "expandThreads": false },
+                "options": { "title": "Wire Cap", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let gen = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep["manifestToken"],
+                "optionsDigest": prep["optionsDigest"],
+                "acceptPartial": true,
+                "reviewed": true,
+            }),
+        )
+        .unwrap();
+        let job_id = gen["jobId"].as_str().unwrap().to_string();
+        let mut final_job = Value::Null;
+        for _ in 0..200 {
+            let _ = handle_list(&mut host, &json!({})).unwrap();
+            if let Some((_, ev)) = host.events.iter().rev().find(|(ch, ev)| {
+                ch == "timeline:progress"
+                    && ev.get("jobId").and_then(Value::as_str) == Some(job_id.as_str())
+                    && matches!(
+                        ev.get("phase").and_then(Value::as_str),
+                        Some("completed" | "failed" | "cancelled")
+                    )
+            }) {
+                final_job = ev.clone();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = server.join();
+        assert_eq!(final_job["phase"], "failed", "job={final_job}");
+        assert!(
+            streamed_bytes.load(Ordering::SeqCst) < 512 * 1024,
+            "timeline-ai-core buffered {} bytes instead of aborting above 160 KiB cap",
+            streamed_bytes.load(Ordering::SeqCst)
+        );
     }
 }

@@ -74,6 +74,11 @@ const ERRORS = {
     message: "The send outcome is unknown. Morrow will not send it again.",
     retryable: false,
   },
+  WRITE_OUTCOME_UNCONFIRMED: {
+    status: 409,
+    message: "The write outcome is unconfirmed. Morrow will not repeat it automatically.",
+    retryable: false,
+  },
   SEND_REJECTED: {
     status: 400,
     message: "The mail server refused the message.",
