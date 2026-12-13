@@ -1446,6 +1446,7 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.push_fts_dirty_ids(ids);
         self.fts_resync_needed.store(true, Ordering::SeqCst);
         self.fts_catch_up_clean.store(false, Ordering::SeqCst);
+        self.notify_bg_sync_wake();
     }
 
     pub(crate) fn push_fts_dirty_ids(&self, ids: &[String]) {
@@ -1505,9 +1506,10 @@ impl<E: PlatformEffects> LiveCore<E> {
             });
         };
         let _active_guard = async_ipc::ActiveSpokeGuard::enter(&self.active_spokes);
+        self.fts_resync_needed.store(false, Ordering::SeqCst);
         let first_dirty = self.take_fts_dirty_ids();
-        let mut report = match self.with_effects(|effects| {
-            fts_sync::catch_up_slice_with_dirty_mode(
+        let (mut report, first_opened) = match self.with_effects(|effects| {
+            fts_sync::catch_up_slice_for_core(
                 effects,
                 &self.directory,
                 fts_sync::CATCH_UP_BATCH_LIMIT,
@@ -1516,38 +1518,60 @@ impl<E: PlatformEffects> LiveCore<E> {
                 &first_dirty,
             )
         }) {
-            Ok(r) => r,
+            Ok(res) => res,
             Err(err) => {
                 self.push_fts_dirty_ids(&first_dirty);
+                self.fts_resync_needed.store(true, Ordering::SeqCst);
+                self.fts_catch_up_clean.store(false, Ordering::SeqCst);
                 return Err(err);
             }
         };
-        let has_more = report.remaining || !self.fts_dirty_ids_empty();
+        if !first_opened && !first_dirty.is_empty() {
+            self.push_fts_dirty_ids(&first_dirty);
+        }
+        let mut has_more = report.remaining || !self.fts_dirty_ids_empty();
         report.remaining = has_more;
         self.fts_catch_up_clean.store(!has_more, Ordering::SeqCst);
-        while self.fts_resync_needed.swap(false, Ordering::SeqCst) || !self.fts_dirty_ids_empty() {
-            let extra_dirty = self.take_fts_dirty_ids();
-            let extra = match self.with_effects(|effects| {
-                fts_sync::catch_up_slice_with_dirty_mode(
-                    effects,
-                    &self.directory,
-                    fts_sync::CATCH_UP_BATCH_LIMIT,
-                    fts_sync::CATCH_UP_SLICE_BUDGET,
-                    self.sidecar_mode,
-                    &extra_dirty,
-                )
-            }) {
-                Ok(r) => r,
-                Err(err) => {
-                    self.push_fts_dirty_ids(&extra_dirty);
-                    return Err(err);
+        if first_opened {
+            while self.fts_resync_needed.swap(false, Ordering::SeqCst)
+                || !self.fts_dirty_ids_empty()
+            {
+                let extra_dirty = self.take_fts_dirty_ids();
+                let (extra, extra_opened) = match self.with_effects(|effects| {
+                    fts_sync::catch_up_slice_for_core(
+                        effects,
+                        &self.directory,
+                        fts_sync::CATCH_UP_BATCH_LIMIT,
+                        fts_sync::CATCH_UP_SLICE_BUDGET,
+                        self.sidecar_mode,
+                        &extra_dirty,
+                    )
+                }) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        self.push_fts_dirty_ids(&extra_dirty);
+                        self.fts_resync_needed.store(true, Ordering::SeqCst);
+                        self.fts_catch_up_clean.store(false, Ordering::SeqCst);
+                        return Err(err);
+                    }
+                };
+                if !extra_opened {
+                    if !extra_dirty.is_empty() {
+                        self.push_fts_dirty_ids(&extra_dirty);
+                    }
+                    report.remaining = true;
+                    self.fts_catch_up_clean.store(false, Ordering::SeqCst);
+                    break;
                 }
-            };
-            report.indexed += extra.indexed;
-            report.pruned += extra.pruned;
-            let has_more = extra.remaining || !self.fts_dirty_ids_empty();
-            report.remaining = has_more;
-            self.fts_catch_up_clean.store(!has_more, Ordering::SeqCst);
+                report.indexed += extra.indexed;
+                report.pruned += extra.pruned;
+                has_more = extra.remaining || !self.fts_dirty_ids_empty();
+                report.remaining = has_more;
+                self.fts_catch_up_clean.store(!has_more, Ordering::SeqCst);
+            }
+        }
+        if report.remaining {
+            self.fts_resync_needed.store(true, Ordering::SeqCst);
         }
         Ok(report)
     }
@@ -1825,12 +1849,15 @@ impl<E: PlatformEffects> LiveCore<E> {
         Ok(settings::recover(contents.as_deref()))
     }
 
-    pub fn read_checklists_store(&self) -> HashMap<String, Vec<private_checklist::ChecklistItem>> {
-        let Ok(Some(contents)) = self.read_optional_text(CHECKLISTS_FILE, MAX_CHECKLISTS_BYTES)
+    pub fn read_checklists_store(
+        &self,
+    ) -> io::Result<HashMap<String, Vec<private_checklist::ChecklistItem>>> {
+        let Some(contents) = self.read_optional_text(CHECKLISTS_FILE, MAX_CHECKLISTS_BYTES)?
         else {
-            return HashMap::new();
+            return Ok(HashMap::new());
         };
-        serde_json::from_str(&contents).unwrap_or_default()
+        serde_json::from_str(&contents)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
     pub fn read_optional_text(&self, filename: &str, max_bytes: u64) -> io::Result<Option<String>> {

@@ -1670,7 +1670,11 @@ fn handle_open_email_live<E: PlatformEffects>(
                         && db::has_table(&rw_db, "message_fts_doc")
                     {
                         indexed_ok = fts_sync::index_message_ids(&mut rw_db, &ids).is_ok();
-                        fts_sync::drain_resync_flag(core, &mut rw_db);
+                        if fts_sync::drain_resync_flag(core, &mut rw_db) {
+                            core.fts_resync_needed.store(true, Ordering::SeqCst);
+                            core.fts_catch_up_clean.store(false, Ordering::SeqCst);
+                            core.notify_bg_sync_wake();
+                        }
                     } else {
                         indexed_ok = true;
                     }
@@ -2035,6 +2039,24 @@ fn dispatch_spoke<E: PlatformEffects>(
     }
     if let Some(ref reply_val) = reply {
         fts_sync::sync_after_write(core, channel, payload, reply_val);
+        if reply_val["value"]["success"] == true {
+            if matches!(
+                channel,
+                "mail:send" | "mail:delete" | "mail:deleteBatch" | "mail:threadTrash"
+            ) {
+                morrow_attachment_store::store::release_uploads_from_payload(
+                    Some(&core.directory),
+                    payload,
+                    true,
+                );
+            } else if channel == "mail:upsertDraft" {
+                morrow_attachment_store::store::release_uploads_from_payload(
+                    Some(&core.directory),
+                    payload,
+                    false,
+                );
+            }
+        }
         if matches!(
             channel,
             "mail:scheduleSend"
@@ -3844,29 +3866,42 @@ fn handle_private_checklist<E: PlatformEffects>(
         Err(msg) => return json!({ "value": { "ok": false, "message": msg } }),
     };
 
-    let mut all = core.read_checklists_store();
+    let mut all = match core.read_checklists_store() {
+        Ok(store) => store,
+        Err(_) => {
+            return json!({
+                "value": {
+                    "ok": false,
+                    "message": "The private checklist could not be read or saved. Remove an item if the checklist is full."
+                }
+            });
+        }
+    };
+    let is_list = matches!(action, private_checklist::ChecklistAction::List);
     let key = format!("{account_id}\0{message_id}");
     let current = all.get(&key).cloned().unwrap_or_default();
     let updated = match private_checklist::apply_action(current, action, new_uuid_v4) {
         Ok(items) => items,
         Err(msg) => return json!({ "value": { "ok": false, "message": msg } }),
     };
-    if updated.is_empty() {
-        all.remove(&key);
-    } else {
-        all.insert(key, updated.clone());
-    }
-    let serializable: HashMap<String, Vec<private_checklist::ChecklistItem>> = all;
-    if core
-        .write_json_atomic(CHECKLISTS_FILE, &json!(serializable))
-        .is_err()
-    {
-        return json!({
-            "value": {
-                "ok": false,
-                "message": "The private checklist could not be read or saved. Remove an item if the checklist is full."
-            }
-        });
+    if !is_list {
+        if updated.is_empty() {
+            all.remove(&key);
+        } else {
+            all.insert(key, updated.clone());
+        }
+        let serializable: HashMap<String, Vec<private_checklist::ChecklistItem>> = all;
+        if core
+            .write_json_atomic(CHECKLISTS_FILE, &json!(serializable))
+            .is_err()
+        {
+            return json!({
+                "value": {
+                    "ok": false,
+                    "message": "The private checklist could not be read or saved. Remove an item if the checklist is full."
+                }
+            });
+        }
     }
     json!({ "value": { "ok": true, "items": updated } })
 }
@@ -4823,21 +4858,44 @@ fn cleanup_removed_account_notification_and_sync_state<E: PlatformEffects>(
         }
         state.notification_gate_since_ms = state.notification_gate_since_ms.max(now);
     });
+    core.with_recipient_index(|index| index.reset());
+    morrow_attachment_store::store::invalidate_account(Some(&core.directory), removed_id);
+    let checklist_prefix = format!("{removed_id}\0");
+    if let Ok(mut all) = core.read_checklists_store() {
+        let before = all.len();
+        all.retain(|k, _| !k.starts_with(&checklist_prefix));
+        if all.len() != before {
+            let _ = core.write_json_atomic(CHECKLISTS_FILE, &json!(all));
+        }
+    }
     core.close_cached_db();
     if let Ok(Some(conn)) = core.with_effects(|effects| {
         db::open_mail_db_rw_with_mode(effects, &core.directory, core.sidecar_mode, true, false)
     }) {
-        if db::has_table(&conn, "mail_notification_state") {
-            let _ = conn.execute(
-                "DELETE FROM mail_notification_state WHERE account_id = ?1",
-                [removed_id],
-            );
+        for table in [
+            "mail_notification_state",
+            "mail_notification_floors",
+            "attachment_bytes",
+            "zip_attachments",
+        ] {
+            if db::has_table(&conn, table) {
+                let _ = conn.execute(
+                    &format!("DELETE FROM {table} WHERE account_id = ?1"),
+                    [removed_id],
+                );
+            }
         }
-        if db::has_table(&conn, "mail_notification_floors") {
-            let _ = conn.execute(
-                "DELETE FROM mail_notification_floors WHERE account_id = ?1",
-                [removed_id],
-            );
+        if db::has_table(&conn, "accounts") {
+            let no_accounts_left = conn
+                .query_row(
+                    "SELECT NOT EXISTS (SELECT 1 FROM accounts LIMIT 1)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+            if no_accounts_left {
+                morrow_attachment_store::store::clear_uploads(Some(&core.directory));
+            }
         }
     }
 }
@@ -5556,6 +5614,28 @@ fn run_deferred_mail_schema_maintenance<E: PlatformEffects>(core: &LiveCore<E>) 
     }
 }
 
+fn run_background_fts_catch_up<E: PlatformEffects>(core: &LiveCore<E>) -> Option<u64> {
+    if core.admit_unless_quiescent().is_err() {
+        return None;
+    }
+    let needs = !core.fts_catch_up_clean.load(Ordering::SeqCst) || core.has_pending_fts_resync();
+    if !needs {
+        return None;
+    }
+    match core.run_fts_catch_up_slice() {
+        Ok(report) if report.remaining || core.has_pending_fts_resync() => {
+            let delay_ms = if report.indexed == 0 && report.pruned == 0 {
+                250
+            } else {
+                25
+            };
+            Some(now_epoch_ms().saturating_add(delay_ms))
+        }
+        Ok(_) => None,
+        Err(_) => Some(now_epoch_ms().saturating_add(500)),
+    }
+}
+
 pub(crate) fn background_sync_loop<E: PlatformEffects>(core: LiveCore<E>) {
     if !wait_for_startup_ready_or_timeout(&core) {
         return;
@@ -5573,7 +5653,13 @@ pub(crate) fn background_sync_loop<E: PlatformEffects>(core: LiveCore<E>) {
             guard.dirty = false;
         }
 
-        let next_ts = run_background_sync_tick(&core);
+        let fts_next_ts = run_background_fts_catch_up(&core);
+        let sync_next_ts = run_background_sync_tick(&core);
+        let next_ts = match (fts_next_ts, sync_next_ts) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
 
         let mut guard = match core.bg_sync_wake.state.lock() {
             Ok(guard) => guard,

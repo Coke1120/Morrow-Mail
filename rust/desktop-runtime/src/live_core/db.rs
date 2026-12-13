@@ -3995,7 +3995,17 @@ fn handle_search_inner(
             dirty_ids,
             limit as i64,
         )?;
-        merge_fallback_search_ids(&tx, &mut ids, fallback_ids, &options, limit)?;
+        merge_fallback_search_ids(
+            &tx,
+            cols,
+            has_fts,
+            &dirty_set,
+            &mut ids,
+            fallback_ids,
+            &options,
+            &search_terms,
+            limit,
+        )?;
     }
     if query_has_cjk(options.query, &search_terms) && ids.len() < limit {
         let cjk_ids = like_fallback_ids(
@@ -4009,7 +4019,17 @@ fn handle_search_inner(
             &[],
             100,
         )?;
-        merge_fallback_search_ids(&tx, &mut ids, cjk_ids, &options, limit)?;
+        merge_fallback_search_ids(
+            &tx,
+            cols,
+            has_fts,
+            &dirty_set,
+            &mut ids,
+            cjk_ids,
+            &options,
+            &search_terms,
+            limit,
+        )?;
     }
     if ids.is_empty() {
         return Ok(json!([]));
@@ -4212,11 +4232,58 @@ fn query_has_cjk(query: &str, terms: &[&str]) -> bool {
         || terms.iter().any(|term| term.chars().any(contains_cjk_char))
 }
 
+fn cmp_ascii_nocase(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ab, bb) in a.bytes().zip(b.bytes()) {
+        match ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase()) {
+            std::cmp::Ordering::Equal => {}
+            non_eq => return non_eq,
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn sort_key_sql(cols: SummaryColumns, options: &Search<'_>) -> (&'static str, &'static str) {
+    match options.sort.unwrap_or(SortField::Date) {
+        SortField::Date => ("m.list_sort_ts", ""),
+        SortField::Sender if cols.has_from_display_name => (
+            "COALESCE(NULLIF(m.from_display_name, ''), m.from_addr, '')",
+            " COLLATE NOCASE",
+        ),
+        SortField::Sender => ("COALESCE(NULLIF(m.from_addr, ''), '')", " COLLATE NOCASE"),
+        SortField::Subject => ("COALESCE(m.subject, '')", " COLLATE NOCASE"),
+        SortField::Recipient if options.include_draft_to && cols.has_to_json => (
+            "COALESCE(morrow_first_draft_to(m.to_json), '')",
+            " COLLATE NOCASE",
+        ),
+        SortField::Recipient if cols.has_to_json => (
+            "COALESCE(json_extract(m.to_json, '$[0]'), '')",
+            " COLLATE NOCASE",
+        ),
+        SortField::Recipient => ("''", " COLLATE NOCASE"),
+    }
+}
+
+fn term_matches_field(field: &str, term: &str, folded_term: &str) -> bool {
+    if field.is_empty() {
+        return false;
+    }
+    fold_nfc_lower(field).contains(folded_term)
+        || inspect_terms(field)
+            .tokens
+            .iter()
+            .any(|tok| tok.contains(term) || tok.contains(folded_term))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn merge_fallback_search_ids(
     tx: &rusqlite::Transaction<'_>,
+    cols: SummaryColumns,
+    has_fts: bool,
+    dirty_set: &HashSet<&str>,
     ids: &mut Vec<String>,
     fallback_ids: Vec<String>,
     options: &Search<'_>,
+    search_terms: &[&str],
     limit: usize,
 ) -> Result<(), Value> {
     if fallback_ids.is_empty() {
@@ -4239,26 +4306,154 @@ fn merge_fallback_search_ids(
         ids.truncate(limit);
         return Ok(());
     }
-    let mut ts_stmt = tx
-        .prepare_cached("SELECT list_sort_ts FROM main.messages WHERE id COLLATE BINARY = ?1")
+
+    let (sort_expr, _) = sort_key_sql(cols, options);
+    let need_relevance = options.sort.is_none();
+    let is_text_sort = matches!(
+        options.sort,
+        Some(SortField::Sender | SortField::Subject | SortField::Recipient)
+    );
+    let sort_text_expr = if is_text_sort { sort_expr } else { "''" };
+    let from_addr_col = if cols.has_from_address {
+        "COALESCE(m.from_address, '')"
+    } else {
+        "''"
+    };
+    let from_disp_col = if cols.has_from_display_name {
+        "COALESCE(m.from_display_name, '')"
+    } else {
+        "''"
+    };
+    let row_sql = if need_relevance {
+        format!(
+            "SELECT m.list_sort_ts, {sort_text_expr}, COALESCE(m.subject, ''), COALESCE(m.from_addr, ''), {from_addr_col}, {from_disp_col}
+             FROM main.messages m WHERE m.id COLLATE BINARY = ?1"
+        )
+    } else {
+        format!(
+            "SELECT m.list_sort_ts, {sort_text_expr}
+             FROM main.messages m WHERE m.id COLLATE BINARY = ?1"
+        )
+    };
+    let mut row_stmt = tx
+        .prepare_cached(&row_sql)
         .map_err(|err| map_db_err(err, "mail_db", "Search sort failed."))?;
-    let mut with_ts: Vec<(String, i64)> = Vec::with_capacity(ids.len());
-    for id in ids.drain(..) {
-        let ts = ts_stmt
-            .query_row([&id], |row| row.get::<_, i64>(0))
-            .unwrap_or(0);
-        with_ts.push((id, ts));
+    let mut fts_weight_stmt = if need_relevance && has_fts {
+        Some(
+            tx.prepare_cached(
+                "SELECT MAX(CASE field WHEN 'subject' THEN 6 WHEN 'sender' THEN 4 ELSE 1 END)
+                 FROM main.message_fts
+                 WHERE message_id = ?1 AND term >= ?2 AND term < ?3",
+            )
+            .map_err(|err| map_db_err(err, "search_index", "Search relevance failed."))?,
+        )
+    } else {
+        None
+    };
+
+    let term_bounds: Vec<(&str, String, String)> = if need_relevance {
+        search_terms
+            .iter()
+            .take(16)
+            .map(|&term| (term, prefix_upper(term), fold_nfc_lower(term)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    struct SortEntry {
+        id: String,
+        relevance: i64,
+        ts: i64,
+        sort_text: String,
     }
-    let asc = matches!(options.sort, Some(SortField::Date)) && options.ascending;
-    with_ts.sort_by(|a, b| {
-        if asc {
-            a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+
+    let mut entries: Vec<SortEntry> = Vec::with_capacity(ids.len());
+    for id in ids.drain(..) {
+        if need_relevance {
+            let (ts, sort_text, subject, from_addr, from_address, from_display_name) = row_stmt
+                .query_row([&id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .unwrap_or_default();
+            let can_use_fts = !dirty_set.contains(id.as_str());
+            let mut relevance = 0i64;
+            for (term, upper, folded_term) in &term_bounds {
+                let fts_w = if can_use_fts {
+                    fts_weight_stmt
+                        .as_mut()
+                        .and_then(|stmt| {
+                            stmt.query_row(params![&id, term, upper], |r| r.get::<_, Option<i64>>(0))
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if fts_w > 0 {
+                    relevance += fts_w;
+                } else if term_matches_field(&subject, term, folded_term) {
+                    relevance += 6;
+                } else if term_matches_field(&from_addr, term, folded_term)
+                    || term_matches_field(&from_address, term, folded_term)
+                    || term_matches_field(&from_display_name, term, folded_term)
+                {
+                    relevance += 4;
+                } else {
+                    relevance += 1;
+                }
+            }
+            entries.push(SortEntry {
+                id,
+                relevance,
+                ts,
+                sort_text,
+            });
         } else {
-            b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0))
+            let (ts, sort_text) = row_stmt
+                .query_row([&id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap_or_default();
+            entries.push(SortEntry {
+                id,
+                relevance: 0,
+                ts,
+                sort_text,
+            });
+        }
+    }
+
+    let asc = options.sort.is_some() && options.ascending;
+    entries.sort_by(|a, b| {
+        if need_relevance {
+            let rel = b.relevance.cmp(&a.relevance);
+            if rel != std::cmp::Ordering::Equal {
+                return rel;
+            }
+        }
+        let key_ord = if is_text_sort {
+            cmp_ascii_nocase(&a.sort_text, &b.sort_text)
+        } else {
+            a.ts.cmp(&b.ts)
+        }
+        .then_with(|| a.id.cmp(&b.id));
+        if asc {
+            key_ord
+        } else {
+            key_ord.reverse()
         }
     });
-    with_ts.truncate(limit);
-    *ids = with_ts.into_iter().map(|(id, _)| id).collect();
+    entries.truncate(limit);
+    *ids = entries.into_iter().map(|e| e.id).collect();
     Ok(())
 }
 
@@ -4425,23 +4620,7 @@ fn like_fallback_ids(
         }
     }
 
-    let (sort_key, collation) = match options.sort.unwrap_or(SortField::Date) {
-        SortField::Date => ("m.list_sort_ts", ""),
-        SortField::Sender if cols.has_from_display_name => (
-            "COALESCE(NULLIF(m.from_display_name, ''), m.from_addr, '')",
-            " COLLATE NOCASE",
-        ),
-        SortField::Sender => ("COALESCE(NULLIF(m.from_addr, ''), '')", " COLLATE NOCASE"),
-        SortField::Subject => ("COALESCE(m.subject, '')", " COLLATE NOCASE"),
-        SortField::Recipient if options.include_draft_to => (
-            "COALESCE(morrow_first_draft_to(m.to_json), '')",
-            " COLLATE NOCASE",
-        ),
-        SortField::Recipient => (
-            "COALESCE(json_extract(m.to_json, '$[0]'), '')",
-            " COLLATE NOCASE",
-        ),
-    };
+    let (sort_key, collation) = sort_key_sql(cols, options);
     let direction = if options.sort.is_some() && options.ascending {
         "ASC"
     } else {

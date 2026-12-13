@@ -10744,3 +10744,591 @@ fn w2b_verify_gmail_label_grace_wakes_with_refreshed_token_and_401_pauses() {
     );
     assert_eq!(undo["value"]["success"], true, "{undo}");
 }
+
+#[test]
+fn r4_w1_bug1_recipient_index_invalidates_on_remove_account_and_message_delete() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    effects.write_secret("acct-a", "pw-a").unwrap();
+    effects.write_secret("acct-b", "pw-b").unwrap();
+
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, profile, imap_host, smtp_host, mail_transport)
+             VALUES ('acct-a', 'owner-a@example.invalid', 'custom', 'imap.a.invalid', 'smtp.a.invalid', 'imap'),
+                    ('acct-b', 'owner-b@example.invalid', 'custom', 'imap.b.invalid', 'smtp.b.invalid', 'imap');
+             INSERT INTO folders (account_id, path, name, well_known)
+             VALUES ('acct-a', 'INBOX', 'Inbox', 'inbox'),
+                    ('acct-b', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO messages (id, account_id, folder_path, subject, from_addr, to_json, date_iso, list_sort_ts, is_draft)
+             VALUES ('m-a1', 'acct-a', 'INBOX', 'A mail', 'Alpha Exclusive <alpha-only@example.invalid>', '[]', '2026-12-10T01:00:00Z', 1000, 0),
+                    ('m-b1', 'acct-b', 'INBOX', 'B mail 1', 'Beta Ephemeral <beta-ephemeral@example.invalid>', '[]', '2026-12-10T02:00:00Z', 2000, 0),
+                    ('m-b2', 'acct-b', 'INBOX', 'B mail 2', 'Beta Keep <beta-keep@example.invalid>', '[]', '2026-12-10T03:00:00Z', 3000, 0);",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new_with_settlement(dir.path().to_owned(), effects, true).unwrap();
+    // Warm RecipientIndex before deletions.
+    let s_alpha = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "alpha-only@" } }),
+    );
+    assert_eq!(s_alpha["value"]["data"]["suggestions"].as_array().unwrap().len(), 1);
+    let s_beta = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "beta-ephemeral@" } }),
+    );
+    assert_eq!(s_beta["value"]["data"]["suggestions"].as_array().unwrap().len(), 1);
+
+    // 1. Remove acct-a -> alpha-only@ must no longer be suggested.
+    let removed = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acct-a" } }),
+    );
+    assert_eq!(removed["value"]["success"], true, "{removed}");
+
+    let after_remove = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "alpha-only@" } }),
+    );
+    assert_eq!(
+        after_remove["value"]["data"]["suggestions"],
+        json!([]),
+        "removed account contact leaked in suggestRecipients: {after_remove}"
+    );
+    let beta_still = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "beta-keep@" } }),
+    );
+    assert_eq!(beta_still["value"]["data"]["suggestions"].as_array().unwrap().len(), 1);
+
+    // 2. Delete single message m-b1 directly -> AFTER DELETE trigger must trigger full rebuild.
+    core.close_cached_db();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.pragma_update(None, "trusted_schema", false).unwrap();
+        db.execute("DELETE FROM messages WHERE id = 'm-b1'", []).unwrap();
+    }
+    let after_del = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "beta-ephemeral@" } }),
+    );
+    assert_eq!(
+        after_del["value"]["data"]["suggestions"],
+        json!([]),
+        "deleted message contact leaked in suggestRecipients: {after_del}"
+    );
+    let beta_keep_after = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "beta-keep@" } }),
+    );
+    assert_eq!(beta_keep_after["value"]["data"]["suggestions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn r4_w1_bug2_fts_ok_none_remaining_remove_account_and_bg_loop() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    // (a) Ok(None) in sync_after_write & index_restored_messages must mark deferred instead of silently dropping.
+    let dir_none = temp_profile();
+    seed_synthetic_db(dir_none.path());
+    std::fs::write(dir_none.path().join("mail.sqlite.journal"), b"MORROWJ1active").unwrap();
+    let core_none = LiveCore::new(dir_none.path().to_owned(), TestEffects::default()).unwrap();
+
+    super::fts_sync::sync_after_write(
+        &core_none,
+        "mail:listFromNetwork",
+        &json!({ "accountId": "syn-1" }),
+        &json!({ "value": { "success": true, "data": { "emails": [{ "id": "m-none-1" }] } } }),
+    );
+    assert!(
+        core_none.has_pending_fts_resync(),
+        "sync_after_write Ok(None) must mark deferred"
+    );
+    assert!(
+        core_none
+            .snapshot_fts_dirty_ids()
+            .contains(&"m-none-1".to_owned()),
+        "sync_after_write Ok(None) must record dirty id"
+    );
+
+    super::fts_sync::index_restored_messages(&core_none, &["m-restored-none".to_owned()]);
+    assert!(
+        core_none
+            .snapshot_fts_dirty_ids()
+            .contains(&"m-restored-none".to_owned()),
+        "index_restored_messages Ok(None) must record dirty id"
+    );
+
+    // (b) report.remaining == true from catch-up slice (>64 rows) must set fts_resync_needed = true.
+    let dir_cap = temp_profile();
+    super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir_cap.path()).unwrap();
+    {
+        let db = Connection::open(dir_cap.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email) VALUES ('a1', 'a1@example.invalid')",
+            [],
+        )
+        .unwrap();
+        let mut stmt = db
+            .prepare(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+                 VALUES (?1, 'a1', 'INBOX', ?2, 's@example.invalid', '2026-12-10T00:00:00Z', ?3, 'bodytoken')",
+            )
+            .unwrap();
+        for i in 0..80 {
+            stmt.execute(rusqlite::params![format!("m-cap-{i:03}"), format!("Subj {i}"), 1000 + i])
+                .unwrap();
+        }
+    }
+    let core_cap = LiveCore::new(dir_cap.path().to_owned(), TestEffects::default()).unwrap();
+    super::fts_sync::sync_after_write(
+        &core_cap,
+        "mail:listFromNetwork",
+        &json!({ "accountId": "a1" }),
+        &json!({ "value": { "success": true, "data": { "emails": [] } } }),
+    );
+    assert!(
+        core_cap.fts_resync_needed.load(Ordering::SeqCst),
+        "sync_after_write with >64 remaining unindexed rows must set fts_resync_needed = true"
+    );
+
+    // (c) mail:removeAccount must prune all >64 orphan rows in message_fts_doc / message_fts immediately.
+    let dir_rem = temp_profile();
+    let mut eff_rem = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&eff_rem, dir_rem.path()).unwrap();
+    eff_rem.write_secret("acct-del", "pw-1").unwrap();
+    eff_rem.write_secret("acct-keep", "pw-2").unwrap();
+    {
+        let db = Connection::open(dir_rem.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, profile, imap_host, smtp_host, mail_transport)
+             VALUES ('acct-del', 'del@example.invalid', 'custom', 'imap.d.invalid', 'smtp.d.invalid', 'imap'),
+                    ('acct-keep', 'keep@example.invalid', 'custom', 'imap.k.invalid', 'smtp.k.invalid', 'imap');",
+        )
+        .unwrap();
+        let mut stmt = db
+            .prepare(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+                 VALUES (?1, ?2, 'INBOX', 'OrphanTest', 's@example.invalid', '2026-12-10T00:00:00Z', ?3, 'bodytoken')",
+            )
+            .unwrap();
+        let mut del_ids = Vec::new();
+        for i in 0..80 {
+            let id = format!("acct-del:imap:1:{i}");
+            stmt.execute(rusqlite::params![&id, "acct-del", 1000 + i]).unwrap();
+            del_ids.push(id);
+        }
+        for i in 0..5 {
+            let id = format!("acct-keep:imap:1:{i}");
+            stmt.execute(rusqlite::params![&id, "acct-keep", 2000 + i]).unwrap();
+            del_ids.push(id);
+        }
+        drop(stmt);
+        let mut db_mut = db;
+        super::fts_sync::index_message_ids(&mut db_mut, &del_ids).unwrap();
+    }
+    let core_rem = LiveCore::new(dir_rem.path().to_owned(), eff_rem).unwrap();
+    let rem_res = core_rem.reply(
+        Window::Main,
+        &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acct-del" } }),
+    );
+    assert_eq!(rem_res["value"]["success"], true, "{rem_res}");
+    {
+        let ro = Connection::open(dir_rem.path().join(MAIL_DB)).unwrap();
+        let doc_cnt: i64 = ro
+            .query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            doc_cnt, 5,
+            "mail:removeAccount must prune all 80 deleted-account message_fts_doc orphans"
+        );
+        let fts_del_cnt: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM message_fts WHERE message_id LIKE 'acct-del:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_del_cnt, 0);
+    }
+
+    // (d) background_sync_loop runs run_fts_catch_up_slice automatically without accounts/online.
+    let dir_bg = temp_profile();
+    super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir_bg.path()).unwrap();
+    {
+        let db = Connection::open(dir_bg.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email) VALUES ('bg-a', 'bg@example.invalid')",
+            [],
+        )
+        .unwrap();
+        let mut stmt = db
+            .prepare(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+                 VALUES (?1, 'bg-a', 'INBOX', ?2, 's@example.invalid', '2026-12-10T00:00:00Z', ?3, 'bgneedle')",
+            )
+            .unwrap();
+        for i in 0..80 {
+            stmt.execute(rusqlite::params![format!("m-bg-{i:03}"), format!("BG {i}"), 1000 + i])
+                .unwrap();
+        }
+    }
+    let core_bg =
+        LiveCore::new_with_settlement(dir_bg.path().to_owned(), TestEffects::default(), true)
+            .unwrap();
+    let _ = core_bg.reply(
+        Window::Main,
+        &json!({ "channel": "host:updateStartupReady", "payload": {} }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut indexed_count = 0i64;
+    while Instant::now() < deadline {
+        let ro = Connection::open_with_flags(
+            dir_bg.path().join(MAIL_DB),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        indexed_count = ro
+            .query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
+            .unwrap();
+        if indexed_count == 80 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert_eq!(
+        indexed_count, 80,
+        "background_sync_loop must drain all 80 FTS rows via run_fts_catch_up_slice"
+    );
+}
+
+#[test]
+fn r4_w1_bug3_merge_fallback_search_ids_preserves_relevance_and_sort_field() {
+    let dir = temp_profile();
+    super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir.path()).unwrap();
+    {
+        let mut db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email) VALUES ('s1', 's1@example.invalid');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('s1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO messages (
+               id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+               to_json, date_iso, list_sort_ts, text_body, body_complete
+             ) VALUES
+               ('m-subj-old', 's1', 'INBOX', 'Phoenix Brief', 'z@example.invalid', 'z@example.invalid', 'Zoe',
+                '[\"z_rcpt@example.invalid\"]', '2026-12-01T10:00:00Z', 1000, 'ordinary body', 1),
+               ('m-body-new', 's1', 'INBOX', 'Weekly Digest', 'a@example.invalid', 'a@example.invalid', 'Aaron',
+                '[\"a_rcpt@example.invalid\"]', '2026-12-10T10:00:00Z', 9000, 'mentions phoenix inside body', 1);",
+        )
+        .unwrap();
+        // Index only m-subj-old so search runs FTS + like_fallback_ids merge.
+        super::fts_sync::index_message_ids(&mut db, &["m-subj-old".to_owned()]).unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. Default relevance ranking: subject (6) beats newer body match (1).
+    let rel = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchLocal", "payload": { "accountId": "s1", "query": "phoenix" } }),
+    );
+    assert_eq!(rel["value"]["success"], true, "{rel}");
+    let rel_ids: Vec<&str> = rel["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        rel_ids,
+        vec!["m-subj-old", "m-body-new"],
+        "relevance must rank subject match above newer body match: {rel}"
+    );
+
+    // 2. SortField::Sender ascending -> Aaron ('m-body-new') before Zoe ('m-subj-old').
+    let by_sender = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "s1", "query": "phoenix", "sortBy": "sender", "sortDirection": "asc" }
+        }),
+    );
+    let sender_ids: Vec<&str> = by_sender["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(sender_ids, vec!["m-body-new", "m-subj-old"]);
+
+    // 3. SortField::Subject ascending -> 'Phoenix Brief' ('m-subj-old') before 'Weekly Digest' ('m-body-new').
+    let by_subj = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "s1", "query": "phoenix", "sortBy": "subject", "sortDirection": "asc" }
+        }),
+    );
+    let subj_ids: Vec<&str> = by_subj["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(subj_ids, vec!["m-subj-old", "m-body-new"]);
+
+    // 4. SortField::Recipient descending -> 'z_rcpt' ('m-subj-old') before 'a_rcpt' ('m-body-new').
+    let by_rcpt = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "s1", "query": "phoenix", "sortBy": "recipient", "sortDirection": "desc" }
+        }),
+    );
+    let rcpt_ids: Vec<&str> = by_rcpt["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rcpt_ids, vec!["m-subj-old", "m-body-new"]);
+
+    // 5. SortField::Date ascending -> 1000 ('m-subj-old') before 9000 ('m-body-new').
+    let by_date_asc = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "s1", "query": "phoenix", "sortBy": "date", "sortDirection": "asc" }
+        }),
+    );
+    let date_ids: Vec<&str> = by_date_asc["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(date_ids, vec!["m-subj-old", "m-body-new"]);
+
+    // 6. CJK merged search preserves relevance (subject beats newer body) and dirty FTS rows recompute from fresh message fields.
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO messages (
+               id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body, body_complete
+             ) VALUES
+               ('m-cjk-subj', 's1', 'INBOX', '東京請求書', 'a@example.invalid', '2026-12-01T10:00:00Z', 1000, 'plain', 1),
+               ('m-cjk-body', 's1', 'INBOX', 'Ordinary', 'b@example.invalid', '2026-12-10T10:00:00Z', 9000, '本文に請求書あり', 1);",
+        )
+        .unwrap();
+    }
+    let cjk_rel = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchLocal", "payload": { "accountId": "s1", "query": "請求書" } }),
+    );
+    let cjk_ids: Vec<&str> = cjk_rel["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(cjk_ids, vec!["m-cjk-subj", "m-cjk-body"]);
+}
+
+#[test]
+fn r4_w1_bug5_private_checklists_fail_closed_and_remove_account_cleanup() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    effects.write_secret("acct-1", "pw-1").unwrap();
+    effects.write_secret("acct-2", "pw-2").unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, profile, imap_host, smtp_host, mail_transport)
+             VALUES ('acct-1', 'a1@example.invalid', 'custom', 'imap.1.invalid', 'smtp.1.invalid', 'imap'),
+                    ('acct-2', 'a2@example.invalid', 'custom', 'imap.2.invalid', 'smtp.2.invalid', 'imap');
+             INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, is_draft, draft_pending, body_complete)
+             VALUES ('m-1', 'acct-1', 'INBOX', 'S1', 'x@example.invalid', '2026-12-10T00:00:00Z', 100, 0, 0, 1),
+                    ('m-2', 'acct-2', 'INBOX', 'S2', 'y@example.invalid', '2026-12-10T00:00:00Z', 200, 0, 0, 1);
+             INSERT INTO attachment_bytes (account_id, email_id, attachment_id, filename, mime, data)
+             VALUES ('acct-1', 'm-1', 'att-1', 'a.txt', 'text/plain', X'61'),
+                    ('acct-2', 'm-2', 'att-2', 'b.txt', 'text/plain', X'62');
+             INSERT INTO zip_attachments (account_id, email_id, attachment_id, filename, data)
+             VALUES ('acct-1', 'm-1', 'z-1', 'a.zip', X'504b'),
+                    ('acct-2', 'm-2', 'z-2', 'b.zip', X'504b');",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+    for (acct, msg, txt) in [("acct-1", "m-1", "Item 1"), ("acct-2", "m-2", "Item 2")] {
+        let added = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "reader:privateChecklist",
+                "payload": { "accountId": acct, "messageId": msg, "bodyEpoch": 0, "action": "add", "text": txt }
+            }),
+        );
+        assert_eq!(added["value"]["ok"], true, "{added}");
+    }
+
+    // 1. removeAccount cleans acct-1 checklist keys + attachment_bytes + zip_attachments while preserving acct-2.
+    let removed = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acct-1" } }),
+    );
+    assert_eq!(removed["value"]["success"], true, "{removed}");
+
+    let checklists_raw = std::fs::read_to_string(dir.path().join(super::CHECKLISTS_FILE)).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&checklists_raw).unwrap();
+    let obj = parsed.as_object().unwrap();
+    assert!(!obj.contains_key("acct-1\0m-1"), "acct-1 checklist leaked: {obj:?}");
+    assert!(obj.contains_key("acct-2\0m-2"), "acct-2 checklist missing: {obj:?}");
+
+    {
+        let ro = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let ab_1: i64 = ro
+            .query_row("SELECT COUNT(*) FROM attachment_bytes WHERE account_id = 'acct-1'", [], |r| r.get(0))
+            .unwrap();
+        let ab_2: i64 = ro
+            .query_row("SELECT COUNT(*) FROM attachment_bytes WHERE account_id = 'acct-2'", [], |r| r.get(0))
+            .unwrap();
+        let za_1: i64 = ro
+            .query_row("SELECT COUNT(*) FROM zip_attachments WHERE account_id = 'acct-1'", [], |r| r.get(0))
+            .unwrap();
+        let za_2: i64 = ro
+            .query_row("SELECT COUNT(*) FROM zip_attachments WHERE account_id = 'acct-2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((ab_1, ab_2, za_1, za_2), (0, 1, 0, 1));
+    }
+
+    // 2. Corrupted or oversized private-checklists.json must return Err and refuse overwrite.
+    let checklist_path = dir.path().join(super::CHECKLISTS_FILE);
+    std::fs::remove_file(&checklist_path).unwrap();
+    assert!(core.read_checklists_store().unwrap().is_empty());
+
+    std::fs::write(&checklist_path, "{corrupt-json").unwrap();
+    assert!(core.read_checklists_store().is_err());
+    let add_on_corrupt = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "reader:privateChecklist",
+            "payload": { "accountId": "acct-2", "messageId": "m-2", "bodyEpoch": 0, "action": "add", "text": "Do not wipe" }
+        }),
+    );
+    assert_eq!(add_on_corrupt["value"]["ok"], false, "{add_on_corrupt}");
+    assert_eq!(
+        std::fs::read_to_string(&checklist_path).unwrap(),
+        "{corrupt-json",
+        "corrupted private-checklists.json must not be overwritten"
+    );
+
+    let oversized = format!("{{\"k\":\"{}\"}}", "a".repeat((super::MAX_CHECKLISTS_BYTES as usize) + 64));
+    std::fs::write(&checklist_path, &oversized).unwrap();
+    assert!(core.read_checklists_store().is_err());
+    let add_on_oversized = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "reader:privateChecklist",
+            "payload": { "accountId": "acct-2", "messageId": "m-2", "bodyEpoch": 0, "action": "add", "text": "Do not wipe" }
+        }),
+    );
+    assert_eq!(add_on_oversized["value"]["ok"], false, "{add_on_oversized}");
+    assert_eq!(
+        std::fs::read_to_string(&checklist_path).unwrap().len(),
+        oversized.len(),
+        "oversized private-checklists.json must not be overwritten"
+    );
+}
+
+#[test]
+fn r4_w1_bug4_remove_account_invalidates_completed_cache_and_delete_releases_uploads() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    effects.write_secret("acct-1", "pw-1").unwrap();
+    effects.write_secret("acct-2", "pw-2").unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, profile, imap_host, smtp_host, mail_transport)
+             VALUES ('acct-1', 'a1@example.invalid', 'custom', 'imap.1.invalid', 'smtp.1.invalid', 'imap'),
+                    ('acct-2', 'a2@example.invalid', 'custom', 'imap.2.invalid', 'smtp.2.invalid', 'imap');
+             INSERT INTO folders (account_id, path, name, well_known)
+             VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox'),
+                    ('acct-2', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, attachments_json, body_complete)
+             VALUES ('m-c1', 'acct-1', 'INBOX', 'C1', 'a@example.invalid', '2026-12-10T00:00:00Z', 100,
+                     '[{\"id\":\"att-c1\",\"filename\":\"f1.txt\",\"size\":5,\"mimeType\":\"text/plain\"}]', 1),
+                    ('m-c2', 'acct-2', 'INBOX', 'C2', 'b@example.invalid', '2026-12-10T00:00:00Z', 200,
+                     '[{\"id\":\"att-c2\",\"filename\":\"f2.txt\",\"size\":7,\"mimeType\":\"text/plain\"}]', 1);
+             INSERT INTO attachment_bytes (account_id, email_id, attachment_id, filename, mime, data)
+             VALUES ('acct-1', 'm-c1', 'att-c1', 'f1.txt', 'text/plain', X'3131313131'),
+                    ('acct-2', 'm-c2', 'att-c2', 'f2.txt', 'text/plain', X'32323232323232');",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+    let f1 = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:fetchAttachmentBytes", "payload": { "accountId": "acct-1", "emailId": "m-c1", "attachmentId": "att-c1" } }),
+    );
+    assert_eq!(f1["value"]["success"], true, "{f1}");
+    let f2 = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:fetchAttachmentBytes", "payload": { "accountId": "acct-2", "emailId": "m-c2", "attachmentId": "att-c2" } }),
+    );
+    assert_eq!(f2["value"]["success"], true, "{f2}");
+    let (bytes_before, entries_before) =
+        morrow_attachment_store::store::completed_cache_stats(Some(dir.path()));
+    assert_eq!((bytes_before, entries_before), (12, 2));
+
+    let rem = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acct-1" } }),
+    );
+    assert_eq!(rem["value"]["success"], true, "{rem}");
+    let (bytes_after, entries_after) =
+        morrow_attachment_store::store::completed_cache_stats(Some(dir.path()));
+    assert_eq!(
+        (bytes_after, entries_after),
+        (7, 1),
+        "removeAccount must call CompletedCache::invalidate_account for removed account"
+    );
+
+    // No-DB uploads are cleared on mail:delete when storageUrls/attachments are passed.
+    let nodb_dir = temp_profile();
+    let core_nodb = LiveCore::new(nodb_dir.path().to_owned(), TestEffects::default()).unwrap();
+    let up = core_nodb.reply(
+        Window::Compose,
+        &json!({
+            "channel": "mail:uploadAttachment",
+            "payload": {
+                "filename": "draft.txt",
+                "mimeType": "text/plain",
+                "fileBytes": b"draft-bytes".to_vec()
+            }
+        }),
+    );
+    assert_eq!(up["value"]["success"], true, "{up}");
+    let url = up["value"]["data"]["storageUrl"].as_str().unwrap().to_owned();
+    assert_eq!(
+        morrow_attachment_store::store::upload_cache_stats(Some(nodb_dir.path())).1,
+        1
+    );
+    morrow_attachment_store::store::release_uploads_from_payload(
+        Some(nodb_dir.path()),
+        &json!({ "storageUrl": url }),
+        true,
+    );
+    assert_eq!(
+        morrow_attachment_store::store::upload_cache_stats(Some(nodb_dir.path())).1,
+        0
+    );
+}
