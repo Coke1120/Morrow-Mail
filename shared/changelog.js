@@ -7,6 +7,11 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.3": [
+      "Harden IMAP and Gmail sync, OAuth refresh coordination, autoconfig redirect safety, and durable Outbox journaling, while repairing full-text search catch-up, sorted search relevance, DST cron scheduling, MBOX/MIME parsing, and cross-mailbox transfer reliability.",
+      "Deliver native Windows file save/open and unsubscribe confirmation dialogs, allow remote email images under strict Windows reader policies, fix macOS link alerts and local IPv6 AI detection, and clear orphaned recipient, search, attachment, and checklist data when removing an account.",
+      "Eliminate dialog close-and-reopen races, detached reader-panel leaks, receipt PDF Escape handling issues, Drafts Resume toolbar placement, Features view refresh, compose find styling, RFC 5322 recipient parsing, and large IPC payload limits.",
+    ],
     "2.3.2": [
       "Harden IMAP folder sync, MIME boundary parsing, and cross-mailbox Move to Gmail, persist Gmail unsubscribe headers on non-Inbox copies, and guard non-ASCII date and protocol parsing.",
       "Restore permanently deleted messages if remote settlement fails, clear reconciled delete locks and legacy Gmail migration blockers after confirmed syncs, and keep pending read and star changes synchronized in Unread and Starred views.",
