@@ -3766,30 +3766,57 @@ pub(crate) fn handle_search_with_db(db: &Connection, payload: &Value) -> Result<
     let has_fts = has_table(db, "message_fts");
     let has_fts_doc = has_table(db, "message_fts_doc");
     let fts_complete = has_fts && has_fts_doc && !has_missing_fts_doc(db);
-    handle_search_inner(db, cols, has_fts, has_fts_doc, fts_complete, payload)
+    handle_search_inner(
+        db,
+        cols,
+        has_fts,
+        has_fts_doc,
+        fts_complete,
+        false,
+        &[],
+        payload,
+    )
 }
 
+#[allow(dead_code)]
 pub(crate) fn handle_search_with_cache(
     cached: &mut CachedDb,
     payload: &Value,
 ) -> Result<Value, Value> {
-    let fts_complete = cached.has_fts && cached.check_fts_doc_complete();
+    handle_search_with_cache_and_dirty(cached, false, &[], payload)
+}
+
+pub(crate) fn handle_search_with_cache_and_dirty(
+    cached: &mut CachedDb,
+    pending_fts_resync: bool,
+    dirty_ids: &[String],
+    payload: &Value,
+) -> Result<Value, Value> {
+    let fts_complete = !pending_fts_resync
+        && dirty_ids.is_empty()
+        && cached.has_fts
+        && cached.check_fts_doc_complete();
     handle_search_inner(
         &cached.conn,
         cached.summary_cols,
         cached.has_fts,
         cached.has_fts_doc,
         fts_complete,
+        pending_fts_resync,
+        dirty_ids,
         payload,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_search_inner(
     db: &Connection,
     cols: SummaryColumns,
     has_fts: bool,
     has_fts_doc: bool,
     fts_complete: bool,
+    pending_fts_resync: bool,
+    dirty_ids: &[String],
     payload: &Value,
 ) -> Result<Value, Value> {
     #[derive(Default, Deserialize)]
@@ -3947,7 +3974,16 @@ fn handle_search_inner(
     } else {
         Vec::new()
     };
+    let dirty_set: HashSet<&str> = dirty_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !dirty_set.is_empty() {
+        ids.retain(|id| !dirty_set.contains(id.as_str()));
+    }
     if !fts_complete {
+        let exclude_indexed = !pending_fts_resync || !dirty_ids.is_empty();
         let fallback_ids = like_fallback_ids(
             &tx,
             cols,
@@ -3955,7 +3991,8 @@ fn handle_search_inner(
             has_fts_doc,
             &options,
             &search_terms,
-            true,
+            exclude_indexed,
+            dirty_ids,
             limit as i64,
         )?;
         merge_fallback_search_ids(&tx, &mut ids, fallback_ids, &options, limit)?;
@@ -3969,6 +4006,7 @@ fn handle_search_inner(
             &options,
             &search_terms,
             false,
+            &[],
             100,
         )?;
         merge_fallback_search_ids(&tx, &mut ids, cjk_ids, &options, limit)?;
@@ -4058,19 +4096,23 @@ fn handle_search_inner(
             match item_res {
                 Ok(mut item) => {
                     if idx < 100 && req.include_search_preview {
-                        let fts_doc = doc_stmt.as_mut().and_then(|dstmt| {
-                            dstmt
-                                .query_row([id], |r| {
-                                    Ok((
-                                        r.get::<_, String>(0)?,
-                                        r.get::<_, String>(1)?,
-                                        r.get::<_, String>(2)?,
-                                    ))
-                                })
-                                .optional()
-                                .ok()
-                                .flatten()
-                        });
+                        let fts_doc = if dirty_set.contains(id.as_str()) {
+                            None
+                        } else {
+                            doc_stmt.as_mut().and_then(|dstmt| {
+                                dstmt
+                                    .query_row([id], |r| {
+                                        Ok((
+                                            r.get::<_, String>(0)?,
+                                            r.get::<_, String>(1)?,
+                                            r.get::<_, String>(2)?,
+                                        ))
+                                    })
+                                    .optional()
+                                    .ok()
+                                    .flatten()
+                            })
+                        };
                         let preview_doc = fts_doc.or_else(|| {
                             raw_doc_stmt.as_mut().and_then(|rstmt| {
                                 rstmt
@@ -4229,6 +4271,7 @@ fn like_fallback_ids(
     options: &Search<'_>,
     terms: &[&str],
     exclude_indexed: bool,
+    dirty_ids: &[String],
     limit: i64,
 ) -> Result<Vec<String>, Value> {
     let mut bindings: Vec<morrow_sqlite_fts::Value> = Vec::new();
@@ -4239,17 +4282,31 @@ fn like_fallback_ids(
         };
     let mut filters: Vec<String> = Vec::new();
 
-    if exclude_indexed {
+    if exclude_indexed && dirty_ids.len() <= 500 {
+        let dirty_clause = if dirty_ids.is_empty() {
+            None
+        } else {
+            let phs: Vec<String> = dirty_ids
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|id| push_param(&mut bindings, id.to_owned().into()))
+                .collect();
+            (!phs.is_empty()).then(|| format!("m.id COLLATE BINARY IN ({})", phs.join(", ")))
+        };
         if has_fts && has_fts_doc {
-            filters.push(
-                "NOT EXISTS (SELECT 1 FROM main.message_fts_doc d WHERE d.message_id = m.id)"
-                    .to_owned(),
-            );
+            let unindexed =
+                "NOT EXISTS (SELECT 1 FROM main.message_fts_doc d WHERE d.message_id = m.id)";
+            filters.push(match dirty_clause {
+                Some(dc) => format!("({unindexed} OR {dc})"),
+                None => unindexed.to_owned(),
+            });
         } else if has_fts {
-            filters.push(
-                "NOT EXISTS (SELECT 1 FROM main.message_fts f WHERE f.message_id = m.id)"
-                    .to_owned(),
-            );
+            let unindexed =
+                "NOT EXISTS (SELECT 1 FROM main.message_fts f WHERE f.message_id = m.id)";
+            filters.push(match dirty_clause {
+                Some(dc) => format!("({unindexed} OR {dc})"),
+                None => unindexed.to_owned(),
+            });
         }
     }
 
@@ -4709,11 +4766,20 @@ pub(crate) fn handle_search_sender_with_db(
     handle_search_sender_inner(db, cols, has_fts, fts_complete, payload)
 }
 
+#[allow(dead_code)]
 pub(crate) fn handle_search_sender_with_cache(
     cached: &mut CachedDb,
     payload: &Value,
 ) -> Result<Value, Value> {
-    let fts_complete = cached.has_fts && cached.check_fts_doc_complete();
+    handle_search_sender_with_cache_and_dirty(cached, false, payload)
+}
+
+pub(crate) fn handle_search_sender_with_cache_and_dirty(
+    cached: &mut CachedDb,
+    pending_fts_resync: bool,
+    payload: &Value,
+) -> Result<Value, Value> {
+    let fts_complete = !pending_fts_resync && cached.has_fts && cached.check_fts_doc_complete();
     handle_search_sender_inner(
         &cached.conn,
         cached.summary_cols,
