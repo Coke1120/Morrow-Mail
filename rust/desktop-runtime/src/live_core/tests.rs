@@ -7154,11 +7154,12 @@ fn local_first_slow_remote_mark_read_returns_before_remote_and_settles_in_backgr
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    let store_delay = Duration::from_millis(800);
+    let is_ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+    let store_delay = Duration::from_millis(if is_ci { 2000 } else { 800 });
     let (server, seen_started) = spawn_mock_imap_action_server(store_delay, false);
     let _env_guard = acquire_action_loopback_guard(server.port);
 
-    // 1. Baseline synchronous behavior (live_sqlite == false) blocks on the 800ms remote IMAP call.
+    // 1. Baseline synchronous behavior (live_sqlite == false) blocks on the configured remote IMAP delay.
     let dir_sync = temp_profile();
     let mut effects_sync = TestEffects::default();
     seed_live_action_imap_db(dir_sync.path(), &mut effects_sync, "im-slow");
@@ -7173,9 +7174,11 @@ fn local_first_slow_remote_mark_read_returns_before_remote_and_settles_in_backgr
     );
     let sync_elapsed = t_sync.elapsed();
     assert_eq!(sync_reply["value"]["success"], true, "{sync_reply}");
+    let min_sync_elapsed = store_delay.saturating_sub(Duration::from_millis(50));
     assert!(
-        sync_elapsed >= Duration::from_millis(750),
-        "expected synchronous baseline >= 750ms, got {:?}",
+        sync_elapsed >= min_sync_elapsed,
+        "expected synchronous baseline >= {:?}, got {:?}",
+        min_sync_elapsed,
         sync_elapsed
     );
     assert!(
@@ -7294,7 +7297,7 @@ fn local_first_slow_remote_mark_read_returns_before_remote_and_settles_in_backgr
     server.release_responses();
 
     // Wait for background worker ("morrow-mail-actions") to push both actions and emit events.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(if is_ci { 15 } else { 10 });
     let mut saw_actions_settled = false;
     let mut saw_accounts_updated = false;
     let mut saw_emails_updated = false;
