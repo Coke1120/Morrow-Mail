@@ -5138,13 +5138,15 @@ fn sync_gmail_folder(
     }
 
     // 2. Bootstrap / paginated messages.list path.
-    let mut started_from_empty_token = sync_state.page_token.is_empty();
+    let started_from_empty_token = sync_state.page_token.is_empty();
+    let mut profile_history_id = String::new();
+    let mut all_bootstrap_gids: HashSet<String> = HashSet::new();
     let max_boot_pages = if background_single_batch {
         1
     } else {
         MAX_GMAIL_BOOTSTRAP_PAGES_PER_SYNC
     };
-    for _ in 0..max_boot_pages {
+    for page_idx in 0..max_boot_pages {
         if sync_started.elapsed() >= sync_deadline {
             break;
         }
@@ -5187,7 +5189,37 @@ fn sync_gmail_folder(
             .unwrap_or("")
             .trim()
             .to_owned();
-        let mut page_history_id = parse_gmail_history_id(&list_json["historyId"]);
+        let list_history_id = parse_gmail_history_id(&list_json["historyId"]);
+        // Capture getProfile watermark once on multi-page bootstrap before fetching Page 1 details
+        // or subsequent older pages (skip single-page bootstraps to avoid an extra round-trip).
+        if page_idx == 0
+            && started_from_empty_token
+            && sync_state.history_id.is_empty()
+            && list_history_id.is_empty()
+            && !next_page_token.is_empty()
+        {
+            let profile_url = format!("{base}/profile?fields=historyId");
+            match fetch_gmail_json_with_auth_retry(
+                host,
+                db,
+                account,
+                &key,
+                &mut blob,
+                &overrides,
+                &session,
+                &mut refreshed_401,
+                &profile_url,
+                "Gmail profile watermark",
+            ) {
+                Ok((_, Some(prof_json))) => {
+                    profile_history_id = parse_gmail_history_id(&prof_json["historyId"]);
+                }
+                Ok((_, None)) => {}
+                Err(err) if err.code == "needs_auth" => return Err(err),
+                Err(_) => {}
+            }
+        }
+        let mut page_detail_history_id = String::new();
         let msgs = list_json["messages"]
             .as_array()
             .cloned()
@@ -5224,8 +5256,14 @@ fn sync_gmail_folder(
                 is_loopback,
             ) {
                 Ok(Some(detail)) => {
-                    let msg_hid = parse_gmail_history_id(&detail["historyId"]);
-                    page_history_id = max_history_id(&page_history_id, &msg_hid);
+                    if sync_state.history_id.is_empty()
+                        && profile_history_id.is_empty()
+                        && list_history_id.is_empty()
+                        && (started_from_empty_token || page_idx == 0)
+                    {
+                        let msg_hid = parse_gmail_history_id(&detail["historyId"]);
+                        page_detail_history_id = max_history_id(&page_detail_history_id, &msg_hid);
+                    }
                     listed_gids.insert(gid.clone());
                     details.push((gid, detail));
                     committed_ok += 1;
@@ -5240,6 +5278,9 @@ fn sync_gmail_folder(
             }
         }
 
+        if started_from_empty_token {
+            all_bootstrap_gids.extend(listed_gids.iter().cloned());
+        }
         let complete_list =
             started_from_empty_token && next_page_token.is_empty() && committed_ok == total_listed;
 
@@ -5262,6 +5303,11 @@ fn sync_gmail_folder(
             );
         }
 
+        let reconcile_gids = if complete_list {
+            &all_bootstrap_gids
+        } else {
+            &listed_gids
+        };
         persist_gmail_details_batch(
             db,
             account,
@@ -5269,14 +5315,25 @@ fn sync_gmail_folder(
             &label_id,
             is_all_mail,
             complete_list,
-            &listed_gids,
+            reconcile_gids,
             deleted_gids,
             details,
             &overrides,
         )?;
 
-        if !page_history_id.is_empty() {
-            sync_state.history_id = max_history_id(&sync_state.history_id, &page_history_id);
+        // Lock the initial watermark once from getProfile or the first page that yields one;
+        // subsequent pages of older messages must never raise history_id past concurrent changes.
+        if sync_state.history_id.is_empty() {
+            let anchor_hid = if !profile_history_id.is_empty() {
+                profile_history_id.clone()
+            } else if !list_history_id.is_empty() {
+                list_history_id
+            } else {
+                page_detail_history_id
+            };
+            if !anchor_hid.is_empty() {
+                sync_state.history_id = anchor_hid;
+            }
         }
 
         match gmail_finish_page(
@@ -5285,7 +5342,7 @@ fn sync_gmail_folder(
             total_listed,
             &next_page_token,
             &sync_state.history_id,
-            &page_history_id,
+            &sync_state.history_id,
         ) {
             Some(PageCheckpoint::Bootstrap {
                 page_token,
@@ -5299,7 +5356,6 @@ fn sync_gmail_folder(
                 if complete {
                     break;
                 }
-                started_from_empty_token = false;
             }
             _ => {
                 sync_state.initial_sync_done = false;
@@ -5739,15 +5795,61 @@ fn parse_fetch_rfc822_size(line: &str) -> Option<usize> {
     rest[..end].parse::<usize>().ok()
 }
 
-fn parse_fetch_bodystructure(line: &str) -> Option<String> {
-    let upper = line.to_ascii_uppercase();
-    let idx = upper.find("BODYSTRUCTURE (")?;
-    let start = idx + "BODYSTRUCTURE ".len();
+struct BodyStructureAccum {
+    buf: String,
+    depth: usize,
+    in_quote: bool,
+    escape: bool,
+}
+
+impl BodyStructureAccum {
+    fn new() -> Self {
+        Self {
+            buf: String::new(),
+            depth: 0,
+            in_quote: false,
+            escape: false,
+        }
+    }
+
+    fn scan_segment(&mut self, seg: &str) -> Option<usize> {
+        for (i, b) in seg.bytes().enumerate() {
+            if self.in_quote {
+                if self.escape {
+                    self.escape = false;
+                } else if b == b'\\' {
+                    self.escape = true;
+                } else if b == b'"' {
+                    self.in_quote = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_quote = true,
+                b'(' => self.depth += 1,
+                b')' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+fn find_bodystructure_start(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
-    let mut depth = 0usize;
+    let needle = b"BODYSTRUCTURE (";
+    if bytes.len() < needle.len() {
+        return None;
+    }
     let mut in_quote = false;
     let mut escape = false;
-    for i in start..bytes.len() {
+    let mut i = 0usize;
+    while i < bytes.len() {
         let b = bytes[i];
         if in_quote {
             if escape {
@@ -5757,24 +5859,40 @@ fn parse_fetch_bodystructure(line: &str) -> Option<String> {
             } else if b == b'"' {
                 in_quote = false;
             }
+            i += 1;
             continue;
         }
-        match b {
-            b'"' => in_quote = true,
-            b'(' => depth += 1,
-            b')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(line[start..=i].to_owned());
-                }
-            }
-            _ => {}
+        if b == b'"' {
+            in_quote = true;
+            i += 1;
+            continue;
         }
+        let at_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'(');
+        if at_boundary
+            && i + needle.len() <= bytes.len()
+            && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
 
-fn parse_fetch_literal_header(line: &str) -> Option<(usize, FetchLiteralKind)> {
+fn append_imap_quoted_literal(out: &mut String, raw: &[u8]) {
+    out.push('"');
+    for ch in String::from_utf8_lossy(raw).chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+fn extract_trailing_imap_literal(line: &str) -> Option<(usize, usize)> {
     let open = line.rfind('{')?;
     let after = &line[open + 1..];
     let close = after.find('}')?;
@@ -5786,23 +5904,105 @@ fn parse_fetch_literal_header(line: &str) -> Option<(usize, FetchLiteralKind)> {
         return None;
     }
     let len = digits.parse::<usize>().ok()?;
-    let upper_prefix = line[..open].to_ascii_uppercase();
-    let kind = if upper_prefix.contains("BODY[HEADER") {
-        FetchLiteralKind::Header
-    } else if upper_prefix.contains("BODY[TEXT") {
-        FetchLiteralKind::Text
-    } else if upper_prefix.contains("BODY[]") || upper_prefix.contains("RFC822") {
-        FetchLiteralKind::Full
-    } else if let Some(sec) = upper_prefix.rsplit_once("BODY[").and_then(|(_, rest)| {
-        let end = rest.find(']')?;
-        let name = rest[..end].trim();
-        (!name.is_empty()).then(|| name.to_owned())
-    }) {
-        FetchLiteralKind::Section(sec)
+    Some((open, len))
+}
+
+fn extract_trailing_body_section(upper_prefix: &str) -> Option<&str> {
+    let candidate = if let Some(no_gt) = upper_prefix.strip_suffix('>') {
+        let lt = no_gt.rfind('<')?;
+        let origin = &no_gt[lt + 1..];
+        if origin.is_empty() || !origin.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
+        &no_gt[..lt]
     } else {
-        FetchLiteralKind::Other
+        upper_prefix
+    };
+    let inside_candidate = candidate.strip_suffix(']')?;
+    let (before_kw, sec) = inside_candidate.rsplit_once("BODY[")?;
+    if !before_kw.is_empty() && !matches!(before_kw.as_bytes().last(), Some(b' ' | b'\t' | b'(')) {
+        return None;
+    }
+    if sec.contains(']') {
+        return None;
+    }
+    Some(sec.trim())
+}
+
+#[allow(dead_code)]
+fn parse_fetch_bodystructure(line: &str) -> Option<String> {
+    let idx = find_bodystructure_start(line)?;
+    let start = idx + "BODYSTRUCTURE ".len();
+    let mut accum = BodyStructureAccum::new();
+    let end = accum.scan_segment(&line[start..])?;
+    Some(line[start..=start + end].to_owned())
+}
+
+fn parse_fetch_literal_header(line: &str) -> Option<(usize, FetchLiteralKind)> {
+    let (open, len) = extract_trailing_imap_literal(line)?;
+    let upper_prefix = line[..open].trim_end().to_ascii_uppercase();
+    let kind = if let Some(sec) = extract_trailing_body_section(&upper_prefix) {
+        if sec.is_empty() {
+            FetchLiteralKind::Full
+        } else if sec == "HEADER" || sec.starts_with("HEADER.") {
+            FetchLiteralKind::Header
+        } else if sec == "TEXT" {
+            FetchLiteralKind::Text
+        } else {
+            FetchLiteralKind::Section(sec.to_owned())
+        }
+    } else {
+        let last_tok = upper_prefix
+            .rsplit(|c: char| c.is_ascii_whitespace() || c == '(')
+            .next()
+            .unwrap_or("");
+        match last_tok {
+            "RFC822" => FetchLiteralKind::Full,
+            "RFC822.HEADER" => FetchLiteralKind::Header,
+            "RFC822.TEXT" => FetchLiteralKind::Text,
+            _ => FetchLiteralKind::Other,
+        }
     };
     Some((len, kind))
+}
+
+fn parse_fetch_segment_attrs(msg: &mut ImapFetchedRaw, seg: &str) {
+    if msg.uid == 0 {
+        if let Some(uid) = parse_fetch_uid(seg) {
+            msg.uid = uid;
+        }
+    }
+    if msg.flags.is_empty() {
+        if let Some(flags) = parse_fetch_flags(seg) {
+            msg.flags = flags;
+        }
+    }
+    if msg.internal_date_ms.is_none() {
+        msg.internal_date_ms = parse_fetch_internaldate(seg);
+    }
+    if msg.rfc822_size == 0 {
+        if let Some(sz) = parse_fetch_rfc822_size(seg) {
+            msg.rfc822_size = sz;
+        }
+    }
+}
+
+async fn read_imap_literal_bytes<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    lit_len: usize,
+    total_bytes: &mut usize,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if total_bytes.saturating_add(lit_len) > max_response_bytes {
+        return Err("IMAP sync response exceeded size limit.".to_owned());
+    }
+    let mut raw = vec![0u8; lit_len];
+    tokio::time::timeout(Duration::from_secs(15), reader.read_exact(&mut raw))
+        .await
+        .map_err(|_| "IMAP message download timed out.".to_owned())?
+        .map_err(|_| "IMAP message download was truncated.".to_owned())?;
+    *total_bytes = total_bytes.saturating_add(lit_len);
+    Ok(raw)
 }
 
 async fn read_imap_fetch_items_bounded<R: AsyncBufReadExt + Unpin>(
@@ -5812,6 +6012,7 @@ async fn read_imap_fetch_items_bounded<R: AsyncBufReadExt + Unpin>(
 ) -> Result<(bool, Vec<ImapFetchedRaw>), String> {
     let mut items = Vec::new();
     let mut current: Option<ImapFetchedRaw> = None;
+    let mut bs_accum: Option<BodyStructureAccum> = None;
     let mut total_bytes = 0usize;
 
     for _ in 0..8192 {
@@ -5847,42 +6048,82 @@ async fn read_imap_fetch_items_bounded<R: AsyncBufReadExt + Unpin>(
                     items.push(prev);
                 }
             }
+            bs_accum = None;
             current = Some(ImapFetchedRaw::default());
         }
         if let Some(ref mut msg) = current {
-            if msg.uid == 0 {
-                if let Some(uid) = parse_fetch_uid(trimmed) {
-                    msg.uid = uid;
+            let mut active = trimmed;
+            if let Some(mut accum) = bs_accum.take() {
+                if let Some(end_idx) = accum.scan_segment(active) {
+                    accum.buf.push_str(&active[..=end_idx]);
+                    msg.bodystructure = Some(accum.buf);
+                    active = &active[end_idx + 1..];
+                } else {
+                    if let Some((open_idx, lit_len)) = extract_trailing_imap_literal(active) {
+                        let raw = read_imap_literal_bytes(
+                            reader,
+                            lit_len,
+                            &mut total_bytes,
+                            max_response_bytes,
+                        )
+                        .await?;
+                        accum.buf.push_str(&active[..open_idx]);
+                        append_imap_quoted_literal(&mut accum.buf, &raw);
+                    } else {
+                        accum.buf.push_str(active);
+                        accum.buf.push(' ');
+                    }
+                    bs_accum = Some(accum);
+                    continue;
                 }
             }
-            if msg.flags.is_empty() {
-                if let Some(flags) = parse_fetch_flags(trimmed) {
-                    msg.flags = flags;
+
+            let literal_slice = if msg.bodystructure.is_none() {
+                if let Some(kw_idx) = find_bodystructure_start(active) {
+                    parse_fetch_segment_attrs(msg, &active[..kw_idx]);
+                    let bs_start = kw_idx + "BODYSTRUCTURE ".len();
+                    let bs_tail = &active[bs_start..];
+                    let mut accum = BodyStructureAccum::new();
+                    if let Some(end_rel) = accum.scan_segment(bs_tail) {
+                        msg.bodystructure = Some(bs_tail[..=end_rel].to_owned());
+                        let after_bs = &bs_tail[end_rel + 1..];
+                        parse_fetch_segment_attrs(msg, after_bs);
+                        after_bs
+                    } else {
+                        if let Some((open_rel, lit_len)) = extract_trailing_imap_literal(bs_tail) {
+                            let raw = read_imap_literal_bytes(
+                                reader,
+                                lit_len,
+                                &mut total_bytes,
+                                max_response_bytes,
+                            )
+                            .await?;
+                            accum.buf.push_str(&bs_tail[..open_rel]);
+                            append_imap_quoted_literal(&mut accum.buf, &raw);
+                        } else {
+                            accum.buf.push_str(bs_tail);
+                            accum.buf.push(' ');
+                        }
+                        bs_accum = Some(accum);
+                        continue;
+                    }
+                } else {
+                    parse_fetch_segment_attrs(msg, active);
+                    active
                 }
-            }
-            if msg.internal_date_ms.is_none() {
-                msg.internal_date_ms = parse_fetch_internaldate(trimmed);
-            }
-            if msg.rfc822_size == 0 {
-                if let Some(sz) = parse_fetch_rfc822_size(trimmed) {
-                    msg.rfc822_size = sz;
-                }
-            }
-            if msg.bodystructure.is_none() {
-                if let Some(bs) = parse_fetch_bodystructure(trimmed) {
-                    msg.bodystructure = Some(bs);
-                }
-            }
-            if let Some((lit_len, kind)) = parse_fetch_literal_header(trimmed) {
-                if total_bytes.saturating_add(lit_len) > max_response_bytes {
-                    return Err("IMAP sync response exceeded size limit.".to_owned());
-                }
-                let mut raw = vec![0u8; lit_len];
-                tokio::time::timeout(Duration::from_secs(15), reader.read_exact(&mut raw))
-                    .await
-                    .map_err(|_| "IMAP message download timed out.".to_owned())?
-                    .map_err(|_| "IMAP message download was truncated.".to_owned())?;
-                total_bytes = total_bytes.saturating_add(lit_len);
+            } else {
+                parse_fetch_segment_attrs(msg, active);
+                active
+            };
+
+            if let Some((lit_len, kind)) = parse_fetch_literal_header(literal_slice) {
+                let raw = read_imap_literal_bytes(
+                    reader,
+                    lit_len,
+                    &mut total_bytes,
+                    max_response_bytes,
+                )
+                .await?;
                 match kind {
                     FetchLiteralKind::Header => msg.header_bytes = raw,
                     FetchLiteralKind::Text => msg.body_bytes = raw,
@@ -7728,14 +7969,13 @@ fn reconcile_imap_folder_sync_detailed(
                         .unwrap_or(0)
                         .max(flag_updates.iter().map(|(u, _, _)| *u).max().unwrap_or(0))
                 };
-                if max_uid > 0 {
-                    if prev_uv > 0 && eff_uv > 0 && prev_uv != eff_uv {
-                        sets.push(format!("uid_cursor = {max_uid}"));
-                    } else {
-                        sets.push(format!(
-                            "uid_cursor = MAX(COALESCE(uid_cursor, 0), {max_uid})"
-                        ));
-                    }
+                let uv_changed = prev_uv > 0 && eff_uv > 0 && prev_uv != eff_uv;
+                if uv_changed {
+                    sets.push(format!("uid_cursor = {max_uid}"));
+                } else if max_uid > 0 {
+                    sets.push(format!(
+                        "uid_cursor = MAX(COALESCE(uid_cursor, 0), {max_uid})"
+                    ));
                 }
             }
             if !sets.is_empty() {
@@ -7744,6 +7984,34 @@ fn reconcile_imap_folder_sync_detailed(
                     sets.join(", ")
                 );
                 let _ = tx.execute(&update_sql, params![account_id, folder_id]);
+            }
+            if prev_uv > 0 && eff_uv > 0 && prev_uv != eff_uv && table_exists(&tx, "inbox_rules") {
+                let is_inbox = folder_id.eq_ignore_ascii_case("INBOX")
+                    || tx
+                        .query_row(
+                            "SELECT well_known FROM folders WHERE account_id = ?1 AND path = ?2 LIMIT 1",
+                            params![account_id, folder_id],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .flatten()
+                        .is_some_and(|w| w.trim().eq_ignore_ascii_case("inbox"));
+                if is_inbox {
+                    let rcols = table_columns(&tx, "inbox_rules");
+                    if rcols.contains("uid_validity") {
+                        let _ = tx.execute(
+                            "UPDATE inbox_rules SET since_uid = 0, uid_validity = ?1 WHERE account_id = ?2",
+                            params![eff_uv, account_id],
+                        );
+                    } else {
+                        let _ = tx.execute(
+                            "UPDATE inbox_rules SET since_uid = 0 WHERE account_id = ?1",
+                            params![account_id],
+                        );
+                    }
+                }
             }
         }
     }
@@ -8341,8 +8609,8 @@ fn sync_imap_folder(
                     set_auth_error(db, &account.id, None);
                 }
                 if let Some(planner) = rule_planner {
-                    execute_imap_on_sync_rules(
-                        host, db, account, folder_id, eff_uv, &all_set, &rows, planner,
+                    execute_imap_on_sync_rules_with_prev_uv(
+                        host, db, account, folder_id, prev_uv, eff_uv, &all_set, &rows, planner,
                     );
                 }
                 let mut new_inbox_arrivals = Vec::new();
@@ -13571,12 +13839,38 @@ struct AppliedRuleStep {
     moved: Option<(String, i64, i64)>,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn execute_imap_on_sync_rules(
     host: &mut dyn SpokeHost,
     db: &mut rusqlite::Connection,
     account: &AccountRecord,
     folder_id: &str,
+    eff_uv: i64,
+    all_server_uids: &HashSet<i64>,
+    rows: &[OwnedImapRow],
+    planner: ImapRulePlanner,
+) {
+    execute_imap_on_sync_rules_with_prev_uv(
+        host,
+        db,
+        account,
+        folder_id,
+        0,
+        eff_uv,
+        all_server_uids,
+        rows,
+        planner,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_imap_on_sync_rules_with_prev_uv(
+    host: &mut dyn SpokeHost,
+    db: &mut rusqlite::Connection,
+    account: &AccountRecord,
+    folder_id: &str,
+    prev_uv: i64,
     eff_uv: i64,
     all_server_uids: &HashSet<i64>,
     rows: &[OwnedImapRow],
@@ -13590,6 +13884,25 @@ fn execute_imap_on_sync_rules(
     if !is_inbox || !table_exists(db, "inbox_rules") || !table_exists(db, "messages") {
         return;
     }
+
+    let mut rcols = table_columns(db, "inbox_rules");
+    if !rcols.contains("uid_validity")
+        && db
+            .execute(
+                "ALTER TABLE inbox_rules ADD COLUMN uid_validity INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok()
+    {
+        rcols.insert("uid_validity".to_owned());
+    }
+    let has_rule_uv_col = rcols.contains("uid_validity");
+    let folder_uv = folders
+        .iter()
+        .find(|f| f.path == folder_id)
+        .map_or(0, |f| f.uid_validity);
+    let folder_uv_changed = eff_uv > 0
+        && ((prev_uv > 0 && prev_uv != eff_uv) || (folder_uv > 0 && folder_uv != eff_uv));
 
     let blocked_rule_ids: HashSet<String> = if table_exists(db, "blocked_sender_rules") {
         db.prepare("SELECT rule_id FROM blocked_sender_rules WHERE account_id = ?1")
@@ -13606,12 +13919,19 @@ fn execute_imap_on_sync_rules(
 
     let mut rules_vec = Vec::new();
     let mut enabled_rules: Vec<(String, i64)> = Vec::new();
+    let mut rules_to_sync_uv: Vec<(String, bool)> = Vec::new();
     let mut min_since_uid: Option<i64> = None;
     {
-        let Ok(mut stmt) = db.prepare(
-            "SELECT id, name, enabled, match_json, actions_json, since_uid, position
-             FROM inbox_rules WHERE account_id = ?1 ORDER BY position ASC, id ASC",
-        ) else {
+        let rule_uv_expr = if has_rule_uv_col {
+            "COALESCE(uid_validity, 0)"
+        } else {
+            "0"
+        };
+        let rule_sql = format!(
+            "SELECT id, name, enabled, match_json, actions_json, since_uid, position, {rule_uv_expr}
+             FROM inbox_rules WHERE account_id = ?1 ORDER BY position ASC, id ASC"
+        );
+        let Ok(mut stmt) = db.prepare(&rule_sql) else {
             return;
         };
         let Ok(rule_rows) = stmt.query_map([&account.id], |r| {
@@ -13623,12 +13943,22 @@ fn execute_imap_on_sync_rules(
                 r.get::<_, String>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
             ))
         }) else {
             return;
         };
-        for (id, name, enabled, match_raw, actions_raw, since_uid, position) in rule_rows.flatten()
+        for (id, name, enabled, match_raw, actions_raw, raw_since_uid, position, rule_uv) in
+            rule_rows.flatten()
         {
+            let rule_uv_changed =
+                eff_uv > 0 && (folder_uv_changed || (rule_uv > 0 && rule_uv != eff_uv));
+            let since_uid = if rule_uv_changed { 0 } else { raw_since_uid };
+            if rule_uv_changed {
+                rules_to_sync_uv.push((id.clone(), true));
+            } else if eff_uv > 0 && rule_uv == 0 {
+                rules_to_sync_uv.push((id.clone(), false));
+            }
             if enabled != 0 {
                 min_since_uid = Some(min_since_uid.map_or(since_uid, |cur| cur.min(since_uid)));
                 enabled_rules.push((id.clone(), since_uid));
@@ -13651,6 +13981,24 @@ fn execute_imap_on_sync_rules(
                 "sinceUid": since_uid,
                 "position": position,
             }));
+        }
+    }
+    for (rule_id, reset_since) in rules_to_sync_uv {
+        if reset_since && has_rule_uv_col {
+            let _ = db.execute(
+                "UPDATE inbox_rules SET since_uid = 0, uid_validity = ?1 WHERE account_id = ?2 AND id = ?3",
+                params![eff_uv, account.id, rule_id],
+            );
+        } else if reset_since {
+            let _ = db.execute(
+                "UPDATE inbox_rules SET since_uid = 0 WHERE account_id = ?1 AND id = ?2",
+                params![account.id, rule_id],
+            );
+        } else if has_rule_uv_col && eff_uv > 0 {
+            let _ = db.execute(
+                "UPDATE inbox_rules SET uid_validity = ?1 WHERE account_id = ?2 AND id = ?3",
+                params![eff_uv, account.id, rule_id],
+            );
         }
     }
     let Some(min_since) = min_since_uid else {
@@ -13689,12 +14037,12 @@ fn execute_imap_on_sync_rules(
         "SELECT id, uid, COALESCE(from_addr, ''), {from_address_expr}, COALESCE(to_json, '[]'),
                 COALESCE(subject, ''), COALESCE(snippet, ''), COALESCE(text_body, ''), {has_att_expr}
          FROM messages
-         WHERE account_id = ?1 AND folder_path = ?2 AND uid > ?3 AND {not_pending}
+         WHERE account_id = ?1 AND folder_path = ?2 AND uid > ?3 AND (?4 <= 0 OR uid_validity = ?4) AND {not_pending}
          ORDER BY uid ASC"
     );
     let mut msg_vals = Vec::new();
     if let Ok(mut stmt) = db.prepare(&msg_sql) {
-        if let Ok(mapped) = stmt.query_map(params![account.id, folder_id, min_since], |r| {
+        if let Ok(mapped) = stmt.query_map(params![account.id, folder_id, min_since, eff_uv], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -14069,13 +14417,52 @@ fn execute_imap_on_sync_rules(
             );
         }
         if let Some((ref dest, new_uid, new_uv)) = step.moved {
-            let final_uid = if new_uid > 0 { new_uid } else { 0 };
-            let final_uv = if new_uv > 0 { new_uv } else { eff_uv };
-            let _ = tx.execute(
-                "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3
-                 WHERE account_id = ?4 AND folder_path = ?5 AND uid = ?6 AND uid_validity = ?7",
-                params![dest, final_uid, final_uv, account.id, folder_id, step.uid, eff_uv],
-            );
+            if new_uid > 0 {
+                let dest_uv = folders
+                    .iter()
+                    .find(|f| f.path == *dest)
+                    .map_or(0, |f| f.uid_validity);
+                let final_uv = if new_uv > 0 {
+                    new_uv
+                } else if dest_uv > 0 {
+                    dest_uv
+                } else {
+                    eff_uv
+                };
+                let _ = tx.execute(
+                    "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3
+                     WHERE account_id = ?4 AND folder_path = ?5 AND uid = ?6 AND uid_validity = ?7",
+                    params![dest, new_uid, final_uv, account.id, folder_id, step.uid, eff_uv],
+                );
+            } else {
+                // Server omitted COPYUID: drop the moved source row instead of leaving an
+                // unreconcilable uid=0 orphan, and force the destination folder to resync.
+                let del_sql = format!(
+                    "DELETE FROM messages
+                     WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 AND uid_validity = ?4 AND {not_pending}"
+                );
+                let _ = tx.execute(&del_sql, params![account.id, folder_id, step.uid, eff_uv]);
+                if table_exists(&tx, "folders") {
+                    let fcols = table_columns(&tx, "folders");
+                    let mut fsets = Vec::new();
+                    if fcols.contains("uid_cursor") {
+                        fsets.push("uid_cursor = 0");
+                    }
+                    if fcols.contains("synced_at") {
+                        fsets.push("synced_at = NULL");
+                    }
+                    if fcols.contains("initial_sync_done") {
+                        fsets.push("initial_sync_done = 0");
+                    }
+                    if !fsets.is_empty() {
+                        let resync_sql = format!(
+                            "UPDATE folders SET {} WHERE account_id = ?1 AND path = ?2",
+                            fsets.join(", ")
+                        );
+                        let _ = tx.execute(&resync_sql, params![account.id, dest]);
+                    }
+                }
+            }
             if !touched_folders.contains(dest) {
                 touched_folders.push(dest.clone());
             }
@@ -21586,5 +21973,1095 @@ mod tests {
             "bogus closing suffix must not mark closed"
         );
         assert!(parsed_unclosed.text_body.contains("after bogus"));
+    }
+
+    #[test]
+    fn r3_w2a_imap_uidvalidity_empty_mailbox_resets_uid_cursor_and_syncs_uid_1() {
+        use std::io::{BufRead, BufReader as StdBufReader, Write};
+        let dir = std::env::temp_dir().join(format!("morrow-r3w2a-uv0-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut db = init_test_mail_db(&dir);
+            ensure_folder_sync_columns(&db);
+            upsert_account_and_folders(
+                &mut db,
+                false,
+                &UpsertAccountInput {
+                    id: "im-uv0",
+                    email: "u@imap.example",
+                    username: "u@imap.example",
+                    profile: "custom",
+                    imap_host: "127.0.0.1",
+                    imap_port: 143,
+                    imap_tls: false,
+                    smtp_host: "",
+                    smtp_port: 0,
+                    smtp_tls: false,
+                    delimiter: "/",
+                    auth_kind: "password",
+                    mail_transport: "imap",
+                    display_name: Some("IMAP"),
+                    created_at: 1000,
+                },
+                Some(&[(
+                    "INBOX".to_owned(),
+                    "INBOX".to_owned(),
+                    Some("inbox".to_owned()),
+                    None,
+                )]),
+                false,
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE folders SET uid_validity = 88, uid_cursor = 500, synced_at = 1000, initial_sync_done = 1
+                 WHERE account_id = 'im-uv0' AND path = 'INBOX'",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread)
+                 VALUES ('im-uv0:imap:88:500', 'im-uv0', 'INBOX', 500, 88, 't500', 'Old Epoch', 'old', 'a@ex', '2026-12-08T10:00:00Z', 1000, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let phase_srv = Arc::clone(&phase);
+        let cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cmds_srv = Arc::clone(&cmds);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK imap-uv0\r\n");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    cmds_srv.lock().unwrap().push(cmd.to_owned());
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    let cur_phase = phase_srv.load(Ordering::SeqCst);
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let exists = if cur_phase == 0 { 0 } else { 1 };
+                        let _ = s.write_all(
+                            format!("* {exists} EXISTS\r\n* OK [UIDVALIDITY 89] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper == "UID SEARCH ALL" {
+                        let search = if cur_phase == 0 {
+                            "* SEARCH\r\n"
+                        } else {
+                            "* SEARCH 1\r\n"
+                        };
+                        let _ = s.write_all(format!("{search}{tag} OK UID SEARCH\r\n").as_bytes());
+                    } else if let Some(after) = upper.strip_prefix("UID SEARCH UID ") {
+                        let start = after
+                            .split(':')
+                            .next()
+                            .and_then(|n| n.trim().parse::<i64>().ok())
+                            .unwrap_or(1);
+                        let search = if cur_phase > 0 && start <= 1 {
+                            "* SEARCH 1\r\n"
+                        } else {
+                            "* SEARCH\r\n"
+                        };
+                        let _ = s.write_all(format!("{search}{tag} OK UID SEARCH\r\n").as_bytes());
+                    } else if upper.starts_with("UID FETCH ") {
+                        let flags_only = upper.contains("(UID FLAGS)");
+                        if flags_only {
+                            let _ = s.write_all(b"* 1 FETCH (UID 1 FLAGS ())\r\n");
+                        } else {
+                            let hdr = "From: New <new@example>\r\nSubject: Epoch 89 Msg 1\r\nMessage-ID: <m1-89@ex>\r\nDate: Wed, 09 Dec 2026 10:00:00 +0000\r\n\r\n";
+                            let _ = s.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 1 FLAGS () RFC822.SIZE 120 BODYSTRUCTURE (\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 9 1) BODY[HEADER] {{{}}}\r\n{hdr} BODY[TEXT]<0> {{9}}\r\nNew epoch)\r\n",
+                                    hdr.len()
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                        let _ = s.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes());
+                    } else if upper.starts_with("LIST ") {
+                        let _ = s.write_all(
+                            format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let cfg = json!({ "imapPort": port, "nowMs": 1_765_200_000_000_i64 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut secrets = HashMap::new();
+        secrets.insert("im-uv0".to_owned(), "pw".to_owned());
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        // Phase 0: UIDVALIDITY rotates 88 -> 89 while INBOX is empty (0 EXISTS).
+        let r0 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "im-uv0", "folderId": "INBOX", "limit": 50 }),
+        );
+        assert_eq!(r0["value"]["success"], true, "{r0}");
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let (uv, cursor): (i64, i64) = db
+                .query_row(
+                    "SELECT uid_validity, uid_cursor FROM folders WHERE account_id = 'im-uv0' AND path = 'INBOX'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(uv, 89);
+            assert_eq!(
+                cursor, 0,
+                "UIDVALIDITY rotation on empty mailbox must unconditionally reset uid_cursor to 0"
+            );
+            let old_cnt: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE account_id = 'im-uv0'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(old_cnt, 0);
+        }
+
+        // Phase 1: New message UID 1 arrives under epoch 89 and must be synced.
+        phase.store(1, Ordering::SeqCst);
+        cmds.lock().unwrap().clear();
+        let r1 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "im-uv0", "folderId": "INBOX", "limit": 50 }),
+        );
+        assert_eq!(r1["value"]["success"], true, "{r1}");
+        {
+            let guard = cmds.lock().unwrap();
+            assert!(
+                !guard.iter().any(|c| c.contains("UID SEARCH UID 501:")),
+                "must not search from stale pre-rotation cursor 501: {guard:?}"
+            );
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let (cnt, uid, uv, subj): (i64, i64, i64, String) = db
+                .query_row(
+                    "SELECT COUNT(*), MAX(uid), MAX(uid_validity), MAX(subject) FROM messages WHERE account_id = 'im-uv0'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(cnt, 1, "new epoch UID 1 must be synced");
+            assert_eq!((uid, uv, subj.as_str()), (1, 89, "Epoch 89 Msg 1"));
+            let cursor_after: i64 = db
+                .query_row(
+                    "SELECT uid_cursor FROM folders WHERE account_id = 'im-uv0' AND path = 'INBOX'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cursor_after, 1);
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_w2a_imap_on_sync_rules_uidvalidity_reset_and_missing_copyuid() {
+        use std::io::{BufRead, BufReader as StdBufReader, Write};
+        let dir = std::env::temp_dir().join(format!("morrow-r3w2a-rules-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut db = init_test_mail_db(&dir);
+            ensure_folder_sync_columns(&db);
+            db.execute_batch(
+                "CREATE TABLE inbox_rules (
+                    account_id TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    match_json TEXT NOT NULL DEFAULT '{}',
+                    actions_json TEXT NOT NULL DEFAULT '{}',
+                    since_uid INTEGER NOT NULL DEFAULT 0,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (account_id, id)
+                );",
+            )
+            .unwrap();
+            upsert_account_and_folders(
+                &mut db,
+                false,
+                &UpsertAccountInput {
+                    id: "im-r3r",
+                    email: "r@imap.example",
+                    username: "r@imap.example",
+                    profile: "custom",
+                    imap_host: "127.0.0.1",
+                    imap_port: 143,
+                    imap_tls: false,
+                    smtp_host: "",
+                    smtp_port: 0,
+                    smtp_tls: false,
+                    delimiter: "/",
+                    auth_kind: "password",
+                    mail_transport: "imap",
+                    display_name: Some("IMAP"),
+                    created_at: 1000,
+                },
+                Some(&[
+                    (
+                        "INBOX".to_owned(),
+                        "INBOX".to_owned(),
+                        Some("inbox".to_owned()),
+                        None,
+                    ),
+                    (
+                        "Junk".to_owned(),
+                        "Junk".to_owned(),
+                        Some("junkemail".to_owned()),
+                        None,
+                    ),
+                ]),
+                false,
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE folders SET uid_validity = 88, uid_cursor = 500, synced_at = 1000, initial_sync_done = 1
+                 WHERE account_id = 'im-r3r' AND path = 'INBOX'",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE folders SET uid_validity = 66, uid_cursor = 20, synced_at = 1000, initial_sync_done = 1
+                 WHERE account_id = 'im-r3r' AND path = 'Junk'",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO inbox_rules (account_id, id, name, enabled, match_json, actions_json, since_uid, position, updated_at)
+                 VALUES ('im-r3r', 'r-spam', 'Spam Rule', 1, '{\"from\":\"spam@noisy.example\"}', '{\"markRead\":true,\"moveToId\":\"Junk\"}', 500, 1, '2026-12-10T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let inbox_uv = Arc::new(std::sync::atomic::AtomicI64::new(89));
+        let inbox_uv_srv = Arc::clone(&inbox_uv);
+        let inbox_uids = Arc::new(Mutex::new(vec![1i64]));
+        let inbox_uids_srv = Arc::clone(&inbox_uids);
+        let junk_uids = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let junk_uids_srv = Arc::clone(&junk_uids);
+        let cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cmds_srv = Arc::clone(&cmds);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE] ready\r\n");
+                let mut selected = "INBOX".to_owned();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    cmds_srv.lock().unwrap().push(cmd.to_owned());
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        if upper.contains("JUNK") {
+                            selected = "Junk".to_owned();
+                            let cnt = junk_uids_srv.lock().unwrap().len();
+                            let _ = s.write_all(
+                                format!("* {cnt} EXISTS\r\n* OK [UIDVALIDITY 66] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                    .as_bytes(),
+                            );
+                        } else {
+                            selected = "INBOX".to_owned();
+                            let cnt = inbox_uids_srv.lock().unwrap().len();
+                            let uv = inbox_uv_srv.load(Ordering::SeqCst);
+                            let _ = s.write_all(
+                                format!("* {cnt} EXISTS\r\n* OK [UIDVALIDITY {uv}] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                    .as_bytes(),
+                            );
+                        }
+                    } else if upper == "UID SEARCH ALL" {
+                        let uids = if selected == "Junk" {
+                            junk_uids_srv.lock().unwrap().clone()
+                        } else {
+                            inbox_uids_srv.lock().unwrap().clone()
+                        };
+                        let joined = uids
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let search = if joined.is_empty() {
+                            "* SEARCH\r\n".to_owned()
+                        } else {
+                            format!("* SEARCH {joined}\r\n")
+                        };
+                        let _ = s.write_all(format!("{search}{tag} OK UID SEARCH\r\n").as_bytes());
+                    } else if upper.starts_with("UID FETCH ") {
+                        let uids = if selected == "Junk" {
+                            junk_uids_srv.lock().unwrap().clone()
+                        } else {
+                            inbox_uids_srv.lock().unwrap().clone()
+                        };
+                        for (idx, uid) in uids.iter().enumerate() {
+                            let hdr = format!("From: Spammer <spam@noisy.example>\r\nSubject: Spam {uid}\r\nMessage-ID: <s{uid}@ex>\r\nDate: Wed, 09 Dec 2026 10:00:00 +0000\r\n\r\n");
+                            let _ = s.write_all(
+                                format!(
+                                    "* {} FETCH (UID {uid} FLAGS () RFC822.SIZE 100 BODYSTRUCTURE (\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 4 1) BODY[HEADER] {{{}}}\r\n{hdr} BODY[TEXT]<0> {{4}}\r\nSpam)\r\n",
+                                    idx + 1,
+                                    hdr.len()
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                        let _ = s.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes());
+                    } else if upper.starts_with("UID STORE ") {
+                        let _ = s.write_all(format!("{tag} OK UID STORE\r\n").as_bytes());
+                    } else if upper.starts_with("UID MOVE 1 \"JUNK\"") {
+                        inbox_uids_srv.lock().unwrap().retain(|&u| u != 1);
+                        junk_uids_srv.lock().unwrap().push(950);
+                        // Intentionally omit [COPYUID ...] response code.
+                        let _ = s.write_all(format!("{tag} OK UID MOVE completed\r\n").as_bytes());
+                    } else if upper.starts_with("LIST ") {
+                        let _ = s.write_all(
+                            format!(
+                                "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren \\Junk) \"/\" \"Junk\"\r\n{tag} OK LIST\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let cfg = json!({ "imapPort": port, "nowMs": 1_765_200_000_000_i64 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut secrets = HashMap::new();
+        secrets.insert("im-r3r".to_owned(), "pw".to_owned());
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        fn spam_rule_planner(rules: &Value, msgs: &Value) -> Value {
+            let mut actions = Vec::new();
+            for rule in rules.as_array().into_iter().flatten() {
+                let rid = rule["id"].as_str().unwrap_or("");
+                let since = rule["sinceUid"].as_i64().unwrap_or(0);
+                for m in msgs.as_array().into_iter().flatten() {
+                    let uid = m["uid"].as_i64().unwrap_or(0);
+                    if uid > since && m["from_address"].as_str() == Some("spam@noisy.example") {
+                        actions.push(json!({
+                            "ruleId": rid,
+                            "uid": uid,
+                            "markRead": true,
+                            "moveToId": "Junk"
+                        }));
+                    }
+                }
+            }
+            Value::Array(actions)
+        }
+
+        // 1. INBOX rotates 88 -> 89 with UID 1; rule had since_uid = 500, and UID MOVE omits COPYUID.
+        let r1 = list_from_network_with_imap_rule_planner(
+            &mut host,
+            &json!({ "accountId": "im-r3r", "folderId": "INBOX", "limit": 50 }),
+            Some(spam_rule_planner),
+        );
+        assert_eq!(r1["value"]["success"], true, "{r1}");
+        {
+            let guard = cmds.lock().unwrap();
+            assert!(
+                guard.iter().any(|c| c.contains("UID MOVE 1 \"Junk\"")),
+                "UIDVALIDITY rotation must reset since_uid=500 so UID 1 is scanned & moved: {guard:?}"
+            );
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let since_uid: i64 = db
+                .query_row(
+                    "SELECT since_uid FROM inbox_rules WHERE account_id = 'im-r3r' AND id = 'r-spam'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                since_uid, 1,
+                "since_uid must reset on UIDVALIDITY rotation and advance to new epoch max UID 1"
+            );
+            let orphan_zero_cnt: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE account_id = 'im-r3r' AND uid = 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                orphan_zero_cnt, 0,
+                "missing COPYUID must not leave an orphan uid=0 row in destination folder"
+            );
+            let (junk_cursor, junk_done): (i64, i64) = db
+                .query_row(
+                    "SELECT uid_cursor, initial_sync_done FROM folders WHERE account_id = 'im-r3r' AND path = 'Junk'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (junk_cursor, junk_done),
+                (0, 0),
+                "missing COPYUID must mark destination folder for resync"
+            );
+        }
+
+        // 2. Syncing Junk pulls UID 950 with zero uid=0 orphan duplicates.
+        let r2 = list_from_network_with_imap_rule_planner(
+            &mut host,
+            &json!({ "accountId": "im-r3r", "folderId": "Junk", "limit": 50 }),
+            None,
+        );
+        assert_eq!(r2["value"]["success"], true, "{r2}");
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let junk_rows: Vec<(i64, i64)> = {
+                let mut stmt = db
+                    .prepare("SELECT uid, uid_validity FROM messages WHERE account_id = 'im-r3r' AND folder_path = 'Junk'")
+                    .unwrap();
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect()
+            };
+            assert_eq!(junk_rows, vec![(950, 66)]);
+        }
+
+        // 3. Direct execute_imap_on_sync_rules query must filter messages by uid_validity = eff_uv.
+        {
+            let mut db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+            let account = account_by_id(&db, "im-r3r").unwrap();
+            db.execute(
+                "UPDATE inbox_rules SET since_uid = 0 WHERE account_id = 'im-r3r' AND id = 'r-spam'",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, from_address, date_iso, list_sort_ts, unread)
+                 VALUES ('im-r3r:imap:88:777', 'im-r3r', 'INBOX', 777, 88, 't777', 'Old Epoch', 'old', 'spam@noisy.example', 'spam@noisy.example', '2026-12-08T10:00:00Z', 1000, 1),
+                        ('im-r3r:imap:89:2', 'im-r3r', 'INBOX', 2, 89, 't2', 'New Epoch', 'new', 'safe@ok.example', 'safe@ok.example', '2026-12-09T10:00:00Z', 2000, 1)",
+                [],
+            )
+            .unwrap();
+            static SEEN_UIDS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+            SEEN_UIDS.lock().unwrap().clear();
+            fn capture_planner(_rules: &Value, msgs: &Value) -> Value {
+                let mut g = SEEN_UIDS.lock().unwrap();
+                for m in msgs.as_array().into_iter().flatten() {
+                    if let Some(u) = m["uid"].as_i64() {
+                        g.push(u);
+                    }
+                }
+                Value::Array(Vec::new())
+            }
+            let all_set: HashSet<i64> = [2].into_iter().collect();
+            execute_imap_on_sync_rules(
+                &mut host,
+                &mut db,
+                &account,
+                "INBOX",
+                89,
+                &all_set,
+                &[],
+                capture_planner,
+            );
+            assert_eq!(
+                *SEEN_UIDS.lock().unwrap(),
+                vec![2],
+                "execute_imap_on_sync_rules must only evaluate messages matching current uid_validity=89"
+            );
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_w2a_imap_multiline_bodystructure_literal_and_rfc822_size_section_header() {
+        use std::io::{BufRead, BufReader as StdBufReader, Write};
+
+        // 1. Token-boundary classification in parse_fetch_literal_header
+        assert!(matches!(
+            parse_fetch_literal_header("* 1 FETCH (UID 10 RFC822.SIZE 4096 BODY[1.2] {12}"),
+            Some((12, FetchLiteralKind::Section(ref s))) if s == "1.2"
+        ));
+        assert!(matches!(
+            parse_fetch_literal_header(
+                "* 1 FETCH (UID 10 RFC822.SIZE 4096 BODYSTRUCTURE (\"application\" \"pdf\" (\"name\" {12}"
+            ),
+            Some((12, FetchLiteralKind::Other))
+        ));
+        assert!(matches!(
+            parse_fetch_literal_header(
+                "* 1 FETCH (UID 10 BODY[HEADER] NIL BODYSTRUCTURE (\"text\" \"plain\" (\"name\" {12}"
+            ),
+            Some((12, FetchLiteralKind::Other))
+        ));
+        assert!(matches!(
+            parse_fetch_literal_header("* 1 FETCH (UID 10 RFC822.SIZE 4096 BODY[HEADER] {100}"),
+            Some((100, FetchLiteralKind::Header))
+        ));
+        assert!(matches!(
+            parse_fetch_literal_header("* 1 FETCH (UID 10 RFC822.SIZE 4096 BODY[TEXT]<0> {200}"),
+            Some((200, FetchLiteralKind::Text))
+        ));
+        assert!(matches!(
+            parse_fetch_literal_header("* 1 FETCH (UID 10 RFC822.SIZE 4096 RFC822 {4096}"),
+            Some((4096, FetchLiteralKind::Full))
+        ));
+        assert!(matches!(
+            parse_fetch_literal_header("* 1 FETCH (UID 10 RFC822.SIZE 4096 BODY[] {4096}"),
+            Some((4096, FetchLiteralKind::Full))
+        ));
+
+        // 1b. read_imap_fetch_items_bounded handles RFC822.SIZE + BODY[1.2] {12} on same line
+        //     and multi-line BODYSTRUCTURE literal containing spaces & parentheses.
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let section_wire = concat!(
+                "* 1 FETCH (UID 10 RFC822.SIZE 4096 BODY[1.2] {12}\r\n",
+                "HELLO-PART12)\r\n",
+                "A003 OK UID FETCH\r\n"
+            );
+            let mut rdr = tokio::io::BufReader::new(section_wire.as_bytes());
+            let (ok, items) = rt
+                .block_on(read_imap_fetch_items_bounded(&mut rdr, "A003", 1024 * 1024))
+                .unwrap();
+            assert!(ok);
+            assert_eq!(items.len(), 1);
+            assert!(!items[0].fetched_full);
+            assert_eq!(
+                items[0].sections.get("1.2").map(Vec::as_slice),
+                Some(b"HELLO-PART12".as_slice())
+            );
+
+            let bs_wire = concat!(
+                "* 1 FETCH (UID 11 RFC822.SIZE 999 BODYSTRUCTURE ((\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 10 1)(\"application\" \"pdf\" (\"name\" {14}\r\n",
+                "report (1).pdf) NIL NIL \"base64\" 512) \"mixed\") BODY[HEADER] {20}\r\n",
+                "Subject: Quoted BS\r\n)\r\n",
+                "A004 OK UID FETCH\r\n"
+            );
+            let mut rdr2 = tokio::io::BufReader::new(bs_wire.as_bytes());
+            let (ok2, items2) = rt
+                .block_on(read_imap_fetch_items_bounded(&mut rdr2, "A004", 1024 * 1024))
+                .unwrap();
+            assert!(ok2);
+            assert_eq!(items2.len(), 1);
+            assert!(!items2[0].fetched_full);
+            let bs_atts = extract_bodystructure_attachments(
+                items2[0].bodystructure.as_deref().unwrap_or(""),
+            );
+            assert_eq!(bs_atts.len(), 1);
+            assert_eq!(bs_atts[0]["filename"], "report (1).pdf");
+        }
+
+        // 2. Live sync with multi-line BODYSTRUCTURE {12} literal + truncated BODY[TEXT]<0>
+        let dir = std::env::temp_dir().join(format!("morrow-r3w2a-bslit-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut db = init_test_mail_db(&dir);
+            ensure_folder_sync_columns(&db);
+            upsert_account_and_folders(
+                &mut db,
+                false,
+                &UpsertAccountInput {
+                    id: "im-bs",
+                    email: "bs@imap.example",
+                    username: "bs@imap.example",
+                    profile: "custom",
+                    imap_host: "127.0.0.1",
+                    imap_port: 143,
+                    imap_tls: false,
+                    smtp_host: "",
+                    smtp_port: 0,
+                    smtp_tls: false,
+                    delimiter: "/",
+                    auth_kind: "password",
+                    mail_transport: "imap",
+                    display_name: Some("IMAP"),
+                    created_at: 1000,
+                },
+                Some(&[(
+                    "INBOX".to_owned(),
+                    "INBOX".to_owned(),
+                    Some("inbox".to_owned()),
+                    None,
+                )]),
+                false,
+            )
+            .unwrap();
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK imap-bs\r\n");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = s.write_all(
+                            format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper == "UID SEARCH ALL" {
+                        let _ = s.write_all(format!("* SEARCH 10\r\n{tag} OK UID SEARCH\r\n").as_bytes());
+                    } else if upper.starts_with("UID FETCH ") {
+                        let hdr = "From: Alice <a@example>\r\nSubject: Multiline BS\r\nMessage-ID: <m10@ex>\r\nContent-Type: multipart/mixed; boundary=\"bnd\"\r\nDate: Wed, 09 Dec 2026 10:00:00 +0000\r\n\r\n";
+                        let body_snippet = format!(
+                            "--bnd\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}",
+                            "A".repeat(MAX_IMAP_BODY_SNIPPET_BYTES - 60)
+                        );
+                        // BODYSTRUCTURE contains {12} literal for filename ("report-1.pdf" = 12 bytes)
+                        let _ = s.write_all(
+                            format!(
+                                "* 1 FETCH (UID 10 FLAGS () RFC822.SIZE 50000 BODYSTRUCTURE ((\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 16000 1)(\"application\" \"pdf\" (\"name\" {{12}}\r\nreport-1.pdf) NIL NIL \"base64\" 32000) \"mixed\") BODY[HEADER] {{{}}}\r\n{hdr} BODY[TEXT]<0> {{{}}}\r\n{body_snippet})\r\n{tag} OK UID FETCH\r\n",
+                                hdr.len(),
+                                body_snippet.len(),
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("LIST ") {
+                        let _ = s.write_all(
+                            format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let cfg = json!({ "imapPort": port, "nowMs": 1_765_200_000_000_i64 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut secrets = HashMap::new();
+        secrets.insert("im-bs".to_owned(), "pw".to_owned());
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        let r = list_from_network(
+            &mut host,
+            &json!({ "accountId": "im-bs", "folderId": "INBOX", "limit": 50 }),
+        );
+        assert_eq!(r["value"]["success"], true, "{r}");
+
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let (body_complete, has_att, att_json): (i64, i64, String) = db
+                .query_row(
+                    "SELECT body_complete, has_attachments, attachments_json FROM messages WHERE account_id = 'im-bs' AND uid = 10",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                body_complete, 0,
+                "truncated snippet with BODYSTRUCTURE literal must NOT be marked body_complete=1"
+            );
+            assert_eq!(
+                has_att, 1,
+                "BODYSTRUCTURE attachment with {{12}} literal must be preserved"
+            );
+            assert!(
+                att_json.contains("report-1.pdf"),
+                "expected report-1.pdf in attachments_json, got {att_json}"
+            );
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_w2a_gmail_multipage_bootstrap_locks_initial_watermark_against_concurrent_updates() {
+        let dir = std::env::temp_dir().join(format!("morrow-r3w2a-gmail-boot-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"test-cid.apps.googleusercontent.com","client_secret":"test-sec","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token"}}"#,
+        )
+        .unwrap();
+        {
+            let mut db = init_test_mail_db(&dir);
+            ensure_folder_sync_columns(&db);
+            upsert_account_and_folders(
+                &mut db,
+                false,
+                &UpsertAccountInput {
+                    id: "g-boot",
+                    email: "boot@gmail.example",
+                    username: "boot@gmail.example",
+                    profile: "gmail",
+                    imap_host: "",
+                    imap_port: 0,
+                    imap_tls: false,
+                    smtp_host: "",
+                    smtp_port: 0,
+                    smtp_tls: false,
+                    delimiter: "/",
+                    auth_kind: "oauth2",
+                    mail_transport: "gmail_api",
+                    display_name: Some("Gmail"),
+                    created_at: 1000,
+                },
+                Some(&[(
+                    "INBOX".to_owned(),
+                    "Inbox".to_owned(),
+                    Some("inbox".to_owned()),
+                    Some("INBOX".to_owned()),
+                )]),
+                true,
+            )
+            .unwrap();
+            // Seed a stale cached row that should be pruned once full multi-page bootstrap completes.
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread, gmail_id)
+                 VALUES ('g-boot:gm-stale', 'g-boot', 'INBOX', 1, 1, 'ts', 'Stale', 's', 'a@ex', '2026-12-08T00:00:00Z', 100, 0, 'gm-stale')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let profile_returns_hid = Arc::new(AtomicBool::new(true));
+        let profile_returns_hid_srv = Arc::clone(&profile_returns_hid);
+        let start_history_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let start_history_srv = Arc::clone(&start_history_seen);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            use std::io::Write as _;
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let (head, _) = read_http_req_raw(&mut tcp);
+                let target = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                let body = if target.contains("/profile") {
+                    if profile_returns_hid_srv.load(Ordering::SeqCst) {
+                        json!({
+                            "emailAddress": "boot@gmail.example",
+                            "historyId": "1000"
+                        })
+                        .to_string()
+                    } else {
+                        json!({
+                            "emailAddress": "boot@gmail.example"
+                        })
+                        .to_string()
+                    }
+                } else if target.contains("/messages?") {
+                    if target.contains("pageToken=boot-p2") {
+                        json!({
+                            "messages": [{ "id": "gm-old-p2" }]
+                        })
+                        .to_string()
+                    } else {
+                        json!({
+                            "messages": [{ "id": "gm-p1" }],
+                            "nextPageToken": "boot-p2"
+                        })
+                        .to_string()
+                    }
+                } else if target.contains("/messages/gm-p1") {
+                    json!({
+                        "id": "gm-p1",
+                        "threadId": "t-p1",
+                        "historyId": "1000",
+                        "labelIds": ["INBOX", "UNREAD"],
+                        "internalDate": "1765200001000",
+                        "snippet": "Page 1",
+                        "payload": {
+                            "headers": [
+                                { "name": "Subject", "value": "Page 1" },
+                                { "name": "From", "value": "A <a@ex>" },
+                                { "name": "Date", "value": "Wed, 09 Dec 2026 10:00:00 +0000" }
+                            ]
+                        }
+                    })
+                    .to_string()
+                } else if target.contains("/messages/gm-old-p2") {
+                    // Older page message modified concurrently after Page 1 (higher historyId 1060).
+                    // Meanwhile gm-new arrived at historyId 1050 between Page 1 and Page 2.
+                    json!({
+                        "id": "gm-old-p2",
+                        "threadId": "t-p2",
+                        "historyId": "1060",
+                        "labelIds": ["INBOX"],
+                        "internalDate": "1765100001000",
+                        "snippet": "Older page 2",
+                        "payload": {
+                            "headers": [
+                                { "name": "Subject", "value": "Old Page 2" },
+                                { "name": "From", "value": "B <b@ex>" },
+                                { "name": "Date", "value": "Tue, 08 Dec 2026 10:00:00 +0000" }
+                            ]
+                        }
+                    })
+                    .to_string()
+                } else if target.contains("/messages/gm-new") {
+                    json!({
+                        "id": "gm-new",
+                        "threadId": "t-new",
+                        "historyId": "1050",
+                        "labelIds": ["INBOX", "UNREAD"],
+                        "internalDate": "1765200050000",
+                        "snippet": "Concurrent arrival",
+                        "payload": {
+                            "headers": [
+                                { "name": "Subject", "value": "Concurrent New Mail" },
+                                { "name": "From", "value": "C <c@ex>" },
+                                { "name": "Date", "value": "Wed, 09 Dec 2026 10:05:00 +0000" }
+                            ]
+                        }
+                    })
+                    .to_string()
+                } else if target.contains("/history?") {
+                    let start_hid = target
+                        .split("startHistoryId=")
+                        .nth(1)
+                        .and_then(|s| s.split('&').next())
+                        .unwrap_or("");
+                    start_history_srv.lock().unwrap().push(start_hid.to_owned());
+                    let start_num: u64 = start_hid.parse().unwrap_or(0);
+                    if start_num <= 1050 {
+                        json!({
+                            "history": [{
+                                "id": "1050",
+                                "messagesAdded": [{ "message": { "id": "gm-new", "labelIds": ["INBOX", "UNREAD"] } }]
+                            }],
+                            "historyId": "1060"
+                        })
+                        .to_string()
+                    } else {
+                        json!({
+                            "history": [],
+                            "historyId": "1060"
+                        })
+                        .to_string()
+                    }
+                } else {
+                    json!({ "messages": [] }).to_string()
+                };
+                let _ = tcp.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let cfg = json!({ "gmailPort": port, "nowMs": 1_765_200_100_000_i64 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "g-boot".to_owned(),
+            json!({
+                "provider": "google",
+                "purpose": "imap",
+                "accessToken": "at-boot",
+                "refreshToken": "rt-boot",
+                "expiresAtMs": 9_999_999_999_999_i64,
+                "googleClientId": "test-cid.apps.googleusercontent.com",
+                "grantedScopes": "https://www.googleapis.com/auth/gmail.modify"
+            })
+            .to_string(),
+        );
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        // 1. Multi-page bootstrap completes; initial watermark must stay at 1000 (not 1060 from Page 2)
+        //    and both Page 1 + Page 2 remain while stale gm-stale is pruned.
+        let r1 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "g-boot", "folderId": "INBOX", "syncHorizonDays": 30, "limit": 50 }),
+        );
+        assert_eq!(r1["value"]["success"], true, "{r1}");
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let st = load_gmail_folder_sync_state(&db, "g-boot", "INBOX");
+            assert!(st.initial_sync_done);
+            assert_eq!(
+                st.history_id, "1000",
+                "subsequent older bootstrap page must not overwrite initial watermark"
+            );
+            let gids: Vec<String> = {
+                let mut stmt = db
+                    .prepare("SELECT gmail_id FROM messages WHERE account_id = 'g-boot' ORDER BY gmail_id")
+                    .unwrap();
+                stmt.query_map([], |r| r.get(0))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect()
+            };
+            assert_eq!(gids, vec!["gm-old-p2", "gm-p1"]);
+        }
+
+        // 2. Subsequent incremental sync starts from 1000 and picks up gm-new (1050).
+        let r2 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "g-boot", "folderId": "INBOX", "syncHorizonDays": 30, "limit": 50 }),
+        );
+        assert_eq!(r2["value"]["success"], true, "{r2}");
+        {
+            let seen = start_history_seen.lock().unwrap();
+            assert_eq!(seen.as_slice(), &["1000".to_owned()]);
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let has_new: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE account_id = 'g-boot' AND gmail_id = 'gm-new'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_new, 1, "concurrent mail between bootstrap pages must be synced");
+        }
+
+        // 3. Fallback when /profile omits historyId: Page 1 anchors 1000 and Page 2 (1060)
+        //    must still not overwrite the initial watermark.
+        profile_returns_hid.store(false, Ordering::SeqCst);
+        start_history_seen.lock().unwrap().clear();
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            save_gmail_folder_sync_state(
+                &db,
+                "g-boot",
+                "INBOX",
+                &crate::storage::GmailFolderSyncState::default(),
+                1_765_200_110_000,
+            );
+            db.execute("DELETE FROM messages WHERE account_id = 'g-boot'", [])
+                .unwrap();
+        }
+        let r3 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "g-boot", "folderId": "INBOX", "syncHorizonDays": 30, "limit": 50 }),
+        );
+        assert_eq!(r3["value"]["success"], true, "{r3}");
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let st = load_gmail_folder_sync_state(&db, "g-boot", "INBOX");
+            assert_eq!(st.history_id, "1000");
+        }
+        let r4 = list_from_network(
+            &mut host,
+            &json!({ "accountId": "g-boot", "folderId": "INBOX", "syncHorizonDays": 30, "limit": 50 }),
+        );
+        assert_eq!(r4["value"]["success"], true, "{r4}");
+        assert_eq!(
+            start_history_seen.lock().unwrap().as_slice(),
+            &["1000".to_owned()]
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
