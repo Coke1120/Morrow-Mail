@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,6 +24,8 @@ use crate::zip_pack::{self, ZipPart};
 use crate::{Error, FILE_BYTES};
 
 pub const ATTACHMENT_CAP: usize = 25 * 1024 * 1024;
+const MAX_UPLOAD_BYTES: usize = 64 * crate::MIB;
+const MAX_UPLOAD_ENTRIES: usize = 64;
 const READER_BASE_URL: &str = "morrow://renderer/index.html";
 const MAX_ACTIVE_REQUESTS: usize = 16;
 const MAX_SAVE_FILES: usize = 65535;
@@ -114,9 +116,16 @@ impl WindowRole {
     }
 }
 
+struct UploadEntry {
+    account_id: Option<String>,
+    bytes: Vec<u8>,
+}
+
 pub struct ProfileRuntime {
     cache: CompletedCache,
-    uploads: HashMap<String, Vec<u8>>,
+    uploads: HashMap<String, UploadEntry>,
+    upload_order: VecDeque<String>,
+    upload_bytes: usize,
     windows: HashMap<WindowRole, WindowRuntime>,
     #[cfg(test)]
     test_clock_offset_ms: f64,
@@ -127,6 +136,8 @@ impl ProfileRuntime {
         Self {
             cache: CompletedCache::new(CacheLimits::default()),
             uploads: HashMap::new(),
+            upload_order: VecDeque::new(),
+            upload_bytes: 0,
             windows: HashMap::new(),
             #[cfg(test)]
             test_clock_offset_ms: 0.0,
@@ -135,6 +146,74 @@ impl ProfileRuntime {
 
     fn window_mut(&mut self, role: WindowRole) -> &mut WindowRuntime {
         self.windows.entry(role).or_insert_with(WindowRuntime::new)
+    }
+
+    fn insert_upload(&mut self, storage_url: String, account_id: Option<String>, bytes: Vec<u8>) {
+        let size = bytes.len();
+        if size > MAX_UPLOAD_BYTES {
+            return;
+        }
+        self.remove_upload(&storage_url);
+        while self.uploads.len() >= MAX_UPLOAD_ENTRIES
+            || self.upload_bytes.saturating_add(size) > MAX_UPLOAD_BYTES
+        {
+            let Some(oldest) = self.upload_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.uploads.remove(&oldest) {
+                self.upload_bytes = self.upload_bytes.saturating_sub(removed.bytes.len());
+            }
+        }
+        self.upload_order.push_back(storage_url.clone());
+        self.upload_bytes = self.upload_bytes.saturating_add(size);
+        self.uploads
+            .insert(storage_url, UploadEntry { account_id, bytes });
+    }
+
+    fn remove_upload(&mut self, storage_url: &str) -> bool {
+        if let Some(removed) = self.uploads.remove(storage_url) {
+            self.upload_bytes = self.upload_bytes.saturating_sub(removed.bytes.len());
+            self.upload_order.retain(|url| url != storage_url);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_uploads(&mut self) {
+        self.uploads.clear();
+        self.upload_order.clear();
+        self.upload_bytes = 0;
+    }
+
+    fn invalidate_account(&mut self, account_id: &str) {
+        self.cache.invalidate_account(account_id);
+        let mut removed_urls = Vec::new();
+        self.uploads.retain(|url, entry| {
+            if entry.account_id.as_deref() == Some(account_id) {
+                self.upload_bytes = self.upload_bytes.saturating_sub(entry.bytes.len());
+                removed_urls.push(url.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_urls.is_empty() {
+            self.upload_order
+                .retain(|url| !removed_urls.iter().any(|r| r == url));
+        }
+        for win in self.windows.values_mut() {
+            if let Some(session) = win.save_session.as_mut() {
+                if !session.busy {
+                    session.entries.retain(|e| e.account_id != account_id);
+                    session.entry_index.clear();
+                    for (idx, item) in session.entries.iter().enumerate() {
+                        session.entry_index.insert(item.id.clone(), idx);
+                    }
+                    session.review = None;
+                }
+            }
+        }
     }
 }
 
@@ -894,14 +973,14 @@ fn resolve_file_bytes(
                 }
             }
             let guard = rt.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(data) = guard.uploads.get(storage_url) {
-                if data.len() > max_bytes {
+            if let Some(entry) = guard.uploads.get(storage_url) {
+                if entry.bytes.len() > max_bytes {
                     return Err(err(
                         "too-large",
                         "This attachment exceeds the maximum allowed size.",
                     ));
                 }
-                return Ok(data.clone());
+                return Ok(entry.bytes.clone());
             }
             return Err(err(
                 "not-found",
@@ -1061,6 +1140,7 @@ pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Re
     let id = next_unique_hex(9);
     let storage_url = format!("local:{id}");
 
+    let mut persisted_to_db = false;
     if let Some(dir) = host.profile_dir() {
         let dir_missing = matches!(
             fs::symlink_metadata(dir),
@@ -1100,16 +1180,23 @@ pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Re
                         params![&id, &filename, &mime, &bytes],
                     )
                     .map_err(|_| err("mail_db", "Could not save uploaded attachment."))?;
+                    persisted_to_db = true;
                 }
             }
         }
     }
 
     let size = bytes.len();
-    let rt = runtime_for_profile(host.profile_dir());
-    {
+    if !persisted_to_db {
+        let account_id = payload
+            .get("accountId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let rt = runtime_for_profile(host.profile_dir());
         let mut guard = rt.lock().unwrap_or_else(|e| e.into_inner());
-        guard.uploads.insert(storage_url.clone(), bytes);
+        guard.insert_upload(storage_url.clone(), account_id, bytes);
     }
 
     Ok(json!({
@@ -1201,9 +1288,9 @@ pub fn handle_fetch_attachment_bytes(
                     }
                 }
                 let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(data) = lock.uploads.get(storage_url) {
+                if let Some(entry) = lock.uploads.get(storage_url) {
                     guard.check_cancelled()?;
-                    return Ok(json!({ "type": "Buffer", "data": data }));
+                    return Ok(json!({ "type": "Buffer", "data": entry.bytes }));
                 }
             }
         }
@@ -2334,6 +2421,66 @@ fn resolve_save_target(payload: &Value, default_filename: &str) -> Result<PathBu
         return Ok(real_dir.join(leaf));
     }
     Err(err("cancelled", "cancelled"))
+}
+
+pub fn invalidate_account(profile_dir: Option<&Path>, account_id: &str) {
+    let rt = runtime_for_profile(profile_dir);
+    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    lock.invalidate_account(account_id);
+}
+
+pub fn clear_uploads(profile_dir: Option<&Path>) {
+    let rt = runtime_for_profile(profile_dir);
+    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    lock.clear_uploads();
+}
+
+pub fn release_uploads_from_payload(profile_dir: Option<&Path>, payload: &Value, include_attachments: bool) {
+    let mut urls: Vec<String> = Vec::new();
+    let mut push_url = |val: Option<&Value>| {
+        if let Some(url) = val.and_then(Value::as_str).filter(|s| s.starts_with("local:")) {
+            if !urls.iter().any(|u| u == url) {
+                urls.push(url.to_owned());
+            }
+        }
+    };
+    push_url(payload.get("storageUrl"));
+    for key in ["storageUrls", "removedStorageUrls"] {
+        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
+            for item in arr {
+                push_url(Some(item));
+            }
+        }
+    }
+    if include_attachments {
+        if let Some(arr) = payload.get("attachments").and_then(Value::as_array) {
+            for item in arr {
+                push_url(item.get("storageUrl").or(Some(item)));
+            }
+        }
+    }
+    if urls.is_empty() {
+        return;
+    }
+    let rt = runtime_for_profile(profile_dir);
+    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    for url in &urls {
+        lock.remove_upload(url);
+    }
+}
+
+#[doc(hidden)]
+pub fn completed_cache_stats(profile_dir: Option<&Path>) -> (usize, usize) {
+    let rt = runtime_for_profile(profile_dir);
+    let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    lock.cache.stats()
+}
+
+#[doc(hidden)]
+pub fn upload_cache_stats(profile_dir: Option<&Path>) -> (usize, usize) {
+    let rt = runtime_for_profile(profile_dir);
+    let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    (lock.upload_bytes, lock.uploads.len())
 }
 
 #[cfg(test)]

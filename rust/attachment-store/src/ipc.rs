@@ -745,4 +745,114 @@ mod tests {
             "locked upload failure must not leave orphan entry in uploads map"
         );
     }
+
+    #[test]
+    fn r4_w1_bug4_db_persisted_upload_not_retained_and_nondb_uploads_bounded() {
+        // 1. Persisted to blobs in mail.sqlite -> must NOT stay resident in ProfileRuntime.uploads.
+        let dir_db = TempDirGuard::new("upload-persisted-no-leak");
+        seed_test_db(dir_db.path(), b"From: a@b\r\nSubject: Hi\r\n\r\nBody");
+        let mut compose_db = StubHost::new(dir_db.path().to_path_buf(), Window::Compose, None);
+        let up_db = dispatch(
+            &mut compose_db,
+            "mail:uploadAttachment",
+            &json!({
+                "filename": "persisted.txt",
+                "mimeType": "text/plain",
+                "fileBytes": STANDARD.encode(b"persisted-payload-bytes")
+            }),
+        )
+        .unwrap();
+        assert_eq!(up_db["value"]["success"], true);
+        let url_db = up_db["value"]["data"]["storageUrl"].as_str().unwrap();
+        assert_eq!(
+            store::uploaded_blob_count(dir_db.path()),
+            0,
+            "persisted blob must not remain resident in ProfileRuntime.uploads"
+        );
+        let fetched_db = dispatch(
+            &mut compose_db,
+            "mail:fetchAttachmentBytes",
+            &json!({ "storageUrl": url_db }),
+        )
+        .unwrap();
+        assert_eq!(fetched_db["value"]["success"], true);
+
+        // 2. No-DB mode (no mail.sqlite) -> ProfileRuntime.uploads enforces capacity bound & evicts oldest.
+        let dir_nodb = TempDirGuard::new("upload-nodb-cap");
+        let mut compose_nodb = StubHost::new(dir_nodb.path().to_path_buf(), Window::Compose, None);
+        let chunk_24mb = STANDARD.encode(vec![b'x'; 24 * 1024 * 1024]);
+        let mut urls = Vec::new();
+        for i in 0..3 {
+            let up = dispatch(
+                &mut compose_nodb,
+                "mail:uploadAttachment",
+                &json!({
+                    "filename": format!("big-{i}.bin"),
+                    "mimeType": "application/octet-stream",
+                    "fileBytes": &chunk_24mb
+                }),
+            )
+            .unwrap();
+            assert_eq!(up["value"]["success"], true);
+            urls.push(up["value"]["data"]["storageUrl"].as_str().unwrap().to_owned());
+        }
+        // 3 * 24 MiB = 72 MiB > 64 MiB cap -> oldest upload must be evicted.
+        assert!(
+            store::uploaded_blob_count(dir_nodb.path()) <= 2,
+            "no-DB uploads map exceeded 64 MiB capacity cap: count={}",
+            store::uploaded_blob_count(dir_nodb.path())
+        );
+        let evicted = dispatch(
+            &mut compose_nodb,
+            "mail:fetchAttachmentBytes",
+            &json!({ "storageUrl": &urls[0] }),
+        )
+        .unwrap();
+        assert_eq!(evicted["value"]["success"], false);
+        let kept = dispatch(
+            &mut compose_nodb,
+            "mail:fetchAttachmentBytes",
+            &json!({ "storageUrl": &urls[2] }),
+        )
+        .unwrap();
+        assert_eq!(kept["value"]["success"], true);
+
+        // 3. Explicit send/discard & invalidate_account cleanup in no-DB mode.
+        let up_acct = dispatch(
+            &mut compose_nodb,
+            "mail:uploadAttachment",
+            &json!({
+                "accountId": "acct-x",
+                "filename": "acct-x.txt",
+                "mimeType": "text/plain",
+                "fileBytes": STANDARD.encode(b"acct-x-bytes")
+            }),
+        )
+        .unwrap();
+        let url_acct = up_acct["value"]["data"]["storageUrl"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        store::release_uploads_from_payload(
+            Some(dir_nodb.path()),
+            &json!({ "attachments": [{ "storageUrl": &urls[2] }] }),
+            true,
+        );
+        let after_send = dispatch(
+            &mut compose_nodb,
+            "mail:fetchAttachmentBytes",
+            &json!({ "storageUrl": &urls[2] }),
+        )
+        .unwrap();
+        assert_eq!(after_send["value"]["success"], false);
+
+        store::invalidate_account(Some(dir_nodb.path()), "acct-x");
+        let after_inv = dispatch(
+            &mut compose_nodb,
+            "mail:fetchAttachmentBytes",
+            &json!({ "storageUrl": &url_acct }),
+        )
+        .unwrap();
+        assert_eq!(after_inv["value"]["success"], false);
+    }
 }
