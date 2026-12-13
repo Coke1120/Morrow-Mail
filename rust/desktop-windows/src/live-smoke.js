@@ -347,6 +347,124 @@ const checklistAdd = await morrow.invoke("reader:privateChecklist", {
 });
 assert(checklistAdd?.ok === true && checklistAdd.items?.length === 1, "reader:privateChecklist add failed");
 
+// 6d. WIN-DLG-S1: queueConfirm fail-closed unsubscribe, queueNativePanel, 32-LRU reveal & external open extension downgrade
+const unsubDefaultBlocked = await morrow.invoke("mail:unsubscribe", {
+  accountId: "syn-live", emailId: "msg-2", confirmed: true,
+});
+assert(
+  unsubDefaultBlocked?.success === true && unsubDefaultBlocked.data?.status === "cancelled",
+  `Empty confirm queue must fail closed even if renderer passed confirmed=true: ${JSON.stringify(unsubDefaultBlocked)}`,
+);
+await morrow.invoke("live:smokeWindowAction", { action: "queueConfirm", result: false });
+const unsubQueueFalse = await morrow.invoke("mail:unsubscribe", {
+  accountId: "syn-live", emailId: "msg-2", confirmed: true,
+});
+assert(
+  unsubQueueFalse?.success === true && unsubQueueFalse.data?.status === "cancelled",
+  `Queued false confirm must overwrite renderer confirmed=true: ${JSON.stringify(unsubQueueFalse)}`,
+);
+await morrow.invoke("live:smokeWindowAction", { action: "queueConfirm", result: true });
+const unsubQueueTrue = await morrow.invoke("mail:unsubscribe", {
+  accountId: "syn-live", emailId: "msg-2",
+});
+assert(
+  unsubQueueTrue?.success === true
+    && unsubQueueTrue.data?.status === "draft"
+    && unsubQueueTrue.data?.draft?.to === "leave@example.invalid",
+  `Queued true confirm did not return mailto fallback draft: ${JSON.stringify(unsubQueueTrue)}`,
+);
+
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", cancelled: true });
+const cancelledMbox = await morrow.invoke("mail:mboxPick");
+assert(
+  cancelledMbox?.success === true && cancelledMbox.data?.cancelled === true,
+  `Simulated cancelled mail:mboxPick failed: ${JSON.stringify(cancelledMbox)}`,
+);
+
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", path: "relative/unsafe.txt" });
+const debugExportRejected = await morrow.invoke("host:getDebugLog", {
+  action: "export", filename: "morrow-debug-log.txt", content: "smoke debug log",
+});
+assert(
+  debugExportRejected?.success === false && debugExportRejected.error?.code === "invalid",
+  `Unsafe host:getDebugLog path was not rejected: ${JSON.stringify(debugExportRejected)}`,
+);
+
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", scratchFilename: "saved-notes.txt" });
+const downloaded = await morrow.invoke("mail:downloadAttachment", {
+  accountId: "syn-live",
+  emailId: "msg-2",
+  attachmentId: "att-txt",
+  filename: "notes.txt",
+  renameStem: "saved-notes",
+});
+assert(
+  downloaded?.success === true
+    && typeof downloaded.data?.savedLocation?.token === "string"
+    && typeof downloaded.data?.path === "string"
+    && downloaded.data.path.endsWith("saved-notes.txt"),
+  `mail:downloadAttachment failed: ${JSON.stringify(downloaded)}`,
+);
+
+const revealed = await morrow.invoke("mail:revealSavedAttachment", {
+  accountId: "syn-live",
+  emailId: "msg-2",
+  token: downloaded.data.savedLocation.token,
+});
+assert(
+  revealed?.success === true && revealed.data?.revealed === true,
+  `mail:revealSavedAttachment failed: ${JSON.stringify(revealed)}`,
+);
+const revealAction = await morrow.invoke("live:smokeWindowAction", { action: "lastShellAction" });
+assert(
+  revealAction?.channel === "mail:revealSavedAttachment"
+    && revealAction.kind === "selectInFolder"
+    && revealAction.downgradedToSelect === true
+    && typeof revealAction.path === "string"
+    && revealAction.path.endsWith("saved-notes.txt"),
+  `Unexpected reveal shell action: ${JSON.stringify(revealAction)}`,
+);
+
+const openedTxt = await morrow.invoke("mail:openAttachmentExternally", {
+  accountId: "syn-live",
+  emailId: "msg-2",
+  attachmentId: "att-txt",
+  filename: "notes.txt",
+});
+assert(openedTxt?.success === true && typeof openedTxt.data?.path === "string",
+  `Safe .txt openAttachmentExternally failed: ${JSON.stringify(openedTxt)}`);
+const txtAction = await morrow.invoke("live:smokeWindowAction", { action: "lastShellAction" });
+assert(
+  txtAction?.channel === "mail:openAttachmentExternally"
+    && txtAction.kind === "launchFile"
+    && txtAction.downgradedToSelect === false
+    && typeof txtAction.path === "string"
+    && txtAction.path.endsWith(".txt"),
+  `Safe .txt should launch file directly: ${JSON.stringify(txtAction)}`,
+);
+
+for (const [attId, filename] of [["att-bat", "script.bat"], ["att-lnk", "shortcut.lnk"]]) {
+  const openedDangerous = await morrow.invoke("mail:openAttachmentExternally", {
+    accountId: "syn-live",
+    emailId: "msg-2",
+    attachmentId: attId,
+    filename,
+  });
+  assert(
+    openedDangerous?.success === true && typeof openedDangerous.data?.path === "string",
+    `Dangerous ${filename} openAttachmentExternally failed: ${JSON.stringify(openedDangerous)}`,
+  );
+  const dangerousAction = await morrow.invoke("live:smokeWindowAction", { action: "lastShellAction" });
+  assert(
+    dangerousAction?.channel === "mail:openAttachmentExternally"
+      && dangerousAction.kind === "selectInFolder"
+      && dangerousAction.downgradedToSelect === true
+      && typeof dangerousAction.path === "string"
+      && dangerousAction.path.endsWith(filename),
+    `Dangerous ${filename} must downgrade to folder selection: ${JSON.stringify(dangerousAction)}`,
+  );
+}
+
 // 7. Unknown channels remain rejected, and credential / destructive boundaries fail closed
 for (const [channel, payload] of [
   ["mail:doesNotExist", {}],

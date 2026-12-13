@@ -3,6 +3,22 @@ use std::{
     path::{Component, Path},
 };
 
+pub const MAIN_RENDERER_ASSET_PATH: &str = "/renderer/index.html";
+pub const RECEIPT_RENDERER_ASSET_PATH: &str = "/renderer/receipt-pdf-preview.html";
+
+/// Per-asset `Content-Security-Policy` header for `morrow://localhost` responses.
+/// Aligns `renderer/index.html` with its `<meta>` policy so external `https:` / `http:`
+/// mail images load when explicitly allowed by the user, while preserving strict
+/// non-remote CSP on `receipt-pdf-preview.html` and `ai-setup.html`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn asset_content_security_policy(uri_path: &str) -> &'static str {
+    if uri_path == MAIN_RENDERER_ASSET_PATH {
+        "frame-src blob: data:; img-src 'self' data: blob: https: http:; form-action 'none'"
+    } else {
+        "frame-src 'none'; img-src 'self' data: blob:; form-action 'none'"
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ChildWindowCounts {
     pub has_reader: bool,
@@ -254,6 +270,24 @@ mod tests {
                 .is_none(),
                 "expected 404 for {blocked}"
             );
+        }
+    }
+
+    #[test]
+    fn asset_csp_allows_remote_mail_images_on_main_shell_while_keeping_receipt_strict() {
+        let main_csp = asset_content_security_policy(MAIN_RENDERER_ASSET_PATH);
+        assert!(main_csp.contains("img-src 'self' data: blob: https: http:"));
+        assert!(main_csp.contains("frame-src blob: data:"));
+        assert!(main_csp.contains("form-action 'none'"));
+
+        for strict_path in [RECEIPT_RENDERER_ASSET_PATH, "/renderer/ai-setup.html"] {
+            let strict_csp = asset_content_security_policy(strict_path);
+            assert_eq!(
+                strict_csp,
+                "frame-src 'none'; img-src 'self' data: blob:; form-action 'none'"
+            );
+            assert!(!strict_csp.contains("https:"));
+            assert!(!strict_csp.contains("http:"));
         }
     }
 }
