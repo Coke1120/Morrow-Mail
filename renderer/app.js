@@ -10883,6 +10883,7 @@ function renderActions(pane, email) {
     const resume = document.createElement("button");
     resume.type = "button";
     resume.className = "primary";
+    resume.dataset.action = "resume-draft";
     resume.textContent = "Resume draft";
     resume.addEventListener("click", () => attachmentAction(() => resumeDraft(email)));
     bar.appendChild(resume);

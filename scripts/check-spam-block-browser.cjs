@@ -9,7 +9,6 @@ function resolvePlaywright() {
   const candidates = [
     process.env.MORROW_PLAYWRIGHT_MODULE,
     "playwright",
-    "/Users/leoho/hermes3d/node_modules/playwright",
   ].filter(Boolean);
   for (const id of candidates) {
     try {
