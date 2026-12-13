@@ -116,6 +116,7 @@ const syntax = [
   "scripts/check-rust-security-invariants.cjs",
   "scripts/check-ux-workflows.js",
   "scripts/check-ux-remainder.js",
+  "scripts/check-renderer-ux-r4-browser.js",
   "scripts/check-compose-recovery.js",
   "scripts/check-dialog-feedback.js",
   "scripts/check-search-scope.js",

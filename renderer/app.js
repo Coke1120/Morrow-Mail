@@ -4355,15 +4355,30 @@ function revealPanel(id) {
 
 function openDialog(id) {
   const dialog = $(id);
-  if (!dialog || dialog.open) return;
-  if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+  if (!dialog) return;
   const motion = motionApi();
+  if (dialog.open) {
+    if (dialog.dataset.closing !== "1") return;
+    dialogCloseGen.set(dialog, (dialogCloseGen.get(dialog) || 0) + 1);
+    dialogClosePromise.delete(dialog);
+    clearDialogMotion(dialog);
+    if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+    if (motion) motion.dialogIn(dialog);
+    return;
+  }
+  if (dialog.dataset.closing === "1") {
+    dialogCloseGen.set(dialog, (dialogCloseGen.get(dialog) || 0) + 1);
+    dialogClosePromise.delete(dialog);
+    clearDialogMotion(dialog);
+  }
+  if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
   if (motion) motion.prepare(dialog);
   dialog.showModal();
   if (motion) motion.dialogIn(dialog);
 }
 
 const dialogCloseGen = new WeakMap();
+const dialogClosePromise = new WeakMap();
 
 function clearDialogMotion(dialog) {
   if (dialog.getAnimations) {
@@ -4377,7 +4392,8 @@ function clearDialogMotion(dialog) {
 
 function closeDialog(id) {
   const dialog = $(id);
-  if (!dialog || !dialog.open || dialog.dataset.closing === "1") return;
+  if (!dialog || !dialog.open) return;
+  if (dialog.dataset.closing === "1") return dialogClosePromise.get(dialog);
   const motion = motionApi();
   if (!motion || !motion.wantsCloseMotion()) {
     dialog.close();
@@ -4386,15 +4402,20 @@ function closeDialog(id) {
   const generation = (dialogCloseGen.get(dialog) || 0) + 1;
   dialogCloseGen.set(dialog, generation);
   dialog.dataset.closing = "1";
-  return motion.dialogOut(dialog).then(() => {
+  const pending = motion.dialogOut(dialog).then(() => {
     if (dialogCloseGen.get(dialog) !== generation) return;
     if (dialog.open) dialog.close();
     clearDialogMotion(dialog);
+  }).finally(() => {
+    if (dialogClosePromise.get(dialog) === pending) dialogClosePromise.delete(dialog);
   });
+  dialogClosePromise.set(dialog, pending);
+  return pending;
 }
 
 function releaseClosingDialog(dialog) {
   dialogCloseGen.set(dialog, (dialogCloseGen.get(dialog) || 0) + 1);
+  dialogClosePromise.delete(dialog);
   clearDialogMotion(dialog);
   if (dialog.open) dialog.close();
 }
@@ -10959,7 +10980,7 @@ function acceptDsnRedraft(view, data) {
 
 async function openDsnRedraft(email) {
   const dialog = $("dsn-redraft");
-  if (!email.dsnRedraftAvailable || !dialog || dialog.open) return;
+  if (!email.dsnRedraftAvailable || !dialog || (dialog.open && dialog.dataset.closing !== "1")) return;
   const view = { source: { accountId: email.accountId, emailId: email.id, bodyEpoch: email.bodyEpoch }, status: "Checking the report and Sent…" };
   dsnRedraftView = view;
   $("dsn-redraft-to").value = "";
@@ -12995,8 +13016,8 @@ function showAttachmentPreviewShell(file, kind, email) {
     stage.classList.toggle("is-image", kind === "image");
     stage.classList.toggle("is-pdf", kind === "pdf");
   }
-  if (kind === "image" && dialog?.open && imageAttachmentPreview?.active()) return;
-  if (dialog && !dialog.open) openDialog("attachment-preview");
+  if (kind === "image" && dialog?.open && dialog.dataset.closing !== "1" && imageAttachmentPreview?.active()) return;
+  if (dialog && (!dialog.open || dialog.dataset.closing === "1")) openDialog("attachment-preview");
   const close = $("attachment-preview-close");
   if (close) close.focus();
 }
@@ -15680,7 +15701,7 @@ function openMoveSession(session) {
   else source.textContent = (session.kind === "gmail" ? "Label: " : "Folder: ") + (session.sourcePath || session.sourceName || "");
   $("move-picker-filter").value = "";
   paintMoveTree();
-  if (!$("move-picker").open) openDialog("move-picker");
+  if (!$("move-picker").open || $("move-picker").dataset.closing === "1") openDialog("move-picker");
   setTimeout(() => {
     const input = $("move-picker-filter");
     if (input && $("move-picker").open) input.focus();
@@ -16036,7 +16057,7 @@ function openLabelPicker(messages, bulk) {
   const title = $("label-picker-title");
   if (title) title.textContent = "Labels";
   paintLabelPicker();
-  if (!$("label-picker").open) openDialog("label-picker");
+  if (!$("label-picker").open || $("label-picker").dataset.closing === "1") openDialog("label-picker");
   setTimeout(() => {
     const input = $("label-picker-filter");
     if (input && $("label-picker").open) input.focus();
@@ -22348,6 +22369,10 @@ async function requestComposeClose() {
   if (composeCalendarPicker) await cancelComposeCalendarSlots();
   if (state.composeInboxPicker) await closeComposeInboxPicker();
   if (state.composePdfPreview) closeAttachmentPreview();
+  if ($("compose").dataset.closing === "1") {
+    await closeDialog("compose");
+    return !$("compose").open;
+  }
   if (!state.composeQueued && composeSnapshot() !== state.composeBaseline) {
     const choice = await new Promise((resolve) => {
       const dialog = $("compose-close-review");
@@ -23605,7 +23630,7 @@ async function refresh() {
   if (state.view === "templates") return window.morrowMailTemplates?.reload();
   const pages = { calendar: [loadCalendar, "Calendar refreshed."], agent: [() => loadAgent({ overlay: true }), "Agent refreshed."],
     brain: [loadBrain, "Profile reloaded."], log: [refreshLog, "Log refreshed."],
-    shortcuts: [paintShortcuts, "Shortcuts refreshed."],
+    features: [() => { paintFeatureCatalog(); paintShortcuts(); paintCli(); }, "Features refreshed."],
     folders: [() => loadProviderFolders(accountGen), "Folders and labels refreshed."] };
   if (pages[state.view]) {
     const [load, receipt] = pages[state.view];
@@ -26187,7 +26212,7 @@ function wireAgentTabs() {
 }
 
 function openSettings() {
-  if ($("settings").open) return;
+  if ($("settings").open && $("settings").dataset.closing !== "1") return;
   if (!state.settingsAccountId) state.settingsAccountId = state.accountId;
   openDialog("settings");
   settingsFoldLoaded.clear();
@@ -29739,7 +29764,7 @@ function openCustomSkillCreator() {
     status.classList.remove("error");
   }
   const dialog = $("brain-skill-dialog");
-  if (dialog && !dialog.open) openDialog("brain-skill-dialog");
+  if (dialog && (!dialog.open || dialog.dataset.closing === "1")) openDialog("brain-skill-dialog");
   const name = $("custom-skill-name");
   if (name) name.focus();
 }
@@ -29761,7 +29786,7 @@ function openBrainSkillDialog(row, mode) {
     }
   }
   const dialog = $("brain-skill-dialog");
-  if (dialog && !dialog.open) openDialog("brain-skill-dialog");
+  if (dialog && (!dialog.open || dialog.dataset.closing === "1")) openDialog("brain-skill-dialog");
   const primary = dialog && dialog.querySelector("[data-skill-action='run'], [data-skill-action='install']");
   if (primary) primary.focus();
 }
@@ -34368,7 +34393,7 @@ function openSenderHistory(address) {
   };
   paintSenderHistory();
   const dialog = $("sender-history");
-  if (dialog && !dialog.open) openDialog("sender-history");
+  if (dialog && (!dialog.open || dialog.dataset.closing === "1")) openDialog("sender-history");
   const title = $("sender-history-title");
   if (title && typeof title.focus === "function") title.focus();
   return requestSenderHistory(gen, false, "");

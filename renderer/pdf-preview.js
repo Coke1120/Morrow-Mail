@@ -72,8 +72,10 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
   toolbar.setAttribute("role", "group");
   toolbar.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
+    const dialog = stage.closest("dialog");
+    if (!dialog) return;
     event.preventDefault();
-    stage.closest("dialog")?.close();
+    dialog.close();
   });
   const navigation = control("form");
   const pageInput = control("input", "", "PDF page number");
