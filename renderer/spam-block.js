@@ -13,8 +13,11 @@
 
   let host = null;
   let dialogSession = null;
-  let dialogBusy = false;
   let blockedLoadGen = 0;
+
+  function isDialogBusy() {
+    return !!dialogSession?.busy;
+  }
   let blockedState = {
     loading: false,
     rows: [],
@@ -438,7 +441,10 @@
 
   function ensureDialogElement() {
     let dialog = el("spam-block-dialog");
-    if (dialog) return dialog;
+    if (dialog) {
+      wireDialogEvents();
+      return dialog;
+    }
     if (typeof document !== "object" || !document.body) return null;
     dialog = document.createElement("dialog");
     dialog.id = "spam-block-dialog";
@@ -539,13 +545,14 @@
     const confirmBtn = el("spam-block-confirm");
     const cancelBtn = el("spam-block-cancel");
 
+    const busy = !!s.busy;
     if (status) status.textContent = s.error || "";
     if (grantBtn) {
       grantBtn.hidden = !s.needsGrant;
-      grantBtn.disabled = dialogBusy;
+      grantBtn.disabled = busy;
     }
-    if (confirmBtn) confirmBtn.disabled = dialogBusy;
-    if (cancelBtn) cancelBtn.disabled = dialogBusy;
+    if (confirmBtn) confirmBtn.disabled = busy;
+    if (cancelBtn) cancelBtn.disabled = busy;
 
     if (s.mode === "spam") {
       if (title) title.textContent = "Mark as spam";
@@ -582,7 +589,7 @@
             : noImapTargets
               ? NO_JUNK_OR_TRASH_MESSAGE
               : "";
-        checkbox.disabled = dialogBusy || !!disableReason;
+        checkbox.disabled = busy || !!disableReason;
         if (disableReason) {
           checkbox.checked = false;
           s.alsoBlock = false;
@@ -624,7 +631,8 @@
     if (confirmBtn) confirmBtn.textContent = "Block sender";
   }
 
-  function closeSpamBlockDialog() {
+  function closeSpamBlockDialog(expectedSession) {
+    if (expectedSession !== undefined && dialogSession !== expectedSession) return;
     const dialog = el("spam-block-dialog");
     dialogSession = null;
     if (!dialog) return;
@@ -634,7 +642,7 @@
 
   async function submitSpamBlockDialog(event) {
     if (event) event.preventDefault();
-    if (!dialogSession || dialogBusy) return;
+    if (!dialogSession || dialogSession.busy) return;
     const s = dialogSession;
     const account = findAccount(s.accountId);
     if (!account) {
@@ -642,7 +650,7 @@
       paintDialog();
       return;
     }
-    dialogBusy = true;
+    s.busy = true;
     s.error = "";
     s.needsGrant = false;
     paintDialog();
@@ -652,8 +660,9 @@
 
       if (s.mode === "block") {
         const res = await saveBlockSenderRule(account, s.senderEmail);
+        if (dialogSession !== s) return;
         const onSuccess = s.onSuccess;
-        closeSpamBlockDialog();
+        closeSpamBlockDialog(s);
         const msg = res.deduplicated
           ? `${res.addr} is already blocked for ${accountDisplayLabel(account)}.`
           : `Blocked ${res.addr} for ${accountDisplayLabel(account)}.`;
@@ -676,6 +685,7 @@
         } catch (error) {
           moveError = error;
         }
+        if (dialogSession !== s) return;
       }
 
       if (moveError && !s.alsoBlock) {
@@ -688,57 +698,81 @@
       if (s.alsoBlock) {
         try {
           const res = await saveBlockSenderRule(account, s.senderEmail);
-          closeSpamBlockDialog();
+          if (dialogSession !== s) return;
           if (moved) {
+            closeSpamBlockDialog(s);
             const msg = res.deduplicated
               ? `Marked as spam. ${res.addr} was already blocked.`
               : `Marked as spam and blocked future mail from ${res.addr}.`;
             host?.showStatus?.(msg, false);
-          } else {
+          } else if (isImapNoJunk && !moveError) {
+            closeSpamBlockDialog(s);
             host?.showStatus?.(
               `Blocked future mail from ${res.addr}. This message stayed in place because this IMAP server has no Spam or Junk folder.`,
               false
             );
+          } else {
+            const moveMsg = moveError?.message || String(moveError || "Could not mark message as spam.");
+            const blockMsg = res.deduplicated
+              ? `${res.addr} was already blocked`
+              : `Blocked future mail from ${res.addr}`;
+            s.error = `${blockMsg}, but marking as spam failed: ${moveMsg}`;
+            host?.showStatus?.(s.error, true);
+            paintDialog();
           }
           if (isBlockedPaneActive()) await loadBlockedSenders();
           return;
         } catch (blockError) {
+          if (dialogSession !== s) return;
           const code = blockError?.code || "";
+          const blockMsg = blockError.message || String(blockError);
           s.needsGrant = code === "scope_missing";
-          s.error = (moved ? "Marked as spam, but blocking failed: " : "") + (blockError.message || String(blockError));
-          if (moved) s.mode = "block"; // message already moved; keep grant/retry scoped to blocking
+          if (moved) {
+            s.error = `Marked as spam, but blocking failed: ${blockMsg}`;
+            s.mode = "block"; // message already moved; keep grant/retry scoped to blocking
+          } else if (moveError) {
+            const moveMsg = moveError.message || String(moveError);
+            s.error = `Marking as spam failed: ${moveMsg}. Blocking also failed: ${blockMsg}`;
+            host?.showStatus?.(s.error, true);
+          } else {
+            s.error = blockMsg;
+          }
           paintDialog();
           return;
         }
       }
 
-      closeSpamBlockDialog();
+      if (dialogSession !== s) return;
+      closeSpamBlockDialog(s);
     } catch (error) {
+      if (dialogSession !== s) return;
       s.error = error.message || String(error);
       paintDialog();
     } finally {
-      dialogBusy = false;
-      paintDialog();
+      s.busy = false;
+      if (dialogSession === s) paintDialog();
     }
   }
 
   async function grantFromDialog() {
-    if (!dialogSession || dialogBusy) return;
+    if (!dialogSession || dialogSession.busy) return;
     const s = dialogSession;
     const account = findAccount(s.accountId);
     if (!account) return;
-    dialogBusy = true;
+    s.busy = true;
     s.error = "Waiting for browser permission grant…";
     paintDialog();
     try {
       await host.call("mail:grantRules", { accountId: account.id });
+      if (dialogSession !== s) return;
       s.needsGrant = false;
       s.error = "Permission granted. Click confirm to save the block rule.";
     } catch (error) {
+      if (dialogSession !== s) return;
       s.error = error.message || String(error);
     } finally {
-      dialogBusy = false;
-      paintDialog();
+      s.busy = false;
+      if (dialogSession === s) paintDialog();
     }
   }
 
@@ -758,6 +792,7 @@
       accountId: email.accountId,
       senderEmail: extractSenderAddress(email),
       alsoBlock: false,
+      busy: false,
       error: "",
       needsGrant: false,
       contextCurrent: context?.current || null,
@@ -791,6 +826,7 @@
       accountId: account.id,
       senderEmail: addr,
       alsoBlock: true,
+      busy: false,
       error: "",
       needsGrant: false,
       contextCurrent: options.contextCurrent || null,
@@ -1175,20 +1211,34 @@
     else host?.showBrainPane?.("blocked");
   }
 
-  let dialogEventsWired = false;
+  const wiredDialogs = new WeakSet();
   function wireDialogEvents() {
-    if (dialogEventsWired) return;
+    const dialog = el("spam-block-dialog");
     const form = el("spam-block-form");
     const cancel = el("spam-block-cancel");
     const grant = el("spam-block-grant");
     const checkbox = el("spam-block-also");
-    if (!form) return;
-    dialogEventsWired = true;
+    if (!dialog || !form || wiredDialogs.has(dialog)) return;
+    wiredDialogs.add(dialog);
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      event.stopImmediatePropagation?.();
+      if (!isDialogBusy()) closeSpamBlockDialog();
+    }, true);
+    dialog.addEventListener("close", () => {
+      if (dialog.open) return;
+      dialogSession = null;
+      const status = el("spam-block-status");
+      if (status) status.textContent = "";
+      if (checkbox) checkbox.checked = false;
+    });
     form.addEventListener("submit", submitSpamBlockDialog);
-    cancel?.addEventListener("click", closeSpamBlockDialog);
+    cancel?.addEventListener("click", () => {
+      if (!isDialogBusy()) closeSpamBlockDialog();
+    });
     grant?.addEventListener("click", grantFromDialog);
     checkbox?.addEventListener("change", () => {
-      if (!dialogSession) return;
+      if (!dialogSession || dialogSession.busy) return;
       dialogSession.alsoBlock = !!checkbox.checked;
       paintDialog();
     });

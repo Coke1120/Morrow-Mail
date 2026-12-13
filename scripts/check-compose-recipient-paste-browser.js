@@ -89,6 +89,7 @@ async function run() {
           const all = [
             { email: "existing@example.com", name: "Existing Contact" },
             { email: "alice.wong@example.com", name: "Alice Wong" },
+            { email: "ops@example.com", name: "Ops: Team (HQ) @ 1" },
           ];
           return {
             suggestions: all.filter(item =>
@@ -265,6 +266,14 @@ async function run() {
     assert.match(await page.locator("#compose-preview-cc").innerText(), /Hans/);
     assert.match(await page.locator("#compose-preview-bcc").innerText(), /Doe, Jane/);
     await page.locator("#compose-preview-cancel").click();
+
+    // Autocomplete pick with RFC 5322 specials (: ( ) @) quotes display name cleanly into a chip
+    await toEntry.fill("ops");
+    await page.locator("#recipient-suggest").waitFor({ state: "visible" });
+    await page.locator("#recipient-suggest-0").click();
+    assert.equal(await page.locator("#compose-to-chips .recipient-chip").count(), 5);
+    assert.equal(await toEntry.inputValue(), "");
+    assert.match(await page.locator("#compose-to").inputValue(), /"Ops: Team \(HQ\) @ 1" <ops@example\.com>/);
 
     await page.evaluate(() => {
       closeDialog("compose");
