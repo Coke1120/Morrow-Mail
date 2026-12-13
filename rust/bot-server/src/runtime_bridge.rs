@@ -793,15 +793,44 @@ impl PendingClaimState {
         }
     }
 
-    fn arm(&self, kind: ReceiptKind, id: String) {
+    fn arm(&self, kind: ReceiptKind, id: String) -> Result<(), Failure> {
         let already_timed_out = {
             let mut guard = self.claim.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = Some(PendingClaim { kind, id });
-            self.timed_out.load(Ordering::SeqCst)
+            if self.timed_out.load(Ordering::SeqCst) {
+                true
+            } else {
+                *guard = Some(PendingClaim {
+                    kind,
+                    id: id.clone(),
+                });
+                false
+            }
         };
         if already_timed_out {
-            self.mark_timed_out_unknown();
+            return Err(match kind {
+                ReceiptKind::Send => {
+                    let _ = self.ledger.mark_send_unknown(&self.profile_dir, &id);
+                    Failure {
+                        code: "SEND_OUTCOME_UNKNOWN",
+                        retry_after_ms: None,
+                        audit_id: Some(id),
+                        state: Some("unknown".to_owned()),
+                        message_id: None,
+                    }
+                }
+                ReceiptKind::MailAction => {
+                    let _ = self.ledger.mark_mail_action_unknown(&self.profile_dir, &id);
+                    Failure {
+                        code: "WRITE_OUTCOME_UNCONFIRMED",
+                        retry_after_ms: None,
+                        audit_id: None,
+                        state: Some("unknown".to_owned()),
+                        message_id: None,
+                    }
+                }
+            });
         }
+        Ok(())
     }
 
     fn disarm_and_check_timed_out(&self) -> bool {
@@ -2199,7 +2228,7 @@ fn execute_blocking(
                     audit_id,
                     fallback_message_id,
                 } => {
-                    claim_guard.arm(ReceiptKind::Send, audit_id.clone());
+                    claim_guard.arm(ReceiptKind::Send, audit_id.clone())?;
                     let outcome = ops.send_mail(&account_id, req);
                     let timed_out = claim_guard.disarm_and_check_timed_out();
                     match outcome {
@@ -2281,7 +2310,7 @@ fn execute_blocking(
             )? {
                 MailActionClaimOutcome::Replay(data, meta) => Ok(Reply { data, meta }),
                 MailActionClaimOutcome::Claimed { receipt_id } => {
-                    claim_guard.arm(ReceiptKind::MailAction, receipt_id.clone());
+                    claim_guard.arm(ReceiptKind::MailAction, receipt_id.clone())?;
                     let outcome = ops.apply_mail_action(&account_id, action, &message_id);
                     let timed_out = claim_guard.disarm_and_check_timed_out();
                     let (data, meta) = receipts.finalize_mail_action(
@@ -3328,6 +3357,8 @@ mod tests {
         panic_action: AtomicBool,
         send_started: Mutex<Option<oneshot::Sender<()>>>,
         send_release: Mutex<Option<mpsc::Receiver<()>>>,
+        pre_arm_started: Mutex<Option<oneshot::Sender<()>>>,
+        pre_arm_release: Mutex<Option<mpsc::Receiver<()>>>,
     }
 
     impl Default for MockMailOps {
@@ -3340,6 +3371,8 @@ mod tests {
                 panic_action: AtomicBool::new(false),
                 send_started: Mutex::new(None),
                 send_release: Mutex::new(None),
+                pre_arm_started: Mutex::new(None),
+                pre_arm_release: Mutex::new(None),
             }
         }
     }
@@ -3350,6 +3383,12 @@ mod tests {
         }
 
         fn message_exists(&self, account_id: &str, message_id: &str) -> Result<bool, BotOpError> {
+            if let Some(tx) = self.pre_arm_started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.pre_arm_release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
             Ok(account_id == "acct-1" && message_id == "msg-1")
         }
 
@@ -4242,5 +4281,118 @@ mod tests {
             .unwrap();
         assert_eq!(act_data["state"], "unknown");
         assert_eq!(act_data["providerConfirmed"], false);
+    }
+
+    #[tokio::test]
+    async fn timeout_before_arm_aborts_send_mail_and_apply_mail_action() {
+        let dir = TempDir::new("pre-arm-timeout");
+        let ops_impl = Arc::new(MockMailOps::default());
+        let ops: Arc<dyn HostMailOps> = ops_impl.clone();
+        let backend = LiveBackend::new(dir.0.clone(), ops);
+        let make_grant = |client_id: &str| Grant {
+            client_id: client_id.to_owned(),
+            installation_id: "install-1".to_owned(),
+            verifier: [0u8; 32],
+            revision: 1,
+            expires_at: None,
+            account_ids: vec!["acct-1".to_owned()],
+            capabilities: vec![
+                "mail.send".to_owned(),
+                "mail.archive".to_owned(),
+                "mail.read_state.write".to_owned(),
+                "mail.trash".to_owned(),
+            ],
+        };
+
+        // 1. Timeout during mail.send validation before claim_guard.arm must abort ops.send_mail.
+        let (send_tx, mut send_rx) = oneshot::channel();
+        let (send_rel_tx, send_rel_rx) = mpsc::channel();
+        *ops_impl.pre_arm_started.lock().unwrap() = Some(send_tx);
+        *ops_impl.pre_arm_release.lock().unwrap() = Some(send_rel_rx);
+        let req_send = "77777777-7777-4777-8777-777777777777";
+        let mut send_fut = Box::pin(backend.execute(
+            make_grant("client-pre-arm-send"),
+            Call {
+                request_id: Some(req_send.to_owned()),
+                operation: "mail.send".to_owned(),
+                params: json!({
+                    "accountId": "acct-1",
+                    "to": ["rcpt@example.invalid"],
+                    "subject": "Pre-arm timeout",
+                    "bodyText": "Body",
+                    "inReplyToMessageId": "msg-1",
+                }),
+            },
+        ));
+        tokio::select! {
+            biased;
+            res = &mut send_fut => panic!("expected mail.send pre-arm gate to wait, ok={}", res.is_ok()),
+            _ = &mut send_rx => {}
+        }
+        drop(send_fut);
+        send_rel_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&ops_impl) > 2 {
+            assert!(Instant::now() < deadline, "blocking send task did not exit");
+            std::thread::yield_now();
+        }
+        assert_eq!(ops_impl.send_count.load(AtomicOrdering::SeqCst), 0);
+        let send_rows: Value = serde_json::from_str(
+            &fs::read_to_string(dir.0.join("bot-send-receipts.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            send_rows["receipts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["requestId"] == req_send)
+                .unwrap()["state"],
+            "unknown"
+        );
+
+        // 2. Timeout during mail.archive message_exists before claim_guard.arm must abort ops.apply_mail_action.
+        let (act_tx, mut act_rx) = oneshot::channel();
+        let (act_rel_tx, act_rel_rx) = mpsc::channel();
+        *ops_impl.pre_arm_started.lock().unwrap() = Some(act_tx);
+        *ops_impl.pre_arm_release.lock().unwrap() = Some(act_rel_rx);
+        let req_act = "88888888-8888-4888-8888-888888888888";
+        let mut act_fut = Box::pin(backend.execute(
+            make_grant("client-pre-arm-action"),
+            Call {
+                request_id: Some(req_act.to_owned()),
+                operation: "mail.archive".to_owned(),
+                params: json!({
+                    "accountId": "acct-1",
+                    "messageId": "msg-1",
+                }),
+            },
+        ));
+        tokio::select! {
+            biased;
+            res = &mut act_fut => panic!("expected mail.archive pre-arm gate to wait, ok={}", res.is_ok()),
+            _ = &mut act_rx => {}
+        }
+        drop(act_fut);
+        act_rel_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&ops_impl) > 2 {
+            assert!(Instant::now() < deadline, "blocking action task did not exit");
+            std::thread::yield_now();
+        }
+        assert_eq!(ops_impl.action_count.load(AtomicOrdering::SeqCst), 0);
+        let act_rows: Value = serde_json::from_str(
+            &fs::read_to_string(dir.0.join("bot-mail-action-receipts.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            act_rows["receipts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["requestId"] == req_act)
+                .unwrap()["state"],
+            "unknown"
+        );
     }
 }

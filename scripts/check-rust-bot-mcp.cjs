@@ -175,6 +175,7 @@ async function batchChecks() {
   const rows = [
     { args, responses: [first, error("NOT_FOUND"), last] },
     { args, responses: [first, error("UNAUTHENTICATED"), last] },
+    { args, responses: [first, error("WRITE_OUTCOME_UNCONFIRMED"), last] },
     { args, responses: [error("FORBIDDEN"), last] },
     { args, responses: [first, receipt(1, "unknown"), last] },
     { args, responses: [first, receipt(1, "completed", { messageId: "other" }), last] },
