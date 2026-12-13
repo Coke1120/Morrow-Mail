@@ -88,7 +88,10 @@ async function run() {
     await page.keyboard.press("Enter"); assert.equal(await list().isVisible(), false);
     await zip().click(); await page.waitForFunction(() => requests.some(row => row.channel === "mail:downloadAttachmentsZip"));
     assert.equal(await toggle().getAttribute("aria-expanded"), "false", "ZIP does not toggle the list");
-    assert.deepEqual(await page.evaluate(() => requests.find(row => row.channel === "mail:downloadAttachmentsZip").payload.attachmentIds), ["image-1", "image-2", "image-3", "image-4", "sheet-1", "sheet-2", "sheet-3", "sheet-4"]);
+    assert.deepEqual(await page.evaluate(() => {
+      const entry = requests.find(row => row.channel === "mail:downloadAttachmentsZip");
+      return { accountId: entry?.payload?.accountId, attachmentIds: entry?.payload?.attachmentIds };
+    }), { accountId: "fixture", attachmentIds: ["image-1", "image-2", "image-3", "image-4", "sheet-1", "sheet-2", "sheet-3", "sheet-4"] });
 
     await toggle().click(); await page.keyboard.press("Tab");
     assert.equal(await zip().evaluate(el => el === document.activeElement), true);
@@ -97,13 +100,22 @@ async function run() {
     await page.getByRole("button", { name: "Save image001.jpg, attachment 3 of 8", exact: true }).click();
     await page.getByRole("button", { name: "Open image001.jpg, attachment 4 of 8", exact: true }).click();
     await page.getByRole("button", { name: "Save Project records for review.xlsx", exact: true }).click();
-    assert.equal(await page.evaluate(() => requests.find(row => row.channel === "mail:downloadAttachment").payload.attachmentId), "image-3");
-    assert.equal(await page.evaluate(() => requests.find(row => row.channel === "mail:openAttachmentExternally").payload.attachmentId), "image-4");
+    assert.deepEqual(await page.evaluate(() => {
+      const entry = requests.find(row => row.channel === "mail:downloadAttachment");
+      return { accountId: entry?.payload?.accountId, attachmentId: entry?.payload?.attachmentId };
+    }), { accountId: "fixture", attachmentId: "image-3" });
+    assert.deepEqual(await page.evaluate(() => {
+      const entry = requests.find(row => row.channel === "mail:openAttachmentExternally");
+      return { accountId: entry?.payload?.accountId, attachmentId: entry?.payload?.attachmentId };
+    }), { accountId: "fixture", attachmentId: "image-4" });
     assert.equal(await page.locator("#reader .attachments li").nth(4).getByRole("button", { name: /^Preview/ }).count(), 0);
     await page.locator("#reader .attachment-actions").nth(1).getByRole("button", { name: /^Preview/ }).click();
     await page.locator("#attachment-preview[open]").waitFor();
     await page.waitForFunction(() => $("attachment-preview-image").naturalWidth === 1);
-    assert.equal(await page.evaluate(() => requests.find(row => row.channel === "mail:fetchAttachmentBytes").payload.attachmentId), "image-2");
+    assert.deepEqual(await page.evaluate(() => {
+      const entry = requests.find(row => row.channel === "mail:fetchAttachmentBytes");
+      return { accountId: entry?.payload?.accountId, attachmentId: entry?.payload?.attachmentId };
+    }), { accountId: "fixture", attachmentId: "image-2" });
     await page.locator("#attachment-preview-close").click();
 
     // Collapse changes visibility only: an active Save remains visible and cancellable.
@@ -192,6 +204,41 @@ async function run() {
       state.email = { ...fixtureMail, id: "another-message" }; renderReader(false);
     });
     assert.equal(await list().isVisible(), false, "a different message starts collapsed");
+    await page.evaluate(() => {
+      requests.length = 0;
+      const localMail = {
+        ...fixtureMail,
+        id: "local-mail",
+        accountId: "__morrow_local__",
+        folderId: "local-folder:archive",
+        attachments: [
+          { id: "local-img", filename: "receipt.png", size: 1200 },
+          { id: "local-doc", filename: "statement.xlsx", size: 2400 },
+        ],
+      };
+      state.email = localMail;
+      state.emails = [localMail];
+      state.thread = [localMail];
+      renderReader(false);
+    });
+    await zip().click();
+    await page.waitForFunction(() => requests.some(row => row.channel === "mail:downloadAttachmentsZip" && row.payload?.accountId === "__morrow_local__"));
+    await toggle().click();
+    await page.getByRole("button", { name: "Save receipt.png", exact: true }).click();
+    await page.getByRole("button", { name: "Open statement.xlsx", exact: true }).click();
+    await page.getByRole("button", { name: "Preview receipt.png", exact: true }).first().click();
+    await page.locator("#attachment-preview[open]").waitFor();
+    await page.waitForFunction(() => $("attachment-preview-image").naturalWidth === 1);
+    await page.locator("#attachment-preview-close").click();
+    assert.deepEqual(await page.evaluate(() => requests.map(row => ({
+      channel: row.channel,
+      accountId: row.payload?.accountId,
+    }))), [
+      { channel: "mail:downloadAttachmentsZip", accountId: "__morrow_local__" },
+      { channel: "mail:downloadAttachment", accountId: "__morrow_local__" },
+      { channel: "mail:openAttachmentExternally", accountId: "__morrow_local__" },
+      { channel: "mail:fetchAttachmentBytes", accountId: "__morrow_local__" },
+    ]);
     await page.evaluate(() => { paintFeatureCatalog(); showFeatures(); });
     const help = page.locator("#features-catalog");
     assert.match(await help.textContent(), /Message attachments start collapsed/);

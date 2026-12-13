@@ -125,6 +125,10 @@ pub struct RecipientIndex {
 }
 
 impl RecipientIndex {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// Ensures the in-memory recipient index is warmed and synchronized with `db`,
     /// reading only record-head columns (`col < 20`) and using `recipient_revision` /
     /// `recipient_changes` when available.
@@ -144,12 +148,13 @@ impl RecipientIndex {
             let Some(current_rev) = current_rev else {
                 return self.rebuild(db, db_identity, data_version);
             };
+            let rebuild_rev = read_recipient_rebuild_revision(db)?;
+            if rebuild_rev > self.indexed_revision || current_rev < self.indexed_revision {
+                return self.rebuild(db, db_identity, data_version);
+            }
             if current_rev == self.indexed_revision {
                 self.indexed_data_version = data_version;
                 return Ok(());
-            }
-            if current_rev < self.indexed_revision {
-                return self.rebuild(db, db_identity, data_version);
             }
             return self.apply_incremental(db, current_rev, db_identity, data_version);
         }
@@ -382,6 +387,17 @@ fn read_recipient_revision(db: &Connection) -> rusqlite::Result<Option<i64>> {
     {
         Ok(val) => Ok(Some(val)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Some(0)),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_recipient_rebuild_revision(db: &Connection) -> rusqlite::Result<i64> {
+    match db
+        .prepare_cached("SELECT value FROM main.recipient_revision WHERE id = 2")?
+        .query_row([], |row| row.get::<_, i64>(0))
+    {
+        Ok(val) => Ok(val),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(0),
         Err(err) => Err(err),
     }
 }

@@ -60,20 +60,108 @@ fn rows(value: &Value) -> &[Value] {
         .map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
 }
 
-fn angled(text: &str) -> Option<&str> {
-    let mut start = None;
-    for (index, ch) in text.char_indices() {
-        match ch {
-            '<' => start = Some(index + 1),
-            '>' => {
-                if let Some(start) = start.take().filter(|&start| start < index) {
-                    return Some(&text[start..index]);
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote = false;
+    let mut comment_depth = 0usize;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if quote {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if ch == '"' {
+                quote = false;
+            }
+            continue;
+        }
+        if comment_depth > 0 {
+            if ch == '\\' {
+                chars.next();
+            } else if ch == '(' {
+                comment_depth += 1;
+            } else if ch == ')' {
+                comment_depth -= 1;
+                if comment_depth == 0 {
+                    out.push(' ');
                 }
             }
+            continue;
+        }
+        match ch {
+            '"' => {
+                quote = true;
+                out.push(ch);
+            }
+            '(' => comment_depth = 1,
+            _ => out.push(ch),
+        }
+    }
+    trim(&out).to_owned()
+}
+
+fn scan_address(text: &str) -> Option<Option<&str>> {
+    let mut quote = false;
+    let mut comment_depth = 0usize;
+    let mut angle_start: Option<usize> = None;
+    let mut last_angle: Option<&str> = None;
+    let mut has_trailing_body = false;
+    let mut chars = text.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if quote {
+            if ch == '\\' {
+                chars.next()?;
+            } else if ch == '"' {
+                quote = false;
+            }
+            continue;
+        }
+        if comment_depth > 0 {
+            if ch == '\\' {
+                chars.next()?;
+            } else if ch == '(' {
+                comment_depth += 1;
+            } else if ch == ')' {
+                comment_depth -= 1;
+            }
+            continue;
+        }
+        if let Some(start) = angle_start {
+            if ch == '<' {
+                return None;
+            }
+            if ch == '>' {
+                last_angle = Some(&text[start..index]);
+                angle_start = None;
+                has_trailing_body = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                quote = true;
+                if last_angle.is_some() {
+                    has_trailing_body = true;
+                }
+            }
+            '(' => comment_depth = 1,
+            '<' => angle_start = Some(index + 1),
+            ',' | ';' => return None,
+            _ if last_angle.is_some() && !space(ch) => has_trailing_body = true,
             _ => {}
         }
     }
-    None
+    if quote || comment_depth > 0 || angle_start.is_some() || has_trailing_body {
+        return None;
+    }
+    Some(last_angle)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn angled(text: &str) -> Option<&str> {
+    scan_address(text).flatten().filter(|s| !s.is_empty())
 }
 
 pub fn address(value: &str) -> String {
@@ -81,7 +169,15 @@ pub fn address(value: &str) -> String {
     if text.contains(['\r', '\n', '\0']) {
         return String::new();
     }
-    let bare = trim(angled(text).unwrap_or(text));
+    let stripped;
+    let bare = match scan_address(text) {
+        Some(Some(inner)) => trim(inner),
+        Some(None) => {
+            stripped = strip_comments(text);
+            trim(&stripped)
+        }
+        None => return String::new(),
+    };
     if let Some((local, domain)) = bare.split_once('@') {
         if !local.is_empty()
             && domain
@@ -99,25 +195,51 @@ pub fn address(value: &str) -> String {
 }
 
 fn compose_parts(text: &str) -> impl Iterator<Item = &str> {
-    // The shared compose splitter tests quotes and angle markers in the suffix.
-    let mut parts = Vec::new();
-    let mut quoted = false;
-    let mut close_angle = false;
-    let mut end = text.len();
-    for (index, ch) in text.char_indices().rev() {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut quote = false;
+    let mut comment_depth = 0usize;
+    let mut angle = false;
+    let mut chars = text.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if quote {
+            if ch == '\\' {
+                chars.next();
+            } else if ch == '"' {
+                quote = false;
+            }
+            continue;
+        }
+        if comment_depth > 0 {
+            if ch == '\\' {
+                chars.next();
+            } else if ch == '(' {
+                comment_depth += 1;
+            } else if ch == ')' {
+                comment_depth -= 1;
+            }
+            continue;
+        }
         match ch {
-            '"' => quoted = !quoted,
-            '<' => close_angle = false,
-            '>' => close_angle = true,
-            ',' | ';' if !quoted && !close_angle => {
-                parts.push(&text[index + 1..end]);
-                end = index;
+            '"' => quote = true,
+            '(' if !angle => comment_depth = 1,
+            '<' => angle = true,
+            '>' => angle = false,
+            ',' | ';' if !angle => {
+                let piece = trim(&text[start..index]);
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                start = index + ch.len_utf8();
             }
             _ => {}
         }
     }
-    parts.push(&text[..end]);
-    parts.into_iter().rev()
+    let tail = trim(&text[start..]);
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out.into_iter()
 }
 
 pub fn addresses(input: &Value) -> Vec<String> {
@@ -152,5 +274,48 @@ pub fn sender_preview(email: &str, name: &str) -> String {
         email.to_owned()
     } else {
         format!("{name} <{email}>")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn r4_angled_and_compose_parts_track_quotes_escapes_and_last_outer_angle() {
+        assert_eq!(
+            angled("\"Bob <evil@attacker.test>\" <real@victim.test>"),
+            Some("real@victim.test")
+        );
+        assert_eq!(
+            address("\"Bob <evil@attacker.test>\" <real@victim.test>"),
+            "real@victim.test"
+        );
+        assert_eq!(
+            angled("\"Bob \\\"<evil@attacker.test>\\\"\" <real@victim.test>"),
+            Some("real@victim.test")
+        );
+        assert_eq!(
+            address("\"Bob \\\"<evil@attacker.test>\\\"\" <real@victim.test>"),
+            "real@victim.test"
+        );
+        assert_eq!(
+            angled("Alice <first@a.test> <second@b.test>"),
+            Some("second@b.test")
+        );
+        assert_eq!(
+            address("Alice <first@a.test> <second@b.test>"),
+            "second@b.test"
+        );
+        assert_eq!(
+            addresses(&json!(
+                "\"Alice, \\\"Jr.\" <alice@a.test>, \"Bob; <x@y.test>\" <bob@b.test>"
+            )),
+            vec!["alice@a.test".to_string(), "bob@b.test".to_string()]
+        );
+        assert_eq!(address("\"Alice\" <a@b.test> trailing"), "");
+        assert_eq!(address("a@b.test, c@d.test"), "");
+        assert_eq!(address("\"<only-quoted@a.test>\""), "");
     }
 }

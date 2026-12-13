@@ -228,7 +228,8 @@ CREATE TABLE messages (
   has_body INTEGER, body_complete INTEGER, body_warning TEXT,
   thread_id TEXT, snippet TEXT, text_body TEXT, html_body TEXT,
   to_json TEXT, cc_json TEXT, bcc_json TEXT, attachments_json TEXT,
-  is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT
+  is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT,
+  list_unsubscribe_json TEXT
 );
 CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);
 CREATE TABLE zip_attachments (account_id TEXT, email_id TEXT, attachment_id TEXT, filename TEXT, data BLOB);
@@ -237,21 +238,24 @@ INSERT INTO messages VALUES (
   'alice@example.invalid', 'alice@example.invalid', 'Alice',
   '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '',
   'thr-live', 'Invoice attached', 'Please review invoice #42.\\nSecond line.', NULL,
-  '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m1@example.invalid>', NULL
+  '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m1@example.invalid>', NULL, NULL
 );
 INSERT INTO messages VALUES (
   'msg-2', 'syn-live', 'Archive', 'Followup Notes 東京',
   'bob@example.invalid', 'bob@example.invalid', 'Bob',
   '2026-08-05T12:00:00Z', 'header', 1785931200000, 0, 1, 1, '',
   'thr-live', 'Archived body', 'Archived item body.', NULL,
-  '["someone-else@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m2@example.invalid>', NULL
+  '["someone-else@example.invalid"]', '[]', '[]',
+  '[{"id":"att-txt","filename":"notes.txt","size":11,"contentType":"text/plain"},{"id":"att-bat","filename":"script.bat","size":9,"contentType":"application/x-bat"},{"id":"att-lnk","filename":"shortcut.lnk","size":9,"contentType":"application/octet-stream"}]',
+  0, 0, '<m2@example.invalid>', NULL,
+  '{"urls":["https://unsubscribe.example.invalid/optout","mailto:leave@example.invalid?subject=Bye"],"oneClick":true}'
 );
 INSERT INTO messages VALUES (
   'msg-3', 'syn-live', 'INBOX', 'Incomplete Message',
   'carol@example.invalid', 'carol@example.invalid', 'Carol',
   '2026-07-15T09:00:00Z', 'header', 1784106000000, 1, 0, 0, '',
   NULL, '', '', NULL,
-  '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m3@example.invalid>', NULL
+  '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m3@example.invalid>', NULL, NULL
 );
 INSERT INTO message_fts VALUES ('quarterly', 'msg-1', 'subject');
 INSERT INTO message_fts VALUES ('invoice', 'msg-1', 'subject');
@@ -260,6 +264,9 @@ INSERT INTO message_fts VALUES ('東京', 'msg-2', 'subject');
 INSERT INTO message_fts VALUES ('followup', 'msg-2', 'subject');
 """)
 db.execute("INSERT INTO zip_attachments VALUES ('syn-live', 'msg-1', 'att-zip', 'bundle.zip', ?)", (bytes.fromhex(zip_hex),))
+db.execute("INSERT INTO zip_attachments VALUES ('syn-live', 'msg-2', 'att-txt', 'notes.txt', ?)", (b"hello notes",))
+db.execute("INSERT INTO zip_attachments VALUES ('syn-live', 'msg-2', 'att-bat', 'script.bat', ?)", (b"@echo off",))
+db.execute("INSERT INTO zip_attachments VALUES ('syn-live', 'msg-2', 'att-lnk', 'shortcut.lnk', ?)", (b"fake-lnk!",))
 db.commit()
 db.close()
 

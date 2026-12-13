@@ -202,8 +202,15 @@
       mutating = true;
       let applied;
       try {
-        applied = copy.innerHTML
-          ? document.execCommand("insertHTML", false, copy.innerHTML)
+        for (const element of copy.querySelectorAll("[style][data-mail-style]")) {
+          element.removeAttribute("data-mail-style");
+        }
+        const rawHtml = copy.innerHTML;
+        const html = rawHtml && window.morrowMailSanitizer?.parkStyles
+          ? window.morrowMailSanitizer.parkStyles(rawHtml)
+          : rawHtml;
+        applied = html
+          ? document.execCommand("insertHTML", false, html)
           : document.execCommand("delete");
       } finally { observer.takeRecords(); mutating = false; }
       if (applied) sync();

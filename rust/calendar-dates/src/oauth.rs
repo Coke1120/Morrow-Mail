@@ -1338,7 +1338,7 @@ impl<'a> LiveTokenSession<'a> {
         )?;
         (self.check_context)(&self.account, &self.secret_key)?;
         if self.provider == Provider::Google {
-            require_google_grant_client(Some(&grant), self.profile_dir)?;
+            require_google_grant_client(Some(&refreshed), self.profile_dir)?;
         }
         if !has_purpose_scopes(&refreshed.granted_scopes, self.provider, "calendar") {
             return Err(ApiError::new(

@@ -3,12 +3,133 @@
   if (typeof module === "object" && module.exports) module.exports = factory();
   else root.morrowComposePolicy = factory();
 })(typeof window === "object" ? window : globalThis, function () {
+  const BARE_EMAIL = /^[^\s<>@,;:"\\]+@[^\s<>@,;:"\\]+\.[^\s<>@,;:"\\]+$/;
+
+  function stripComments(text) {
+    let out = "";
+    let quote = false;
+    let commentDepth = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (quote) {
+        out += ch;
+        if (ch === "\\" && i + 1 < text.length) {
+          i += 1;
+          out += text[i];
+        } else if (ch === '"') {
+          quote = false;
+        }
+        continue;
+      }
+      if (commentDepth > 0) {
+        if (ch === "\\") { i += 1; continue; }
+        if (ch === "(") commentDepth += 1;
+        else if (ch === ")") {
+          commentDepth -= 1;
+          if (commentDepth === 0) out += " ";
+        }
+        continue;
+      }
+      if (ch === '"') { quote = true; out += ch; continue; }
+      if (ch === "(") { commentDepth = 1; continue; }
+      out += ch;
+    }
+    return out.trim();
+  }
+
   function address(value) {
     const text = String(value || "").trim();
-    if (/[\r\n\x00]/.test(text)) return "";
-    const match = text.match(/<([^<>]+)>/);
-    const bare = (match ? match[1] : text).trim().toLowerCase();
-    return /^[^\s<>@,;:"\\]+@[^\s<>@,;:"\\]+\.[^\s<>@,;:"\\]+$/.test(bare) ? bare : "";
+    if (!text || /[\r\n\x00]/.test(text)) return "";
+    let quote = false;
+    let commentDepth = 0;
+    let inAngle = false;
+    let angleStart = -1;
+    let lastAngle = null;
+    let hasTrailingBody = false;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (quote) {
+        if (ch === "\\") {
+          if (i + 1 >= text.length) return "";
+          i += 1;
+          continue;
+        }
+        if (ch === '"') quote = false;
+        continue;
+      }
+      if (commentDepth > 0) {
+        if (ch === "\\") {
+          if (i + 1 >= text.length) return "";
+          i += 1;
+          continue;
+        }
+        if (ch === "(") commentDepth += 1;
+        else if (ch === ")") commentDepth -= 1;
+        continue;
+      }
+      if (inAngle) {
+        if (ch === "<") return "";
+        if (ch === ">") {
+          lastAngle = text.slice(angleStart + 1, i);
+          inAngle = false;
+          hasTrailingBody = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        quote = true;
+        if (lastAngle !== null) hasTrailingBody = true;
+        continue;
+      }
+      if (ch === "(") { commentDepth = 1; continue; }
+      if (ch === "<") {
+        inAngle = true;
+        angleStart = i;
+        continue;
+      }
+      if (ch === "," || ch === ";") return "";
+      if (lastAngle !== null && !/\s/.test(ch)) {
+        hasTrailingBody = true;
+      }
+    }
+    if (quote || commentDepth > 0 || inAngle || hasTrailingBody) return "";
+    const bare = (lastAngle !== null ? lastAngle : stripComments(text)).trim().toLowerCase();
+    return BARE_EMAIL.test(bare) ? bare : "";
+  }
+
+  function splitAddresses(text) {
+    const source = String(text || "");
+    const out = [];
+    let start = 0;
+    let quote = false;
+    let commentDepth = 0;
+    let angle = false;
+    for (let i = 0; i < source.length; i += 1) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === "\\") { i += 1; continue; }
+        if (ch === '"') quote = false;
+        continue;
+      }
+      if (commentDepth > 0) {
+        if (ch === "\\") { i += 1; continue; }
+        if (ch === "(") commentDepth += 1;
+        else if (ch === ")") commentDepth -= 1;
+        continue;
+      }
+      if (ch === '"') { quote = true; continue; }
+      if (ch === "(" && !angle) { commentDepth = 1; continue; }
+      if (ch === "<") { angle = true; continue; }
+      if (ch === ">") { if (angle) angle = false; continue; }
+      if (!angle && (ch === "," || ch === ";")) {
+        const piece = source.slice(start, i).trim();
+        if (piece) out.push(piece);
+        start = i + 1;
+      }
+    }
+    const tail = source.slice(start).trim();
+    if (tail) out.push(tail);
+    return out;
   }
 
   function addresses(value) {
@@ -16,8 +137,7 @@
     return [...new Set(list.flatMap((item) => {
       if (Array.isArray(item)) return addresses(item);
       if (item && typeof item === "object") return addresses(item.address || item.email || item.value);
-      // Split only outside quoted display names and angle brackets.
-      return String(item || "").split(/[,;](?=(?:[^"]*"[^"]*")*[^"]*$)(?![^<]*>)/).map(address).filter(Boolean);
+      return splitAddresses(item).map(address).filter(Boolean);
     }))];
   }
 
@@ -218,7 +338,7 @@
     return keys;
   }
 
-  return { address, addresses, domain, displayName, senderPreview, emptySettings, normalizeSettings, accountSettings, identities, preferredFrom,
+  return { address, splitAddresses, addresses, domain, displayName, senderPreview, emptySettings, normalizeSettings, accountSettings, identities, preferredFrom,
     policyDomain, ccDomain, recipientDefaults, resolve, seedRecipients, openRecipientSeeds, applyRecipientSeeds,
     normalizeDomainKeys };
 });

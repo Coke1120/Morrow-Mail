@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    path::Path,
+    path::{Component, Path},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -401,11 +401,87 @@ pub fn read_json_or(path: &Path, fallback: Value) -> Result<Value, String> {
     }
 }
 
-pub fn write_json_atomic(path: &Path, value: &Value, private_mode: bool) -> Result<(), String> {
+fn ensure_safe_dir_for_atomic_write(path: &Path) -> Result<&Path, String> {
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("Refusing non-absolute or relative store path".to_owned());
+    }
     let parent = path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| "Missing parent directory".to_owned())?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+
+    let mut missing = Vec::new();
+    let mut cursor = parent.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+                    return Err("Refusing symlink or non-directory ancestor".to_owned());
+                }
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(up) = cursor.parent().map(Path::to_path_buf) else {
+                    return Err("Missing parent root directory".to_owned());
+                };
+                missing.push(cursor);
+                cursor = up;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+
+    for part in missing.into_iter().rev() {
+        match fs::create_dir(&part) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&part, fs::Permissions::from_mode(0o700))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        let meta = fs::symlink_metadata(&part).map_err(|e| e.to_string())?;
+        if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+            return Err("Refusing symlink or non-directory ancestor".to_owned());
+        }
+    }
+
+    let pmeta = fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
+    if !pmeta.is_dir() || is_reparse_or_symlink(&pmeta) {
+        return Err("Refusing non-regular or redirected parent directory".to_owned());
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.is_file() {
+                return Err("Refusing symlink or non-regular file".to_owned());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err("Refusing file with extra hardlinks".to_owned());
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
+
+    Ok(parent)
+}
+
+pub fn write_json_atomic(path: &Path, value: &Value, private_mode: bool) -> Result<(), String> {
+    let parent = ensure_safe_dir_for_atomic_write(path)?;
     let tmp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     if private_mode {
@@ -1006,4 +1082,55 @@ pub fn next_cron_ms(expr: &str, from_ms: u64) -> Option<u64> {
         minute_ts += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn write_json_atomic_guards_parent_symlinks_traversal_and_0o700_dirs() {
+        let dir = TempDir::new().unwrap();
+
+        assert!(write_json_atomic(Path::new("relative.json"), &json!({}), true).is_err());
+        assert!(write_json_atomic(&dir.path().join("..").join("escape.json"), &json!({}), true).is_err());
+
+        let nested_file = dir.path().join("nested").join("deep").join("brain.json");
+        write_json_atomic(&nested_file, &json!({ "ok": true }), true).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let parent_mode = fs::metadata(dir.path().join("nested")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(parent_mode, 0o700);
+            let deep_mode = fs::metadata(dir.path().join("nested").join("deep")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(deep_mode, 0o700);
+            let file_mode = fs::metadata(&nested_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+
+            let real_dir = dir.path().join("real-dir");
+            fs::create_dir_all(&real_dir).unwrap();
+            let sym_dir = dir.path().join("sym-dir");
+            symlink(&real_dir, &sym_dir).unwrap();
+            assert!(
+                write_json_atomic(&sym_dir.join("brain.json"), &json!({ "bad": 1 }), true).is_err(),
+                "must refuse symlinked parent directory"
+            );
+            assert!(
+                write_json_atomic(&sym_dir.join("sub").join("brain.json"), &json!({ "bad": 1 }), true).is_err(),
+                "must refuse symlinked ancestor directory"
+            );
+
+            let target = dir.path().join("outside.json");
+            fs::write(&target, "{}").unwrap();
+            let sym_file = dir.path().join("sym-file.json");
+            symlink(&target, &sym_file).unwrap();
+            assert!(
+                write_json_atomic(&sym_file, &json!({ "bad": 1 }), true).is_err(),
+                "must refuse symlinked destination file"
+            );
+        }
+    }
 }

@@ -1337,4 +1337,190 @@ mod tests {
             "active publishing move must remain blocked even if reconciled_at were set"
         );
     }
+
+    #[test]
+    fn w2b_verify_accept_all_blocks_permanent_delete_while_soft_delete_accepted() {
+        let mut host = TestHost::new("soft-then-perm-accepted");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, gmail_id, unread, starred, is_draft)
+             VALUES ('m_soft_1', 'a1', 'INBOX', 91, 1, 't91', '<91@x>', '', 1, 0, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let soft = dispatch(
+            &mut host,
+            "mail:delete",
+            &json!({ "emailId": "m_soft_1", "moveToTrashOnly": true }),
+        )
+        .unwrap();
+        assert_eq!(soft["value"]["success"], true, "{soft}");
+        let soft_aid = soft["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // While soft delete is still 'accepted', permanent delete must be rejected by assert_identity_ready
+        // rather than coalescing into the accepted soft-delete row without prior_row_json.
+        let perm = dispatch(
+            &mut host,
+            "mail:deleteBatch",
+            &json!({
+                "folderWellKnownName": "deleteditems",
+                "items": [{ "emailId": "m_soft_1" }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(perm["value"]["success"], true, "{perm}");
+        assert_eq!(perm["value"]["data"]["pending"].as_array().unwrap().len(), 0);
+        assert_eq!(perm["value"]["data"]["outcomes"][0]["status"], "failed");
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let (msg_fp, act_phase, act_perm): (String, String, Option<bool>) = conn
+            .query_row(
+                "SELECT m.folder_path, a.phase, json_extract(a.intent_json, '$.permanent')
+                 FROM messages m JOIN mail_actions a ON a.message_id = m.id
+                 WHERE m.id = 'm_soft_1' AND a.id = ?1",
+                [&soft_aid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.map(|v| v != 0))),
+            )
+            .unwrap();
+        assert_eq!(msg_fp, "Trash");
+        assert_eq!(act_phase, "accepted");
+        assert_eq!(act_perm, Some(false));
+    }
+
+    #[test]
+    fn w2b_recover_interrupted_actions_settles_publishing_rows() {
+        let mut host = TestHost::new("recover-publishing");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, gmail_id, unread, starred, is_draft)
+             VALUES ('m_pub_soft', 'a1', 'INBOX', 51, 1, 't51', '<51@x>', '', 1, 0, 0),
+                    ('m_pub_perm', 'a1', 'Trash', 54, 1, 't54', '<54@x>', '', 1, 0, 0),
+                    ('m_pub_read', 'a1', 'INBOX', 52, 1, 't52', '<52@x>', '', 1, 0, 0),
+                    ('m_sup_read', 'a1', 'INBOX', 53, 1, 't53', '<53@x>', '', 1, 0, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let r_soft = dispatch(
+            &mut host,
+            "mail:delete",
+            &json!({ "emailId": "m_pub_soft", "moveToTrashOnly": true }),
+        )
+        .unwrap();
+        let aid_soft = r_soft["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _ = crate::actions::claim_pending_action(&host.dir, &aid_soft, &mut |_, _| {}).unwrap();
+
+        let r_perm = dispatch(
+            &mut host,
+            "mail:deleteBatch",
+            &json!({
+                "folderWellKnownName": "deleteditems",
+                "items": [{ "emailId": "m_pub_perm" }]
+            }),
+        )
+        .unwrap();
+        let aid_perm = r_perm["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _ = crate::actions::claim_pending_action(&host.dir, &aid_perm, &mut |_, _| {}).unwrap();
+
+        let r_read = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "m_pub_read", "isRead": true }),
+        )
+        .unwrap();
+        let aid_read = r_read["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _ = crate::actions::claim_pending_action(&host.dir, &aid_read, &mut |_, _| {}).unwrap();
+
+        let r_sup_old = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "m_sup_read", "isRead": true }),
+        )
+        .unwrap();
+        let aid_sup_old = r_sup_old["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _ = crate::actions::claim_pending_action(&host.dir, &aid_sup_old, &mut |_, _| {}).unwrap();
+        let r_sup_new = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "m_sup_read", "isRead": false }),
+        )
+        .unwrap();
+        let aid_sup_new = r_sup_new["value"]["data"]["pending"][0]["actionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let restored_removes = crate::actions::recover_interrupted_actions(&host.dir).unwrap();
+        assert_eq!(restored_removes, vec!["m_pub_soft", "m_pub_perm"]);
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let phase_of = |id: &str| -> (String, String) {
+            conn.query_row(
+                "SELECT phase, COALESCE(receipt, '') FROM mail_actions WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(phase_of(&aid_soft), ("closed".into(), "unknown".into()));
+        assert_eq!(phase_of(&aid_perm), ("closed".into(), "unknown".into()));
+        assert_eq!(phase_of(&aid_read), ("closed".into(), "unknown".into()));
+        assert_eq!(
+            phase_of(&aid_sup_old),
+            ("closed".into(), "superseded".into())
+        );
+        assert_eq!(phase_of(&aid_sup_new), ("accepted".into(), "".into()));
+
+        // m_pub_soft rolled back to INBOX; m_pub_perm restored into Trash; m_pub_read rolled back to unread=1.
+        let soft_fp: String = conn
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'm_pub_soft'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(soft_fp, "INBOX");
+        let perm_fp: String = conn
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'm_pub_perm'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(perm_fp, "Trash");
+        let read_unread: i64 = conn
+            .query_row(
+                "SELECT unread FROM messages WHERE id = 'm_pub_read'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(read_unread, 1);
+
+        // Recovered read (unknown) no longer permanently blocks subsequent actions!
+        drop(conn);
+        let mark_after = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "m_pub_read", "isRead": true }),
+        )
+        .unwrap();
+        assert_eq!(mark_after["value"]["data"]["pending"].as_array().unwrap().len(), 1);
+    }
 }

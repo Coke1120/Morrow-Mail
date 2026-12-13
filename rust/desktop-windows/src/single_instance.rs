@@ -281,7 +281,7 @@ fn parse_handoff_request(line: &str, expected_token: &str) -> Option<Vec<String>
     Some(args)
 }
 
-fn handle_client<F>(mut stream: TcpStream, expected_token: &str, on_args: &F)
+fn handle_client<F>(stream: TcpStream, expected_token: &str, on_args: &F)
 where
     F: Fn(Vec<String>),
 {
@@ -293,12 +293,14 @@ where
     }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let mut reader = BufReader::new(stream.try_clone().unwrap_or_else(|_| {
-        panic!("clone loopback stream");
-    }));
+    let mut reader = BufReader::new(stream);
     let mut line = Zeroizing::new(String::new());
-    let mut limited = (&mut reader).take((MAX_HANDOFF_WIRE_BYTES + 1) as u64);
-    if limited.read_line(&mut line).is_err() || line.len() > MAX_HANDOFF_WIRE_BYTES {
+    let read_result = {
+        let mut limited = (&mut reader).take((MAX_HANDOFF_WIRE_BYTES + 1) as u64);
+        limited.read_line(&mut line)
+    };
+    let mut stream = reader.into_inner();
+    if read_result.is_err() || line.len() > MAX_HANDOFF_WIRE_BYTES {
         let _ = stream.write_all(b"ERR\n");
         return;
     }
@@ -404,5 +406,66 @@ pub fn extract_message_link_args(args: &[String]) -> Option<Option<String>> {
         Some(None)
     } else {
         Some(Some(first))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn listener_survives_abrupt_disconnect_and_malformed_handoff() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-win-si-")
+            .tempdir()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let guard = match acquire_or_handoff(dir.path(), &[], move |args| {
+            let _ = tx.send(args);
+        })
+        .unwrap()
+        {
+            AcquireOutcome::Primary(guard) => guard,
+            AcquireOutcome::SecondaryForwarded => panic!("expected primary"),
+        };
+
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, guard.port()));
+
+        // 1. Abrupt connect + immediate drop (EOF without payload).
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap();
+        drop(stream);
+
+        // 2. Invalid UTF-8 bytes without newline + drop.
+        {
+            let mut bad_utf8 = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap();
+            let _ = bad_utf8.write_all(&[0xff, 0xfe, b'\n']);
+            let mut reply = String::new();
+            let _ = BufReader::new(bad_utf8).read_line(&mut reply);
+            assert_eq!(reply.trim(), "ERR");
+        }
+
+        // 3. Oversized line (> MAX_HANDOFF_WIRE_BYTES) returns ERR without panicking listener.
+        {
+            let mut oversized = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap();
+            let payload = format!("{}\n", "a".repeat(MAX_HANDOFF_WIRE_BYTES + 16));
+            let _ = oversized.write_all(payload.as_bytes());
+            let mut reply = String::new();
+            let _ = BufReader::new(oversized).read_line(&mut reply);
+            assert_eq!(reply.trim(), "ERR");
+        }
+
+        // 4. Subsequent valid handoff still succeeds because listener_thread remained alive.
+        let link = "morrow-message://open/v1/survived";
+        let outcome = acquire_or_handoff(dir.path(), &[link.to_owned()], |_| {
+            panic!("secondary should not start listener")
+        })
+        .unwrap();
+        assert!(matches!(outcome, AcquireOutcome::SecondaryForwarded));
+        let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            extract_message_link_args(&received),
+            Some(Some(link.to_owned()))
+        );
     }
 }

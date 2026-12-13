@@ -2380,6 +2380,345 @@ pub fn inspect_post_publish_state(
     Ok((true, newer))
 }
 
+fn settle_action_on_conn(
+    conn: &Connection,
+    action: &ActionRow,
+    source: &Value,
+    outcome: MailActionSettlementKind,
+) -> Result<Value, StateError> {
+    let kind = action
+        .intent
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let src_folder = source
+        .get("folderPath")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let transport = account_exists(conn, &action.account_id)?.unwrap_or_default();
+
+    let settled_outcome = match outcome {
+        MailActionSettlementKind::Superseded => {
+            conn.execute(
+                "UPDATE mail_actions SET phase = 'closed', receipt = 'superseded' WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
+                [&action.id],
+            )
+            .map_err(|_| StateError::new("mail_db", "Could not supersede mail action."))?;
+            let fresh_row = load_message(conn, &action.message_id).ok().flatten();
+            json!({
+                "id": action.message_id,
+                "actionId": action.id,
+                "generation": action.generation,
+                "status": "superseded",
+                "kind": kind,
+                "projection": display_of(fresh_row.as_ref()),
+            })
+        }
+        MailActionSettlementKind::Completed {
+            new_uid,
+            new_uid_validity,
+            gmail_labels,
+        } => {
+            let mut undo_op_id: Option<String> = None;
+            let mut read_undoable = Value::Null;
+            if kind == "read" || kind == "star" {
+                let msg_row = load_message(conn, &action.message_id).ok().flatten();
+                if let (Some(labels), Some(msg)) = (gmail_labels.as_ref(), msg_row.as_ref()) {
+                    update_gmail_messages_labels(conn, &action.account_id, &msg.gmail_id, labels);
+                }
+                if kind == "read" {
+                    read_undoable =
+                        Value::Bool(changes_unread_to_read(&action.prior, &action.intent));
+                    if let Some(ref msg) = msg_row {
+                        recompute_folder_counts(
+                            conn,
+                            &action.account_id,
+                            &[msg.folder_path.as_str()],
+                        );
+                    }
+                }
+                conn.execute(
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed' WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
+                    [&action.id],
+                )
+                .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
+            } else if kind == "remove"
+                && action.intent.get("permanent").and_then(Value::as_bool) == Some(true)
+            {
+                recompute_folder_counts(conn, &action.account_id, &[src_folder.as_str()]);
+                conn.execute(
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', prior_row_json = NULL WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
+                    [&action.id],
+                )
+                .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
+            } else if kind == "undo" {
+                let restore = &action.intent["restore"];
+                let dest_path = restore
+                    .get("folderPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let restore_uid = restore.get("uid").and_then(Value::as_i64).unwrap_or(0);
+                let restore_uv = restore
+                    .get("uidValidity")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let final_uid = match new_uid {
+                    Some(u) if u > 0 => u,
+                    Some(_) => 0,
+                    None => restore_uid,
+                };
+                let final_uv = match new_uid_validity {
+                    Some(uv) if uv > 0 => uv,
+                    _ => restore_uv,
+                };
+                let is_draft = restore.get("isDraft").and_then(Value::as_i64).unwrap_or(0);
+                let prev_msg = load_message(conn, &action.message_id).ok().flatten();
+                conn.execute(
+                    "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
+                    params![dest_path, final_uid, final_uv, is_draft, action.message_id],
+                )
+                .map_err(|_| StateError::new("mail_db", "Could not restore moved message."))?;
+                if let Some(ref msg) = prev_msg {
+                    if let Some(ref labels) = gmail_labels {
+                        update_gmail_messages_labels(
+                            conn,
+                            &action.account_id,
+                            &msg.gmail_id,
+                            labels,
+                        );
+                    } else {
+                        sync_gmail_labels_on_move(conn, msg, &src_folder, &dest_path);
+                    }
+                }
+                if let Some(op_id) = action.intent.get("opId").and_then(Value::as_str) {
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO ops (id, payload_json) VALUES (?1, '{\"moves\":[]}')",
+                        [op_id],
+                    );
+                }
+                recompute_folder_counts(
+                    conn,
+                    &action.account_id,
+                    &[src_folder.as_str(), dest_path.as_str()],
+                );
+                let dest_well = folder_by_path(conn, &action.account_id, &dest_path)
+                    .map(|(_, w)| w)
+                    .unwrap_or_default();
+                if (dest_well.eq_ignore_ascii_case("inbox")
+                    || dest_path.eq_ignore_ascii_case("INBOX"))
+                    && final_uid > 0
+                    && table_exists(conn, "inbox_rules")
+                {
+                    let _ = conn.execute(
+                        "UPDATE inbox_rules SET since_uid = MAX(since_uid, ?1) WHERE account_id = ?2",
+                        params![final_uid, action.account_id],
+                    );
+                }
+                conn.execute(
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', undo_op_id = ?1 WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
+                    params![undo_op_id, action.id],
+                )
+                .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
+            } else {
+                let dest_path = action
+                    .intent
+                    .get("destPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let source_uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
+                let source_uv = source
+                    .get("uidValidity")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let final_uid = match new_uid {
+                    Some(u) if u > 0 => u,
+                    Some(_) => 0,
+                    None => source_uid,
+                };
+                let final_uv = match new_uid_validity {
+                    Some(uv) if uv > 0 => uv,
+                    _ => source_uv,
+                };
+                let is_draft =
+                    if action.intent.get("destWell").and_then(Value::as_str) == Some("drafts") {
+                        1
+                    } else {
+                        0
+                    };
+                let prev_msg = load_message(conn, &action.message_id).ok().flatten();
+                conn.execute(
+                    "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
+                    params![dest_path, final_uid, final_uv, is_draft, action.message_id],
+                )
+                .map_err(|_| StateError::new("mail_db", "Could not update moved message."))?;
+                if let Some(ref msg) = prev_msg {
+                    if let Some(ref labels) = gmail_labels {
+                        update_gmail_messages_labels(
+                            conn,
+                            &action.account_id,
+                            &msg.gmail_id,
+                            labels,
+                        );
+                    }
+                }
+                if let Some(msg) = load_message(conn, &action.message_id)? {
+                    let same_gmail = transport == "gmail_api" && src_folder == dest_path;
+                    if !same_gmail {
+                        undo_op_id = remember_move_op_with_dest(
+                            conn,
+                            &msg,
+                            source,
+                            &action.prior,
+                            &dest_path,
+                            final_uid,
+                            final_uv,
+                        );
+                    }
+                }
+                recompute_folder_counts(
+                    conn,
+                    &action.account_id,
+                    &[src_folder.as_str(), dest_path.as_str()],
+                );
+                let dest_well = folder_by_path(conn, &action.account_id, &dest_path)
+                    .map(|(_, w)| w)
+                    .unwrap_or_default();
+                if (dest_well.eq_ignore_ascii_case("inbox")
+                    || dest_path.eq_ignore_ascii_case("INBOX"))
+                    && final_uid > 0
+                    && table_exists(conn, "inbox_rules")
+                {
+                    let _ = conn.execute(
+                        "UPDATE inbox_rules SET since_uid = MAX(since_uid, ?1) WHERE account_id = ?2",
+                        params![final_uid, action.account_id],
+                    );
+                }
+                conn.execute(
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', undo_op_id = ?1 WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
+                    params![undo_op_id, action.id],
+                )
+                .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
+            }
+
+            let fresh_row = load_message(conn, &action.message_id).ok().flatten();
+            json!({
+                "id": action.message_id,
+                "actionId": action.id,
+                "generation": action.generation,
+                "status": "completed",
+                "kind": kind,
+                "readUndoable": read_undoable,
+                "opId": undo_op_id,
+                "projection": display_of(fresh_row.as_ref()),
+            })
+        }
+        MailActionSettlementKind::Failed { error } => {
+            write_prior(conn, action);
+            conn.execute(
+                "UPDATE mail_actions SET phase = 'closed', receipt = 'failed', error = ?1, prior_row_json = NULL WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
+                params![error, action.id],
+            )
+            .map_err(|_| StateError::new("mail_db", "Could not close failed mail action."))?;
+            let fresh_row = load_message(conn, &action.message_id).ok().flatten();
+            json!({
+                "id": action.message_id,
+                "actionId": action.id,
+                "generation": action.generation,
+                "status": "failed",
+                "kind": kind,
+                "error": error,
+                "projection": display_of(fresh_row.as_ref()),
+            })
+        }
+        MailActionSettlementKind::Unknown { error } => {
+            write_prior(conn, action);
+            conn.execute(
+                "UPDATE mail_actions SET phase = 'closed', receipt = 'unknown', error = ?1, prior_row_json = NULL WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
+                params![error, action.id],
+            )
+            .map_err(|_| StateError::new("mail_db", "Could not close uncertain mail action."))?;
+            let fresh_row = load_message(conn, &action.message_id).ok().flatten();
+            json!({
+                "id": action.message_id,
+                "actionId": action.id,
+                "generation": action.generation,
+                "status": "unknown",
+                "kind": kind,
+                "error": error,
+                "projection": display_of(fresh_row.as_ref()),
+            })
+        }
+    };
+    Ok(settled_outcome)
+}
+
+pub fn recover_interrupted_actions(profile_dir: &Path) -> Result<Vec<String>, StateError> {
+    let conn = open_rw_mail_db(profile_dir)?;
+    if !table_exists(&conn, "mail_actions") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt
+             FROM mail_actions
+             WHERE phase = 'publishing'
+             ORDER BY created_at ASC, generation ASC",
+        )
+        .map_err(|_| StateError::new("mail_db", "Could not query interrupted mail actions."))?;
+    let rows: Vec<(ActionRow, Value)> = stmt
+        .query_map([], |r| {
+            Ok((
+                ActionRow {
+                    id: r.get(0)?,
+                    batch_id: r.get(1)?,
+                    message_id: r.get(2)?,
+                    account_id: r.get(3)?,
+                    generation: r.get(4)?,
+                    intent: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
+                    prior: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
+                    prior_row: r
+                        .get::<_, Option<String>>(7)?
+                        .and_then(|s| serde_json::from_str(&s).ok()),
+                    phase: r.get(9)?,
+                    receipt: r.get(10)?,
+                    reconciled_at: None,
+                },
+                serde_json::from_str::<Value>(&r.get::<_, String>(8)?).unwrap_or(Value::Null),
+            ))
+        })
+        .map_err(|_| StateError::new("mail_db", "Could not query interrupted mail actions."))?
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+
+    let mut restored_remove_ids = Vec::new();
+    for (action, source) in rows {
+        let kind = action
+            .intent
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let outcome =
+            if has_newer_pending_in_family(&conn, &action.message_id, action.generation, &kind) {
+                MailActionSettlementKind::Superseded
+            } else {
+                if kind == "remove" && !restored_remove_ids.contains(&action.message_id) {
+                    restored_remove_ids.push(action.message_id.clone());
+                }
+                MailActionSettlementKind::Unknown {
+                    error: "Action was interrupted before server confirmation.".to_owned(),
+                }
+            };
+        let _ = settle_action_on_conn(&conn, &action, &source, outcome)?;
+    }
+    Ok(restored_remove_ids)
+}
+
 pub fn settle_claimed_action(
     profile_dir: &Path,
     action_id: &str,
@@ -2425,273 +2764,8 @@ pub fn settle_claimed_action(
     if !matches!(action.phase.as_str(), "accepted" | "publishing") {
         return Err(StateError::new("conflict", "Mail action already settled."));
     }
-    let kind = action
-        .intent
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let src_folder = source
-        .get("folderPath")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let transport = account_exists(&conn, &action.account_id)?.unwrap_or_default();
 
-    let settled_outcome = match outcome {
-        MailActionSettlementKind::Superseded => {
-            conn.execute(
-                "UPDATE mail_actions SET phase = 'closed', receipt = 'superseded' WHERE id = ?1",
-                [&action.id],
-            )
-            .map_err(|_| StateError::new("mail_db", "Could not supersede mail action."))?;
-            let fresh_row = load_message(&conn, &action.message_id).ok().flatten();
-            json!({
-                "id": action.message_id,
-                "actionId": action.id,
-                "generation": action.generation,
-                "status": "superseded",
-                "kind": kind,
-                "projection": display_of(fresh_row.as_ref()),
-            })
-        }
-        MailActionSettlementKind::Completed {
-            new_uid,
-            new_uid_validity,
-            gmail_labels,
-        } => {
-            let mut undo_op_id: Option<String> = None;
-            let mut read_undoable = Value::Null;
-            if kind == "read" || kind == "star" {
-                let msg_row = load_message(&conn, &action.message_id).ok().flatten();
-                if let (Some(labels), Some(msg)) = (gmail_labels.as_ref(), msg_row.as_ref()) {
-                    update_gmail_messages_labels(&conn, &action.account_id, &msg.gmail_id, labels);
-                }
-                if kind == "read" {
-                    read_undoable =
-                        Value::Bool(changes_unread_to_read(&action.prior, &action.intent));
-                    if let Some(ref msg) = msg_row {
-                        recompute_folder_counts(
-                            &conn,
-                            &action.account_id,
-                            &[msg.folder_path.as_str()],
-                        );
-                    }
-                }
-                conn.execute(
-                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed' WHERE id = ?1",
-                    [&action.id],
-                )
-                .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
-            } else if kind == "remove"
-                && action.intent.get("permanent").and_then(Value::as_bool) == Some(true)
-            {
-                recompute_folder_counts(&conn, &action.account_id, &[src_folder.as_str()]);
-                conn.execute(
-                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', prior_row_json = NULL WHERE id = ?1",
-                    [&action.id],
-                )
-                .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
-            } else if kind == "undo" {
-                let restore = &action.intent["restore"];
-                let dest_path = restore
-                    .get("folderPath")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let restore_uid = restore.get("uid").and_then(Value::as_i64).unwrap_or(0);
-                let restore_uv = restore
-                    .get("uidValidity")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let final_uid = match new_uid {
-                    Some(u) if u > 0 => u,
-                    Some(_) => 0,
-                    None => restore_uid,
-                };
-                let final_uv = match new_uid_validity {
-                    Some(uv) if uv > 0 => uv,
-                    _ => restore_uv,
-                };
-                let is_draft = restore.get("isDraft").and_then(Value::as_i64).unwrap_or(0);
-                let prev_msg = load_message(&conn, &action.message_id).ok().flatten();
-                conn.execute(
-                    "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
-                    params![dest_path, final_uid, final_uv, is_draft, action.message_id],
-                )
-                .map_err(|_| StateError::new("mail_db", "Could not restore moved message."))?;
-                if let Some(ref msg) = prev_msg {
-                    if let Some(ref labels) = gmail_labels {
-                        update_gmail_messages_labels(
-                            &conn,
-                            &action.account_id,
-                            &msg.gmail_id,
-                            labels,
-                        );
-                    } else {
-                        sync_gmail_labels_on_move(&conn, msg, &src_folder, &dest_path);
-                    }
-                }
-                if let Some(op_id) = action.intent.get("opId").and_then(Value::as_str) {
-                    let _ = conn.execute(
-                        "INSERT OR REPLACE INTO ops (id, payload_json) VALUES (?1, '{\"moves\":[]}')",
-                        [op_id],
-                    );
-                }
-                recompute_folder_counts(
-                    &conn,
-                    &action.account_id,
-                    &[src_folder.as_str(), dest_path.as_str()],
-                );
-                let dest_well = folder_by_path(&conn, &action.account_id, &dest_path)
-                    .map(|(_, w)| w)
-                    .unwrap_or_default();
-                if (dest_well.eq_ignore_ascii_case("inbox")
-                    || dest_path.eq_ignore_ascii_case("INBOX"))
-                    && final_uid > 0
-                    && table_exists(&conn, "inbox_rules")
-                {
-                    let _ = conn.execute(
-                        "UPDATE inbox_rules SET since_uid = MAX(since_uid, ?1) WHERE account_id = ?2",
-                        params![final_uid, action.account_id],
-                    );
-                }
-                conn.execute(
-                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', undo_op_id = ?1 WHERE id = ?2",
-                    params![undo_op_id, action.id],
-                )
-                .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
-            } else {
-                let dest_path = action
-                    .intent
-                    .get("destPath")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let source_uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
-                let source_uv = source
-                    .get("uidValidity")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let final_uid = match new_uid {
-                    Some(u) if u > 0 => u,
-                    Some(_) => 0,
-                    None => source_uid,
-                };
-                let final_uv = match new_uid_validity {
-                    Some(uv) if uv > 0 => uv,
-                    _ => source_uv,
-                };
-                let is_draft =
-                    if action.intent.get("destWell").and_then(Value::as_str) == Some("drafts") {
-                        1
-                    } else {
-                        0
-                    };
-                let prev_msg = load_message(&conn, &action.message_id).ok().flatten();
-                conn.execute(
-                    "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
-                    params![dest_path, final_uid, final_uv, is_draft, action.message_id],
-                )
-                .map_err(|_| StateError::new("mail_db", "Could not update moved message."))?;
-                if let Some(ref msg) = prev_msg {
-                    if let Some(ref labels) = gmail_labels {
-                        update_gmail_messages_labels(
-                            &conn,
-                            &action.account_id,
-                            &msg.gmail_id,
-                            labels,
-                        );
-                    }
-                }
-                if let Some(msg) = load_message(&conn, &action.message_id)? {
-                    let same_gmail = transport == "gmail_api" && src_folder == dest_path;
-                    if !same_gmail {
-                        undo_op_id = remember_move_op_with_dest(
-                            &conn,
-                            &msg,
-                            &source,
-                            &action.prior,
-                            &dest_path,
-                            final_uid,
-                            final_uv,
-                        );
-                    }
-                }
-                recompute_folder_counts(
-                    &conn,
-                    &action.account_id,
-                    &[src_folder.as_str(), dest_path.as_str()],
-                );
-                let dest_well = folder_by_path(&conn, &action.account_id, &dest_path)
-                    .map(|(_, w)| w)
-                    .unwrap_or_default();
-                if (dest_well.eq_ignore_ascii_case("inbox")
-                    || dest_path.eq_ignore_ascii_case("INBOX"))
-                    && final_uid > 0
-                    && table_exists(&conn, "inbox_rules")
-                {
-                    let _ = conn.execute(
-                        "UPDATE inbox_rules SET since_uid = MAX(since_uid, ?1) WHERE account_id = ?2",
-                        params![final_uid, action.account_id],
-                    );
-                }
-                conn.execute(
-                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', undo_op_id = ?1 WHERE id = ?2",
-                    params![undo_op_id, action.id],
-                )
-                .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
-            }
-
-            let fresh_row = load_message(&conn, &action.message_id).ok().flatten();
-            json!({
-                "id": action.message_id,
-                "actionId": action.id,
-                "generation": action.generation,
-                "status": "completed",
-                "kind": kind,
-                "readUndoable": read_undoable,
-                "opId": undo_op_id,
-                "projection": display_of(fresh_row.as_ref()),
-            })
-        }
-        MailActionSettlementKind::Failed { error } => {
-            write_prior(&conn, &action);
-            conn.execute(
-                "UPDATE mail_actions SET phase = 'closed', receipt = 'failed', error = ?1, prior_row_json = NULL WHERE id = ?2",
-                params![error, action.id],
-            )
-            .map_err(|_| StateError::new("mail_db", "Could not close failed mail action."))?;
-            let fresh_row = load_message(&conn, &action.message_id).ok().flatten();
-            json!({
-                "id": action.message_id,
-                "actionId": action.id,
-                "generation": action.generation,
-                "status": "failed",
-                "kind": kind,
-                "error": error,
-                "projection": display_of(fresh_row.as_ref()),
-            })
-        }
-        MailActionSettlementKind::Unknown { error } => {
-            write_prior(&conn, &action);
-            conn.execute(
-                "UPDATE mail_actions SET phase = 'closed', receipt = 'unknown', error = ?1, prior_row_json = NULL WHERE id = ?2",
-                params![error, action.id],
-            )
-            .map_err(|_| StateError::new("mail_db", "Could not close uncertain mail action."))?;
-            let fresh_row = load_message(&conn, &action.message_id).ok().flatten();
-            json!({
-                "id": action.message_id,
-                "actionId": action.id,
-                "generation": action.generation,
-                "status": "unknown",
-                "kind": kind,
-                "error": error,
-                "projection": display_of(fresh_row.as_ref()),
-            })
-        }
-    };
+    let settled_outcome = settle_action_on_conn(&conn, &action, &source, outcome)?;
 
     let op_ids: Vec<String> = settled_outcome
         .get("opId")

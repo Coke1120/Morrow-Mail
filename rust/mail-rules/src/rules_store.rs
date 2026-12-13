@@ -259,15 +259,29 @@ fn is_gmail_reserved(id: &str) -> bool {
     )
 }
 
-fn clean_rule_id(raw: &str) -> String {
+fn clean_folder_id(raw: &str) -> String {
     let id = raw.trim();
-    if id.is_empty()
-        || id.len() > 1024
-        || id.chars().any(|c| matches!(c, '\0'..='\u{1f}' | '\u{7f}'))
-    {
+    if id.is_empty() || id.len() > 1024 || id.chars().any(char::is_control) {
         String::new()
     } else {
         id.to_owned()
+    }
+}
+
+/// Validates a rule ID as a single URL-safe path segment (rejects separators,
+/// traversal segments, query/fragment/percent escapes, whitespace, and control chars).
+pub(crate) fn clean_rule_id(raw: &str) -> String {
+    if raw.is_empty()
+        || raw.len() > 1024
+        || raw == "."
+        || raw.contains("..")
+        || raw.chars().any(|c| {
+            matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control()
+        })
+    {
+        String::new()
+    } else {
+        raw.to_owned()
     }
 }
 
@@ -294,7 +308,7 @@ fn clean_move_id(raw: &str, backend: &str) -> Result<String, ApiError> {
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    let id = clean_rule_id(trimmed);
+    let id = clean_folder_id(trimmed);
     if id.is_empty() {
         return Err(ApiError::new("invalid", "Choose a folder on this mailbox."));
     }
@@ -1446,9 +1460,9 @@ pub fn from_graph_rule(rule: &Value, archive_folder_id: &str) -> Option<Value> {
             .to_owned()
     };
 
-    let move_id = clean_rule_id(actions["moveToFolder"].as_str().unwrap_or(""));
+    let move_id = clean_folder_id(actions["moveToFolder"].as_str().unwrap_or(""));
     let trash = actions["delete"].as_bool() == Some(true);
-    let archive_id = clean_rule_id(archive_folder_id);
+    let archive_id = clean_folder_id(archive_folder_id);
     let archive = !trash && !archive_id.is_empty() && move_id == archive_id;
     let seq = rule["sequence"].as_i64().unwrap_or(0);
 
@@ -1505,7 +1519,7 @@ pub fn graph_body(
     if let Some(att) = rule.has_attachment {
         conditions.insert("hasAttachments".into(), Value::Bool(att));
     }
-    let archive_id = clean_rule_id(archive_folder_id);
+    let archive_id = clean_folder_id(archive_folder_id);
     if rule.archive && archive_id.is_empty() {
         return Err(ApiError::new(
             "invalid",
@@ -1572,8 +1586,17 @@ pub fn save_gmail_rule(
 ) -> Result<Value, ApiError> {
     let overrides = TestLoopbackEndpoints::from_env();
     let base = format!("{}/settings/filters", gmail_root(&overrides));
-    if !rule.id.is_empty() {
-        let get_url = format!("{base}/{}", rule.id);
+    let existing_id = if rule.id.is_empty() {
+        String::new()
+    } else {
+        let valid = clean_rule_id(&rule.id);
+        if valid.is_empty() {
+            return Err(ApiError::new("invalid", "That rule id is not valid."));
+        }
+        valid
+    };
+    if !existing_id.is_empty() {
+        let get_url = format!("{base}/{existing_id}");
         let cur_json = api_json(host, account, "rules", &get_url, "GET", None, check_current)
             .map_err(|e| {
                 if e.status == 404 {
@@ -1604,8 +1627,8 @@ pub fn save_gmail_rule(
     )?;
     let created = from_gmail_filter(&created_json)
         .ok_or_else(|| ApiError::new("provider", "Gmail did not return the new filter."))?;
-    if !rule.id.is_empty() && created["id"].as_str() != Some(rule.id.as_str()) {
-        let del_url = format!("{base}/{}", rule.id);
+    if !existing_id.is_empty() && created["id"].as_str() != Some(existing_id.as_str()) {
+        let del_url = format!("{base}/{existing_id}");
         if let Err(err) = api_json(
             host,
             account,
@@ -1632,6 +1655,10 @@ pub fn delete_gmail_rule(
     rule_id: &str,
     check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError>,
 ) -> Result<(), ApiError> {
+    let rule_id = clean_rule_id(rule_id);
+    if rule_id.is_empty() {
+        return Err(ApiError::new("invalid", "That rule id is not valid."));
+    }
     let overrides = TestLoopbackEndpoints::from_env();
     let url = format!("{}/settings/filters/{rule_id}", gmail_root(&overrides));
     match api_json(host, account, "rules", &url, "DELETE", None, check_current) {
@@ -1719,8 +1746,17 @@ pub fn save_graph_rule(
 ) -> Result<Value, ApiError> {
     let overrides = TestLoopbackEndpoints::from_env();
     let base = format!("{}/mailFolders/inbox/messageRules", graph_root(&overrides));
-    let sequence = if !rule.id.is_empty() {
-        let get_url = format!("{base}/{}", rule.id);
+    let existing_id = if rule.id.is_empty() {
+        String::new()
+    } else {
+        let valid = clean_rule_id(&rule.id);
+        if valid.is_empty() {
+            return Err(ApiError::new("invalid", "That rule id is not valid."));
+        }
+        valid
+    };
+    let sequence = if !existing_id.is_empty() {
+        let get_url = format!("{base}/{existing_id}");
         let cur_json = api_json(host, account, "rules", &get_url, "GET", None, check_current)
             .map_err(|e| {
                 if e.status == 404 {
@@ -1757,8 +1793,8 @@ pub fn save_graph_rule(
         archive_folder_id,
         check_current,
     )?;
-    if !rule.id.is_empty() && created["id"].as_str() != Some(rule.id.as_str()) {
-        let del_url = format!("{base}/{}", rule.id);
+    if !existing_id.is_empty() && created["id"].as_str() != Some(existing_id.as_str()) {
+        let del_url = format!("{base}/{existing_id}");
         if let Err(err) = api_json(
             host,
             account,
@@ -1785,6 +1821,10 @@ pub fn delete_graph_rule(
     rule_id: &str,
     check_current: impl Fn(&dyn SpokeHost) -> Result<(), ApiError>,
 ) -> Result<(), ApiError> {
+    let rule_id = clean_rule_id(rule_id);
+    if rule_id.is_empty() {
+        return Err(ApiError::new("invalid", "That rule id is not valid."));
+    }
     let overrides = TestLoopbackEndpoints::from_env();
     let url = format!(
         "{}/mailFolders/inbox/messageRules/{rule_id}",

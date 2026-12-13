@@ -183,7 +183,7 @@ async function invokeBatch(config, operation, args, signal, invoke) {
         const errorCode = result.error.code;
         if (!ITEM_ERRORS.has(errorCode)) stopped = errorCode;
         // Neither response proves the action was rejected before the durable claim.
-        const uncertain = errorCode === "INTERNAL" || errorCode === "UNAUTHENTICATED";
+        const uncertain = errorCode === "INTERNAL" || errorCode === "UNAUTHENTICATED" || errorCode === "WRITE_OUTCOME_UNCONFIRMED";
         results.push({ ...item, state: uncertain ? "unknown" : "failed", errorCode, providerConfirmed: false });
         continue;
       }

@@ -4,9 +4,19 @@
   const focusable = "button:not(:disabled), select:not(:disabled), input:not(:disabled), summary, [tabindex='0']";
   const available = element => element && !element.closest("[hidden]") && element.getClientRects().length > 0;
   let inbox, readerObserver, outsidePointerBound = false;
+  let readerPanels = [];
   const managedPanels = new Set();
 
+  function pruneManagedPanels() {
+    for (const entry of managedPanels) {
+      if (entry.trigger.isConnected) continue;
+      entry.close(false);
+      managedPanels.delete(entry);
+    }
+  }
+
   function closePopovers(except = null) {
+    pruneManagedPanels();
     if (!HTMLElement.prototype.hidePopover) return;
     for (const node of document.querySelectorAll(".compact-menu:popover-open")) {
       if (node !== except) node.hidePopover();
@@ -20,6 +30,11 @@
       const target = event.target;
       const path = typeof event.composedPath === "function" ? event.composedPath() : [];
       for (const entry of managedPanels) {
+        if (!entry.trigger.isConnected) {
+          entry.close(false);
+          managedPanels.delete(entry);
+          continue;
+        }
         if (!entry.opened()) continue;
         const inPopup = entry.popup.contains(target) || path.includes(entry.popup);
         const inTrigger = entry.trigger.contains(target) || path.includes(entry.trigger);
@@ -103,6 +118,12 @@
       if (restore && available(trigger)) trigger.focus({ preventScroll: true });
     }
     const entry = { trigger, popup, opened, close, position };
+    for (const existing of managedPanels) {
+      if (existing.popup.id === id) {
+        existing.close(false);
+        managedPanels.delete(existing);
+      }
+    }
     managedPanels.add(entry);
     bindOutsidePointer();
     popup.addEventListener("toggle", () => {
@@ -160,6 +181,7 @@
 
   function mountInbox() {
     if (inbox || !HTMLElement.prototype.showPopover) return;
+    pruneManagedPanels();
     const get = id => document.getElementById(id);
     const quick = get("list-filter");
     const row = quick?.parentElement;
@@ -258,13 +280,21 @@
     readerObserver?.disconnect();
     const bar = pane.querySelector(":scope > .reader-actions");
     if (!bar || bar.classList.contains("compact-reader")) return;
+    for (const previous of readerPanels) {
+      previous.close(false);
+      managedPanels.delete(previous);
+    }
+    readerPanels = [];
+    pruneManagedPanels();
     const find = action => bar.querySelector('[data-action="' + action + '"]');
     const historyNav = bar.querySelector(".reader-history-nav");
+    const resumeDraft = find("resume-draft");
     const reply = find("reply"), replyAll = find("reply-all"), forward = find("forward");
     const archive = find("archive"), move = find("move"), trash = find("trash"), close = find("close-reader");
     const summary = bar.querySelector(".reader-summary-actions");
     const view = panel("compact-reader-view", "View", true);
     const more = panel("compact-reader-more", "More", true);
+    readerPanels = [view, more];
     if (summary) {
       more.popup.append(...[...summary.children].filter(node => ["summary", "retry-body"].includes(node.dataset.action)));
       view.popup.append(summary);
@@ -272,7 +302,7 @@
     for (const node of [find("timeline"), find("open-in-new-window"), find("reader-conversation-files")]) {
       if (node) view.popup.append(node);
     }
-    for (const node of [historyNav, reply, replyAll, forward, archive, move, trash, close]) node?.remove();
+    for (const node of [historyNav, resumeDraft, reply, replyAll, forward, archive, move, trash, close]) node?.remove();
     const actions = [...bar.children];
     more.popup.append(...actions);
     if (trash) {
@@ -289,6 +319,10 @@
     overflow.className = "compact-reader-secondary";
     more.popup.prepend(overflow);
     if (historyNav) bar.append(historyNav);
+    if (resumeDraft) {
+      resumeDraft.classList.add("compact-trigger");
+      bar.append(resumeDraft);
+    }
     if (reply) bar.append(reply);
     if (replyAll) bar.append(replyAll);
     bar.append(secondary, space, view.trigger, view.popup, more.trigger, more.popup);
@@ -320,6 +354,14 @@
     observer.observe(bar);
   }
 
+  function panelStats() {
+    let detached = 0;
+    for (const entry of managedPanels) {
+      if (!entry.trigger.isConnected) detached += 1;
+    }
+    return { total: managedPanels.size, detached };
+  }
+
   const hasOpenPanel = () => !!HTMLElement.prototype.showPopover && !!document.querySelector(".compact-menu:popover-open");
-  window.morrowCompactMail = { mountInbox, paintInbox, openSearch, searchFinished, focusTarget, mountReader, hasOpenPanel, closePanels: closePopovers };
+  window.morrowCompactMail = { mountInbox, paintInbox, openSearch, searchFinished, focusTarget, mountReader, hasOpenPanel, closePanels: closePopovers, panelStats };
 })();

@@ -509,6 +509,16 @@ async function runW23Checks() {
       viewOrig.click();
       await new Promise((r) => setImmediate(r));
       assert.ok(calls.some((c) => c.channel === 'mail:openEmail' && c.payload.emailId === 'm-orig' && c.payload.cacheOnly === true));
+
+      // Switching/starring 20 emails keeps managedPanels bounded with zero detached nodes.
+      mainFixture.run(`
+        for (let i = 0; i < 20; i += 1) {
+          state.email = { id: 'm-' + i, accountId: 'a1', folderId: 'Sent', to: ['you@example.test'], subject: 'Subj ' + i, isStarred: i % 2 === 0, textBody: 'Body ' + i };
+          renderReader(false);
+        }
+      `);
+      const panelStats = mainFixture.run('morrowCompactMail.panelStats()');
+      assert.ok(panelStats.total <= 4 && panelStats.detached === 0, `Expected bounded panels, got ${JSON.stringify(panelStats)}`);
     } finally {
       mainFixture.dom.window.close();
     }

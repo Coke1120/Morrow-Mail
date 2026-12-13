@@ -8,7 +8,7 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -48,6 +48,8 @@ struct TestLoopbackEndpoints {
     dest_imap_port: Option<u16>,
     graph_port: Option<u16>,
     api_port: Option<u16>,
+    token_port: Option<u16>,
+    now_ms: Option<i64>,
     folder_grace_ms: Option<i64>,
 }
 
@@ -471,11 +473,20 @@ fn load_message(conn: &Connection, message_id: &str) -> Result<Option<MessageRow
     .map_err(|_| OpError::new("mail_db", "Message query failed."))
 }
 
+const GOOGLE_EXPIRY_MARGIN_MS: i64 = 60_000;
+const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderSecret {
     #[serde(default)]
     access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    expires_at_ms: Option<i64>,
     #[serde(default)]
     granted_scopes: Option<String>,
     #[serde(default)]
@@ -486,19 +497,38 @@ struct ProviderSecret {
     password: Option<String>,
 }
 
-fn provider_of(account: &AccountRow) -> &'static str {
-    match (account.profile.as_str(), account.auth_kind.as_str()) {
-        ("gmail", "oauth2") => "google",
-        ("outlook" | "microsoft", "oauth2") => "microsoft",
-        _ => "",
+impl ProviderSecret {
+    fn effective_expiry_ms(&self) -> i64 {
+        self.expires_at_ms
+            .filter(|&v| v > 0)
+            .or(self.expires_at)
+            .unwrap_or(0)
+    }
+
+    fn needs_refresh(&self, current_ms: i64) -> bool {
+        let exp = self.effective_expiry_ms();
+        exp > 0 && current_ms.saturating_add(GOOGLE_EXPIRY_MARGIN_MS) >= exp
     }
 }
 
-fn read_provider_secret(
+pub trait FolderSecretProvider: Send + Sync {
+    fn resolve_google_secret_json(
+        &self,
+        account_id: &str,
+        force_refresh: bool,
+        failed_token: Option<&str>,
+    ) -> Result<String, OpError>;
+}
+
+fn effective_now_ms(overrides: &TestLoopbackEndpoints) -> i64 {
+    overrides.now_ms.unwrap_or_else(now_ms)
+}
+
+fn find_google_secret_entry(
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
     account_id: &str,
     provider: &str,
-) -> Result<ProviderSecret, OpError> {
+) -> Option<(String, String, ProviderSecret)> {
     let keys: Vec<String> = if provider == "microsoft" {
         // Microsoft Graph requires an organize/bundle Graph-audience token; never fall back to the
         // primary IMAP/SMTP secret at `account_id`.
@@ -516,14 +546,314 @@ fn read_provider_secret(
     for key in keys {
         if let Ok(Some(raw)) = read_secret(&key) {
             if let Ok(parsed) = serde_json::from_str::<ProviderSecret>(&raw) {
-                if parsed
+                let has_tok = parsed
                     .access_token
                     .as_deref()
-                    .is_some_and(|t| !t.is_empty())
-                {
-                    return Ok(parsed);
+                    .is_some_and(|t| !t.is_empty());
+                let has_rt = parsed
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|t| !t.is_empty());
+                if has_tok || (provider == "google" && has_rt) {
+                    return Some((key, raw, parsed));
                 }
             }
+        }
+    }
+    None
+}
+
+pub fn read_google_secret_json(
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    account_id: &str,
+) -> Result<(String, String), OpError> {
+    if let Some((key, raw, parsed)) = find_google_secret_entry(read_secret, account_id, "google") {
+        if parsed
+            .access_token
+            .as_deref()
+            .is_some_and(|t| !t.is_empty())
+        {
+            return Ok((key, raw));
+        }
+    }
+    Err(OpError::new(
+        "oauth_missing",
+        "Reconnect this account to authorize provider folder and label operations.",
+    ))
+}
+
+fn parse_google_oauth_client_json(raw: &str) -> Option<(String, String)> {
+    let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}').trim()).ok()?;
+    let installed = val.get("installed").or(Some(&val))?;
+    let client_id = installed
+        .get("client_id")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    let client_secret = installed
+        .get("client_secret")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if client_id.is_empty() || client_secret.is_empty() {
+        return None;
+    }
+    Some((client_id, client_secret))
+}
+
+fn read_configured_google_oauth_client(profile_dir: &Path) -> Option<(String, String)> {
+    if let Ok(path) = std::env::var("MORROW_GOOGLE_OAUTH_FILE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            if let Ok(meta) = fs::symlink_metadata(trimmed) {
+                if is_safe_regular_file(&meta) && meta.len() <= 65_536 {
+                    if let Ok(raw) = fs::read_to_string(trimmed) {
+                        if let Some(parsed) = parse_google_oauth_client_json(&raw) {
+                            return Some(parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("MORROW_GOOGLE_OAUTH_JSON")
+        .or_else(|_| std::env::var("GOOGLE_DESKTOP_OAUTH_JSON"))
+    {
+        if let Some(parsed) = parse_google_oauth_client_json(&raw) {
+            return Some(parsed);
+        }
+    }
+    let path = profile_dir.join("google-oauth.json");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !is_safe_regular_file(&meta) || meta.len() > 65_536 {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    parse_google_oauth_client_json(&raw)
+}
+
+pub fn refresh_google_secret_with_client(
+    profile_dir: &Path,
+    client_override: Option<(String, String)>,
+    raw_secret_json: &str,
+) -> Result<String, OpError> {
+    let parsed: ProviderSecret = serde_json::from_str(raw_secret_json).map_err(|_| {
+        OpError::new(
+            "oauth_missing",
+            "Reconnect this account to authorize provider folder and label operations.",
+        )
+    })?;
+    let (next_raw, _) =
+        refresh_google_secret_raw_with_client(profile_dir, client_override, raw_secret_json, &parsed)?;
+    Ok(next_raw)
+}
+
+fn refresh_google_secret_raw(
+    profile_dir: &Path,
+    raw_secret_json: &str,
+    parsed: &ProviderSecret,
+) -> Result<(String, ProviderSecret), OpError> {
+    refresh_google_secret_raw_with_client(profile_dir, None, raw_secret_json, parsed)
+}
+
+fn refresh_google_secret_raw_with_client(
+    profile_dir: &Path,
+    client_override: Option<(String, String)>,
+    raw_secret_json: &str,
+    parsed: &ProviderSecret,
+) -> Result<(String, ProviderSecret), OpError> {
+    let refresh_tok = parsed
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            OpError::new(
+                "needs_auth",
+                "Sign in again to reconnect this mailbox.",
+            )
+        })?;
+    let (client_id, client_secret) = client_override
+        .or_else(|| read_configured_google_oauth_client(profile_dir))
+        .ok_or_else(|| {
+            OpError::new(
+                "oauth_missing",
+                "Google Desktop OAuth configuration is unavailable.",
+            )
+        })?;
+    if let Some(ref grant_cid) = parsed.google_client_id {
+        if grant_cid != &client_id {
+            return Err(OpError::new(
+                "oauth_missing",
+                "Google Desktop OAuth client changed. Sign in again.",
+            ));
+        }
+    }
+    let overrides = active_loopback_overrides();
+    let now = effective_now_ms(&overrides);
+    let token_url = overrides
+        .token_port
+        .map(|port| format!("http://127.0.0.1:{port}/token"))
+        .unwrap_or_else(|| GOOGLE_TOKEN_ENDPOINT.to_string());
+    let form = [
+        ("grant_type", "refresh_token".to_string()),
+        ("refresh_token", refresh_tok.to_string()),
+        ("client_id", client_id),
+        ("client_secret", client_secret),
+    ];
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| OpError::new("PROVIDER_ERROR", "HTTP runtime setup failed."))?;
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .no_proxy()
+        .build()
+        .map_err(|_| OpError::new("PROVIDER_ERROR", "HTTP client setup failed."))?;
+    let (st, bytes) = rt.block_on(async {
+        let mut resp = client
+            .post(&token_url)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|_| OpError::new("PROVIDER_ERROR", "OAuth token refresh failed."))?;
+        let st = resp.status().as_u16();
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_PROVIDER_RESPONSE_BYTES as u64)
+        {
+            return Err(OpError::new(
+                "PROVIDER_ERROR",
+                "OAuth token refresh response exceeded size limit.",
+            ));
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|_| OpError::new("PROVIDER_ERROR", "OAuth token refresh failed."))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_PROVIDER_RESPONSE_BYTES {
+                return Err(OpError::new(
+                    "PROVIDER_ERROR",
+                    "OAuth token refresh response exceeded size limit.",
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok::<(u16, Vec<u8>), OpError>((st, buf))
+    })?;
+    if !(200..300).contains(&st) {
+        return Err(OpError::new(
+            if matches!(st, 400 | 401 | 403) {
+                "needs_auth"
+            } else {
+                "PROVIDER_ERROR"
+            },
+            "Sign in again to reconnect this mailbox.",
+        ));
+    }
+    let resp_val: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| OpError::new("PROVIDER_ERROR", "Invalid OAuth token refresh response."))?;
+    let new_access = resp_val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| OpError::new("PROVIDER_ERROR", "OAuth token refresh returned no token."))?
+        .to_string();
+    let expires_in_secs = resp_val
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .unwrap_or(3600)
+        .max(0);
+    let new_exp_ms = now.saturating_add(expires_in_secs.saturating_mul(1000));
+
+    let mut next_val: Value = serde_json::from_str(raw_secret_json).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = next_val.as_object_mut() {
+        obj.insert("accessToken".to_owned(), json!(new_access));
+        obj.insert("expiresAt".to_owned(), json!(new_exp_ms));
+        obj.insert("expiresAtMs".to_owned(), json!(new_exp_ms));
+        if let Some(rt) = resp_val
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("refreshToken".to_owned(), json!(rt));
+        }
+        if let Some(sc) = resp_val
+            .get("scope")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("grantedScopes".to_owned(), json!(sc));
+        }
+    }
+    let next_raw = next_val.to_string();
+    let next_parsed: ProviderSecret = serde_json::from_value(next_val)
+        .map_err(|_| OpError::new("PROVIDER_ERROR", "Could not update OAuth secret."))?;
+    Ok((next_raw, next_parsed))
+}
+
+fn resolve_google_secret_standalone(
+    profile_dir: &Path,
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    account_id: &str,
+    force_refresh: bool,
+    failed_token: Option<&str>,
+) -> Result<ProviderSecret, OpError> {
+    let Some((_key, raw, parsed)) = find_google_secret_entry(read_secret, account_id, "google")
+    else {
+        return Err(OpError::new(
+            "oauth_missing",
+            "Reconnect this account to authorize provider folder and label operations.",
+        ));
+    };
+    let overrides = active_loopback_overrides();
+    let now = effective_now_ms(&overrides);
+    let current_tok = parsed.access_token.as_deref().unwrap_or("");
+    let changed_since_fail = failed_token
+        .is_some_and(|ft| !current_tok.is_empty() && current_tok != ft);
+    if !changed_since_fail
+        && (current_tok.is_empty() || force_refresh || parsed.needs_refresh(now))
+        && parsed
+            .refresh_token
+            .as_deref()
+            .is_some_and(|rt| !rt.trim().is_empty())
+    {
+        let (_next_raw, next_parsed) = refresh_google_secret_raw(profile_dir, &raw, &parsed)?;
+        return Ok(next_parsed);
+    }
+    if current_tok.is_empty() {
+        return Err(OpError::new(
+            "oauth_missing",
+            "Reconnect this account to authorize provider folder and label operations.",
+        ));
+    }
+    Ok(parsed)
+}
+
+fn provider_of(account: &AccountRow) -> &'static str {
+    match (account.profile.as_str(), account.auth_kind.as_str()) {
+        ("gmail", "oauth2") => "google",
+        ("outlook" | "microsoft", "oauth2") => "microsoft",
+        _ => "",
+    }
+}
+
+fn read_provider_secret(
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    account_id: &str,
+    provider: &str,
+) -> Result<ProviderSecret, OpError> {
+    if let Some((_k, _raw, parsed)) = find_google_secret_entry(read_secret, account_id, provider) {
+        if parsed
+            .access_token
+            .as_deref()
+            .is_some_and(|t| !t.is_empty())
+        {
+            return Ok(parsed);
         }
     }
     Err(OpError::new(
@@ -1596,7 +1926,7 @@ pub fn handle_move_folder(
         .get("accountId")
         .and_then(Value::as_str)
         .ok_or_else(|| OpError::new("not-found", "That account is not connected."))?;
-    let conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+    let mut conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
     let account = load_account(&conn, account_id)?
         .ok_or_else(|| OpError::new("not-found", "That account is not connected."))?;
     let delimiter = if account.delimiter.is_empty() {
@@ -1652,30 +1982,37 @@ pub fn handle_move_folder(
         })
         .unwrap_or_default();
 
-    let mut moved = Vec::new();
-    for step in &plan.renames {
-        if !server_paths.is_empty() && !server_paths.contains(&step.to) {
-            continue;
-        }
-        let dest_exists: i64 = conn
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| OpError::new("mail_db", "Folder cache transaction failed."))?;
+    let active_steps: Vec<&MoveStep> = plan
+        .renames
+        .iter()
+        .filter(|step| server_paths.is_empty() || server_paths.contains(&step.to))
+        .collect();
+    for step in &active_steps {
+        let dest_exists: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM folders WHERE account_id = ?1 AND path = ?2",
                 params![account.id, step.to],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|_| OpError::new("mail_db", "Folder cache conflict check failed."))?;
         if dest_exists > 0 {
             return Err(OpError::new(
                 "partial",
                 "The server renamed the folder, but the local cache already had the new path, so cached mail was left in place.",
             ));
         }
-        conn.execute(
+    }
+    let mut moved = Vec::with_capacity(active_steps.len());
+    for step in active_steps {
+        tx.execute(
             "UPDATE folders SET path = ?1, name = ?2 WHERE account_id = ?3 AND path = ?4",
             params![step.to, step.name, account.id, step.from],
         )
         .map_err(|_| OpError::new("mail_db", "Folder cache rewrite failed."))?;
-        conn.execute(
+        tx.execute(
             "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND folder_path = ?3",
             params![step.to, account.id, step.from],
         )
@@ -1688,6 +2025,8 @@ pub fn handle_move_folder(
             "The server did not show the folder at its new path, so cached mail was left in place.",
         ));
     }
+    tx.commit()
+        .map_err(|_| OpError::new("mail_db", "Folder cache commit failed."))?;
     emit("mail:accountsUpdated", json!({ "source": "server" }));
     emit(
         "mail:emailsUpdated",
@@ -2580,12 +2919,56 @@ fn cleanup_deleted_gmail_label_sqlite(
     }
 }
 
-fn commit_pending_folder_delete(
+fn persist_failed_folder_delete(
+    journal: &Connection,
+    op_id: &str,
+    op: &mut Value,
+    from_background: bool,
+    deletion_rejected: bool,
+) -> OpError {
+    let ts_done = now_ms();
+    let (next_phase, reason) = FolderPhase::Running
+        .on_failure(deletion_rejected)
+        .unwrap_or((FolderPhase::Uncertain, "unconfirmed"));
+    let (phase_str, can_undo, err_code, err_msg) = match next_phase {
+        FolderPhase::Paused => (
+            "paused",
+            true,
+            "provider_rejected",
+            "Gmail rejected deleting that label. Cancel the pending deletion before trying again.",
+        ),
+        _ => (
+            "uncertain",
+            false,
+            "folder_uncertain",
+            "The provider deletion outcome could not be confirmed and will not replay automatically.",
+        ),
+    };
+    op["phase"] = json!(phase_str);
+    op["reason"] = json!(reason);
+    op["updatedAt"] = json!(ts_done);
+    op["remainingMs"] = json!(0);
+    op["canUndo"] = json!(can_undo);
+    if from_background {
+        op["needsChangedEmit"] = json!(true);
+    }
+    let enc = op.to_string();
+    let dig = sha256_hex(enc.as_bytes());
+    let _ = journal.execute(
+        "UPDATE folder_operations SET phase = ?1, updated_at = ?2, body = ?3, sha = ?4 WHERE id = ?5",
+        params![phase_str, ts_done, enc, dig, op_id],
+    );
+    OpError::new(err_code, err_msg)
+}
+
+type SecretResolverFn<'a> = dyn Fn(bool, Option<&str>) -> Result<ProviderSecret, OpError> + 'a;
+
+fn commit_pending_folder_delete_with(
     profile_dir: &Path,
     account_id: &str,
     expected_epoch: i64,
     op_id: &str,
-    secret: &ProviderSecret,
+    resolve_secret: &SecretResolverFn<'_>,
     from_background: bool,
 ) -> Result<Option<Value>, OpError> {
     let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
@@ -2659,13 +3042,52 @@ fn commit_pending_folder_delete(
         .unwrap_or(&target_provider_id)
         .to_string();
 
-    let base = resolve_provider_base("google", secret)?;
-    let res = http_json(
+    let mut active_secret = match resolve_secret(false, None) {
+        Ok(sec) => sec,
+        Err(err) => {
+            let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
+            let _ = persist_failed_folder_delete(&journal, op_id, &mut op, from_background, true);
+            return Err(err);
+        }
+    };
+    let mut base = match resolve_provider_base("google", &active_secret) {
+        Ok(b) => b,
+        Err(err) => {
+            let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
+            let _ = persist_failed_folder_delete(&journal, op_id, &mut op, from_background, true);
+            return Err(err);
+        }
+    };
+    let mut token = active_secret.access_token.as_deref().unwrap_or("").to_owned();
+    let mut res = http_json(
         "DELETE",
         &format!("{base}/labels/{target_provider_id}"),
-        secret.access_token.as_deref().unwrap_or(""),
+        &token,
         None,
     );
+    if res.status == Some(401) {
+        if let Ok(refreshed_secret) = resolve_secret(true, Some(&token)) {
+            let refreshed_tok = refreshed_secret
+                .access_token
+                .as_deref()
+                .unwrap_or("")
+                .to_owned();
+            if !refreshed_tok.is_empty() && refreshed_tok != token {
+                if let Ok(next_base) = resolve_provider_base("google", &refreshed_secret) {
+                    active_secret = refreshed_secret;
+                    base = next_base;
+                    token = refreshed_tok;
+                    res = http_json(
+                        "DELETE",
+                        &format!("{base}/labels/{target_provider_id}"),
+                        &token,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+    let _ = (&active_secret, &base);
 
     let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
     let ts_done = now_ms();
@@ -2694,23 +3116,15 @@ fn commit_pending_folder_delete(
         }
         Ok(Some(op))
     } else {
-        op["phase"] = json!("uncertain");
-        op["reason"] = json!("unconfirmed");
-        op["updatedAt"] = json!(ts_done);
-        op["remainingMs"] = json!(0);
-        op["canUndo"] = json!(false);
-        if from_background {
-            op["needsChangedEmit"] = json!(true);
-        }
-        let enc_unc = op.to_string();
-        let dig_unc = sha256_hex(enc_unc.as_bytes());
-        let _ = journal.execute(
-            "UPDATE folder_operations SET phase = 'uncertain', updated_at = ?1, body = ?2, sha = ?3 WHERE id = ?4",
-            params![ts_done, enc_unc, dig_unc, op_id],
-        );
-        Err(OpError::new(
-            "folder_uncertain",
-            "The provider deletion outcome could not be confirmed and will not replay automatically.",
+        // Deterministic 4xx (excluding 408 timeout) confirms the label was not removed by an ambiguous write.
+        let deletion_rejected =
+            !res.issued || res.status.is_some_and(|s| (400..500).contains(&s) && s != 408);
+        Err(persist_failed_folder_delete(
+            &journal,
+            op_id,
+            &mut op,
+            from_background,
+            deletion_rejected,
         ))
     }
 }
@@ -2720,6 +3134,7 @@ fn process_due_folder_deletions(
     account_id: &str,
     expected_epoch: i64,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    bg_provider: Option<&Arc<dyn FolderSecretProvider>>,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<(), OpError> {
     let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
@@ -2765,14 +3180,33 @@ fn process_due_folder_deletions(
     drop(journal);
 
     if !due_ids.is_empty() {
-        if let Ok(secret) = read_provider_secret(read_secret, account_id, "google") {
+        let resolve_due = |force_refresh: bool, failed_tok: Option<&str>| -> Result<ProviderSecret, OpError> {
+            if let Some(provider) = bg_provider {
+                let raw = provider.resolve_google_secret_json(account_id, force_refresh, failed_tok)?;
+                serde_json::from_str::<ProviderSecret>(&raw).map_err(|_| {
+                    OpError::new(
+                        "oauth_missing",
+                        "Reconnect this account to authorize provider folder and label operations.",
+                    )
+                })
+            } else {
+                resolve_google_secret_standalone(
+                    profile_dir,
+                    read_secret,
+                    account_id,
+                    force_refresh,
+                    failed_tok,
+                )
+            }
+        };
+        if find_google_secret_entry(read_secret, account_id, "google").is_some() || bg_provider.is_some() {
             for op_id in due_ids {
-                match commit_pending_folder_delete(
+                match commit_pending_folder_delete_with(
                     profile_dir,
                     account_id,
                     expected_epoch,
                     &op_id,
-                    &secret,
+                    &resolve_due,
                     false,
                 ) {
                     Ok(Some(_)) => {
@@ -2804,6 +3238,16 @@ pub fn handle_folder_management(
     profile_dir: &Path,
     payload: &Value,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, OpError> {
+    handle_folder_management_with_secret_provider(profile_dir, payload, read_secret, None, emit)
+}
+
+pub fn handle_folder_management_with_secret_provider(
+    profile_dir: &Path,
+    payload: &Value,
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    bg_provider: Option<Arc<dyn FolderSecretProvider>>,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Value, OpError> {
     let account_id = payload
@@ -2865,6 +3309,7 @@ pub fn handle_folder_management(
                     &account.id,
                     expected_epoch,
                     read_secret,
+                    bg_provider.as_ref(),
                     emit,
                 );
                 let j2 = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
@@ -2955,6 +3400,7 @@ pub fn handle_folder_management(
                 &account.id,
                 expected_epoch,
                 read_secret,
+                bg_provider.as_ref(),
                 emit,
             )?;
             let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
@@ -3225,13 +3671,32 @@ pub fn handle_folder_management(
             drop(mail_db);
 
             if commit_now {
-                let secret = read_provider_secret(read_secret, &account.id, "google")?;
-                match commit_pending_folder_delete(
+                let acc_id = account.id.clone();
+                let resolve_now = |force_refresh: bool, failed_tok: Option<&str>| -> Result<ProviderSecret, OpError> {
+                    if let Some(ref provider) = bg_provider {
+                        let raw = provider.resolve_google_secret_json(&acc_id, force_refresh, failed_tok)?;
+                        serde_json::from_str::<ProviderSecret>(&raw).map_err(|_| {
+                            OpError::new(
+                                "oauth_missing",
+                                "Reconnect this account to authorize provider folder and label operations.",
+                            )
+                        })
+                    } else {
+                        resolve_google_secret_standalone(
+                            profile_dir,
+                            read_secret,
+                            &acc_id,
+                            force_refresh,
+                            failed_tok,
+                        )
+                    }
+                };
+                match commit_pending_folder_delete_with(
                     profile_dir,
                     &account.id,
                     expected_epoch,
                     &op_id,
-                    &secret,
+                    &resolve_now,
                     false,
                 ) {
                     Ok(Some(settled)) => {
@@ -3251,18 +3716,74 @@ pub fn handle_folder_management(
                         return Err(err);
                     }
                 }
-            } else if let Ok(secret) = read_provider_secret(read_secret, &account.id, "google") {
+            } else if let Some(provider) = bg_provider.clone() {
                 let bg_dir = profile_dir.to_path_buf();
                 let bg_acc = account.id.clone();
                 let bg_op = op_id.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(grace_ms.max(0) as u64));
-                    let _ = commit_pending_folder_delete(
+                    let resolve_bg = |force_refresh: bool, failed_tok: Option<&str>| -> Result<ProviderSecret, OpError> {
+                        let raw = provider.resolve_google_secret_json(&bg_acc, force_refresh, failed_tok)?;
+                        serde_json::from_str::<ProviderSecret>(&raw).map_err(|_| {
+                            OpError::new(
+                                "oauth_missing",
+                                "Reconnect this account to authorize provider folder and label operations.",
+                            )
+                        })
+                    };
+                    let _ = commit_pending_folder_delete_with(
                         &bg_dir,
                         &bg_acc,
                         expected_epoch,
                         &bg_op,
-                        &secret,
+                        &resolve_bg,
+                        true,
+                    );
+                });
+            } else if let Some((_k, captured_raw, captured_secret)) =
+                find_google_secret_entry(read_secret, &account.id, "google")
+            {
+                let bg_dir = profile_dir.to_path_buf();
+                let bg_acc = account.id.clone();
+                let bg_op = op_id.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(grace_ms.max(0) as u64));
+                    let resolve_captured = |force_refresh: bool, failed_tok: Option<&str>| -> Result<ProviderSecret, OpError> {
+                        let overrides = active_loopback_overrides();
+                        let now = effective_now_ms(&overrides);
+                        let current_tok = captured_secret.access_token.as_deref().unwrap_or("");
+                        let changed_since_fail = failed_tok
+                            .is_some_and(|ft| !current_tok.is_empty() && current_tok != ft);
+                        if !changed_since_fail
+                            && (current_tok.is_empty()
+                                || force_refresh
+                                || captured_secret.needs_refresh(now))
+                            && captured_secret
+                                .refresh_token
+                                .as_deref()
+                                .is_some_and(|rt| !rt.trim().is_empty())
+                        {
+                            let (_next_raw, next_parsed) = refresh_google_secret_raw(
+                                &bg_dir,
+                                &captured_raw,
+                                &captured_secret,
+                            )?;
+                            return Ok(next_parsed);
+                        }
+                        if current_tok.is_empty() {
+                            return Err(OpError::new(
+                                "oauth_missing",
+                                "Reconnect this account to authorize provider folder and label operations.",
+                            ));
+                        }
+                        Ok(captured_secret.clone())
+                    };
+                    let _ = commit_pending_folder_delete_with(
+                        &bg_dir,
+                        &bg_acc,
+                        expected_epoch,
+                        &bg_op,
+                        &resolve_captured,
                         true,
                     );
                 });
@@ -4274,6 +4795,42 @@ fn parse_imap_fetch_tokens(header_line: &str) -> ImapFetchTokens {
     (uid, rfc_size, literal_len, flags)
 }
 
+fn scan_imap_paren_depth(seg: &str, depth: &mut usize, in_quote: &mut bool, escape: &mut bool) {
+    for b in seg.bytes() {
+        if *in_quote {
+            if *escape {
+                *escape = false;
+            } else if b == b'\\' {
+                *escape = true;
+            } else if b == b'"' {
+                *in_quote = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => *in_quote = true,
+            b'(' => *depth += 1,
+            b')' => *depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+}
+
+fn strip_trailing_imap_literal_token(line: &str) -> &str {
+    if let Some(open) = line.rfind('{') {
+        let after = &line[open + 1..];
+        if let Some(close) = after.find('}') {
+            if after[close + 1..].trim().is_empty() {
+                let digits = after[..close].trim_end_matches('+');
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return &line[..open];
+                }
+            }
+        }
+    }
+    line
+}
+
 struct ImapClient {
     reader: BufReader<Box<dyn ImapStream>>,
     tag_seq: u32,
@@ -4510,6 +5067,40 @@ impl ImapClient {
         let prefix = format!("{tag} ");
         let mut fetched: Option<Vec<u8>> = None;
         let mut flags: Option<(bool, bool)> = None;
+        let mut in_fetch = false;
+        let mut fetch_meta = String::new();
+        let mut fetch_literal_len: Option<usize> = None;
+        let mut paren_depth = 0usize;
+        let mut in_quote = false;
+        let mut escape = false;
+
+        let finalize_fetch = |meta: &str,
+                              lit_len: Option<usize>,
+                              flags: &mut Option<(bool, bool)>|
+         -> Result<(), OpError> {
+            let (uid, rfc_size, _, parsed_flags) = parse_imap_fetch_tokens(meta);
+            if let Some(got_uid) = uid {
+                if got_uid != expected_uid {
+                    return Err(OpError::new(
+                        "conflict",
+                        "IMAP server returned a mismatched UID.",
+                    ));
+                }
+            }
+            if let (Some(sz), Some(len)) = (rfc_size, lit_len) {
+                if sz != len {
+                    return Err(OpError::new(
+                        "PROVIDER_ERROR",
+                        "IMAP literal length did not match RFC822.SIZE.",
+                    ));
+                }
+            }
+            if parsed_flags.is_some() {
+                *flags = parsed_flags;
+            }
+            Ok(())
+        };
+
         for _ in 0..1024 {
             let mut line_buf = Vec::new();
             let n = self
@@ -4525,6 +5116,9 @@ impl ImapClient {
             let line = String::from_utf8_lossy(&line_buf);
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if trimmed.starts_with(&prefix) {
+                if in_fetch {
+                    finalize_fetch(&fetch_meta, fetch_literal_len, &mut flags)?;
+                }
                 if !trimmed.starts_with(&format!("{tag} OK")) {
                     return Err(OpError::new(
                         "PROVIDER_ERROR",
@@ -4537,39 +5131,92 @@ impl ImapClient {
                 let (unread, starred) = flags.unwrap_or((true, false));
                 return Ok((raw, unread, starred));
             }
-            if trimmed.starts_with("* ") && trimmed.to_ascii_uppercase().contains(" FETCH ") {
-                let (uid, rfc_size, literal_len, parsed_flags) = parse_imap_fetch_tokens(trimmed);
-                if parsed_flags.is_some() {
-                    flags = parsed_flags;
+
+            if !in_fetch {
+                let upper = trimmed.to_ascii_uppercase();
+                if trimmed.starts_with("* ") && upper.contains(" FETCH ") {
+                    let scan_from = upper
+                        .find(" FETCH ")
+                        .and_then(|f| trimmed[f..].find('(').map(|p| f + p))
+                        .unwrap_or(0);
+                    fetch_meta.clear();
+                    fetch_literal_len = None;
+                    paren_depth = 0;
+                    in_quote = false;
+                    escape = false;
+                    in_fetch = true;
+
+                    let meta_seg = strip_trailing_imap_literal_token(trimmed);
+                    fetch_meta.push_str(meta_seg);
+                    scan_imap_paren_depth(
+                        &meta_seg[scan_from.min(meta_seg.len())..],
+                        &mut paren_depth,
+                        &mut in_quote,
+                        &mut escape,
+                    );
+                    let (uid, rfc_size, literal_len, _) = parse_imap_fetch_tokens(trimmed);
+                    if let Some(len) = literal_len {
+                        if let Some(got_uid) = uid {
+                            if got_uid != expected_uid {
+                                return Err(OpError::new(
+                                    "conflict",
+                                    "IMAP server returned a mismatched UID.",
+                                ));
+                            }
+                        }
+                        if len == 0 || len > max_bytes {
+                            return Err(OpError::new(
+                                "copy_limit",
+                                "Message exceeds the 32 MiB cross-mailbox transfer limit.",
+                            ));
+                        }
+                        if let Some(sz) = rfc_size {
+                            if sz != len {
+                                return Err(OpError::new(
+                                    "PROVIDER_ERROR",
+                                    "IMAP literal length did not match RFC822.SIZE.",
+                                ));
+                            }
+                        }
+                        let mut raw = vec![0u8; len];
+                        self.reader.read_exact(&mut raw).map_err(|_| {
+                            OpError::new("PROVIDER_ERROR", "IMAP message download truncated.")
+                        })?;
+                        fetched = Some(raw);
+                        fetch_literal_len = Some(len);
+                    }
+                    if paren_depth == 0 {
+                        finalize_fetch(&fetch_meta, fetch_literal_len, &mut flags)?;
+                        in_fetch = false;
+                    }
                 }
-                if let Some(len) = literal_len {
-                    if let Some(got_uid) = uid {
-                        if got_uid != expected_uid {
+            } else {
+                let meta_seg = strip_trailing_imap_literal_token(trimmed);
+                if !fetch_meta.is_empty() && !meta_seg.is_empty() {
+                    fetch_meta.push(' ');
+                }
+                fetch_meta.push_str(meta_seg);
+                scan_imap_paren_depth(meta_seg, &mut paren_depth, &mut in_quote, &mut escape);
+                if fetch_literal_len.is_none() {
+                    let (_, _, literal_len, _) = parse_imap_fetch_tokens(trimmed);
+                    if let Some(len) = literal_len {
+                        if len == 0 || len > max_bytes {
                             return Err(OpError::new(
-                                "conflict",
-                                "IMAP server returned a mismatched UID.",
+                                "copy_limit",
+                                "Message exceeds the 32 MiB cross-mailbox transfer limit.",
                             ));
                         }
+                        let mut raw = vec![0u8; len];
+                        self.reader.read_exact(&mut raw).map_err(|_| {
+                            OpError::new("PROVIDER_ERROR", "IMAP message download truncated.")
+                        })?;
+                        fetched = Some(raw);
+                        fetch_literal_len = Some(len);
                     }
-                    if len == 0 || len > max_bytes {
-                        return Err(OpError::new(
-                            "copy_limit",
-                            "Message exceeds the 32 MiB cross-mailbox transfer limit.",
-                        ));
-                    }
-                    if let Some(sz) = rfc_size {
-                        if sz != len {
-                            return Err(OpError::new(
-                                "PROVIDER_ERROR",
-                                "IMAP literal length did not match RFC822.SIZE.",
-                            ));
-                        }
-                    }
-                    let mut raw = vec![0u8; len];
-                    self.reader.read_exact(&mut raw).map_err(|_| {
-                        OpError::new("PROVIDER_ERROR", "IMAP message download truncated.")
-                    })?;
-                    fetched = Some(raw);
+                }
+                if paren_depth == 0 {
+                    finalize_fetch(&fetch_meta, fetch_literal_len, &mut flags)?;
+                    in_fetch = false;
                 }
             }
         }
@@ -5409,18 +6056,6 @@ pub fn handle_cross_mailbox_copy_with_transport(
                 &receipt_body,
             )?;
 
-            // Transition to Unknown before network submission so a mid-flight crash NEVER repeats upload.
-            save_copy_receipt(
-                &copy_db,
-                &receipt_id,
-                &copy_key,
-                &source_key,
-                &dest_key,
-                CopyPhase::Unknown,
-                now_ms(),
-                &receipt_body,
-            )?;
-
             let mut use_mock_http = false;
             if dest_acc.mail_transport == "imap" {
                 if let Ok(sec) = read_provider_secret(read_secret, &dest_acc.id, "") {
@@ -5461,6 +6096,17 @@ pub fn handle_cross_mailbox_copy_with_transport(
                         "raw": base64_url_encode(&raw_bytes),
                         "labelIds": label_ids,
                     });
+                    // Transition to Unknown immediately before network upload so pre-upload failures stay safely retryable.
+                    save_copy_receipt(
+                        &copy_db,
+                        &receipt_id,
+                        &copy_key,
+                        &source_key,
+                        &dest_key,
+                        CopyPhase::Unknown,
+                        now_ms(),
+                        &receipt_body,
+                    )?;
                     let up_res = http_json(
                         "POST",
                         &format!("{dest_base}/messages/import?internalDateSource=dateHeader"),
@@ -5531,7 +6177,21 @@ pub fn handle_cross_mailbox_copy_with_transport(
                         "Destination IMAP server does not support UIDPLUS or IMAP4rev2 APPENDUID.",
                     ));
                 }
-                client.select_folder(&ticket.dest_folder_id, dest_expected_uv, true)?;
+                if let Err(e) = client.select_folder(&ticket.dest_folder_id, dest_expected_uv, true) {
+                    client.logout();
+                    return Err(e);
+                }
+                // Transition to Unknown immediately before IMAP APPEND so auth/SELECT failures stay safely retryable.
+                save_copy_receipt(
+                    &copy_db,
+                    &receipt_id,
+                    &copy_key,
+                    &source_key,
+                    &dest_key,
+                    CopyPhase::Unknown,
+                    now_ms(),
+                    &receipt_body,
+                )?;
                 let append_res = client.append_message(
                     &ticket.dest_folder_id,
                     &raw_bytes,
@@ -5658,6 +6318,16 @@ pub fn handle_cross_mailbox_copy_with_transport(
                     "starred": msg.starred,
                     "dateIso": msg.date_iso,
                 });
+                save_copy_receipt(
+                    &copy_db,
+                    &receipt_id,
+                    &copy_key,
+                    &source_key,
+                    &dest_key,
+                    CopyPhase::Unknown,
+                    now_ms(),
+                    &receipt_body,
+                )?;
                 let up_res = http_json(
                     "POST",
                     &format!("{dest_base}/importMessage"),
@@ -6618,20 +7288,31 @@ pub fn handle_cross_mailbox_move_with_transport(
                     {
                         copy_receipt_id = cid;
                     }
-                } else if let Ok(Some((cid, body_raw))) = copy_db
-                    .query_row(
-                        "SELECT id, body FROM mailbox_copies WHERE destination_key = ?1 AND phase = 'verified' ORDER BY updated_at DESC LIMIT 1",
-                        [&dest_key],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                    )
-                    .optional()
-                {
-                    if let Ok(bv) = serde_json::from_str::<Value>(&body_raw) {
-                        if bv["source"]["emailId"].as_str() == Some(msg.id.as_str())
-                            && bv["source"]["accountId"].as_str() == Some(msg.account_id.as_str())
-                            && bv["source"]["folderPath"].as_str() == Some(msg.folder_path.as_str())
-                        {
-                            copy_receipt_id = cid;
+                } else if let Ok(mut stmt) = copy_db.prepare(
+                    "SELECT id, body, sha FROM mailbox_copies WHERE destination_key = ?1 AND phase = 'verified' ORDER BY updated_at DESC",
+                ) {
+                    if let Ok(rows) = stmt.query_map([&dest_key], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    }) {
+                        for (cid, body_raw, sha) in rows.flatten() {
+                            if sha256_hex(body_raw.as_bytes()) != sha {
+                                continue;
+                            }
+                            if let Ok(bv) = serde_json::from_str::<Value>(&body_raw) {
+                                if bv["source"]["emailId"].as_str() == Some(msg.id.as_str())
+                                    && bv["source"]["accountId"].as_str()
+                                        == Some(msg.account_id.as_str())
+                                    && bv["source"]["folderPath"].as_str()
+                                        == Some(msg.folder_path.as_str())
+                                {
+                                    copy_receipt_id = cid;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -7619,6 +8300,558 @@ mod tests {
             )
             .unwrap();
         assert_eq!(spam_after, (0, 0));
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_copy_preflight_auth_select_failure_allows_safe_retry() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-copy-retry-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let raw_msg = b"From: src@example.test\r\nSubject: Retry\r\n\r\nBody\r\n";
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, raw_mime BLOB);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts VALUES ('src', 'src@example.test', 'src@example.test', 'custom', 'password', '/', 'imap', 0, '127.0.0.1', 993, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts VALUES ('dst-imap', 'dst@example.test', 'dst@example.test', 'custom', 'password', '/', 'imap', 0, '127.0.0.1', 993, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts VALUES ('dst-gmail', 'g@gmail.com', 'g@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity) VALUES
+              ('src', 'INBOX', 'Inbox', 'inbox', '', 11),
+              ('dst-imap', 'Archive', 'Archive', 'archive', '', 22),
+              ('dst-gmail', 'MyLabel', 'MyLabel', '', '', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, unread, starred, is_draft, date_iso, raw_mime) VALUES
+              ('m1', 'src', 'INBOX', 10, 11, '<m1@example.test>', 0, 1, 0, '2026-12-08T10:00:00Z', ?1)",
+            rusqlite::params![raw_msg.as_slice()],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. IMAP destination: first attempt fails SELECT (read-only), second attempt succeeds.
+        let select_fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let select_fail_srv = std::sync::Arc::clone(&select_fail);
+        let stored_imap: std::sync::Arc<Mutex<Option<Vec<u8>>>> =
+            std::sync::Arc::new(Mutex::new(None));
+        let stored_imap_srv = std::sync::Arc::clone(&stored_imap);
+        let imap_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        imap_listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_imap = std::sync::Arc::clone(&stop);
+        let imap_srv = std::thread::spawn(move || {
+            while !stop_imap.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let _ = stream.write_all(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS] Ready\r\n");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = trimmed.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("M001");
+                    let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = stream.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        if select_fail_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                            let _ = stream
+                                .write_all(format!("{tag} NO [TRYCREATE] Not ready\r\n").as_bytes());
+                        } else {
+                            let _ = stream.write_all(
+                                format!("* OK [UIDVALIDITY 22] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
+                                    .as_bytes(),
+                            );
+                        }
+                    } else if upper.starts_with("APPEND ") {
+                        let len = trimmed
+                            .rsplit_once('{')
+                            .and_then(|(_, r)| r.trim_end_matches('}').parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let _ = stream.write_all(b"+ Ready\r\n");
+                        let mut buf = vec![0u8; len];
+                        let _ = reader.read_exact(&mut buf);
+                        let mut crlf = String::new();
+                        let _ = reader.read_line(&mut crlf);
+                        *stored_imap_srv.lock().unwrap() = Some(buf);
+                        let _ = stream.write_all(
+                            format!("{tag} OK [APPENDUID 22 701] APPEND ok\r\n").as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH 701 ") {
+                        let msg = stored_imap_srv.lock().unwrap().clone().unwrap_or_default();
+                        let _ = stream.write_all(
+                            format!(
+                                "* 1 FETCH (UID 701 RFC822.SIZE {} FLAGS (\\Seen \\Flagged) BODY[] {{{}}}\r\n",
+                                msg.len(),
+                                msg.len()
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = stream.write_all(&msg);
+                        let _ = stream
+                            .write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ = stream.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    }
+                }
+            }
+        });
+
+        // 2. Gmail destination: first attempt fails label resolution (no /messages/import sent), second succeeds.
+        let labels_fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let labels_fail_srv = std::sync::Arc::clone(&labels_fail);
+        let gmail_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gmail_port = gmail_listener.local_addr().unwrap().port();
+        gmail_listener.set_nonblocking(true).unwrap();
+        let stop_gmail = std::sync::Arc::clone(&stop);
+        let gmail_srv = std::thread::spawn(move || {
+            let mut imported: Option<Vec<u8>> = None;
+            while !stop_gmail.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = gmail_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let (status, resp) = if req_line.contains("/labels") {
+                    if labels_fail_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("500 Internal Server Error", json!({ "error": "transient" }))
+                    } else {
+                        (
+                            "200 OK",
+                            json!({ "labels": [{ "id": "Label_1", "name": "MyLabel" }] }),
+                        )
+                    }
+                } else if req_line.contains("/messages/import") {
+                    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let raw = base64_url_decode(v["raw"].as_str().unwrap_or("")).unwrap();
+                    imported = Some(raw);
+                    ("200 OK", json!({ "id": "gm-copy-1" }))
+                } else if req_line.contains("/messages/gm-copy-1?format=raw") {
+                    let raw = imported.clone().unwrap_or_default();
+                    (
+                        "200 OK",
+                        json!({ "id": "gm-copy-1", "raw": base64_url_encode(&raw) }),
+                    )
+                } else if req_line.contains("/messages/gm-copy-1?format=metadata") {
+                    (
+                        "200 OK",
+                        json!({ "id": "gm-copy-1", "labelIds": ["Label_1", "STARRED"] }),
+                    )
+                } else {
+                    ("404 Not Found", json!({}))
+                };
+                let body_str = resp.to_string();
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        set_test_loopback(Some(json!({
+            "destImapPort": imap_port,
+            "destGmailPort": gmail_port,
+        })));
+        let read_secret = |key: &str| -> Result<Option<String>, String> {
+            match key {
+                "dst-imap" => Ok(Some(json!({ "password": "pw" }).to_string())),
+                "dst-gmail" => Ok(Some(
+                    json!({
+                        "accessToken": "tok-dst",
+                        "apiBaseUrl": format!("http://127.0.0.1:{gmail_port}/gmail/v1/users/me")
+                    })
+                    .to_string(),
+                )),
+                _ => Ok(None),
+            }
+        };
+        let mut plaintext = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+
+        // IMAP failure on SELECT -> safe retry succeeds.
+        let imap_rev = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst-imap",
+                "folderId": "Archive",
+                "items": [{ "emailId": "m1", "accountId": "src" }]
+            }),
+            &read_secret,
+            &mut plaintext,
+        )
+        .unwrap();
+        let imap_rid = imap_rev["reviewId"].as_str().unwrap().to_string();
+        assert!(handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({ "action": "copy", "reviewId": imap_rid, "emailId": "m1", "accountId": "src" }),
+            &read_secret,
+            &mut plaintext,
+        )
+        .is_err());
+        {
+            let cdb = open_copy_journal(&dir.join("copy-recovery.sqlite")).unwrap();
+            let phase: String = cdb
+                .query_row("SELECT phase FROM mailbox_copies LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(phase, "prepared");
+        }
+
+        select_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let imap_retry = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({ "action": "copy", "reviewId": imap_rid, "emailId": "m1", "accountId": "src" }),
+            &read_secret,
+            &mut plaintext,
+        )
+        .unwrap();
+        assert_eq!(imap_retry["status"], "copied");
+        assert_eq!(imap_retry["phase"], "verified");
+
+        // Gmail failure on /labels -> safe retry succeeds.
+        let gm_rev = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst-gmail",
+                "folderId": "MyLabel",
+                "items": [{ "emailId": "m1", "accountId": "src" }]
+            }),
+            &read_secret,
+            &mut plaintext,
+        )
+        .unwrap();
+        let gm_rid = gm_rev["reviewId"].as_str().unwrap().to_string();
+        assert!(handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({ "action": "copy", "reviewId": gm_rid, "emailId": "m1", "accountId": "src" }),
+            &read_secret,
+            &mut plaintext,
+        )
+        .is_err());
+        {
+            let cdb = open_copy_journal(&dir.join("copy-recovery.sqlite")).unwrap();
+            let phases: Vec<String> = cdb
+                .prepare("SELECT phase FROM mailbox_copies ORDER BY updated_at DESC")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(phases.first().map(String::as_str), Some("prepared"));
+        }
+
+        labels_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let gm_retry = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({ "action": "copy", "reviewId": gm_rid, "emailId": "m1", "accountId": "src" }),
+            &read_secret,
+            &mut plaintext,
+        )
+        .unwrap();
+        assert_eq!(gm_retry["status"], "copied");
+        assert_eq!(gm_retry["phase"], "verified");
+
+        set_test_loopback(None);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        imap_srv.join().unwrap();
+        gmail_srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_imap_fetch_raw_collects_trailer_flags_uid_and_size_after_literal() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let msg = b"From: a@b.test\r\nSubject: Trailer\r\n\r\nHello\r\n";
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = stream.write_all(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS] Ready\r\n");
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                let mut parts = trimmed.splitn(2, ' ');
+                let tag = parts.next().unwrap_or("M001");
+                let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                if upper.starts_with("LOGIN ") {
+                    let _ = stream.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                } else if upper.starts_with("UID FETCH 10 ") {
+                    let _ = stream.write_all(
+                        format!("* 1 FETCH (BODY[] {{{}}}\r\n", msg.len()).as_bytes(),
+                    );
+                    let _ = stream.write_all(msg);
+                    let _ = stream.write_all(
+                        format!(
+                            "\r\n FLAGS (\\Seen \\Flagged) UID 10 RFC822.SIZE {})\r\n{tag} OK FETCH\r\n",
+                            msg.len()
+                        )
+                        .as_bytes(),
+                    );
+                } else if upper.starts_with("UID FETCH 11 ") {
+                    let _ = stream.write_all(
+                        format!("* 2 FETCH (BODY[] {{{}}}\r\n", msg.len()).as_bytes(),
+                    );
+                    let _ = stream.write_all(msg);
+                    let _ = stream.write_all(
+                        format!(
+                            " FLAGS (\\Seen) UID 99 RFC822.SIZE {})\r\n{tag} OK FETCH\r\n",
+                            msg.len()
+                        )
+                        .as_bytes(),
+                    );
+                } else if upper.starts_with("UID FETCH 12 ") {
+                    let _ = stream.write_all(
+                        format!("* 3 FETCH (BODY[] {{{}}}\r\n", msg.len()).as_bytes(),
+                    );
+                    let _ = stream.write_all(msg);
+                    let _ = stream.write_all(
+                        format!(" FLAGS (\\Seen) UID 12 RFC822.SIZE 999)\r\n{tag} OK FETCH\r\n")
+                            .as_bytes(),
+                    );
+                } else if upper == "LOGOUT" {
+                    let _ = stream.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                    break;
+                }
+            }
+        });
+
+        set_test_loopback(Some(json!({ "imapPort": port })));
+        let read_secret = |_k: &str| Ok(Some(json!({ "password": "pw" }).to_string()));
+        let mut transport = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+        let account = AccountRow {
+            id: "acc1".into(),
+            email: "u@example.test".into(),
+            username: "u@example.test".into(),
+            profile: "custom".into(),
+            auth_kind: "password".into(),
+            delimiter: "/".into(),
+            mail_transport: "imap".into(),
+            gmail_generation: 0,
+            imap_host: "127.0.0.1".into(),
+            imap_port: port,
+            imap_tls: false,
+        };
+        let mut client = ImapClient::connect_and_auth(&account, false, &mut transport).unwrap();
+        let (fetched, unread, starred) = client.fetch_raw(10, MAX_COPY_SINGLE_BYTES).unwrap();
+        assert_eq!(fetched, msg);
+        assert!(!unread, "trailing FLAGS \\Seen must be parsed after literal");
+        assert!(starred, "trailing FLAGS \\Flagged must be parsed after literal");
+
+        let uid_err = client.fetch_raw(11, MAX_COPY_SINGLE_BYTES).unwrap_err();
+        assert_eq!(uid_err.code, "conflict");
+
+        let size_err = client.fetch_raw(12, MAX_COPY_SINGLE_BYTES).unwrap_err();
+        assert_eq!(size_err.code, "PROVIDER_ERROR");
+
+        client.logout();
+        set_test_loopback(None);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn r4_move_folder_rolls_back_parent_updates_on_child_conflict() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-move-tx-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let db_path = dir.join("mail.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO accounts VALUES ('acc1', 'u@example.test', 'u@example.test', 'custom', 'password', '/', 'imap', 0, 'imap.example.test', 993, 1);
+             INSERT INTO folders (account_id, path, name) VALUES
+               ('acc1', 'Archive', 'Archive'),
+               ('acc1', 'Projects', 'Projects'),
+               ('acc1', 'Projects/Sub', 'Sub');
+             INSERT INTO messages (id, account_id, folder_path, uid) VALUES
+               ('m1', 'acc1', 'Projects', 1),
+               ('m2', 'acc1', 'Projects/Sub', 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let db_path_srv = db_path.clone();
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let resp = if req_line.contains("/imap/renameFolder") {
+                    json!({ "ok": true }).to_string()
+                } else {
+                    // Simulate concurrent cache insertion of child target during HTTP round-trip.
+                    let inject = Connection::open(&db_path_srv).unwrap();
+                    inject
+                        .execute(
+                            "INSERT INTO folders (account_id, path, name) VALUES ('acc1', 'Archive/Projects/Sub', 'Sub')",
+                            [],
+                        )
+                        .unwrap();
+                    json!({
+                        "folders": [
+                            { "path": "Archive" },
+                            { "path": "Archive/Projects" },
+                            { "path": "Archive/Projects/Sub" }
+                        ]
+                    })
+                    .to_string()
+                };
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let secret = json!({
+            "accessToken": "tok-mv",
+            "apiBaseUrl": format!("http://127.0.0.1:{port}/v1.0/me")
+        })
+        .to_string();
+        let read_secret = |_k: &str| Ok(Some(secret.clone()));
+        let err = handle_move_folder(
+            &dir,
+            &json!({
+                "accountId": "acc1",
+                "folderId": "Projects",
+                "destinationId": "Archive"
+            }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "partial");
+
+        let check = Connection::open(&db_path).unwrap();
+        let mut stmt = check
+            .prepare("SELECT path FROM folders WHERE account_id = 'acc1' ORDER BY path")
+            .unwrap();
+        let paths: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "Archive".to_string(),
+                "Archive/Projects/Sub".to_string(),
+                "Projects".to_string(),
+                "Projects/Sub".to_string(),
+            ]
+        );
+        let m1_folder: String = check
+            .query_row("SELECT folder_path FROM messages WHERE id = 'm1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let m2_folder: String = check
+            .query_row("SELECT folder_path FROM messages WHERE id = 'm2'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(m1_folder, "Projects");
+        assert_eq!(m2_folder, "Projects/Sub");
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();

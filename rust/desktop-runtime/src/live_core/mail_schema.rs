@@ -241,6 +241,16 @@ BEGIN
     INSERT OR REPLACE INTO recipient_changes(id, revision)
     SELECT NEW.id, value FROM recipient_revision WHERE id = 1;
 END;
+
+CREATE TRIGGER IF NOT EXISTS recipient_headers_delete
+AFTER DELETE ON messages
+WHEN COALESCE(OLD.is_draft, 0) = 0
+BEGIN
+    UPDATE recipient_revision SET value = value + 1 WHERE id = 1;
+    INSERT OR REPLACE INTO recipient_revision(id, value)
+    SELECT 2, value FROM recipient_revision WHERE id = 1;
+    DELETE FROM recipient_changes;
+END;
 "#;
 
 const ACCOUNT_COLUMNS: &[(&str, &str)] = &[

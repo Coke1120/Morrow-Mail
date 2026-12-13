@@ -606,11 +606,17 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     alert.alertStyle = NSAlertStyleInformational;
     alert.messageText = message;
     [alert addButtonWithTitle:@"OK"];
-    if (self.window) {
+    if (self.window
+        && !self.shellClosed
+        && self.window.isVisible
+        && !self.window.isMiniaturized
+        && !self.hideMainAfterFullScreenExit
+        && !self.window.attachedSheet) {
         [alert beginSheetModalForWindow:self.window completionHandler:^(__unused NSModalResponse resp) {
             self.showingLinkNotice = NO;
         }];
     } else {
+        if (!self.smoke.length) [NSApp activateIgnoringOtherApps:YES];
         [alert runModal];
         self.showingLinkNotice = NO;
     }
