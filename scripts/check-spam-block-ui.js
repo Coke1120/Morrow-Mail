@@ -83,7 +83,7 @@ function setupFixture(t, { readerWindow = false } = {}) {
       return { id: payload.emailId, labelIds: payload.addLabelIds || [] };
     };
     window.morrowSpamBlock.wire({
-      call, state, foldersOf, canonicalFolderRole, accountLabel, isLocalMail, isReaderWindow,
+      call: (...args) => call(...args), state, foldersOf, canonicalFolderRole, accountLabel, isLocalMail, isReaderWindow,
       contextAccountProof, openDialog, closeDialog, openBrain, showBrainPane, showStatus, loadList,
       beginRemovalRequest, finishRemoval, renderReader, invalidateReaderOpen, stampLabelIds,
       providerPayloadFor, providerLabelTree, showGmailSpamUndo: (text, plan) => { globalThis.__gmailUndo = { text, plan }; },
@@ -162,4 +162,153 @@ test("Independent reader window hides Block sender menu item and checkbox while 
   f.window.morrowSpamBlock.openMarkAsSpamDialog(f.ui.run("state.email"));
   assert.equal(f.document.getElementById("spam-block-check-wrap").hidden, true);
   assert.equal(f.document.getElementById("spam-block-reader-note").hidden, false);
+});
+
+test("submitSpamBlockDialog restricts no-Junk notice to isImapNoJunk && !moveError and never masks moveError", async t => {
+  const f = setupFixture(t);
+  const api = f.window.morrowSpamBlock;
+  const dialog = f.document.getElementById("spam-block-dialog");
+  const form = f.document.getElementById("spam-block-form");
+  const checkbox = f.document.getElementById("spam-block-also");
+  const statusEl = f.document.getElementById("spam-block-status");
+
+  // 1. IMAP without Junk folder + Also block succeeds without moveError -> non-destructive no-Junk notice
+  const noJunkMsg = { id: "im-1", accountId: "im-nojunk", folderId: "INBOX", fromAddress: "sender1@cold.example" };
+  api.openMarkAsSpamDialog(noJunkMsg);
+  checkbox.checked = true;
+  checkbox.dispatchEvent(new f.window.Event("change", { bubbles: true }));
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), false);
+  const noJunkStatus = f.ui.run("globalThis.__statuses.at(-1)");
+  assert.equal(noJunkStatus.err, false);
+  assert.match(noJunkStatus.text, /no Spam or Junk folder/);
+
+  // 2. Gmail moveError + Also block succeeds -> must keep dialog open and surface moveError (never claim missing Junk folder)
+  f.ui.run(`
+    globalThis.__mode = 'move-fail-block-ok';
+    const origCall = call;
+    call = async (channel, payload) => {
+      if (globalThis.__mode === 'move-fail-block-ok' && channel === 'mail:modifyMessageLabels') {
+        throw new Error('Transient Gmail move failure');
+      }
+      if (globalThis.__mode === 'both-fail' && channel === 'mail:modifyMessageLabels') {
+        throw new Error('Move timeout error');
+      }
+      if (globalThis.__mode === 'both-fail' && channel === 'mail:saveInboxRule') {
+        throw new Error('Rules quota reached');
+      }
+      return origCall(channel, payload);
+    };
+  `);
+  const gmMsg = { id: "gm-1", accountId: "gm", folderId: "INBOX", fromAddress: "sender2@cold.example" };
+  api.openMarkAsSpamDialog(gmMsg);
+  checkbox.checked = true;
+  checkbox.dispatchEvent(new f.window.Event("change", { bubbles: true }));
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), true, "dialog must remain open when moveError occurs");
+  assert.match(statusEl.textContent, /Transient Gmail move failure/);
+  assert.equal(/no Spam or Junk folder/.test(statusEl.textContent), false);
+  const moveErrStatus = f.ui.run("globalThis.__statuses.at(-1)");
+  assert.equal(moveErrStatus.err, true);
+  assert.match(moveErrStatus.text, /Transient Gmail move failure/);
+  assert.equal(/no Spam or Junk folder/.test(moveErrStatus.text), false);
+
+  // 3. Both moveError and blockError occur -> status preserves both errors without masking moveError
+  f.ui.run("globalThis.__mode = 'both-fail';");
+  api.openMarkAsSpamDialog(gmMsg);
+  checkbox.checked = true;
+  checkbox.dispatchEvent(new f.window.Event("change", { bubbles: true }));
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), true);
+  assert.match(statusEl.textContent, /Move timeout error/);
+  assert.match(statusEl.textContent, /Rules quota reached/);
+  const bothErrStatus = f.ui.run("globalThis.__statuses.at(-1)");
+  assert.equal(bothErrStatus.err, true);
+  assert.match(bothErrStatus.text, /Move timeout error/);
+  assert.match(bothErrStatus.text, /Rules quota reached/);
+});
+
+test("spam-block dialog blocks Escape/cancel while busy, cleans up on close, and guards async completion across sessions", async t => {
+  const f = setupFixture(t);
+  const api = f.window.morrowSpamBlock;
+  const dialog = f.document.getElementById("spam-block-dialog");
+  const form = f.document.getElementById("spam-block-form");
+  const checkbox = f.document.getElementById("spam-block-also");
+  const confirmBtn = f.document.getElementById("spam-block-confirm");
+  const cancelBtn = f.document.getElementById("spam-block-cancel");
+  const alsoLabel = f.document.getElementById("spam-block-also-label");
+  const statusEl = f.document.getElementById("spam-block-status");
+
+  let appBubbleCancelHits = 0;
+  dialog.addEventListener("cancel", () => { appBubbleCancelHits += 1; });
+
+  // 1. Idle cancel closes dialog and clears session state
+  const msg1 = { id: "m1", accountId: "gm", folderId: "INBOX", fromAddress: "first@cold.example" };
+  api.openMarkAsSpamDialog(msg1);
+  checkbox.checked = true;
+  checkbox.dispatchEvent(new f.window.Event("change", { bubbles: true }));
+  const idleCancel = new f.window.Event("cancel", { bubbles: false, cancelable: true });
+  dialog.dispatchEvent(idleCancel);
+  assert.equal(idleCancel.defaultPrevented, true);
+  assert.equal(dialog.hasAttribute("open"), false);
+  assert.equal(checkbox.checked, false);
+
+  // 2. Busy Escape/cancel cannot bypass lock while async submit is in-flight
+  f.ui.run(`
+    globalThis.__pendingMove = null;
+    const prevCall = call;
+    call = (channel, payload) => {
+      if (channel === 'mail:modifyMessageLabels') {
+        return new Promise((resolve, reject) => {
+          globalThis.__pendingMove = { resolve, reject, payload };
+        });
+      }
+      return prevCall(channel, payload);
+    };
+  `);
+
+  api.openMarkAsSpamDialog(msg1);
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  assert.equal(confirmBtn.disabled, true);
+  assert.equal(cancelBtn.disabled, true);
+
+  const busyCancel = new f.window.Event("cancel", { bubbles: false, cancelable: true });
+  dialog.dispatchEvent(busyCancel);
+  assert.equal(busyCancel.defaultPrevented, true);
+  assert.equal(dialog.hasAttribute("open"), true, "busy cancel must not close dialog");
+  assert.equal(appBubbleCancelHits, 0, "capture cancel handler must prevent fallback bubble cancel");
+  cancelBtn.click();
+  assert.equal(dialog.hasAttribute("open"), true, "busy cancel button click must not close dialog");
+
+  // 3. Closing externally and opening session s2 must stay responsive and ignore late s1 resolution
+  dialog.close();
+  assert.equal(dialog.hasAttribute("open"), false);
+
+  const msg2 = { id: "m2", accountId: "gm", folderId: "INBOX", fromAddress: "second@cold.example" };
+  api.openMarkAsSpamDialog(msg2);
+  assert.equal(dialog.hasAttribute("open"), true);
+  assert.equal(confirmBtn.disabled, false, "new session must not inherit old session busy state");
+  assert.match(alsoLabel.textContent, /second@cold\.example/);
+
+  f.ui.run("globalThis.__pendingMove.resolve({ id: 'm1', labelIds: ['SPAM'] })");
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), true, "late s1 resolve must not close active s2 dialog");
+  assert.match(alsoLabel.textContent, /second@cold\.example/);
+  assert.equal(statusEl.textContent, "");
+  assert.equal(confirmBtn.disabled, false);
+
+  // 4. Re-open s1, start submit, switch to s2, reject s1 -> must not clobber s2 status or close s2
+  dialog.close();
+  api.openMarkAsSpamDialog(msg1);
+  form.dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  const rejectHandle = f.ui.run("globalThis.__pendingMove");
+  api.openMarkAsSpamDialog(msg2);
+  rejectHandle.reject(new Error("Stale s1 failure"));
+  await tick();
+  assert.equal(dialog.hasAttribute("open"), true);
+  assert.equal(statusEl.textContent, "", "late s1 rejection must not overwrite active s2 status");
+  assert.equal(confirmBtn.disabled, false);
 });

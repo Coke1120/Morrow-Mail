@@ -189,7 +189,7 @@
     if (!address) return "";
     const clean = cleanName(name);
     if (!clean) return address;
-    if (/["<>,;]/.test(clean)) return `"${clean.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}" <${address}>`;
+    if (/[()<>@,;:\\".[\]]/.test(clean)) return `"${clean.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}" <${address}>`;
     return `${clean} <${address}>`;
   }
 
