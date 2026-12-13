@@ -1104,9 +1104,39 @@ pub fn load_ai_status(
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
     session_nonce: &str,
 ) -> Result<AiEndpointConfig, TimelineError> {
-    let mut base_url = String::from("https://api.x.ai/v1");
-    let mut model = String::from("grok-4.7");
-    let mut api_key = String::new();
+    let env_base_url = std::env::var("MORROW_AI_BASE_URL").ok();
+    let env_model = std::env::var("MORROW_AI_MODEL").ok();
+    let env_api_key = std::env::var("MORROW_AI_API_KEY").ok();
+    let env_xai_key = std::env::var("XAI_API_KEY").ok();
+    load_ai_status_with_env(
+        profile_dir,
+        read_secret,
+        session_nonce,
+        env_base_url.as_deref(),
+        env_model.as_deref(),
+        env_api_key.as_deref(),
+        env_xai_key.as_deref(),
+    )
+}
+
+fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
+    val.map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub(crate) fn load_ai_status_with_env(
+    profile_dir: Option<&Path>,
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    session_nonce: &str,
+    env_base_url: Option<&str>,
+    env_model: Option<&str>,
+    env_api_key: Option<&str>,
+    env_xai_key: Option<&str>,
+) -> Result<AiEndpointConfig, TimelineError> {
+    let mut file_base_url: Option<String> = None;
+    let mut file_model: Option<String> = None;
+    let mut file_api_key: Option<String> = None;
     let mut auth_mode = String::from("api_key");
     let mut chatgpt_model = String::new();
     #[cfg(test)]
@@ -1115,46 +1145,17 @@ pub fn load_ai_status(
     if let Some(dir) = profile_dir {
         if let Ok(Some(bytes)) = read_regular_file_nofollow(&dir.join("ai.json"), 64 * 1024) {
             if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                if let Some(s) = val
-                    .get("baseUrl")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    base_url = s.to_string();
-                }
-                if let Some(s) = val
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    model = s.to_string();
-                }
-                if let Some(s) = val
-                    .get("apiKey")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    api_key = s.to_string();
-                }
-                if let Some(s) = val
-                    .get("chatgptModel")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    chatgpt_model = s.to_string();
+                file_base_url = non_empty_trimmed(val.get("baseUrl").and_then(Value::as_str));
+                file_model = non_empty_trimmed(val.get("model").and_then(Value::as_str));
+                file_api_key = non_empty_trimmed(val.get("apiKey").and_then(Value::as_str));
+                if let Some(s) = non_empty_trimmed(val.get("chatgptModel").and_then(Value::as_str)) {
+                    chatgpt_model = s;
                 }
                 #[cfg(test)]
-                if let Some(s) = val
-                    .get("chatgptEndpoint")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                if let Some(s) =
+                    non_empty_trimmed(val.get("chatgptEndpoint").and_then(Value::as_str))
                 {
-                    chatgpt_endpoint_override = Some(s.to_string());
+                    chatgpt_endpoint_override = Some(s);
                 }
                 if val.get("authMode").and_then(Value::as_str) == Some("chatgpt") {
                     auth_mode = "chatgpt".to_string();
@@ -1163,11 +1164,10 @@ pub fn load_ai_status(
         }
     }
 
+    let mut api_key = String::new();
     let mut chatgpt_active_id = String::new();
     let mut chatgpt_account_label = String::from("Connected account");
-    let endpoint_url = if auth_mode == "chatgpt" {
-        model = chatgpt_model;
-        api_key.clear();
+    let (model, endpoint_url) = if auth_mode == "chatgpt" {
         if let Ok(Some(raw)) = read_secret("ai:chatgpt_credentials") {
             if let Some((active_id, acct_label, token)) = parse_chatgpt_credentials(&raw) {
                 chatgpt_active_id = active_id;
@@ -1176,54 +1176,43 @@ pub fn load_ai_status(
             }
         }
         #[cfg(test)]
-        {
-            chatgpt_endpoint_override
-                .unwrap_or_else(|| "https://api.openai.com/v1/responses".to_string())
-        }
+        let url = chatgpt_endpoint_override
+            .unwrap_or_else(|| "https://api.openai.com/v1/responses".to_string());
         #[cfg(not(test))]
-        {
-            "https://api.openai.com/v1/responses".to_string()
-        }
+        let url = "https://api.openai.com/v1/responses".to_string();
+        (chatgpt_model, url)
     } else {
-        if let Ok(v) = std::env::var("MORROW_AI_BASE_URL") {
-            let t = v.trim();
-            if !t.is_empty() {
-                base_url = t.to_string();
-            }
-        }
-        if let Ok(v) = std::env::var("MORROW_AI_MODEL") {
-            let t = v.trim();
-            if !t.is_empty() {
-                model = t.to_string();
-            }
-        }
-        if api_key.is_empty() {
-            for key_name in ["ai:api_key", "ai:apiKey"] {
-                if let Ok(Some(sec)) = read_secret(key_name) {
-                    if let Some(parsed_key) = extract_secret_api_key(&sec) {
-                        api_key = parsed_key;
-                        break;
-                    }
+        let base_url = file_base_url
+            .or_else(|| non_empty_trimmed(env_base_url))
+            .unwrap_or_else(|| "https://api.x.ai/v1".to_string());
+        let resolved_model = file_model
+            .or_else(|| non_empty_trimmed(env_model))
+            .unwrap_or_else(|| "grok-4.7".to_string());
+        for key_name in ["ai:api_key", "ai-config", "ai:apiKey"] {
+            if let Ok(Some(sec)) = read_secret(key_name) {
+                if let Some(parsed_key) = extract_secret_api_key(&sec) {
+                    api_key = parsed_key;
+                    break;
                 }
             }
         }
         if api_key.is_empty() {
-            if let Ok(v) =
-                std::env::var("MORROW_AI_API_KEY").or_else(|_| std::env::var("XAI_API_KEY"))
+            if let Some(key) = file_api_key {
+                api_key = key;
+            } else if let Some(key) =
+                non_empty_trimmed(env_api_key).or_else(|| non_empty_trimmed(env_xai_key))
             {
-                let t = v.trim();
-                if !t.is_empty() {
-                    api_key = t.to_string();
-                }
+                api_key = key;
             }
         }
 
         let trimmed_base = base_url.trim_end_matches('/');
-        if trimmed_base.ends_with("/chat/completions") {
+        let url = if trimmed_base.ends_with("/chat/completions") {
             trimmed_base.to_string()
         } else {
             format!("{trimmed_base}/chat/completions")
-        }
+        };
+        (resolved_model, url)
     };
 
     let parsed = reqwest::Url::parse(&endpoint_url).map_err(|_| {
@@ -1703,6 +1692,92 @@ mod tests {
         .unwrap();
         assert!(!no_model_cfg.ready);
         assert!(no_model_cfg.model.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r5_a1_load_ai_status_prefers_saved_config_over_morrow_ai_env() {
+        let dir = std::env::temp_dir().join(format!("morrow-r5-a1-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Saved ai.json + SecretStore win over MORROW_AI_* / XAI_API_KEY in api_key mode.
+        std::fs::write(
+            dir.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "api_key",
+                "baseUrl": "https://saved.example.invalid/v1",
+                "model": "saved-model",
+                "apiKey": "sk-file-key"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let saved_wins = load_ai_status_with_env(
+            Some(&dir),
+            &|k| match k {
+                "ai:api_key" => Ok(Some(r#"{"apiKey":"sk-secret-key"}"#.into())),
+                "ai-config" => Ok(Some(r#"{"apiKey":"sk-legacy-config"}"#.into())),
+                _ => Ok(None),
+            },
+            "nonce-1",
+            Some("https://env-override.invalid/v1"),
+            Some("env-model"),
+            Some("sk-env-morrow"),
+            Some("sk-env-xai"),
+        )
+        .unwrap();
+        assert_eq!(saved_wins.auth_mode, "api_key");
+        assert_eq!(saved_wins.base_url, "https://saved.example.invalid/v1/chat/completions");
+        assert_eq!(saved_wins.model, "saved-model");
+        assert_eq!(saved_wins.api_key, "sk-secret-key");
+
+        // 2. When ai.json omits baseUrl/model and SecretStore has no key, fall back to MORROW_AI_*.
+        std::fs::write(
+            dir.join("ai.json"),
+            serde_json::to_vec(&json!({ "authMode": "api_key" })).unwrap(),
+        )
+        .unwrap();
+        let env_fallback = load_ai_status_with_env(
+            Some(&dir),
+            &|_| Ok(None),
+            "nonce-1",
+            Some("https://fallback.example.invalid/v1"),
+            Some("fallback-model"),
+            Some("sk-morrow-fallback"),
+            Some("sk-xai-fallback"),
+        )
+        .unwrap();
+        assert_eq!(env_fallback.base_url, "https://fallback.example.invalid/v1/chat/completions");
+        assert_eq!(env_fallback.model, "fallback-model");
+        assert_eq!(env_fallback.api_key, "sk-morrow-fallback");
+
+        // 3. chatgpt mode completely ignores MORROW_AI_* / XAI_API_KEY.
+        std::fs::write(
+            dir.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "chatgpt",
+                "chatgptModel": "gpt-5.4"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cg_ignores_env = load_ai_status_with_env(
+            Some(&dir),
+            &|_| Ok(None),
+            "nonce-1",
+            Some("https://env-override.invalid/v1"),
+            Some("env-model"),
+            Some("sk-env-morrow"),
+            Some("sk-env-xai"),
+        )
+        .unwrap();
+        assert_eq!(cg_ignores_env.auth_mode, "chatgpt");
+        assert_eq!(cg_ignores_env.base_url, "https://api.openai.com/v1/responses");
+        assert_eq!(cg_ignores_env.model, "gpt-5.4");
+        assert!(cg_ignores_env.api_key.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
