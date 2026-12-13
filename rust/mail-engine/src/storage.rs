@@ -855,8 +855,15 @@ pub fn upsert_account_and_folders(
                     )
                     .unwrap_or(0)
                     .max(0) as usize;
+                let draft_id_reset = if mcols.contains("gmail_draft_id") {
+                    ", gmail_draft_id = NULL"
+                } else {
+                    ""
+                };
                 let _ = tx.execute(
-                    "UPDATE messages SET uid = 0, uid_validity = 0, gmail_id = NULL WHERE account_id = ?1 AND draft_pending = 1",
+                    &format!(
+                        "UPDATE messages SET uid = 0, uid_validity = 0, gmail_id = NULL{draft_id_reset} WHERE account_id = ?1 AND draft_pending = 1"
+                    ),
                     [input.id],
                 );
             }
@@ -1461,6 +1468,7 @@ pub fn ensure_messages_sync_columns(db: &Connection) {
         ("html_body", "TEXT"),
         ("body_complete", "INTEGER NOT NULL DEFAULT 0"),
         ("gmail_id", "TEXT"),
+        ("gmail_draft_id", "TEXT"),
     ] {
         if !cols.contains(col)
             && db
