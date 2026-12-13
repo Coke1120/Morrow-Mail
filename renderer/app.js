@@ -13205,7 +13205,7 @@ async function saveAttachmentsZip(email, files) {
   const attachmentIds = (files || []).map((file) => file && file.id).filter(Boolean);
   if (!attachmentIds.length) return;
   try {
-    await startAttachmentTask("mail:downloadAttachmentsZip", email, files, "Save ZIP").promise;
+    await startAttachmentTask("mail:downloadAttachmentsZip", email, files, "Save ZIP", email?.accountId).promise;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message === "cancelled") return;
@@ -13396,7 +13396,7 @@ function renderAttachments(pane, email) {
 
 async function useAttachment(channel, email, file) {
   try {
-    await startAttachmentTask(channel, email, [file], channel === "mail:downloadAttachment" ? "Save" : "Open").promise;
+    await startAttachmentTask(channel, email, [file], channel === "mail:downloadAttachment" ? "Save" : "Open", email?.accountId).promise;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message === "cancelled") return;
