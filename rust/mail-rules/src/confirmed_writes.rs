@@ -1488,13 +1488,19 @@ fn read_smtp_reply<R: BufRead>(reader: &mut R) -> Option<(u16, String)> {
             return None;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() < 3 {
+        let code_str = trimmed.get(..3)?;
+        if !code_str.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let code = trimmed[..3].parse::<u16>().ok()?;
-        let sep = trimmed.as_bytes().get(3).copied().unwrap_or(b' ');
-        if sep != b'-' {
-            return Some((code, trimmed[3..].trim_start().to_owned()));
+        let code = code_str.parse::<u16>().ok()?;
+        match trimmed.as_bytes().get(3).copied() {
+            None => return Some((code, String::new())),
+            Some(b'-') => continue,
+            Some(b' ') => {
+                let text = trimmed.get(4..)?.trim_start().to_owned();
+                return Some((code, text));
+            }
+            Some(_) => return None,
         }
     }
 }
@@ -1678,5 +1684,17 @@ mod tests {
         assert!(!sieve_dbg.contains("AHVzZXIAc2VjcmV0"));
         assert!(!sieve_dbg.contains("Private out-of-office"));
         assert!(sieve_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn w1b_read_smtp_reply_handles_non_ascii_without_panic() {
+        use std::io::BufReader;
+        assert_eq!(read_smtp_reply(&mut BufReader::new("é€\r\n".as_bytes())), None);
+        assert_eq!(read_smtp_reply(&mut BufReader::new("12é\r\n".as_bytes())), None);
+        assert_eq!(read_smtp_reply(&mut BufReader::new("250é\r\n".as_bytes())), None);
+        assert_eq!(
+            read_smtp_reply(&mut BufReader::new("250 OK\r\n".as_bytes())),
+            Some((250, "OK".to_owned()))
+        );
     }
 }

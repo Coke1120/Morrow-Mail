@@ -544,10 +544,14 @@ pub fn parse_rfc2822_date_to_iso(raw: &str) -> Option<String> {
 }
 
 fn parse_tz_offset(tz: &str) -> Option<i64> {
-    if (tz.starts_with('+') || tz.starts_with('-')) && tz.len() == 5 {
-        let sign = if tz.starts_with('-') { -1 } else { 1 };
-        let hh: i64 = tz[1..3].parse().ok()?;
-        let mm: i64 = tz[3..5].parse().ok()?;
+    let bytes = tz.as_bytes();
+    if bytes.len() == 5
+        && (bytes[0] == b'+' || bytes[0] == b'-')
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        let sign = if bytes[0] == b'-' { -1 } else { 1 };
+        let hh: i64 = tz.get(1..3)?.parse().ok()?;
+        let mm: i64 = tz.get(3..5)?.parse().ok()?;
         if hh > 23 || mm > 59 {
             return None;
         }
@@ -595,4 +599,24 @@ fn format_unix_iso(unix_secs: i64) -> String {
     let sec = rem % 60;
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.000Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w1b_parse_tz_offset_handles_non_ascii_without_panic() {
+        assert_eq!(parse_tz_offset("+1\u{e9}0"), None);
+        assert_eq!(parse_tz_offset("+1\u{80}0"), None);
+        assert_eq!(parse_tz_offset("+12\u{e9}0"), None);
+        assert_eq!(parse_tz_offset("+0800"), Some(8 * 3600));
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Tue, 08 Dec 2026 10:00:00 +1\u{e9}0"),
+            None
+        );
+        let eml = b"From: a@b.test\r\nDate: Tue, 08 Dec 2026 10:00:00 +1\xe90\r\n\r\nhi";
+        let parsed = parse(eml).unwrap();
+        assert!(parsed["date"].is_null());
+    }
 }
