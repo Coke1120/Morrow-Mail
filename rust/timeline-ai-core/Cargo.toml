@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+getrandom = "0.2"
 morrow-ipc-dispatcher = { path = "../ipc-dispatcher" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rusqlite = { version = "0.38", features = ["bundled", "serialize", "functions"] }

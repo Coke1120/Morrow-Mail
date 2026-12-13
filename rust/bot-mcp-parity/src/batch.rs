@@ -161,7 +161,10 @@ impl Batch {
                 if !matches!(code, "NOT_FOUND" | "UNSUPPORTED_OPERATION") {
                     self.stopped = Some(code.to_owned());
                 }
-                item["state"] = json!(if matches!(code, "INTERNAL" | "UNAUTHENTICATED") {
+                item["state"] = json!(if matches!(
+                    code,
+                    "INTERNAL" | "UNAUTHENTICATED" | "WRITE_OUTCOME_UNCONFIRMED"
+                ) {
                     "unknown"
                 } else {
                     "failed"
@@ -271,6 +274,41 @@ mod tests {
         let result = batch.finish().unwrap();
         assert_eq!(result["data"]["stopped"], UNCONFIRMED);
         assert_eq!(result["data"]["results"][0]["state"], "unknown");
+        assert_eq!(result["data"]["results"][1]["state"], "not_attempted");
+    }
+
+    #[test]
+    fn write_outcome_unconfirmed_error_is_recorded_as_unknown_and_stops_batch() {
+        let operation = "mail.archive";
+        let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let other = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
+        let mut batch = Batch::new(
+            operation,
+            &json!({"accountId":"alpha","items":[
+                {"messageId":"m1","requestId":id}, {"messageId":"m2","requestId":other}
+            ]}),
+        )
+        .ok()
+        .unwrap();
+        let reply = verify_reply(
+            operation,
+            id,
+            id,
+            409,
+            "application/json",
+            br#"{"apiVersion":"1.0","ok":false,"requestId":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","installationId":null,"error":{"code":"WRITE_OUTCOME_UNCONFIRMED"}}"#,
+        );
+        assert!(
+            reply.is_ok(),
+            "contract must accept WRITE_OUTCOME_UNCONFIRMED: {:?}",
+            reply.err()
+        );
+        assert!(batch.record(reply));
+        assert!(batch.next_call().is_none());
+        let result = batch.finish().unwrap();
+        assert_eq!(result["data"]["stopped"], UNCONFIRMED);
+        assert_eq!(result["data"]["results"][0]["state"], "unknown");
+        assert_eq!(result["data"]["results"][0]["errorCode"], UNCONFIRMED);
         assert_eq!(result["data"]["results"][1]["state"], "not_attempted");
     }
 }

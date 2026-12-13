@@ -729,14 +729,14 @@ mod tests {
 
     #[test]
     fn csprng_and_config_symlink_hardlink_guards_hold() {
-        let u1 = runtime::new_uuid();
-        let u2 = runtime::new_uuid();
+        let u1 = runtime::new_uuid().unwrap();
+        let u2 = runtime::new_uuid().unwrap();
         assert_ne!(u1, u2);
         assert_eq!(u1.len(), 36);
         assert_eq!(&u1[14..15], "4");
 
-        let t1 = runtime::random_token();
-        let t2 = runtime::random_token();
+        let t1 = runtime::random_token().unwrap();
+        let t2 = runtime::random_token().unwrap();
         assert_ne!(t1, t2);
         assert_eq!(t1.len(), 43);
 

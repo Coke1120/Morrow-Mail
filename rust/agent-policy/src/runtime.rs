@@ -58,9 +58,9 @@ pub(crate) struct ProfileRuntime {
 }
 
 impl ProfileRuntime {
-    fn new(profile_dir: &Path) -> Self {
-        Self {
-            nonce: format!("rt-{}", new_uuid()),
+    fn try_new(profile_dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            nonce: format!("rt-{}", new_uuid()?),
             consent_epoch: 0,
             consent_blocked: false,
             request_epoch: 0,
@@ -70,7 +70,7 @@ impl ProfileRuntime {
             paused: HashSet::new(),
             ended: HashSet::new(),
         }
-        .with_seed(profile_dir)
+        .with_seed(profile_dir))
     }
 
     fn with_seed(self, _profile_dir: &Path) -> Self {
@@ -82,14 +82,16 @@ pub(crate) fn with_runtime<R>(
     profile_dir: &Path,
     f: impl FnOnce(&mut ProfileRuntime) -> R,
 ) -> Result<R, String> {
+    use std::collections::hash_map::Entry;
     let key = fs::canonicalize(profile_dir).unwrap_or_else(|_| profile_dir.to_path_buf());
     let lock = RUNTIMES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = lock
         .lock()
         .map_err(|_| "Agent policy runtime state poisoned".to_owned())?;
-    let entry = guard
-        .entry(key.clone())
-        .or_insert_with(|| ProfileRuntime::new(&key));
+    let entry = match guard.entry(key.clone()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(ProfileRuntime::try_new(&key)?),
+    };
     if let Some(pending) = &entry.pending_login {
         if now_ms() >= pending.expires_at {
             if let Some(expired) = entry.pending_login.take() {
@@ -112,70 +114,35 @@ pub(crate) fn now_ms() -> i64 {
     .unwrap_or(0)
 }
 
-#[cfg(unix)]
-fn read_urandom(out: &mut [u8]) -> bool {
-    let Ok(mut file) = std::fs::File::open("/dev/urandom") else {
-        return false;
-    };
-    file.read_exact(out).is_ok()
+fn fill_csprng_bytes_with(
+    out: &mut [u8],
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<(), String> {
+    fill(out).map_err(|_| "System CSPRNG unavailable".to_owned())
 }
 
-fn fill_csprng_bytes(out: &mut [u8]) {
-    #[cfg(unix)]
-    if read_urandom(out) {
-        return;
-    }
-
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-
-    let mut written = 0usize;
-    let mut block_idx = 0u64;
-    while written < out.len() {
-        let mut h = Sha256::new();
-        h.update(b"morrow-ai-csprng-v1:");
-        h.update(std::process::id().to_le_bytes());
-        h.update(SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-        h.update(now_ms().to_le_bytes());
-        h.update(block_idx.to_le_bytes());
-        for round in 0..8u64 {
-            let state = RandomState::new();
-            let mut hasher = state.build_hasher();
-            hasher.write_u64(round);
-            hasher.write_u64(block_idx);
-            h.update(hasher.finish().to_le_bytes());
-            h.update(
-                state
-                    .hash_one(round.wrapping_add(0x9e37_79b9_7f4a_7c15))
-                    .to_le_bytes(),
-            );
-        }
-        let digest = h.finalize();
-        let take = (out.len() - written).min(digest.len());
-        out[written..written + take].copy_from_slice(&digest[..take]);
-        written += take;
-        block_idx += 1;
-    }
+fn fill_csprng_bytes(out: &mut [u8]) -> Result<(), String> {
+    fill_csprng_bytes_with(out, getrandom::getrandom)
 }
 
-pub(crate) fn new_uuid() -> String {
+pub(crate) fn new_uuid() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    fill_csprng_bytes(&mut bytes);
+    fill_csprng_bytes(&mut bytes)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
+    Ok(format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0], bytes[1], bytes[2], bytes[3],
         bytes[4], bytes[5], bytes[6], bytes[7],
         bytes[8], bytes[9], bytes[10], bytes[11],
         bytes[12], bytes[13], bytes[14], bytes[15],
-    )
+    ))
 }
 
-pub(crate) fn random_token() -> String {
+pub(crate) fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    fill_csprng_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
+    fill_csprng_bytes(&mut bytes)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 fn ensure_safe_config_path_shape(path: &Path) -> Result<&Path, String> {
@@ -439,35 +406,122 @@ pub fn migrate_legacy_plaintext_api_key(
     Ok(true)
 }
 
+fn trim_non_empty(value: &Value, key: &str) -> Option<String> {
+    value[key]
+        .as_str()
+        .map(crate::js::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn read_legacy_ai_config_secret(host: &dyn SpokeHost) -> Result<Value, String> {
+    let Some(raw) = host.read_secret("ai-config")? else {
+        return Ok(json!({}));
+    };
+    Ok(serde_json::from_str::<Value>(&raw)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({})))
+}
+
 pub(crate) fn load_config_record(
     host: &dyn SpokeHost,
     profile_dir: &Path,
 ) -> Result<config::Config, String> {
-    let env_key = std::env::var("MORROW_AI_API_KEY").ok();
-    load_config_record_with_env(host, profile_dir, env_key.as_deref())
+    let env_base_url = std::env::var("MORROW_AI_BASE_URL").ok();
+    let env_model = std::env::var("MORROW_AI_MODEL").ok();
+    let env_api_key = std::env::var("MORROW_AI_API_KEY").ok();
+    let env_xai_key = std::env::var("XAI_API_KEY").ok();
+    load_config_record_with_env_vars(
+        host,
+        profile_dir,
+        env_base_url.as_deref(),
+        env_model.as_deref(),
+        env_api_key.as_deref(),
+        env_xai_key.as_deref(),
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn load_config_record_with_env(
     host: &dyn SpokeHost,
     profile_dir: &Path,
     env_api_key: Option<&str>,
 ) -> Result<config::Config, String> {
-    let mut file = read_json_or_empty(&profile_dir.join("ai.json"));
-    // Prefer SecretStore for the API key; only fall back to legacy ai.json and then MORROW_AI_API_KEY when absent.
-    let secret_key = read_api_key_secret(host)?;
-    if !secret_key.is_empty() {
-        file["apiKey"] = Value::String(secret_key);
+    load_config_record_with_env_vars(host, profile_dir, None, None, env_api_key, None)
+}
+
+pub(crate) fn load_config_record_with_env_vars(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    env_base_url: Option<&str>,
+    env_model: Option<&str>,
+    env_api_key: Option<&str>,
+    env_xai_key: Option<&str>,
+) -> Result<config::Config, String> {
+    let file_cfg = read_json_or_empty(&profile_dir.join("ai.json"));
+    let secret_cfg = read_legacy_ai_config_secret(host)?;
+
+    let mut file = serde_json::Map::new();
+    if let Some(url) =
+        trim_non_empty(&file_cfg, "baseUrl").or_else(|| trim_non_empty(&secret_cfg, "baseUrl"))
+    {
+        file.insert("baseUrl".to_owned(), Value::String(url));
     }
-    let has_saved_key = !file["apiKey"]
-        .as_str()
-        .map(str::trim)
-        .unwrap_or("")
-        .is_empty();
-    let env = match (!has_saved_key).then_some(env_api_key).flatten() {
-        Some(key) if !key.trim().is_empty() => json!({ "MORROW_AI_API_KEY": key }),
-        _ => json!({}),
+    if let Some(model) =
+        trim_non_empty(&file_cfg, "model").or_else(|| trim_non_empty(&secret_cfg, "model"))
+    {
+        file.insert("model".to_owned(), Value::String(model));
+    }
+    if let Some(auth_mode) =
+        trim_non_empty(&file_cfg, "authMode").or_else(|| trim_non_empty(&secret_cfg, "authMode"))
+    {
+        file.insert("authMode".to_owned(), Value::String(auth_mode));
+    }
+    if let Some(cg_model) = trim_non_empty(&file_cfg, "chatgptModel")
+        .or_else(|| trim_non_empty(&secret_cfg, "chatgptModel"))
+    {
+        file.insert("chatgptModel".to_owned(), Value::String(cg_model));
+    }
+
+    // Prefer SecretStore for the API key; only fall back to legacy ai.json, ai-config secret,
+    // and then MORROW_AI_API_KEY / XAI_API_KEY when absent.
+    let secret_key = read_api_key_secret(host)?;
+    let saved_key = if !secret_key.is_empty() {
+        Some(secret_key)
+    } else {
+        trim_non_empty(&file_cfg, "apiKey").or_else(|| trim_non_empty(&secret_cfg, "apiKey"))
     };
-    Ok(config::load(&file, &env))
+    if let Some(key) = saved_key {
+        file.insert("apiKey".to_owned(), Value::String(key));
+    }
+
+    let mut env = serde_json::Map::new();
+    if !file.contains_key("baseUrl") {
+        if let Some(url) = env_base_url.map(crate::js::trim).filter(|s| !s.is_empty()) {
+            env.insert(
+                "MORROW_AI_BASE_URL".to_owned(),
+                Value::String(url.to_owned()),
+            );
+        }
+    }
+    if !file.contains_key("model") {
+        if let Some(model) = env_model.map(crate::js::trim).filter(|s| !s.is_empty()) {
+            env.insert("MORROW_AI_MODEL".to_owned(), Value::String(model.to_owned()));
+        }
+    }
+    if !file.contains_key("apiKey") {
+        if let Some(key) = env_api_key.map(crate::js::trim).filter(|s| !s.is_empty()) {
+            env.insert(
+                "MORROW_AI_API_KEY".to_owned(),
+                Value::String(key.to_owned()),
+            );
+        } else if let Some(key) = env_xai_key.map(crate::js::trim).filter(|s| !s.is_empty()) {
+            env.insert("XAI_API_KEY".to_owned(), Value::String(key.to_owned()));
+        }
+    }
+
+    Ok(config::load(&Value::Object(file), &Value::Object(env)))
 }
 
 pub(crate) fn public_config_json(cfg: &config::Config) -> Value {
@@ -487,12 +541,19 @@ fn read_api_key_secret(host: &dyn SpokeHost) -> Result<String, String> {
     let Some(raw) = host.read_secret(API_KEY_SECRET)? else {
         return Ok(String::new());
     };
-    let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    Ok(parsed["apiKey"]
-        .as_str()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned())
+    let trimmed = crate::js::trim(&raw);
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.starts_with('{') {
+        let parsed: Value = serde_json::from_str(trimmed).unwrap_or(Value::Null);
+        return Ok(parsed["apiKey"]
+            .as_str()
+            .map(crate::js::trim)
+            .unwrap_or("")
+            .to_owned());
+    }
+    Ok(trimmed.to_owned())
 }
 
 pub(crate) fn save_config_record(
@@ -615,6 +676,7 @@ pub(crate) fn grant_consent(
     let account = chatgpt_status(host, profile_dir)?;
     let target = consent::target(cfg.host_record(), &account, None).map_err(|e| e.message)?;
 
+    let consent_id = new_uuid()?;
     with_runtime(profile_dir, |rt| {
         rt.consent_epoch += 1;
         rt.consent_blocked = true;
@@ -625,7 +687,7 @@ pub(crate) fn grant_consent(
     }
 
     let record = json!({
-        "id": new_uuid(),
+        "id": consent_id,
         "format": "ai-background-v1",
         "fingerprint": target.fingerprint(),
         "scopes": { "core": 1, "background": 1 },
@@ -647,7 +709,7 @@ pub(crate) fn revoke_consent(
         rt.consent_epoch += 1;
     })?;
     let record = json!({
-        "id": new_uuid(),
+        "id": new_uuid()?,
         "format": "ai-background-v1",
         "background": false,
     });
@@ -949,7 +1011,7 @@ pub(crate) fn chatgpt_start(
     };
 
     if data["hostId"].as_str().unwrap_or("").is_empty() {
-        data["hostId"] = Value::String(format!("urn:uuid:{}", new_uuid()));
+        data["hostId"] = Value::String(format!("urn:uuid:{}", new_uuid()?));
         write_chatgpt_store(host, &data)?;
     }
 
@@ -965,9 +1027,9 @@ pub(crate) fn chatgpt_start(
     })?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let redirect_uri = format!("http://127.0.0.1:{}/auth/callback", addr.port());
-    let state = random_token();
-    let nonce = random_token();
-    let verifier = random_token();
+    let state = random_token()?;
+    let nonce = random_token()?;
+    let verifier = random_token()?;
     let authorize_url = build_chatgpt_authorize_url(
         data["hostId"].as_str().unwrap_or(""),
         &redirect_uri,
@@ -1713,4 +1775,18 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csprng_fails_closed_when_entropy_unavailable() {
+        let mut buf = [0u8; 32];
+        let err = fill_csprng_bytes_with(&mut buf, |_| Err(getrandom::Error::UNSUPPORTED))
+            .unwrap_err();
+        assert!(err.contains("CSPRNG"));
+        assert_eq!(buf, [0u8; 32]);
+    }
 }

@@ -1,10 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-static UUID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -84,29 +80,20 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-pub fn new_uuid_v4() -> String {
+fn new_uuid_v4_with(fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>) -> io::Result<String> {
     let mut bytes = [0u8; 16];
-    let filled = File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !filled {
-        let seq = UUID_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0u128, |d| d.as_nanos());
-        let seed = format!("morrow-{seq}-{nanos}-{}", std::process::id());
-        let digest = sha256_hex(seed.as_bytes());
-        for (i, slot) in bytes.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).unwrap_or(0);
-        }
-    }
+    fill(&mut bytes).map_err(|_| io::Error::other("System CSPRNG unavailable for UUID generation"))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
+    Ok(format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
+    ))
+}
+
+pub fn new_uuid_v4() -> io::Result<String> {
+    new_uuid_v4_with(getrandom::getrandom)
 }
 
 pub fn is_valid_uuid(text: &str) -> bool {
@@ -280,7 +267,7 @@ pub fn write_atomic_nofollow(dest: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
             ));
         }
     }
-    let tmp = real_parent.join(format!(".timeline-{}.tmp", new_uuid_v4()));
+    let tmp = real_parent.join(format!(".timeline-{}.tmp", new_uuid_v4()?));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -302,4 +289,21 @@ pub fn write_atomic_nofollow(dest: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
         return Err(e);
     }
     Ok(clean_dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_uuid_v4_uses_csprng_and_fails_closed_when_unavailable() {
+        let u1 = new_uuid_v4().unwrap();
+        let u2 = new_uuid_v4().unwrap();
+        assert_ne!(u1, u2);
+        assert!(is_valid_uuid(&u1));
+        assert!(is_valid_uuid(&u2));
+
+        let err = new_uuid_v4_with(|_| Err(getrandom::Error::UNSUPPORTED)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
 }

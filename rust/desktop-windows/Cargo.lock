@@ -1829,6 +1829,7 @@ name = "morrow-agent-policy"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "getrandom 0.2.17",
  "morrow-ipc-dispatcher",
  "regex",
  "reqwest",
@@ -2169,6 +2170,7 @@ name = "morrow-timeline-ai-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "getrandom 0.2.17",
  "morrow-ipc-dispatcher",
  "reqwest",
  "rusqlite",
