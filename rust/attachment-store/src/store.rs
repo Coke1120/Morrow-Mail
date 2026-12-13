@@ -1760,24 +1760,7 @@ pub fn handle_open_attachment_externally(
 
     let base_tmp = resolve_external_open_base(payload, cfg!(test));
     let clean_dir = fs_nofollow::create_private_dir_nofollow(&base_tmp)?;
-    let safe_suffix: String = filename
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric()
-                || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')' | '[' | ']')
-            {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(120)
-        .collect();
-    let safe_suffix = if safe_suffix.is_empty() {
-        "attachment".to_string()
-    } else {
-        safe_suffix
-    };
+    let safe_suffix = external_open_safe_suffix(filename);
     let leaf = format!("{}-{safe_suffix}", next_uuid_like());
 
     guard.emit_progress(host, "waitingToSave", json!({}));
@@ -2398,6 +2381,33 @@ pub fn handle_cancel_attachment_request(
     Ok(Value::Bool(found))
 }
 
+/// Build a filesystem-safe, bounded temp-filename suffix for external attachment open.
+///
+/// Trims trailing `.` and whitespace after `.take(120)` truncation so neither source names
+/// nor names truncated onto `.` or `' '` create Windows-invalid path segments, falling back
+/// to `"attachment"` when trimming leaves an empty string.
+pub fn external_open_safe_suffix(raw_name: &str) -> String {
+    let safe_suffix: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')' | '[' | ']')
+            {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(120)
+        .collect();
+    let trimmed = safe_suffix.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn resolve_save_target(payload: &Value, default_filename: &str) -> Result<PathBuf, Error> {
     if let Some(target_str) = payload
         .get("targetPath")
@@ -2602,6 +2612,106 @@ mod tests {
 
             fs::hard_link(&target, dir.0.join("mail.sqlite-wal")).unwrap();
             assert!(open_mail_readonly(Some(&dir.0)).is_err());
+        }
+    }
+
+    struct OpenTestHost {
+        profile: PathBuf,
+    }
+
+    impl SpokeHost for OpenTestHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.profile)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn external_open_safe_suffix_and_handler_trim_trailing_dots_whitespace_and_120_char_boundary() {
+        assert_eq!(external_open_safe_suffix("report.pdf. . "), "report.pdf");
+        assert_eq!(external_open_safe_suffix("..."), "attachment");
+        assert_eq!(external_open_safe_suffix("   "), "attachment");
+        assert_eq!(external_open_safe_suffix(". . "), "attachment");
+
+        let space_at_120 = format!("{} tail.pdf", "a".repeat(119));
+        assert_eq!(external_open_safe_suffix(&space_at_120), "a".repeat(119));
+
+        let dot_at_120 = format!("{}.pdf", "a".repeat(119));
+        assert_eq!(external_open_safe_suffix(&dot_at_120), "a".repeat(119));
+
+        let all_dots_to_120 = format!("{}report.pdf", ".".repeat(120));
+        assert_eq!(external_open_safe_suffix(&all_dots_to_120), "attachment");
+
+        let dir = TempDirGuard::new("open-suffix");
+        let db = Connection::open(dir.0.join("mail.sqlite")).unwrap();
+        let attachments = json!([
+            { "id": "att-trail", "filename": "invoice.pdf. ", "mimeType": "application/pdf", "size": 5, "storageUrl": "local:b1" },
+            { "id": "att-120-dot", "filename": dot_at_120, "mimeType": "application/pdf", "size": 5, "storageUrl": "local:b1" },
+            { "id": "att-only-dots", "filename": ". . ", "mimeType": "text/plain", "size": 5, "storageUrl": "local:b1" }
+        ])
+        .to_string();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 1000, 'password', 'imap', 0, 'ada', 'imap.invalid', 993, 1);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, attachments_json TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-1', 'acct-1', 'INBOX', 'Subj', 'Ada <ada@example.invalid>', '2026-07-10T10:00:00Z', ?1)",
+            [attachments],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b1', 'invoice.pdf', 'application/pdf', ?1)",
+            [b"hello".as_slice()],
+        )
+        .unwrap();
+        drop(db);
+
+        let temp_open = dir.0.join("open-tmp");
+        let mut host = OpenTestHost {
+            profile: dir.0.clone(),
+        };
+        for (att_id, expected_end) in [
+            ("att-trail", "-invoice.pdf"),
+            ("att-120-dot", &format!("-{}", "a".repeat(119))),
+            ("att-only-dots", "-attachment"),
+        ] {
+            let res = handle_open_attachment_externally(
+                &mut host,
+                &json!({
+                    "accountId": "acct-1",
+                    "emailId": "msg-1",
+                    "attachmentId": att_id,
+                    "tempDir": &temp_open,
+                }),
+            )
+            .unwrap();
+            let written = PathBuf::from(res["path"].as_str().unwrap());
+            let leaf = written.file_name().unwrap().to_str().unwrap();
+            assert!(!leaf.ends_with(['.', ' ']), "unexpected leaf: {leaf}");
+            assert!(
+                leaf.ends_with(expected_end),
+                "expected leaf {leaf} to end with {expected_end}"
+            );
+            assert_eq!(fs::read(&written).unwrap(), b"hello");
         }
     }
 }
