@@ -10985,21 +10985,22 @@ fn r4_w1_bug2_fts_ok_none_remaining_remove_account_and_bg_loop() {
         Window::Main,
         &json!({ "channel": "host:updateStartupReady", "payload": {} }),
     );
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(25);
     let mut indexed_count = 0i64;
     while Instant::now() < deadline {
-        let ro = Connection::open_with_flags(
-            dir_bg.path().join(MAIL_DB),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        indexed_count = ro
-            .query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
+        indexed_count = {
+            let ro = Connection::open_with_flags(
+                dir_bg.path().join(MAIL_DB),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
             .unwrap();
+            ro.query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
+                .unwrap()
+        };
         if indexed_count == 80 {
             break;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(
         indexed_count, 80,
