@@ -5,6 +5,8 @@ mod fixture_ipc;
 #[cfg(any(windows, test))]
 mod live;
 #[cfg(any(windows, test))]
+mod native_shell;
+#[cfg(any(windows, test))]
 mod receipt;
 #[cfg(any(windows, test))]
 mod single_instance;
