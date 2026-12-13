@@ -23557,6 +23557,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                s.set_nonblocking(false).unwrap();
                 trap_hits_srv.fetch_add(1, Ordering::SeqCst);
                 let _ = read_http_req_raw(&mut s);
                 let xml = r#"<clientConfig><incomingServer type="imap"><hostname>imap.trap.test</hostname><socketType>SSL</socketType></incomingServer></clientConfig>"#;
@@ -23580,6 +23581,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                s.set_nonblocking(false).unwrap();
                 let _ = read_http_req_raw(&mut s);
                 let resp = format!(
                     "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{trap_port}/secret.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -23668,6 +23670,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                s.set_nonblocking(false).unwrap();
                 let (req_line, _) = read_http_req_raw(&mut s);
                 let target = req_line.split_whitespace().nth(1).unwrap_or("");
                 let resp = if target.starts_with("/mail/config-v1.1.xml") {
@@ -23725,6 +23728,7 @@ mod tests {
         let idle_listener =
             std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let idle_port = idle_listener.local_addr().unwrap().port();
+        let (idle_tx, idle_rx) = std::sync::mpsc::channel::<()>();
         let idle_srv = std::thread::spawn(move || {
             use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
             let (mut stream, _) = idle_listener.accept().unwrap();
@@ -23742,7 +23746,7 @@ mod tests {
                     let _ = stream.write_all(b"* OK ");
                     let _ = stream.write_all(&vec![b'X'; 128 * 1024]);
                     let _ = stream.flush();
-                    std::thread::sleep(Duration::from_secs(3));
+                    let _ = idle_rx.recv_timeout(Duration::from_secs(5));
                     break;
                 }
                 line.clear();
@@ -23764,6 +23768,7 @@ mod tests {
         let cancel = ImapIdleCancelHandle::default();
         let started = std::time::Instant::now();
         let reason = rt.block_on(run_imap_inbox_idle_once(&target, 5_000, &cancel));
+        let _ = idle_tx.send(());
         assert!(
             matches!(reason, ImapIdleStopReason::TransientError(_)),
             "oversized unterminated IDLE line must stop with TransientError, got {reason:?}"
@@ -23779,6 +23784,7 @@ mod tests {
         let stall_listener =
             std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let stall_port = stall_listener.local_addr().unwrap().port();
+        let (stall_tx, stall_rx) = std::sync::mpsc::channel::<()>();
         let stall_srv = std::thread::spawn(move || {
             use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
             let (mut stream, _) = stall_listener.accept().unwrap();
@@ -23795,7 +23801,7 @@ mod tests {
                     let _ = stream.write_all(b"+ idling\r\n");
                     let _ = stream.write_all(b"* 1");
                     let _ = stream.flush();
-                    std::thread::sleep(Duration::from_millis(500));
+                    let _ = stall_rx.recv_timeout(Duration::from_secs(5));
                     break;
                 }
                 line.clear();
@@ -23813,6 +23819,7 @@ mod tests {
             &cancel,
             Duration::from_millis(60),
         ));
+        let _ = stall_tx.send(());
         assert!(
             matches!(stall_reason, ImapIdleStopReason::TransientError(ref m) if m.contains("timed out")),
             "partial IDLE line stall must hit line-level timeout, got {stall_reason:?}"
@@ -23824,12 +23831,14 @@ mod tests {
         let spam_listener =
             std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let spam_port = spam_listener.local_addr().unwrap().port();
+        let (spam_tx, spam_rx) = std::sync::mpsc::channel::<()>();
         let spam_srv = std::thread::spawn(move || {
             use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
             let (mut stream, _) = spam_listener.accept().unwrap();
             let mut rd = StdBufReader::new(stream.try_clone().unwrap());
             let _ = stream.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
             let mut line = String::new();
+            let mut idle_tag = "A003".to_owned();
             while rd.read_line(&mut line).unwrap_or(0) > 0 {
                 let t = line.trim();
                 let tag = t.split_whitespace().next().unwrap_or("A001");
@@ -23837,6 +23846,7 @@ mod tests {
                     let _ = stream.write_all(format!("{tag} OK done\r\n").as_bytes());
                     let _ = stream.flush();
                 } else if t.ends_with("IDLE") {
+                    idle_tag = tag.to_owned();
                     let _ = stream.write_all(b"+ idling\r\n");
                     for _ in 0..(MAX_IMAP_IDLE_LINES + 10) {
                         if stream.write_all(b"* OK keepalive\r\n").is_err() {
@@ -23844,10 +23854,18 @@ mod tests {
                         }
                     }
                     let _ = stream.flush();
+                } else if t == "DONE" {
+                    let _ =
+                        stream.write_all(format!("{idle_tag} OK IDLE terminated\r\n").as_bytes());
+                    let _ = stream.flush();
+                } else if t.contains("LOGOUT") {
+                    let _ = stream.write_all(format!("{tag} OK bye\r\n").as_bytes());
+                    let _ = stream.flush();
                     break;
                 }
                 line.clear();
             }
+            let _ = spam_rx.recv_timeout(Duration::from_secs(5));
         });
         let spam_target = ImapIdleTarget {
             effective_port: spam_port,
@@ -23855,6 +23873,7 @@ mod tests {
             ..target
         };
         let spam_reason = rt.block_on(run_imap_inbox_idle_once(&spam_target, 5_000, &cancel));
+        let _ = spam_tx.send(());
         assert!(
             matches!(spam_reason, ImapIdleStopReason::TransientError(ref m) if m.contains("line limit")),
             "excessive IDLE lines must stop at line budget, got {spam_reason:?}"
