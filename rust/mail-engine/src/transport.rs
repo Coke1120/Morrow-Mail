@@ -42,7 +42,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -316,6 +316,145 @@ async fn upgrade_tls_stream(
     Ok(Box::new(tls))
 }
 
+pub(crate) const MAX_IMAP_PROTOCOL_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_IMAP_FETCH_HEADER_LINE_BYTES: usize = 512 * 1024;
+const MAX_IMAP_IDLE_LINES: usize = 1024;
+const IMAP_IDLE_LINE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundedLineError {
+    Io,
+    Timeout,
+    LineTooLong,
+}
+
+/// Cancel-safe bounded line reader using `fill_buf` + `consume`.
+/// Partial bytes already read remain in `out` if cancelled by `tokio::select!`.
+pub(crate) async fn read_bounded_line_bytes<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<bool, BoundedLineError> {
+    loop {
+        if out.len() > max_bytes {
+            return Err(BoundedLineError::LineTooLong);
+        }
+        let available = reader.fill_buf().await.map_err(|_| BoundedLineError::Io)?;
+        if available.is_empty() {
+            return Ok(!out.is_empty());
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                let consume_len = max_bytes.saturating_sub(out.len()).min(take);
+                reader.consume(consume_len);
+                return Err(BoundedLineError::LineTooLong);
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(true);
+        }
+        let avail_len = available.len();
+        if out.len().saturating_add(avail_len) > max_bytes {
+            let consume_len = max_bytes.saturating_sub(out.len());
+            reader.consume(consume_len);
+            return Err(BoundedLineError::LineTooLong);
+        }
+        out.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
+pub(crate) async fn read_bounded_line_bytes_timeout<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    timeout: Duration,
+    max_bytes: usize,
+    timeout_msg: &str,
+    io_msg: &str,
+    too_long_msg: &str,
+) -> Result<bool, String> {
+    out.clear();
+    match tokio::time::timeout(timeout, read_bounded_line_bytes(reader, out, max_bytes)).await {
+        Err(_) => Err(timeout_msg.to_owned()),
+        Ok(Err(BoundedLineError::Io)) => Err(io_msg.to_owned()),
+        Ok(Err(BoundedLineError::Timeout)) => Err(timeout_msg.to_owned()),
+        Ok(Err(BoundedLineError::LineTooLong)) => Err(too_long_msg.to_owned()),
+        Ok(Ok(got)) => Ok(got),
+    }
+}
+
+pub(crate) async fn read_bounded_line_timeout<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    timeout: Duration,
+    max_bytes: usize,
+    timeout_msg: &str,
+    io_msg: &str,
+    too_long_msg: &str,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    let got = read_bounded_line_bytes_timeout(
+        reader,
+        &mut buf,
+        timeout,
+        max_bytes,
+        timeout_msg,
+        io_msg,
+        too_long_msg,
+    )
+    .await?;
+    if !got {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+async fn read_bounded_line_idle<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    line_timeout: Duration,
+) -> Result<bool, BoundedLineError> {
+    let mut line_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        if out.len() > max_bytes {
+            return Err(BoundedLineError::LineTooLong);
+        }
+        if !out.is_empty() && line_deadline.is_none() {
+            line_deadline = Some(tokio::time::Instant::now() + line_timeout);
+        }
+        let available = match line_deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, reader.fill_buf()).await {
+                Ok(res) => res.map_err(|_| BoundedLineError::Io)?,
+                Err(_) => return Err(BoundedLineError::Timeout),
+            },
+            None => reader.fill_buf().await.map_err(|_| BoundedLineError::Io)?,
+        };
+        if available.is_empty() {
+            return Ok(!out.is_empty());
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                let consume_len = max_bytes.saturating_sub(out.len()).min(take);
+                reader.consume(consume_len);
+                return Err(BoundedLineError::LineTooLong);
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(true);
+        }
+        let avail_len = available.len();
+        if out.len().saturating_add(avail_len) > max_bytes {
+            let consume_len = max_bytes.saturating_sub(out.len());
+            reader.consume(consume_len);
+            return Err(BoundedLineError::LineTooLong);
+        }
+        out.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
 fn is_imap_untagged_ok(line: &str) -> bool {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let Some(rest) = trimmed.strip_prefix('*') else {
@@ -350,11 +489,16 @@ async fn connect_imap_stream(
         };
         let (rd, wr) = tokio::io::split(boxed);
         let mut reader = BufReader::new(rd);
-        let mut greeting = String::new();
-        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut greeting))
-            .await
-            .map_err(|_| "IMAP greeting timed out.".to_owned())?
-            .map_err(|_| "IMAP greeting failed.".to_owned())?;
+        let greeting = read_bounded_line_timeout(
+            &mut reader,
+            Duration::from_secs(10),
+            MAX_IMAP_PROTOCOL_LINE_BYTES,
+            "IMAP greeting timed out.",
+            "IMAP greeting failed.",
+            "IMAP greeting exceeded size limit.",
+        )
+        .await?
+        .ok_or_else(|| "IMAP greeting failed.".to_owned())?;
         if !is_imap_untagged_ok(&greeting) {
             return Err("IMAP server did not greet with OK.".to_owned());
         }
@@ -365,11 +509,16 @@ async fn connect_imap_stream(
     // Explicit STARTTLS (port 143): read greeting, check STARTTLS capability, upgrade via TLS, never downgrade.
     let (rd, mut wr) = tokio::io::split(tcp);
     let mut reader = BufReader::new(rd);
-    let mut greeting = String::new();
-    tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut greeting))
-        .await
-        .map_err(|_| "IMAP greeting timed out.".to_owned())?
-        .map_err(|_| "IMAP greeting failed.".to_owned())?;
+    let greeting = read_bounded_line_timeout(
+        &mut reader,
+        Duration::from_secs(10),
+        MAX_IMAP_PROTOCOL_LINE_BYTES,
+        "IMAP greeting timed out.",
+        "IMAP greeting failed.",
+        "IMAP greeting exceeded size limit.",
+    )
+    .await?
+    .ok_or_else(|| "IMAP greeting failed.".to_owned())?;
     if !is_imap_untagged_ok(&greeting) {
         return Err("IMAP server did not greet with OK.".to_owned());
     }
@@ -503,6 +652,96 @@ async fn connect_smtp_stream(
     Ok((BufReader::new(rd_tls), wr_tls))
 }
 
+const MAX_AUTOCONFIG_REDIRECTS: usize = 4;
+
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    !v4.is_private()
+        && !v4.is_loopback()
+        && !v4.is_link_local()
+        && !v4.is_broadcast()
+        && !v4.is_documentation()
+        && !v4.is_unspecified()
+        && !v4.is_multicast()
+        && octets[0] != 0
+        && !(octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        && !(octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        && !(octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        && octets[0] < 240
+}
+
+fn is_public_autoconfig_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(mapped);
+            }
+            let segs = v6.segments();
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+                let v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return is_public_ipv4(v4);
+            }
+            if segs[0] == 0x2002 {
+                let v4 = Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    segs[1] as u8,
+                    (segs[2] >> 8) as u8,
+                    segs[2] as u8,
+                );
+                if !is_public_ipv4(v4) {
+                    return false;
+                }
+            }
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+                && (segs[0] & 0xffc0) != 0xfec0
+                && !(segs[0] == 0x2001 && segs[1] == 0x0db8)
+                && !(segs[0] == 0x2001 && segs[1] == 0)
+                && !(segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+        }
+    }
+}
+
+fn validate_autoconfig_hop_url_with_resolver<F>(
+    raw_url: &str,
+    mut resolve_ips: F,
+) -> Option<(Url, String, Vec<SocketAddr>)>
+where
+    F: FnMut(&str, u16) -> Option<Vec<SocketAddr>>,
+{
+    let url = Url::parse(raw_url).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let raw_host = url.host_str()?;
+    let host = discovery::public_host(raw_host)?;
+    if host.ends_with(".internal")
+        || host.ends_with(".localdomain")
+        || host.ends_with(".home.arpa")
+        || !host
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
+    {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    let addrs = resolve_ips(&host, port)?;
+    if addrs.is_empty() || !addrs.iter().all(|addr| is_public_autoconfig_ip(addr.ip())) {
+        return None;
+    }
+    Some((url, host, addrs))
+}
+
 struct LiveLookup {
     overrides: TestLoopbackEndpoints,
 }
@@ -524,41 +763,100 @@ impl Lookup for LiveLookup {
     }
 
     fn xml(&mut self, raw_url: &str, timeout_ms: u64) -> Option<(String, String)> {
-        let target_url = if let Some(port) = self.overrides.autoconfig_port {
-            let parsed = Url::parse(raw_url).ok()?;
-            let pq = match parsed.query() {
-                Some(q) => format!("{}?{q}", parsed.path()),
-                None => parsed.path().to_owned(),
-            };
-            format!("http://127.0.0.1:{port}{pq}")
-        } else {
-            raw_url.to_owned()
-        };
-        let session = HttpSession::new(
-            Duration::from_millis(timeout_ms),
-            Policy::limited(4),
-            self.overrides.autoconfig_port.is_none(),
-        )
-        .ok()?;
-        session.block_on(async {
-            let resp = session
-                .client()
-                .get(&target_url)
-                .header("accept", "application/xml, text/xml")
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
+        let rt = tokio_rt().ok()?;
+        struct RtShutdown(Option<tokio::runtime::Runtime>);
+        impl Drop for RtShutdown {
+            fn drop(&mut self) {
+                if let Some(rt) = self.0.take() {
+                    rt.shutdown_background();
+                }
+            }
+        }
+        let rt_guard = RtShutdown(Some(rt));
+        let rt_ref = rt_guard.0.as_ref()?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+        let mut current_url_str = raw_url.to_owned();
+
+        for hop in 0..=MAX_AUTOCONFIG_REDIRECTS {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return None;
             }
-            let final_url = if self.overrides.autoconfig_port.is_some() {
-                raw_url.to_owned()
-            } else {
-                resp.url().to_string()
-            };
-            let body = read_bounded_text(resp, MAX_HTTP_BODY_BYTES).await.ok()?;
-            Some((final_url, body))
-        })
+            let (validated_url, wire_url, pinned_host, pinned_addrs) =
+                if let Some(port) = self.overrides.autoconfig_port {
+                    let (parsed, _host, _addrs) =
+                        validate_autoconfig_hop_url_with_resolver(&current_url_str, |_h, p| {
+                            Some(vec![SocketAddr::from((Ipv4Addr::new(93, 184, 216, 34), p))])
+                        })?;
+                    let pq = match parsed.query() {
+                        Some(q) => format!("{}?{q}", parsed.path()),
+                        None => parsed.path().to_owned(),
+                    };
+                    let wire = format!("http://127.0.0.1:{port}{pq}");
+                    (parsed, wire, None, Vec::new())
+                } else {
+                    let (parsed, host, addrs) =
+                        validate_autoconfig_hop_url_with_resolver(&current_url_str, |h, p| {
+                            (h, p).to_socket_addrs().ok().map(|it| it.collect())
+                        })?;
+                    let wire = parsed.to_string();
+                    (parsed, wire, Some(host), addrs)
+                };
+
+            let mut builder = reqwest::Client::builder()
+                .timeout(remaining)
+                .redirect(Policy::none())
+                .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
+                .pool_max_idle_per_host(0);
+            if let Some(ref host) = pinned_host {
+                builder = builder.resolve_to_addrs(host, &pinned_addrs);
+            }
+            let client = builder.build().ok()?;
+            enum HopOutcome {
+                Redirect(String),
+                Body(String),
+                Failed,
+            }
+            let outcome = rt_ref.block_on(async {
+                let Ok(resp) = client
+                    .get(&wire_url)
+                    .header("accept", "application/xml, text/xml")
+                    .send()
+                    .await
+                else {
+                    return HopOutcome::Failed;
+                };
+                if resp.status().is_redirection() {
+                    let Some(loc) = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                    else {
+                        return HopOutcome::Failed;
+                    };
+                    return HopOutcome::Redirect(loc.to_owned());
+                }
+                if !resp.status().is_success() {
+                    return HopOutcome::Failed;
+                }
+                match read_bounded_text(resp, MAX_HTTP_BODY_BYTES).await {
+                    Ok(body) => HopOutcome::Body(body),
+                    Err(_) => HopOutcome::Failed,
+                }
+            });
+            match outcome {
+                HopOutcome::Body(body) => return Some((validated_url.to_string(), body)),
+                HopOutcome::Redirect(loc) => {
+                    if hop == MAX_AUTOCONFIG_REDIRECTS {
+                        return None;
+                    }
+                    let next = validated_url.join(&loc).ok()?;
+                    current_url_str = next.to_string();
+                }
+                HopOutcome::Failed => return None,
+            }
+        }
+        None
     }
 
     fn srv(&mut self, name: &str, _timeout_ms: u64) -> Vec<Srv> {
@@ -908,14 +1206,23 @@ async fn read_imap_tagged<R: AsyncBufReadExt + Unpin>(
     tag: &str,
 ) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
+    let mut total_bytes = 0usize;
     for _ in 0..512 {
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
-            .await
-            .map_err(|_| "IMAP server timed out.".to_owned())?
-            .map_err(|_| "IMAP connection closed unexpectedly.".to_owned())?;
-        if n == 0 {
+        let Some(line) = read_bounded_line_timeout(
+            reader,
+            Duration::from_secs(10),
+            MAX_IMAP_PROTOCOL_LINE_BYTES,
+            "IMAP server timed out.",
+            "IMAP connection closed unexpectedly.",
+            "IMAP response exceeded size limit.",
+        )
+        .await?
+        else {
             return Err("IMAP server closed the connection.".to_owned());
+        };
+        total_bytes = total_bytes.saturating_add(line.len());
+        if total_bytes > MAX_IMAP_RESPONSE_BYTES {
+            return Err("IMAP response exceeded size limit.".to_owned());
         }
         let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
         if let Some(ok) = parse_imap_tagged_status(&trimmed, tag) {
@@ -1032,13 +1339,20 @@ async fn read_smtp_reply_lines_async<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
 ) -> Option<(u16, Vec<String>)> {
     let mut lines = Vec::new();
-    loop {
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
-            .await
-            .ok()?
-            .ok()?;
-        if n == 0 {
+    let mut total_bytes = 0usize;
+    for _ in 0..512 {
+        let line = read_bounded_line_timeout(
+            reader,
+            Duration::from_secs(10),
+            MAX_IMAP_PROTOCOL_LINE_BYTES,
+            "SMTP timeout",
+            "SMTP IO error",
+            "SMTP line too long",
+        )
+        .await
+        .ok()??;
+        total_bytes = total_bytes.saturating_add(line.len());
+        if total_bytes > MAX_IMAP_RESPONSE_BYTES {
             return None;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -1063,6 +1377,7 @@ async fn read_smtp_reply_lines_async<R: AsyncBufReadExt + Unpin>(
             return Some((code, lines));
         }
     }
+    None
 }
 
 async fn read_smtp_reply_async<R: AsyncBufReadExt + Unpin>(
@@ -2616,6 +2931,27 @@ fn map_oauth_refresh_error(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn refresh_oauth_token_for_transfer(
+    host: &mut dyn SpokeHost,
+    account: &AccountRecord,
+    key: &str,
+    blob: &StoredGrantBlob,
+    failed_access_token: Option<&str>,
+    overrides: &TestLoopbackEndpoints,
+) -> Result<StoredGrantBlob, Value> {
+    refresh_oauth_token_locked_inner(
+        host,
+        None,
+        account,
+        key,
+        blob,
+        failed_access_token,
+        overrides,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn refresh_oauth_token_locked(
     host: &mut dyn SpokeHost,
     db: &rusqlite::Connection,
@@ -2626,6 +2962,60 @@ fn refresh_oauth_token_locked(
     overrides: &TestLoopbackEndpoints,
     shared_session: Option<&HttpSession>,
 ) -> Result<StoredGrantBlob, Value> {
+    refresh_oauth_token_locked_inner(
+        host,
+        Some(db),
+        account,
+        key,
+        blob,
+        failed_access_token,
+        overrides,
+        shared_session,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_oauth_token_locked_inner(
+    host: &mut dyn SpokeHost,
+    db: Option<&rusqlite::Connection>,
+    account: &AccountRecord,
+    key: &str,
+    blob: &StoredGrantBlob,
+    failed_access_token: Option<&str>,
+    overrides: &TestLoopbackEndpoints,
+    shared_session: Option<&HttpSession>,
+) -> Result<StoredGrantBlob, Value> {
+    let mark_auth_error = |conn_opt: Option<&rusqlite::Connection>| {
+        if let Some(conn) = conn_opt {
+            if is_primary_mail_secret_key(account, key) {
+                set_auth_error(conn, &account.id, Some(REAUTH_PROMPT));
+            }
+        } else if is_primary_mail_secret_key(account, key) {
+            if let Ok(conn) = open_mail_db(host.profile_dir()) {
+                set_auth_error(&conn, &account.id, Some(REAUTH_PROMPT));
+            }
+        }
+    };
+    let map_refresh_err = |err: &morrow_mail_client::redacted_diag::RedactedError| {
+        if let Some(conn) = db {
+            map_oauth_refresh_error(conn, account, key, err)
+        } else if let Ok(conn) = open_mail_db(host.profile_dir()) {
+            map_oauth_refresh_error(&conn, account, key, err)
+        } else {
+            match err.code {
+                SafeErrorCode::RateLimit | SafeErrorCode::OauthRefreshUnavailable => fail_with(
+                    "provider_unavailable",
+                    "OAuth provider is temporarily unavailable. Try again shortly.",
+                    err.status,
+                    true,
+                ),
+                SafeErrorCode::NeedsAuth => {
+                    fail_with("needs_auth", REAUTH_PROMPT, err.status, false)
+                }
+                _ => fail_redacted(err, "Could not refresh OAuth access token."),
+            }
+        }
+    };
     let provider = match account.provider() {
         "google" => Provider::Google,
         "microsoft" => Provider::Microsoft,
@@ -2676,9 +3066,7 @@ fn refresh_oauth_token_locked(
     }
 
     if latest_blob.refresh_token.trim().is_empty() {
-        if is_primary_mail_secret_key(account, key) {
-            set_auth_error(db, &account.id, Some(REAUTH_PROMPT));
-        }
+        mark_auth_error(db);
         return Err(fail("needs_auth", REAUTH_PROMPT));
     }
 
@@ -2700,7 +3088,7 @@ fn refresh_oauth_token_locked(
             client_secret.as_deref(),
             now,
         )
-        .map_err(|e| map_oauth_refresh_error(db, account, key, &e))?
+        .map_err(|e| map_refresh_err(&e))?
     } else {
         let token_url = match provider {
             Provider::Google => "https://oauth2.googleapis.com/token",
@@ -2762,7 +3150,7 @@ fn refresh_oauth_token_locked(
                 .with_status(401)
                 .retryable(false);
             }
-            return Err(map_oauth_refresh_error(db, account, key, &classified));
+            return Err(map_refresh_err(&classified));
         }
         let new_access = parsed["access_token"].as_str().unwrap_or("").to_owned();
         let new_refresh = parsed["refresh_token"].as_str().map(ToOwned::to_owned);
@@ -2774,7 +3162,16 @@ fn refresh_oauth_token_locked(
     };
 
     // Recheck account incarnation after network wait before persisting!
-    let Some(current) = account_by_id(db, &account.id) else {
+    let owned_db = if db.is_none() {
+        Some(
+            open_mail_db(host.profile_dir())
+                .map_err(|_| fail("mail_not_ready", "Local mail is still opening."))?,
+        )
+    } else {
+        None
+    };
+    let check_db = db.or(owned_db.as_ref()).expect("db handle available");
+    let Some(current) = account_by_id(check_db, &account.id) else {
         return Err(fail("account_removed", "This mailbox was removed."));
     };
     if current.created_at != account.created_at
@@ -2807,7 +3204,7 @@ fn refresh_oauth_token_locked(
     host.write_secret(key, &json_str)
         .map_err(|_| fail("keychain", "Could not persist refreshed OAuth grant."))?;
     if is_primary_mail_secret_key(account, key) && current.auth_error.is_some() {
-        set_auth_error(db, &account.id, None);
+        set_auth_error(check_db, &account.id, None);
     }
     Ok(updated)
 }
@@ -5581,19 +5978,19 @@ async fn authenticate_imap_session_with_caps<
     let mut continuations = 0usize;
     let mut untagged = Vec::new();
     for _ in 0..512 {
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
-            .await
-            .map_err(|_| ("auth", "IMAP authentication timed out.".to_owned()))?
-            .map_err(|_| {
-                (
-                    "auth",
-                    "IMAP connection closed during authentication.".to_owned(),
-                )
-            })?;
-        if n == 0 {
+        let Some(line) = read_bounded_line_timeout(
+            reader,
+            Duration::from_secs(10),
+            MAX_IMAP_PROTOCOL_LINE_BYTES,
+            "IMAP authentication timed out.",
+            "IMAP connection closed during authentication.",
+            "IMAP authentication line exceeded size limit.",
+        )
+        .await
+        .map_err(|msg| ("auth", msg))?
+        else {
             return Err(("auth", "IMAP server closed the connection.".to_owned()));
-        }
+        };
         let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
         if let Some(ok) = parse_imap_tagged_status(&trimmed, "A001") {
             if ok {
@@ -5640,18 +6037,25 @@ async fn read_imap_tagged_bounded_timeout<R: AsyncBufReadExt + Unpin>(
     let mut lines = Vec::new();
     let mut total_bytes = 0usize;
     for _ in 0..2048 {
-        let mut buf = Vec::new();
-        let n = tokio::time::timeout(line_timeout, reader.read_until(b'\n', &mut buf))
-            .await
-            .map_err(|_| "IMAP server timed out.".to_owned())?
-            .map_err(|_| "IMAP connection closed unexpectedly.".to_owned())?;
-        if n == 0 {
-            return Err("IMAP server closed the connection.".to_owned());
-        }
-        total_bytes = total_bytes.saturating_add(n);
-        if total_bytes > MAX_IMAP_RESPONSE_BYTES {
+        let remaining = MAX_IMAP_RESPONSE_BYTES.saturating_sub(total_bytes);
+        if remaining == 0 {
             return Err("IMAP response exceeded size limit.".to_owned());
         }
+        let mut buf = Vec::new();
+        if !read_bounded_line_bytes_timeout(
+            reader,
+            &mut buf,
+            line_timeout,
+            remaining,
+            "IMAP server timed out.",
+            "IMAP connection closed unexpectedly.",
+            "IMAP response exceeded size limit.",
+        )
+        .await?
+        {
+            return Err("IMAP server closed the connection.".to_owned());
+        }
+        total_bytes = total_bytes.saturating_add(buf.len());
         let trimmed = String::from_utf8_lossy(&buf)
             .trim_end_matches(['\r', '\n'])
             .to_owned();
@@ -6016,21 +6420,26 @@ async fn read_imap_fetch_items_bounded<R: AsyncBufReadExt + Unpin>(
     let mut total_bytes = 0usize;
 
     for _ in 0..8192 {
-        let mut line_buf = Vec::new();
-        let n = tokio::time::timeout(
-            Duration::from_secs(10),
-            reader.read_until(b'\n', &mut line_buf),
-        )
-        .await
-        .map_err(|_| "IMAP server timed out reading messages.".to_owned())?
-        .map_err(|_| "IMAP connection dropped while reading messages.".to_owned())?;
-        if n == 0 {
-            return Err("IMAP server closed the connection during FETCH.".to_owned());
-        }
-        total_bytes = total_bytes.saturating_add(n);
-        if total_bytes > max_response_bytes {
+        let remaining = max_response_bytes.saturating_sub(total_bytes);
+        let line_cap = remaining.min(MAX_IMAP_FETCH_HEADER_LINE_BYTES);
+        if line_cap == 0 {
             return Err("IMAP sync response exceeded size limit.".to_owned());
         }
+        let mut line_buf = Vec::new();
+        if !read_bounded_line_bytes_timeout(
+            reader,
+            &mut line_buf,
+            Duration::from_secs(10),
+            line_cap,
+            "IMAP server timed out reading messages.",
+            "IMAP connection dropped while reading messages.",
+            "IMAP sync response exceeded size limit.",
+        )
+        .await?
+        {
+            return Err("IMAP server closed the connection during FETCH.".to_owned());
+        }
+        total_bytes = total_bytes.saturating_add(line_buf.len());
         let line = String::from_utf8_lossy(&line_buf);
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some(ok) = parse_imap_tagged_status(trimmed, tag) {
@@ -6117,13 +6526,9 @@ async fn read_imap_fetch_items_bounded<R: AsyncBufReadExt + Unpin>(
             };
 
             if let Some((lit_len, kind)) = parse_fetch_literal_header(literal_slice) {
-                let raw = read_imap_literal_bytes(
-                    reader,
-                    lit_len,
-                    &mut total_bytes,
-                    max_response_bytes,
-                )
-                .await?;
+                let raw =
+                    read_imap_literal_bytes(reader, lit_len, &mut total_bytes, max_response_bytes)
+                        .await?;
                 match kind {
                     FetchLiteralKind::Header => msg.header_bytes = raw,
                     FetchLiteralKind::Text => msg.body_bytes = raw,
@@ -6197,8 +6602,7 @@ fn parse_tz_offset_secs(tok: &str) -> i64 {
             None
         };
         if let Some((hh_s, mm_s)) = hh_mm {
-            if hh_s.bytes().all(|b| b.is_ascii_digit())
-                && mm_s.bytes().all(|b| b.is_ascii_digit())
+            if hh_s.bytes().all(|b| b.is_ascii_digit()) && mm_s.bytes().all(|b| b.is_ascii_digit())
             {
                 if let (Ok(hh), Ok(mm)) = (hh_s.parse::<i64>(), mm_s.parse::<i64>()) {
                     if hh <= 23 && mm <= 59 {
@@ -6785,12 +7189,12 @@ fn find_imap_mime_delimiters(raw_body: &[u8], boundary: &str) -> Vec<MimeDelimit
             continue;
         }
         let after_marker = abs + marker_bytes.len();
-        let (is_closing, tail_start) = if raw_body.get(after_marker..after_marker + 2) == Some(b"--")
-        {
-            (true, after_marker + 2)
-        } else {
-            (false, after_marker)
-        };
+        let (is_closing, tail_start) =
+            if raw_body.get(after_marker..after_marker + 2) == Some(b"--") {
+                (true, after_marker + 2)
+            } else {
+                (false, after_marker)
+            };
         let mut lwsp_end = tail_start;
         while let Some(&b) = raw_body.get(lwsp_end) {
             if b == b' ' || b == b'\t' {
@@ -10354,14 +10758,18 @@ pub fn sync_saved_draft_remote(
                 .await
                 .map_err(|_| AppendErr::Other("IMAP APPEND header flush failed".into()))?;
             let mut cont_buf = Vec::new();
-            let n = tokio::time::timeout(
+            let got = read_bounded_line_bytes_timeout(
+                &mut reader,
+                &mut cont_buf,
                 Duration::from_secs(10),
-                reader.read_until(b'\n', &mut cont_buf),
+                MAX_IMAP_PROTOCOL_LINE_BYTES,
+                "IMAP APPEND continuation timeout",
+                "IMAP APPEND continuation failed",
+                "IMAP APPEND continuation exceeded size limit",
             )
             .await
-            .map_err(|_| AppendErr::Other("IMAP APPEND continuation timeout".into()))?
-            .map_err(|_| AppendErr::Other("IMAP APPEND continuation failed".into()))?;
-            if n == 0 || !cont_buf.starts_with(b"+") {
+            .map_err(AppendErr::Other)?;
+            if !got || !cont_buf.starts_with(b"+") {
                 let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
                 let _ = wr.flush().await;
                 return Err(AppendErr::Other(
@@ -14693,6 +15101,16 @@ pub async fn run_imap_inbox_idle_once(
     renew_ms: u64,
     cancel: &ImapIdleCancelHandle,
 ) -> ImapIdleStopReason {
+    run_imap_inbox_idle_once_with_line_timeout(target, renew_ms, cancel, IMAP_IDLE_LINE_TIMEOUT)
+        .await
+}
+
+async fn run_imap_inbox_idle_once_with_line_timeout(
+    target: &ImapIdleTarget,
+    renew_ms: u64,
+    cancel: &ImapIdleCancelHandle,
+    idle_line_timeout: Duration,
+) -> ImapIdleStopReason {
     if cancel.is_cancelled() {
         return ImapIdleStopReason::Cancelled;
     }
@@ -14817,21 +15235,31 @@ pub async fn run_imap_inbox_idle_once(
             finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
             return ImapIdleStopReason::Cancelled;
         }
-        let mut line = String::new();
+        let mut handshake_buf = Vec::new();
         let read_res = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
                 return ImapIdleStopReason::Cancelled;
             }
-            res = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)) => res,
+            res = read_bounded_line_bytes_timeout(
+                &mut reader,
+                &mut handshake_buf,
+                Duration::from_secs(10),
+                MAX_IMAP_PROTOCOL_LINE_BYTES,
+                "IMAP IDLE handshake timed out.",
+                "IMAP IDLE handshake failed.",
+                "IMAP IDLE handshake exceeded line limit.",
+            ) => res,
         };
-        let Ok(Ok(n)) = read_res else {
-            return ImapIdleStopReason::TransientError("IMAP IDLE handshake failed.".to_owned());
+        let got = match read_res {
+            Ok(got) => got,
+            Err(msg) => return ImapIdleStopReason::TransientError(msg),
         };
-        if n == 0 {
+        if !got {
             return ImapIdleStopReason::TransientError("IMAP server closed connection.".to_owned());
         }
+        let line = String::from_utf8_lossy(&handshake_buf);
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed == "+" || trimmed.starts_with("+ ") {
             break;
@@ -14850,12 +15278,13 @@ pub async fn run_imap_inbox_idle_once(
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(renew_ms.max(100));
+    let mut idle_buf = Vec::new();
+    let mut idle_lines = 0usize;
     loop {
         if cancel.is_cancelled() {
             finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
             return ImapIdleStopReason::Cancelled;
         }
-        let mut line = String::new();
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -14866,22 +15295,42 @@ pub async fn run_imap_inbox_idle_once(
                 finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
                 return ImapIdleStopReason::RenewTimeout;
             }
-            read_res = reader.read_line(&mut line) => {
+            read_res = read_bounded_line_idle(
+                &mut reader,
+                &mut idle_buf,
+                MAX_IMAP_PROTOCOL_LINE_BYTES,
+                idle_line_timeout,
+            ) => {
                 match read_res {
-                    Ok(0) | Err(_) => {
+                    Ok(false) | Err(BoundedLineError::Io) => {
                         return ImapIdleStopReason::TransientError("IMAP IDLE connection closed.".to_owned());
                     }
-                    Ok(_) => {
+                    Err(BoundedLineError::Timeout) => {
+                        return ImapIdleStopReason::TransientError("IMAP IDLE line timed out.".to_owned());
+                    }
+                    Err(BoundedLineError::LineTooLong) => {
+                        return ImapIdleStopReason::TransientError("IMAP IDLE line exceeded size limit.".to_owned());
+                    }
+                    Ok(true) => {
+                        idle_lines += 1;
+                        if idle_lines > MAX_IMAP_IDLE_LINES {
+                            finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
+                            return ImapIdleStopReason::TransientError("IMAP IDLE exceeded line limit.".to_owned());
+                        }
+                        let line = String::from_utf8_lossy(&idle_buf);
                         let trimmed = line.trim_end_matches(['\r', '\n']);
                         if is_idle_wakeup_line(trimmed) {
+                            idle_buf.clear();
                             finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
                             return ImapIdleStopReason::MailArrived;
                         }
                         if trimmed.starts_with(&format!("{idle_tag} ")) {
+                            idle_buf.clear();
                             let _ = wr.write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes()).await;
                             let _ = wr.flush().await;
                             return ImapIdleStopReason::TransientError("IMAP IDLE terminated early.".to_owned());
                         }
+                        idle_buf.clear();
                     }
                 }
             }
@@ -21197,13 +21646,19 @@ mod tests {
                     let rest = parts.next().unwrap_or("");
                     let upper = rest.to_ascii_uppercase();
                     if upper.starts_with("LOGIN ") {
-                        let ok_kw = if mode_srv.load(Ordering::SeqCst) == 0 { "OK" } else { "ok" };
+                        let ok_kw = if mode_srv.load(Ordering::SeqCst) == 0 {
+                            "OK"
+                        } else {
+                            "ok"
+                        };
                         let _ = s.write_all(format!("{tag} {ok_kw} LOGIN\r\n").as_bytes());
                     } else if upper.starts_with("SELECT ") {
                         if mode_srv.load(Ordering::SeqCst) == 0 {
                             let _ = s.write_all(
-                                format!("* OK [UIDVALIDITY 88] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n")
-                                    .as_bytes(),
+                                format!(
+                                    "* OK [UIDVALIDITY 88] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n"
+                                )
+                                .as_bytes(),
                             );
                         } else {
                             let _ = s.write_all(
@@ -21294,7 +21749,10 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(cnt, 2, "lowercase EXISTS/SEARCH must not wipe cached messages");
+            assert_eq!(
+                cnt, 2,
+                "lowercase EXISTS/SEARCH must not wipe cached messages"
+            );
         }
 
         stop.store(true, Ordering::SeqCst);
@@ -22101,8 +22559,10 @@ mod tests {
                         let _ = s.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes());
                     } else if upper.starts_with("LIST ") {
                         let _ = s.write_all(
-                            format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n")
-                                .as_bytes(),
+                            format!(
+                                "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n"
+                            )
+                            .as_bytes(),
                         );
                     } else if upper == "LOGOUT" {
                         let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
@@ -22610,14 +23070,17 @@ mod tests {
             );
             let mut rdr2 = tokio::io::BufReader::new(bs_wire.as_bytes());
             let (ok2, items2) = rt
-                .block_on(read_imap_fetch_items_bounded(&mut rdr2, "A004", 1024 * 1024))
+                .block_on(read_imap_fetch_items_bounded(
+                    &mut rdr2,
+                    "A004",
+                    1024 * 1024,
+                ))
                 .unwrap();
             assert!(ok2);
             assert_eq!(items2.len(), 1);
             assert!(!items2[0].fetched_full);
-            let bs_atts = extract_bodystructure_attachments(
-                items2[0].bodystructure.as_deref().unwrap_or(""),
-            );
+            let bs_atts =
+                extract_bodystructure_attachments(items2[0].bodystructure.as_deref().unwrap_or(""));
             assert_eq!(bs_atts.len(), 1);
             assert_eq!(bs_atts[0]["filename"], "report (1).pdf");
         }
@@ -22692,7 +23155,9 @@ mod tests {
                                 .as_bytes(),
                         );
                     } else if upper == "UID SEARCH ALL" {
-                        let _ = s.write_all(format!("* SEARCH 10\r\n{tag} OK UID SEARCH\r\n").as_bytes());
+                        let _ = s.write_all(
+                            format!("* SEARCH 10\r\n{tag} OK UID SEARCH\r\n").as_bytes(),
+                        );
                     } else if upper.starts_with("UID FETCH ") {
                         let hdr = "From: Alice <a@example>\r\nSubject: Multiline BS\r\nMessage-ID: <m10@ex>\r\nContent-Type: multipart/mixed; boundary=\"bnd\"\r\nDate: Wed, 09 Dec 2026 10:00:00 +0000\r\n\r\n";
                         let body_snippet = format!(
@@ -22710,8 +23175,10 @@ mod tests {
                         );
                     } else if upper.starts_with("LIST ") {
                         let _ = s.write_all(
-                            format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n")
-                                .as_bytes(),
+                            format!(
+                                "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n"
+                            )
+                            .as_bytes(),
                         );
                     } else if upper == "LOGOUT" {
                         let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
@@ -22837,7 +23304,11 @@ mod tests {
                 };
                 tcp.set_nonblocking(false).unwrap();
                 let (head, _) = read_http_req_raw(&mut tcp);
-                let target = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
                 let body = if target.contains("/profile") {
                     if profile_returns_hid_srv.load(Ordering::SeqCst) {
                         json!({
@@ -23021,7 +23492,10 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(has_new, 1, "concurrent mail between bootstrap pages must be synced");
+            assert_eq!(
+                has_new, 1,
+                "concurrent mail between bootstrap pages must be synced"
+            );
         }
 
         // 3. Fallback when /profile omits historyId: Page 1 anchors 1000 and Page 2 (1060)
@@ -23063,5 +23537,332 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_w2b_live_lookup_rejects_ssrf_redirect_and_idle_aborts_oversized_unterminated_line() {
+        // 1. LiveLookup::xml must NOT follow a 302 redirect to http://127.0.0.1:<trap_port>
+        let trap_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let trap_port = trap_listener.local_addr().unwrap().port();
+        let trap_hits = Arc::new(AtomicU64::new(0));
+        let trap_hits_srv = Arc::clone(&trap_hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_trap = Arc::clone(&stop);
+        trap_listener.set_nonblocking(true).unwrap();
+        let trap_srv = std::thread::spawn(move || {
+            while !stop_trap.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = trap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                trap_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_req_raw(&mut s);
+                let xml = r#"<clientConfig><incomingServer type="imap"><hostname>imap.trap.test</hostname><socketType>SSL</socketType></incomingServer></clientConfig>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    xml.len(),
+                    xml
+                );
+                let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+            }
+        });
+
+        let auto_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let auto_port = auto_listener.local_addr().unwrap().port();
+        let stop_auto = Arc::clone(&stop);
+        auto_listener.set_nonblocking(true).unwrap();
+        let auto_srv = std::thread::spawn(move || {
+            while !stop_auto.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = auto_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = read_http_req_raw(&mut s);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{trap_port}/secret.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+            }
+        });
+
+        {
+            let cfg = json!({ "autoconfigPort": auto_port }).to_string();
+            let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+            let res = discover_mail(&json!({ "email": "alice@example.test" }));
+            assert_eq!(res["value"]["data"], Value::Null);
+            assert_eq!(
+                trap_hits.load(Ordering::SeqCst),
+                0,
+                "autoconfig redirect to 127.0.0.1 must be rejected before connecting"
+            );
+        }
+        stop.store(true, Ordering::SeqCst);
+        auto_srv.join().unwrap();
+        trap_srv.join().unwrap();
+
+        // 1b. Validate hop resolver rejects private/loopback/link-local/CGNAT/ULA/IPv4-mapped IPs,
+        //     accepts public IPs, and allows valid HTTPS redirects up to 4 hops (rejecting >4).
+        for bad_ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            let parsed_ip: IpAddr = bad_ip.parse().unwrap();
+            assert!(
+                validate_autoconfig_hop_url_with_resolver(
+                    "https://autoconfig.rebind.test/mail/config-v1.1.xml",
+                    |_h, p| Some(vec![SocketAddr::new(parsed_ip, p)]),
+                )
+                .is_none(),
+                "private/non-public IP {bad_ip} must be rejected"
+            );
+        }
+        assert!(validate_autoconfig_hop_url_with_resolver(
+            "https://autoconfig.rebind.test/mail/config-v1.1.xml",
+            |_h, p| Some(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+        )
+        .is_some());
+        assert!(validate_autoconfig_hop_url_with_resolver(
+            "https://169.254.169.254/latest/meta-data",
+            |_h, p| Some(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+        )
+        .is_none());
+        assert!(validate_autoconfig_hop_url_with_resolver(
+            "https://0x7f.0.0.1/mail/config-v1.1.xml",
+            |_h, p| Some(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+        )
+        .is_none());
+
+        // Valid HTTPS redirect chain (2 hops <= 4) succeeds; 5 redirects (> 4) fails.
+        let redir_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let redir_port = redir_listener.local_addr().unwrap().port();
+        let redir_stop = Arc::new(AtomicBool::new(false));
+        let redir_stop_srv = Arc::clone(&redir_stop);
+        redir_listener.set_nonblocking(true).unwrap();
+        let redir_srv = std::thread::spawn(move || {
+            while !redir_stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = redir_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let (req_line, _) = read_http_req_raw(&mut s);
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let resp = if target.starts_with("/mail/config-v1.1.xml") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://autoconfig.hop2.test/final.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else if target == "/final.xml" {
+                    let xml = r#"<clientConfig><incomingServer type="imap"><hostname>imap.valid.test</hostname><socketType>SSL</socketType></incomingServer></clientConfig>"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    )
+                } else if let Some(rest) = target.strip_prefix("/loop/") {
+                    let n: usize = rest.parse().unwrap_or(0);
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://autoconfig.hop.test/loop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        n + 1
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
+                let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+            }
+        });
+        {
+            let mut lookup = LiveLookup {
+                overrides: TestLoopbackEndpoints {
+                    autoconfig_port: Some(redir_port),
+                    ..Default::default()
+                },
+            };
+            let ok_redir = lookup.xml(
+                "https://autoconfig.example.test/mail/config-v1.1.xml?emailaddress=a@example.test",
+                3_000,
+            );
+            assert!(
+                ok_redir.is_some(),
+                "valid 1-hop HTTPS redirect must succeed"
+            );
+            assert_eq!(
+                ok_redir.unwrap().0,
+                "https://autoconfig.hop2.test/final.xml"
+            );
+            assert!(
+                lookup
+                    .xml("https://autoconfig.example.test/loop/0", 3_000)
+                    .is_none(),
+                ">4 redirect hops must be rejected"
+            );
+        }
+        redir_stop.store(true, Ordering::SeqCst);
+        redir_srv.join().unwrap();
+
+        // 2. Oversized unterminated stream in IDLE must abort immediately without waiting for renew_ms.
+        let idle_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let idle_port = idle_listener.local_addr().unwrap().port();
+        let idle_srv = std::thread::spawn(move || {
+            use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
+            let (mut stream, _) = idle_listener.accept().unwrap();
+            let mut rd = StdBufReader::new(stream.try_clone().unwrap());
+            let _ = stream.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
+            let mut line = String::new();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let t = line.trim();
+                let tag = t.split_whitespace().next().unwrap_or("A001");
+                if t.contains("LOGIN") || t.contains("SELECT") {
+                    let _ = stream.write_all(format!("{tag} OK done\r\n").as_bytes());
+                    let _ = stream.flush();
+                } else if t.ends_with("IDLE") {
+                    let _ = stream.write_all(b"+ idling\r\n");
+                    let _ = stream.write_all(b"* OK ");
+                    let _ = stream.write_all(&vec![b'X'; 128 * 1024]);
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_secs(3));
+                    break;
+                }
+                line.clear();
+            }
+        });
+
+        let target = ImapIdleTarget {
+            account_id: "im-idle-flood".to_owned(),
+            imap_host: "127.0.0.1".to_owned(),
+            effective_port: idle_port,
+            configured_port: idle_port,
+            imap_tls: false,
+            is_loopback: true,
+            is_oauth2: false,
+            auth_cmd: "A001 LOGIN u pw\r\n".to_owned(),
+            used_oauth_token: None,
+        };
+        let rt = tokio_rt().unwrap();
+        let cancel = ImapIdleCancelHandle::default();
+        let started = std::time::Instant::now();
+        let reason = rt.block_on(run_imap_inbox_idle_once(&target, 5_000, &cancel));
+        assert!(
+            matches!(reason, ImapIdleStopReason::TransientError(_)),
+            "oversized unterminated IDLE line must stop with TransientError, got {reason:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "oversized unterminated IDLE line must abort immediately (took {:?})",
+            started.elapsed()
+        );
+        idle_srv.join().unwrap();
+
+        // 3. Partial line stall during IDLE triggers line-level timeout (60ms) before renew_ms (5s).
+        let stall_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        let stall_srv = std::thread::spawn(move || {
+            use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
+            let (mut stream, _) = stall_listener.accept().unwrap();
+            let mut rd = StdBufReader::new(stream.try_clone().unwrap());
+            let _ = stream.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
+            let mut line = String::new();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let t = line.trim();
+                let tag = t.split_whitespace().next().unwrap_or("A001");
+                if t.contains("LOGIN") || t.contains("SELECT") {
+                    let _ = stream.write_all(format!("{tag} OK done\r\n").as_bytes());
+                    let _ = stream.flush();
+                } else if t.ends_with("IDLE") {
+                    let _ = stream.write_all(b"+ idling\r\n");
+                    let _ = stream.write_all(b"* 1");
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(500));
+                    break;
+                }
+                line.clear();
+            }
+        });
+        let stall_target = ImapIdleTarget {
+            effective_port: stall_port,
+            configured_port: stall_port,
+            ..target.clone()
+        };
+        let started_stall = std::time::Instant::now();
+        let stall_reason = rt.block_on(run_imap_inbox_idle_once_with_line_timeout(
+            &stall_target,
+            5_000,
+            &cancel,
+            Duration::from_millis(60),
+        ));
+        assert!(
+            matches!(stall_reason, ImapIdleStopReason::TransientError(ref m) if m.contains("timed out")),
+            "partial IDLE line stall must hit line-level timeout, got {stall_reason:?}"
+        );
+        assert!(started_stall.elapsed() < Duration::from_secs(2));
+        stall_srv.join().unwrap();
+
+        // 4. Excessive IDLE line flood (> MAX_IMAP_IDLE_LINES) stops cleanly instead of looping forever.
+        let spam_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let spam_port = spam_listener.local_addr().unwrap().port();
+        let spam_srv = std::thread::spawn(move || {
+            use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
+            let (mut stream, _) = spam_listener.accept().unwrap();
+            let mut rd = StdBufReader::new(stream.try_clone().unwrap());
+            let _ = stream.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
+            let mut line = String::new();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let t = line.trim();
+                let tag = t.split_whitespace().next().unwrap_or("A001");
+                if t.contains("LOGIN") || t.contains("SELECT") {
+                    let _ = stream.write_all(format!("{tag} OK done\r\n").as_bytes());
+                    let _ = stream.flush();
+                } else if t.ends_with("IDLE") {
+                    let _ = stream.write_all(b"+ idling\r\n");
+                    for _ in 0..(MAX_IMAP_IDLE_LINES + 10) {
+                        if stream.write_all(b"* OK keepalive\r\n").is_err() {
+                            break;
+                        }
+                    }
+                    let _ = stream.flush();
+                    break;
+                }
+                line.clear();
+            }
+        });
+        let spam_target = ImapIdleTarget {
+            effective_port: spam_port,
+            configured_port: spam_port,
+            ..target
+        };
+        let spam_reason = rt.block_on(run_imap_inbox_idle_once(&spam_target, 5_000, &cancel));
+        assert!(
+            matches!(spam_reason, ImapIdleStopReason::TransientError(ref m) if m.contains("line limit")),
+            "excessive IDLE lines must stop at line budget, got {spam_reason:?}"
+        );
+        spam_srv.join().unwrap();
+
+        // 5. Bounded line readers for IMAP tagged & SMTP replies abort immediately on oversized unterminated stream.
+        let oversized_imap: Vec<u8> = vec![b'B'; MAX_IMAP_RESPONSE_BYTES + 1024];
+        let mut imap_rdr = BufReader::new(&oversized_imap[..]);
+        let imap_res = rt.block_on(read_imap_tagged_bounded_timeout(
+            &mut imap_rdr,
+            "A001",
+            Duration::from_secs(2),
+        ));
+        assert!(imap_res.is_err());
+
+        let oversized_smtp: Vec<u8> = vec![b'2'; MAX_IMAP_PROTOCOL_LINE_BYTES + 1024];
+        let mut smtp_rdr = BufReader::new(&oversized_smtp[..]);
+        let smtp_res = rt.block_on(read_smtp_reply_lines_async(&mut smtp_rdr));
+        assert!(smtp_res.is_none());
     }
 }
