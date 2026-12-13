@@ -48,7 +48,7 @@ async function run() {
     await page.waitForFunction(() => document.getElementById("brain-refresh-next").textContent.includes("off"));
     await page.evaluate(() => { backgroundAllowed = true; });
     await page.locator("#pref-brain-refresh").selectOption("daily");
-    await page.waitForFunction(() => document.getElementById("brain-refresh-permission").textContent.includes("is allowed"));
+    await page.waitForFunction(() => document.getElementById("brain-refresh-permission").textContent === "Automatic processing is on for the saved connection.");
     const results = [];
     for (const theme of ["light", "dark"]) {
       await page.evaluate(theme => document.documentElement.dataset.theme = theme, theme);

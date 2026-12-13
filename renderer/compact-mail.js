@@ -260,6 +260,7 @@
     if (!bar || bar.classList.contains("compact-reader")) return;
     const find = action => bar.querySelector('[data-action="' + action + '"]');
     const historyNav = bar.querySelector(".reader-history-nav");
+    const resumeDraft = find("resume-draft");
     const reply = find("reply"), replyAll = find("reply-all"), forward = find("forward");
     const archive = find("archive"), move = find("move"), trash = find("trash"), close = find("close-reader");
     const summary = bar.querySelector(".reader-summary-actions");
@@ -272,7 +273,7 @@
     for (const node of [find("timeline"), find("open-in-new-window"), find("reader-conversation-files")]) {
       if (node) view.popup.append(node);
     }
-    for (const node of [historyNav, reply, replyAll, forward, archive, move, trash, close]) node?.remove();
+    for (const node of [historyNav, resumeDraft, reply, replyAll, forward, archive, move, trash, close]) node?.remove();
     const actions = [...bar.children];
     more.popup.append(...actions);
     if (trash) {
@@ -289,6 +290,10 @@
     overflow.className = "compact-reader-secondary";
     more.popup.prepend(overflow);
     if (historyNav) bar.append(historyNav);
+    if (resumeDraft) {
+      resumeDraft.classList.add("compact-trigger");
+      bar.append(resumeDraft);
+    }
     if (reply) bar.append(reply);
     if (replyAll) bar.append(replyAll);
     bar.append(secondary, space, view.trigger, view.popup, more.trigger, more.popup);

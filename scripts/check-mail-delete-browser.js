@@ -48,7 +48,7 @@ const root = path.resolve(__dirname, '..');
           for(const item of items){const row=storeRows.find(row=>row.id===item.emailId&&row.accountId===item.accountId);if(!row)throw new Error('Wrong mailbox');row.folderId='Trash'}
           return {outcomes:items.map(item=>({id:item.emailId,kind:'remove',status:'completed',generation:1,opId:'op-'+item.emailId})),opIds:items.map(item=>'op-'+item.emailId)};
         };
-        loadList=async()=>{state.emails=storeRows.filter(row=>row.folderId==='INBOX').map(row=>({...row}));renderList()};
+        loadList=async()=>{state.listLoading=false;state.emails=storeRows.filter(row=>row.folderId==='INBOX').map(row=>({...row}));renderList()};
         document.getElementById('list-filter').value='';applyShellTheme(document.documentElement,theme,'#193C34');
         renderAccounts();renderList();renderReader(false);
       };
@@ -74,18 +74,27 @@ const root = path.resolve(__dirname, '..');
       cases++;
     }
     const output=process.env.MORROW_UI_OUTPUT||path.join(os.tmpdir(),'morrow-delete-ui');fs.mkdirSync(output,{recursive:true});
+    const clickReaderTrash=async()=>{
+      const trash=page.locator('#reader [data-action="trash"]');
+      if(!(await trash.isVisible())){
+        await page.locator('#compact-reader-more-open').click();
+        await page.locator('#compact-reader-more:popover-open').waitFor();
+      }
+      await trash.click();
+    };
     for(const width of [1440,700]){
       await page.setViewportSize({width,height:900});await page.evaluate(()=>resetFixture('right','light'));await select('b');await select('c');
       assert.equal(await page.locator('#reader [data-action="trash"]').getAttribute('aria-label'),'Delete 2 selected messages');
-      await page.locator('#reader [data-action="trash"]').click();await page.locator('#confirm[open]').waitFor();
+      await clickReaderTrash();await page.locator('#confirm[open]').waitFor();
       await page.screenshot({path:path.join(output,`review-${width}.png`)});
       await page.keyboard.press('Escape');assert.equal(await page.evaluate(()=>commands.length),0);
       await page.waitForFunction(()=>!state.busy&&!document.getElementById('confirm').open);
       assert.deepEqual(await page.evaluate(()=>state.selectedIds),['b','c']);
-      await page.locator('#reader [data-action="trash"]').click();await confirm(2);cases++;
+      await clickReaderTrash();await confirm(2);cases++;
     }
     await page.evaluate(()=>resetFixture('right','light'));await select('b');await select('c');
-    await page.locator('#list-filter').fill('Synthetic b');await page.evaluate(()=>renderList());
+    await page.locator('#list-filter').fill('Synthetic b');
+    await page.waitForFunction(()=>!state.listLoading&&!listFilterTimer&&/1 hidden by this filter/.test(document.getElementById('selection-count')?.textContent||''));
     assert.match(await page.locator('#selection-count').textContent(),/1 hidden by this filter/);
     await page.locator('#message-list').focus();await page.keyboard.press('Delete');await confirm(2);cases++;
     await page.evaluate(()=>{showFeatures();paintShortcuts()});

@@ -10,9 +10,9 @@ const output = path.resolve(process.argv[3] || '/tmp/morrow-inbox-qa');
 fs.mkdirSync(output, { recursive: true });
 const fixture = `
 const fixtureAccounts = ['alpha','beta'].map(id => ({id,email:id+'@example.invalid',platform:'imap',profile:'custom',folders:{primary:[{id:'inbox',name:'Inbox',wellKnownName:'inbox',chip:true},{id:'sent',name:'Sent',wellKnownName:'sent',chip:true},{id:'drafts',name:'Drafts',wellKnownName:'drafts',chip:true}],more:[]}}));
-function fixtureRows(offset=0, accountId='alpha', folderId='inbox') { return Array.from({length:Math.min(200,4479-offset)},(_,i)=>({id:accountId+':'+folderId+':'+(offset+i),accountId,folderId,from:['Alex Morgan <alex@example.invalid>','Design team <design@example.invalid>','Sam Rivera <sam@example.invalid>'][i%3],subject:['Project notes for Monday','Updated design review','Planning our next milestone'][i%3]+' '+(offset+i+1),snippet:'Synthetic message for offline layout and keyboard checks.',date:'2026-10-19T09:00:00Z',unread:i%4===0,textBody:Array(50).fill('Synthetic review notes. This fixture contains no private mail.').join('\\n\\n')})); }
+function fixtureRows(offset=0, accountId='alpha', folderId='inbox') { return Array.from({length:Math.min(200,4479-offset)},(_,i)=>({id:accountId+':'+folderId+':'+(offset+i),accountId,folderId,from:['Alex Morgan <alex@example.invalid>','Design team <design@example.invalid>','Sam Rivera <sam@example.invalid>'][i%3],subject:['Project notes for Monday','Updated design review','Planning our next milestone'][i%3]+' '+(offset+i+1),snippet:'Synthetic message for offline layout and keyboard checks.',date:'2026-10-19T09:00:00Z',unread:i%4===0,isDraft:folderId==='drafts',fromAddress:accountId+'@example.invalid',bodyComplete:true,textBody:Array(50).fill('Synthetic review notes. This fixture contains no private mail.').join('\\n\\n')})); }
 window.fixtureCalls=[];
-window.morrow={on(){},invoke:async(channel,p={})=>{fixtureCalls.push({channel,p});let data={};if(channel==='mail:listAccounts')data=fixtureAccounts;else if(channel==='mail:listFromCache'||channel==='mail:listFromNetwork')data={emails:fixtureRows(p.offset,p.accountId,p.folderId),total:4479,initialSyncDone:false};else if(channel==='mail:getEmail')data={email:state.emails.find(e=>e.id===p.emailId)};else if(channel==='mail:listSnoozed')data={records:[]};return {data};}};
+window.morrow={on(){},invoke:async(channel,p={})=>{fixtureCalls.push({channel,p});let data={};if(channel==='mail:listAccounts')data=fixtureAccounts;else if(channel==='mail:listFromCache'||channel==='mail:listFromNetwork')data={emails:fixtureRows(p.offset,p.accountId,p.folderId),total:4479,initialSyncDone:false};else if(channel==='mail:getEmail'||channel==='mail:openEmail')data={email:state.emails.find(e=>e.id===p.emailId)||fixtureRows(0,p.accountId||'alpha',(p.emailId||'').split(':')[1]||'inbox').find(e=>e.id===p.emailId)};else if(channel==='mail:getComposeContext')data={fromAddress:(p.accountId||'alpha')+'@example.invalid',fromDisplayName:'',selfAddresses:[(p.accountId||'alpha')+'@example.invalid'],identities:[{address:(p.accountId||'alpha')+'@example.invalid',displayName:''}]};else if(channel==='mail:listSnoozed')data={records:[]};return {data};}};
 `;
 const setup = `
 Object.assign(state,{accounts:fixtureAccounts,accountId:'alpha',folderId:'inbox',emails:fixtureRows(),listTotal:4479,listSyncDone:false});
@@ -93,7 +93,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
   await shot('body-sync-scrolled');
   await cdp('Input.dispatchMouseEvent',{type:'mouseMoved',x:2,y:2});
   await evaluate(`$('refresh').focus()`);
-  const key=async(key,code,windowsVirtualKeyCode)=>{await cdp('Input.dispatchKeyEvent',{type:'keyDown',key,code,windowsVirtualKeyCode});await cdp('Input.dispatchKeyEvent',{type:'keyUp',key,code,windowsVirtualKeyCode});};
+  const key=async(key,code,windowsVirtualKeyCode,text)=>{const extra=text?{text}:{};await cdp('Input.dispatchKeyEvent',{type:'keyDown',key,code,windowsVirtualKeyCode,...extra});await cdp('Input.dispatchKeyEvent',{type:'keyUp',key,code,windowsVirtualKeyCode,...extra});};
   await key('Tab','Tab',9);
   assert(await evaluate(`document.activeElement.classList.contains('body-sync-scroll')`),'Tab enters the scroll area');
   await evaluate(`document.activeElement.scrollTop=0`);await key('ArrowDown','ArrowDown',40);await delay(200);
@@ -106,7 +106,8 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
     call=async()=>({accountId:'body-0',messageId:'synthetic-body'});openSenderReader=async row=>{globalThis.bodyOpened=row;};$('refresh').focus();`);
   await key('Tab','Tab',9); await key('Tab','Tab',9);
   assert.equal(await evaluate(`document.activeElement.textContent`),'View incomplete message');
-  await key('Enter','Enter',13);
+  await key('Enter','Enter',13,'\r');
+  for(let attempt=0;attempt<30&&!(await evaluate(`bodyOpened`));attempt++)await delay(50);
   assert.deepEqual(await evaluate(`bodyOpened`),{id:'synthetic-body',accountId:'body-0'});
   await evaluate(`call=savedBodyCall;openSenderReader=savedBodyReader;`);
   await evaluate(`state.accounts=fixtureAccounts;state.bodySync=null;paintBodySyncStatus();
@@ -140,9 +141,14 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
   assert.equal(await evaluate('fixture.state.selectedIds.length'),200);await shot('selection');
   await evaluate('document.getElementById("select-visible").click()');assert.equal(await evaluate('fixture.state.selectedIds.length'),0);
   await evaluate('document.querySelector(".row-check").click()');assert(await evaluate('document.getElementById("select-visible").indeterminate'));
-  await evaluate('document.getElementById("list-filter").value="Project";document.getElementById("list-filter").dispatchEvent(new Event("input"));document.getElementById("select-visible").click()');
+  await evaluate('document.getElementById("list-filter").value="Project";document.getElementById("list-filter").dispatchEvent(new Event("input"))');
+  for(let attempt=0;attempt<30&&await evaluate('state.listLoading||!!listFilterTimer');attempt++)await delay(50);
+  await evaluate('document.getElementById("select-visible").click()');
   assert.equal(await evaluate('fixture.state.selectedIds.length'),67);
-  await evaluate('document.getElementById("filter-chip").click();document.getElementById("list-next").click()');await delay(200);
+  await evaluate('document.getElementById("filter-chip").click()');
+  for(let attempt=0;attempt<30&&await evaluate('state.listLoading||!!listFilterTimer');attempt++)await delay(50);
+  await evaluate('document.getElementById("list-next").click()');
+  for(let attempt=0;attempt<30&&await evaluate('state.listLoading||fixture.state.listOffset!==200');attempt++)await delay(50);
   assert.equal(await evaluate('fixture.state.listOffset'),200);assert.equal(await evaluate('fixture.state.selectedIds.length'),0);
   assert.equal(await evaluate('document.getElementById("list-page-status").textContent'),'201–400 / 4,479 downloaded');await shot('page-two');
   await evaluate('document.getElementById("list-sync-more").click()');await delay(100);assert(await evaluate('fixtureCalls.some(c=>c.channel==="mail:listFromNetwork"&&c.p.offset===200)'));
@@ -160,6 +166,55 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
   await evaluate('document.querySelector(`button.folder[data-account-id="beta"][data-folder-id="inbox"]`).click()');await delay(200);
   assert.equal(await evaluate('fixture.state.accountId'),'beta');
   assert(await evaluate('fixture.state.emails.every(e=>e.accountId==="beta" && e.folderId==="inbox")'));
+
+  await evaluate('document.querySelector(`button.folder[data-account-id="alpha"][data-folder-id="drafts"]`).click()');
+  for(let attempt=0;attempt<30&&!(await evaluate(`fixture.state.accountId==='alpha'&&fixture.state.folderId==='drafts'&&!!document.querySelector('.message-row button.message')`));attempt++)await delay(50);
+  await evaluate(`document.querySelector('.message-row button.message').click()`);
+  for(let attempt=0;attempt<30&&!(await evaluate(`fixture.state.email?.isDraft===true&&!!document.querySelector('#reader .compact-reader')`));attempt++)await delay(50);
+  for(const width of [1440,720]){
+    await cdp('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:false});
+    await delay(100);
+    const draftBar=await evaluate(`(()=>{
+      const bar=document.querySelector('#reader > .reader-actions.compact-reader');
+      const resume=bar?.querySelector(':scope > button[data-action="resume-draft"]');
+      const viewOpen=bar?.querySelector('#compact-reader-view-open');
+      const moreOpen=bar?.querySelector('#compact-reader-more-open');
+      const morePopup=document.getElementById('compact-reader-more');
+      const reuse=[...(morePopup?.querySelectorAll('button')||[])].find(b=>b.textContent.includes('New message from draft'));
+      if(!bar||!resume||!viewOpen||!moreOpen||!reuse)return null;
+      const r=resume.getBoundingClientRect(),vr=viewOpen.getBoundingClientRect(),mr=moreOpen.getBoundingClientRect(),br=bar.getBoundingClientRect();
+      const hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+      return {
+        text:resume.textContent,
+        visible:resume.checkVisibility(),
+        inMore:morePopup.contains(resume),
+        reuseInMore:morePopup.contains(reuse),
+        reuseHiddenBeforeOpen:!reuse.checkVisibility(),
+        beforeViewMore:r.right<=vr.left+1&&vr.right<=mr.left+1,
+        insideBar:r.left>=br.left-0.5&&r.right<=br.right+0.5&&r.height>0&&r.width>0,
+        hitSelf:hit===resume||resume.contains(hit),
+      };
+    })()`);
+    assert(draftBar,`Drafts reader toolbar check failed at width ${width}`);
+    assert.equal(draftBar.text,'Resume draft');
+    assert.equal(draftBar.visible,true);
+    assert.equal(draftBar.inMore,false);
+    assert.equal(draftBar.reuseInMore,true);
+    assert.equal(draftBar.reuseHiddenBeforeOpen,true);
+    assert.equal(draftBar.beforeViewMore,true);
+    assert.equal(draftBar.insideBar,true);
+    assert.equal(draftBar.hitSelf,true);
+  }
+  await cdp('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false});
+  await delay(100);
+  const resumePoint=await evaluate(`(()=>{const r=document.querySelector('#reader > .reader-actions > button[data-action="resume-draft"]').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})()`);
+  await cdp('Input.dispatchMouseEvent',{type:'mousePressed',...resumePoint,button:'left',clickCount:1});
+  await cdp('Input.dispatchMouseEvent',{type:'mouseReleased',...resumePoint,button:'left',clickCount:1});
+  for(let attempt=0;attempt<40&&!(await evaluate(`document.getElementById('compose')?.open&&!state.composeInitializing`));attempt++)await delay(50);
+  assert.equal(await evaluate(`document.getElementById('compose')?.open`),true);
+  assert.equal(await evaluate(`state.composeMeta?.ordinaryDraftResume`),true);
+  assert.equal(await evaluate(`state.draftId`),'alpha:drafts:0');
+  await evaluate(`document.getElementById('compose').close()`);
 
  }
  await cdp('Emulation.setDeviceMetricsOverride',{width:720,height:1000,deviceScaleFactor:1,mobile:false});await shot('narrow');
