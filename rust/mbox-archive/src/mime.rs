@@ -409,10 +409,8 @@ pub(crate) fn parse_archive(raw: &[u8], source: &SourceHint) -> Result<ParsedArc
 
 /// Frames a body into canonical Mboxrd output matching `morrow-mboxrd-frame` and `mbox-export.js`.
 pub(crate) fn frame_mboxrd_message(raw: &[u8]) -> Option<Vec<u8>> {
-    let (body_start, _) = find_header_divider(raw)?;
-    let (_, sep_len) =
-        find_header_divider(&raw[body_start..body_start + 4.min(raw.len() - body_start)])?;
-    let divider_end = body_start + sep_len;
+    let (header_end, sep_len) = find_header_divider(raw)?;
+    let divider_end = header_end + sep_len;
     if !raw.ends_with(b"\n") {
         return None;
     }
@@ -451,6 +449,13 @@ pub(crate) fn find_header_divider(bytes: &[u8]) -> Option<(usize, usize)> {
     while i < bytes.len() {
         if i + 1 < bytes.len() && bytes[i] == b'\n' && bytes[i + 1] == b'\n' {
             return Some((i, 2));
+        }
+        if i + 2 < bytes.len()
+            && bytes[i] == b'\n'
+            && bytes[i + 1] == b'\r'
+            && bytes[i + 2] == b'\n'
+        {
+            return Some((i, 3));
         }
         if i + 3 < bytes.len()
             && bytes[i] == b'\r'
@@ -607,16 +612,27 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
 
     for i in 0..boundaries.len() {
         let (_, start, is_end) = boundaries[i];
-        if is_end || i + 1 >= boundaries.len() {
+        if is_end {
             break;
         }
-        let (mut end, _, _) = boundaries[i + 1];
-        if end >= 2 && &body[end - 2..end] == b"\r\n" {
-            end -= 2;
-        } else if end >= 1 && body[end - 1] == b'\n' {
-            end -= 1;
-        }
-        if start <= end {
+        if i + 1 < boundaries.len() {
+            let (mut end, _, _) = boundaries[i + 1];
+            if end >= 2 && &body[end - 2..end] == b"\r\n" {
+                end -= 2;
+            } else if end >= 1 && body[end - 1] == b'\n' {
+                end -= 1;
+            }
+            if start <= end {
+                parts.push(&body[start..end]);
+            }
+        } else if start < body.len() {
+            // Preserve unclosed nested multipart tail parts (e.g. missing --boundary--).
+            let mut end = body.len();
+            if end >= start + 2 && &body[end - 2..end] == b"\r\n" {
+                end -= 2;
+            } else if end > start && body[end - 1] == b'\n' {
+                end -= 1;
+            }
             parts.push(&body[start..end]);
         }
     }
@@ -737,56 +753,77 @@ fn split_crlf_or_lf(s: &str) -> Vec<&str> {
         .collect()
 }
 
+fn canonical_header_charset(charset: &str) -> String {
+    match charset.trim().to_ascii_lowercase().as_str() {
+        "" | "utf-8" | "utf8" => "utf-8".to_owned(),
+        "us-ascii" | "ascii" => "us-ascii".to_owned(),
+        "iso-8859-1" | "latin1" | "latin-1" | "iso_8859-1" => "iso-8859-1".to_owned(),
+        "windows-1252" | "cp1252" => "windows-1252".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn parse_encoded_word(input: &str) -> Option<(&str, Vec<u8>, &str)> {
+    let after_start = input.strip_prefix("=?")?;
+    let (charset, rest) = after_start.split_once('?')?;
+    if charset.is_empty() || charset.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let (enc, rest) = rest.split_once('?')?;
+    let transfer = match enc.as_bytes() {
+        [b'B' | b'b'] => b'B',
+        [b'Q' | b'q'] => b'Q',
+        _ => return None,
+    };
+    let (payload, tail) = rest.split_once("?=")?;
+    if payload.contains('?') || payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let bytes = if transfer == b'B' {
+        decode_base64(payload.as_bytes())
+    } else {
+        decode_q_encoding(payload.as_bytes())
+    };
+    Some((charset, bytes, tail))
+}
+
 fn decode_header_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("=?") {
-        let prefix = &rest[..start];
-        let after_start = &rest[start + 2..];
-        let Some(q1) = after_start.find('?') else {
+        let Some((mut cur_charset, mut bytes, mut tail)) = parse_encoded_word(&rest[start..]) else {
             out.push_str(&rest[..start + 2]);
-            rest = after_start;
+            rest = &rest[start + 2..];
             continue;
         };
-        let charset = &after_start[..q1];
-        let after_q1 = &after_start[q1 + 1..];
-        let Some(q2) = after_q1.find('?') else {
-            out.push_str(&rest[..start + 2]);
-            rest = after_start;
-            continue;
-        };
-        let enc = &after_q1[..q2];
-        let after_q2 = &after_q1[q2 + 1..];
-        let Some(end) = after_q2.find("?=") else {
-            out.push_str(&rest[..start + 2]);
-            rest = after_start;
-            continue;
-        };
-        let encoded_payload = &after_q2[..end];
-        if !prefix.trim().is_empty() || !out.ends_with_decoded_word_boundary() {
-            out.push_str(prefix);
+        out.push_str(&rest[..start]);
+        let mut cur_key = canonical_header_charset(cur_charset);
+        loop {
+            let next = tail.trim_start_matches([' ', '\t', '\r', '\n']);
+            if !next.starts_with("=?") {
+                break;
+            }
+            let Some((next_charset, next_bytes, next_tail)) = parse_encoded_word(next) else {
+                break;
+            };
+            let next_key = canonical_header_charset(next_charset);
+            if next_key == cur_key {
+                bytes.extend_from_slice(&next_bytes);
+            } else {
+                let (text, _, _, _) = decode_charset(&bytes, cur_charset);
+                out.push_str(&text);
+                cur_charset = next_charset;
+                cur_key = next_key;
+                bytes = next_bytes;
+            }
+            tail = next_tail;
         }
-        let decoded_bytes = match enc.to_ascii_uppercase().as_str() {
-            "B" => decode_base64(encoded_payload.as_bytes()),
-            "Q" => decode_q_encoding(encoded_payload.as_bytes()),
-            _ => encoded_payload.as_bytes().to_vec(),
-        };
-        let (text, _, _, _) = decode_charset(&decoded_bytes, charset);
+        let (text, _, _, _) = decode_charset(&bytes, cur_charset);
         out.push_str(&text);
-        rest = &after_q2[end + 2..];
+        rest = tail;
     }
     out.push_str(rest);
     out
-}
-
-trait DecodedWordExt {
-    fn ends_with_decoded_word_boundary(&self) -> bool;
-}
-
-impl DecodedWordExt for String {
-    fn ends_with_decoded_word_boundary(&self) -> bool {
-        self.is_empty() || self.ends_with(' ') || self.ends_with('\t')
-    }
 }
 
 fn decode_q_encoding(input: &[u8]) -> Vec<u8> {
@@ -1123,8 +1160,11 @@ pub(crate) fn parse_rfc2822_date_to_utc(raw: &str) -> Option<(String, i64)> {
     }
     let tz_offset_secs = parts.get(4).and_then(|tz| parse_tz_offset(tz)).unwrap_or(0);
     let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day))?;
-    let unix_secs = days * 86_400 + hour * 3600 + minute * 60 + second.min(59) - tz_offset_secs;
-    let ms = unix_secs * 1000;
+    let unix_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second.min(59))?
+        .checked_sub(tz_offset_secs)?;
+    let ms = unix_secs.checked_mul(1000)?;
     Some((format_unix_ms_iso(ms), ms))
 }
 
@@ -1148,10 +1188,34 @@ fn parse_tz_offset(tz: &str) -> Option<i64> {
     None
 }
 
+fn parse_iso_tz_offset(tz: &str) -> Option<i64> {
+    let bytes = tz.as_bytes();
+    if !matches!(bytes.first(), Some(b'+' | b'-')) {
+        return None;
+    }
+    let sign = if bytes[0] == b'-' { -1i64 } else { 1i64 };
+    let (hh_str, mm_str) = match bytes.len() {
+        5 if bytes[1..].iter().all(u8::is_ascii_digit) => (&tz[1..3], &tz[3..5]),
+        6 if bytes[3] == b':'
+            && bytes[1..3].iter().all(u8::is_ascii_digit)
+            && bytes[4..6].iter().all(u8::is_ascii_digit) =>
+        {
+            (&tz[1..3], &tz[4..6])
+        }
+        _ => return None,
+    };
+    let hh: i64 = hh_str.parse().ok()?;
+    let mm: i64 = mm_str.parse().ok()?;
+    if hh <= 23 && mm <= 59 {
+        Some(sign * (hh * 3600 + mm * 60))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn parse_iso8601_utc_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    let date_time = s.strip_suffix('Z').unwrap_or(s);
-    let (date_part, time_part) = date_time.split_once('T')?;
+    let (date_part, time_part) = s.split_once('T')?;
     let mut d = date_part.split('-');
     let year: i64 = d.next()?.parse().ok()?;
     let month: i64 = d.next()?.parse().ok()?;
@@ -1159,7 +1223,15 @@ pub(crate) fn parse_iso8601_utc_ms(raw: &str) -> Option<i64> {
     if d.next().is_some() {
         return None;
     }
-    let (hms, frac_ms) = match time_part.split_once('.') {
+    let (time_no_tz, tz_offset_secs) = if let Some(tz_idx) = time_part.find(['+', '-']) {
+        let (head, tz_str) = time_part.split_at(tz_idx);
+        (head, parse_iso_tz_offset(tz_str)?)
+    } else if let Some(stripped) = time_part.strip_suffix(['Z', 'z']) {
+        (stripped, 0)
+    } else {
+        (time_part, 0)
+    };
+    let (hms, frac_ms) = match time_no_tz.split_once('.') {
         Some((l, r)) => {
             let digits: String = r.chars().take_while(char::is_ascii_digit).collect();
             let ms = match digits.len() {
@@ -1170,26 +1242,39 @@ pub(crate) fn parse_iso8601_utc_ms(raw: &str) -> Option<i64> {
             };
             (l, ms)
         }
-        None => (time_part, 0),
+        None => (time_no_tz, 0),
     };
     let mut t = hms.split(':');
     let hour: i64 = t.next()?.parse().ok()?;
     let minute: i64 = t.next()?.parse().ok()?;
     let second: i64 = t.next()?.parse().ok()?;
+    if t.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
     let days = days_from_civil(year, month, day)?;
-    Some((days * 86_400 + hour * 3600 + minute * 60 + second) * 1000 + frac_ms)
+    let unix_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second.min(59))?
+        .checked_sub(tz_offset_secs)?;
+    unix_secs.checked_mul(1000)?.checked_add(frac_ms)
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let y = year - i64::from(month <= 2);
+    let y = year.checked_sub(i64::from(month <= 2))?;
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 pub(crate) fn format_unix_ms_iso(ms: i64) -> String {
@@ -1239,5 +1324,94 @@ mod tests {
             parsed.info["recipientHeaders"]["envelopeTo"],
             serde_json::json!(["dest@b.test"])
         );
+    }
+
+    #[test]
+    fn r4_find_header_divider_and_frame_mboxrd_handle_lf_crlf() {
+        let raw = b"From: a@b.test\nSubject: Mixed divider\n\r\nFrom body line\n";
+        assert_eq!(find_header_divider(raw), Some((37, 3)));
+        assert!(recognize_eml_headers(raw, true));
+        let parsed = parse_archive(raw, &SourceHint::default()).unwrap();
+        assert_eq!(parsed.info["subject"], "Mixed divider");
+        assert_eq!(parsed.body["textBody"], "From body line\n");
+        let framed =
+            frame_mboxrd_message(raw).expect("export framing must handle LF+CRLF divider");
+        assert!(framed.ends_with(b"\n\r\n>From body line\n"));
+    }
+
+    #[test]
+    fn r4_date_parsers_handle_iso_tz_range_checks_and_extreme_year_overflow() {
+        let expected = parse_iso8601_utc_ms("2026-12-08T02:00:00Z").unwrap();
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-12-08T10:00:00.000+08:00"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-12-08T10:00:00+0800"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_utc("2026-12-08T10:00:00.000+08:00"),
+            Some(("2026-12-08T02:00:00.000Z".to_owned(), expected))
+        );
+        assert_eq!(parse_iso8601_utc_ms("2026-12-08T25:00:00Z"), None);
+        assert_eq!(parse_iso8601_utc_ms("2026-12-08T10:60:00Z"), None);
+        assert_eq!(parse_iso8601_utc_ms("2026-12-08T10:00:61Z"), None);
+        assert_eq!(parse_iso8601_utc_ms("2026-12-08T10:00:00.000+24:00"), None);
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
+        assert_eq!(
+            parse_iso8601_utc_ms("999999999999999999-01-01T00:00:00Z"),
+            None
+        );
+        assert_eq!(parse_iso8601_utc_ms("999999999-01-01T00:00:00Z"), None);
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Thu, 01 Jan 999999999 00:00:00 +0000"),
+            None
+        );
+    }
+
+    #[test]
+    fn r4_decode_header_text_merges_adjacent_same_charset_utf8_and_strips_lws() {
+        assert_eq!(
+            decode_header_text("Subject: =?UTF-8?B?5Lk=?=\r\n =?utf8?B?iw==?="),
+            "Subject: 之"
+        );
+        assert_eq!(
+            decode_header_text("=?UTF-8?Q?=E4=B9?= =?utf-8?Q?=8B?="),
+            "之"
+        );
+        assert_eq!(
+            decode_header_text("=?UTF-8?B?SGVs?= =?UTF-8?B?bG8=?= world"),
+            "Hello world"
+        );
+        assert_eq!(
+            decode_header_text("=?ISO-8859-1?Q?Caf=E9?= =?UTF-8?B?IOKYgA==?="),
+            "Café ☀"
+        );
+    }
+
+    #[test]
+    fn r4_split_multipart_preserves_unclosed_nested_tail_with_trimmed_crlf() {
+        assert_eq!(
+            split_multipart(b"--b\r\nfirst\r\n--b\r\ntail\r\n", "b"),
+            vec![b"first".as_slice(), b"tail".as_slice()]
+        );
+        let raw = concat!(
+            "From: a@b.test\r\n",
+            "Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n",
+            "--outer\r\n",
+            "Content-Type: multipart/alternative; boundary=\"inner\"\r\n\r\n",
+            "--inner\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "Plain body\r\n",
+            "--inner\r\n",
+            "Content-Type: text/html\r\n\r\n",
+            "<p>Tail HTML</p>\r\n",
+            "--outer--\r\n"
+        );
+        let parsed = parse_archive(raw.as_bytes(), &SourceHint::default()).unwrap();
+        assert_eq!(parsed.body["textBody"], "Plain body");
+        assert_eq!(parsed.body["htmlBody"], "<p>Tail HTML</p>");
     }
 }
