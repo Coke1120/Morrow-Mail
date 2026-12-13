@@ -641,19 +641,60 @@ fn extract_capabilities(lines: &[String]) -> Vec<String> {
     caps
 }
 
+fn find_imap_token_index(upper: &str, token_with_space: &str) -> Option<usize> {
+    let bytes = upper.as_bytes();
+    let needle = token_with_space.as_bytes();
+    if bytes.len() < needle.len() {
+        return None;
+    }
+    for i in 0..=bytes.len() - needle.len() {
+        let at_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'(');
+        if at_boundary && &bytes[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn is_transfer_raw_body_literal(upper_prefix: &str) -> bool {
+    let trimmed = upper_prefix.trim_end();
+    let candidate = if let Some(no_gt) = trimmed.strip_suffix('>') {
+        if let Some(lt) = no_gt.rfind('<') {
+            let origin = &no_gt[lt + 1..];
+            if !origin.is_empty() && origin.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                &no_gt[..lt]
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if let Some(before) = candidate.strip_suffix("BODY[]") {
+        return before.is_empty() || matches!(before.as_bytes().last(), Some(b' ' | b'\t' | b'('));
+    }
+    let last_tok = trimmed
+        .rsplit(|c: char| c.is_ascii_whitespace() || c == '(')
+        .next()
+        .unwrap_or("");
+    last_tok == "RFC822"
+}
+
 fn parse_imap_fetch_header_tokens(
     header_line: &str,
-) -> (Option<i64>, Option<usize>, Option<usize>) {
+) -> (Option<i64>, Option<usize>, Option<(usize, bool)>) {
     let upper = header_line.to_ascii_uppercase();
-    let uid = upper.find("UID ").and_then(|idx| {
-        let rest = &upper[idx + 4..];
+    let uid = find_imap_token_index(&upper, "UID ").and_then(|idx| {
+        let rest = upper[idx + 4..].trim_start();
         let end = rest
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(rest.len());
         rest[..end].parse::<i64>().ok()
     });
-    let rfc_size = upper.find("RFC822.SIZE ").and_then(|idx| {
-        let rest = &upper[idx + "RFC822.SIZE ".len()..];
+    let rfc_size = find_imap_token_index(&upper, "RFC822.SIZE ").and_then(|idx| {
+        let rest = upper[idx + "RFC822.SIZE ".len()..].trim_start();
         let end = rest
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(rest.len());
@@ -662,9 +703,14 @@ fn parse_imap_fetch_header_tokens(
     let literal_len = header_line.rfind('{').and_then(|open| {
         let after = &header_line[open + 1..];
         let close = after.find('}')?;
+        if !after[close + 1..].trim().is_empty() {
+            return None;
+        }
         let digits = after[..close].trim_end_matches('+');
         if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            digits.parse::<usize>().ok()
+            let len = digits.parse::<usize>().ok()?;
+            let is_body = is_transfer_raw_body_literal(&upper[..open]);
+            Some((len, is_body))
         } else {
             None
         }
@@ -680,6 +726,10 @@ async fn read_imap_fetch_raw<R: AsyncBufReadExt + Unpin>(
 ) -> Result<Vec<u8>, String> {
     let prefix = format!("{tag} ");
     let mut fetched: Option<Vec<u8>> = None;
+    let mut in_fetch = false;
+    let mut seen_uid: Option<i64> = None;
+    let mut seen_rfc_size: Option<usize> = None;
+    let mut non_body_literal_bytes = 0usize;
     for _ in 0..1024 {
         let mut line_buf = Vec::new();
         let n = tokio::time::timeout(IMAP_TIMEOUT, reader.read_until(b'\n', &mut line_buf))
@@ -695,35 +745,72 @@ async fn read_imap_fetch_raw<R: AsyncBufReadExt + Unpin>(
             if !trimmed.starts_with(&format!("{tag} OK")) {
                 return Err("IMAP server rejected message download.".to_owned());
             }
+            if let (Some(sz), Some(ref raw)) = (seen_rfc_size, &fetched) {
+                if sz != raw.len() {
+                    return Err("IMAP message length did not match RFC822.SIZE.".to_owned());
+                }
+            }
             return fetched
                 .filter(|b| !b.is_empty())
                 .ok_or_else(|| "IMAP server did not return raw message bytes.".to_owned());
         }
         if trimmed.starts_with("* ") && trimmed.to_ascii_uppercase().contains(" FETCH ") {
-            let (uid, rfc_size, literal_len) = parse_imap_fetch_header_tokens(trimmed);
-            if let Some(len) = literal_len {
-                if let Some(got_uid) = uid {
-                    if got_uid != expected_uid {
-                        return Err("IMAP server returned a mismatched UID.".to_owned());
+            in_fetch = true;
+            seen_uid = None;
+            seen_rfc_size = None;
+        } else if trimmed.starts_with("* ") {
+            in_fetch = false;
+        }
+        if in_fetch {
+            let (uid, rfc_size, literal) = parse_imap_fetch_header_tokens(trimmed);
+            if let Some(got_uid) = uid {
+                if got_uid != expected_uid {
+                    return Err("IMAP server returned a mismatched UID.".to_owned());
+                }
+                seen_uid = Some(got_uid);
+            }
+            if let Some(sz) = rfc_size {
+                if let Some(ref raw) = fetched {
+                    if sz != raw.len() {
+                        return Err("IMAP message length did not match RFC822.SIZE.".to_owned());
                     }
                 }
-                if len == 0 || len > max_bytes {
+                seen_rfc_size = Some(sz);
+            }
+            if let Some((len, is_body)) = literal {
+                if is_body {
+                    if let Some(got_uid) = seen_uid {
+                        if got_uid != expected_uid {
+                            return Err("IMAP server returned a mismatched UID.".to_owned());
+                        }
+                    }
+                    if len == 0 || len > max_bytes {
+                        return Err(
+                            "IMAP message size is empty or exceeds the maximum transfer limit."
+                                .to_owned(),
+                        );
+                    }
+                    if let Some(sz) = seen_rfc_size {
+                        if sz != len {
+                            return Err("IMAP message length did not match RFC822.SIZE.".to_owned());
+                        }
+                    }
+                } else if non_body_literal_bytes.saturating_add(len) > max_bytes {
                     return Err(
                         "IMAP message size is empty or exceeds the maximum transfer limit."
                             .to_owned(),
                     );
-                }
-                if let Some(sz) = rfc_size {
-                    if sz != len {
-                        return Err("IMAP message length did not match RFC822.SIZE.".to_owned());
-                    }
                 }
                 let mut raw = vec![0u8; len];
                 tokio::time::timeout(Duration::from_secs(30), reader.read_exact(&mut raw))
                     .await
                     .map_err(|_| "IMAP message download timed out.".to_owned())?
                     .map_err(|_| "IMAP message download was truncated.".to_owned())?;
-                fetched = Some(raw);
+                if is_body {
+                    fetched = Some(raw);
+                } else {
+                    non_body_literal_bytes = non_body_literal_bytes.saturating_add(len);
+                }
             }
         }
     }
@@ -3121,5 +3208,28 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn r3_w2a_read_imap_fetch_raw_handles_multiline_continuation_literal() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let raw_msg = b"From: a@ex\r\nSubject: Multiline\r\n\r\nBody!\r\n";
+        let wire = format!(
+            "* 1 FETCH (UID 42 RFC822.SIZE {}\r\n BODYSTRUCTURE (\"application\" \"pdf\" (\"name\" {{12}}\r\nignored.pdf) NIL NIL \"base64\" 12)\r\n BODY[] {{{}}}\r\n",
+            raw_msg.len(),
+            raw_msg.len(),
+        );
+        let mut payload = wire.into_bytes();
+        payload.extend_from_slice(raw_msg);
+        payload.extend_from_slice(b")\r\nA003 OK UID FETCH\r\n");
+
+        let mut reader = tokio::io::BufReader::new(&payload[..]);
+        let got = rt
+            .block_on(read_imap_fetch_raw(&mut reader, "A003", 42, 1024 * 1024))
+            .expect("multi-line continuation literal must succeed");
+        assert_eq!(got, raw_msg);
     }
 }
