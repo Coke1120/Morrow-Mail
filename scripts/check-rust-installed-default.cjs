@@ -201,14 +201,40 @@ function minimalZipBytes() {
 function seedWindowsLiveExtras(profileDir, { includeSecondAccount = false, includeMessages = false } = {}) {
   const dbPath = path.join(profileDir, "mail.sqlite");
   const db = new DatabaseSync(dbPath);
+  const msg2Attachments = [
+    { id: "att-txt", filename: "notes.txt", size: 11, contentType: "text/plain" },
+    { id: "att-bat", filename: "script.bat", size: 9, contentType: "application/x-bat" },
+    { id: "att-lnk", filename: "shortcut.lnk", size: 9, contentType: "application/octet-stream" },
+  ];
+  const msg2ListUnsubscribe = JSON.stringify({
+    urls: [
+      "https://unsubscribe.example.invalid/optout",
+      "mailto:leave@example.invalid?subject=Bye",
+    ],
+    oneClick: true,
+  });
   try {
     db.exec(`
       CREATE TABLE IF NOT EXISTS zip_attachments (account_id TEXT, email_id TEXT, attachment_id TEXT, filename TEXT, data BLOB);
     `);
-    const existingZip = db.prepare("SELECT COUNT(*) AS cnt FROM zip_attachments WHERE attachment_id = 'att-zip'").get();
-    if (existingZip.cnt === 0) {
-      db.prepare("INSERT INTO zip_attachments VALUES ('syn-live', 'msg-1', 'att-zip', 'bundle.zip', ?)")
-        .run(minimalZipBytes());
+    const extraZipRows = [
+      ["msg-1", "att-zip", "bundle.zip", minimalZipBytes()],
+      ["msg-2", "att-txt", "notes.txt", Buffer.from("hello notes", "utf8")],
+      ["msg-2", "att-bat", "script.bat", Buffer.from("@echo off", "utf8")],
+      ["msg-2", "att-lnk", "shortcut.lnk", Buffer.from("fake-lnk!", "utf8")],
+    ];
+    const hasZipRow = db.prepare(
+      "SELECT COUNT(*) AS cnt FROM zip_attachments WHERE account_id = 'syn-live' AND email_id = ? AND attachment_id = ?",
+    );
+    const insertZipRow = db.prepare("INSERT INTO zip_attachments VALUES ('syn-live', ?, ?, ?, ?)");
+    for (const [emailId, attachmentId, filename, data] of extraZipRows) {
+      if (hasZipRow.get(emailId, attachmentId).cnt === 0) {
+        insertZipRow.run(emailId, attachmentId, filename, data);
+      }
+    }
+    const messageColumns = db.prepare("PRAGMA table_info(messages)").all();
+    if (!messageColumns.some((col) => col.name === "list_unsubscribe_json")) {
+      db.exec("ALTER TABLE messages ADD COLUMN list_unsubscribe_json TEXT");
     }
     if (includeSecondAccount) {
       db.exec(`
@@ -223,19 +249,19 @@ function seedWindowsLiveExtras(profileDir, { includeSecondAccount = false, inclu
           id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
           date_iso, date_source, list_sort_ts, unread, has_body, body_complete, body_warning,
           thread_id, snippet, text_body, html_body, to_json, cc_json, bcc_json, attachments_json,
-          is_draft, draft_pending, rfc_message_id, in_reply_to
+          is_draft, draft_pending, rfc_message_id, in_reply_to, list_unsubscribe_json
         ) VALUES (
           'msg-2', 'syn-live', 'Archive', 'Followup Notes 東京',
           'bob@example.invalid', 'bob@example.invalid', 'Bob',
           '2026-08-05T12:00:00Z', 'header', 1785931200000, 0, 1, 1, '',
           'thr-live', 'Archived body', 'Archived item body.', NULL,
-          '["someone-else@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m2@example.invalid>', NULL
+          '["someone-else@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m2@example.invalid>', NULL, NULL
         ), (
           'msg-3', 'syn-live', 'INBOX', 'Incomplete Message',
           'carol@example.invalid', 'carol@example.invalid', 'Carol',
           '2026-07-15T09:00:00Z', 'header', 1784106000000, 1, 0, 0, '',
           NULL, '', '', NULL,
-          '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m3@example.invalid>', NULL
+          '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m3@example.invalid>', NULL, NULL
         );
         INSERT OR IGNORE INTO message_fts VALUES
           ('quarterly', 'msg-1', 'subject'),
@@ -244,6 +270,23 @@ function seedWindowsLiveExtras(profileDir, { includeSecondAccount = false, inclu
           ('東京', 'msg-2', 'subject'),
           ('followup', 'msg-2', 'subject');
       `);
+    }
+    const msg2Row = db.prepare("SELECT attachments_json FROM messages WHERE id = 'msg-2'").get();
+    if (msg2Row) {
+      let existingAttachments = [];
+      try {
+        const parsed = JSON.parse(msg2Row.attachments_json || "[]");
+        if (Array.isArray(parsed)) existingAttachments = parsed;
+      } catch {
+        existingAttachments = [];
+      }
+      const existingIds = new Set(existingAttachments.map((item) => item && item.id));
+      const mergedAttachments = [
+        ...existingAttachments,
+        ...msg2Attachments.filter((att) => !existingIds.has(att.id)),
+      ];
+      db.prepare("UPDATE messages SET attachments_json = ?, list_unsubscribe_json = ? WHERE id = 'msg-2'")
+        .run(JSON.stringify(mergedAttachments), msg2ListUnsubscribe);
     }
   } finally {
     db.close();
@@ -293,7 +336,8 @@ function seedSyntheticLiveProfile(profileDir, targetPlatform = resolveHostPlatfo
         has_body INTEGER, body_complete INTEGER, body_warning TEXT,
         thread_id TEXT, snippet TEXT, text_body TEXT, html_body TEXT,
         to_json TEXT, cc_json TEXT, bcc_json TEXT, attachments_json TEXT,
-        is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT
+        is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT,
+        list_unsubscribe_json TEXT
       );
       CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);
       INSERT INTO messages VALUES (
@@ -301,7 +345,7 @@ function seedSyntheticLiveProfile(profileDir, targetPlatform = resolveHostPlatfo
         'alice@example.invalid', 'alice@example.invalid', 'Alice',
         '2026-07-10T10:00:00Z', 'header', 1783677600000, 1, 1, 1, '',
         'thr-live', 'Invoice attached', 'Please review invoice #42.\nSecond line.', NULL,
-        '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '${SYNTHETIC_MSG1_RFC_ID}', NULL
+        '["owner@example.invalid"]', '[]', '[]', '[]', 0, 0, '${SYNTHETIC_MSG1_RFC_ID}', NULL, NULL
       );
       INSERT INTO message_fts VALUES ('synthetic', 'msg-1', 'subject');
     `);
