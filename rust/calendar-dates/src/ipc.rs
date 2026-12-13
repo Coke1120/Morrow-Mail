@@ -612,7 +612,11 @@ where
         let mut write_secret = |k: &str, v: &str| -> Result<(), String> {
             let mut guard = secret_state.borrow_mut();
             guard.0.insert(k.to_owned(), Some(v.to_owned()));
-            guard.1.push((k.to_owned(), v.to_owned()));
+            if let Some(existing) = guard.1.iter_mut().find(|(ek, _)| ek == k) {
+                existing.1 = v.to_owned();
+            } else {
+                guard.1.push((k.to_owned(), v.to_owned()));
+            }
             Ok(())
         };
         let check_context = |_acct: &AccountRow, _key: &str| -> Result<(), ApiError> {
@@ -631,20 +635,28 @@ where
             write_secret: &mut write_secret,
             check_context: &check_context,
         };
-        work(&http, &cal_endpoints, &mut session)?
+        work(&http, &cal_endpoints, &mut session)
     };
     let refreshed_writes = secret_state.into_inner().1;
 
-    for (k, v) in refreshed_writes {
-        host.write_secret(&k, &v).map_err(|_| {
-            ApiError::new(
-                "secure_storage_write",
-                "The renewed connection could not be saved. Check secure-storage access and retry.",
-            )
-            .retryable(true)
-        })?;
+    if !refreshed_writes.is_empty() {
+        // Re-verify the pre-HTTP snapshot before persisting rotated/refreshed secrets
+        // so an account switch, reauth, or client change is never overwritten, while still
+        // saving rotated tokens even if a subsequent calendar API call fails.
+        snapshot.verify_current(host)?;
+        for (k, v) in refreshed_writes {
+            host.write_secret(&k, &v).map_err(|_| {
+                ApiError::new(
+                    "secure_storage_write",
+                    "The renewed connection could not be saved. Check secure-storage access and retry.",
+                )
+                .retryable(true)
+            })?;
+        }
+    } else if result.is_ok() {
+        snapshot.verify_current(host)?;
     }
-    Ok(result)
+    result
 }
 
 #[cfg(test)]
@@ -1260,5 +1272,235 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rotated_refresh_token_persists_when_downstream_api_fails_and_rejects_when_snapshot_changes()
+    {
+        clear_rate_limits_for_tests();
+        let shared_secrets: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let mutate_on_calendars = Arc::new(AtomicUsize::new(0));
+        let mutate_clone = Arc::clone(&mutate_on_calendars);
+        let secrets_srv = Arc::clone(&shared_secrets);
+
+        let (base, _hits) = spawn_mock_http(move |method, path, _head, body| {
+            if method == "POST" && path == "/oauth/token" {
+                let scope = if body.contains("g-sec") {
+                    CALENDAR_SCOPES_GOOGLE
+                } else {
+                    BUNDLE_SCOPES_MICROSOFT
+                };
+                return (
+                    200,
+                    vec![],
+                    json!({
+                        "access_token": "rotated-at-2",
+                        "refresh_token": "rotated-rt-2",
+                        "expires_in": 3600,
+                        "scope": scope,
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET"
+                && (path.starts_with("/graph/calendars")
+                    || path.starts_with("/google/users/me/calendarList"))
+            {
+                if mutate_clone.load(Ordering::SeqCst) == 1 {
+                    secrets_srv.lock().unwrap().insert(
+                        "m1:bundle".to_owned(),
+                        json!({
+                            "provider": "microsoft",
+                            "purpose": "bundle",
+                            "refreshToken": "concurrent-reauth-rt",
+                            "accessToken": "concurrent-reauth-at",
+                            "expiresAt": i64::MAX / 2,
+                            "grantedScopes": BUNDLE_SCOPES_MICROSOFT,
+                            "requestedScopes": BUNDLE_SCOPES_MICROSOFT,
+                        })
+                        .to_string(),
+                    );
+                }
+                return (
+                    500,
+                    vec![],
+                    json!({ "error": { "code": "InternalServerError" } }).to_string(),
+                );
+            }
+            (404, vec![], "{}".to_owned())
+        });
+
+        struct SharedSecretCalendarHost {
+            dir: tempfile_dir::TempDir,
+            accounts: Vec<AccountRow>,
+            secrets: Arc<Mutex<HashMap<String, String>>>,
+            cal_endpoints: CalendarEndpoints,
+            oauth_endpoints: OAuthEndpoints,
+        }
+
+        impl CalendarHost for SharedSecretCalendarHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir.0)
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRow>, String> {
+                Ok(self.accounts.clone())
+            }
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                Ok(self.secrets.lock().unwrap().get(account).cloned())
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.secrets
+                    .lock()
+                    .unwrap()
+                    .insert(account.to_owned(), secret_json.to_owned());
+                Ok(())
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                Ok(self.secrets.lock().unwrap().remove(account).is_some())
+            }
+            fn open_external_url(&mut self, _url: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn calendar_endpoints(&self) -> CalendarEndpoints {
+                self.cal_endpoints.clone()
+            }
+            fn oauth_endpoints(&self) -> OAuthEndpoints {
+                self.oauth_endpoints.clone()
+            }
+        }
+
+        let mut host = SharedSecretCalendarHost {
+            dir: tempfile_dir::TempDir::new("cal-rotate"),
+            accounts: vec![outlook_account("m1", "bob@example.invalid")],
+            secrets: Arc::clone(&shared_secrets),
+            cal_endpoints: CalendarEndpoints {
+                google_root: format!("{base}/google"),
+                graph_root: format!("{base}/graph"),
+                graph_next_origin: Some(base.clone()),
+            },
+            oauth_endpoints: OAuthEndpoints {
+                google_authorize: format!("{base}/oauth/auth"),
+                google_token: format!("{base}/oauth/token"),
+                google_userinfo: format!("{base}/oauth/userinfo"),
+                microsoft_authorize: format!("{base}/oauth/auth"),
+                microsoft_token: format!("{base}/oauth/token"),
+                microsoft_profile: format!("{base}/oauth/userinfo"),
+            },
+        };
+
+        // Case 1: Refresh succeeds with rotated refresh_token, then /calendars returns 500.
+        // Rotated refresh_token MUST still be persisted so account is not locked out.
+        host.secrets.lock().unwrap().insert(
+            "m1:bundle".to_owned(),
+            json!({
+                "provider": "microsoft",
+                "purpose": "bundle",
+                "refreshToken": "initial-rt-1",
+                "accessToken": "expired-at-1",
+                "expiresAt": 1,
+                "grantedScopes": BUNDLE_SCOPES_MICROSOFT,
+                "requestedScopes": BUNDLE_SCOPES_MICROSOFT,
+            })
+            .to_string(),
+        );
+        let res_500 = dispatch_with_host(
+            &mut host,
+            "calendar:list",
+            &json!({
+                "accountId": "m1",
+                "timeMin": "2026-05-01T00:00:00Z",
+                "timeMax": "2026-05-31T23:59:59Z"
+            }),
+        )
+        .unwrap();
+        assert_eq!(res_500["value"]["success"], false, "{res_500}");
+        assert_eq!(res_500["value"]["error"]["status"], 500, "{res_500}");
+        let saved_after_500 = host.read_secret("m1:bundle").unwrap().unwrap();
+        let saved_grant: Value = serde_json::from_str(&saved_after_500).unwrap();
+        assert_eq!(
+            saved_grant["refreshToken"], "rotated-rt-2",
+            "rotated refresh_token must be persisted even when downstream /calendars fails: {saved_after_500}"
+        );
+        assert_eq!(saved_grant["accessToken"], "rotated-at-2");
+
+        // Case 2: GrantSnapshot changes concurrently mid-flight -> refuse stale write & return conflict.
+        host.secrets.lock().unwrap().insert(
+            "m1:bundle".to_owned(),
+            json!({
+                "provider": "microsoft",
+                "purpose": "bundle",
+                "refreshToken": "initial-rt-2",
+                "accessToken": "expired-at-2",
+                "expiresAt": 1,
+                "grantedScopes": BUNDLE_SCOPES_MICROSOFT,
+                "requestedScopes": BUNDLE_SCOPES_MICROSOFT,
+            })
+            .to_string(),
+        );
+        mutate_on_calendars.store(1, Ordering::SeqCst);
+        let res_conflict = dispatch_with_host(
+            &mut host,
+            "calendar:list",
+            &json!({
+                "accountId": "m1",
+                "timeMin": "2026-05-01T00:00:00Z",
+                "timeMax": "2026-05-31T23:59:59Z"
+            }),
+        )
+        .unwrap();
+        assert_eq!(res_conflict["value"]["success"], false);
+        assert_eq!(
+            res_conflict["value"]["error"]["code"], "conflict",
+            "changed GrantSnapshot must abort persistence with conflict: {res_conflict}"
+        );
+        let after_conflict = host.read_secret("m1:bundle").unwrap().unwrap();
+        let after_grant: Value = serde_json::from_str(&after_conflict).unwrap();
+        assert_eq!(
+            after_grant["refreshToken"], "concurrent-reauth-rt",
+            "stale refreshed token must not overwrite concurrent reauth secret: {after_conflict}"
+        );
+
+        // Case 3: Google Calendar refresh + /calendarList 500 still persists rotated token
+        // (exercising &refreshed client validation in oauth::LiveTokenSession::refresh_now).
+        mutate_on_calendars.store(0, Ordering::SeqCst);
+        let g_cid = "cal-rotate.apps.googleusercontent.com";
+        std::fs::write(
+            host.dir.0.join("google-oauth.json"),
+            json!({ "installed": { "client_id": g_cid, "client_secret": "g-sec" } }).to_string(),
+        )
+        .unwrap();
+        host.accounts
+            .push(google_account("g1", "alice@example.invalid"));
+        host.secrets.lock().unwrap().insert(
+            "g1:calendar".to_owned(),
+            json!({
+                "provider": "google",
+                "purpose": "calendar",
+                "refreshToken": "g-rt-1",
+                "accessToken": "g-at-1",
+                "expiresAt": 1,
+                "grantedScopes": CALENDAR_SCOPES_GOOGLE,
+                "requestedScopes": CALENDAR_SCOPES_GOOGLE,
+                "googleClientId": g_cid,
+            })
+            .to_string(),
+        );
+        let g_res_500 = dispatch_with_host(
+            &mut host,
+            "calendar:list",
+            &json!({
+                "accountId": "g1",
+                "timeMin": "2026-05-01T00:00:00Z",
+                "timeMax": "2026-05-31T23:59:59Z"
+            }),
+        )
+        .unwrap();
+        assert_eq!(g_res_500["value"]["success"], false, "{g_res_500}");
+        let g_saved = host.read_secret("g1:calendar").unwrap().unwrap();
+        let g_saved_val: Value = serde_json::from_str(&g_saved).unwrap();
+        assert_eq!(g_saved_val["refreshToken"], "rotated-rt-2");
+        assert_eq!(g_saved_val["accessToken"], "rotated-at-2");
+        assert_eq!(g_saved_val["googleClientId"], g_cid);
     }
 }

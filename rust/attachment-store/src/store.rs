@@ -1062,30 +1062,44 @@ pub fn handle_upload_attachment(host: &mut dyn SpokeHost, payload: &Value) -> Re
     let storage_url = format!("local:{id}");
 
     if let Some(dir) = host.profile_dir() {
-        if let Ok(canon_dir) = canonical_mail_dir(dir) {
+        let dir_missing = matches!(
+            fs::symlink_metadata(dir),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if !dir_missing {
+            let canon_dir = canonical_mail_dir(dir)?;
             let db_path = canon_dir.join("mail.sqlite");
-            if let Ok(meta) = fs::symlink_metadata(&db_path) {
-                if !is_safe_regular_single_link(&meta) {
-                    return Err(err("mail_db", "Mailbox database cannot be a symlink."));
-                }
-                check_db_sidecars(&canon_dir)?;
-                open_regular_mail_file_with_retry(&db_path)?;
-                if let Ok(conn) = Connection::open_with_flags(
-                    &db_path,
-                    OpenFlags::SQLITE_OPEN_READ_WRITE
-                        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                        | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-                ) {
-                    let _ = conn.busy_timeout(std::time::Duration::from_millis(5_000));
-                    let _ = conn.pragma_update(None, "trusted_schema", false);
-                    let _ = conn.pragma_update(None, "journal_mode", "DELETE");
-                    let _ = conn.execute_batch(
+            match fs::symlink_metadata(&db_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(err("mail_db", "Mailbox database is unavailable.")),
+                Ok(meta) => {
+                    if !is_safe_regular_single_link(&meta) {
+                        return Err(err("mail_db", "Mailbox database cannot be a symlink."));
+                    }
+                    check_db_sidecars(&canon_dir)?;
+                    open_regular_mail_file_with_retry(&db_path)?;
+                    let conn = Connection::open_with_flags(
+                        &db_path,
+                        OpenFlags::SQLITE_OPEN_READ_WRITE
+                            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                    )
+                    .map_err(|_| err("mail_db", "Mailbox database could not be opened."))?;
+                    conn.busy_timeout(std::time::Duration::from_millis(5_000))
+                        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
+                    conn.pragma_update(None, "trusted_schema", false)
+                        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
+                    conn.pragma_update(None, "journal_mode", "DELETE")
+                        .map_err(|_| err("mail_db", "Mailbox database configuration failed."))?;
+                    conn.execute_batch(
                         "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
-                    );
-                    let _ = conn.execute(
+                    )
+                    .map_err(|_| err("mail_db", "Could not prepare attachment storage."))?;
+                    conn.execute(
                         "INSERT OR REPLACE INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
                         params![&id, &filename, &mime, &bytes],
-                    );
+                    )
+                    .map_err(|_| err("mail_db", "Could not save uploaded attachment."))?;
                 }
             }
         }
@@ -2356,6 +2370,13 @@ pub(crate) fn advance_clock_for_test(profile_dir: &Path, delta_ms: f64) {
     let rt = runtime_for_profile(Some(profile_dir));
     let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
     lock.test_clock_offset_ms += delta_ms;
+}
+
+#[cfg(test)]
+pub(crate) fn uploaded_blob_count(profile_dir: &Path) -> usize {
+    let rt = runtime_for_profile(Some(profile_dir));
+    let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    lock.uploads.len()
 }
 
 #[cfg(test)]
