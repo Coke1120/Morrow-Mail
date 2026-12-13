@@ -57,6 +57,7 @@ struct ActionRow {
     prior_row: Option<Value>,
     phase: String,
     receipt: Option<String>,
+    reconciled_at: Option<i64>,
 }
 
 fn next_id(prefix: &str) -> String {
@@ -228,10 +229,17 @@ fn open_rw_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
             receipt TEXT,
             error TEXT,
             undo_op_id TEXT,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            reconciled_at INTEGER
         );",
     )
     .map_err(|_| StateError::new("mail_db", "Mailbox state schema initialization failed."))?;
+    if !column_exists(&conn, "mail_actions", "reconciled_at") {
+        let _ = conn.execute(
+            "ALTER TABLE mail_actions ADD COLUMN reconciled_at INTEGER",
+            [],
+        );
+    }
     Ok(conn)
 }
 
@@ -334,10 +342,16 @@ fn folder_by_well_known(
 }
 
 fn load_actions_for_message(conn: &Connection, message_id: &str) -> Vec<ActionRow> {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, phase, receipt
-         FROM mail_actions WHERE message_id = ?1 ORDER BY generation DESC",
-    ) else {
+    let reconciled_expr = if column_exists(conn, "mail_actions", "reconciled_at") {
+        "reconciled_at"
+    } else {
+        "NULL"
+    };
+    let sql = format!(
+        "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, phase, receipt, {reconciled_expr}
+         FROM mail_actions WHERE message_id = ?1 ORDER BY generation DESC"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([message_id], |r| {
@@ -354,6 +368,7 @@ fn load_actions_for_message(conn: &Connection, message_id: &str) -> Vec<ActionRo
                 .and_then(|s| serde_json::from_str(&s).ok()),
             phase: r.get(8)?,
             receipt: r.get(9)?,
+            reconciled_at: r.get(10)?,
         })
     }) else {
         return Vec::new();
@@ -382,12 +397,16 @@ fn prior_of(msg: &MessageRow) -> Value {
 }
 
 fn source_of(msg: &MessageRow) -> Value {
-    json!({
+    let mut obj = json!({
         "folderPath": msg.folder_path,
         "uid": msg.uid,
         "uidValidity": msg.uid_validity,
         "confirmed": true,
-    })
+    });
+    if !msg.gmail_id.is_empty() {
+        obj["gmailId"] = json!(msg.gmail_id);
+    }
+    obj
 }
 
 fn display_of(msg: Option<&MessageRow>) -> Value {
@@ -450,12 +469,43 @@ fn assert_identity_ready(conn: &Connection, message_id: &str) -> Result<(), Stri
         }
     }
     for id in ids {
-        for action in load_actions_for_message(conn, &id) {
+        let actions = load_actions_for_message(conn, &id);
+        for action in &actions {
             let kind = action.intent.get("kind").and_then(Value::as_str);
             if matches!(kind, Some("remove" | "undo"))
-                && (matches!(action.phase.as_str(), "accepted" | "publishing")
-                    || matches!(action.receipt.as_deref(), Some("unknown" | "superseded")))
+                && matches!(action.phase.as_str(), "accepted" | "publishing")
             {
+                return Err(
+                    "This message is moving or being deleted. Wait for server confirmation, then try again."
+                        .to_string(),
+                );
+            }
+        }
+        let max_completed_move_gen = actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.intent.get("kind").and_then(Value::as_str),
+                    Some("remove" | "undo")
+                ) && a.phase == "closed"
+                    && a.receipt.as_deref() == Some("completed")
+            })
+            .map(|a| a.generation)
+            .max();
+        for action in &actions {
+            let kind = action.intent.get("kind").and_then(Value::as_str);
+            if matches!(kind, Some("remove" | "undo"))
+                && matches!(action.receipt.as_deref(), Some("unknown" | "superseded"))
+            {
+                if action.phase == "closed" && action.reconciled_at.is_some_and(|ts| ts > 0) {
+                    continue;
+                }
+                if action.phase == "closed"
+                    && action.receipt.as_deref() == Some("superseded")
+                    && max_completed_move_gen.is_some_and(|g| g > action.generation)
+                {
+                    continue;
+                }
                 return Err(if action.phase == "closed" {
                     "The previous move or delete was not confirmed. Refresh the source and destination folders and select a confirmed server copy before acting again."
                 } else {
@@ -657,6 +707,124 @@ fn project_intent(conn: &Connection, message_id: &str, intent: &Value) {
     }
 }
 
+fn list_table_columns(conn: &Connection, table: &str) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
+}
+
+fn quote_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn snapshot_message_row(conn: &Connection, message_id: &str) -> Option<Value> {
+    let cols = list_table_columns(conn, "messages");
+    if cols.is_empty() {
+        return None;
+    }
+    let select_list = cols
+        .iter()
+        .map(|c| quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {select_list} FROM messages WHERE id = ?1 LIMIT 1");
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let mut rows = stmt.query([message_id]).ok()?;
+    let row = rows.next().ok()??;
+    let mut map = serde_json::Map::with_capacity(cols.len());
+    for (idx, col) in cols.into_iter().enumerate() {
+        let val = match row.get_ref(idx).ok()? {
+            rusqlite::types::ValueRef::Null => Value::Null,
+            rusqlite::types::ValueRef::Integer(i) => json!(i),
+            rusqlite::types::ValueRef::Real(f) => {
+                serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
+            }
+            rusqlite::types::ValueRef::Text(bytes) => {
+                Value::String(String::from_utf8_lossy(bytes).into_owned())
+            }
+            rusqlite::types::ValueRef::Blob(bytes) => {
+                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                json!({ "__blob_hex": hex })
+            }
+        };
+        map.insert(col, val);
+    }
+    Some(Value::Object(map))
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let (chunks, _) = hex.as_bytes().as_chunks::<2>();
+    for pair in chunks {
+        let s = std::str::from_utf8(pair).ok()?;
+        let byte = u8::from_str_radix(s, 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
+}
+
+fn restore_message_row(conn: &Connection, row_val: &Value) {
+    let Some(obj) = row_val.as_object() else {
+        return;
+    };
+    let valid_cols: HashSet<String> = list_table_columns(conn, "messages").into_iter().collect();
+    if valid_cols.is_empty() {
+        return;
+    }
+    let mut cols = Vec::with_capacity(obj.len());
+    let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(obj.len());
+    for (col, val) in obj {
+        if !valid_cols.contains(col) {
+            continue;
+        }
+        let sql_val = match val {
+            Value::Null => rusqlite::types::Value::Null,
+            Value::Bool(b) => rusqlite::types::Value::Integer(i64::from(*b)),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    rusqlite::types::Value::Integer(i)
+                } else if let Some(f) = n.as_f64() {
+                    rusqlite::types::Value::Real(f)
+                } else {
+                    rusqlite::types::Value::Null
+                }
+            }
+            Value::String(s) => rusqlite::types::Value::Text(s.clone()),
+            Value::Object(m) => {
+                if let Some(bytes) = m
+                    .get("__blob_hex")
+                    .and_then(Value::as_str)
+                    .and_then(decode_hex_bytes)
+                {
+                    rusqlite::types::Value::Blob(bytes)
+                } else {
+                    rusqlite::types::Value::Null
+                }
+            }
+            Value::Array(_) => rusqlite::types::Value::Null,
+        };
+        cols.push(quote_ident(col));
+        vals.push(sql_val);
+    }
+    if cols.is_empty() {
+        return;
+    }
+    let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+    let sql = format!(
+        "INSERT OR IGNORE INTO messages ({}) VALUES ({})",
+        cols.join(", "),
+        placeholders.join(", ")
+    );
+    let _ = conn.execute(&sql, rusqlite::params_from_iter(vals));
+}
+
 fn write_prior(conn: &Connection, action: &ActionRow) {
     let kind = action
         .intent
@@ -695,7 +863,18 @@ fn write_prior(conn: &Connection, action: &ActionRow) {
         return;
     }
     if action.intent.get("permanent").and_then(Value::as_bool) == Some(true) {
-        let _ = action.prior_row.as_ref();
+        if let Some(ref prior_row) = action.prior_row {
+            restore_message_row(conn, prior_row);
+            let fp = action
+                .prior
+                .get("folderPath")
+                .and_then(Value::as_str)
+                .or_else(|| prior_row.get("folder_path").and_then(Value::as_str))
+                .unwrap_or("");
+            if !fp.is_empty() {
+                recompute_folder_counts(conn, &action.account_id, &[fp]);
+            }
+        }
         return;
     }
     let fp = action
@@ -1188,6 +1367,13 @@ fn accept_all(
         let has_account = transport.is_some();
 
         let settle_local = source_uid == 0 || !has_account;
+        let is_permanent_remove =
+            kind == "remove" && cmd.intent.get("permanent").and_then(Value::as_bool) == Some(true);
+        let prior_row_json = if is_permanent_remove && !settle_local {
+            snapshot_message_row(conn, &cmd.message_id).map(|v| v.to_string())
+        } else {
+            None
+        };
         if kind != "undo" || settle_local {
             project_intent(conn, &cmd.message_id, &cmd.intent);
         }
@@ -1238,7 +1424,7 @@ fn accept_all(
         };
         let _ = conn.execute(
             "INSERT INTO mail_actions (id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt, error, undo_op_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, NULL, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13)",
             params![
                 act_id,
                 batch_id,
@@ -1247,6 +1433,7 @@ fn accept_all(
                 generation,
                 cmd.intent.to_string(),
                 prior.to_string(),
+                prior_row_json,
                 source.to_string(),
                 phase,
                 receipt,
@@ -1766,6 +1953,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 fn parse_iso8601_millis(raw: &str) -> Option<i64> {
     let s = raw.trim();
+    if !s.is_ascii() {
+        return None;
+    }
     let (date_part, rest) = s.split_once('T')?;
     let mut d = date_part.split('-');
     let year: i64 = d.next()?.parse().ok()?;
@@ -1798,7 +1988,10 @@ fn parse_iso8601_millis(raw: &str) -> Option<i64> {
     if t.next().is_some() || hour > 23 || min > 59 || sec > 59 {
         return None;
     }
-    let ms_padded = format!("{:0<3}", &ms_str[..ms_str.len().min(3)]);
+    if !ms_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ms_padded = format!("{:0<3}", ms_str.get(..ms_str.len().min(3))?);
     let ms: i64 = ms_padded.parse().ok()?;
 
     let days = days_from_civil(year, month, day);
@@ -2217,6 +2410,7 @@ pub fn settle_claimed_action(
                             .and_then(|s| serde_json::from_str(&s).ok()),
                         phase: r.get(9)?,
                         receipt: r.get(10)?,
+                        reconciled_at: None,
                     },
                     serde_json::from_str::<Value>(&r.get::<_, String>(8)?).unwrap_or(Value::Null),
                 ))
@@ -2294,7 +2488,7 @@ pub fn settle_claimed_action(
             {
                 recompute_folder_counts(&conn, &action.account_id, &[src_folder.as_str()]);
                 conn.execute(
-                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed' WHERE id = ?1",
+                    "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', prior_row_json = NULL WHERE id = ?1",
                     [&action.id],
                 )
                 .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
@@ -2464,7 +2658,7 @@ pub fn settle_claimed_action(
         MailActionSettlementKind::Failed { error } => {
             write_prior(&conn, &action);
             conn.execute(
-                "UPDATE mail_actions SET phase = 'closed', receipt = 'failed', error = ?1 WHERE id = ?2",
+                "UPDATE mail_actions SET phase = 'closed', receipt = 'failed', error = ?1, prior_row_json = NULL WHERE id = ?2",
                 params![error, action.id],
             )
             .map_err(|_| StateError::new("mail_db", "Could not close failed mail action."))?;
@@ -2482,7 +2676,7 @@ pub fn settle_claimed_action(
         MailActionSettlementKind::Unknown { error } => {
             write_prior(&conn, &action);
             conn.execute(
-                "UPDATE mail_actions SET phase = 'closed', receipt = 'unknown', error = ?1 WHERE id = ?2",
+                "UPDATE mail_actions SET phase = 'closed', receipt = 'unknown', error = ?1, prior_row_json = NULL WHERE id = ?2",
                 params![error, action.id],
             )
             .map_err(|_| StateError::new("mail_db", "Could not close uncertain mail action."))?;
@@ -2701,5 +2895,13 @@ mod tests {
             "fail-closed calls must leave mail.sqlite untouched"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w1b_parse_iso8601_millis_handles_non_ascii_without_panic() {
+        assert_eq!(parse_iso8601_millis("2026-12-1é"), None);
+        assert_eq!(parse_iso8601_millis("2026-12-12T00:00:00.1é0Z"), None);
+        assert_eq!(parse_iso8601_millis("2026-12-12T00:00:00.é€Z"), None);
+        assert!(parse_iso8601_millis("2026-12-12T00:00:00.1234Z").is_some());
     }
 }

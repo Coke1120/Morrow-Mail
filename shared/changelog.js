@@ -7,6 +7,11 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.2": [
+      "Harden IMAP folder sync, MIME boundary parsing, and cross-mailbox Move to Gmail, persist Gmail unsubscribe headers on non-Inbox copies, and guard non-ASCII date and protocol parsing.",
+      "Restore permanently deleted messages if remote settlement fails, clear reconciled delete locks and legacy Gmail migration blockers after confirmed syncs, and keep pending read and star changes synchronized in Unread and Starred views.",
+      "Strengthen macOS update rollback lock cleanup, Windows installer file-lock waits, Windows live-profile persistence, HTML/CSS template sanitization, and high-volume IPC payload limits.",
+    ],
     "2.3.1": [
       "Introduce a macOS single-master-key Keychain vault with profile-local AES-256-GCM credential storage and one-way legacy Keychain migration so future ad-hoc updates prompt at most once per launch.",
       "Stabilize concurrent SQLite rollback -journal unlink handling while keeping fail-closed symlink and multi-hardlink protections intact.",

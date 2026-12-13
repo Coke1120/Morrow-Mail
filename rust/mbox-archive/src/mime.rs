@@ -1035,9 +1035,10 @@ fn build_recipient_headers(
             "envelope-to" | "x-envelope-to" => envelope_to.extend(extract_bare_addresses(v)),
             "received" => {
                 if let Some(idx) = v.to_ascii_lowercase().find(" for ") {
-                    let after = v[idx + 5..].trim_start();
-                    let token = after.split(';').next().unwrap_or("").trim();
-                    envelope_to.extend(extract_bare_addresses(token));
+                    if let Some(after) = v.get(idx + 5..) {
+                        let token = after.trim_start().split(';').next().unwrap_or("").trim();
+                        envelope_to.extend(extract_bare_addresses(token));
+                    }
                 }
             }
             _ => {}
@@ -1132,10 +1133,14 @@ fn parse_tz_offset(tz: &str) -> Option<i64> {
     if matches!(t.to_ascii_uppercase().as_str(), "UTC" | "GMT" | "Z" | "UT") {
         return Some(0);
     }
-    if t.len() == 5 && (t.starts_with('+') || t.starts_with('-')) {
-        let sign = if t.starts_with('-') { -1i64 } else { 1i64 };
-        let hh: i64 = t[1..3].parse().ok()?;
-        let mm: i64 = t[3..5].parse().ok()?;
+    let bytes = t.as_bytes();
+    if bytes.len() == 5
+        && matches!(bytes[0], b'+' | b'-')
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        let sign = if bytes[0] == b'-' { -1i64 } else { 1i64 };
+        let hh: i64 = t.get(1..3)?.parse().ok()?;
+        let mm: i64 = t.get(3..5)?.parse().ok()?;
         if hh <= 23 && mm <= 59 {
             return Some(sign * (hh * 3600 + mm * 60));
         }
@@ -1161,7 +1166,7 @@ pub(crate) fn parse_iso8601_utc_ms(raw: &str) -> Option<i64> {
                 0 => 0,
                 1 => digits.parse::<i64>().ok()? * 100,
                 2 => digits.parse::<i64>().ok()? * 10,
-                _ => digits[..3].parse::<i64>().ok()?,
+                _ => digits.get(..3)?.parse::<i64>().ok()?,
             };
             (l, ms)
         }
@@ -1210,4 +1215,29 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
     (y + i64::from(m <= 2), m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w2b_parse_tz_offset_and_archive_handle_non_ascii_without_panic() {
+        assert_eq!(parse_tz_offset("+1\u{e9}0"), None);
+        assert_eq!(parse_tz_offset("+1\u{80}0"), None);
+        assert_eq!(parse_tz_offset("+12\u{e9}0"), None);
+        assert_eq!(parse_tz_offset("+0800"), Some(8 * 3600));
+        assert_eq!(
+            parse_rfc2822_date_to_utc("Tue, 08 Dec 2026 10:00:00 +1\u{e9}0").map(|(iso, _)| iso),
+            Some("2026-12-08T10:00:00.000Z".to_owned())
+        );
+        assert!(parse_iso8601_utc_ms("2026-12-08T10:00:00.1\u{e9}0Z").is_some());
+        let eml = b"From: a@b.test\r\nReceived: from mx (\xe9) for <dest@b.test>\r\nDate: Tue, 08 Dec 2026 10:00:00 +1\xe90\r\n\r\nhi";
+        let parsed = parse_archive(eml, &SourceHint::default()).unwrap();
+        assert_eq!(parsed.info["date"], "2026-12-08T10:00:00.000Z");
+        assert_eq!(
+            parsed.info["recipientHeaders"]["envelopeTo"],
+            serde_json::json!(["dest@b.test"])
+        );
+    }
 }

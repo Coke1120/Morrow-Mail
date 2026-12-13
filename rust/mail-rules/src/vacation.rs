@@ -409,8 +409,11 @@ fn microsoft_date(val: &Value) -> String {
     }
     let trimmed = dt.trim_end_matches('Z');
     let truncated = if let Some((head, frac)) = trimmed.split_once('.') {
+        if !frac.is_ascii() {
+            return String::new();
+        }
         if frac.len() > 3 {
-            format!("{head}.{}Z", &frac[..3])
+            format!("{head}.{}Z", frac.get(..3).unwrap_or(frac))
         } else {
             format!("{trimmed}Z")
         }
@@ -647,11 +650,8 @@ pub fn parse_sieve_script(script: &str) -> Option<ParsedSieveVacation> {
             } else {
                 return None;
             };
-            if cursor.len() < 10 {
-                return None;
-            }
-            let day = &cursor[..10];
-            if day.len() != 10 || !day.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+            let day = cursor.get(..10)?;
+            if !day.is_ascii() || !day.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
                 return None;
             }
             if op == "ge" {
@@ -706,4 +706,33 @@ pub fn parse_sieve_script(script: &str) -> Option<ParsedSieveVacation> {
         start,
         end,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn w1b_vacation_parsers_handle_non_ascii_without_panic() {
+        let bad_sieve = "require [\"vacation\", \"date\", \"relational\"];\n\
+            if allof (currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-12-1é\") {\n  \
+            vacation :days 1 \"Out\";\n}\n";
+        assert!(parse_sieve_script(bad_sieve).is_none());
+
+        assert_eq!(
+            microsoft_date(&json!({
+                "dateTime": "2026-12-12T00:00:00.1é0Z",
+                "timeZone": "UTC"
+            })),
+            ""
+        );
+        assert_eq!(
+            microsoft_date(&json!({
+                "dateTime": "2026-12-12T00:00:00.é€Z",
+                "timeZone": "UTC"
+            })),
+            ""
+        );
+    }
 }

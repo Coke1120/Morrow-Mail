@@ -63,10 +63,14 @@ const LIVE_PROFILE: &str = "--live-profile";
 const DEFAULT_LIVE_SMOKE: &str = "--default-live-smoke";
 const LIVE_SMOKE_FLAG: &str = "--live-smoke";
 const APPLY_STAGED_MACOS_UPDATE: &str = "--apply-staged-macos-update";
+const CANDIDATE_PID_FILE: &str = "candidate-pid.json";
 const UPGRADE_WRITER: &str = "morrow-startup-upgrade-fixture";
 const PRECOMMIT: &str = "MORROW_STARTUP_FIXTURE_PRECOMMIT";
 const UPDATE_RECEIPT_TIMEOUT: Duration = Duration::from_secs(20);
 const OLD_PID_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+const CANDIDATE_TERM_TIMEOUT: Duration = Duration::from_secs(3);
+const CANDIDATE_KILL_TIMEOUT: Duration = Duration::from_secs(2);
+const INSTANCE_LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
 const UPDATE_TOOL_TIMEOUT_MS: u64 = 60_000;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024;
 
@@ -534,7 +538,7 @@ fn validate_macos_parent_dir(parent: &Path) -> Result<u32, String> {
     Ok(uid)
 }
 
-fn write_update_journal(
+fn write_update_journal_with_profile(
     staging_dir: &Path,
     state: &str,
     version: &str,
@@ -542,8 +546,9 @@ fn write_update_journal(
     sha256: &str,
     size: u64,
     reason: Option<&str>,
+    profile_dir: Option<&Path>,
 ) -> Result<(), String> {
-    let payload = json!({
+    let mut payload = json!({
         "state": state,
         "version": version,
         "target": target.to_string_lossy(),
@@ -553,8 +558,32 @@ fn write_update_journal(
         "reason": reason,
         "pid": std::process::id(),
     });
+    if let Some(dir) = profile_dir {
+        payload["profileDir"] = json!(dir.to_string_lossy());
+    }
     let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
     live::write_private_atomic_file(&staging_dir.join("journal.json"), &bytes)
+}
+
+fn write_candidate_launch_claim(
+    receipt: &StartupReceiptRecord,
+    profile_dir: Option<&Path>,
+) -> Result<(), String> {
+    let uid = live::current_uid();
+    live::verify_private_staging_dir(&receipt.staging, uid)?;
+    let mut payload = json!({
+        "schemaVersion": 1,
+        "nonce": receipt.nonce,
+        "target": receipt.target,
+        "version": receipt.version,
+        "pid": std::process::id(),
+        "writtenAtMs": now_epoch_ms(),
+    });
+    if let Some(dir) = profile_dir {
+        payload["profileDir"] = json!(dir.to_string_lossy());
+    }
+    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    live::write_private_atomic_file(&receipt.staging.join(CANDIDATE_PID_FILE), &bytes)
 }
 
 fn write_startup_receipt(receipt: &StartupReceiptRecord) -> Result<(), String> {
@@ -607,6 +636,223 @@ fn pid_is_alive(pid: u32) -> bool {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CandidateKillPlan {
+    pids: Vec<u32>,
+    profile_dir: Option<PathBuf>,
+}
+
+trait CandidateProcessOps {
+    fn is_alive(&self, pid: u32) -> bool;
+    fn send_signal(&self, pid: u32, signal: rustix::process::Signal) -> Result<bool, String>;
+}
+
+struct SystemProcessOps;
+
+impl CandidateProcessOps for SystemProcessOps {
+    fn is_alive(&self, pid: u32) -> bool {
+        pid_is_alive(pid)
+    }
+
+    fn send_signal(&self, pid: u32, signal: rustix::process::Signal) -> Result<bool, String> {
+        send_process_signal(pid, signal)
+    }
+}
+
+fn send_process_signal(pid: u32, signal: rustix::process::Signal) -> Result<bool, String> {
+    let Some(raw) = i32::try_from(pid).ok().filter(|&p| p > 1) else {
+        return Ok(false);
+    };
+    let Some(pid_handle) = rustix::process::Pid::from_raw(raw) else {
+        return Ok(false);
+    };
+    match rustix::process::kill_process(pid_handle, signal) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::SRCH) => Ok(false),
+        Err(err) => Err(format!("Failed signaling process {pid}: {err}")),
+    }
+}
+
+fn terminate_pids_with_ops(
+    pids: &[u32],
+    term_timeout: Duration,
+    kill_timeout: Duration,
+    ops: &dyn CandidateProcessOps,
+) -> Result<(), String> {
+    let self_pid = std::process::id();
+    let mut remaining: Vec<u32> = Vec::new();
+    for &pid in pids {
+        if pid > 1 && pid != self_pid && !remaining.contains(&pid) && ops.is_alive(pid) {
+            remaining.push(pid);
+        }
+    }
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    for &pid in &remaining {
+        let _ = ops.send_signal(pid, rustix::process::Signal::TERM)?;
+    }
+    let term_deadline = Instant::now() + term_timeout;
+    loop {
+        remaining.retain(|&pid| ops.is_alive(pid));
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= term_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for &pid in &remaining {
+        let _ = ops.send_signal(pid, rustix::process::Signal::KILL)?;
+    }
+    let kill_deadline = Instant::now() + kill_timeout;
+    loop {
+        remaining.retain(|&pid| ops.is_alive(pid));
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= kill_deadline {
+            return Err("Unhealthy candidate process refused termination".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn parse_clean_profile_dir_value(raw: &Value) -> Option<PathBuf> {
+    let text = raw.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    live::ensure_clean_abs_path(&path).ok()?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    fs::canonicalize(&path).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_unhealthy_candidate_pids_and_profile(
+    staging_dir: &Path,
+    uid: u32,
+    expected_nonce: &str,
+    expected_version: &str,
+    canon_target_str: &str,
+    old_pid: u32,
+    launch_started_ms: u64,
+    journal_profile_dir: Option<&Path>,
+    fallback_default_profile: Option<&Path>,
+) -> CandidateKillPlan {
+    let self_pid = std::process::id();
+    let mut pids: Vec<u32> = Vec::new();
+    let mut resolved_profile: Option<PathBuf> = None;
+
+    for filename in [CANDIDATE_PID_FILE, "receipt.json"] {
+        if let Ok(record) =
+            live::read_private_json_nofollow(&staging_dir.join(filename), uid, MAX_JOURNAL_BYTES)
+        {
+            let written_at_ok = record["writtenAtMs"].as_u64().is_some_and(|ts| {
+                ts >= launch_started_ms.saturating_sub(2_000)
+                    && ts <= now_epoch_ms().saturating_add(5_000)
+            });
+            let matches_launch = record["schemaVersion"].as_u64() == Some(1)
+                && record["nonce"].as_str() == Some(expected_nonce)
+                && record["version"].as_str() == Some(expected_version)
+                && record["target"].as_str() == Some(canon_target_str)
+                && written_at_ok;
+            if !matches_launch {
+                continue;
+            }
+            if let Some(pid) = record["pid"]
+                .as_u64()
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|&p| p > 1 && p != old_pid && p != self_pid)
+            {
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+            if resolved_profile.is_none() {
+                resolved_profile = parse_clean_profile_dir_value(&record["profileDir"]);
+            }
+        }
+    }
+
+    if resolved_profile.is_none() {
+        resolved_profile = journal_profile_dir.map(Path::to_path_buf);
+    }
+    if resolved_profile.is_none() {
+        resolved_profile = fallback_default_profile.map(Path::to_path_buf);
+    }
+
+    if let Some(ref dir) = resolved_profile {
+        if dir.is_dir() && single_instance::is_instance_lock_free(dir).ok() == Some(false) {
+            if let Some(handoff_pid) = single_instance::read_handoff_pid(dir)
+                .ok()
+                .flatten()
+                .filter(|&p| p > 1 && p != old_pid && p != self_pid)
+            {
+                if !pids.contains(&handoff_pid) {
+                    pids.push(handoff_pid);
+                }
+            }
+        }
+    }
+
+    CandidateKillPlan {
+        pids,
+        profile_dir: resolved_profile,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cleanup_unhealthy_candidate_and_wait_lock_with_ops(
+    staging_dir: &Path,
+    uid: u32,
+    expected_nonce: &str,
+    expected_version: &str,
+    canon_target_str: &str,
+    old_pid: u32,
+    launch_started_ms: u64,
+    journal_profile_dir: Option<&Path>,
+    fallback_default_profile: Option<&Path>,
+    term_timeout: Duration,
+    kill_timeout: Duration,
+    lock_timeout: Duration,
+    ops: &dyn CandidateProcessOps,
+) -> Result<(), String> {
+    let plan = collect_unhealthy_candidate_pids_and_profile(
+        staging_dir,
+        uid,
+        expected_nonce,
+        expected_version,
+        canon_target_str,
+        old_pid,
+        launch_started_ms,
+        journal_profile_dir,
+        fallback_default_profile,
+    );
+    terminate_pids_with_ops(&plan.pids, term_timeout, kill_timeout, ops)?;
+    if let Some(ref profile_dir) = plan.profile_dir {
+        if profile_dir.is_dir() {
+            let released =
+                single_instance::wait_for_instance_lock_released(profile_dir, lock_timeout)
+                    .map_err(|err| format!("Failed checking instance lock release: {err}"))?;
+            if !released {
+                return Err(
+                    "Single-instance lock remained held after unhealthy candidate termination"
+                        .to_owned(),
+                );
+            }
+            let _ = single_instance::remove_stale_handoff_if_lock_free(profile_dir);
+        }
+    }
+    let _ = fs::remove_file(staging_dir.join(CANDIDATE_PID_FILE));
+    Ok(())
+}
+
 fn maybe_spawn_macos_update_helper(profile_dir: &Path, executable: &Path) -> Result<(), String> {
     let Some((app_bundle, _parent)) = live::app_bundle_and_parent_from_exe(executable) else {
         return Ok(());
@@ -628,7 +874,7 @@ fn maybe_spawn_macos_update_helper(profile_dir: &Path, executable: &Path) -> Res
     validate_macos_parent_dir(parent)?;
     let candidate_app = commit.staging_dir.join("candidate.app");
     verify_macos_bundle_codesign(&candidate_app, &commit.version)?;
-    write_update_journal(
+    write_update_journal_with_profile(
         &commit.staging_dir,
         "staged",
         &commit.version,
@@ -636,6 +882,7 @@ fn maybe_spawn_macos_update_helper(profile_dir: &Path, executable: &Path) -> Res
         &commit.expected_digest,
         commit.expected_size,
         None,
+        Some(profile_dir),
     )?;
     let update_helper = candidate_app
         .join("Contents")
@@ -730,21 +977,24 @@ fn apply_staged_macos_update(
         .ok_or_else(|| "Missing target parent directory".to_owned())?;
     validate_macos_parent_dir(parent)?;
 
+    let journal_profile_dir = parse_clean_profile_dir_value(&journal["profileDir"]);
     let sha256 = journal["sha256"].as_str().unwrap_or_default().to_owned();
     let size = journal["size"].as_u64().unwrap_or(0);
     let candidate_app = staging_dir.join("candidate.app");
     let previous_app = staging_dir.join("previous.app");
     let failed_candidate = staging_dir.join("failed-candidate.app");
     let receipt_path = staging_dir.join("receipt.json");
+    let candidate_pid_path = staging_dir.join(CANDIDATE_PID_FILE);
     assert_path_absent(&previous_app)?;
     assert_path_absent(&failed_candidate)?;
     assert_path_absent(&receipt_path)?;
+    assert_path_absent(&candidate_pid_path)?;
     verify_macos_bundle_codesign(&candidate_app, &version)?;
 
     let exit_deadline = Instant::now() + OLD_PID_EXIT_TIMEOUT;
     while pid_is_alive(old_pid) {
         if Instant::now() >= exit_deadline {
-            let _ = write_update_journal(
+            let _ = write_update_journal_with_profile(
                 &staging_dir,
                 "failed",
                 &version,
@@ -752,6 +1002,7 @@ fn apply_staged_macos_update(
                 &sha256,
                 size,
                 Some("old-process-did-not-exit"),
+                journal_profile_dir.as_deref(),
             );
             return Err("Timed out waiting for Morrow Mail to exit".to_owned());
         }
@@ -763,7 +1014,7 @@ fn apply_staged_macos_update(
     let original_id = dir_dev_ino(&target_app)?;
     let candidate_id = dir_dev_ino(&candidate_app)?;
 
-    write_update_journal(
+    write_update_journal_with_profile(
         &staging_dir,
         "swapping",
         &version,
@@ -771,10 +1022,11 @@ fn apply_staged_macos_update(
         &sha256,
         size,
         None,
+        journal_profile_dir.as_deref(),
     )?;
 
     if fs::rename(&target_app, &previous_app).is_err() {
-        let _ = write_update_journal(
+        let _ = write_update_journal_with_profile(
             &staging_dir,
             "failed",
             &version,
@@ -782,6 +1034,7 @@ fn apply_staged_macos_update(
             &sha256,
             size,
             Some("rename-target-to-backup-failed"),
+            journal_profile_dir.as_deref(),
         );
         return Err("Failed moving current application to backup".to_owned());
     }
@@ -799,7 +1052,7 @@ fn apply_staged_macos_update(
         let _ = assert_dir_dev_ino(&previous_app, original_id)
             .and_then(|()| assert_path_absent(&target_app))
             .and_then(|()| fs::rename(&previous_app, &target_app).map_err(|e| e.to_string()));
-        let _ = write_update_journal(
+        let _ = write_update_journal_with_profile(
             &staging_dir,
             "rolled-back",
             &version,
@@ -807,6 +1060,7 @@ fn apply_staged_macos_update(
             &sha256,
             size,
             Some("pre-launch-swap-error"),
+            journal_profile_dir.as_deref(),
         );
         if let Ok(relaunch) = launch_macos_app_bundle(&target_app, &[]) {
             let _ = wait_command_output(relaunch, 5_000);
@@ -814,7 +1068,7 @@ fn apply_staged_macos_update(
         return Err(err);
     }
 
-    write_update_journal(
+    write_update_journal_with_profile(
         &staging_dir,
         "launched",
         &version,
@@ -822,8 +1076,10 @@ fn apply_staged_macos_update(
         &sha256,
         size,
         None,
+        journal_profile_dir.as_deref(),
     )?;
 
+    let launch_started_ms = now_epoch_ms();
     let nonce = random_hex(32).map_err(|e| format!("Failed generating startup nonce: {e}"))?;
     let receipt_arg = format!("--morrow-update-receipt={}", receipt_path.display());
     let nonce_arg = format!("--morrow-update-nonce={nonce}");
@@ -876,7 +1132,8 @@ fn apply_staged_macos_update(
     }
 
     if launch_healthy {
-        write_update_journal(
+        let _ = fs::remove_file(&candidate_pid_path);
+        write_update_journal_with_profile(
             &staging_dir,
             "installed",
             &version,
@@ -884,8 +1141,38 @@ fn apply_staged_macos_update(
             &sha256,
             size,
             None,
+            journal_profile_dir.as_deref(),
         )?;
         return Ok(());
+    }
+
+    let fallback_default_profile = live::resolve_default_profile_dir().ok();
+    if let Err(err) = cleanup_unhealthy_candidate_and_wait_lock_with_ops(
+        &staging_dir,
+        uid,
+        &nonce,
+        &version,
+        &canon_target_str,
+        old_pid,
+        launch_started_ms,
+        journal_profile_dir.as_deref(),
+        fallback_default_profile.as_deref(),
+        CANDIDATE_TERM_TIMEOUT,
+        CANDIDATE_KILL_TIMEOUT,
+        INSTANCE_LOCK_RELEASE_TIMEOUT,
+        &SystemProcessOps,
+    ) {
+        let _ = write_update_journal_with_profile(
+            &staging_dir,
+            "recovery-required",
+            &version,
+            &target_app,
+            &sha256,
+            size,
+            Some("candidate-termination-failed"),
+            journal_profile_dir.as_deref(),
+        );
+        return Err(format!("UPDATE_RECOVERY_REQUIRED: {err}"));
     }
 
     assert_dir_dev_ino(parent, parent_id)?;
@@ -899,7 +1186,7 @@ fn apply_staged_macos_update(
     assert_path_absent(&target_app)?;
     fs::rename(&previous_app, &target_app)
         .map_err(|_| "UPDATE_RECOVERY_REQUIRED: failed restoring backup application".to_owned())?;
-    write_update_journal(
+    write_update_journal_with_profile(
         &staging_dir,
         "rolled-back",
         &version,
@@ -907,6 +1194,7 @@ fn apply_staged_macos_update(
         &sha256,
         size,
         Some("UPDATE_MANUAL_TRUST"),
+        journal_profile_dir.as_deref(),
     )?;
     if let Ok(relaunch) = launch_macos_app_bundle(&target_app, &[]) {
         let _ = wait_command_output(relaunch, 5_000);
@@ -1640,6 +1928,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    if let Some(ref receipt) = pending_startup_receipt {
+        if let Err(err) = write_candidate_launch_claim(receipt, None) {
+            eprintln!("Failed writing update candidate PID claim: {err}");
+        }
+    }
     let mut args = filtered_args.into_iter().peekable();
     let root = if args.peek().is_some_and(|arg| {
         arg != "--smoke"
@@ -1743,6 +2036,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut data_store_uuid: Option<String> = None;
     if let Backend::Live(ref live) = backend {
         if !smoke {
+            if let Some(ref receipt) = pending_startup_receipt {
+                if let Err(err) = write_candidate_launch_claim(receipt, Some(live.directory())) {
+                    eprintln!("Failed updating candidate PID profile claim: {err}");
+                }
+            }
             let si_pipe = Arc::clone(&handoff_pipe);
             match acquire_or_handoff(live.directory(), &startup_links, move |args| {
                 let urls = filter_message_links(&args);
@@ -2609,5 +2907,293 @@ mod tests {
         )
         .unwrap();
         assert!(!should_install);
+    }
+
+    #[test]
+    fn collect_unhealthy_candidate_validates_nonce_timestamp_and_handoff_pid() {
+        let root = tempfile::Builder::new()
+            .prefix("morrow-cand-filter-")
+            .tempdir()
+            .unwrap();
+        let canon = fs::canonicalize(root.path()).unwrap();
+        let staging = canon.join(".morrow-update-v2.3.1");
+        let profile = canon.join("profile");
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let nonce = "b".repeat(64);
+        let target = "/Applications/Morrow Mail.app";
+        let launch_started_ms = now_epoch_ms();
+
+        // Stale or wrong-nonce claims must be ignored.
+        live::write_private_atomic_file(
+            &staging.join(CANDIDATE_PID_FILE),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "nonce": "0".repeat(64),
+                "target": target,
+                "version": "2.3.1",
+                "pid": 888,
+                "writtenAtMs": launch_started_ms,
+                "profileDir": profile,
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        let wrong_nonce = collect_unhealthy_candidate_pids_and_profile(
+            &staging,
+            live::current_uid(),
+            &nonce,
+            "2.3.1",
+            target,
+            100,
+            launch_started_ms,
+            None,
+            None,
+        );
+        assert!(wrong_nonce.pids.is_empty());
+
+        // Matching claim resolves PID + profileDir while filtering old_pid/self_pid.
+        live::write_private_atomic_file(
+            &staging.join(CANDIDATE_PID_FILE),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "nonce": nonce,
+                "target": target,
+                "version": "2.3.1",
+                "pid": 456,
+                "writtenAtMs": launch_started_ms,
+                "profileDir": profile,
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        let valid = collect_unhealthy_candidate_pids_and_profile(
+            &staging,
+            live::current_uid(),
+            &nonce,
+            "2.3.1",
+            target,
+            100,
+            launch_started_ms,
+            None,
+            None,
+        );
+        assert_eq!(valid.pids, vec![456]);
+        assert_eq!(valid.profile_dir, Some(profile));
+    }
+
+    #[test]
+    fn terminate_pids_with_ops_uses_sigterm_and_escalates_to_sigkill() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MockProcessOps {
+            alive: Mutex<HashMap<u32, bool>>,
+            ignore_term: Mutex<Vec<u32>>,
+            unkillable: Mutex<Vec<u32>>,
+            signals: Mutex<Vec<(u32, rustix::process::Signal)>>,
+            on_kill: Mutex<Option<Box<dyn FnMut(u32) + Send>>>,
+        }
+
+        impl CandidateProcessOps for MockProcessOps {
+            fn is_alive(&self, pid: u32) -> bool {
+                *self.alive.lock().unwrap().get(&pid).unwrap_or(&false)
+            }
+
+            fn send_signal(
+                &self,
+                pid: u32,
+                signal: rustix::process::Signal,
+            ) -> Result<bool, String> {
+                self.signals.lock().unwrap().push((pid, signal));
+                let alive = self.is_alive(pid);
+                if !alive {
+                    return Ok(false);
+                }
+                let term_ignored = self.ignore_term.lock().unwrap().contains(&pid);
+                let stay_alive = self.unkillable.lock().unwrap().contains(&pid);
+                let killed = match signal {
+                    s if s == rustix::process::Signal::TERM => !term_ignored && !stay_alive,
+                    s if s == rustix::process::Signal::KILL => !stay_alive,
+                    _ => false,
+                };
+                if killed {
+                    self.alive.lock().unwrap().insert(pid, false);
+                    if let Some(cb) = self.on_kill.lock().unwrap().as_mut() {
+                        cb(pid);
+                    }
+                }
+                Ok(true)
+            }
+        }
+
+        // 1. Cooperative process exits cleanly on SIGTERM without SIGKILL.
+        let coop_ops = MockProcessOps {
+            alive: Mutex::new(HashMap::from([(2001, true)])),
+            ignore_term: Mutex::new(Vec::new()),
+            unkillable: Mutex::new(Vec::new()),
+            signals: Mutex::new(Vec::new()),
+            on_kill: Mutex::new(None),
+        };
+        terminate_pids_with_ops(
+            &[2001],
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            &coop_ops,
+        )
+        .unwrap();
+        assert_eq!(
+            *coop_ops.signals.lock().unwrap(),
+            vec![(2001, rustix::process::Signal::TERM)]
+        );
+
+        // 2. Process ignoring SIGTERM escalates to SIGKILL after term_timeout.
+        let stub_ops = MockProcessOps {
+            alive: Mutex::new(HashMap::from([(2002, true)])),
+            ignore_term: Mutex::new(vec![2002]),
+            unkillable: Mutex::new(Vec::new()),
+            signals: Mutex::new(Vec::new()),
+            on_kill: Mutex::new(None),
+        };
+        terminate_pids_with_ops(
+            &[2002],
+            Duration::from_millis(120),
+            Duration::from_millis(200),
+            &stub_ops,
+        )
+        .unwrap();
+        assert_eq!(
+            *stub_ops.signals.lock().unwrap(),
+            vec![
+                (2002, rustix::process::Signal::TERM),
+                (2002, rustix::process::Signal::KILL),
+            ]
+        );
+
+        // 3. Unkillable process returns Err cleanly.
+        let stuck_ops = MockProcessOps {
+            alive: Mutex::new(HashMap::from([(2003, true)])),
+            ignore_term: Mutex::new(vec![2003]),
+            unkillable: Mutex::new(vec![2003]),
+            signals: Mutex::new(Vec::new()),
+            on_kill: Mutex::new(None),
+        };
+        assert!(terminate_pids_with_ops(
+            &[2003],
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+            &stuck_ops,
+        )
+        .is_err());
+
+        // 4. Full rollback cleanup: hung candidate holds real morrow-instance.lock, hijacking
+        //    relaunch into SecondaryForwarded until cleanup terminates it and waits for lock release.
+        let root = tempfile::Builder::new()
+            .prefix("morrow-mac-hang-rb-")
+            .tempdir()
+            .unwrap();
+        let canon = fs::canonicalize(root.path()).unwrap();
+        let profile_dir = canon.join("profile");
+        let target_app = canon.join("Morrow Mail.app");
+        let staging_dir = canon.join(".morrow-update-v2.3.1");
+        fs::create_dir_all(&profile_dir).unwrap();
+        fs::create_dir_all(&target_app).unwrap();
+        fs::create_dir_all(&staging_dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let nonce = "c".repeat(64);
+        let canon_target_str = target_app.to_string_lossy().into_owned();
+        let launch_started_ms = now_epoch_ms();
+        live::write_private_atomic_file(
+            &staging_dir.join(CANDIDATE_PID_FILE),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "nonce": nonce,
+                "target": canon_target_str,
+                "version": "2.3.1",
+                "pid": 3001,
+                "writtenAtMs": launch_started_ms,
+                "profileDir": profile_dir,
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+        let (tx_release, rx_release) = std::sync::mpsc::channel::<()>();
+        let release_tx = Arc::new(Mutex::new(Some(tx_release)));
+        let holder_released = Arc::new(AtomicBool::new(false));
+        let holder_released_thread = Arc::clone(&holder_released);
+        let profile_thread = profile_dir.clone();
+        let holder = std::thread::spawn(move || {
+            let guard = match acquire_or_handoff(&profile_thread, &[], |_| {}).unwrap() {
+                AcquireOutcome::Primary(g) => g,
+                AcquireOutcome::SecondaryForwarded => panic!("expected primary lock"),
+            };
+            tx_ready.send(()).unwrap();
+            let _ = rx_release.recv();
+            // Drop guard to release OS flock; simulate abrupt death leaving stale handoff behind.
+            drop(guard);
+            live::write_private_atomic_file(
+                &profile_thread.join(single_instance::HANDOFF_FILE),
+                b"{\"port\":12345,\"token\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"pid\":3001}",
+            )
+            .unwrap();
+            holder_released_thread.store(true, Ordering::SeqCst);
+        });
+        rx_ready.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Confirm bug reproduction before cleanup: restored old app is hijacked!
+        assert!(!single_instance::is_instance_lock_free(&profile_dir).unwrap());
+        let hijacked = acquire_or_handoff(&profile_dir, &[], |_| {}).unwrap();
+        assert!(matches!(hijacked, AcquireOutcome::SecondaryForwarded));
+
+        let release_tx_cb = Arc::clone(&release_tx);
+        let hang_ops = MockProcessOps {
+            alive: Mutex::new(HashMap::from([(3001, true)])),
+            ignore_term: Mutex::new(vec![3001]),
+            unkillable: Mutex::new(Vec::new()),
+            signals: Mutex::new(Vec::new()),
+            on_kill: Mutex::new(Some(Box::new(move |_| {
+                if let Some(tx) = release_tx_cb.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }))),
+        };
+        cleanup_unhealthy_candidate_and_wait_lock_with_ops(
+            &staging_dir,
+            live::current_uid(),
+            &nonce,
+            "2.3.1",
+            &canon_target_str,
+            1,
+            launch_started_ms,
+            Some(&profile_dir),
+            None,
+            Duration::from_millis(120),
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+            &hang_ops,
+        )
+        .unwrap();
+        holder.join().unwrap();
+
+        assert!(holder_released.load(Ordering::SeqCst));
+        assert!(single_instance::is_instance_lock_free(&profile_dir).unwrap());
+        assert!(!profile_dir.join(single_instance::HANDOFF_FILE).exists());
+        assert!(!staging_dir.join(CANDIDATE_PID_FILE).exists());
+
+        // Restored old app now acquires Primary lock instead of SecondaryForwarded!
+        let restored = acquire_or_handoff(&profile_dir, &[], |_| {}).unwrap();
+        assert!(matches!(restored, AcquireOutcome::Primary(_)));
     }
 }
