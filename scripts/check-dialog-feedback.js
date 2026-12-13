@@ -57,6 +57,54 @@ async function run(){
   ui.run(`state.view='log';loadCalendar=async()=>{};loadAgent=async()=>{};loadBrain=async()=>{};refreshLog=async()=>{};`);
   await ui.run('refresh()');
   assert.equal(get('status').textContent,'Log refreshed.');
+  ui.run(`
+    globalThis.featuresRefreshed = [];
+    globalThis.listNetworkCalls = 0;
+    call = async (channel) => { if (channel === 'mail:listFromNetwork') listNetworkCalls += 1; return {}; };
+    paintFeatureCatalog = () => featuresRefreshed.push('catalog');
+    paintShortcuts = () => featuresRefreshed.push('shortcuts');
+    paintCli = () => featuresRefreshed.push('cli');
+    state.view = 'features';
+  `);
+  await ui.run('refresh()');
+  assert.deepEqual(JSON.parse(ui.run('JSON.stringify(featuresRefreshed)')), ['catalog', 'shortcuts', 'cli']);
+  assert.equal(ui.run('listNetworkCalls'), 0);
+  assert.equal(get('status').textContent, 'Features refreshed.');
+  ui.run(`
+    let resolveOut;
+    let closeCalls = 0;
+    let inCalls = 0;
+    let cancelCalls = 0;
+    const dlg = $('r4-dialog');
+    dlg.open = false;
+    dlg.dataset = {};
+    dlg.style = {};
+    dlg.showModal = () => { dlg.open = true; };
+    dlg.close = () => { dlg.open = false; closeCalls += 1; };
+    dlg.getAnimations = () => [{ cancel() { cancelCalls += 1; } }];
+    window.morrowMotion = {
+      rows() {},
+      prepare() {},
+      dialogIn() { inCalls += 1; },
+      dialogOut() { return new Promise(resolve => { resolveOut = resolve; }); },
+      wantsCloseMotion: () => true,
+    };
+    openDialog('r4-dialog');
+    const p1 = closeDialog('r4-dialog');
+    const p2 = closeDialog('r4-dialog');
+    globalThis.__r4Dlg = { p1, p2, same: p1 === p2, closingDuring: dlg.dataset.closing, get closeCalls() { return closeCalls; }, get inCalls() { return inCalls; }, get cancelCalls() { return cancelCalls; }, open: () => dlg.open, closing: () => dlg.dataset.closing, resolveOut: () => resolveOut() };
+  `);
+  assert.equal(ui.run('__r4Dlg.same'), true);
+  assert.equal(ui.run('__r4Dlg.closingDuring'), '1');
+  ui.run("openDialog('r4-dialog')");
+  assert.equal(ui.run('__r4Dlg.closing()'), undefined);
+  assert.equal(ui.run('__r4Dlg.cancelCalls'), 1);
+  assert.equal(ui.run('__r4Dlg.inCalls'), 2);
+  ui.run('__r4Dlg.resolveOut()');
+  await ui.run('__r4Dlg.p1');
+  assert.equal(ui.run('__r4Dlg.open()'), true);
+  assert.equal(ui.run('__r4Dlg.closeCalls'), 0);
+  ui.run('delete window.morrowMotion;');
   assert.equal(ui.run('currentFolderSync().lastSuccessAt'),2000);
   assert.match(ui.run(`syncDetail({state:'done',lastSuccessAt:3000})`),/Not synced yet/,'unscoped timestamp is never freshness');
   ui.run(`rememberSyncStatus({accountId:'a',state:'paused',message:'Provider paused',updatedAt:4000});paintSyncControl();`);

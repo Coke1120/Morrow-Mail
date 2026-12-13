@@ -827,12 +827,78 @@ function contractAndHelp() {
   for (const claim of [/extracted plain text/, /no OCR/, /load progressively/, /stops remaining preview work/, /shows Retry/, /4096 pixels/, /Text selection, in-preview links/, /verified local PDF in a resumed draft/, /Attach from Inbox in a draft/, /exact To, Cc and Bcc/, /Older and Newer clear unconfirmed checks/, /Add and view older files/]) assert.match(help, claim);
 }
 
+async function receiptEscapeHandling() {
+  const { JSDOM } = require("jsdom");
+  const { pathToFileURL } = require("node:url");
+  const dom = new JSDOM(fs.readFileSync(path.join(root, "renderer/receipt-pdf-preview.html"), "utf8"), {
+    url: pathToFileURL(path.join(root, "renderer/receipt-pdf-preview.html")).href,
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  try {
+    const { window } = dom;
+    const { document } = window;
+    window.requestAnimationFrame = fn => setTimeout(fn, 0);
+    window.cancelAnimationFrame = id => clearTimeout(id);
+    window.getComputedStyle = () => ({ paddingLeft: "0", paddingRight: "0" });
+    window.IntersectionObserver = class { observe() {} disconnect() {} };
+    window.ResizeObserver = class { observe() {} disconnect() {} };
+    const stage = document.getElementById("stage");
+    const pages = document.getElementById("pages");
+    Object.defineProperty(pages, "clientWidth", { value: 880, configurable: true });
+    window.HTMLCanvasElement.prototype.getContext = () => new Proxy(
+      { save() {}, restore() {}, scale() {}, getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }), measureText: () => ({ width: 10 }) },
+      { get: (t, k) => (k in t ? t[k] : () => {}) },
+    );
+    let cancelCount = 0;
+    window.receiptPdf = {
+      bytes: async () => syntheticPdf(1, 595, 842, "Receipt Escape Check"),
+      ready: async () => true,
+      save: async () => ({}),
+      cancel: async () => { cancelCount += 1; },
+    };
+    const ctx = dom.getInternalVMContext();
+    Object.assign(ctx, { TextDecoder, TextEncoder, ReadableStream, structuredClone, Path2D: class { addPath() {} } });
+    vm.runInContext(`
+      if (typeof Promise.withResolvers !== "function") {
+        Object.defineProperty(Promise, "withResolvers", { configurable: true, writable: true, value: function () {
+          let resolve, reject;
+          const promise = new this((res, rej) => { resolve = res; reject = rej; });
+          return { promise, resolve, reject };
+        } });
+      }
+    `, ctx);
+    vm.runInContext(bundle, ctx, { filename: "pdf-preview.bundle.js" });
+    vm.runInContext(fs.readFileSync(path.join(root, "renderer/receipt-pdf-preview.js"), "utf8"), ctx, { filename: "receipt-pdf-preview.js" });
+    await until(() => !document.getElementById("save").disabled && !!document.querySelector(".pdf-preview-controls input[type='search']"));
+    const searchInput = document.querySelector(".pdf-preview-controls input[type='search']");
+    const esc = new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    const notPrevented = searchInput.dispatchEvent(esc);
+    assert.equal(notPrevented, true, "toolbar Escape outside <dialog> must not call preventDefault()");
+    assert.equal(cancelCount, 1, "Escape in receipt-pdf-preview.html triggers api.cancel()");
+
+    // Positive control inside <dialog>: Escape calls dialog.close() and preventDefault().
+    let dialogClosed = 0;
+    const dialog = document.createElement("dialog");
+    dialog.close = () => { dialogClosed += 1; };
+    document.body.appendChild(dialog);
+    dialog.appendChild(document.querySelector(".pdf-preview-controls"));
+    dialog.appendChild(stage);
+    const escInDialog = new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    const prevented = !searchInput.dispatchEvent(escInDialog);
+    assert.equal(prevented, true);
+    assert.equal(dialogClosed, 1);
+  } finally {
+    dom.window.close();
+  }
+}
+
 async function run() {
   const crlfSource = previewSource(rawSource.replace(/\r?\n/g, "\r\n"));
   assert.equal(crlfSource, source, "Windows CRLF checkouts strip module imports identically");
   new vm.Script(crlfSource, { filename: "pdf-preview-crlf.js" });
   const hostWithResolvers = Promise.withResolvers;
-  await semanticsAndRetry(); await longDocument(); await limitsAndFailures(); await cancellationAndIntegration(); await composeReplacementPreview(); await resumedDraftPdfPreview(); await receivingDraftInboxPicker(); await shippedBundle(); contractAndHelp();
+  await semanticsAndRetry(); await longDocument(); await limitsAndFailures(); await cancellationAndIntegration(); await composeReplacementPreview(); await resumedDraftPdfPreview(); await receivingDraftInboxPicker(); await shippedBundle(); contractAndHelp(); await receiptEscapeHandling();
   assert.equal(Promise.withResolvers, hostWithResolvers, "renderer compatibility never patches the host Promise");
   console.log("pdf-preview-ok: source and shipped PDF.js bundle, accessible/inert text, progressive admission/abort, resize failure/Retry, canvas caps, lifecycle/app integration, CSP/assets/rendered Features");
 }
