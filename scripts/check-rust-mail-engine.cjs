@@ -100,21 +100,22 @@ async function main() {
     assert.deepEqual(results[i], exp, `${requests[i].op} fixture ${i + 1}`);
   }
   await sec07LoopbackCase(manifest);
+  const formatOutput = res => [res.stdout, res.stderr].filter(Boolean).join("\n");
   const storageTests = spawnCargo([
     "test", "--locked", "--manifest-path", manifest, "--lib", "storage::tests",
   ], { encoding: "utf8" });
   if (storageTests.error) throw storageTests.error;
-  assert.equal(storageTests.status, 0, storageTests.stderr || storageTests.stdout);
+  assert.equal(storageTests.status, 0, formatOutput(storageTests));
   const ipcTests = spawnCargo([
     "test", "--locked", "--manifest-path", manifest, "--lib", "ipc::tests",
   ], { encoding: "utf8" });
   if (ipcTests.error) throw ipcTests.error;
-  assert.equal(ipcTests.status, 0, ipcTests.stderr || ipcTests.stdout);
+  assert.equal(ipcTests.status, 0, formatOutput(ipcTests));
   const transportTests = spawnCargo([
     "test", "--locked", "--manifest-path", manifest, "--lib", "transport::tests",
   ], { encoding: "utf8" });
   if (transportTests.error) throw transportTests.error;
-  assert.equal(transportTests.status, 0, transportTests.stderr || transportTests.stdout);
+  assert.equal(transportTests.status, 0, formatOutput(transportTests));
   const ipcSource = readFileSync(path.join(__dirname, "../rust/mail-engine/src/ipc.rs"), "utf8");
   for (const ch of [
     "mail:discoverMail", "mail:connectImapSmtp", "mail:addAccount", "mail:migrateGmail",
