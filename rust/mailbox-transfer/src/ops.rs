@@ -8,7 +8,7 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -48,6 +48,8 @@ struct TestLoopbackEndpoints {
     dest_imap_port: Option<u16>,
     graph_port: Option<u16>,
     api_port: Option<u16>,
+    token_port: Option<u16>,
+    now_ms: Option<i64>,
     folder_grace_ms: Option<i64>,
 }
 
@@ -471,11 +473,20 @@ fn load_message(conn: &Connection, message_id: &str) -> Result<Option<MessageRow
     .map_err(|_| OpError::new("mail_db", "Message query failed."))
 }
 
+const GOOGLE_EXPIRY_MARGIN_MS: i64 = 60_000;
+const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderSecret {
     #[serde(default)]
     access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    expires_at_ms: Option<i64>,
     #[serde(default)]
     granted_scopes: Option<String>,
     #[serde(default)]
@@ -486,19 +497,38 @@ struct ProviderSecret {
     password: Option<String>,
 }
 
-fn provider_of(account: &AccountRow) -> &'static str {
-    match (account.profile.as_str(), account.auth_kind.as_str()) {
-        ("gmail", "oauth2") => "google",
-        ("outlook" | "microsoft", "oauth2") => "microsoft",
-        _ => "",
+impl ProviderSecret {
+    fn effective_expiry_ms(&self) -> i64 {
+        self.expires_at_ms
+            .filter(|&v| v > 0)
+            .or(self.expires_at)
+            .unwrap_or(0)
+    }
+
+    fn needs_refresh(&self, current_ms: i64) -> bool {
+        let exp = self.effective_expiry_ms();
+        exp > 0 && current_ms.saturating_add(GOOGLE_EXPIRY_MARGIN_MS) >= exp
     }
 }
 
-fn read_provider_secret(
+pub trait FolderSecretProvider: Send + Sync {
+    fn resolve_google_secret_json(
+        &self,
+        account_id: &str,
+        force_refresh: bool,
+        failed_token: Option<&str>,
+    ) -> Result<String, OpError>;
+}
+
+fn effective_now_ms(overrides: &TestLoopbackEndpoints) -> i64 {
+    overrides.now_ms.unwrap_or_else(now_ms)
+}
+
+fn find_google_secret_entry(
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
     account_id: &str,
     provider: &str,
-) -> Result<ProviderSecret, OpError> {
+) -> Option<(String, String, ProviderSecret)> {
     let keys: Vec<String> = if provider == "microsoft" {
         // Microsoft Graph requires an organize/bundle Graph-audience token; never fall back to the
         // primary IMAP/SMTP secret at `account_id`.
@@ -516,14 +546,314 @@ fn read_provider_secret(
     for key in keys {
         if let Ok(Some(raw)) = read_secret(&key) {
             if let Ok(parsed) = serde_json::from_str::<ProviderSecret>(&raw) {
-                if parsed
+                let has_tok = parsed
                     .access_token
                     .as_deref()
-                    .is_some_and(|t| !t.is_empty())
-                {
-                    return Ok(parsed);
+                    .is_some_and(|t| !t.is_empty());
+                let has_rt = parsed
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|t| !t.is_empty());
+                if has_tok || (provider == "google" && has_rt) {
+                    return Some((key, raw, parsed));
                 }
             }
+        }
+    }
+    None
+}
+
+pub fn read_google_secret_json(
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    account_id: &str,
+) -> Result<(String, String), OpError> {
+    if let Some((key, raw, parsed)) = find_google_secret_entry(read_secret, account_id, "google") {
+        if parsed
+            .access_token
+            .as_deref()
+            .is_some_and(|t| !t.is_empty())
+        {
+            return Ok((key, raw));
+        }
+    }
+    Err(OpError::new(
+        "oauth_missing",
+        "Reconnect this account to authorize provider folder and label operations.",
+    ))
+}
+
+fn parse_google_oauth_client_json(raw: &str) -> Option<(String, String)> {
+    let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}').trim()).ok()?;
+    let installed = val.get("installed").or(Some(&val))?;
+    let client_id = installed
+        .get("client_id")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    let client_secret = installed
+        .get("client_secret")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if client_id.is_empty() || client_secret.is_empty() {
+        return None;
+    }
+    Some((client_id, client_secret))
+}
+
+fn read_configured_google_oauth_client(profile_dir: &Path) -> Option<(String, String)> {
+    if let Ok(path) = std::env::var("MORROW_GOOGLE_OAUTH_FILE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            if let Ok(meta) = fs::symlink_metadata(trimmed) {
+                if is_safe_regular_file(&meta) && meta.len() <= 65_536 {
+                    if let Ok(raw) = fs::read_to_string(trimmed) {
+                        if let Some(parsed) = parse_google_oauth_client_json(&raw) {
+                            return Some(parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("MORROW_GOOGLE_OAUTH_JSON")
+        .or_else(|_| std::env::var("GOOGLE_DESKTOP_OAUTH_JSON"))
+    {
+        if let Some(parsed) = parse_google_oauth_client_json(&raw) {
+            return Some(parsed);
+        }
+    }
+    let path = profile_dir.join("google-oauth.json");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !is_safe_regular_file(&meta) || meta.len() > 65_536 {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    parse_google_oauth_client_json(&raw)
+}
+
+pub fn refresh_google_secret_with_client(
+    profile_dir: &Path,
+    client_override: Option<(String, String)>,
+    raw_secret_json: &str,
+) -> Result<String, OpError> {
+    let parsed: ProviderSecret = serde_json::from_str(raw_secret_json).map_err(|_| {
+        OpError::new(
+            "oauth_missing",
+            "Reconnect this account to authorize provider folder and label operations.",
+        )
+    })?;
+    let (next_raw, _) =
+        refresh_google_secret_raw_with_client(profile_dir, client_override, raw_secret_json, &parsed)?;
+    Ok(next_raw)
+}
+
+fn refresh_google_secret_raw(
+    profile_dir: &Path,
+    raw_secret_json: &str,
+    parsed: &ProviderSecret,
+) -> Result<(String, ProviderSecret), OpError> {
+    refresh_google_secret_raw_with_client(profile_dir, None, raw_secret_json, parsed)
+}
+
+fn refresh_google_secret_raw_with_client(
+    profile_dir: &Path,
+    client_override: Option<(String, String)>,
+    raw_secret_json: &str,
+    parsed: &ProviderSecret,
+) -> Result<(String, ProviderSecret), OpError> {
+    let refresh_tok = parsed
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            OpError::new(
+                "needs_auth",
+                "Sign in again to reconnect this mailbox.",
+            )
+        })?;
+    let (client_id, client_secret) = client_override
+        .or_else(|| read_configured_google_oauth_client(profile_dir))
+        .ok_or_else(|| {
+            OpError::new(
+                "oauth_missing",
+                "Google Desktop OAuth configuration is unavailable.",
+            )
+        })?;
+    if let Some(ref grant_cid) = parsed.google_client_id {
+        if grant_cid != &client_id {
+            return Err(OpError::new(
+                "oauth_missing",
+                "Google Desktop OAuth client changed. Sign in again.",
+            ));
+        }
+    }
+    let overrides = active_loopback_overrides();
+    let now = effective_now_ms(&overrides);
+    let token_url = overrides
+        .token_port
+        .map(|port| format!("http://127.0.0.1:{port}/token"))
+        .unwrap_or_else(|| GOOGLE_TOKEN_ENDPOINT.to_string());
+    let form = [
+        ("grant_type", "refresh_token".to_string()),
+        ("refresh_token", refresh_tok.to_string()),
+        ("client_id", client_id),
+        ("client_secret", client_secret),
+    ];
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| OpError::new("PROVIDER_ERROR", "HTTP runtime setup failed."))?;
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .no_proxy()
+        .build()
+        .map_err(|_| OpError::new("PROVIDER_ERROR", "HTTP client setup failed."))?;
+    let (st, bytes) = rt.block_on(async {
+        let mut resp = client
+            .post(&token_url)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|_| OpError::new("PROVIDER_ERROR", "OAuth token refresh failed."))?;
+        let st = resp.status().as_u16();
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_PROVIDER_RESPONSE_BYTES as u64)
+        {
+            return Err(OpError::new(
+                "PROVIDER_ERROR",
+                "OAuth token refresh response exceeded size limit.",
+            ));
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|_| OpError::new("PROVIDER_ERROR", "OAuth token refresh failed."))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_PROVIDER_RESPONSE_BYTES {
+                return Err(OpError::new(
+                    "PROVIDER_ERROR",
+                    "OAuth token refresh response exceeded size limit.",
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok::<(u16, Vec<u8>), OpError>((st, buf))
+    })?;
+    if !(200..300).contains(&st) {
+        return Err(OpError::new(
+            if matches!(st, 400 | 401 | 403) {
+                "needs_auth"
+            } else {
+                "PROVIDER_ERROR"
+            },
+            "Sign in again to reconnect this mailbox.",
+        ));
+    }
+    let resp_val: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| OpError::new("PROVIDER_ERROR", "Invalid OAuth token refresh response."))?;
+    let new_access = resp_val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| OpError::new("PROVIDER_ERROR", "OAuth token refresh returned no token."))?
+        .to_string();
+    let expires_in_secs = resp_val
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .unwrap_or(3600)
+        .max(0);
+    let new_exp_ms = now.saturating_add(expires_in_secs.saturating_mul(1000));
+
+    let mut next_val: Value = serde_json::from_str(raw_secret_json).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = next_val.as_object_mut() {
+        obj.insert("accessToken".to_owned(), json!(new_access));
+        obj.insert("expiresAt".to_owned(), json!(new_exp_ms));
+        obj.insert("expiresAtMs".to_owned(), json!(new_exp_ms));
+        if let Some(rt) = resp_val
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("refreshToken".to_owned(), json!(rt));
+        }
+        if let Some(sc) = resp_val
+            .get("scope")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("grantedScopes".to_owned(), json!(sc));
+        }
+    }
+    let next_raw = next_val.to_string();
+    let next_parsed: ProviderSecret = serde_json::from_value(next_val)
+        .map_err(|_| OpError::new("PROVIDER_ERROR", "Could not update OAuth secret."))?;
+    Ok((next_raw, next_parsed))
+}
+
+fn resolve_google_secret_standalone(
+    profile_dir: &Path,
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    account_id: &str,
+    force_refresh: bool,
+    failed_token: Option<&str>,
+) -> Result<ProviderSecret, OpError> {
+    let Some((_key, raw, parsed)) = find_google_secret_entry(read_secret, account_id, "google")
+    else {
+        return Err(OpError::new(
+            "oauth_missing",
+            "Reconnect this account to authorize provider folder and label operations.",
+        ));
+    };
+    let overrides = active_loopback_overrides();
+    let now = effective_now_ms(&overrides);
+    let current_tok = parsed.access_token.as_deref().unwrap_or("");
+    let changed_since_fail = failed_token
+        .is_some_and(|ft| !current_tok.is_empty() && current_tok != ft);
+    if !changed_since_fail
+        && (current_tok.is_empty() || force_refresh || parsed.needs_refresh(now))
+        && parsed
+            .refresh_token
+            .as_deref()
+            .is_some_and(|rt| !rt.trim().is_empty())
+    {
+        let (_next_raw, next_parsed) = refresh_google_secret_raw(profile_dir, &raw, &parsed)?;
+        return Ok(next_parsed);
+    }
+    if current_tok.is_empty() {
+        return Err(OpError::new(
+            "oauth_missing",
+            "Reconnect this account to authorize provider folder and label operations.",
+        ));
+    }
+    Ok(parsed)
+}
+
+fn provider_of(account: &AccountRow) -> &'static str {
+    match (account.profile.as_str(), account.auth_kind.as_str()) {
+        ("gmail", "oauth2") => "google",
+        ("outlook" | "microsoft", "oauth2") => "microsoft",
+        _ => "",
+    }
+}
+
+fn read_provider_secret(
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    account_id: &str,
+    provider: &str,
+) -> Result<ProviderSecret, OpError> {
+    if let Some((_k, _raw, parsed)) = find_google_secret_entry(read_secret, account_id, provider) {
+        if parsed
+            .access_token
+            .as_deref()
+            .is_some_and(|t| !t.is_empty())
+        {
+            return Ok(parsed);
         }
     }
     Err(OpError::new(
@@ -2580,12 +2910,56 @@ fn cleanup_deleted_gmail_label_sqlite(
     }
 }
 
-fn commit_pending_folder_delete(
+fn persist_failed_folder_delete(
+    journal: &Connection,
+    op_id: &str,
+    op: &mut Value,
+    from_background: bool,
+    deletion_rejected: bool,
+) -> OpError {
+    let ts_done = now_ms();
+    let (next_phase, reason) = FolderPhase::Running
+        .on_failure(deletion_rejected)
+        .unwrap_or((FolderPhase::Uncertain, "unconfirmed"));
+    let (phase_str, can_undo, err_code, err_msg) = match next_phase {
+        FolderPhase::Paused => (
+            "paused",
+            true,
+            "provider_rejected",
+            "Gmail rejected deleting that label. Cancel the pending deletion before trying again.",
+        ),
+        _ => (
+            "uncertain",
+            false,
+            "folder_uncertain",
+            "The provider deletion outcome could not be confirmed and will not replay automatically.",
+        ),
+    };
+    op["phase"] = json!(phase_str);
+    op["reason"] = json!(reason);
+    op["updatedAt"] = json!(ts_done);
+    op["remainingMs"] = json!(0);
+    op["canUndo"] = json!(can_undo);
+    if from_background {
+        op["needsChangedEmit"] = json!(true);
+    }
+    let enc = op.to_string();
+    let dig = sha256_hex(enc.as_bytes());
+    let _ = journal.execute(
+        "UPDATE folder_operations SET phase = ?1, updated_at = ?2, body = ?3, sha = ?4 WHERE id = ?5",
+        params![phase_str, ts_done, enc, dig, op_id],
+    );
+    OpError::new(err_code, err_msg)
+}
+
+type SecretResolverFn<'a> = dyn Fn(bool, Option<&str>) -> Result<ProviderSecret, OpError> + 'a;
+
+fn commit_pending_folder_delete_with(
     profile_dir: &Path,
     account_id: &str,
     expected_epoch: i64,
     op_id: &str,
-    secret: &ProviderSecret,
+    resolve_secret: &SecretResolverFn<'_>,
     from_background: bool,
 ) -> Result<Option<Value>, OpError> {
     let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
@@ -2659,13 +3033,52 @@ fn commit_pending_folder_delete(
         .unwrap_or(&target_provider_id)
         .to_string();
 
-    let base = resolve_provider_base("google", secret)?;
-    let res = http_json(
+    let mut active_secret = match resolve_secret(false, None) {
+        Ok(sec) => sec,
+        Err(err) => {
+            let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
+            let _ = persist_failed_folder_delete(&journal, op_id, &mut op, from_background, true);
+            return Err(err);
+        }
+    };
+    let mut base = match resolve_provider_base("google", &active_secret) {
+        Ok(b) => b,
+        Err(err) => {
+            let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
+            let _ = persist_failed_folder_delete(&journal, op_id, &mut op, from_background, true);
+            return Err(err);
+        }
+    };
+    let mut token = active_secret.access_token.as_deref().unwrap_or("").to_owned();
+    let mut res = http_json(
         "DELETE",
         &format!("{base}/labels/{target_provider_id}"),
-        secret.access_token.as_deref().unwrap_or(""),
+        &token,
         None,
     );
+    if res.status == Some(401) {
+        if let Ok(refreshed_secret) = resolve_secret(true, Some(&token)) {
+            let refreshed_tok = refreshed_secret
+                .access_token
+                .as_deref()
+                .unwrap_or("")
+                .to_owned();
+            if !refreshed_tok.is_empty() && refreshed_tok != token {
+                if let Ok(next_base) = resolve_provider_base("google", &refreshed_secret) {
+                    active_secret = refreshed_secret;
+                    base = next_base;
+                    token = refreshed_tok;
+                    res = http_json(
+                        "DELETE",
+                        &format!("{base}/labels/{target_provider_id}"),
+                        &token,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+    let _ = (&active_secret, &base);
 
     let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
     let ts_done = now_ms();
@@ -2694,23 +3107,15 @@ fn commit_pending_folder_delete(
         }
         Ok(Some(op))
     } else {
-        op["phase"] = json!("uncertain");
-        op["reason"] = json!("unconfirmed");
-        op["updatedAt"] = json!(ts_done);
-        op["remainingMs"] = json!(0);
-        op["canUndo"] = json!(false);
-        if from_background {
-            op["needsChangedEmit"] = json!(true);
-        }
-        let enc_unc = op.to_string();
-        let dig_unc = sha256_hex(enc_unc.as_bytes());
-        let _ = journal.execute(
-            "UPDATE folder_operations SET phase = 'uncertain', updated_at = ?1, body = ?2, sha = ?3 WHERE id = ?4",
-            params![ts_done, enc_unc, dig_unc, op_id],
-        );
-        Err(OpError::new(
-            "folder_uncertain",
-            "The provider deletion outcome could not be confirmed and will not replay automatically.",
+        // Deterministic 4xx (excluding 408 timeout) confirms the label was not removed by an ambiguous write.
+        let deletion_rejected =
+            !res.issued || res.status.is_some_and(|s| (400..500).contains(&s) && s != 408);
+        Err(persist_failed_folder_delete(
+            &journal,
+            op_id,
+            &mut op,
+            from_background,
+            deletion_rejected,
         ))
     }
 }
@@ -2720,6 +3125,7 @@ fn process_due_folder_deletions(
     account_id: &str,
     expected_epoch: i64,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    bg_provider: Option<&Arc<dyn FolderSecretProvider>>,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<(), OpError> {
     let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
@@ -2765,14 +3171,33 @@ fn process_due_folder_deletions(
     drop(journal);
 
     if !due_ids.is_empty() {
-        if let Ok(secret) = read_provider_secret(read_secret, account_id, "google") {
+        let resolve_due = |force_refresh: bool, failed_tok: Option<&str>| -> Result<ProviderSecret, OpError> {
+            if let Some(provider) = bg_provider {
+                let raw = provider.resolve_google_secret_json(account_id, force_refresh, failed_tok)?;
+                serde_json::from_str::<ProviderSecret>(&raw).map_err(|_| {
+                    OpError::new(
+                        "oauth_missing",
+                        "Reconnect this account to authorize provider folder and label operations.",
+                    )
+                })
+            } else {
+                resolve_google_secret_standalone(
+                    profile_dir,
+                    read_secret,
+                    account_id,
+                    force_refresh,
+                    failed_tok,
+                )
+            }
+        };
+        if find_google_secret_entry(read_secret, account_id, "google").is_some() || bg_provider.is_some() {
             for op_id in due_ids {
-                match commit_pending_folder_delete(
+                match commit_pending_folder_delete_with(
                     profile_dir,
                     account_id,
                     expected_epoch,
                     &op_id,
-                    &secret,
+                    &resolve_due,
                     false,
                 ) {
                     Ok(Some(_)) => {
@@ -2804,6 +3229,16 @@ pub fn handle_folder_management(
     profile_dir: &Path,
     payload: &Value,
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, OpError> {
+    handle_folder_management_with_secret_provider(profile_dir, payload, read_secret, None, emit)
+}
+
+pub fn handle_folder_management_with_secret_provider(
+    profile_dir: &Path,
+    payload: &Value,
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    bg_provider: Option<Arc<dyn FolderSecretProvider>>,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Value, OpError> {
     let account_id = payload
@@ -2865,6 +3300,7 @@ pub fn handle_folder_management(
                     &account.id,
                     expected_epoch,
                     read_secret,
+                    bg_provider.as_ref(),
                     emit,
                 );
                 let j2 = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
@@ -2955,6 +3391,7 @@ pub fn handle_folder_management(
                 &account.id,
                 expected_epoch,
                 read_secret,
+                bg_provider.as_ref(),
                 emit,
             )?;
             let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
@@ -3225,13 +3662,32 @@ pub fn handle_folder_management(
             drop(mail_db);
 
             if commit_now {
-                let secret = read_provider_secret(read_secret, &account.id, "google")?;
-                match commit_pending_folder_delete(
+                let acc_id = account.id.clone();
+                let resolve_now = |force_refresh: bool, failed_tok: Option<&str>| -> Result<ProviderSecret, OpError> {
+                    if let Some(ref provider) = bg_provider {
+                        let raw = provider.resolve_google_secret_json(&acc_id, force_refresh, failed_tok)?;
+                        serde_json::from_str::<ProviderSecret>(&raw).map_err(|_| {
+                            OpError::new(
+                                "oauth_missing",
+                                "Reconnect this account to authorize provider folder and label operations.",
+                            )
+                        })
+                    } else {
+                        resolve_google_secret_standalone(
+                            profile_dir,
+                            read_secret,
+                            &acc_id,
+                            force_refresh,
+                            failed_tok,
+                        )
+                    }
+                };
+                match commit_pending_folder_delete_with(
                     profile_dir,
                     &account.id,
                     expected_epoch,
                     &op_id,
-                    &secret,
+                    &resolve_now,
                     false,
                 ) {
                     Ok(Some(settled)) => {
@@ -3251,18 +3707,74 @@ pub fn handle_folder_management(
                         return Err(err);
                     }
                 }
-            } else if let Ok(secret) = read_provider_secret(read_secret, &account.id, "google") {
+            } else if let Some(provider) = bg_provider.clone() {
                 let bg_dir = profile_dir.to_path_buf();
                 let bg_acc = account.id.clone();
                 let bg_op = op_id.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(grace_ms.max(0) as u64));
-                    let _ = commit_pending_folder_delete(
+                    let resolve_bg = |force_refresh: bool, failed_tok: Option<&str>| -> Result<ProviderSecret, OpError> {
+                        let raw = provider.resolve_google_secret_json(&bg_acc, force_refresh, failed_tok)?;
+                        serde_json::from_str::<ProviderSecret>(&raw).map_err(|_| {
+                            OpError::new(
+                                "oauth_missing",
+                                "Reconnect this account to authorize provider folder and label operations.",
+                            )
+                        })
+                    };
+                    let _ = commit_pending_folder_delete_with(
                         &bg_dir,
                         &bg_acc,
                         expected_epoch,
                         &bg_op,
-                        &secret,
+                        &resolve_bg,
+                        true,
+                    );
+                });
+            } else if let Some((_k, captured_raw, captured_secret)) =
+                find_google_secret_entry(read_secret, &account.id, "google")
+            {
+                let bg_dir = profile_dir.to_path_buf();
+                let bg_acc = account.id.clone();
+                let bg_op = op_id.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(grace_ms.max(0) as u64));
+                    let resolve_captured = |force_refresh: bool, failed_tok: Option<&str>| -> Result<ProviderSecret, OpError> {
+                        let overrides = active_loopback_overrides();
+                        let now = effective_now_ms(&overrides);
+                        let current_tok = captured_secret.access_token.as_deref().unwrap_or("");
+                        let changed_since_fail = failed_tok
+                            .is_some_and(|ft| !current_tok.is_empty() && current_tok != ft);
+                        if !changed_since_fail
+                            && (current_tok.is_empty()
+                                || force_refresh
+                                || captured_secret.needs_refresh(now))
+                            && captured_secret
+                                .refresh_token
+                                .as_deref()
+                                .is_some_and(|rt| !rt.trim().is_empty())
+                        {
+                            let (_next_raw, next_parsed) = refresh_google_secret_raw(
+                                &bg_dir,
+                                &captured_raw,
+                                &captured_secret,
+                            )?;
+                            return Ok(next_parsed);
+                        }
+                        if current_tok.is_empty() {
+                            return Err(OpError::new(
+                                "oauth_missing",
+                                "Reconnect this account to authorize provider folder and label operations.",
+                            ));
+                        }
+                        Ok(captured_secret.clone())
+                    };
+                    let _ = commit_pending_folder_delete_with(
+                        &bg_dir,
+                        &bg_acc,
+                        expected_epoch,
+                        &bg_op,
+                        &resolve_captured,
                         true,
                     );
                 });
@@ -6618,20 +7130,31 @@ pub fn handle_cross_mailbox_move_with_transport(
                     {
                         copy_receipt_id = cid;
                     }
-                } else if let Ok(Some((cid, body_raw))) = copy_db
-                    .query_row(
-                        "SELECT id, body FROM mailbox_copies WHERE destination_key = ?1 AND phase = 'verified' ORDER BY updated_at DESC LIMIT 1",
-                        [&dest_key],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                    )
-                    .optional()
-                {
-                    if let Ok(bv) = serde_json::from_str::<Value>(&body_raw) {
-                        if bv["source"]["emailId"].as_str() == Some(msg.id.as_str())
-                            && bv["source"]["accountId"].as_str() == Some(msg.account_id.as_str())
-                            && bv["source"]["folderPath"].as_str() == Some(msg.folder_path.as_str())
-                        {
-                            copy_receipt_id = cid;
+                } else if let Ok(mut stmt) = copy_db.prepare(
+                    "SELECT id, body, sha FROM mailbox_copies WHERE destination_key = ?1 AND phase = 'verified' ORDER BY updated_at DESC",
+                ) {
+                    if let Ok(rows) = stmt.query_map([&dest_key], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    }) {
+                        for (cid, body_raw, sha) in rows.flatten() {
+                            if sha256_hex(body_raw.as_bytes()) != sha {
+                                continue;
+                            }
+                            if let Ok(bv) = serde_json::from_str::<Value>(&body_raw) {
+                                if bv["source"]["emailId"].as_str() == Some(msg.id.as_str())
+                                    && bv["source"]["accountId"].as_str()
+                                        == Some(msg.account_id.as_str())
+                                    && bv["source"]["folderPath"].as_str()
+                                        == Some(msg.folder_path.as_str())
+                                {
+                                    copy_receipt_id = cid;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }

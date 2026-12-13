@@ -4,7 +4,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     slice,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -791,11 +794,20 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                 };
                 return core.wrap_result(res);
             }
+            let pending_fts = core.has_pending_fts_resync();
+            let dirty_fts_ids = core.snapshot_fts_dirty_ids();
             let res = core.with_cancellable_mail_db(
                 QueryLane::Search,
                 gen,
                 || json!([]),
-                |cached| db::handle_search_with_cache(cached, payload),
+                |cached| {
+                    db::handle_search_with_cache_and_dirty(
+                        cached,
+                        pending_fts,
+                        &dirty_fts_ids,
+                        payload,
+                    )
+                },
             );
             core.wrap_result(res)
         }
@@ -1650,16 +1662,25 @@ fn handle_open_email_live<E: PlatformEffects>(
             core.close_cached_db();
             let ids = vec![email_id.clone()];
             if let Ok(gate) = core.fts_sync_gate.try_lock() {
+                let mut indexed_ok = false;
                 if let Ok(mut rw_db) =
                     morrow_mail_engine::storage::open_mail_db(Some(&core.directory))
                 {
                     if db::has_table(&rw_db, "message_fts")
                         && db::has_table(&rw_db, "message_fts_doc")
                     {
-                        let _ = fts_sync::index_message_ids(&mut rw_db, &ids);
+                        indexed_ok = fts_sync::index_message_ids(&mut rw_db, &ids).is_ok();
+                        fts_sync::drain_resync_flag(core, &mut rw_db);
+                    } else {
+                        indexed_ok = true;
                     }
                 }
                 drop(gate);
+                if !indexed_ok {
+                    core.mark_fts_dirty_ids(&ids);
+                }
+            } else {
+                core.mark_fts_dirty_ids(&ids);
             }
             let updated_res = core.with_mail_db(|cached| {
                 db::handle_open_email_with_db(&cached.conn, payload, allow_thread)
@@ -1949,6 +1970,8 @@ fn dispatch_spoke<E: PlatformEffects>(
             host.core.with_state(|state| state.live_reads += 1);
         }
         res
+    } else if window == Window::Main && channel == "mail:folderManagement" {
+        dispatch_folder_management_live(&mut host, payload)
     } else if matches!(window, Window::Main | Window::Reader) && channel == "mail:unsubscribe" {
         dispatch_unsubscribe_live(core, window, payload)
     } else if matches!(
@@ -2114,11 +2137,12 @@ fn handle_preview_attachment_data_live<E: PlatformEffects>(
 
 fn handle_search_sender_live<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
     let gen = core.begin_cancellable_query(QueryLane::SearchSender);
+    let pending_fts = core.has_pending_fts_resync();
     let res = core.with_cancellable_mail_db(
         QueryLane::SearchSender,
         gen,
         || json!({ "rows": [], "accounts": [], "resume": Value::Null, "interrupted": true }),
-        |cached| db::handle_search_sender_with_cache(cached, payload),
+        |cached| db::handle_search_sender_with_cache_and_dirty(cached, pending_fts, payload),
     );
     core.wrap_result(res)
 }
@@ -4247,6 +4271,244 @@ fn open_mail_rw_for_scheduled<E: PlatformEffects>(
         return None;
     }
     Some(conn)
+}
+
+struct LiveCoreFolderSecretProvider<E: PlatformEffects> {
+    core: LiveCore<E>,
+}
+
+fn prepare_organize_err_to_op(err_val: &Value) -> morrow_mailbox_transfer::ops::OpError {
+    let code = match err_val["error"]["code"].as_str().unwrap_or("") {
+        "oauth_not_ready" => "oauth_not_ready",
+        "needs_auth" => "needs_auth",
+        "oauth_missing" => "oauth_missing",
+        "unsupported" => "unsupported",
+        "conflict" => "conflict",
+        "PROVIDER_ERROR" => "PROVIDER_ERROR",
+        _ => "oauth_missing",
+    };
+    let message = err_val["error"]["message"]
+        .as_str()
+        .unwrap_or("Reconnect this account to authorize provider folder and label operations.");
+    morrow_mailbox_transfer::ops::OpError::new(code, message)
+}
+
+fn account_incarnation<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    account_id: &str,
+) -> Option<(i64, String, String, Vec<String>)> {
+    core.with_mail_db(|cached| {
+        Ok(
+            morrow_mail_engine::storage::account_by_id(&cached.conn, account_id).map(|acc| {
+                let candidates = morrow_mail_engine::oauth_google::secret_candidates(&acc, "organize");
+                (acc.created_at, acc.auth_kind, acc.mail_transport, candidates)
+            }),
+        )
+    })
+    .ok()
+    .flatten()
+}
+
+fn select_writable_google_secret_key(
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+    account_id: &str,
+    candidates: &[String],
+) -> Option<(String, String)> {
+    for key in candidates {
+        if let Ok(Some(raw)) = read_secret(key) {
+            if serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("refreshToken")
+                        .and_then(Value::as_str)
+                        .map(|rt| !rt.trim().is_empty())
+                })
+                .unwrap_or(false)
+            {
+                return Some((key.clone(), raw));
+            }
+        }
+    }
+    morrow_mailbox_transfer::ops::read_google_secret_json(read_secret, account_id).ok()
+}
+
+impl<E: PlatformEffects> morrow_mailbox_transfer::ops::FolderSecretProvider
+    for LiveCoreFolderSecretProvider<E>
+{
+    fn resolve_google_secret_json(
+        &self,
+        account_id: &str,
+        force_refresh: bool,
+        failed_token: Option<&str>,
+    ) -> Result<String, morrow_mailbox_transfer::ops::OpError> {
+        let mut host = CoreSpokeHost::new(&self.core, Window::Main);
+        let payload = json!({ "accountId": account_id });
+        let prepared = morrow_mail_engine::transport::prepare_organize_secret(&mut host, &payload)
+            .map_err(|err_val| prepare_organize_err_to_op(&err_val))?;
+
+        let read_host_secret = |key: &str| host.read_secret(key);
+        let raw_opt = match prepared {
+            Some(raw) => Some(raw),
+            None => morrow_mailbox_transfer::ops::read_google_secret_json(
+                &read_host_secret,
+                account_id,
+            )
+            .ok()
+            .map(|(_k, raw)| raw),
+        };
+        let Some(raw) = raw_opt else {
+            return Err(morrow_mailbox_transfer::ops::OpError::new(
+                "oauth_missing",
+                "Reconnect this account to authorize provider folder and label operations.",
+            ));
+        };
+
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let current_tok = parsed
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let changed_since_fail =
+            failed_token.is_some_and(|ft| !current_tok.is_empty() && current_tok != ft);
+        if !force_refresh || changed_since_fail {
+            return Ok(raw);
+        }
+
+        let has_refresh = parsed
+            .get("refreshToken")
+            .and_then(Value::as_str)
+            .is_some_and(|rt| !rt.trim().is_empty());
+        if !has_refresh {
+            return Ok(raw);
+        }
+
+        let inc_before = account_incarnation(&self.core, account_id);
+        let candidates = inc_before
+            .as_ref()
+            .map(|(_, _, _, c)| c.clone())
+            .unwrap_or_else(|| {
+                vec![
+                    format!("{account_id}:organize"),
+                    format!("{account_id}:bundle"),
+                    account_id.to_string(),
+                ]
+            });
+        let (secret_key, latest_raw) =
+            select_writable_google_secret_key(&read_host_secret, account_id, &candidates)
+                .unwrap_or_else(|| (format!("{account_id}:organize"), raw.clone()));
+        let client = morrow_mail_engine::oauth_google::load_google_client(Some(&self.core.directory))
+            .map(|cfg| (cfg.client_id, cfg.client_secret));
+        let refreshed_raw = morrow_mailbox_transfer::ops::refresh_google_secret_with_client(
+            &self.core.directory,
+            client,
+            &latest_raw,
+        )?;
+
+        self.core.close_cached_db();
+        if let Some((created_before, auth_before, tx_before, _)) = inc_before {
+            if let Some((created_after, auth_after, tx_after, _)) =
+                account_incarnation(&self.core, account_id)
+            {
+                if created_after == created_before
+                    && auth_after == auth_before
+                    && tx_after == tx_before
+                    && auth_after == "oauth2"
+                {
+                    let _ = host.write_secret(&secret_key, &refreshed_raw);
+                }
+            }
+        }
+        Ok(refreshed_raw)
+    }
+}
+
+fn dispatch_folder_management_live<E: PlatformEffects>(
+    host: &mut CoreSpokeHost<'_, E>,
+    payload: &Value,
+) -> Option<Value> {
+    let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
+    let prepared_secret = if action == "create" {
+        match morrow_mail_engine::transport::prepare_organize_secret(host, payload) {
+            Err(err_reply) => {
+                host.core.with_state(|state| state.live_reads += 1);
+                return Some(err_reply);
+            }
+            Ok(secret_opt) => secret_opt,
+        }
+    } else {
+        None
+    };
+
+    let profile_dir = host.core.directory.clone();
+    let provider: Arc<dyn morrow_mailbox_transfer::ops::FolderSecretProvider> = Arc::new(
+        LiveCoreFolderSecretProvider {
+            core: host.core.clone_without_scheduler(),
+        },
+    );
+    let mut emitted = Vec::<(String, Value)>::new();
+    let result = {
+        let read_secret = |key: &str| -> Result<Option<String>, String> {
+            if let Some(ref verified) = prepared_secret {
+                if key.ends_with(":organize") || key.ends_with(":bundle") {
+                    return Ok(Some(verified.clone()));
+                }
+            }
+            host.read_secret(key)
+        };
+        let mut emit = |ev_ch: &str, ev_pl: Value| {
+            emitted.push((ev_ch.to_string(), ev_pl));
+        };
+        morrow_mailbox_transfer::ops::handle_folder_management_with_secret_provider(
+            &profile_dir,
+            payload,
+            &read_secret,
+            Some(provider),
+            &mut emit,
+        )
+    };
+    for (ev_ch, ev_pl) in emitted {
+        host.emit_event(&ev_ch, ev_pl);
+    }
+    host.core.with_state(|state| state.live_reads += 1);
+    Some(domain::wrap_live_result(result.map_err(
+        |morrow_mailbox_transfer::ops::OpError { code, message }| {
+            domain::error_envelope(code, &message)
+        },
+    )))
+}
+
+pub(super) fn recover_interrupted_mail_actions<E: PlatformEffects>(core: &LiveCore<E>) {
+    let has_publishing = core.with_optional_mail_db(|cached_opt| {
+        let Some(cached) = cached_opt else {
+            return false;
+        };
+        if !db::has_table(&cached.conn, "mail_actions") {
+            return false;
+        }
+        cached
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM main.mail_actions WHERE phase = 'publishing' LIMIT 1)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    });
+    if !has_publishing {
+        return;
+    }
+    core.close_cached_db();
+    match morrow_mailbox_state::actions::recover_interrupted_actions(&core.directory) {
+        Ok(restored_remove_ids) => {
+            if !restored_remove_ids.is_empty() {
+                fts_sync::index_restored_messages(core, &restored_remove_ids);
+            }
+            core.close_cached_db();
+        }
+        Err(err) => {
+            core.push_debug_line("actions.recover", &err.message);
+        }
+    }
 }
 
 pub(super) fn recover_interrupted_scheduled_sends<E: PlatformEffects>(core: &LiveCore<E>) {
