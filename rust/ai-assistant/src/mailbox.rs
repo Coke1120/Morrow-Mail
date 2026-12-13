@@ -956,6 +956,7 @@ pub fn person_messages(
             "SELECT {select_head}
              FROM main.messages m
              WHERE COALESCE(m.is_draft, 0) = 0
+               AND {folder_filter}
                AND ({match_expr}){cutoff_clause}
              ORDER BY {scan_order_by}
              LIMIT ?"
@@ -1306,5 +1307,68 @@ mod tests {
         let bob_msgs = person_messages(dir.path(), "bob@example.invalid", 24);
         assert!(bob_msgs.iter().any(|m| m.id == "m-sent"));
         assert!(bob_msgs.iter().any(|m| m.id == "m-sentitems"));
+    }
+
+    #[test]
+    fn person_messages_recipient_scan_excludes_trash_and_spam_in_sql() {
+        let dir = TempDir::new().unwrap();
+        let mut conn = Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid');
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                 from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]',
+                 cc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT
+             );
+             CREATE TABLE message_fts (
+                 term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL,
+                 PRIMARY KEY (term, message_id, field)
+             );",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, from_address)
+                     VALUES (?1, 'acct-1', ?2, ?3, 1, ?4, ?5, 'snip', 'owner@example.invalid', '[\"alice@example.invalid\"]', ?6, ?7, 'owner@example.invalid')",
+                )
+                .unwrap();
+            ins.execute(params![
+                "m-inbox-older",
+                "INBOX",
+                1_i64,
+                "th-inbox",
+                "Older Inbox",
+                "2026-12-01T00:00:00Z",
+                1_000_i64
+            ])
+            .unwrap();
+            for i in 0..130_i64 {
+                let folder = if i < 65 { "Trash" } else { "[Gmail]/Spam" };
+                ins.execute(params![
+                    format!("m-trash-{i:03}"),
+                    folder,
+                    i + 2,
+                    format!("th-t-{i}"),
+                    format!("Junk {i}"),
+                    "2026-12-10T00:00:00Z",
+                    10_000 + i
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        drop(conn);
+
+        let hits = person_messages(dir.path(), "alice@example.invalid", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "m-inbox-older");
     }
 }
