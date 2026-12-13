@@ -24,9 +24,7 @@
     return Object.entries(map || {}).map(([key, rows]) => "@" + key + " = " + rows.join(", ")).join("\n");
   }
   function addressPieces(text) {
-    // Same split as shared/compose-policy.js addresses(): commas and semicolons
-    // inside quotes or angle brackets stay with that recipient.
-    return String(text || "").split(/[,;](?=(?:[^"]*"[^"]*")*[^"]*$)(?![^<]*>)/).map((row) => row.trim()).filter(Boolean);
+    return policy.splitAddresses(text);
   }
   function parseDomainLines(text, label) {
     const map = {};

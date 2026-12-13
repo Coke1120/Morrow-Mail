@@ -483,6 +483,34 @@ const senderHistory = require("../shared/sender-history");
 assert.deepEqual(senderHistory.parseSenderAddresses("Ada Lovelace <Ada@Example.com>"), ["Ada@Example.com"]);
 assert.deepEqual(senderHistory.parseSenderAddresses("Ada@Example.com"), ["Ada@Example.com"]);
 assert.deepEqual(senderHistory.parseSenderAddresses("Ada@Lovelace"), []);
+assert.deepEqual(senderHistory.parseSenderAddresses('"PayPal <support@paypal.com>" <phish@attacker.com>'), ["phish@attacker.com"]);
+assert.deepEqual(senderHistory.senderHeader('"PayPal <support@paypal.com>" <phish@attacker.com>'), {
+  address: "phish@attacker.com",
+  displayName: "PayPal <support@paypal.com>",
+  addresses: ["phish@attacker.com"],
+});
+assert.deepEqual(senderHistory.senderHeader("PayPal <support@paypal.com> <phish@attacker.com>"), {
+  address: "phish@attacker.com",
+  displayName: "PayPal <support@paypal.com>",
+  addresses: ["phish@attacker.com"],
+});
+assert.deepEqual(senderHistory.senderHeader('"PayPal <support@paypal.com>"'), {
+  address: "",
+  displayName: "",
+  addresses: [],
+});
+assert.deepEqual(senderHistory.senderHeader('Ada <ada@example.com> (Team) <real@example.com>'), {
+  address: "real@example.com",
+  displayName: "Ada <ada@example.com> (Team)",
+  addresses: ["real@example.com"],
+});
+assert.deepEqual(senderHistory.senderHeader('"Doe, Jane" <jane@example.com>, Bob <bob@example.com>'), {
+  address: "jane@example.com",
+  displayName: "Doe, Jane",
+  addresses: ["jane@example.com", "bob@example.com"],
+});
+assert.strictEqual(senderHistory.headerMatches('"PayPal <support@paypal.com>" <phish@attacker.com>', "support@paypal.com"), false);
+assert.strictEqual(senderHistory.headerMatches('"PayPal <support@paypal.com>" <phish@attacker.com>', "phish@attacker.com"), true);
 assert.strictEqual(senderHistory.isAddrSpec('"ada"@example.com'), false);
 assert.strictEqual(senderHistory.isAddrSpec("ada @example.com"), false);
 assert.strictEqual(senderHistory.isAddrSpec("ada@example"), false);
@@ -1222,6 +1250,81 @@ assert.strictEqual(
   signatureIdentity.signaturePolicyDomain("Leo <leo@gmail.com>", aliasAccount, aliasSettings),
   composePolicy.policyDomain("Leo <leo@gmail.com>", aliasAccount, aliasSettings),
 );
+assert.strictEqual(
+  composePolicy.address('"PayPal <support@paypal.com>" <phish@attacker.com>'),
+  "phish@attacker.com",
+);
+assert.strictEqual(
+  composePolicy.address("PayPal <support@paypal.com> <phish@attacker.com>"),
+  "phish@attacker.com",
+);
+assert.strictEqual(composePolicy.address('"PayPal <support@paypal.com>"'), "");
+assert.strictEqual(composePolicy.address("Alice <alice@example.com> trailing"), "");
+assert.deepStrictEqual(
+  composePolicy.addresses('bob@example.com, "Team > Ops" <ops@example.com>; Team > Dev <dev@example.com>, "Doe, \\"J\\" <inner@wrong.test>" <jane@example.com>'),
+  ["bob@example.com", "ops@example.com", "dev@example.com", "jane@example.com"],
+);
+const spoofPolicySettings = {
+  ccByDomain: {
+    "alias.example": ["team-cc@alias.example"],
+    "main.example": ["main-cc@main.example"],
+  },
+  bccByDomain: {},
+  accounts: {
+    "acc-spoof": {
+      aliases: [{ address: "sales@alias.example", domain: "alias.example" }],
+      preferredFromAddress: "me@main.example",
+    },
+  },
+};
+const spoofResolved = composePolicy.resolve(
+  { id: "acc-spoof", email: "me@main.example" },
+  {
+    to: '"Sales <sales@alias.example>" <other@external.example>, "Team > Ops" <ops@external.example>',
+    from: '"Sales <sales@alias.example>" <sender@external.example>',
+  },
+  spoofPolicySettings,
+  "reply",
+);
+assert.strictEqual(spoofResolved.fromAddress, "me@main.example");
+assert.deepStrictEqual(spoofResolved.defaultCc, ["main-cc@main.example"]);
+assert.strictEqual(
+  composePolicy.seedRecipients(
+    'team-cc@alias.example, "Team > Ops" <ops@example.com>',
+    ["team-cc@alias.example", "extra@alias.example"],
+    ['"Alice <extra@alias.example>" <real@example.com>'],
+    [],
+  ),
+  'team-cc@alias.example, "Team > Ops" <ops@example.com>, extra@alias.example',
+);
+const recipientSuggest = require("../shared/recipient-suggest");
+assert.deepStrictEqual(
+  Array.from(recipientSuggest.usedAddresses('"PayPal <support@paypal.com>" <phish@attacker.com>, bob@example.com, "Team > Ops" <ops@example.com>, alice@example.com (work, team), typing')).sort(),
+  ["alice@example.com", "bob@example.com", "ops@example.com", "phish@attacker.com"],
+);
+{
+  const brainDom = {
+    getElementById: () => null,
+    window: null,
+  };
+  brainDom.window = { morrowComposePolicy: composePolicy };
+  const nodeVm = require("node:vm");
+  const brainCtx = nodeVm.createContext({ window: brainDom.window, document: brainDom });
+  nodeVm.runInContext(fs.readFileSync(path.join(root, "renderer/brain-compose.js"), "utf8"), brainCtx);
+  assert.deepStrictEqual(
+    JSON.parse(JSON.stringify(brainDom.window.morrowBrainCompose.parseDomainLines(
+      '@example.com = bob@example.com, "Team > Ops" <ops@example.com>, "Spoof <spoof@evil.com>" <real@example.com>',
+      "CC",
+    ))),
+    {
+      "example.com": [
+        "bob@example.com",
+        '"Team > Ops" <ops@example.com>',
+        '"Spoof <spoof@evil.com>" <real@example.com>',
+      ],
+    },
+  );
+}
 const aliasRows = signatureIdentity.signatureIdentityRows(
   { signatures: [{ id: "s1", accountId: "gmail-ada", name: "Work", text: "Hi" }], defaultSignaturePerAccount: { "gmail-ada": "s1" } },
   aliasAccount,
