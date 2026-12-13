@@ -571,8 +571,74 @@ async function testPdfFind(useBundle) {
   }
 }
 
+async function testComposeFindParkStyles() {
+  const dom = new JSDOM(`<!doctype html><html><body>
+    <dialog id="compose" open>
+      <button type="button" id="compose-find-open" aria-expanded="false"></button>
+      <div id="compose-editor" contenteditable="true"></div>
+      <section id="compose-find-panel" hidden>
+        <input type="search" id="compose-find-query" />
+        <button type="button" id="compose-find-previous">Previous</button>
+        <button type="button" id="compose-find-next">Next</button>
+        <button type="button" id="compose-find-close">Close</button>
+        <div id="compose-find-replace-row" hidden>
+          <input type="text" id="compose-find-replacement" />
+          <button type="button" id="compose-find-replace-next">Replace Next</button>
+          <button type="button" id="compose-find-replace-all">Replace All</button>
+        </div>
+        <p id="compose-find-status"></p>
+      </section>
+    </dialog>
+  </body></html>`, { url: "https://fixture.invalid", runScripts: "outside-only", pretendToBeVisual: true });
+  try {
+    const { window } = dom;
+    const { document } = window;
+    createHighlightPolyfill(window);
+    makeManualRaf(window);
+    const editor = document.getElementById("compose-editor");
+    editor.getBoundingClientRect = () => ({ top: 0, bottom: 500, left: 0, right: 500, width: 500, height: 500 });
+    window.Range.prototype.getBoundingClientRect = () => ({ top: 10, bottom: 20, left: 0, right: 50, width: 50, height: 10 });
+    editor.innerHTML = `<p><span style="color: rgb(0, 0, 255);" data-mail-style="color: rgb(255, 0, 0);">alpha</span> <span style="" data-mail-style="color: rgb(255, 0, 0);">cleared</span></p>`;
+
+    const ctx = dom.getInternalVMContext();
+    vm.runInContext(fs.readFileSync(path.join(root, "renderer/mail-html-sanitizer.js"), "utf8"), ctx);
+    vm.runInContext(fs.readFileSync(path.join(root, "renderer/compose-find.js"), "utf8"), ctx);
+
+    let insertedHtml = "";
+    document.execCommand = (cmd, _ui, html) => {
+      if (cmd === "insertHTML") {
+        insertedHtml = html;
+        editor.innerHTML = html;
+      }
+      return true;
+    };
+
+    window.morrowComposeFind.mount({
+      dialog: document.getElementById("compose"),
+      editor,
+      available: () => true,
+      sync: () => {},
+    });
+
+    document.getElementById("compose-find-open").click();
+    const query = document.getElementById("compose-find-query");
+    query.value = "alpha";
+    query.dispatchEvent(new window.Event("input", { bubbles: true }));
+    document.getElementById("compose-find-replacement").value = "ALPHA";
+    document.getElementById("compose-find-replace-next").click();
+
+    assert.equal(/(?<![\w-])style\s*=/i.test(insertedHtml), false, "insertHTML payload must park style attributes");
+    assert.equal(insertedHtml.includes("rgb(255, 0, 0)"), false, "stale data-mail-style must not resurrect");
+    assert.match(insertedHtml, /data-mail-style="color: rgb\(0, 0, 255\);">ALPHA<\/span>/);
+    assert.match(insertedHtml, /data-mail-style="">cleared<\/span>/);
+  } finally {
+    dom.window.close();
+  }
+}
+
 async function run() {
   await testComposeFind();
+  await testComposeFindParkStyles();
   await testReaderFind();
   await testPdfFind(false);
   await testPdfFind(true);
