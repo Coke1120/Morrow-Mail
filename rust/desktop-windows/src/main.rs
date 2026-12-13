@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(any(windows, test))]
 mod fixture_ipc;
@@ -6,6 +6,9 @@ mod fixture_ipc;
 mod live;
 #[cfg(any(windows, test))]
 mod native_shell;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod os_dialogs_ffi;
 #[cfg(any(windows, test))]
 mod receipt;
 #[cfg(any(windows, test))]
