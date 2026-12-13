@@ -1112,11 +1112,72 @@ pub(crate) fn load_drafts_store(profile_dir: &Path) -> Result<Value, String> {
     Ok(parsed)
 }
 
-pub(crate) fn save_drafts_store(profile_dir: &Path, store: &Value) -> Result<(), String> {
-    let text = format!(
-        "{}\n",
-        serde_json::to_string(store).map_err(|e| e.to_string())?
-    );
+fn is_terminal_draft_status(row: &Value) -> bool {
+    matches!(
+        row["status"].as_str(),
+        Some("expired" | "opened" | "dismissed")
+    )
+}
+
+fn json_store_string(store: &Value) -> Result<String, String> {
+    serde_json::to_string(store)
+        .map(|s| format!("{s}\n"))
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn prune_drafts_store(store: &mut Value, now_ms: i128) {
+    {
+        let Some(arr) = store["proposals"].as_array_mut() else {
+            return;
+        };
+        for row in arr.iter_mut() {
+            if row["status"] == "pending" && draft_expired(row, now_ms) {
+                row["status"] = json!("expired");
+            }
+        }
+        arr.retain(|row| {
+            row.is_object()
+                && !(is_terminal_draft_status(row)
+                    && (row["status"] == "expired" || draft_expired(row, now_ms)))
+        });
+    }
+    let Ok(text) = json_store_string(store) else {
+        return;
+    };
+    if text.len() <= DRAFT_STORE_CAP {
+        return;
+    }
+    let mut excess = text.len() - DRAFT_STORE_CAP;
+    if let Some(arr) = store["proposals"].as_array_mut() {
+        let mut keep = Vec::with_capacity(arr.len());
+        for row in arr.drain(..) {
+            if excess > 0 && is_terminal_draft_status(&row) {
+                let row_bytes = serde_json::to_string(&row).map_or(0, |s| s.len() + 1);
+                excess = excess.saturating_sub(row_bytes);
+            } else {
+                keep.push(row);
+            }
+        }
+        *arr = keep;
+    }
+    while let Ok(current) = json_store_string(store) {
+        if current.len() <= DRAFT_STORE_CAP {
+            break;
+        }
+        let Some(arr) = store["proposals"].as_array_mut() else {
+            break;
+        };
+        let Some(pos) = arr.iter().position(is_terminal_draft_status) else {
+            break;
+        };
+        arr.remove(pos);
+    }
+}
+
+pub(crate) fn save_drafts_store(profile_dir: &Path, store: &mut Value) -> Result<(), String> {
+    let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    prune_drafts_store(store, now_ms);
+    let text = json_store_string(store)?;
     if text.len() > DRAFT_STORE_CAP {
         return Err(bot_err("REQUEST_TOO_LARGE"));
     }
@@ -2085,7 +2146,7 @@ pub(crate) fn draft_compose_seed(profile_dir: &Path, payload: &Value) -> Result<
         if row["status"] == "dismissed" || row["status"] == "expired" || draft_expired(row, now_ms) {
             if row["status"] == "pending" {
                 row["status"] = json!("expired");
-                let _ = save_drafts_store(profile_dir, &store);
+                let _ = save_drafts_store(profile_dir, &mut store);
             }
             return Err(bot_err(
                 "That draft proposal is no longer waiting for review.",
@@ -2127,7 +2188,7 @@ pub(crate) fn draft_compose_seed(profile_dir: &Path, payload: &Value) -> Result<
             "contentHash": content_hash,
             "sends": false,
         });
-        save_drafts_store(profile_dir, &store)?;
+        save_drafts_store(profile_dir, &mut store)?;
         Ok(seed)
     })
 }
@@ -2149,7 +2210,7 @@ pub(crate) fn dismiss_draft_proposal(
             .ok_or_else(|| bot_err("That draft proposal is not on this computer."))?;
         row["status"] = json!("dismissed");
         row["revision"] = json!(row["revision"].as_i64().unwrap_or(1) + 1);
-        save_drafts_store(profile_dir, &store)
+        save_drafts_store(profile_dir, &mut store)
     })?;
     Ok(snapshot(host, profile_dir))
 }
