@@ -104,6 +104,8 @@ const syntax = [
   "scripts/lib/update-installer.js",
   "scripts/lib/update-manifest.js",
   "scripts/lib/update-trust.js",
+  "scripts/lib/windows-live-seed.js",
+  "scripts/check-local-paths.js",
   "scripts/check-boot-path.js",
   "scripts/check-boot-path/fixtures.js",
   "scripts/check-boot-path/runner.js",
@@ -112,6 +114,8 @@ const syntax = [
   "scripts/check-mcp-initialize-rust.js",
   "scripts/check-mime-decode-rust.js",
   "scripts/check-rust-cutover-readiness.cjs",
+  "scripts/check-rust-desktop-windows-live.cjs",
+  "scripts/check-rust-installed-default.cjs",
   "scripts/check-rust-packaging-audit.cjs",
   "scripts/check-rust-security-invariants.cjs",
   "scripts/check-ux-workflows.js",
@@ -5437,6 +5441,7 @@ checkGoogleOauthDocs();
 checkInboxRulesUi();
 require("./check-bake-google-oauth").run();
 require("./check-bot-setup-ux").run();
+require("./check-local-paths").run();
 
 checkFetchedModelChooser()
   .then(() => checkRfS4Regressions())
