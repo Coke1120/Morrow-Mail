@@ -718,12 +718,13 @@ fn validate_autoconfig_hop_url_with_resolver<F>(
 where
     F: FnMut(&str, u16) -> Option<Vec<SocketAddr>>,
 {
-    let url = Url::parse(raw_url).ok()?;
+    let mut url = Url::parse(raw_url).ok()?;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return None;
     }
     let raw_host = url.host_str()?;
     let host = discovery::public_host(raw_host)?;
+    url.set_host(Some(&host)).ok()?;
     if host.ends_with(".internal")
         || host.ends_with(".localdomain")
         || host.ends_with(".home.arpa")
@@ -23633,6 +23634,16 @@ mod tests {
             |_h, p| Some(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
         )
         .is_some());
+        let (normalized_url, normalized_host, _) = validate_autoconfig_hop_url_with_resolver(
+            "https://autoconfig.rebind.test./mail/config-v1.1.xml",
+            |_h, p| Some(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
+        )
+        .expect("trailing-dot public host should normalize without resolve_to_addrs mismatch");
+        assert_eq!(normalized_url.host_str(), Some(normalized_host.as_str()));
+        assert_eq!(
+            normalized_url.as_str(),
+            "https://autoconfig.rebind.test/mail/config-v1.1.xml"
+        );
         assert!(validate_autoconfig_hop_url_with_resolver(
             "https://169.254.169.254/latest/meta-data",
             |_h, p| Some(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), p)]),
