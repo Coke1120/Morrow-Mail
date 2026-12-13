@@ -14,7 +14,7 @@ use morrow_bot_server::runtime_bridge::{
     MailActionState, SendMailOutcome, SendMailReq, MAX_BODY_BYTES, MAX_LIMIT, SENDER_BYTES,
     SNIPPET_BYTES, SUBJECT_BYTES, SYNC_WINDOW_DAYS,
 };
-use morrow_ipc_dispatcher::Window;
+use morrow_ipc_dispatcher::session::WindowKey;
 use rusqlite::{params, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension, Row};
 use serde_json::{json, Value};
 
@@ -1449,7 +1449,7 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             }
         }
 
-        let mut host = CoreSpokeHost::new(&self.core, Window::Main);
+        let mut host = CoreSpokeHost::new(&self.core, WindowKey::Main);
         let reply = morrow_mail_engine::transport::send_mail(&mut host, &payload);
         self.core.close_cached_db();
 
@@ -1528,7 +1528,7 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
             ),
         };
 
-        let mut host = CoreSpokeHost::new(&self.core, Window::Main);
+        let mut host = CoreSpokeHost::new(&self.core, WindowKey::Main);
         let reply = morrow_mailbox_state::ipc::dispatch(&mut host, channel, &payload)
             .ok_or_else(BotOpError::unsupported_operation)?;
         self.core.close_cached_db();

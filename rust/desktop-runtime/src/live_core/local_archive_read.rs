@@ -7,8 +7,8 @@ use std::{
 };
 
 use morrow_attachment_store::{
-    eml_preview, filename, fs_nofollow, preview, requests, save_list::TransferBudget, zip_pack,
-    FILE_BYTES,
+    eml_preview, filename, fs_nofollow, preview, requests, save_list::TransferBudget, store,
+    zip_pack, FILE_BYTES,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
@@ -1796,27 +1796,146 @@ pub(crate) fn handle_local_open_attachment_externally(
 
     let base_tmp = std::env::temp_dir().join("morrow-mail-attachments");
     let clean_dir = fs_nofollow::create_private_dir_nofollow(&base_tmp).map_err(map_att_err)?;
-    let safe_suffix: String = raw_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric()
-                || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')' | '[' | ']')
-            {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(120)
-        .collect();
-    let safe_suffix = if safe_suffix.is_empty() {
-        "attachment".to_owned()
-    } else {
-        safe_suffix
-    };
+    let safe_suffix = store::external_open_safe_suffix(raw_name);
     let nonce = super::now_epoch_ms();
     let leaf = format!("{nonce}-{safe_suffix}");
     let (written_path, _) =
         fs_nofollow::write_file_nofollow(&clean_dir, &leaf, &bytes, true).map_err(map_att_err)?;
     Ok(json!({ "path": written_path }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live_core::{
+        is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, MemorySandboxSecrets,
+        LOCAL_FOLDERS_DB,
+    };
+    use morrow_secrets_store::SecretStore;
+    use std::fs::{File, OpenOptions};
+    use std::io;
+
+    #[derive(Default)]
+    struct LocalOpenTestEffects {
+        secrets: MemorySandboxSecrets,
+    }
+
+    impl PlatformEffects for LocalOpenTestEffects {
+        fn platform_tag(&self) -> &'static str {
+            "darwin"
+        }
+        fn update_nonce_prefix(&self) -> &'static str {
+            "local-open-test"
+        }
+        fn manual_update_message(&self) -> &'static str {
+            "Manual update"
+        }
+        fn write_clipboard(&mut self, _text: &str) -> Result<ClipboardOutput, String> {
+            Ok(ClipboardOutput::InMemory)
+        }
+        fn smoke_clipboard_text(&self) -> Option<&str> {
+            None
+        }
+        fn open_external_url(&mut self, _url: &str) -> Result<ExternalUrlOutput, String> {
+            Ok(ExternalUrlOutput::Recorded)
+        }
+        fn smoke_external_urls(&self) -> &[String] {
+            &[]
+        }
+        fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
+            fs::canonicalize(directory)
+        }
+        fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
+            if !is_allowed_readable_file(filename) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid profile file",
+                ));
+            }
+            OpenOptions::new().read(true).open(directory.join(filename))
+        }
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            self.secrets.get_raw(account)
+        }
+        fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            self.secrets.set_raw(account, secret_json)
+        }
+        fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            self.secrets.delete_raw(account)
+        }
+        fn secrets_service(&self) -> &str {
+            self.secrets.service()
+        }
+        fn secrets_status(&self) -> Value {
+            json!({})
+        }
+    }
+
+    #[test]
+    fn local_open_attachment_externally_trims_trailing_dot_space_and_120_char_boundary() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-local-open-")
+            .tempdir()
+            .unwrap();
+        let space_at_120 = format!("{} tail.txt", "b".repeat(119));
+        let dot_at_120 = format!("{}.txt", "c".repeat(119));
+        let info = json!({
+            "subject": "Local open test",
+            "attachments": [
+                { "id": "a-trail", "filename": "notes.txt. ", "mimeType": "text/plain", "size": 5 },
+                { "id": "a-space120", "filename": space_at_120, "mimeType": "text/plain", "size": 5 },
+                { "id": "a-dot120", "filename": dot_at_120, "mimeType": "text/plain", "size": 5 },
+                { "id": "a-dots", "filename": ". . ", "mimeType": "text/plain", "size": 5 }
+            ]
+        })
+        .to_string();
+
+        let ldb = Connection::open(dir.path().join(LOCAL_FOLDERS_DB)).unwrap();
+        ldb.execute_batch(
+            "CREATE TABLE messages (id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL);
+             CREATE TABLE attachments (message_id TEXT NOT NULL, id TEXT NOT NULL, data BLOB NOT NULL, sha256 TEXT NOT NULL);",
+        )
+        .unwrap();
+        ldb.execute(
+            "INSERT INTO messages VALUES ('local-message:m1', 'local-folder:archive', ?1)",
+            [info],
+        )
+        .unwrap();
+        for att_id in ["a-trail", "a-space120", "a-dot120", "a-dots"] {
+            ldb.execute(
+                "INSERT INTO attachments VALUES ('local-message:m1', ?1, ?2, 'unused')",
+                params![att_id, b"local".as_slice()],
+            )
+            .unwrap();
+        }
+        drop(ldb);
+
+        let effects = LocalOpenTestEffects::default();
+        for (att_id, expected_end) in [
+            ("a-trail", "-notes.txt"),
+            ("a-space120", &format!("-{}", "b".repeat(119))),
+            ("a-dot120", &format!("-{}", "c".repeat(119))),
+            ("a-dots", "-attachment"),
+        ] {
+            let res = handle_local_open_attachment_externally(
+                &effects,
+                dir.path(),
+                &json!({
+                    "accountId": LOCAL_ACCOUNT_ID,
+                    "emailId": "local-message:m1",
+                    "attachmentId": att_id
+                }),
+            )
+            .unwrap();
+            let written = PathBuf::from(res["path"].as_str().unwrap());
+            let leaf = written.file_name().unwrap().to_str().unwrap();
+            assert!(!leaf.ends_with(['.', ' ']), "unexpected leaf: {leaf}");
+            assert!(
+                leaf.ends_with(expected_end),
+                "expected leaf {leaf} to end with {expected_end}"
+            );
+            assert_eq!(fs::read(&written).unwrap(), b"local");
+            let _ = fs::remove_file(&written);
+        }
+    }
 }

@@ -1,4 +1,4 @@
-use crate::{config, consent, provider, Error};
+use crate::{chatgpt, config, consent, provider, Error};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use serde_json::{json, Value};
@@ -20,11 +20,6 @@ use url::Url;
 
 pub(crate) const API_KEY_SECRET: &str = "ai:api_key";
 pub(crate) const CHATGPT_SECRET: &str = "ai:chatgpt_credentials";
-const ISSUER: &str = "https://auth.openai.com";
-const RESOURCE: &str = "https://api.openai.com/v1";
-const AUTHORIZE_URL: &str = "https://auth.openai.com/api/accounts/authorize";
-const SCOPES: &str =
-    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const LOGIN_TIMEOUT_MS: i64 = 10 * 60 * 1000;
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JSON_FILE_BYTES: usize = 1024 * 1024;
@@ -35,26 +30,44 @@ static RUNTIMES: OnceLock<Mutex<HashMap<PathBuf, ProfileRuntime>>> = OnceLock::n
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingLogin {
+    pub attempt_id: u64,
     pub state: String,
+    pub nonce: String,
+    pub verifier: chatgpt::SecretString,
     pub redirect_uri: String,
     pub selected_account_id: Option<String>,
     pub selected_client_id: Option<String>,
+    pub selected_subject: Option<String>,
+    pub selected_email: String,
+    pub selected_id_token: chatgpt::SecretString,
     pub expires_at: i64,
     pub phase: String,
     pub cancel_flag: Arc<AtomicBool>,
+    pub listener_stop: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Debug)]
 pub(crate) struct ProfileRuntime {
     pub nonce: String,
     pub consent_epoch: u64,
     pub consent_blocked: bool,
     pub request_epoch: u64,
     pub pending_login: Option<PendingLogin>,
+    pub staged_login: Option<chatgpt::StagedLogin>,
+    pub retry_client_id: Option<String>,
+    pub discovery: Option<chatgpt::OidcDiscovery>,
+    pub jwks: Option<chatgpt::JwksCache>,
+    pub versions: HashMap<String, u64>,
+    pub refreshing: HashMap<String, Arc<chatgpt::RefreshInflight>>,
+    pub signing_out: HashSet<String>,
+    pub model_catalogs: HashMap<String, chatgpt::CachedModels>,
     pub last_phase: String,
     pub last_message: String,
     pub paused: HashSet<String>,
     pub ended: HashSet<String>,
+    #[cfg(test)]
+    pub test_endpoints: Option<chatgpt::TestEndpoints>,
+    #[cfg(test)]
+    pub clock_offset_ms: i64,
 }
 
 impl ProfileRuntime {
@@ -65,16 +78,50 @@ impl ProfileRuntime {
             consent_blocked: false,
             request_epoch: 0,
             pending_login: None,
+            staged_login: None,
+            retry_client_id: None,
+            discovery: None,
+            jwks: None,
+            versions: HashMap::new(),
+            refreshing: HashMap::new(),
+            signing_out: HashSet::new(),
+            model_catalogs: HashMap::new(),
             last_phase: "idle".to_owned(),
             last_message: String::new(),
             paused: HashSet::new(),
             ended: HashSet::new(),
+            #[cfg(test)]
+            test_endpoints: None,
+            #[cfg(test)]
+            clock_offset_ms: 0,
         }
         .with_seed(profile_dir))
     }
 
     fn with_seed(self, _profile_dir: &Path) -> Self {
         self
+    }
+
+    pub(crate) fn version_of(&self, id: &str) -> u64 {
+        self.versions.get(id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn bump_version(&mut self, id: &str) -> u64 {
+        let next = self.version_of(id).saturating_add(1);
+        self.versions.insert(id.to_owned(), next);
+        next
+    }
+}
+
+pub(crate) fn effective_now_ms(rt: &ProfileRuntime) -> i64 {
+    #[cfg(test)]
+    {
+        now_ms().saturating_add(rt.clock_offset_ms)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = rt;
+        now_ms()
     }
 }
 
@@ -92,10 +139,12 @@ pub(crate) fn with_runtime<R>(
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => entry.insert(ProfileRuntime::try_new(&key)?),
     };
+    let cur_now = effective_now_ms(entry);
     if let Some(pending) = &entry.pending_login {
-        if now_ms() >= pending.expires_at {
+        if cur_now >= pending.expires_at {
             if let Some(expired) = entry.pending_login.take() {
                 expired.cancel_flag.store(true, Ordering::Release);
+                expired.listener_stop.store(true, Ordering::Release);
             }
             entry.last_phase = "cancelled".to_owned();
             entry.last_message =
@@ -604,7 +653,11 @@ pub(crate) fn save_config_record(
     if prepared.invalidate_chatgpt_requests {
         with_runtime(profile_dir, |rt| {
             rt.request_epoch += 1;
-            rt.pending_login = None;
+            if let Some(pending) = rt.pending_login.take() {
+                pending.cancel_flag.store(true, Ordering::Release);
+                pending.listener_stop.store(true, Ordering::Release);
+            }
+            rt.staged_login = None;
         })?;
     }
 
@@ -717,7 +770,7 @@ pub(crate) fn revoke_consent(
     consent_status(host, profile_dir)
 }
 
-fn read_chatgpt_store(host: &dyn SpokeHost) -> Result<Value, String> {
+pub(crate) fn read_chatgpt_store(host: &dyn SpokeHost) -> Result<Value, String> {
     let Some(raw) = host.read_secret(CHATGPT_SECRET)? else {
         return Ok(json!({
             "version": 1,
@@ -738,14 +791,14 @@ fn read_chatgpt_store(host: &dyn SpokeHost) -> Result<Value, String> {
     Ok(parsed)
 }
 
-fn write_chatgpt_store(host: &mut dyn SpokeHost, store: &Value) -> Result<(), String> {
+pub(crate) fn write_chatgpt_store(host: &mut dyn SpokeHost, store: &Value) -> Result<(), String> {
     let mut next = store.clone();
     next["version"] = json!(1);
-    let encoded = serde_json::to_string(&next).map_err(|e| e.to_string())?;
-    host.write_secret(CHATGPT_SECRET, &encoded)
+    let encoded = chatgpt::SecretString::new(serde_json::to_string(&next).map_err(|e| e.to_string())?);
+    host.write_secret(CHATGPT_SECRET, encoded.as_str())
 }
 
-fn plan_enabled(record: &Value) -> bool {
+pub(crate) fn plan_enabled(record: &Value) -> bool {
     let Some(scopes) = record["scopes"].as_array() else {
         return false;
     };
@@ -772,9 +825,14 @@ pub(crate) fn chatgpt_status(host: &dyn SpokeHost, profile_dir: &Path) -> Result
         .unwrap_or(&[]);
 
     with_runtime(profile_dir, |rt| {
-        let active = regs.iter().find(|r| r["id"].as_str() == Some(active_id));
+        let active = regs
+            .iter()
+            .find(|r| !active_id.is_empty() && r["id"].as_str() == Some(active_id));
         let connected = active.is_some_and(|r| {
-            r["connected"] == true && !r["id"].as_str().is_some_and(|id| rt.ended.contains(id))
+            r["connected"] == true
+                && !r["id"]
+                    .as_str()
+                    .is_some_and(|id| rt.ended.contains(id) || rt.signing_out.contains(id))
         });
         let active_plan = active.is_some_and(plan_enabled);
         let accounts: Vec<Value> = regs
@@ -796,7 +854,9 @@ pub(crate) fn chatgpt_status(host: &dyn SpokeHost, profile_dir: &Path) -> Result
                 json!({
                     "id": id,
                     "label": format!("{email} · {tail}"),
-                    "connected": r["connected"] == true && !rt.ended.contains(id),
+                    "connected": r["connected"] == true
+                        && !rt.ended.contains(id)
+                        && !rt.signing_out.contains(id),
                     "planEnabled": plan_enabled(r),
                 })
             })
@@ -846,36 +906,39 @@ fn change_account_consent_guard(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_chatgpt_authorize_url(
+    endpoints: &chatgpt::Endpoints,
     host_id: &str,
     redirect_uri: &str,
     selected: &Value,
+    retry_client_id: Option<&str>,
     state: &str,
     nonce: &str,
     verifier: &str,
     enable_plan: bool,
 ) -> Result<String, String> {
     let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let mut url = Url::parse(AUTHORIZE_URL).map_err(|e| e.to_string())?;
+    let mut url = Url::parse(&endpoints.authorize_url).map_err(|e| e.to_string())?;
     {
         let mut qp = url.query_pairs_mut();
-        let client_id = selected["clientId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
+        let selected_client = selected["clientId"].as_str().filter(|s| !s.is_empty());
+        let client_id = selected_client
+            .or(retry_client_id)
             .unwrap_or("dynamic_agent_client");
         qp.append_pair("client_id", client_id)
             .append_pair("ext_agent_host_id", host_id)
             .append_pair("response_type", "code")
             .append_pair("redirect_uri", redirect_uri)
-            .append_pair("scope", SCOPES)
-            .append_pair("resource", RESOURCE)
+            .append_pair("scope", chatgpt::SCOPES)
+            .append_pair("resource", &endpoints.resource)
             .append_pair("state", state)
             .append_pair("nonce", nonce)
             .append_pair("code_challenge_method", "S256")
             .append_pair("code_challenge", &code_challenge);
-        if selected.is_null() {
+        if selected.is_null() && retry_client_id.is_none() {
             qp.append_pair("agent_name_hint", "Morrow Mail");
-        } else {
+        } else if !selected.is_null() {
             if let Some(id_tok) = selected["idToken"].as_str().filter(|s| !s.is_empty()) {
                 qp.append_pair("id_token_hint", id_tok);
             }
@@ -949,12 +1012,20 @@ fn spawn_chatgpt_callback_listener(
     expected_host: String,
     expires_at: i64,
     cancel_flag: Arc<AtomicBool>,
+    listener_stop: Arc<AtomicBool>,
 ) {
     if listener.set_nonblocking(true).is_err() {
         return;
     }
     thread::spawn(move || {
-        while !cancel_flag.load(Ordering::Acquire) && now_ms() < expires_at {
+        while !cancel_flag.load(Ordering::Acquire)
+            && !listener_stop.load(Ordering::Acquire)
+        {
+            let expired = with_runtime(&profile_dir, |rt| effective_now_ms(rt) >= expires_at)
+                .unwrap_or(true);
+            if expired {
+                break;
+            }
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     if let Some(target) =
@@ -966,7 +1037,11 @@ fn spawn_chatgpt_callback_listener(
                             "Return to Morrow Mail to check ChatGPT sign-in status. You can close this tab.",
                         );
                         let raw_url = format!("http://{expected_host}{target}");
-                        let _ = consume_chatgpt_callback(&profile_dir, &raw_url);
+                        let accepted = accept_chatgpt_callback_url(&profile_dir, &raw_url);
+                        drop(stream);
+                        if let Ok(Some(acc)) = accepted {
+                            let _ = complete_chatgpt_callback_exchange(&profile_dir, acc);
+                        }
                     } else {
                         write_loopback_response(&mut stream, "404 Not Found", "Not found");
                     }
@@ -984,9 +1059,31 @@ fn fail_pending_login(profile_dir: &Path, message: &str) -> Result<(), String> {
     with_runtime(profile_dir, |rt| {
         if let Some(pending) = rt.pending_login.take() {
             pending.cancel_flag.store(true, Ordering::Release);
+            pending.listener_stop.store(true, Ordering::Release);
         }
         rt.last_phase = "failed".to_owned();
         rt.last_message = message.to_owned();
+    })
+}
+
+fn fail_pending_login_attempt(
+    profile_dir: &Path,
+    attempt_id: u64,
+    message: &str,
+) -> Result<(), String> {
+    with_runtime(profile_dir, |rt| {
+        if rt
+            .pending_login
+            .as_ref()
+            .is_some_and(|p| p.attempt_id == attempt_id)
+        {
+            if let Some(pending) = rt.pending_login.take() {
+                pending.cancel_flag.store(true, Ordering::Release);
+                pending.listener_stop.store(true, Ordering::Release);
+            }
+            rt.last_phase = "failed".to_owned();
+            rt.last_message = message.to_owned();
+        }
     })
 }
 
@@ -1001,6 +1098,10 @@ pub(crate) fn chatgpt_start(
     let mut data = read_chatgpt_store(host)?;
     let account_id = input["accountId"].as_str().filter(|s| !s.is_empty());
     let selected = if let Some(aid) = account_id {
+        let is_signing_out = with_runtime(profile_dir, |rt| rt.signing_out.contains(aid))?;
+        if is_signing_out {
+            return Err("Wait for ChatGPT sign-out to finish, then retry.".to_owned());
+        }
         data["registrations"]
             .as_array()
             .and_then(|arr| arr.iter().find(|r| r["id"].as_str() == Some(aid)))
@@ -1020,6 +1121,19 @@ pub(crate) fn chatgpt_start(
             .to_owned()
     };
 
+    if chatgpt::ensure_discovery_on_start(profile_dir).is_err() {
+        let msg = start_err();
+        fail_pending_login(profile_dir, &msg)?;
+        return Err(msg);
+    }
+
+    let endpoints = chatgpt::authorize_endpoints(profile_dir)?;
+    let retry_client_id = if account_id.is_none() {
+        with_runtime(profile_dir, |rt| rt.retry_client_id.clone())?
+    } else {
+        None
+    };
+
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| {
         let msg = start_err();
         let _ = fail_pending_login(profile_dir, &msg);
@@ -1029,14 +1143,16 @@ pub(crate) fn chatgpt_start(
     let redirect_uri = format!("http://127.0.0.1:{}/auth/callback", addr.port());
     let state = random_token()?;
     let nonce = random_token()?;
-    let verifier = random_token()?;
+    let verifier = chatgpt::SecretString::new(random_token()?);
     let authorize_url = build_chatgpt_authorize_url(
+        &endpoints,
         data["hostId"].as_str().unwrap_or(""),
         &redirect_uri,
         &selected,
+        retry_client_id.as_deref(),
         &state,
         &nonce,
-        &verifier,
+        verifier.as_str(),
         input["enablePlan"] == true,
     )?;
 
@@ -1047,17 +1163,38 @@ pub(crate) fn chatgpt_start(
         return Err(msg);
     }
 
-    let expires_at = now_ms() + LOGIN_TIMEOUT_MS;
+    let expires_at = with_runtime(profile_dir, |rt| {
+        effective_now_ms(rt).saturating_add(LOGIN_TIMEOUT_MS)
+    })?;
+    let attempt_id = SEQ.fetch_add(1, Ordering::Relaxed);
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let listener_stop = Arc::new(AtomicBool::new(false));
+    let selected_client_id = selected["clientId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(retry_client_id);
     with_runtime(profile_dir, |rt| {
         rt.pending_login = Some(PendingLogin {
+            attempt_id,
             state,
+            nonce,
+            verifier,
             redirect_uri,
             selected_account_id: account_id.map(str::to_owned),
-            selected_client_id: selected["clientId"].as_str().map(str::to_owned),
+            selected_client_id,
+            selected_subject: selected["subject"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            selected_email: selected["email"].as_str().unwrap_or("").to_owned(),
+            selected_id_token: chatgpt::SecretString::new(
+                selected["idToken"].as_str().unwrap_or("").to_owned(),
+            ),
             expires_at,
             phase: "waiting".to_owned(),
             cancel_flag: Arc::clone(&cancel_flag),
+            listener_stop: Arc::clone(&listener_stop),
         });
         rt.last_phase = "waiting".to_owned();
         rt.last_message =
@@ -1069,11 +1206,31 @@ pub(crate) fn chatgpt_start(
         addr.to_string(),
         expires_at,
         cancel_flag,
+        listener_stop,
     );
     chatgpt_status(host, profile_dir)
 }
 
-fn consume_chatgpt_callback(profile_dir: &Path, raw_url: &str) -> Result<(), String> {
+struct AcceptedCallback {
+    attempt_id: u64,
+    code: String,
+    client_id: String,
+    redirect_uri: String,
+    nonce: String,
+    verifier: chatgpt::SecretString,
+    selected_account_id: Option<String>,
+    selected_client_id_was_none: bool,
+    selected_subject: Option<String>,
+    selected_email: String,
+    selected_id_token: chatgpt::SecretString,
+    expires_at: i64,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+fn accept_chatgpt_callback_url(
+    profile_dir: &Path,
+    raw_url: &str,
+) -> Result<Option<AcceptedCallback>, String> {
     if raw_url.len() > 16_000 {
         return Err(
             "Paste the complete callback URL from this sign-in's browser address bar.".to_owned(),
@@ -1083,20 +1240,6 @@ fn consume_chatgpt_callback(profile_dir: &Path, raw_url: &str) -> Result<(), Str
         "Paste the complete callback URL from this sign-in's browser address bar.".to_owned()
     })?;
 
-    let attempt = with_runtime(profile_dir, |rt| rt.pending_login.clone())?
-        .filter(|a| a.phase == "waiting" && now_ms() < a.expires_at)
-        .ok_or_else(|| "ChatGPT callback is stale or expired. Start a new sign-in.".to_owned())?;
-
-    let base = Url::parse(&attempt.redirect_uri).map_err(|e| e.to_string())?;
-    if parsed.origin() != base.origin()
-        || parsed.path() != base.path()
-        || parsed.fragment().is_some()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err("The ChatGPT callback address does not match the pending sign-in.".to_owned());
-    }
-
     let mut params: HashMap<String, Vec<String>> = HashMap::new();
     for (k, v) in parsed.query_pairs() {
         params
@@ -1104,71 +1247,305 @@ fn consume_chatgpt_callback(profile_dir: &Path, raw_url: &str) -> Result<(), Str
             .or_default()
             .push(v.into_owned());
     }
-    for single in ["state", "code", "error", "client_id", "iss"] {
-        if params.get(single).is_some_and(|v| v.len() > 1) {
-            return Err("ChatGPT callback contains duplicate parameters.".to_owned());
-        }
+
+    enum Precheck {
+        Ready(Box<AcceptedCallback>),
+        InvalidBeforeConsume(String),
+        InvalidAfterConsume { attempt_id: u64, message: String },
     }
 
-    let got_state = params
-        .get("state")
-        .and_then(|v| v.first())
-        .map(String::as_str)
-        .unwrap_or("");
-    if !constant_time_eq(got_state.as_bytes(), attempt.state.as_bytes()) {
-        return Err("ChatGPT callback state does not match. Start a new sign-in if this is an older callback.".to_owned());
-    }
-
-    if let Some(iss) = params.get("iss").and_then(|v| v.first()) {
-        if iss != ISSUER {
-            fail_pending_login(profile_dir, "ChatGPT callback issuer did not match.")?;
-            return Err("ChatGPT callback issuer did not match.".to_owned());
-        }
-    }
-    if let Some(err_code) = params.get("error").and_then(|v| v.first()) {
-        let msg = if err_code == "access_denied" {
-            "ChatGPT sign-in or plan permission was declined. Retry when ready."
-        } else {
-            "ChatGPT sign-in failed. Start a new sign-in."
+    let endpoints = chatgpt::authorize_endpoints(profile_dir)?;
+    let outcome = with_runtime(profile_dir, |rt| {
+        let cur_now = effective_now_ms(rt);
+        let Some(attempt) = rt.pending_login.as_mut() else {
+            return Precheck::InvalidBeforeConsume(
+                "ChatGPT callback is stale or expired. Start a new sign-in.".to_owned(),
+            );
         };
-        fail_pending_login(profile_dir, msg)?;
-        return Err(msg.to_owned());
-    }
+        if attempt.phase != "waiting" || cur_now >= attempt.expires_at {
+            return Precheck::InvalidBeforeConsume(
+                "ChatGPT callback is stale or expired. Start a new sign-in.".to_owned(),
+            );
+        }
 
-    let code = params
-        .get("code")
-        .and_then(|v| v.first())
-        .map(String::as_str)
-        .unwrap_or("");
-    let client_id = params
-        .get("client_id")
-        .and_then(|v| v.first())
-        .map(String::as_str)
-        .or(attempt.selected_client_id.as_deref())
-        .unwrap_or("");
-    let valid_client_id = client_id.strip_prefix("oaiapp_").is_some_and(|rest| {
-        (1..=200).contains(&rest.len())
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    });
-    if code.is_empty()
-        || !valid_client_id
-        || attempt
-            .selected_client_id
+        let Ok(base) = Url::parse(&attempt.redirect_uri) else {
+            return Precheck::InvalidBeforeConsume(
+                "The ChatGPT callback address does not match the pending sign-in.".to_owned(),
+            );
+        };
+        if parsed.origin() != base.origin()
+            || parsed.path() != base.path()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Precheck::InvalidBeforeConsume(
+                "The ChatGPT callback address does not match the pending sign-in.".to_owned(),
+            );
+        }
+
+        for single in ["state", "code", "error", "client_id", "iss"] {
+            if params.get(single).is_some_and(|v| v.len() > 1) {
+                return Precheck::InvalidBeforeConsume(
+                    "ChatGPT callback contains duplicate parameters.".to_owned(),
+                );
+            }
+        }
+
+        let got_state = params
+            .get("state")
+            .and_then(|v| v.first())
+            .map(String::as_str)
+            .unwrap_or("");
+        if !constant_time_eq(got_state.as_bytes(), attempt.state.as_bytes()) {
+            return Precheck::InvalidBeforeConsume(
+                "ChatGPT callback state does not match. Start a new sign-in if this is an older callback."
+                    .to_owned(),
+            );
+        }
+
+        // Consume once (including provider errors) and stop the loopback listener.
+        attempt.phase = "exchanging".to_owned();
+        attempt.listener_stop.store(true, Ordering::Release);
+        rt.last_phase = "exchanging".to_owned();
+
+        if let Some(iss) = params.get("iss").and_then(|v| v.first()) {
+            if iss != &endpoints.issuer {
+                return Precheck::InvalidAfterConsume {
+                    attempt_id: attempt.attempt_id,
+                    message: "ChatGPT callback issuer did not match.".to_owned(),
+                };
+            }
+        }
+
+        if let Some(err_code) = params.get("error").and_then(|v| v.first()) {
+            let message = if err_code == "access_denied" {
+                "ChatGPT sign-in or plan permission was declined. Retry when ready."
+            } else {
+                "ChatGPT sign-in failed. Start a new sign-in."
+            }
+            .to_owned();
+            return Precheck::InvalidAfterConsume {
+                attempt_id: attempt.attempt_id,
+                message,
+            };
+        }
+
+        let code = params
+            .get("code")
+            .and_then(|v| v.first())
+            .map(String::as_str)
+            .unwrap_or("");
+        let client_id = params
+            .get("client_id")
+            .and_then(|v| v.first())
+            .map(String::as_str)
+            .or(attempt.selected_client_id.as_deref())
+            .unwrap_or("");
+        let valid_client_id = client_id.strip_prefix("oaiapp_").is_some_and(|rest| {
+            (1..=200).contains(&rest.len())
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        });
+        if code.is_empty()
+            || !valid_client_id
+            || attempt
+                .selected_client_id
+                .as_deref()
+                .is_some_and(|sel| sel != client_id)
+        {
+            return Precheck::InvalidAfterConsume {
+                attempt_id: attempt.attempt_id,
+                message:
+                    "ChatGPT registration is incomplete or returned a different client ID. Retry sign-in."
+                        .to_owned(),
+            };
+        }
+
+        Precheck::Ready(Box::new(AcceptedCallback {
+            attempt_id: attempt.attempt_id,
+            code: code.to_owned(),
+            client_id: client_id.to_owned(),
+            redirect_uri: attempt.redirect_uri.clone(),
+            nonce: attempt.nonce.clone(),
+            verifier: attempt.verifier.clone(),
+            selected_account_id: attempt.selected_account_id.clone(),
+            selected_client_id_was_none: attempt.selected_client_id.is_none(),
+            selected_subject: attempt.selected_subject.clone(),
+            selected_email: attempt.selected_email.clone(),
+            selected_id_token: attempt.selected_id_token.clone(),
+            expires_at: attempt.expires_at,
+            cancel_flag: Arc::clone(&attempt.cancel_flag),
+        }))
+    })?;
+
+    match outcome {
+        Precheck::InvalidBeforeConsume(msg) => Err(msg),
+        Precheck::InvalidAfterConsume {
+            attempt_id,
+            message,
+        } => {
+            fail_pending_login_attempt(profile_dir, attempt_id, &message)?;
+            Err(message)
+        }
+        Precheck::Ready(accepted) => Ok(Some(*accepted)),
+    }
+}
+
+fn complete_chatgpt_callback_exchange(
+    profile_dir: &Path,
+    accepted: AcceptedCallback,
+) -> Result<(), String> {
+    let exchange_res = chatgpt::exchange_tokens(
+        profile_dir,
+        chatgpt::TokenGrant::AuthorizationCode {
+            code: &accepted.code,
+            code_verifier: accepted.verifier.as_str(),
+            redirect_uri: &accepted.redirect_uri,
+        },
+        chatgpt::ExpectedTokenContext {
+            client_id: &accepted.client_id,
+            subject: accepted.selected_subject.as_deref(),
+            email: &accepted.selected_email,
+            id_token: accepted.selected_id_token.as_str(),
+            nonce: Some(&accepted.nonce),
+        },
+    );
+
+    with_runtime(profile_dir, |rt| {
+        let cur_now = effective_now_ms(rt);
+        let still_current = rt
+            .pending_login
+            .as_ref()
+            .is_some_and(|p| p.attempt_id == accepted.attempt_id)
+            && !accepted.cancel_flag.load(Ordering::Acquire)
+            && cur_now < accepted.expires_at;
+        if !still_current {
+            return Err(
+                "ChatGPT request cancelled because the connection or AI mode changed.".to_owned(),
+            );
+        }
+
+        match exchange_res {
+            Ok(login) => {
+                rt.pending_login = None;
+                rt.retry_client_id = None;
+                rt.staged_login = Some(chatgpt::StagedLogin {
+                    login,
+                    selected_account_id: accepted.selected_account_id,
+                });
+                Ok(())
+            }
+            Err(err) => {
+                if err.code() == Some("invalid_grant")
+                    && accepted.selected_account_id.is_none()
+                    && accepted.selected_client_id_was_none
+                {
+                    rt.retry_client_id = Some(accepted.client_id);
+                }
+                rt.pending_login = None;
+                let msg = err.message().to_owned();
+                rt.last_phase = "failed".to_owned();
+                rt.last_message = msg.clone();
+                Err(msg)
+            }
+        }
+    })?
+}
+
+fn flush_staged_login_inner(host: &mut dyn SpokeHost, profile_dir: &Path) -> Result<(), String> {
+    let Some(staged) = with_runtime(profile_dir, |rt| rt.staged_login.take())? else {
+        return Ok(());
+    };
+
+    let commit_res = (|| -> Result<(), String> {
+        let mut data = read_chatgpt_store(host)?;
+        let regs = data["registrations"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        if let Some(ref aid) = staged.selected_account_id {
+            let by_acct = regs.iter().find(|r| r["id"].as_str() == Some(aid));
+            if let Some(existing) = by_acct {
+                if existing["subject"].as_str().filter(|s| !s.is_empty())
+                    .is_some_and(|sub| sub != staged.login.subject)
+                {
+                    return Err(
+                        "ChatGPT returned a different account. The original connection was preserved."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+
+        let by_client = regs
+            .iter()
+            .find(|r| r["clientId"].as_str() == Some(staged.login.client_id.as_str()));
+        if let Some(existing) = by_client {
+            if existing["subject"].as_str().filter(|s| !s.is_empty())
+                .is_some_and(|sub| sub != staged.login.subject)
+            {
+                return Err("ChatGPT identity does not match the saved registration.".to_owned());
+            }
+        }
+
+        let matched = staged
+            .selected_account_id
             .as_deref()
-            .is_some_and(|sel| sel != client_id)
-    {
-        let msg =
-            "ChatGPT registration is incomplete or returned a different client ID. Retry sign-in.";
-        fail_pending_login(profile_dir, msg)?;
-        return Err(msg.to_owned());
-    }
+            .and_then(|aid| regs.iter().find(|r| r["id"].as_str() == Some(aid)))
+            .or(by_client);
 
-    let _ = attempt.selected_account_id;
-    let offline_msg = "ChatGPT could not be reached. Check your connection and retry.";
-    fail_pending_login(profile_dir, offline_msg)?;
-    Err(offline_msg.to_owned())
+        let reg_id = matched
+            .and_then(|r| r["id"].as_str())
+            .filter(|s| !s.is_empty())
+            .map_or_else(new_uuid, |s| Ok(s.to_owned()))?;
+        let background_consent = matched.is_some_and(|r| r["backgroundConsent"] == true);
+        let welcomed = matched.is_some_and(|r| r["welcomed"] == true);
+        let reg_val =
+            chatgpt::registration_value(&reg_id, &staged.login, background_consent, welcomed);
+
+        let mut next_regs: Vec<Value> = regs
+            .iter()
+            .filter(|r| r["id"].as_str() != Some(reg_id.as_str()))
+            .cloned()
+            .collect();
+        next_regs.push(reg_val.clone());
+        data["registrations"] = Value::Array(next_regs);
+        data["activeId"] = Value::String(reg_id.clone());
+
+        write_chatgpt_store(host, &data)?;
+
+        with_runtime(profile_dir, |rt| {
+            rt.bump_version(&reg_id);
+            rt.paused.remove(&reg_id);
+            rt.ended.remove(&reg_id);
+            rt.model_catalogs.remove(&reg_id);
+            rt.retry_client_id = None;
+            rt.request_epoch += 1;
+            rt.last_phase = "connected".to_owned();
+            rt.last_message = if plan_enabled(&reg_val) {
+                "Connected to ChatGPT. Eligible AI requests use your ChatGPT plan."
+            } else {
+                "Signed in. ChatGPT plan usage is disabled; enable it by signing in again."
+            }
+            .to_owned();
+        })?;
+        Ok(())
+    })();
+
+    if let Err(ref msg) = commit_res {
+        let _ = with_runtime(profile_dir, |rt| {
+            rt.last_phase = "failed".to_owned();
+            rt.last_message = msg.clone();
+        });
+    }
+    commit_res
+}
+
+pub(crate) fn flush_staged_login_best_effort(host: &mut dyn SpokeHost, profile_dir: &Path) {
+    let _ = flush_staged_login_inner(host, profile_dir);
 }
 
 pub(crate) fn chatgpt_callback(
@@ -1180,7 +1557,10 @@ pub(crate) fn chatgpt_callback(
     let raw_url = input.as_str().ok_or_else(|| {
         "Paste the complete callback URL from this sign-in's browser address bar.".to_owned()
     })?;
-    consume_chatgpt_callback(profile_dir, raw_url)?;
+    if let Some(accepted) = accept_chatgpt_callback_url(profile_dir, raw_url)? {
+        complete_chatgpt_callback_exchange(profile_dir, accepted)?;
+    }
+    flush_staged_login_inner(host, profile_dir)?;
     chatgpt_status(host, profile_dir)
 }
 
@@ -1188,9 +1568,11 @@ pub(crate) fn chatgpt_cancel(host: &dyn SpokeHost, profile_dir: &Path) -> Result
     with_runtime(profile_dir, |rt| {
         if let Some(pending) = rt.pending_login.take() {
             pending.cancel_flag.store(true, Ordering::Release);
+            pending.listener_stop.store(true, Ordering::Release);
             rt.last_phase = "cancelled".to_owned();
             rt.last_message = "ChatGPT sign-in cancelled.".to_owned();
         }
+        rt.staged_login = None;
     })?;
     chatgpt_status(host, profile_dir)
 }
@@ -1200,7 +1582,7 @@ pub(crate) fn chatgpt_sign_out(
     profile_dir: &Path,
     input: &Value,
 ) -> Result<Value, String> {
-    let mut data = read_chatgpt_store(host)?;
+    let data = read_chatgpt_store(host)?;
     let target_id = input
         .as_str()
         .filter(|s| !s.is_empty())
@@ -1212,28 +1594,78 @@ pub(crate) fn chatgpt_sign_out(
         return chatgpt_status(host, profile_dir);
     };
 
-    let mut had_refresh = false;
-    if let Some(regs) = data["registrations"].as_array_mut() {
-        if let Some(reg) = regs.iter_mut().find(|r| r["id"].as_str() == Some(&id)) {
-            had_refresh = !reg["refreshToken"].as_str().unwrap_or("").is_empty();
-            if let Some(obj) = reg.as_object_mut() {
-                obj.remove("accessToken");
-                obj.remove("refreshToken");
-                obj.remove("idToken");
-                obj.remove("expiresAt");
-                obj.insert("scopes".into(), json!([]));
-                obj.insert("connected".into(), json!(false));
-                obj.insert("backgroundConsent".into(), json!(false));
+    let matched = data["registrations"]
+        .as_array()
+        .and_then(|regs| regs.iter().find(|r| r["id"].as_str() == Some(&id)));
+    let Some(reg_snapshot) = matched else {
+        return chatgpt_status(host, profile_dir);
+    };
+    let client_id = reg_snapshot["clientId"].as_str().unwrap_or("").to_owned();
+    let stored_refresh =
+        chatgpt::SecretString::new(reg_snapshot["refreshToken"].as_str().unwrap_or("").to_owned());
+
+    with_runtime(profile_dir, |rt| {
+        rt.signing_out.insert(id.clone());
+        rt.ended.insert(id.clone());
+        rt.bump_version(&id);
+        rt.request_epoch += 1;
+        if let Some(pending) = rt.pending_login.take() {
+            pending.cancel_flag.store(true, Ordering::Release);
+            pending.listener_stop.store(true, Ordering::Release);
+        }
+        rt.staged_login = None;
+        rt.model_catalogs.remove(&id);
+    })?;
+
+    let sign_out_work = (|| -> Result<bool, String> {
+        let mut latest_refresh = stored_refresh.clone();
+        let mut uncertain_refresh = false;
+        if let Some(outcome) = chatgpt::wait_inflight_refresh(profile_dir, &id) {
+            match outcome {
+                chatgpt::RefreshOutcome::Ok(login) => {
+                    latest_refresh = login.refresh_token;
+                }
+                chatgpt::RefreshOutcome::Terminal(_)
+                | chatgpt::RefreshOutcome::Transient(_) => {
+                    uncertain_refresh = true;
+                }
             }
         }
-    }
-    write_chatgpt_store(host, &data)?;
 
-    let revocation_confirmed = !had_refresh;
+        let mut next_data = read_chatgpt_store(host)?;
+        if let Some(regs) = next_data["registrations"].as_array_mut() {
+            if let Some(reg) = regs.iter_mut().find(|r| r["id"].as_str() == Some(&id)) {
+                if let Some(obj) = reg.as_object_mut() {
+                    obj.remove("accessToken");
+                    obj.remove("refreshToken");
+                    obj.remove("idToken");
+                    obj.remove("expiresAt");
+                    obj.remove("earliestRefreshAt");
+                    obj.insert("scopes".into(), json!([]));
+                    obj.insert("connected".into(), json!(false));
+                    obj.insert("backgroundConsent".into(), json!(false));
+                }
+            }
+        }
+        write_chatgpt_store(host, &next_data)?;
+
+        let revoked = if latest_refresh.is_empty() {
+            !uncertain_refresh
+        } else if uncertain_refresh {
+            let _ = chatgpt::revoke_refresh_token(profile_dir, &client_id, latest_refresh.as_str());
+            false
+        } else {
+            chatgpt::revoke_refresh_token(profile_dir, &client_id, latest_refresh.as_str())
+        };
+        Ok(revoked)
+    })();
+
+    let _ = with_runtime(profile_dir, |rt| {
+        rt.signing_out.remove(&id);
+    });
+    let revocation_confirmed = sign_out_work?;
+
     with_runtime(profile_dir, |rt| {
-        rt.ended.insert(id);
-        rt.request_epoch += 1;
-        rt.pending_login = None;
         rt.last_phase = "signed_out".to_owned();
         rt.last_message = if revocation_confirmed {
             "Signed out of ChatGPT."
@@ -1259,12 +1691,13 @@ pub(crate) fn chatgpt_select(
         .ok_or_else(|| "Sign in to that ChatGPT account before selecting it.".to_owned())?;
     change_account_consent_guard(host, profile_dir, Some(id))?;
     let mut data = read_chatgpt_store(host)?;
-    let is_ended = with_runtime(profile_dir, |rt| rt.ended.contains(id))?;
+    let blocked_in_rt =
+        with_runtime(profile_dir, |rt| rt.ended.contains(id) || rt.signing_out.contains(id))?;
     let valid = data["registrations"].as_array().is_some_and(|regs| {
         regs.iter()
             .any(|r| r["id"].as_str() == Some(id) && r["connected"] == true)
     });
-    if !valid || is_ended {
+    if !valid || blocked_in_rt {
         return Err("Sign in to that ChatGPT account before selecting it.".to_owned());
     }
     if data["activeId"].as_str() != Some(id) {
@@ -1272,7 +1705,11 @@ pub(crate) fn chatgpt_select(
         write_chatgpt_store(host, &data)?;
         with_runtime(profile_dir, |rt| {
             rt.request_epoch += 1;
-            rt.pending_login = None;
+            if let Some(pending) = rt.pending_login.take() {
+                pending.cancel_flag.store(true, Ordering::Release);
+                pending.listener_stop.store(true, Ordering::Release);
+            }
+            rt.staged_login = None;
         })?;
     }
     chatgpt_status(host, profile_dir)
@@ -1285,7 +1722,9 @@ pub(crate) fn chatgpt_preferences(
 ) -> Result<Value, String> {
     let mut data = read_chatgpt_store(host)?;
     let active_id = data["activeId"].as_str().unwrap_or("").to_owned();
-    let is_ended = with_runtime(profile_dir, |rt| rt.ended.contains(&active_id))?;
+    let is_ended = with_runtime(profile_dir, |rt| {
+        rt.ended.contains(&active_id) || rt.signing_out.contains(&active_id)
+    })?;
     let bg_consent = input["backgroundConsent"].as_bool();
     let welcome_seen = input["welcomeSeen"].as_bool() == Some(true);
 
@@ -1293,7 +1732,7 @@ pub(crate) fn chatgpt_preferences(
     if let Some(regs) = data["registrations"].as_array_mut() {
         if let Some(reg) = regs
             .iter_mut()
-            .find(|r| r["id"].as_str() == Some(&active_id))
+            .find(|r| !active_id.is_empty() && r["id"].as_str() == Some(&active_id))
         {
             if reg["connected"] == true && !is_ended {
                 found = true;
@@ -1330,7 +1769,7 @@ pub(crate) fn chatgpt_resume_usage(
     chatgpt_status(host, profile_dir)
 }
 
-pub(crate) fn ai_test(host: &dyn SpokeHost, profile_dir: &Path, input: &Value) -> Value {
+pub(crate) fn ai_test(host: &mut dyn SpokeHost, profile_dir: &Path, input: &Value) -> Value {
     match ai_test_inner(host, profile_dir, input) {
         Ok(preview) => json!({ "ok": true, "preview": preview }),
         Err(message) => json!({ "ok": false, "message": message }),
@@ -1338,7 +1777,7 @@ pub(crate) fn ai_test(host: &dyn SpokeHost, profile_dir: &Path, input: &Value) -
 }
 
 fn ai_test_inner(
-    host: &dyn SpokeHost,
+    host: &mut dyn SpokeHost,
     profile_dir: &Path,
     input: &Value,
 ) -> Result<String, String> {
@@ -1385,9 +1824,7 @@ fn ai_test_inner(
                     .to_owned(),
             );
         }
-        return Err("ChatGPT could not be reached in offline setup mode.".to_owned());
-    }
-    if api_key.is_empty() {
+    } else if api_key.is_empty() {
         return Err("Add an API key in Morrow Mail → AI Setup.".to_owned());
     }
 
@@ -1415,17 +1852,31 @@ fn ai_test_inner(
     )
     .map_err(|e| e.message)?;
 
-    let url = config::completions_url(&merged_cfg["baseUrl"]).map_err(|e| e.message)?;
-    let body = json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": "Reply with one short sentence and nothing else." },
-            { "role": "user", "content": "Say hello in five words or fewer." }
-        ],
-        "temperature": 0,
-        "stream": false
-    });
-    let text = execute_api_completion(host, profile_dir, &permit, &url, api_key, &body, true)?;
+    let text = if auth_mode == "chatgpt" {
+        chatgpt::execute_responses(
+            host,
+            profile_dir,
+            &permit,
+            false,
+            chatgpt_model,
+            &[
+                ("developer", "Reply with one short sentence and nothing else."),
+                ("user", "Say hello in five words or fewer."),
+            ],
+        )?
+    } else {
+        let url = config::completions_url(&merged_cfg["baseUrl"]).map_err(|e| e.message)?;
+        let body = json!({
+            "model": model,
+            "messages": [
+                { "role": "system", "content": "Reply with one short sentence and nothing else." },
+                { "role": "user", "content": "Say hello in five words or fewer." }
+            ],
+            "temperature": 0,
+            "stream": false
+        });
+        execute_api_completion(host, profile_dir, &permit, &url, api_key, &body, true)?
+    };
     let preview: String = text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1440,18 +1891,19 @@ fn ai_test_inner(
     })
 }
 
-pub(crate) fn ai_list_models(host: &dyn SpokeHost, profile_dir: &Path, input: &Value) -> Value {
+pub(crate) fn ai_list_models(host: &mut dyn SpokeHost, profile_dir: &Path, input: &Value) -> Value {
     match ai_list_models_inner(host, profile_dir, input) {
-        Ok(models) => json!({ "ok": true, "models": models }),
+        Ok((models, Some(choices))) => json!({ "ok": true, "models": models, "choices": choices }),
+        Ok((models, None)) => json!({ "ok": true, "models": models }),
         Err(message) => json!({ "ok": false, "message": message }),
     }
 }
 
 fn ai_list_models_inner(
-    host: &dyn SpokeHost,
+    host: &mut dyn SpokeHost,
     profile_dir: &Path,
     input: &Value,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, Option<Vec<Value>>), String> {
     let saved_cfg = load_config_record(host, profile_dir)?;
     let saved = saved_cfg.host_record();
     let draft = if input.is_object() {
@@ -1459,15 +1911,13 @@ fn ai_list_models_inner(
     } else {
         &Value::Null
     };
-    let auth_mode = draft["authMode"]
-        .as_str()
-        .unwrap_or_else(|| saved["authMode"].as_str().unwrap_or("api_key"));
+    let auth_mode = match draft["authMode"].as_str() {
+        Some(m @ ("api_key" | "chatgpt")) => m,
+        _ => saved["authMode"].as_str().unwrap_or("api_key"),
+    };
     if auth_mode == "chatgpt" {
-        let acct = chatgpt_status(host, profile_dir)?;
-        if acct["connected"] != true {
-            return Err("Continue with ChatGPT in AI settings to connect your account.".to_owned());
-        }
-        return Err("ChatGPT model catalog could not be reached offline.".to_owned());
+        let (models, choices) = chatgpt::list_models(host, profile_dir)?;
+        return Ok((models, Some(choices)));
     }
     let draft_base_url = draft["baseUrl"]
         .as_str()
@@ -1536,22 +1986,17 @@ fn ai_list_models_inner(
             }
         }
     }
-    Ok(ids)
+    Ok((ids, None))
 }
 
 pub(crate) fn reply_suggestions(
-    host: &dyn SpokeHost,
+    host: &mut dyn SpokeHost,
     profile_dir: &Path,
     params: &Value,
 ) -> Result<Value, Error> {
     let cfg = load_config_record(host, profile_dir).map_err(Error::new)?;
     cfg.require_configured()?;
     let cfg_record = cfg.host_record();
-    if cfg_record["authMode"] == "chatgpt" {
-        return Err(Error::new(
-            "ChatGPT adapter cannot reach external Responses API in offline spoke mode.",
-        ));
-    }
 
     let automatic =
         params["source"].as_str() == Some("compose-open") || params["background"] == true;
@@ -1571,9 +2016,6 @@ pub(crate) fn reply_suggestions(
         || consent_snapshot(host, profile_dir),
     )?;
 
-    let url = config::completions_url(&cfg_record["baseUrl"])?;
-    let api_key = cfg_record["apiKey"].as_str().unwrap_or("");
-    let model = cfg_record["model"].as_str().unwrap_or("");
     let email = if params["email"].is_object() {
         &params["email"]
     } else {
@@ -1590,23 +2032,42 @@ pub(crate) fn reply_suggestions(
     })
     .to_string();
 
-    let body = json!({
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": "Suggest three short reply prompts for this email. Reply with JSON only: {\"suggestions\":[string,string,string]}."
-            },
-            {
-                "role": "user",
-                "content": user_content
-            }
-        ],
-        "temperature": 0.4,
-        "stream": false
-    });
-    let text = execute_api_completion(host, profile_dir, &permit, &url, api_key, &body, false)
-        .map_err(Error::new)?;
+    const SYSTEM_PROMPT: &str =
+        "Suggest three short reply prompts for this email. Reply with JSON only: {\"suggestions\":[string,string,string]}.";
+
+    let text = if cfg_record["authMode"] == "chatgpt" {
+        let model = cfg_record["chatgptModel"].as_str().unwrap_or("");
+        chatgpt::execute_responses(
+            host,
+            profile_dir,
+            &permit,
+            automatic,
+            model,
+            &[("system", SYSTEM_PROMPT), ("user", &user_content)],
+        )
+        .map_err(Error::new)?
+    } else {
+        let url = config::completions_url(&cfg_record["baseUrl"])?;
+        let api_key = cfg_record["apiKey"].as_str().unwrap_or("");
+        let model = cfg_record["model"].as_str().unwrap_or("");
+        let body = json!({
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": SYSTEM_PROMPT
+                },
+                {
+                    "role": "user",
+                    "content": user_content
+                }
+            ],
+            "temperature": 0.4,
+            "stream": false
+        });
+        execute_api_completion(host, profile_dir, &permit, &url, api_key, &body, false)
+            .map_err(Error::new)?
+    };
     let extracted = extract_json_value(&text).map_err(Error::new)?;
     let list: Vec<Value> = extracted["suggestions"]
         .as_array()
@@ -1775,6 +2236,33 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_endpoints(
+    profile_dir: &Path,
+    endpoints: Option<chatgpt::TestEndpoints>,
+) {
+    let _ = with_runtime(profile_dir, |rt| {
+        rt.test_endpoints = endpoints;
+        rt.discovery = None;
+        rt.jwks = None;
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn advance_test_clock(profile_dir: &Path, delta_ms: i64) {
+    let _ = with_runtime(profile_dir, |rt| {
+        rt.clock_offset_ms = rt.clock_offset_ms.saturating_add(delta_ms);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_discovery_cache(profile_dir: &Path) {
+    let _ = with_runtime(profile_dir, |rt| {
+        rt.discovery = None;
+        rt.jwks = None;
+    });
 }
 
 #[cfg(test)]

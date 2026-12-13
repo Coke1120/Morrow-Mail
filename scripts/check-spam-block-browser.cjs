@@ -275,6 +275,88 @@ const MIME = {
     assert.equal(await page.evaluate(() => window.__ipcCalls.some(c => c.channel === "mail:delete")), false);
     await page.locator("#spam-block-cancel").click();
 
+    // 3b. Gmail moveError with Also block checked must surface moveError and never claim missing Junk folder
+    await page.evaluate(() => {
+      state.accountId = "gm";
+      state.folderId = "Label_Deals";
+      state.email = { ...window.__fixtureEmails[0], id: "msg-gm-err", fromAddress: "err@coldleads.example" };
+      const origCall = call;
+      window.__failNextGmailMove = true;
+      call = async (channel, payload) => {
+        if (window.__failNextGmailMove && channel === "mail:modifyMessageLabels") {
+          window.__failNextGmailMove = false;
+          throw new Error("Transient Gmail move failure");
+        }
+        return origCall(channel, payload);
+      };
+      renderReader(false);
+    });
+    await clickReaderAction("mark-spam");
+    await page.locator("#spam-block-dialog[open]").waitFor();
+    await page.locator("#spam-block-also").check();
+    await page.locator("#spam-block-confirm").click();
+    await page.waitForFunction(() => /Transient Gmail move failure/.test(document.getElementById("spam-block-status").textContent || ""));
+    assert.equal(await page.locator("#spam-block-dialog").evaluate(d => d.open), true);
+    assert.equal(/no Spam or Junk folder/.test(await page.locator("#spam-block-status").textContent()), false);
+    await page.locator("#spam-block-cancel").click();
+    await page.evaluate(() => {
+      window.__ruleStore.gm = window.__ruleStore.gm.filter(r => r.blockedSender !== "err@coldleads.example");
+    });
+
+    // 3c. Normal motion: busy Escape does not bypass lock, and stale async resolve does not close reopened session
+    const motionPage = await browser.newPage({ viewport: { width: 1360, height: 900 }, reducedMotion: "no-preference" });
+    motionPage.on("pageerror", err => errors.push(err.message));
+    motionPage.on("console", msg => { if (msg.type() === "error") errors.push(msg.text()); });
+    await motionPage.route("**/*", route => {
+      const url = new URL(route.request().url());
+      if (url.hostname === "127.0.0.1" && url.port === String(server.address().port)) return route.continue();
+      externalRequests.push(route.request().url());
+      return route.abort();
+    });
+    await motionPage.addInitScript(() => {
+      window.morrow = { on() { return () => {}; }, invoke: async () => ({ success: true, data: null }) };
+    });
+    await motionPage.goto(baseUrl);
+    await motionPage.waitForFunction(() => typeof wire === "function" && typeof window.morrowSpamBlock === "object");
+    await motionPage.evaluate(() => {
+      wire();
+      state.accounts = [{
+        id: "gm", email: "user@gmail.example", platform: "imap", imapSmtpProfile: "gmail", authKind: "oauth2", mailTransport: "gmail_api",
+        folders: { primary: [
+          { id: "INBOX", name: "Inbox", wellKnownName: "inbox", providerId: "INBOX" },
+          { id: "SPAM", name: "Spam", wellKnownName: "junkemail", providerId: "SPAM" },
+        ], more: [] },
+      }];
+      state.accountId = "gm";
+      state.folderId = "INBOX";
+      loadList = async () => {};
+      renderReader = () => {};
+      window.__resolveSlowMove = null;
+      call = (channel, payload) => {
+        if (channel === "mail:modifyMessageLabels") {
+          return new Promise(resolve => { window.__resolveSlowMove = () => resolve({ id: payload.emailId, labelIds: ["SPAM"] }); });
+        }
+        return Promise.resolve({});
+      };
+      window.morrowSpamBlock.openMarkAsSpamDialog({ id: "slow-1", accountId: "gm", folderId: "INBOX", fromAddress: "slow1@cold.example" });
+    });
+    await motionPage.locator("#spam-block-dialog[open]").waitFor();
+    await motionPage.locator("#spam-block-confirm").click();
+    await motionPage.waitForFunction(() => document.getElementById("spam-block-confirm").disabled === true);
+    await motionPage.keyboard.press("Escape");
+    await motionPage.waitForTimeout(260);
+    assert.equal(await motionPage.locator("#spam-block-dialog").evaluate(d => d.open), true, "busy Escape must not close dialog even with motion enabled");
+    await motionPage.evaluate(() => {
+      document.getElementById("spam-block-dialog").close();
+      window.morrowSpamBlock.openMarkAsSpamDialog({ id: "slow-2", accountId: "gm", folderId: "INBOX", fromAddress: "slow2@cold.example" });
+    });
+    await motionPage.locator("#spam-block-dialog[open]").waitFor();
+    await motionPage.evaluate(() => { window.__resolveSlowMove(); });
+    await motionPage.waitForTimeout(80);
+    assert.equal(await motionPage.locator("#spam-block-dialog").evaluate(d => d.open), true, "stale s1 completion must not close s2");
+    assert.match(await motionPage.locator("#spam-block-also-label").textContent(), /slow2@cold\.example/);
+    await motionPage.close();
+
     // 4. Settings -> Accounts -> Blocked Senders (non-blocking grant, search, manual add, self_block, Unblock, Automation isolation)
     await page.evaluate(() => { openSettings(); revealSettingsFold("mailbox"); });
     await page.locator("#blocked-senders-open").click();

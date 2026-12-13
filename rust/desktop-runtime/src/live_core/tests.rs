@@ -356,7 +356,7 @@ fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
 
     let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
     {
-        let host = CoreSpokeHost::new(&core, Window::Main);
+        let host = CoreSpokeHost::new(&core, WindowKey::Main);
         let rows = host.list_accounts().unwrap();
         let arr = rows.as_array().unwrap();
         assert_eq!(arr.len(), 2);
@@ -372,7 +372,7 @@ fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
     // Active WAL sidecar triggers fail-closed coded error.
     std::fs::write(dir.path().join("mail.sqlite-wal"), b"wal").unwrap();
     {
-        let host = CoreSpokeHost::new(&core, Window::Main);
+        let host = CoreSpokeHost::new(&core, WindowKey::Main);
         let err = host.list_accounts().unwrap_err();
         assert!(err.starts_with("mail_sidecar:"), "unexpected error: {err}");
     }
@@ -417,7 +417,7 @@ fn spoke_host_lists_accounts_for_both_schemas_and_respects_sidecar_checks() {
     drop(full_db);
 
     let full_core = LiveCore::new(full_dir.path().to_owned(), TestEffects::default()).unwrap();
-    let host = CoreSpokeHost::new(&full_core, Window::Main);
+    let host = CoreSpokeHost::new(&full_core, WindowKey::Main);
     let rows = host.list_accounts().unwrap();
     let arr = rows.as_array().unwrap();
     assert_eq!(arr.len(), 2);
@@ -462,7 +462,7 @@ fn spoke_host_open_external_url_records_in_sandbox_and_launches_immediately_in_n
 
     let sandbox_core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
     {
-        let mut host = CoreSpokeHost::new(&sandbox_core, Window::Main);
+        let mut host = CoreSpokeHost::new(&sandbox_core, WindowKey::Main);
         let reply = dispatch_spoke_with(
             &mut host,
             &dispatches,
@@ -493,7 +493,7 @@ fn spoke_host_open_external_url_records_in_sandbox_and_launches_immediately_in_n
     };
     let native_core = LiveCore::new(dir.path().to_owned(), native_effects).unwrap();
     {
-        let mut host = CoreSpokeHost::new(&native_core, Window::AiSetup);
+        let mut host = CoreSpokeHost::new(&native_core, WindowKey::AiSetup);
         // Verify host.open_external_url launches immediately BEFORE dispatch returns.
         assert!(host
             .open_external_url("https://auth.openai.com/oauth/authorize")
@@ -534,7 +534,7 @@ fn spoke_host_probe_https_get_validates_scheme_and_classifies_failures() {
     let dir = temp_profile();
     seed_synthetic_db(dir.path());
     let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
-    let mut host = CoreSpokeHost::new(&core, Window::Main);
+    let mut host = CoreSpokeHost::new(&core, WindowKey::Main);
 
     for invalid in [
         "http://127.0.0.1:4321/api/bot/v1/call",
@@ -633,7 +633,7 @@ fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
     ] {
         let reply = spoke_or(
             &core,
-            Window::Main,
+            WindowKey::Main,
             channel,
             &Value::Null,
             |_| json!({ "value": { "fallback": channel } }),
@@ -641,7 +641,7 @@ fn spoke_first_fallback_channels_route_to_baseline_when_spokes_return_none() {
         assert_eq!(reply["value"]["fallback"], channel);
     }
 
-    let mut host = CoreSpokeHost::new(&core, Window::Main);
+    let mut host = CoreSpokeHost::new(&core, WindowKey::Main);
     fn override_handler(
         _host: &mut dyn morrow_ipc_dispatcher::spoke::SpokeHost,
         channel: &str,
@@ -7154,11 +7154,12 @@ fn local_first_slow_remote_mark_read_returns_before_remote_and_settles_in_backgr
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    let store_delay = Duration::from_millis(800);
+    let is_ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+    let store_delay = Duration::from_millis(if is_ci { 2000 } else { 800 });
     let (server, seen_started) = spawn_mock_imap_action_server(store_delay, false);
     let _env_guard = acquire_action_loopback_guard(server.port);
 
-    // 1. Baseline synchronous behavior (live_sqlite == false) blocks on the 800ms remote IMAP call.
+    // 1. Baseline synchronous behavior (live_sqlite == false) blocks on the configured remote IMAP delay.
     let dir_sync = temp_profile();
     let mut effects_sync = TestEffects::default();
     seed_live_action_imap_db(dir_sync.path(), &mut effects_sync, "im-slow");
@@ -7173,9 +7174,11 @@ fn local_first_slow_remote_mark_read_returns_before_remote_and_settles_in_backgr
     );
     let sync_elapsed = t_sync.elapsed();
     assert_eq!(sync_reply["value"]["success"], true, "{sync_reply}");
+    let min_sync_elapsed = store_delay.saturating_sub(Duration::from_millis(50));
     assert!(
-        sync_elapsed >= Duration::from_millis(750),
-        "expected synchronous baseline >= 750ms, got {:?}",
+        sync_elapsed >= min_sync_elapsed,
+        "expected synchronous baseline >= {:?}, got {:?}",
+        min_sync_elapsed,
         sync_elapsed
     );
     assert!(
@@ -7294,7 +7297,7 @@ fn local_first_slow_remote_mark_read_returns_before_remote_and_settles_in_backgr
     server.release_responses();
 
     // Wait for background worker ("morrow-mail-actions") to push both actions and emit events.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(if is_ci { 15 } else { 10 });
     let mut saw_actions_settled = false;
     let mut saw_accounts_updated = false;
     let mut saw_emails_updated = false;
@@ -11332,4 +11335,275 @@ fn r4_w1_bug4_remove_account_invalidates_completed_cache_and_delete_releases_upl
         morrow_attachment_store::store::upload_cache_stats(Some(nodb_dir.path())).1,
         0
     );
+}
+
+#[test]
+fn r5_a1_timeline_progress_pushes_to_origin_window_in_causal_order_without_polling() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&server_stop);
+
+    let server_handle = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 64 * 1024];
+                    let mut req = Vec::new();
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&req[..pos]);
+                            let cl: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())?
+                                })
+                                .unwrap_or(0);
+                            if req.len() >= pos + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&req);
+                    let body_str = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let parsed: Value = serde_json::from_str(body_str).unwrap_or_default();
+                    let rows: Vec<Value> = serde_json::from_str(
+                        parsed["messages"][1]["content"].as_str().unwrap_or("[]"),
+                    )
+                    .unwrap_or_default();
+                    let events: Vec<Value> = rows
+                        .iter()
+                        .map(|r| {
+                            json!({
+                                "source_token": r["source_token"],
+                                "summary": format!("Summary for {}", r["subject"].as_str().unwrap_or("")),
+                                "open_actions": [],
+                                "unclear": []
+                            })
+                        })
+                        .collect();
+                    let content_json = json!({ "events": events }).to_string();
+                    let resp_json = json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": { "content": content_json }
+                        }],
+                        "usage": { "prompt_tokens": 20, "completion_tokens": 30 }
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_json.len(),
+                        resp_json
+                    );
+                    let _ = stream.write_all(http.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    std::fs::write(
+        dir.path().join("ai.json"),
+        serde_json::to_vec(&json!({
+            "authMode": "api_key",
+            "baseUrl": format!("http://{addr}/v1"),
+            "model": "synthetic-timeline-push",
+            "apiKey": "sk-synthetic-push"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let body_a = format!("Milestone part A. {}", "alpha ".repeat(1400));
+        let body_b = format!("Milestone part B. {}", "beta ".repeat(1400));
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, created_at INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid', 1000);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 body_complete INTEGER NOT NULL DEFAULT 1, date_source TEXT,
+                 body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT, gmail_id TEXT
+             );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('m-1', 'acct-1', 'INBOX', 1, 1, 'thr-1', NULL, NULL, 'First Chunk', '', 'Alice <alice@example.invalid>', '[\"owner@example.invalid\"]', '[]', '[]', '2026-07-10T09:00:00Z', 1000, 0, 0, 0, 0, NULL, ?1, '[]', 1, 'header', NULL, 0, 'Alice', 'alice@example.invalid', NULL)",
+            rusqlite::params![body_a],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('m-2', 'acct-1', 'INBOX', 2, 1, 'thr-1', NULL, NULL, 'Second Chunk', '', 'Bob <bob@example.invalid>', '[\"owner@example.invalid\"]', '[]', '[]', '2026-07-11T09:00:00Z', 2000, 0, 0, 0, 0, NULL, ?1, '[]', 1, 'header', NULL, 0, 'Bob', 'bob@example.invalid', NULL)",
+            rusqlite::params![body_b],
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    core.with_state(|state| {
+        state.reader_seed = Some(json!({ "accountId": "acct-1", "messageId": "m-1" }));
+    });
+
+    let origin_key = WindowKey::Reader(1);
+    let other_reader_key = WindowKey::Reader(2);
+    let main_key = WindowKey::Main;
+
+    for key in [origin_key, other_reader_key, main_key] {
+        core.with_session(|s| s.open_window(key));
+        let sub = core.reply_for_key(
+            key,
+            &json!({ "operation": "subscribe", "channel": "timeline:progress" }),
+        );
+        assert!(sub["value"]["subscriptionId"].is_u64(), "{sub}");
+    }
+
+    let wake_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let wake_bg = Arc::clone(&wake_signal);
+    core.set_event_wake(move || {
+        let (lock, cvar) = &*wake_bg;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        cvar.notify_all();
+    });
+
+    let prep = core.reply_for_key(
+        origin_key,
+        &json!({
+            "channel": "timeline:prepare",
+            "payload": {
+                "selection": {
+                    "messages": [{ "accountId": "acct-1", "messageId": "m-1" }],
+                    "expandThreads": true
+                },
+                "options": {
+                    "title": "Push Test",
+                    "language": "en",
+                    "displayTimezone": "UTC"
+                }
+            }
+        }),
+    );
+    assert_eq!(prep["value"]["success"], true, "{prep}");
+    let token = prep["value"]["data"]["manifestToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let digest = prep["value"]["data"]["optionsDigest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let gen = core.reply_for_key(
+        origin_key,
+        &json!({
+            "channel": "timeline:generate",
+            "payload": {
+                "manifestToken": token,
+                "optionsDigest": digest,
+                "acceptPartial": true
+            }
+        }),
+    );
+    assert_eq!(gen["value"]["success"], true, "{gen}");
+    let job_id = gen["value"]["data"]["jobId"].as_str().unwrap().to_owned();
+
+    let mut received: Vec<Value> = Vec::new();
+    if let Some(arr) = gen.get("events").and_then(Value::as_array) {
+        for ev in arr {
+            if ev["channel"] == "timeline:progress" {
+                received.push(ev["payload"].clone());
+            }
+        }
+    }
+
+    // Drain only via event_wake + session.drain_window — NEVER call any timeline:* poll!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last_wake = 0u64;
+    while !received
+        .iter()
+        .any(|p| matches!(p["phase"].as_str(), Some("completed" | "failed" | "cancelled")))
+    {
+        for (key, batch) in core.drain_all_events() {
+            assert_eq!(
+                key, origin_key,
+                "timeline:progress leaked to another window {key:?}: {batch:?}"
+            );
+            for ev in batch {
+                if ev["channel"] == "timeline:progress" {
+                    received.push(ev["payload"].clone());
+                }
+            }
+        }
+        if received
+            .iter()
+            .any(|p| matches!(p["phase"].as_str(), Some("completed" | "failed" | "cancelled")))
+        {
+            break;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let (lock, cvar) = &*wake_signal;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == last_wake {
+            let (g, _) = cvar
+                .wait_timeout(guard, remaining.min(Duration::from_millis(200)))
+                .unwrap_or_else(|e| e.into_inner());
+            last_wake = *g;
+        } else {
+            last_wake = *guard;
+        }
+    }
+
+    server_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = server_handle.join();
+
+    assert!(
+        received.len() >= 3,
+        "expected initial + mid + completed events without polling, got {received:?}"
+    );
+    assert_eq!(received[0]["jobId"], job_id);
+    assert_eq!(received[0]["phase"], "extracting");
+    assert_eq!(received[0]["completed"], 0);
+    assert!(
+        received
+            .iter()
+            .any(|ev| ev["phase"] == "extracting" && ev["completed"] == 1 && ev["total"] == 2),
+        "expected intermediate chunk progress event: {received:?}"
+    );
+    let last = received.last().unwrap();
+    assert_eq!(last["jobId"], job_id);
+    assert_eq!(last["phase"], "completed");
+    assert!(last["timelineId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(core.with_session(|s| s.drain_window(other_reader_key)).is_empty());
+    assert!(core.with_session(|s| s.drain_window(main_key)).is_empty());
 }

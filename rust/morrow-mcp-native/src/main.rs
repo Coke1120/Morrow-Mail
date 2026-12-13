@@ -38,11 +38,30 @@ enum RequestKey {
 impl RequestKey {
     fn from_value(value: &Value) -> Option<Self> {
         if let Some(s) = value.as_str() {
-            Some(Self::Str(s.to_owned()))
+            (s.encode_utf16().count() <= 128).then(|| Self::Str(s.to_owned()))
         } else {
-            value.as_i64().map(Self::Int)
+            value
+                .as_f64()
+                .filter(|n| {
+                    n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0
+                })
+                .map(|n| Self::Int(n as i64))
         }
     }
+}
+
+fn cancel_active_request(active: &mut HashMap<RequestKey, ActiveTask>, params: &Value) -> bool {
+    let Some(key) = params.get("requestId").and_then(RequestKey::from_value) else {
+        return false;
+    };
+    let Some(entry) = active.get_mut(&key) else {
+        return false;
+    };
+    entry.cancelled = true;
+    if let Some(tx) = entry.cancel_tx.take() {
+        let _ = tx.send(());
+    }
+    true
 }
 
 enum StdinEvent {
@@ -266,14 +285,7 @@ async fn run_session(config: Config) -> i32 {
                                 phase = Phase::Ready;
                             }
                             if method == "notifications/cancelled" && params.is_object() {
-                                if let Some(key) = params.get("requestId").and_then(RequestKey::from_value) {
-                                    if let Some(entry) = active.get_mut(&key) {
-                                        entry.cancelled = true;
-                                        if let Some(tx) = entry.cancel_tx.take() {
-                                            let _ = tx.send(());
-                                        }
-                                    }
-                                }
+                                cancel_active_request(&mut active, params);
                             }
                             continue;
                         };
@@ -576,5 +588,40 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.installation_id, valid_id);
         assert_eq!(parsed.token_file, PathBuf::from(abs));
+    }
+
+    #[test]
+    fn request_key_normalizes_safe_integer_floats_and_cancels_in_flight_request() {
+        let int_req = parse_request(br#"{"jsonrpc":"2.0","method":"ping","id":1}"#).unwrap();
+        let float_req = parse_request(br#"{"jsonrpc":"2.0","method":"ping","id":1.0}"#).unwrap();
+        let neg_zero = parse_request(br#"{"jsonrpc":"2.0","method":"ping","id":-0}"#).unwrap();
+
+        let key_int = RequestKey::from_value(&int_req["id"]).unwrap();
+        let key_float = RequestKey::from_value(&float_req["id"]).unwrap();
+        assert!(key_int == key_float);
+        assert!(RequestKey::from_value(&json!(1.0)) == Some(key_int.clone()));
+        assert!(RequestKey::from_value(&serde_json::from_str::<Value>("1e0").unwrap()) == Some(key_int.clone()));
+        assert!(RequestKey::from_value(&neg_zero["id"]) == RequestKey::from_value(&json!(-0.0)));
+        assert!(RequestKey::from_value(&json!(9_007_199_254_740_991_i64)).is_some());
+        assert!(RequestKey::from_value(&json!(-9_007_199_254_740_991_i64)).is_some());
+        assert!(RequestKey::from_value(&json!(9_007_199_254_740_992_i64)).is_none());
+        assert!(RequestKey::from_value(&json!(1.5)).is_none());
+        assert!(RequestKey::from_value(&Value::String("a".repeat(129))).is_none());
+
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        let mut active = HashMap::new();
+        active.insert(
+            key_int.clone(),
+            ActiveTask {
+                cancelled: false,
+                cancel_tx: Some(cancel_tx),
+            },
+        );
+        let cancel_msg =
+            parse_request(br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1.0}}"#)
+                .unwrap();
+        assert!(cancel_active_request(&mut active, &cancel_msg["params"]));
+        assert!(active.get(&key_int).unwrap().cancelled);
+        assert!(cancel_rx.try_recv().is_ok());
     }
 }
