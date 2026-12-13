@@ -407,8 +407,6 @@ assert(
 );
 
 const revealed = await morrow.invoke("mail:revealSavedAttachment", {
-  accountId: "syn-live",
-  emailId: "msg-2",
   token: downloaded.data.savedLocation.token,
 });
 assert(

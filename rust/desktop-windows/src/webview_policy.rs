@@ -4,6 +4,7 @@ use std::{
 };
 
 pub const MAIN_RENDERER_ASSET_PATH: &str = "/renderer/index.html";
+#[cfg(test)]
 pub const RECEIPT_RENDERER_ASSET_PATH: &str = "/renderer/receipt-pdf-preview.html";
 
 /// Per-asset `Content-Security-Policy` header for `morrow://localhost` responses.
