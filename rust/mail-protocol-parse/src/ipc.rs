@@ -126,7 +126,7 @@ fn handle_unsubscribe_with_live(
     let confirmed = map
         .get("confirmed")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
+        .unwrap_or(false);
     let Some(profile_dir) = host.profile_dir().map(|p| p.to_path_buf()) else {
         return wrap_live_result(Err(error_envelope(
             "unsubscribe",
@@ -347,7 +347,7 @@ mod tests {
 
         let reply = handle_unsubscribe(
             &mut host,
-            &json!({ "accountId": "acc-1", "emailId": "msg-1" }),
+            &json!({ "accountId": "acc-1", "emailId": "msg-1", "confirmed": true }),
             true,
         );
         assert_eq!(reply["value"]["success"], true);
@@ -394,7 +394,7 @@ mod tests {
 
         let forged_reply = handle_unsubscribe(
             &mut host,
-            &json!({ "accountId": "acc-1", "emailId": "msg-forged" }),
+            &json!({ "accountId": "acc-1", "emailId": "msg-forged", "confirmed": true }),
             true,
         );
         assert_eq!(forged_reply["value"]["data"]["status"], "draft");
@@ -428,7 +428,7 @@ mod tests {
 
         let redir_reply = handle_unsubscribe(
             &mut host,
-            &json!({ "accountId": "acc-1", "emailId": "msg-302" }),
+            &json!({ "accountId": "acc-1", "emailId": "msg-302", "confirmed": true }),
             true,
         );
         assert_eq!(redir_reply["value"]["data"]["status"], "rejected");
@@ -501,7 +501,7 @@ mod tests {
         let opened = dispatch(
             &mut host,
             "mail:unsubscribe",
-            &json!({ "accountId": "acc-1", "emailId": "msg-web" }),
+            &json!({ "accountId": "acc-1", "emailId": "msg-web", "confirmed": true }),
         )
         .unwrap();
         assert_eq!(opened["value"]["success"], true);
@@ -513,7 +513,7 @@ mod tests {
         let uncertain = dispatch(
             &mut host,
             "mail:unsubscribe",
-            &json!({ "accountId": "acc-1", "emailId": "msg-web" }),
+            &json!({ "accountId": "acc-1", "emailId": "msg-web", "confirmed": true }),
         )
         .unwrap();
         assert_eq!(uncertain["value"]["success"], true);
@@ -548,7 +548,7 @@ mod tests {
         let http_reply = dispatch(
             &mut host,
             "mail:unsubscribe",
-            &json!({ "accountId": "acc-1", "emailId": "msg-http" }),
+            &json!({ "accountId": "acc-1", "emailId": "msg-http", "confirmed": true }),
         )
         .unwrap();
         assert_eq!(http_reply["value"]["data"]["status"], "unavailable");
@@ -575,7 +575,7 @@ mod tests {
         let priv_reply = dispatch(
             &mut host,
             "mail:unsubscribe",
-            &json!({ "accountId": "acc-1", "emailId": "msg-priv" }),
+            &json!({ "accountId": "acc-1", "emailId": "msg-priv", "confirmed": true }),
         )
         .unwrap();
         assert_eq!(priv_reply["value"]["data"]["status"], "error");
@@ -613,7 +613,7 @@ mod tests {
             let sym_reply = dispatch(
                 &mut host,
                 "mail:unsubscribe",
-                &json!({ "accountId": "acc-1", "emailId": "msg-raw-link" }),
+                &json!({ "accountId": "acc-1", "emailId": "msg-raw-link", "confirmed": true }),
             )
             .unwrap();
             assert_eq!(sym_reply["value"]["data"]["status"], "unavailable");
@@ -668,7 +668,7 @@ mod tests {
         let draft = dispatch_with_live(
             &mut host,
             "mail:unsubscribe",
-            &json!({ "accountId": "acc-live", "emailId": "m-live" }),
+            &json!({ "accountId": "acc-live", "emailId": "m-live", "confirmed": true }),
             false,
             &mut |acc, id| {
                 Ok(SourceRecord {
@@ -693,5 +693,60 @@ mod tests {
         .unwrap();
         assert_eq!(draft["value"]["data"]["status"], "draft");
         assert_eq!(draft["value"]["data"]["draft"]["to"], "leave@example.com");
+    }
+
+    #[test]
+    fn missing_or_non_boolean_confirmed_fails_closed_as_cancelled() {
+        let mut host = TestHost::new("fail-closed-confirmed");
+        let meta = crate::list::parse_headers_with_loopback(
+            b"From: News <news@example.com>\r\nList-Unsubscribe: <https://8.8.8.8/exit>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\n",
+            false,
+        );
+        for bad_payload in [
+            json!({ "accountId": "acc-live", "emailId": "m-live" }),
+            json!({ "accountId": "acc-live", "emailId": "m-live", "confirmed": "true" }),
+            json!({ "accountId": "acc-live", "emailId": "m-live", "confirmed": 1 }),
+            json!({ "accountId": "acc-live", "emailId": "m-live", "confirmed": null }),
+        ] {
+            let mut fetched = false;
+            let reply = dispatch_with_live(
+                &mut host,
+                "mail:unsubscribe",
+                &bad_payload,
+                false,
+                &mut |acc, id| {
+                    Ok(SourceRecord {
+                        account_id: acc.to_owned(),
+                        email_id: id.to_owned(),
+                        account_email: "me@example.com".to_owned(),
+                        sender: "news@example.com".to_owned(),
+                        identity: "INBOX:10:1:".to_owned(),
+                        raw_message: None,
+                        raw_path: None,
+                        dkim_verify_endpoint: None,
+                        now_epoch_secs: None,
+                        metadata: Some(crate::unsubscribe::StoredMetadata {
+                            version: meta.version,
+                            urls: meta.urls.clone(),
+                            one_click: meta.one_click,
+                        }),
+                    })
+                },
+                &mut |_| {
+                    fetched = true;
+                    None
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                reply["value"]["data"]["status"], "cancelled",
+                "{bad_payload}"
+            );
+            assert!(
+                !fetched,
+                "fail-closed must not fetch raw MIME: {bad_payload}"
+            );
+            assert!(host.opened_urls.is_empty());
+        }
     }
 }

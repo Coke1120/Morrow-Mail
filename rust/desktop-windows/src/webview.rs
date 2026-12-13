@@ -8,6 +8,11 @@ use crate::{
         LiveProfile, NotificationSink, ProtocolRegistrar, VerifiedWindowsInstaller,
         Win32InstallRegistry, WindowKind, LOCAL_LINK_UNAVAILABLE,
     },
+    native_shell::{
+        apply_dialog_outcome, dialog_error_envelope, native_dialog_spec, normalize_clean_path,
+        parse_smoke_native_panel, plan_external_open_action, plan_reveal_saved_action,
+        NativeDialogKind, NativeDialogOutcome, SavedLocationLru, ShellActionKind,
+    },
     receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
     single_instance::{
@@ -16,7 +21,10 @@ use crate::{
     startup_upgrade::acknowledge_batches,
     templates::Desktop,
     translate::{reply_translate_boot, TranslateOrigin, TranslateWindows, OPEN_FAILED},
-    webview_policy::{read_asset_bytes, ChildWindowCounts, SecondInstanceAction, ShellLifecycle},
+    webview_policy::{
+        asset_content_security_policy, read_asset_bytes, ChildWindowCounts, SecondInstanceAction,
+        ShellLifecycle,
+    },
     webview_profile,
     windows_protocol::{register_message_link_protocol, Win32ProtocolRegistry},
 };
@@ -44,7 +52,7 @@ use serde_json::{json, Value};
 use std::{
     borrow::Cow,
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     env,
     io::{self, BufReader},
     path::{Path, PathBuf},
@@ -268,15 +276,13 @@ fn read_asset(root: &Path, request: Request<Vec<u8>>) -> Option<(&'static str, V
 }
 
 fn asset_response(root: &Path, request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    let csp = asset_content_security_policy(request.uri().path());
     let mut response = Response::builder();
     let body = if let Some((mime, bytes)) = read_asset(root, request) {
         response = response
             .header("Content-Type", mime)
             .header("X-Content-Type-Options", "nosniff")
-            .header(
-                "Content-Security-Policy",
-                "frame-src 'none'; img-src 'self' data: blob:; form-action 'none'",
-            );
+            .header("Content-Security-Policy", csp);
         bytes
     } else {
         response = response.status(404);
@@ -318,13 +324,37 @@ impl Source {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DialogSlot {
+    Main,
+    Reader,
+}
+
+fn dialog_slot(source: Source) -> Option<DialogSlot> {
+    match source {
+        Source::Main => Some(DialogSlot::Main),
+        Source::Reader(_) => Some(DialogSlot::Reader),
+        _ => None,
+    }
+}
+
 enum HostEvent {
     Bridge(Source, Option<u64>, String),
     BridgeAsyncReply {
         source: Source,
         id: Option<u64>,
         channel: String,
+        reveal_token: Option<String>,
         reply: Value,
+    },
+    NativeDialogCompleted {
+        token: u64,
+        source: Source,
+        id: Option<u64>,
+        channel: String,
+        request: Value,
+        spec: NativeDialogKind,
+        outcome: NativeDialogOutcome,
     },
     FlushEvents,
     ReaderTitle(u64, String),
@@ -1046,11 +1076,115 @@ fn child_window_counts(
     }
 }
 
+fn spawn_winrt_shell_action(action: ShellActionKind) {
+    std::thread::spawn(move || {
+        if let Err(err) = execute_winrt_shell_action(&action) {
+            eprintln!("Windows attachment shell action failed: {err}");
+        }
+    });
+}
+
+fn execute_winrt_shell_action(action: &ShellActionKind) -> Result<(), String> {
+    use crate::native_shell::is_safe_regular_dir;
+    use windows::core::HSTRING;
+    use windows::Storage::StorageFile;
+    use windows::System::{FolderLauncherOptions, Launcher};
+
+    let clean = normalize_clean_path(action.path())
+        .ok_or_else(|| "Invalid Windows attachment path".to_owned())?;
+    if !crate::native_shell::is_safe_regular_single_link_file(&clean) {
+        return Err("Refusing unsafe attachment path".to_owned());
+    }
+    let path_str = clean
+        .to_str()
+        .ok_or_else(|| "Non-UTF8 attachment path".to_owned())?;
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path_str))
+        .map_err(|e| e.to_string())?
+        .join()
+        .map_err(|e| e.to_string())?;
+    match action {
+        ShellActionKind::LaunchFile(_) => {
+            let launched = Launcher::LaunchFileAsync(&file)
+                .map_err(|e| e.to_string())?
+                .join()
+                .map_err(|e| e.to_string())?;
+            if !launched {
+                return Err("Launcher::LaunchFileAsync returned false".to_owned());
+            }
+            Ok(())
+        }
+        ShellActionKind::SelectInFolder(_) => {
+            let parent = clean
+                .parent()
+                .ok_or_else(|| "Missing attachment parent folder".to_owned())?;
+            if !is_safe_regular_dir(parent) {
+                return Err("Refusing unsafe attachment parent folder".to_owned());
+            }
+            let parent_str = parent
+                .to_str()
+                .ok_or_else(|| "Non-UTF8 parent folder path".to_owned())?;
+            let options = FolderLauncherOptions::new().map_err(|e| e.to_string())?;
+            options
+                .ItemsToSelect()
+                .map_err(|e| e.to_string())?
+                .Append(&file)
+                .map_err(|e| e.to_string())?;
+            let launched =
+                Launcher::LaunchFolderPathWithOptionsAsync(&HSTRING::from(parent_str), &options)
+                    .map_err(|e| e.to_string())?
+                    .join()
+                    .map_err(|e| e.to_string())?;
+            if !launched {
+                return Err("Launcher::LaunchFolderPathWithOptionsAsync returned false".to_owned());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn dispatch_or_record_shell_action(
+    channel: &str,
+    action: ShellActionKind,
+    downgraded_to_select: bool,
+    smoke: bool,
+    last_shell_action: &mut Option<Value>,
+) {
+    if smoke {
+        let kind = match &action {
+            ShellActionKind::LaunchFile(_) => "launchFile",
+            ShellActionKind::SelectInFolder(_) => "selectInFolder",
+        };
+        *last_shell_action = Some(json!({
+            "channel": channel,
+            "kind": kind,
+            "path": action.path().to_string_lossy(),
+            "downgradedToSelect": downgraded_to_select,
+        }));
+    } else {
+        spawn_winrt_shell_action(action);
+    }
+}
+
+fn extract_reveal_token(source: Source, channel: &str, request: &Value) -> Option<String> {
+    if matches!(source, Source::Main | Source::Reader(_)) && channel == "mail:revealSavedAttachment"
+    {
+        request
+            .get("payload")
+            .and_then(|p| p.get("token"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_bridge_reply(
     source: Source,
     id: Option<u64>,
     channel: &str,
+    reveal_token: Option<String>,
     update_prepared_nonce: Option<String>,
     mut reply: Value,
     close_translate: Option<u64>,
@@ -1075,6 +1209,8 @@ fn finalize_bridge_reply(
     generation: &mut u64,
     shell_lifecycle: ShellLifecycle,
     quit_guard: &mut QuitGuard,
+    saved_locations: &mut SavedLocationLru,
+    last_shell_action: &mut Option<Value>,
     smoke: bool,
     result: &mut Result<String, String>,
     control: &mut ControlFlow,
@@ -1255,6 +1391,62 @@ fn finalize_bridge_reply(
             });
         }
     }
+    if matches!(source, Source::Main | Source::Reader(_)) {
+        if let Some(data) = reply
+            .get("value")
+            .filter(|v| v.get("success") == Some(&Value::Bool(true)))
+            .and_then(|v| v.get("data"))
+            .filter(|d| d.is_object())
+        {
+            if channel == "mail:downloadAttachment" {
+                let token = data
+                    .get("savedLocation")
+                    .and_then(|sl| sl.get("token"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let saved_path = data
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|raw| normalize_clean_path(Path::new(raw)));
+                if let (Some(tok), Some(path)) = (token, saved_path) {
+                    saved_locations.insert(tok.to_owned(), path);
+                }
+            } else if channel == "mail:revealSavedAttachment" {
+                if data.get("revealed") == Some(&Value::Bool(true)) {
+                    if let Some(action) =
+                        plan_reveal_saved_action(saved_locations, reveal_token.as_deref())
+                    {
+                        dispatch_or_record_shell_action(
+                            channel,
+                            action,
+                            true,
+                            smoke,
+                            last_shell_action,
+                        );
+                    }
+                }
+            } else if channel == "mail:openAttachmentExternally" {
+                if let Some(raw_path) = data
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some((action, downgraded)) =
+                        plan_external_open_action(Path::new(raw_path))
+                    {
+                        dispatch_or_record_shell_action(
+                            channel,
+                            action,
+                            downgraded,
+                            smoke,
+                            last_shell_action,
+                        );
+                    }
+                }
+            }
+        }
+    }
     let reply_view = match source {
         Source::Main => webview,
         Source::Reader(_) => &reader.as_ref().expect("current Reader").webview,
@@ -1353,6 +1545,7 @@ fn spawn_live_slow_bridge(
     source: Source,
     id: Option<u64>,
     channel: &str,
+    reveal_token: Option<String>,
     request: &Value,
 ) -> Option<Value> {
     if !LiveProfile::is_slow_request(source.window(), request) {
@@ -1373,12 +1566,68 @@ fn spawn_live_slow_bridge(
             source,
             id,
             channel: channel_owned,
+            reveal_token,
             reply,
         });
     }) {
         Some(json!({ "error": err }))
     } else {
         Some(Value::Null)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_standard_backend(
+    backend: &mut Backend,
+    origin: Option<Origin>,
+    source: Source,
+    id: Option<u64>,
+    channel: &str,
+    request: &Value,
+    raw_body: Option<&str>,
+    reveal_token: Option<String>,
+    spoke_pool: &SpokePool,
+    proxy: &EventLoopProxy<HostEvent>,
+    use_persistent_udf: bool,
+    deferred: &mut bool,
+) -> Value {
+    match backend {
+        Backend::Fixture(desktop) => {
+            let body_owned;
+            let body_str = match raw_body {
+                Some(raw) => raw,
+                None => {
+                    body_owned = request.to_string();
+                    &body_owned
+                }
+            };
+            match origin {
+                Some(Origin::Main) => desktop.reply(body_str),
+                Some(Origin::Reader) => desktop.reply_reader(body_str),
+                Some(Origin::Compose(_)) => desktop.reply_compose(body_str),
+                None => reply_translate_boot(desktop, request),
+            }
+        }
+        Backend::Live(live) => {
+            if let Some(status) = spawn_live_slow_bridge(
+                live,
+                spoke_pool,
+                proxy,
+                use_persistent_udf,
+                source,
+                id,
+                channel,
+                reveal_token,
+                request,
+            ) {
+                if status.is_null() {
+                    *deferred = true;
+                }
+                status
+            } else {
+                live.reply_for_key(source.key(), request)
+            }
+        }
     }
 }
 
@@ -1741,6 +1990,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut shell_lifecycle = ShellLifecycle::default();
     let mut quit_guard = QuitGuard::default();
+    let mut saved_locations = SavedLocationLru::default();
+    let mut active_dialogs = HashMap::<DialogSlot, (u64, Option<u64>)>::new();
+    let mut dialog_seq: u64 = 0;
+    let mut smoke_native_panel_queue = VecDeque::<Value>::new();
+    let mut smoke_confirm_queue = VecDeque::<bool>::new();
+    let mut last_shell_action: Option<Value> = None;
+    let smoke_scratch = if live_smoke {
+        Some(
+            tempfile::Builder::new()
+                .prefix("morrow-win-smoke-")
+                .tempdir()?,
+        )
+    } else {
+        None
+    };
     let mut generation = 0;
     let mut smoke_readers_closed = 0;
     let close_reader = |reader: &mut Option<Reader>, backend: &mut Backend, focus_main: bool| {
@@ -2060,6 +2324,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 source,
                 id,
                 channel,
+                reveal_token,
                 reply,
             }) => {
                 let still_open = match source {
@@ -2078,6 +2343,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     source,
                     id,
                     &channel,
+                    reveal_token,
                     None,
                     reply,
                     None,
@@ -2102,6 +2368,94 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &mut generation,
                     shell_lifecycle,
                     &mut quit_guard,
+                    &mut saved_locations,
+                    &mut last_shell_action,
+                    smoke,
+                    &mut result,
+                    control,
+                );
+            }
+            Event::UserEvent(HostEvent::NativeDialogCompleted {
+                token,
+                source,
+                id,
+                channel,
+                request,
+                spec,
+                outcome,
+            }) => {
+                if let Some(slot) = dialog_slot(source) {
+                    if active_dialogs.get(&slot).is_some_and(|(t, _)| *t == token) {
+                        active_dialogs.remove(&slot);
+                    }
+                }
+                let still_open = match source {
+                    Source::Main => !shell_lifecycle.is_shell_closed(),
+                    Source::Reader(gen_id) => {
+                        reader.as_ref().is_some_and(|child| child.generation == gen_id)
+                    }
+                    _ => false,
+                };
+                if !still_open {
+                    return;
+                }
+                let origin = match source {
+                    Source::Main => Some(Origin::Main),
+                    Source::Reader(_) => Some(Origin::Reader),
+                    _ => None,
+                };
+                let mut deferred = false;
+                let reply = match apply_dialog_outcome(&spec, &request, outcome) {
+                    Ok(next_request) => dispatch_standard_backend(
+                        &mut backend,
+                        origin,
+                        source,
+                        id,
+                        &channel,
+                        &next_request,
+                        None,
+                        None,
+                        &spoke_pool,
+                        &proxy,
+                        use_persistent_udf,
+                        &mut deferred,
+                    ),
+                    Err(message) => dialog_error_envelope(&message),
+                };
+                if deferred {
+                    return;
+                }
+                finalize_bridge_reply(
+                    source,
+                    id,
+                    &channel,
+                    None,
+                    None,
+                    reply,
+                    None,
+                    false,
+                    &mut backend,
+                    use_persistent_udf,
+                    &webview,
+                    &window,
+                    &mut reader,
+                    &link_notice,
+                    &mut receipt,
+                    &mut receipts,
+                    &mut compose,
+                    &mut compose_windows,
+                    &mut translate,
+                    &mut translate_windows,
+                    &mut context,
+                    target,
+                    &root,
+                    &preload,
+                    &proxy,
+                    &mut generation,
+                    shell_lifecycle,
+                    &mut quit_guard,
+                    &mut saved_locations,
+                    &mut last_shell_action,
                     smoke,
                     &mut result,
                     control,
@@ -2194,6 +2548,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         source,
                                         id,
                                         channel,
+                                        None,
                                         &request,
                                     ) {
                                         if status.is_null() {
@@ -2222,6 +2577,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         source,
                                         id,
                                         channel,
+                                        None,
                                         &request,
                                     ) {
                                         if status.is_null() {
@@ -2287,34 +2643,137 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     .is_some_and(|r| r.window.is_visible() && !r.window.is_minimized())
                             {
                                 json!({ "value": { "ok": false, "message": LOCAL_LINK_UNAVAILABLE } })
-                            } else {
-                                match &mut backend {
-                                    Backend::Fixture(desktop) => match origin {
-                                        Some(Origin::Main) => desktop.reply(&body),
-                                        Some(Origin::Reader) => desktop.reply_reader(&body),
-                                        Some(Origin::Compose(_)) => desktop.reply_compose(&body),
-                                        None => reply_translate_boot(desktop, &request),
-                                    },
-                                    Backend::Live(live) => {
-                                        if let Some(status) = spawn_live_slow_bridge(
-                                            live,
-                                            &spoke_pool,
-                                            &proxy,
-                                            use_persistent_udf,
+                            } else if let Some(spec) = native_dialog_spec(
+                                source.window(),
+                                op_name,
+                                channel,
+                                request.get("payload").unwrap_or(&Value::Null),
+                            ) {
+                                if smoke {
+                                    if matches!(spec, NativeDialogKind::ConfirmUnsubscribe) {
+                                        let confirmed = if live_smoke {
+                                            smoke_confirm_queue.pop_front().unwrap_or(false)
+                                        } else {
+                                            false
+                                        };
+                                        match apply_dialog_outcome(
+                                            &spec,
+                                            &request,
+                                            NativeDialogOutcome::Confirmed(confirmed),
+                                        ) {
+                                            Ok(next_request) => dispatch_standard_backend(
+                                                &mut backend,
+                                                origin,
+                                                source,
+                                                id,
+                                                channel,
+                                                &next_request,
+                                                None,
+                                                None,
+                                                &spoke_pool,
+                                                &proxy,
+                                                use_persistent_udf,
+                                                &mut deferred,
+                                            ),
+                                            Err(message) => dialog_error_envelope(&message),
+                                        }
+                                    } else if live_smoke && !smoke_native_panel_queue.is_empty() {
+                                        let sim = smoke_native_panel_queue
+                                            .pop_front()
+                                            .unwrap_or_default();
+                                        let outcome = parse_smoke_native_panel(&spec, &sim);
+                                        match apply_dialog_outcome(&spec, &request, outcome) {
+                                            Ok(next_request) => dispatch_standard_backend(
+                                                &mut backend,
+                                                origin,
+                                                source,
+                                                id,
+                                                channel,
+                                                &next_request,
+                                                None,
+                                                None,
+                                                &spoke_pool,
+                                                &proxy,
+                                                use_persistent_udf,
+                                                &mut deferred,
+                                            ),
+                                            Err(message) => dialog_error_envelope(&message),
+                                        }
+                                    } else {
+                                        dispatch_standard_backend(
+                                            &mut backend,
+                                            origin,
                                             source,
                                             id,
                                             channel,
                                             &request,
-                                        ) {
-                                            if status.is_null() {
-                                                deferred = true;
-                                            }
-                                            status
+                                            Some(&body),
+                                            None,
+                                            &spoke_pool,
+                                            &proxy,
+                                            use_persistent_udf,
+                                            &mut deferred,
+                                        )
+                                    }
+                                } else {
+                                    let slot = dialog_slot(source).expect("Main or Reader dialog slot");
+                                    let reader_gen = match source {
+                                        Source::Reader(gen_id) => Some(gen_id),
+                                        _ => None,
+                                    };
+                                    let already_open = match slot {
+                                        DialogSlot::Main => active_dialogs.contains_key(&slot),
+                                        DialogSlot::Reader => active_dialogs
+                                            .get(&slot)
+                                            .is_some_and(|(_, active_gen)| *active_gen == reader_gen),
+                                    };
+                                    if already_open {
+                                        dialog_error_envelope(
+                                            "A native dialog is already open for this window.",
+                                        )
+                                    } else {
+                                        dialog_seq = dialog_seq.wrapping_add(1);
+                                        let token = dialog_seq;
+                                        active_dialogs.insert(slot, (token, reader_gen));
+                                        // S1 non-blocking state machine: complete asynchronously as Cancelled
+                                        // (including fail-closed confirmed=false on mail:unsubscribe) until S2
+                                        // wires the STA Win32 COM dialog thread.
+                                        if proxy
+                                            .send_event(HostEvent::NativeDialogCompleted {
+                                                token,
+                                                source,
+                                                id,
+                                                channel: channel.to_owned(),
+                                                request: request.clone(),
+                                                spec,
+                                                outcome: NativeDialogOutcome::Cancelled,
+                                            })
+                                            .is_ok()
+                                        {
+                                            deferred = true;
+                                            Value::Null
                                         } else {
-                                            live.reply_for_key(source.key(), &request)
+                                            active_dialogs.remove(&slot);
+                                            dialog_error_envelope("Window closed")
                                         }
                                     }
                                 }
+                            } else {
+                                let reveal_token = extract_reveal_token(source, channel, &request);
+                                dispatch_standard_backend(
+                                    &mut backend,
+                                    origin,
+                                    source,
+                                    id,
+                                    channel,
+                                    &request,
+                                    Some(&body),
+                                    reveal_token,
+                                    &spoke_pool,
+                                    &proxy,
+                                    use_persistent_udf,
+                                    &mut deferred,
+                                )
                             }
                         }
                     Ok(None) if channel == "translate:smokeWindow" => {
@@ -2493,6 +2952,44 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 live.seed_smoke_update_ready("9.9.9");
                                 json!({ "value": live.sandbox_status()["updater"] })
                             }
+                            ("queueConfirm", Backend::Live(_)) => {
+                                if let Some(result_bool) = payload["result"].as_bool() {
+                                    smoke_confirm_queue.push_back(result_bool);
+                                }
+                                json!({ "value": true })
+                            }
+                            ("queueNativePanel", Backend::Live(_)) => {
+                                let mut entry = if payload.is_object() {
+                                    payload.clone()
+                                } else {
+                                    json!({})
+                                };
+                                if let Some(scratch_name) =
+                                    payload["scratchFilename"].as_str().filter(|s| !s.is_empty())
+                                {
+                                    if let Some(dir) = smoke_scratch.as_ref() {
+                                        let safe_name = crate::native_shell::sanitize_panel_filename(
+                                            Some(&json!(scratch_name)),
+                                            "smoke-file.bin",
+                                        );
+                                        if let Some(clean_dir) = normalize_clean_path(dir.path()) {
+                                            if let Some(obj) = entry.as_object_mut() {
+                                                obj.insert(
+                                                    "path".to_owned(),
+                                                    json!(clean_dir
+                                                        .join(safe_name)
+                                                        .to_string_lossy()),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                smoke_native_panel_queue.push_back(entry);
+                                json!({ "value": true })
+                            }
+                            ("lastShellAction", Backend::Live(_)) => {
+                                json!({ "value": last_shell_action.take().unwrap_or(Value::Null) })
+                            }
                             _ => unsupported(),
                         }
                     }
@@ -2535,6 +3032,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if deferred {
                     return;
                 }
+                let reveal_token = extract_reveal_token(source, channel, &request);
                 let update_prepared_nonce =
                     (matches!(source, Source::Main) && channel == "host:updatePrepared")
                         .then(|| {
@@ -2550,6 +3048,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     source,
                     id,
                     channel,
+                    reveal_token,
                     update_prepared_nonce,
                     reply,
                     close_translate,
@@ -2574,6 +3073,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &mut generation,
                     shell_lifecycle,
                     &mut quit_guard,
+                    &mut saved_locations,
+                    &mut last_shell_action,
                     smoke,
                     &mut result,
                     control,

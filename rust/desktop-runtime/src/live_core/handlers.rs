@@ -10067,7 +10067,7 @@ mod transfer_to_local_tests {
 
         let reader_ok = core.reply(
             Window::Reader,
-            &json!({ "channel": "mail:unsubscribe", "payload": { "accountId": "g-u1", "emailId": "m-u1" } }),
+            &json!({ "channel": "mail:unsubscribe", "payload": { "accountId": "g-u1", "emailId": "m-u1", "confirmed": true } }),
         );
         assert_eq!(
             reader_ok["value"]["data"]["status"], "requested",
@@ -10084,7 +10084,7 @@ mod transfer_to_local_tests {
         );
         let degraded = core.reply(
             Window::Main,
-            &json!({ "channel": "mail:unsubscribe", "payload": { "accountId": "g-u1", "emailId": "m-u2" } }),
+            &json!({ "channel": "mail:unsubscribe", "payload": { "accountId": "g-u1", "emailId": "m-u2", "confirmed": true } }),
         );
         assert_eq!(degraded["value"]["data"]["status"], "draft", "{degraded}");
         assert!(degraded["value"]["data"]["fallbackReason"].is_string());
