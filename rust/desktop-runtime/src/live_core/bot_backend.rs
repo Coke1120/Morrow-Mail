@@ -1625,7 +1625,7 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
         let Some(polled) = row_opt else {
             return Ok(None);
         };
-        if polled.phase == "accepted" {
+        if matches!(polled.phase.as_str(), "accepted" | "publishing") {
             return Ok(None);
         }
         let outcome = map_mail_action_receipt(

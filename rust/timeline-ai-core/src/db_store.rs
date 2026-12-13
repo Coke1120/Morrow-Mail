@@ -366,9 +366,11 @@ pub fn migrate(conn: &Connection) -> Result<(), TimelineError> {
     )
     .map_err(|_| TimelineError::new("timeline-failed", "Failed to initialize timeline storage."))?;
 
+    let ns_id = new_uuid_v4()
+        .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?;
     conn.execute(
         "INSERT OR IGNORE INTO timeline_meta(name, value) VALUES ('namespace', ?1)",
-        [new_uuid_v4()],
+        [ns_id],
     )
     .map_err(|_| {
         TimelineError::new(
@@ -407,7 +409,8 @@ pub fn public_identity(
     {
         return Ok(existing);
     }
-    let id = new_uuid_v4();
+    let id = new_uuid_v4()
+        .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?;
     conn.execute(
         "INSERT INTO main.timeline_source_ids(local_key, public_id, account_id) VALUES (?1, ?2, ?3)",
         params![key, id, account.id],

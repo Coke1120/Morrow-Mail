@@ -27,6 +27,8 @@ pub(crate) fn should_sync_after_spoke(channel: &str) -> bool {
     matches!(
         channel,
         "mail:listFromNetwork"
+            | "mail:upsertDraft"
+            | "mail:dsnRedraft"
             | "mail:send"
             | "mail:removeAccount"
             | "mail:archive"
@@ -45,13 +47,99 @@ pub(crate) fn should_sync_after_spoke(channel: &str) -> bool {
     )
 }
 
-fn drain_resync_flag<E: PlatformEffects>(core: &LiveCore<E>, conn: &mut Connection) {
-    while core.fts_resync_needed.swap(false, Ordering::SeqCst) {
-        if let Ok(report) =
-            catch_up_slice_on_conn(conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET)
-        {
-            core.fts_catch_up_clean
-                .store(!report.remaining, Ordering::SeqCst);
+fn content_ids_for_spoke(channel: &str, payload: &Value, reply: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    match channel {
+        "mail:listFromNetwork" => {
+            if let Some(emails) = reply["value"]["data"]["emails"].as_array() {
+                for item in emails {
+                    if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                        if !ids.iter().any(|existing| existing == id) {
+                            ids.push(id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        "mail:upsertDraft" => {
+            for candidate in [
+                reply["value"]["data"]["emailId"].as_str(),
+                reply["value"]["data"]["draftId"].as_str(),
+                payload["emailId"].as_str(),
+            ] {
+                if let Some(id) = candidate.filter(|s| !s.is_empty()) {
+                    if !ids.iter().any(|existing| existing == id) {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
+        }
+        "mail:dsnRedraft" => {
+            if let Some(id) = reply["value"]["data"]["draftId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        "mail:send" => {
+            if let Some(id) = reply["value"]["data"]["emailId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        _ => {}
+    }
+    ids
+}
+
+fn mark_catch_up_pending<E: PlatformEffects>(core: &LiveCore<E>) {
+    core.fts_resync_needed.store(true, Ordering::SeqCst);
+    core.fts_catch_up_clean.store(false, Ordering::SeqCst);
+    core.notify_bg_sync_wake();
+}
+
+pub(crate) fn drain_resync_flag<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    conn: &mut Connection,
+) -> bool {
+    let mut remaining = false;
+    while core.fts_resync_needed.swap(false, Ordering::SeqCst) || !core.fts_dirty_ids_empty() {
+        let dirty_ids = core.take_fts_dirty_ids();
+        if !dirty_ids.is_empty() && sync_dirty_ids_on_conn(conn, &dirty_ids).is_err() {
+            core.mark_fts_dirty_ids(&dirty_ids);
+            return true;
+        }
+        match catch_up_slice_on_conn(conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET) {
+            Ok(report) => {
+                remaining = report.remaining;
+                let clean = !report.remaining && core.fts_dirty_ids_empty();
+                core.fts_catch_up_clean.store(clean, Ordering::SeqCst);
+            }
+            Err(_) => {
+                core.fts_catch_up_clean.store(false, Ordering::SeqCst);
+                return true;
+            }
+        }
+    }
+    remaining
+}
+
+fn apply_catch_up_slice_status<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    conn: &mut Connection,
+) -> bool {
+    match catch_up_slice_on_conn(conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET) {
+        Ok(report) => {
+            let clean = !report.remaining && core.fts_dirty_ids_empty();
+            core.fts_catch_up_clean.store(clean, Ordering::SeqCst);
+            report.remaining
+        }
+        Err(_) => {
+            core.fts_catch_up_clean.store(false, Ordering::SeqCst);
+            true
         }
     }
 }
@@ -76,37 +164,40 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
     if core.with_state(|state| quiescence::admit(state.updater.gate_closed(), false).is_err()) {
         return;
     }
+    let content_ids = content_ids_for_spoke(channel, payload, reply);
+    let mark_deferred = || {
+        if !content_ids.is_empty() {
+            core.mark_fts_dirty_ids(&content_ids);
+        } else {
+            mark_catch_up_pending(core);
+        }
+    };
     let Ok(gate) = core.fts_sync_gate.try_lock() else {
-        core.fts_resync_needed.store(true, Ordering::SeqCst);
-        core.fts_catch_up_clean.store(false, Ordering::SeqCst);
+        mark_deferred();
         return;
     };
     let mut conn = match open_mail_db_rw_for_fts_core(core, true) {
         Ok(Some(conn)) => conn,
-        _ => return,
+        Ok(None) | Err(_) => {
+            mark_deferred();
+            return;
+        }
     };
     if !has_fts_tables(&conn) {
         return;
     }
 
+    let mut slice_remaining = false;
     match channel {
         "mail:listFromNetwork" => {
-            let mut ids = Vec::new();
-            if let Some(emails) = reply["value"]["data"]["emails"].as_array() {
-                for item in emails {
-                    if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
-                        ids.push(id.to_owned());
-                    }
-                }
+            if !content_ids.is_empty() && index_message_ids(&mut conn, &content_ids).is_err() {
+                core.mark_fts_dirty_ids(&content_ids);
             }
-            if !ids.is_empty() {
-                let _ = index_message_ids(&mut conn, &ids);
-            }
-            if let Ok(report) =
-                catch_up_slice_on_conn(&mut conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET)
-            {
-                core.fts_catch_up_clean
-                    .store(!report.remaining, Ordering::SeqCst);
+            slice_remaining = apply_catch_up_slice_status(core, &mut conn);
+        }
+        "mail:upsertDraft" | "mail:dsnRedraft" => {
+            if !content_ids.is_empty() && index_message_ids(&mut conn, &content_ids).is_err() {
+                core.mark_fts_dirty_ids(&content_ids);
             }
         }
         "mail:send" => {
@@ -119,20 +210,21 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
             if !deleted_candidates.is_empty() {
                 let _ = prune_missing_ids(&mut conn, &deleted_candidates);
             }
-            if let Some(sent_id) = reply["value"]["data"]["emailId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-            {
-                let _ = index_message_ids(&mut conn, &[sent_id.to_owned()]);
+            if !content_ids.is_empty() && index_message_ids(&mut conn, &content_ids).is_err() {
+                core.mark_fts_dirty_ids(&content_ids);
             }
         }
         "mail:removeAccount" => {
-            if let Ok(report) =
-                catch_up_slice_on_conn(&mut conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET)
-            {
-                core.fts_catch_up_clean
-                    .store(!report.remaining, Ordering::SeqCst);
+            let removed_account = payload["accountId"]
+                .as_str()
+                .or_else(|| payload["id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if prune_all_orphan_fts_rows(&mut conn, removed_account).is_err() {
+                slice_remaining = true;
+                core.fts_catch_up_clean.store(false, Ordering::SeqCst);
             }
+            slice_remaining |= apply_catch_up_slice_status(core, &mut conn);
         }
         "mail:archive"
         | "mail:archiveBatch"
@@ -152,30 +244,81 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
             if !ids.is_empty() {
                 let _ = prune_missing_ids(&mut conn, &ids);
             }
-            if let Ok(report) =
-                catch_up_slice_on_conn(&mut conn, CATCH_UP_BATCH_LIMIT, CATCH_UP_SLICE_BUDGET)
-            {
-                core.fts_catch_up_clean
-                    .store(!report.remaining, Ordering::SeqCst);
-            }
+            slice_remaining = apply_catch_up_slice_status(core, &mut conn);
         }
         _ => {}
     }
 
-    drain_resync_flag(core, &mut conn);
+    if core.has_pending_fts_resync() {
+        slice_remaining = drain_resync_flag(core, &mut conn);
+    }
     drop(conn);
     drop(gate);
-    if core.fts_resync_needed.load(Ordering::SeqCst) {
+    if core.has_pending_fts_resync() {
         if let Ok(_gate2) = core.fts_sync_gate.try_lock() {
-            if core.fts_resync_needed.load(Ordering::SeqCst) {
-                if let Ok(Some(mut conn2)) = open_mail_db_rw_for_fts_core(core, true) {
-                    if has_fts_tables(&conn2) {
-                        drain_resync_flag(core, &mut conn2);
+            if core.has_pending_fts_resync() {
+                match open_mail_db_rw_for_fts_core(core, true) {
+                    Ok(Some(mut conn2)) if has_fts_tables(&conn2) => {
+                        slice_remaining = drain_resync_flag(core, &mut conn2);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => {
+                        slice_remaining = true;
                     }
                 }
             }
         }
     }
+    if slice_remaining {
+        mark_catch_up_pending(core);
+    } else if core.has_pending_fts_resync() {
+        core.notify_bg_sync_wake();
+    }
+}
+
+pub(crate) fn catch_up_slice_for_core(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    max_messages: usize,
+    budget: Duration,
+    mode: db::SidecarMode,
+    dirty_ids: &[String],
+) -> Result<(CatchUpReport, bool), Value> {
+    let Some(mut conn) = open_mail_db_rw_for_fts(effects, directory, mode, false)? else {
+        let db_exists = directory.join(super::MAIL_DB).exists();
+        return Ok((
+            CatchUpReport {
+                indexed: 0,
+                pruned: 0,
+                remaining: db_exists,
+            },
+            false,
+        ));
+    };
+    if !has_fts_tables(&conn) {
+        return Ok((CatchUpReport::default(), true));
+    }
+    let dirty_indexed = if dirty_ids.is_empty() {
+        0
+    } else {
+        sync_dirty_ids_on_conn(&mut conn, dirty_ids)
+            .map_err(|_| super::error_envelope("mail_db", "Cooperative FTS catch-up failed."))?
+    };
+    let mut report = catch_up_slice_on_conn(&mut conn, max_messages, budget)
+        .map_err(|_| super::error_envelope("mail_db", "Cooperative FTS catch-up failed."))?;
+    report.indexed = report.indexed.saturating_add(dirty_indexed);
+    Ok((report, true))
+}
+
+pub fn catch_up_slice_with_dirty_mode(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    max_messages: usize,
+    budget: Duration,
+    mode: db::SidecarMode,
+    dirty_ids: &[String],
+) -> Result<CatchUpReport, Value> {
+    Ok(catch_up_slice_for_core(effects, directory, max_messages, budget, mode, dirty_ids)?.0)
 }
 
 #[allow(dead_code)]
@@ -185,15 +328,17 @@ pub fn catch_up_slice(
     max_messages: usize,
     budget: Duration,
 ) -> Result<CatchUpReport, Value> {
-    catch_up_slice_with_mode(
+    catch_up_slice_with_dirty_mode(
         effects,
         directory,
         max_messages,
         budget,
         db::SidecarMode::StrictSynthetic,
+        &[],
     )
 }
 
+#[allow(dead_code)]
 pub fn catch_up_slice_with_mode(
     effects: &dyn PlatformEffects,
     directory: &Path,
@@ -201,14 +346,7 @@ pub fn catch_up_slice_with_mode(
     budget: Duration,
     mode: db::SidecarMode,
 ) -> Result<CatchUpReport, Value> {
-    let Some(mut conn) = open_mail_db_rw_for_fts(effects, directory, mode, false)? else {
-        return Ok(CatchUpReport::default());
-    };
-    if !has_fts_tables(&conn) {
-        return Ok(CatchUpReport::default());
-    }
-    catch_up_slice_on_conn(&mut conn, max_messages, budget)
-        .map_err(|_| super::error_envelope("mail_db", "Cooperative FTS catch-up failed."))
+    catch_up_slice_with_dirty_mode(effects, directory, max_messages, budget, mode, &[])
 }
 
 fn collect_payload_ids(payload: &Value, out: &mut Vec<String>) {
@@ -567,15 +705,75 @@ pub(crate) fn index_restored_messages<E: PlatformEffects>(core: &LiveCore<E>, id
         return;
     }
     let Ok(_gate) = core.fts_sync_gate.try_lock() else {
-        core.fts_resync_needed.store(true, Ordering::SeqCst);
-        core.fts_catch_up_clean.store(false, Ordering::SeqCst);
+        core.mark_fts_dirty_ids(ids);
         return;
     };
-    if let Ok(Some(mut conn)) = open_mail_db_rw_for_fts_core(core, true) {
-        if has_fts_tables(&conn) {
-            let _ = index_message_ids(&mut conn, ids);
+    match open_mail_db_rw_for_fts_core(core, true) {
+        Ok(Some(mut conn)) => {
+            if has_fts_tables(&conn) {
+                if index_message_ids(&mut conn, ids).is_err() {
+                    core.mark_fts_dirty_ids(ids);
+                }
+                if drain_resync_flag(core, &mut conn) {
+                    mark_catch_up_pending(core);
+                }
+            }
+        }
+        Ok(None) | Err(_) => {
+            core.mark_fts_dirty_ids(ids);
         }
     }
+}
+
+fn prune_all_orphan_fts_rows(
+    conn: &mut Connection,
+    removed_account: Option<&str>,
+) -> rusqlite::Result<usize> {
+    let orphan_ids: Vec<String> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT d.message_id FROM main.message_fts_doc d
+             LEFT JOIN main.messages m ON m.id = d.message_id
+             WHERE m.id IS NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let tx = conn.transaction()?;
+    let mut pruned = 0usize;
+    if !orphan_ids.is_empty() {
+        let mut del_fts = tx.prepare_cached("DELETE FROM main.message_fts WHERE message_id = ?1")?;
+        let mut del_doc =
+            tx.prepare_cached("DELETE FROM main.message_fts_doc WHERE message_id = ?1")?;
+        for id in &orphan_ids {
+            del_fts.execute([id])?;
+            if del_doc.execute([id])? > 0 {
+                pruned += 1;
+            }
+        }
+    }
+    if let Some(acct) = removed_account {
+        let prefix = format!("{acct}:");
+        let upper = format!("{acct};");
+        tx.prepare_cached(
+            "DELETE FROM main.message_fts
+             WHERE message_id >= ?1 AND message_id < ?2
+               AND NOT EXISTS (SELECT 1 FROM main.messages m WHERE m.id = main.message_fts.message_id)",
+        )?
+        .execute(params![prefix, upper])?;
+    }
+    tx.commit()?;
+    Ok(pruned)
+}
+
+fn sync_dirty_ids_on_conn(conn: &mut Connection, dirty_ids: &[String]) -> rusqlite::Result<usize> {
+    if dirty_ids.is_empty() {
+        return Ok(0);
+    }
+    let indexed = index_message_ids(conn, dirty_ids)?;
+    let _ = prune_missing_ids(conn, dirty_ids)?;
+    Ok(indexed)
 }
 
 pub(crate) fn index_message_ids(conn: &mut Connection, ids: &[String]) -> rusqlite::Result<usize> {

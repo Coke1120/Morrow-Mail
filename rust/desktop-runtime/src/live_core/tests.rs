@@ -10139,3 +10139,1197 @@ fn w2a_e2e_permanent_delete_rollback_warm_sync_and_unknown_reconcile_unblock() {
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+
+#[test]
+fn w2b_verify_mail_actions_publishing_crash_recovery_and_bot_poll() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    effects.write_secret("a1", "pw").unwrap();
+
+    let prior_row = json!({
+        "id": "m-perm-crash",
+        "account_id": "a1",
+        "folder_path": "Trash",
+        "uid": 99,
+        "uid_validity": 1,
+        "thread_id": "t-perm",
+        "subject": "Crash Perm Delete",
+        "snippet": "Snip",
+        "from_addr": "a@example.invalid",
+        "date_iso": "2026-12-10T00:00:00Z",
+        "list_sort_ts": 100,
+        "unread": 1,
+        "starred": 0,
+        "is_draft": 0,
+        "text_body": "CrashPermNeedle body",
+        "body_complete": 1
+    });
+
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, auth_kind, mail_transport, gmail_generation)
+             VALUES ('a1', 'a1@example.invalid', 'a1@example.invalid', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', NULL, 1000, 'A1', 'password', 'imap', 0)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mail_actions (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                intent_json TEXT NOT NULL,
+                prior_json TEXT NOT NULL,
+                prior_row_json TEXT,
+                source_json TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                receipt TEXT,
+                error TEXT,
+                undo_op_id TEXT,
+                created_at INTEGER NOT NULL,
+                reconciled_at INTEGER
+             );
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, uid_cursor, synced_at, unread, total, initial_sync_done)
+             VALUES ('a1', 'INBOX', 'Inbox', 'inbox', '', 1, 10, 1000, 1, 1, 1),
+                    ('a1', 'Archive', 'Archive', 'archive', '', 1, 0, 1000, 0, 0, 1),
+                    ('a1', 'Trash', 'Trash', 'deleteditems', '', 1, 99, 1000, 0, 0, 1);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread, starred, is_draft, text_body, body_complete)
+             VALUES ('m-move-crash', 'a1', 'Archive', 42, 1, 't42', 'Crash Move', 'Snip', 'a@example.invalid', '2026-12-10T00:00:00Z', 90, 1, 0, 0, 'body', 1),
+                    ('m-bot-pub', 'a1', 'INBOX', 43, 1, 't43', 'Bot Pub', 'Snip', 'a@example.invalid', '2026-12-10T00:00:00Z', 95, 1, 0, 0, 'body', 1);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO mail_actions (id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt, error, undo_op_id, created_at)
+             VALUES
+                ('act-move-crash', 'b1', 'm-move-crash', 'a1', 1, '{\"kind\":\"remove\",\"permanent\":false,\"destPath\":\"Archive\"}', '{\"folderPath\":\"INBOX\",\"uid\":42,\"uidValidity\":1,\"unread\":1,\"starred\":0,\"isDraft\":0}', NULL, '{\"folderPath\":\"INBOX\",\"uid\":42,\"uidValidity\":1}', 'publishing', NULL, NULL, NULL, 10),
+                ('act-perm-crash', 'b2', 'm-perm-crash', 'a1', 1, '{\"kind\":\"remove\",\"permanent\":true,\"destPath\":\"Trash\"}', '{\"folderPath\":\"Trash\",\"uid\":99,\"uidValidity\":1,\"unread\":1,\"starred\":0,\"isDraft\":0}', ?1, '{\"folderPath\":\"Trash\",\"uid\":99,\"uidValidity\":1}', 'publishing', NULL, NULL, NULL, 11);",
+            [prior_row.to_string()],
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    core.with_state(|s| {
+        s.bg_accounts.entry("a1".to_owned()).or_default().paused_until_ms = u64::MAX;
+        s.updater.mark_startup_ready();
+    });
+
+    // 1. Startup must transition orphaned phase='publishing' to closed+unknown and roll back local projections.
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let (ph1, rec1): (String, Option<String>) = db
+            .query_row("SELECT phase, receipt FROM mail_actions WHERE id = 'act-move-crash'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(ph1, "closed");
+        assert_eq!(rec1.as_deref(), Some("unknown"));
+
+        let (ph2, rec2): (String, Option<String>) = db
+            .query_row("SELECT phase, receipt FROM mail_actions WHERE id = 'act-perm-crash'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(ph2, "closed");
+        assert_eq!(rec2.as_deref(), Some("unknown"));
+
+        let move_fp: String = db
+            .query_row("SELECT folder_path FROM messages WHERE id = 'm-move-crash'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(move_fp, "INBOX");
+
+        let perm_restored: bool = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE id = 'm-perm-crash' AND folder_path = 'Trash')", [], |r| r.get(0))
+            .unwrap();
+        assert!(perm_restored, "crashed permanent delete must restore message row on startup");
+    }
+
+    // 2. Active in-flight 'publishing' row must be polled as pending (Ok(None)), NOT MailActionState::Unknown!
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO mail_actions (id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt, error, undo_op_id, created_at)
+             VALUES ('act-bot-pub', 'b3', 'm-bot-pub', 'a1', 1, '{\"kind\":\"read\",\"unread\":0}', '{\"unread\":1}', NULL, '{}', 'publishing', NULL, NULL, NULL, 12)",
+            [],
+        )
+        .unwrap();
+    }
+    let ops = super::bot_backend::make_host_mail_ops(&core);
+    let polled = ops.poll_mail_action("a1", "m-bot-pub", "act-bot-pub", 1).unwrap();
+    assert!(
+        polled.is_none(),
+        "poll_mail_action must return Ok(None) while phase='publishing', got {polled:?}"
+    );
+}
+
+#[test]
+fn w2b_verify_draft_fts_sync_and_open_email_lock_contention_fallback() {
+    use std::io::{BufRead as _, Write as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let _env_guard = super::handlers::lock_test_env();
+    let prev_online = morrow_mail_engine::transport::is_online();
+    morrow_mail_engine::transport::set_online(true);
+
+    let imap_stop = Arc::new(AtomicBool::new(false));
+    let imap_stop_srv = Arc::clone(&imap_stop);
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let imap_port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let srv = std::thread::spawn(move || {
+        while !imap_stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut s, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            s.set_nonblocking(false).unwrap();
+            let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+            let _ = s.write_all(b"* OK imap-ready\r\n");
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let mut parts = line.trim().splitn(2, ' ');
+                let tag = parts.next().unwrap_or("A1");
+                let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                if upper.starts_with("LOGIN ") {
+                    let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                } else if upper.starts_with("SELECT ") {
+                    let _ = s.write_all(format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK SELECT\r\n").as_bytes());
+                } else if upper.starts_with("UID FETCH 7 ") {
+                    let raw = b"From: a@ex\r\nSubject: Open Lock Msg\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nOpenLockBodyNeedle secret payload";
+                    let mut out = format!("* 1 FETCH (UID 7 FLAGS () RFC822.SIZE {} BODY[] {{{}}}\r\n", raw.len(), raw.len()).into_bytes();
+                    out.extend_from_slice(raw);
+                    out.extend_from_slice(format!(")\r\n{tag} OK FETCH\r\n").as_bytes());
+                    let _ = s.write_all(&out);
+                } else if upper == "LOGOUT" {
+                    let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                    break;
+                } else {
+                    let _ = s.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                }
+            }
+        }
+    });
+
+    struct Guard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>, bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+            std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            morrow_mail_engine::transport::set_online(self.2);
+        }
+    }
+    let _g = Guard(imap_stop, Some(srv), prev_online);
+    std::env::set_var("MORROW_MAIL_TEST_LOOPBACK_JSON", json!({ "imapPort": imap_port }).to_string());
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    effects.write_secret("a1", "pw").unwrap();
+    {
+        let mut db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, auth_kind, mail_transport, gmail_generation)
+             VALUES ('a1', 'me@example.invalid', 'me@example.invalid', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', NULL, 1000, 'Me', 'password', 'imap', 0);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, uid_cursor, synced_at, unread, total, initial_sync_done)
+             VALUES ('a1', 'INBOX', 'Inbox', 'inbox', '', 1, 10, 1000, 2, 2, 1),
+                    ('a1', 'Sent', 'Sent', 'sentitems', '', 1, 5, 1000, 0, 1, 1),
+                    ('a1', 'Drafts', 'Drafts', 'drafts', '', 1, 0, 1000, 0, 0, 1);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, snippet, from_addr, from_address, from_display_name, to_json, date_iso, date_source, list_sort_ts, unread, starred, is_draft, text_body, html_body, body_complete, body_warning, attachments_json, recipient_headers_json, dsn_redraft_json)
+             VALUES ('m-open-lock', 'a1', 'INBOX', 7, 1, 't7', '<open@ex>', 'Open Lock Msg', 'Preview only', 'a@ex', 'a@ex', '', '[]', '2026-12-10T00:00:00Z', 'header', 100, 1, 0, 0, 'Preview only', NULL, 0, '', '[]', '{}', NULL),
+                    ('m-sent-orig', 'a1', 'Sent', 5, 1, 't-orig', '<orig@example.invalid>', 'DsnSubjectNeedle', 'DsnBodyNeedle', 'me@example.invalid', 'me@example.invalid', 'Me', '[\"typo@example.invalid\"]', '2026-12-09T00:00:00Z', 'header', 90, 0, 0, 0, 'DsnOriginalUniqueToken body text', NULL, 1, '', '[]', '{}', '{\"kind\":\"original\",\"body\":\"text\",\"recipients\":[\"typo@example.invalid\"]}'),
+                    ('m-dsn-rep', 'a1', 'INBOX', 8, 1, 't-rep', '<rep@example.invalid>', 'Delivery Failure', 'Bounce', 'mailer-daemon@example.invalid', 'mailer-daemon@example.invalid', '', '[\"me@example.invalid\"]', '2026-12-10T00:00:00Z', 'received', 95, 1, 0, 0, 'Permanent failure', '<p>Permanent failure</p>', 1, '', '[]', '{}', '{\"kind\":\"report\",\"id\":\"<orig@example.invalid>\",\"failed\":\"typo@example.invalid\",\"notified\":\"me@example.invalid\",\"delayed\":false}');",
+        )
+        .unwrap();
+        let _ = super::fts_sync::index_message_ids(&mut db, &["m-open-lock".to_owned()]);
+    }
+
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    core.with_state(|s| {
+        s.bg_accounts.entry("a1".to_owned()).or_default().paused_until_ms = u64::MAX;
+        s.updater.mark_startup_ready();
+    });
+
+    // 1. upsertDraft create + edit must sync FTS immediately (even after message_fts_doc already exists).
+    let d1 = core.reply(
+        Window::Compose,
+        &json!({
+            "channel": "mail:upsertDraft",
+            "payload": {
+                "accountId": "a1",
+                "fromAddress": "me@example.invalid",
+                "to": ["friend@example.invalid"],
+                "subject": "InitialDraftWord",
+                "body": "<p>First draft text</p>"
+            }
+        }),
+    );
+    assert_eq!(d1["value"]["success"], true, "{d1}");
+    let draft_id = d1["value"]["data"]["emailId"].as_str().unwrap().to_owned();
+    let draft_rev = d1["value"]["data"]["draftRevision"].as_str().unwrap().to_owned();
+    let _ = core.run_fts_catch_up_slice().unwrap();
+
+    let d2 = core.reply(
+        Window::Compose,
+        &json!({
+            "channel": "mail:upsertDraft",
+            "payload": {
+                "accountId": "a1",
+                "emailId": draft_id,
+                "draftRevision": draft_rev,
+                "fromAddress": "me@example.invalid",
+                "to": ["friend@example.invalid"],
+                "subject": "UpdatedDraftWord",
+                "body": "<p>EditedDraftBodyNeedle content</p>"
+            }
+        }),
+    );
+    assert_eq!(d2["value"]["success"], true, "{d2}");
+
+    let hit_edit = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchLocal", "payload": { "accountId": "a1", "query": "EditedDraftBodyNeedle", "includeSearchPreview": true } }),
+    );
+    assert_eq!(
+        hit_edit["value"]["data"].as_array().unwrap().len(),
+        1,
+        "edited draft must be immediately searchable: {hit_edit}"
+    );
+    let stale_edit = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchLocal", "payload": { "accountId": "a1", "query": "InitialDraftWord" } }),
+    );
+    assert_eq!(
+        stale_edit["value"]["data"].as_array().unwrap().len(),
+        0,
+        "replaced draft subject must not match stale FTS entry: {stale_edit}"
+    );
+
+    // 1b. dsnRedraft save must sync FTS immediately too.
+    let dsn_rev = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:dsnRedraft",
+            "payload": { "action": "review", "accountId": "a1", "emailId": "m-dsn-rep", "bodyEpoch": 0 }
+        }),
+    );
+    assert_eq!(dsn_rev["value"]["success"], true, "{dsn_rev}");
+    let review_token = dsn_rev["value"]["data"]["review"].as_str().unwrap().to_owned();
+    let dsn_save = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:dsnRedraft",
+            "payload": {
+                "action": "save",
+                "accountId": "a1",
+                "emailId": "m-dsn-rep",
+                "bodyEpoch": 0,
+                "review": review_token,
+                "to": "fixed@example.invalid",
+                "confirmed": true
+            }
+        }),
+    );
+    assert_eq!(dsn_save["value"]["success"], true, "{dsn_save}");
+    let dsn_draft_id = dsn_save["value"]["data"]["draftId"].as_str().unwrap().to_owned();
+    let hit_dsn = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchLocal", "payload": { "accountId": "a1", "query": "DsnOriginalUniqueToken" } }),
+    );
+    let hit_dsn_ids: Vec<&str> = hit_dsn["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert!(
+        hit_dsn_ids.contains(&dsn_draft_id.as_str()),
+        "dsnRedraft draft must be immediately searchable: {hit_dsn}"
+    );
+
+    // 2. openEmail hitting fts_sync_gate try_lock() contention must mark dirty/resync, keep LIKE fallback + fresh preview active, and reindex on catch-up!
+    {
+        let _held = core.fts_sync_gate.lock().unwrap();
+        let opened = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:openEmail", "payload": { "accountId": "a1", "emailId": "m-open-lock" } }),
+        );
+        assert_eq!(opened["value"]["success"], true, "{opened}");
+        assert!(
+            core.fts_resync_needed.load(Ordering::SeqCst),
+            "openEmail try_lock() contention must set fts_resync_needed"
+        );
+        let search_while_locked = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:searchLocal", "payload": { "accountId": "a1", "query": "OpenLockBodyNeedle", "includeSearchPreview": true } }),
+        );
+        let locked_hits = search_while_locked["value"]["data"].as_array().unwrap();
+        assert_eq!(
+            locked_hits.len(),
+            1,
+            "search while FTS catch-up is pending must not disable LIKE fallback: {search_while_locked}"
+        );
+        assert!(
+            locked_hits[0]["searchPreview"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("OpenLockBodyNeedle"),
+            "searchPreview for dirty openEmail must read fresh row instead of stale message_fts_doc: {search_while_locked}"
+        );
+    }
+
+    let _ = core.run_fts_catch_up_slice().unwrap();
+    assert!(!core.fts_resync_needed.load(Ordering::SeqCst));
+    assert!(core.fts_dirty_ids_empty());
+    let search_after_catchup = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchLocal", "payload": { "accountId": "a1", "query": "OpenLockBodyNeedle" } }),
+    );
+    assert_eq!(
+        search_after_catchup["value"]["data"].as_array().unwrap().len(),
+        1,
+        "post-catchup search must match reindexed openEmail body via FTS: {search_after_catchup}"
+    );
+}
+
+#[test]
+fn w2b_verify_gmail_label_grace_wakes_with_refreshed_token_and_401_pauses() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let _env_guard = super::handlers::lock_test_env();
+    let captured_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_auth_srv = Arc::clone(&captured_auth);
+    let reject_bad_label = Arc::new(AtomicBool::new(true));
+    let reject_bad_srv = Arc::clone(&reject_bad_label);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos);
+                }
+                let Ok(n) = stream.read(&mut chunk) else {
+                    break None;
+                };
+                if n == 0 {
+                    break None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let req_line = header_str.lines().next().unwrap_or("");
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let auth_val = header_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("authorization")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap_or_default();
+
+            if method == "POST" && path == "/token" {
+                let tok = if reject_bad_srv.load(Ordering::SeqCst) {
+                    "tok-refreshed-live"
+                } else {
+                    "tok-still-401"
+                };
+                let body = json!({
+                    "access_token": tok,
+                    "expires_in": 3600,
+                    "token_type": "Bearer"
+                })
+                .to_string();
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                );
+            } else if method == "DELETE" && path == "/gmail/v1/users/me/labels/Label_Wake" {
+                captured_auth_srv.lock().unwrap().push(auth_val);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if method == "DELETE" && path == "/gmail/v1/users/me/labels/Label_401" {
+                captured_auth_srv.lock().unwrap().push(auth_val);
+                let body = json!({ "error": { "code": 401, "message": "Invalid Credentials" } }).to_string();
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            }
+        }
+    });
+
+    struct Guard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            if let Some(h) = self.1.take() {
+                let _ = h.join();
+            }
+            std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+            std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+        }
+    }
+    let _g = Guard(stop, Some(srv));
+    std::env::set_var(
+        "MORROW_MAIL_TEST_LOOPBACK_JSON",
+        json!({ "gmailPort": port, "tokenPort": port, "folderGraceMs": 60, "nowMs": 2_000_000_000_000_i64 })
+            .to_string(),
+    );
+    std::env::set_var(
+        "MORROW_GOOGLE_OAUTH_JSON",
+        r#"{"installed":{"client_id":"test-cid.apps.googleusercontent.com","client_secret":"test-sec"}}"#,
+    );
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    // Seed an ALREADY-EXPIRED token before grace sleep so wakeup MUST refresh via tokenPort!
+    effects
+        .write_secret(
+            "g1:organize",
+            &json!({
+                "accessToken": "tok-expired-before-sleep",
+                "refreshToken": "rt-wake",
+                "expiresAtMs": 1_000_i64,
+                "grantedScopes": "https://www.googleapis.com/auth/gmail.modify",
+                "googleClientId": "test-cid.apps.googleusercontent.com"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, auth_kind, mail_transport, gmail_generation)
+             VALUES ('g1', 'g@gmail.com', 'g@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', NULL, 1000, 'G', 'oauth2', 'gmail_api', 0);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity, uid_cursor, synced_at, unread, total, initial_sync_done)
+             VALUES ('g1', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 0, 1000, 0, 0, 1),
+                    ('g1', 'WakeLabel', 'WakeLabel', '', 'Label_Wake', 1, 0, 1000, 0, 0, 1),
+                    ('g1', 'BadLabel', 'BadLabel', '', 'Label_401', 1, 0, 1000, 0, 0, 1);",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new_with_settlement(dir.path().to_path_buf(), effects, true).unwrap();
+    core.with_state(|s| {
+        s.bg_accounts.entry("g1".to_owned()).or_default().paused_until_ms = u64::MAX;
+        s.updater.mark_startup_ready();
+    });
+
+    // 1. Grace wakeup re-reads & refreshes expired token instead of using pre-sleep token.
+    let rev1 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:folderManagement",
+            "payload": { "action": "review", "accountId": "g1", "intent": "delete", "folderId": "Label_Wake", "expectedEpoch": 0 }
+        }),
+    );
+    assert_eq!(rev1["value"]["success"], true, "{rev1}");
+    let rev1_id = rev1["value"]["data"]["reviewId"].as_str().unwrap().to_owned();
+    let del1 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:folderManagement",
+            "payload": { "action": "delete", "accountId": "g1", "reviewId": rev1_id, "confirmation": "confirm", "expectedEpoch": 0 }
+        }),
+    );
+    assert_eq!(del1["value"]["success"], true, "{del1}");
+    let op1_id = del1["value"]["data"]["id"].as_str().unwrap().to_owned();
+
+    let deadline1 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let ops = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:folderManagement", "payload": { "action": "operations", "accountId": "g1", "expectedEpoch": 0 } }),
+        );
+        let phase = ops["value"]["data"]["operations"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|o| o["id"] == op1_id))
+            .and_then(|o| o["phase"].as_str())
+            .unwrap_or("");
+        if phase == "deleted" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline1, "timed out waiting for LiveCore grace delete: {ops}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        captured_auth.lock().unwrap().as_slice(),
+        &["Bearer tok-refreshed-live".to_string()],
+        "LiveCore grace wakeup must use refreshed token"
+    );
+
+    // 2. Persistent 401 from Gmail forces refresh once, then pauses (undoable) instead of locking as 'uncertain'.
+    reject_bad_label.store(false, Ordering::SeqCst);
+    let rev2 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:folderManagement",
+            "payload": { "action": "review", "accountId": "g1", "intent": "delete", "folderId": "Label_401", "expectedEpoch": 0 }
+        }),
+    );
+    let rev2_id = rev2["value"]["data"]["reviewId"].as_str().unwrap().to_owned();
+    let del2 = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:folderManagement",
+            "payload": { "action": "delete", "accountId": "g1", "reviewId": rev2_id, "confirmation": "confirm", "expectedEpoch": 0 }
+        }),
+    );
+    assert_eq!(del2["value"]["success"], true, "{del2}");
+    let op2_id = del2["value"]["data"]["id"].as_str().unwrap().to_owned();
+
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let settled_op2 = loop {
+        let ops = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:folderManagement", "payload": { "action": "operations", "accountId": "g1", "expectedEpoch": 0 } }),
+        );
+        let found = ops["value"]["data"]["operations"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|o| o["id"] == op2_id))
+            .cloned()
+            .unwrap();
+        if found["phase"] != "pending" && found["phase"] != "running" {
+            break found;
+        }
+        assert!(std::time::Instant::now() < deadline2, "timed out waiting for 401 pause: {ops}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(settled_op2["phase"], "paused", "{settled_op2}");
+    assert_eq!(settled_op2["canUndo"], true, "{settled_op2}");
+    let undo = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:folderManagement",
+            "payload": { "action": "undo", "accountId": "g1", "operationId": op2_id, "expectedEpoch": 0 }
+        }),
+    );
+    assert_eq!(undo["value"]["success"], true, "{undo}");
+}
+
+#[test]
+fn r4_w1_bug1_recipient_index_invalidates_on_remove_account_and_message_delete() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    effects.write_secret("acct-a", "pw-a").unwrap();
+    effects.write_secret("acct-b", "pw-b").unwrap();
+
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, profile, imap_host, smtp_host, mail_transport)
+             VALUES ('acct-a', 'owner-a@example.invalid', 'custom', 'imap.a.invalid', 'smtp.a.invalid', 'imap'),
+                    ('acct-b', 'owner-b@example.invalid', 'custom', 'imap.b.invalid', 'smtp.b.invalid', 'imap');
+             INSERT INTO folders (account_id, path, name, well_known)
+             VALUES ('acct-a', 'INBOX', 'Inbox', 'inbox'),
+                    ('acct-b', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO messages (id, account_id, folder_path, subject, from_addr, to_json, date_iso, list_sort_ts, is_draft)
+             VALUES ('m-a1', 'acct-a', 'INBOX', 'A mail', 'Alpha Exclusive <alpha-only@example.invalid>', '[]', '2026-12-10T01:00:00Z', 1000, 0),
+                    ('m-b1', 'acct-b', 'INBOX', 'B mail 1', 'Beta Ephemeral <beta-ephemeral@example.invalid>', '[]', '2026-12-10T02:00:00Z', 2000, 0),
+                    ('m-b2', 'acct-b', 'INBOX', 'B mail 2', 'Beta Keep <beta-keep@example.invalid>', '[]', '2026-12-10T03:00:00Z', 3000, 0);",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new_with_settlement(dir.path().to_owned(), effects, true).unwrap();
+    // Warm RecipientIndex before deletions.
+    let s_alpha = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "alpha-only@" } }),
+    );
+    assert_eq!(s_alpha["value"]["data"]["suggestions"].as_array().unwrap().len(), 1);
+    let s_beta = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "beta-ephemeral@" } }),
+    );
+    assert_eq!(s_beta["value"]["data"]["suggestions"].as_array().unwrap().len(), 1);
+
+    // 1. Remove acct-a -> alpha-only@ must no longer be suggested.
+    let removed = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acct-a" } }),
+    );
+    assert_eq!(removed["value"]["success"], true, "{removed}");
+
+    let after_remove = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "alpha-only@" } }),
+    );
+    assert_eq!(
+        after_remove["value"]["data"]["suggestions"],
+        json!([]),
+        "removed account contact leaked in suggestRecipients: {after_remove}"
+    );
+    let beta_still = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "beta-keep@" } }),
+    );
+    assert_eq!(beta_still["value"]["data"]["suggestions"].as_array().unwrap().len(), 1);
+
+    // 2. Delete single message m-b1 directly -> AFTER DELETE trigger must trigger full rebuild.
+    core.close_cached_db();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.pragma_update(None, "trusted_schema", false).unwrap();
+        db.execute("DELETE FROM messages WHERE id = 'm-b1'", []).unwrap();
+    }
+    let after_del = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "beta-ephemeral@" } }),
+    );
+    assert_eq!(
+        after_del["value"]["data"]["suggestions"],
+        json!([]),
+        "deleted message contact leaked in suggestRecipients: {after_del}"
+    );
+    let beta_keep_after = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:suggestRecipients", "payload": { "query": "beta-keep@" } }),
+    );
+    assert_eq!(beta_keep_after["value"]["data"]["suggestions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn r4_w1_bug2_fts_ok_none_remaining_remove_account_and_bg_loop() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    // (a) Ok(None) in sync_after_write & index_restored_messages must mark deferred instead of silently dropping.
+    let dir_none = temp_profile();
+    seed_synthetic_db(dir_none.path());
+    std::fs::write(dir_none.path().join("mail.sqlite.journal"), b"MORROWJ1active").unwrap();
+    let core_none = LiveCore::new(dir_none.path().to_owned(), TestEffects::default()).unwrap();
+
+    super::fts_sync::sync_after_write(
+        &core_none,
+        "mail:listFromNetwork",
+        &json!({ "accountId": "syn-1" }),
+        &json!({ "value": { "success": true, "data": { "emails": [{ "id": "m-none-1" }] } } }),
+    );
+    assert!(
+        core_none.has_pending_fts_resync(),
+        "sync_after_write Ok(None) must mark deferred"
+    );
+    assert!(
+        core_none
+            .snapshot_fts_dirty_ids()
+            .contains(&"m-none-1".to_owned()),
+        "sync_after_write Ok(None) must record dirty id"
+    );
+
+    super::fts_sync::index_restored_messages(&core_none, &["m-restored-none".to_owned()]);
+    assert!(
+        core_none
+            .snapshot_fts_dirty_ids()
+            .contains(&"m-restored-none".to_owned()),
+        "index_restored_messages Ok(None) must record dirty id"
+    );
+
+    // (b) report.remaining == true from catch-up slice (>64 rows) must set fts_resync_needed = true.
+    let dir_cap = temp_profile();
+    super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir_cap.path()).unwrap();
+    {
+        let db = Connection::open(dir_cap.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email) VALUES ('a1', 'a1@example.invalid')",
+            [],
+        )
+        .unwrap();
+        let mut stmt = db
+            .prepare(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+                 VALUES (?1, 'a1', 'INBOX', ?2, 's@example.invalid', '2026-12-10T00:00:00Z', ?3, 'bodytoken')",
+            )
+            .unwrap();
+        for i in 0..80 {
+            stmt.execute(rusqlite::params![format!("m-cap-{i:03}"), format!("Subj {i}"), 1000 + i])
+                .unwrap();
+        }
+    }
+    let core_cap = LiveCore::new(dir_cap.path().to_owned(), TestEffects::default()).unwrap();
+    super::fts_sync::sync_after_write(
+        &core_cap,
+        "mail:listFromNetwork",
+        &json!({ "accountId": "a1" }),
+        &json!({ "value": { "success": true, "data": { "emails": [] } } }),
+    );
+    assert!(
+        core_cap.fts_resync_needed.load(Ordering::SeqCst),
+        "sync_after_write with >64 remaining unindexed rows must set fts_resync_needed = true"
+    );
+
+    // (c) mail:removeAccount must prune all >64 orphan rows in message_fts_doc / message_fts immediately.
+    let dir_rem = temp_profile();
+    let mut eff_rem = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&eff_rem, dir_rem.path()).unwrap();
+    eff_rem.write_secret("acct-del", "pw-1").unwrap();
+    eff_rem.write_secret("acct-keep", "pw-2").unwrap();
+    {
+        let db = Connection::open(dir_rem.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, profile, imap_host, smtp_host, mail_transport)
+             VALUES ('acct-del', 'del@example.invalid', 'custom', 'imap.d.invalid', 'smtp.d.invalid', 'imap'),
+                    ('acct-keep', 'keep@example.invalid', 'custom', 'imap.k.invalid', 'smtp.k.invalid', 'imap');",
+        )
+        .unwrap();
+        let mut stmt = db
+            .prepare(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+                 VALUES (?1, ?2, 'INBOX', 'OrphanTest', 's@example.invalid', '2026-12-10T00:00:00Z', ?3, 'bodytoken')",
+            )
+            .unwrap();
+        let mut del_ids = Vec::new();
+        for i in 0..80 {
+            let id = format!("acct-del:imap:1:{i}");
+            stmt.execute(rusqlite::params![&id, "acct-del", 1000 + i]).unwrap();
+            del_ids.push(id);
+        }
+        for i in 0..5 {
+            let id = format!("acct-keep:imap:1:{i}");
+            stmt.execute(rusqlite::params![&id, "acct-keep", 2000 + i]).unwrap();
+            del_ids.push(id);
+        }
+        drop(stmt);
+        let mut db_mut = db;
+        super::fts_sync::index_message_ids(&mut db_mut, &del_ids).unwrap();
+    }
+    let core_rem = LiveCore::new(dir_rem.path().to_owned(), eff_rem).unwrap();
+    let rem_res = core_rem.reply(
+        Window::Main,
+        &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acct-del" } }),
+    );
+    assert_eq!(rem_res["value"]["success"], true, "{rem_res}");
+    {
+        let ro = Connection::open(dir_rem.path().join(MAIL_DB)).unwrap();
+        let doc_cnt: i64 = ro
+            .query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            doc_cnt, 5,
+            "mail:removeAccount must prune all 80 deleted-account message_fts_doc orphans"
+        );
+        let fts_del_cnt: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM message_fts WHERE message_id LIKE 'acct-del:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_del_cnt, 0);
+    }
+
+    // (d) background_sync_loop runs run_fts_catch_up_slice automatically without accounts/online.
+    let dir_bg = temp_profile();
+    super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir_bg.path()).unwrap();
+    {
+        let db = Connection::open(dir_bg.path().join(MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO accounts (id, email) VALUES ('bg-a', 'bg@example.invalid')",
+            [],
+        )
+        .unwrap();
+        let mut stmt = db
+            .prepare(
+                "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body)
+                 VALUES (?1, 'bg-a', 'INBOX', ?2, 's@example.invalid', '2026-12-10T00:00:00Z', ?3, 'bgneedle')",
+            )
+            .unwrap();
+        for i in 0..80 {
+            stmt.execute(rusqlite::params![format!("m-bg-{i:03}"), format!("BG {i}"), 1000 + i])
+                .unwrap();
+        }
+    }
+    let core_bg =
+        LiveCore::new_with_settlement(dir_bg.path().to_owned(), TestEffects::default(), true)
+            .unwrap();
+    let _ = core_bg.reply(
+        Window::Main,
+        &json!({ "channel": "host:updateStartupReady", "payload": {} }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut indexed_count = 0i64;
+    while Instant::now() < deadline {
+        indexed_count = {
+            let ro = Connection::open_with_flags(
+                dir_bg.path().join(MAIL_DB),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            ro.query_row("SELECT COUNT(*) FROM message_fts_doc", [], |r| r.get(0))
+                .unwrap()
+        };
+        if indexed_count == 80 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        indexed_count, 80,
+        "background_sync_loop must drain all 80 FTS rows via run_fts_catch_up_slice"
+    );
+}
+
+#[test]
+fn r4_w1_bug3_merge_fallback_search_ids_preserves_relevance_and_sort_field() {
+    let dir = temp_profile();
+    super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir.path()).unwrap();
+    {
+        let mut db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email) VALUES ('s1', 's1@example.invalid');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('s1', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO messages (
+               id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+               to_json, date_iso, list_sort_ts, text_body, body_complete
+             ) VALUES
+               ('m-subj-old', 's1', 'INBOX', 'Phoenix Brief', 'z@example.invalid', 'z@example.invalid', 'Zoe',
+                '[\"z_rcpt@example.invalid\"]', '2026-12-01T10:00:00Z', 1000, 'ordinary body', 1),
+               ('m-body-new', 's1', 'INBOX', 'Weekly Digest', 'a@example.invalid', 'a@example.invalid', 'Aaron',
+                '[\"a_rcpt@example.invalid\"]', '2026-12-10T10:00:00Z', 9000, 'mentions phoenix inside body', 1);",
+        )
+        .unwrap();
+        // Index only m-subj-old so search runs FTS + like_fallback_ids merge.
+        super::fts_sync::index_message_ids(&mut db, &["m-subj-old".to_owned()]).unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. Default relevance ranking: subject (6) beats newer body match (1).
+    let rel = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchLocal", "payload": { "accountId": "s1", "query": "phoenix" } }),
+    );
+    assert_eq!(rel["value"]["success"], true, "{rel}");
+    let rel_ids: Vec<&str> = rel["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        rel_ids,
+        vec!["m-subj-old", "m-body-new"],
+        "relevance must rank subject match above newer body match: {rel}"
+    );
+
+    // 2. SortField::Sender ascending -> Aaron ('m-body-new') before Zoe ('m-subj-old').
+    let by_sender = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "s1", "query": "phoenix", "sortBy": "sender", "sortDirection": "asc" }
+        }),
+    );
+    let sender_ids: Vec<&str> = by_sender["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(sender_ids, vec!["m-body-new", "m-subj-old"]);
+
+    // 3. SortField::Subject ascending -> 'Phoenix Brief' ('m-subj-old') before 'Weekly Digest' ('m-body-new').
+    let by_subj = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "s1", "query": "phoenix", "sortBy": "subject", "sortDirection": "asc" }
+        }),
+    );
+    let subj_ids: Vec<&str> = by_subj["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(subj_ids, vec!["m-subj-old", "m-body-new"]);
+
+    // 4. SortField::Recipient descending -> 'z_rcpt' ('m-subj-old') before 'a_rcpt' ('m-body-new').
+    let by_rcpt = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "s1", "query": "phoenix", "sortBy": "recipient", "sortDirection": "desc" }
+        }),
+    );
+    let rcpt_ids: Vec<&str> = by_rcpt["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rcpt_ids, vec!["m-subj-old", "m-body-new"]);
+
+    // 5. SortField::Date ascending -> 1000 ('m-subj-old') before 9000 ('m-body-new').
+    let by_date_asc = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "s1", "query": "phoenix", "sortBy": "date", "sortDirection": "asc" }
+        }),
+    );
+    let date_ids: Vec<&str> = by_date_asc["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(date_ids, vec!["m-subj-old", "m-body-new"]);
+
+    // 6. CJK merged search preserves relevance (subject beats newer body) and dirty FTS rows recompute from fresh message fields.
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO messages (
+               id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, text_body, body_complete
+             ) VALUES
+               ('m-cjk-subj', 's1', 'INBOX', '東京請求書', 'a@example.invalid', '2026-12-01T10:00:00Z', 1000, 'plain', 1),
+               ('m-cjk-body', 's1', 'INBOX', 'Ordinary', 'b@example.invalid', '2026-12-10T10:00:00Z', 9000, '本文に請求書あり', 1);",
+        )
+        .unwrap();
+    }
+    let cjk_rel = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchLocal", "payload": { "accountId": "s1", "query": "請求書" } }),
+    );
+    let cjk_ids: Vec<&str> = cjk_rel["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(cjk_ids, vec!["m-cjk-subj", "m-cjk-body"]);
+}
+
+#[test]
+fn r4_w1_bug5_private_checklists_fail_closed_and_remove_account_cleanup() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    effects.write_secret("acct-1", "pw-1").unwrap();
+    effects.write_secret("acct-2", "pw-2").unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, profile, imap_host, smtp_host, mail_transport)
+             VALUES ('acct-1', 'a1@example.invalid', 'custom', 'imap.1.invalid', 'smtp.1.invalid', 'imap'),
+                    ('acct-2', 'a2@example.invalid', 'custom', 'imap.2.invalid', 'smtp.2.invalid', 'imap');
+             INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, is_draft, draft_pending, body_complete)
+             VALUES ('m-1', 'acct-1', 'INBOX', 'S1', 'x@example.invalid', '2026-12-10T00:00:00Z', 100, 0, 0, 1),
+                    ('m-2', 'acct-2', 'INBOX', 'S2', 'y@example.invalid', '2026-12-10T00:00:00Z', 200, 0, 0, 1);
+             INSERT INTO attachment_bytes (account_id, email_id, attachment_id, filename, mime, data)
+             VALUES ('acct-1', 'm-1', 'att-1', 'a.txt', 'text/plain', X'61'),
+                    ('acct-2', 'm-2', 'att-2', 'b.txt', 'text/plain', X'62');
+             INSERT INTO zip_attachments (account_id, email_id, attachment_id, filename, data)
+             VALUES ('acct-1', 'm-1', 'z-1', 'a.zip', X'504b'),
+                    ('acct-2', 'm-2', 'z-2', 'b.zip', X'504b');",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+    for (acct, msg, txt) in [("acct-1", "m-1", "Item 1"), ("acct-2", "m-2", "Item 2")] {
+        let added = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "reader:privateChecklist",
+                "payload": { "accountId": acct, "messageId": msg, "bodyEpoch": 0, "action": "add", "text": txt }
+            }),
+        );
+        assert_eq!(added["value"]["ok"], true, "{added}");
+    }
+
+    // 1. removeAccount cleans acct-1 checklist keys + attachment_bytes + zip_attachments while preserving acct-2.
+    let removed = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acct-1" } }),
+    );
+    assert_eq!(removed["value"]["success"], true, "{removed}");
+
+    let checklists_raw = std::fs::read_to_string(dir.path().join(super::CHECKLISTS_FILE)).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&checklists_raw).unwrap();
+    let obj = parsed.as_object().unwrap();
+    assert!(!obj.contains_key("acct-1\0m-1"), "acct-1 checklist leaked: {obj:?}");
+    assert!(obj.contains_key("acct-2\0m-2"), "acct-2 checklist missing: {obj:?}");
+
+    {
+        let ro = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        let ab_1: i64 = ro
+            .query_row("SELECT COUNT(*) FROM attachment_bytes WHERE account_id = 'acct-1'", [], |r| r.get(0))
+            .unwrap();
+        let ab_2: i64 = ro
+            .query_row("SELECT COUNT(*) FROM attachment_bytes WHERE account_id = 'acct-2'", [], |r| r.get(0))
+            .unwrap();
+        let za_1: i64 = ro
+            .query_row("SELECT COUNT(*) FROM zip_attachments WHERE account_id = 'acct-1'", [], |r| r.get(0))
+            .unwrap();
+        let za_2: i64 = ro
+            .query_row("SELECT COUNT(*) FROM zip_attachments WHERE account_id = 'acct-2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((ab_1, ab_2, za_1, za_2), (0, 1, 0, 1));
+    }
+
+    // 2. Corrupted or oversized private-checklists.json must return Err and refuse overwrite.
+    let checklist_path = dir.path().join(super::CHECKLISTS_FILE);
+    std::fs::remove_file(&checklist_path).unwrap();
+    assert!(core.read_checklists_store().unwrap().is_empty());
+
+    std::fs::write(&checklist_path, "{corrupt-json").unwrap();
+    assert!(core.read_checklists_store().is_err());
+    let add_on_corrupt = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "reader:privateChecklist",
+            "payload": { "accountId": "acct-2", "messageId": "m-2", "bodyEpoch": 0, "action": "add", "text": "Do not wipe" }
+        }),
+    );
+    assert_eq!(add_on_corrupt["value"]["ok"], false, "{add_on_corrupt}");
+    assert_eq!(
+        std::fs::read_to_string(&checklist_path).unwrap(),
+        "{corrupt-json",
+        "corrupted private-checklists.json must not be overwritten"
+    );
+
+    let oversized = format!("{{\"k\":\"{}\"}}", "a".repeat((super::MAX_CHECKLISTS_BYTES as usize) + 64));
+    std::fs::write(&checklist_path, &oversized).unwrap();
+    assert!(core.read_checklists_store().is_err());
+    let add_on_oversized = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "reader:privateChecklist",
+            "payload": { "accountId": "acct-2", "messageId": "m-2", "bodyEpoch": 0, "action": "add", "text": "Do not wipe" }
+        }),
+    );
+    assert_eq!(add_on_oversized["value"]["ok"], false, "{add_on_oversized}");
+    assert_eq!(
+        std::fs::read_to_string(&checklist_path).unwrap().len(),
+        oversized.len(),
+        "oversized private-checklists.json must not be overwritten"
+    );
+}
+
+#[test]
+fn r4_w1_bug4_remove_account_invalidates_completed_cache_and_delete_releases_uploads() {
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    effects.write_secret("acct-1", "pw-1").unwrap();
+    effects.write_secret("acct-2", "pw-2").unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, profile, imap_host, smtp_host, mail_transport)
+             VALUES ('acct-1', 'a1@example.invalid', 'custom', 'imap.1.invalid', 'smtp.1.invalid', 'imap'),
+                    ('acct-2', 'a2@example.invalid', 'custom', 'imap.2.invalid', 'smtp.2.invalid', 'imap');
+             INSERT INTO folders (account_id, path, name, well_known)
+             VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox'),
+                    ('acct-2', 'INBOX', 'Inbox', 'inbox');
+             INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, attachments_json, body_complete)
+             VALUES ('m-c1', 'acct-1', 'INBOX', 'C1', 'a@example.invalid', '2026-12-10T00:00:00Z', 100,
+                     '[{\"id\":\"att-c1\",\"filename\":\"f1.txt\",\"size\":5,\"mimeType\":\"text/plain\"}]', 1),
+                    ('m-c2', 'acct-2', 'INBOX', 'C2', 'b@example.invalid', '2026-12-10T00:00:00Z', 200,
+                     '[{\"id\":\"att-c2\",\"filename\":\"f2.txt\",\"size\":7,\"mimeType\":\"text/plain\"}]', 1);
+             INSERT INTO attachment_bytes (account_id, email_id, attachment_id, filename, mime, data)
+             VALUES ('acct-1', 'm-c1', 'att-c1', 'f1.txt', 'text/plain', X'3131313131'),
+                    ('acct-2', 'm-c2', 'att-c2', 'f2.txt', 'text/plain', X'32323232323232');",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+    let f1 = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:fetchAttachmentBytes", "payload": { "accountId": "acct-1", "emailId": "m-c1", "attachmentId": "att-c1" } }),
+    );
+    assert_eq!(f1["value"]["success"], true, "{f1}");
+    let f2 = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:fetchAttachmentBytes", "payload": { "accountId": "acct-2", "emailId": "m-c2", "attachmentId": "att-c2" } }),
+    );
+    assert_eq!(f2["value"]["success"], true, "{f2}");
+    let (bytes_before, entries_before) =
+        morrow_attachment_store::store::completed_cache_stats(Some(dir.path()));
+    assert_eq!((bytes_before, entries_before), (12, 2));
+
+    let rem = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acct-1" } }),
+    );
+    assert_eq!(rem["value"]["success"], true, "{rem}");
+    let (bytes_after, entries_after) =
+        morrow_attachment_store::store::completed_cache_stats(Some(dir.path()));
+    assert_eq!(
+        (bytes_after, entries_after),
+        (7, 1),
+        "removeAccount must call CompletedCache::invalidate_account for removed account"
+    );
+
+    // No-DB uploads are cleared on mail:delete when storageUrls/attachments are passed.
+    let nodb_dir = temp_profile();
+    let core_nodb = LiveCore::new(nodb_dir.path().to_owned(), TestEffects::default()).unwrap();
+    let up = core_nodb.reply(
+        Window::Compose,
+        &json!({
+            "channel": "mail:uploadAttachment",
+            "payload": {
+                "filename": "draft.txt",
+                "mimeType": "text/plain",
+                "fileBytes": b"draft-bytes".to_vec()
+            }
+        }),
+    );
+    assert_eq!(up["value"]["success"], true, "{up}");
+    let url = up["value"]["data"]["storageUrl"].as_str().unwrap().to_owned();
+    assert_eq!(
+        morrow_attachment_store::store::upload_cache_stats(Some(nodb_dir.path())).1,
+        1
+    );
+    morrow_attachment_store::store::release_uploads_from_payload(
+        Some(nodb_dir.path()),
+        &json!({ "storageUrl": url }),
+        true,
+    );
+    assert_eq!(
+        morrow_attachment_store::store::upload_cache_stats(Some(nodb_dir.path())).1,
+        0
+    );
+}

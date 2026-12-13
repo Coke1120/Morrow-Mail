@@ -119,7 +119,11 @@ impl DraftBackend {
                         Some(port) => format!("{host}:{port}"),
                         None => host.to_owned(),
                     };
-                    let local = matches!(host, "localhost" | "127.0.0.1" | "::1");
+                    let host_lower = host.to_ascii_lowercase();
+                    let local = matches!(
+                        host_lower.as_str(),
+                        "localhost" | "127.0.0.1" | "::1" | "[::1]"
+                    );
                     let label = format!("API / custom endpoint · {host_port}");
                     (destination, model.clone(), label, local)
                 } else {
@@ -2661,5 +2665,37 @@ mod tests {
             "The model returned an empty draft."
         );
         assert!(core_err.with_state(|s| s.active_drafts.is_empty()));
+    }
+
+    #[test]
+    fn draft_backend_metadata_recognizes_bracketed_ipv6_and_local_hosts() {
+        for (url, expected_local, expected_label_host) in [
+            (
+                "http://[::1]:11434/v1/chat/completions",
+                true,
+                "[::1]:11434",
+            ),
+            ("http://[::1]/v1/chat/completions", true, "[::1]"),
+            ("http://LOCALHOST:11434/v1", true, "localhost:11434"),
+            ("http://127.0.0.1:11434/v1", true, "127.0.0.1:11434"),
+            (
+                "https://api.example.invalid/v1",
+                false,
+                "api.example.invalid",
+            ),
+        ] {
+            let backend = super::DraftBackend::ApiKey {
+                url: url.to_owned(),
+                model: "test-model".to_owned(),
+                api_key: String::new(),
+            };
+            let (_dest, model, label, local) = backend.metadata();
+            assert_eq!(model, "test-model");
+            assert_eq!(local, expected_local, "wrong local flag for {url}");
+            assert_eq!(
+                label,
+                format!("API / custom endpoint · {expected_label_host}")
+            );
+        }
     }
 }

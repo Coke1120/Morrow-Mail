@@ -158,9 +158,9 @@
   function usedAddresses(value, active = recipientAt(value)) {
     const text = String(value ?? "");
     const used = new Set();
-    for (const range of recipientRanges(text)) {
-      if (range.start === active?.start) continue;
-      const email = policy.address(text.slice(range.start, range.end));
+    for (const range of recipientRanges(text, { trailingComments: true })) {
+      if (active && range.start <= active.start && active.end <= range.end) continue;
+      const email = policy.address(text.slice(range.start, range.mailboxEnd ?? range.end));
       if (email) used.add(email);
     }
     return used;

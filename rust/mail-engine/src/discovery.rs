@@ -71,7 +71,7 @@ fn domain(email: &str) -> Option<String> {
     (!local.is_empty() && DOMAIN.is_match(&domain)).then_some(domain)
 }
 
-fn public_host(host: &str) -> Option<String> {
+pub(crate) fn public_host(host: &str) -> Option<String> {
     let host = trim_js(host);
     let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     (DOMAIN.is_match(&host)

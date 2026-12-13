@@ -42,8 +42,11 @@ pub fn max_payload_bytes(channel: &str) -> usize {
             | MailPreviewAttachedMessage
             | MailDownloadAttachmentsZip
             | MailTransferToLocal
+            | MailMoveLocalMessage
             | MailExportLocalMessage
             | MailExportLocalMbox
+            | MailReviewForwardOriginals
+            | MailStageForwardOriginals
             | MailSaveInboxRule
             | MailVacationPut
             | MailListCopyAsTable
@@ -51,8 +54,11 @@ pub fn max_payload_bytes(channel: &str) -> usize {
             | MailToggleStarBatch
             | MailArchiveBatch
             | MailDeleteBatch
+            | MailMoveToFolder
             | MailUndoRemoval
+            | MailRestoreScheduled
             | MailImportGoogleOauth
+            | HostGetDebugLog
             | AiDraftWriteStart
             | AiDraftWriteReplySuggestions
             | HostAiSaveConfig
@@ -345,14 +351,22 @@ mod tests {
             "mail:toggleStarBatch",
             "mail:archiveBatch",
             "mail:deleteBatch",
+            "mail:moveLocalMessage",
+            "mail:moveToFolder",
+            "mail:reviewForwardOriginals",
+            "mail:stageForwardOriginals",
             "mail:undoRemoval",
+            "mail:restoreScheduled",
             "mail:importGoogleOauth",
+            "host:getDebugLog",
             "emailBrain:saveComposeSettings",
             "morrow:configSetSidebarCollapsedFolders",
             "timeline:prepare",
             "reader:privateChecklist",
         ] {
-            assert_eq!(max_payload_bytes(ch), LARGE_MAX_PAYLOAD_BYTES, "{ch}");
+            let cap = max_payload_bytes(ch);
+            assert_eq!(cap, LARGE_MAX_PAYLOAD_BYTES, "{ch}");
+            assert!(cap > DEFAULT_MAX_PAYLOAD_BYTES, "{ch}");
         }
         for ch in [
             "mail:listAccounts",

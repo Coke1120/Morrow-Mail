@@ -703,6 +703,7 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) fts_sync_gate: Arc<Mutex<()>>,
     pub(crate) fts_catch_up_clean: Arc<AtomicBool>,
     pub(crate) fts_resync_needed: Arc<AtomicBool>,
+    pub(crate) fts_dirty_ids: Arc<Mutex<Vec<String>>>,
     pub(crate) scheduled_wake: Arc<ScheduledWake>,
     pub(crate) scheduled_send_gate: Arc<Mutex<()>>,
     scheduled_thread: Arc<Option<ScheduledThreadGuard>>,
@@ -740,6 +741,7 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             fts_sync_gate: Arc::clone(&self.fts_sync_gate),
             fts_catch_up_clean: Arc::clone(&self.fts_catch_up_clean),
             fts_resync_needed: Arc::clone(&self.fts_resync_needed),
+            fts_dirty_ids: Arc::clone(&self.fts_dirty_ids),
             scheduled_wake: Arc::clone(&self.scheduled_wake),
             scheduled_send_gate: Arc::clone(&self.scheduled_send_gate),
             scheduled_thread: Arc::clone(&self.scheduled_thread),
@@ -875,6 +877,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             fts_sync_gate: Arc::new(Mutex::new(())),
             fts_catch_up_clean: Arc::new(AtomicBool::new(false)),
             fts_resync_needed: Arc::new(AtomicBool::new(false)),
+            fts_dirty_ids: Arc::new(Mutex::new(Vec::new())),
             scheduled_wake: Arc::new(ScheduledWake::default()),
             scheduled_send_gate: Arc::new(Mutex::new(())),
             scheduled_thread: Arc::new(None),
@@ -942,6 +945,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 Err(err) => core.push_debug_line("ai.migrate", &err),
             }
             handlers::recover_interrupted_scheduled_sends(&core);
+            handlers::recover_interrupted_mail_actions(&core);
             let worker_core = core.clone_without_scheduler();
             let wake_ref = Arc::clone(&core.scheduled_wake);
             if let Ok(handle) = thread::Builder::new()
@@ -1012,6 +1016,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             fts_sync_gate: Arc::clone(&self.fts_sync_gate),
             fts_catch_up_clean: Arc::clone(&self.fts_catch_up_clean),
             fts_resync_needed: Arc::clone(&self.fts_resync_needed),
+            fts_dirty_ids: Arc::clone(&self.fts_dirty_ids),
             scheduled_wake: Arc::clone(&self.scheduled_wake),
             scheduled_send_gate: Arc::clone(&self.scheduled_send_gate),
             scheduled_thread: Arc::new(None),
@@ -1437,6 +1442,56 @@ impl<E: PlatformEffects> LiveCore<E> {
         guard.close_all();
     }
 
+    pub(crate) fn mark_fts_dirty_ids(&self, ids: &[String]) {
+        self.push_fts_dirty_ids(ids);
+        self.fts_resync_needed.store(true, Ordering::SeqCst);
+        self.fts_catch_up_clean.store(false, Ordering::SeqCst);
+        self.notify_bg_sync_wake();
+    }
+
+    pub(crate) fn push_fts_dirty_ids(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut guard = match self.fts_dirty_ids.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for id in ids {
+            if !id.is_empty() && !guard.contains(id) {
+                guard.push(id.clone());
+            }
+        }
+    }
+
+    pub(crate) fn take_fts_dirty_ids(&self) -> Vec<String> {
+        let mut guard = match self.fts_dirty_ids.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::take(&mut *guard)
+    }
+
+    pub(crate) fn snapshot_fts_dirty_ids(&self) -> Vec<String> {
+        let guard = match self.fts_dirty_ids.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
+    }
+
+    pub(crate) fn fts_dirty_ids_empty(&self) -> bool {
+        let guard = match self.fts_dirty_ids.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.is_empty()
+    }
+
+    pub(crate) fn has_pending_fts_resync(&self) -> bool {
+        self.fts_resync_needed.load(Ordering::SeqCst) || !self.fts_dirty_ids_empty()
+    }
+
     pub fn run_fts_catch_up_slice(&self) -> Result<fts_sync::CatchUpReport, Value> {
         if self.admit_unless_quiescent().is_err() {
             return Ok(fts_sync::CatchUpReport::default());
@@ -1451,32 +1506,72 @@ impl<E: PlatformEffects> LiveCore<E> {
             });
         };
         let _active_guard = async_ipc::ActiveSpokeGuard::enter(&self.active_spokes);
-        let mut report = self.with_effects(|effects| {
-            fts_sync::catch_up_slice_with_mode(
+        self.fts_resync_needed.store(false, Ordering::SeqCst);
+        let first_dirty = self.take_fts_dirty_ids();
+        let (mut report, first_opened) = match self.with_effects(|effects| {
+            fts_sync::catch_up_slice_for_core(
                 effects,
                 &self.directory,
                 fts_sync::CATCH_UP_BATCH_LIMIT,
                 fts_sync::CATCH_UP_SLICE_BUDGET,
                 self.sidecar_mode,
+                &first_dirty,
             )
-        })?;
-        self.fts_catch_up_clean
-            .store(!report.remaining, Ordering::SeqCst);
-        while self.fts_resync_needed.swap(false, Ordering::SeqCst) {
-            let extra = self.with_effects(|effects| {
-                fts_sync::catch_up_slice_with_mode(
-                    effects,
-                    &self.directory,
-                    fts_sync::CATCH_UP_BATCH_LIMIT,
-                    fts_sync::CATCH_UP_SLICE_BUDGET,
-                    self.sidecar_mode,
-                )
-            })?;
-            report.indexed += extra.indexed;
-            report.pruned += extra.pruned;
-            report.remaining = extra.remaining;
-            self.fts_catch_up_clean
-                .store(!report.remaining, Ordering::SeqCst);
+        }) {
+            Ok(res) => res,
+            Err(err) => {
+                self.push_fts_dirty_ids(&first_dirty);
+                self.fts_resync_needed.store(true, Ordering::SeqCst);
+                self.fts_catch_up_clean.store(false, Ordering::SeqCst);
+                return Err(err);
+            }
+        };
+        if !first_opened && !first_dirty.is_empty() {
+            self.push_fts_dirty_ids(&first_dirty);
+        }
+        let mut has_more = report.remaining || !self.fts_dirty_ids_empty();
+        report.remaining = has_more;
+        self.fts_catch_up_clean.store(!has_more, Ordering::SeqCst);
+        if first_opened {
+            while self.fts_resync_needed.swap(false, Ordering::SeqCst)
+                || !self.fts_dirty_ids_empty()
+            {
+                let extra_dirty = self.take_fts_dirty_ids();
+                let (extra, extra_opened) = match self.with_effects(|effects| {
+                    fts_sync::catch_up_slice_for_core(
+                        effects,
+                        &self.directory,
+                        fts_sync::CATCH_UP_BATCH_LIMIT,
+                        fts_sync::CATCH_UP_SLICE_BUDGET,
+                        self.sidecar_mode,
+                        &extra_dirty,
+                    )
+                }) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        self.push_fts_dirty_ids(&extra_dirty);
+                        self.fts_resync_needed.store(true, Ordering::SeqCst);
+                        self.fts_catch_up_clean.store(false, Ordering::SeqCst);
+                        return Err(err);
+                    }
+                };
+                if !extra_opened {
+                    if !extra_dirty.is_empty() {
+                        self.push_fts_dirty_ids(&extra_dirty);
+                    }
+                    report.remaining = true;
+                    self.fts_catch_up_clean.store(false, Ordering::SeqCst);
+                    break;
+                }
+                report.indexed += extra.indexed;
+                report.pruned += extra.pruned;
+                has_more = extra.remaining || !self.fts_dirty_ids_empty();
+                report.remaining = has_more;
+                self.fts_catch_up_clean.store(!has_more, Ordering::SeqCst);
+            }
+        }
+        if report.remaining {
+            self.fts_resync_needed.store(true, Ordering::SeqCst);
         }
         Ok(report)
     }
@@ -1754,12 +1849,15 @@ impl<E: PlatformEffects> LiveCore<E> {
         Ok(settings::recover(contents.as_deref()))
     }
 
-    pub fn read_checklists_store(&self) -> HashMap<String, Vec<private_checklist::ChecklistItem>> {
-        let Ok(Some(contents)) = self.read_optional_text(CHECKLISTS_FILE, MAX_CHECKLISTS_BYTES)
+    pub fn read_checklists_store(
+        &self,
+    ) -> io::Result<HashMap<String, Vec<private_checklist::ChecklistItem>>> {
+        let Some(contents) = self.read_optional_text(CHECKLISTS_FILE, MAX_CHECKLISTS_BYTES)?
         else {
-            return HashMap::new();
+            return Ok(HashMap::new());
         };
-        serde_json::from_str(&contents).unwrap_or_default()
+        serde_json::from_str(&contents)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
     pub fn read_optional_text(&self, filename: &str, max_bytes: u64) -> io::Result<Option<String>> {

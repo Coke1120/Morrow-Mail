@@ -3091,4 +3091,396 @@ mod tests {
         assert_eq!(phase_tampered, "unknown");
         assert_eq!(modify_calls.load(Ordering::SeqCst), 0);
     }
+
+    #[test]
+    fn w2b_verify_gmail_label_delete_401_does_not_lock_uncertain() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Some((method, path, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let body = json!({ "error": { "code": 401, "message": "Invalid Credentials" } }).to_string();
+                let resp = if method == "DELETE" && path == "/gmail/v1/users/me/labels/Label_Stale" {
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let _lock = LOOPBACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set(&json!({ "gmailPort": port, "folderGraceMs": 20 }).to_string());
+        let mut host = TestHost::new("fm-401-not-uncertain");
+        host.secrets.insert(
+            "src".into(),
+            json!({ "accessToken": "tok-expired" }).to_string(),
+        );
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "UPDATE folders SET provider_id = 'Label_Stale' WHERE account_id = 'src' AND path = 'Projects';",
+        )
+        .unwrap();
+        drop(conn);
+
+        let rev = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "review", "accountId": "src", "intent": "delete", "folderId": "Label_Stale", "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        let rev_id = rev["value"]["data"]["reviewId"].as_str().unwrap().to_string();
+        let del = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "delete", "accountId": "src", "reviewId": rev_id, "confirmation": "confirm", "commitNow": true, "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        assert_eq!(del["value"]["success"], false);
+
+        let ops = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "operations", "accountId": "src", "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        let op = ops["value"]["data"]["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["sourceId"] == "Label_Stale")
+            .unwrap()
+            .clone();
+        assert_eq!(op["phase"], "paused", "401 must pause instead of locking uncertain: {op}");
+        assert_eq!(op["canUndo"], true, "paused op must remain cancellable: {op}");
+        let op_id = op["id"].as_str().unwrap().to_string();
+        let undo = dispatch(
+            &mut host,
+            "mail:folderManagement",
+            &json!({ "action": "undo", "accountId": "src", "operationId": op_id, "expectedEpoch": 0 }),
+        )
+        .unwrap();
+        assert_eq!(undo["value"]["success"], true, "undo after 401 must unlock label: {undo}");
+    }
+
+    #[test]
+    fn w2b_verify_cross_mailbox_move_review_null_raw_mime_matches_multiple_copies() {
+        let raw_1 = b"From: a@gmail.com\r\nSubject: First\r\nDate: Fri, 12 Dec 2026 10:00:00 +0000\r\n\r\nBody 1\r\n";
+        let raw_2 = b"From: a@gmail.com\r\nSubject: Second\r\nDate: Fri, 12 Dec 2026 10:01:00 +0000\r\n\r\nBody 2\r\n";
+        let raw_1_b64 = b64url_test_encode(raw_1);
+        let raw_2_b64 = b64url_test_encode(raw_2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let mut seq = 0usize;
+            for mut stream in listener.incoming().flatten() {
+                let Some((method, path, _)) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let reply_json = |code: &str, body: Value| -> Vec<u8> {
+                    let s = body.to_string();
+                    format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        s.len(),
+                        s
+                    )
+                    .into_bytes()
+                };
+                if method == "GET" && path == "/gmail/v1/users/me/messages/gm-1?format=raw" {
+                    let _ = stream.write_all(&reply_json("200 OK", json!({ "id": "gm-1", "raw": raw_1_b64 })));
+                } else if method == "GET" && path == "/gmail/v1/users/me/messages/gm-2?format=raw" {
+                    let _ = stream.write_all(&reply_json("200 OK", json!({ "id": "gm-2", "raw": raw_2_b64 })));
+                } else if method == "POST" && path.starts_with("/gmail/v1/users/me/messages/import") {
+                    seq += 1;
+                    let _ = stream.write_all(&reply_json("200 OK", json!({ "id": format!("gm-dst-{seq}") })));
+                } else if method == "GET" && path == "/gmail/v1/users/me/messages/gm-dst-1?format=raw" {
+                    let _ = stream.write_all(&reply_json("200 OK", json!({ "id": "gm-dst-1", "raw": raw_1_b64 })));
+                } else if method == "GET" && path == "/gmail/v1/users/me/messages/gm-dst-2?format=raw" {
+                    let _ = stream.write_all(&reply_json("200 OK", json!({ "id": "gm-dst-2", "raw": raw_2_b64 })));
+                } else if method == "GET" && path.starts_with("/gmail/v1/users/me/messages/gm-dst-") && path.ends_with("?format=metadata") {
+                    let id = path.trim_start_matches("/gmail/v1/users/me/messages/").trim_end_matches("?format=metadata");
+                    let _ = stream.write_all(&reply_json("200 OK", json!({ "id": id, "labelIds": ["Label_Archive", "UNREAD"] })));
+                } else {
+                    let _ = stream.write_all(&reply_json("404 Not Found", json!({})));
+                }
+            }
+        });
+
+        let _guard = LoopbackGuard::set(json!({ "gmailPort": port, "destGmailPort": port }));
+        let mut host = TestHost::new("multi-copy-review-null-raw-mime");
+        host.secrets.insert("g-src".into(), json!({ "accessToken": "tok-s" }).to_string());
+        host.secrets.insert("g-dst".into(), json!({ "accessToken": "tok-d" }).to_string());
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "DROP TABLE messages;
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER,
+                 uid_validity INTEGER, rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '',
+                 unread INTEGER DEFAULT 1, starred INTEGER DEFAULT 0, is_draft INTEGER DEFAULT 0,
+                 draft_pending INTEGER DEFAULT 0, date_iso TEXT DEFAULT '2026-01-01T00:00:00.000Z'
+             );
+             INSERT INTO accounts (id, email, profile, auth_kind, mail_transport)
+               VALUES ('g-src', 'src@gmail.com', 'gmail', 'oauth2', 'gmail_api'),
+                      ('g-dst', 'dst@gmail.com', 'gmail', 'oauth2', 'gmail_api');
+             INSERT INTO folders (account_id, path, name, well_known, provider_id)
+               VALUES ('g-src', 'Clients', 'Clients', '', 'Label_Clients'),
+                      ('g-dst', 'Archive', 'Archive', '', 'Label_Archive');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, gmail_id, unread, starred)
+               VALUES ('m-1', 'g-src', 'Clients', 10, 1, '<c1@example.invalid>', 'gm-1', 1, 0),
+                      ('m-2', 'g-src', 'Clients', 11, 1, '<c2@example.invalid>', 'gm-2', 1, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        for email_id in ["m-1", "m-2"] {
+            let c_rev = dispatch(
+                &mut host,
+                "mail:crossMailboxCopy",
+                &json!({ "action": "review", "items": [{ "emailId": email_id, "accountId": "g-src" }], "destinationAccountId": "g-dst", "folderId": "Archive" }),
+            )
+            .unwrap();
+            let c_rev_id = c_rev["value"]["data"]["reviewId"].as_str().unwrap().to_string();
+            let copy_res = dispatch(
+                &mut host,
+                "mail:crossMailboxCopy",
+                &json!({ "action": "copy", "reviewId": c_rev_id, "emailId": email_id, "accountId": "g-src" }),
+            )
+            .unwrap();
+            assert_eq!(copy_res["value"]["data"]["phase"], "verified", "{copy_res}");
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let m_rev = dispatch(
+            &mut host,
+            "mail:crossMailboxMove",
+            &json!({
+                "action": "review",
+                "items": [
+                    { "emailId": "m-1", "accountId": "g-src" },
+                    { "emailId": "m-2", "accountId": "g-src" }
+                ],
+                "destinationAccountId": "g-dst",
+                "folderId": "Archive"
+            }),
+        )
+        .unwrap();
+        assert_eq!(m_rev["value"]["success"], true, "{m_rev}");
+        let entries = m_rev["value"]["data"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(
+            !entries[0]["copyReceiptId"].as_str().unwrap_or("").is_empty(),
+            "first raw_mime=NULL message must match its verified copy receipt: {m_rev}"
+        );
+        assert!(
+            !entries[1]["copyReceiptId"].as_str().unwrap_or("").is_empty(),
+            "second raw_mime=NULL message must match its verified copy receipt: {m_rev}"
+        );
+    }
+
+    #[test]
+    fn w2b_gmail_label_grace_wakeup_rereads_secret_provider_and_401_pauses() {
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_auth_srv = Arc::clone(&captured_auth);
+        let mode_401 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mode_401_srv = Arc::clone(&mode_401);
+
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let Some(header_end) = (loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos);
+                    }
+                    let Ok(n) = stream.read(&mut chunk) else {
+                        break None;
+                    };
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }) else {
+                    continue;
+                };
+                let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let req_line = header_str.lines().next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let auth_val = header_str
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                if method == "DELETE" && path.starts_with("/gmail/v1/users/me/labels/") {
+                    captured_auth_srv.lock().unwrap().push(auth_val);
+                    if mode_401_srv.load(Ordering::SeqCst) {
+                        let body = json!({ "error": { "code": 401, "message": "Expired" } }).to_string();
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                            .as_bytes(),
+                        );
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                }
+            }
+        });
+
+        struct SharedProvider {
+            secret_json: Arc<Mutex<String>>,
+            force_refresh_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl crate::ops::FolderSecretProvider for SharedProvider {
+            fn resolve_google_secret_json(
+                &self,
+                _account_id: &str,
+                force_refresh: bool,
+                _failed_token: Option<&str>,
+            ) -> Result<String, OpError> {
+                if force_refresh {
+                    self.force_refresh_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(self.secret_json.lock().unwrap().clone())
+            }
+        }
+
+        let _lock = LOOPBACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set(&json!({ "gmailPort": port, "folderGraceMs": 60 }).to_string());
+        let mut host = TestHost::new("fm-grace-wakeup-provider");
+        let shared_secret = Arc::new(Mutex::new(json!({ "accessToken": "tok-pre-sleep" }).to_string()));
+        let provider = Arc::new(SharedProvider {
+            secret_json: Arc::clone(&shared_secret),
+            force_refresh_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        host.secrets.insert("src".into(), json!({ "accessToken": "tok-pre-sleep" }).to_string());
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "UPDATE folders SET provider_id = 'Label_Wakeup' WHERE account_id = 'src' AND path = 'Projects';
+             INSERT INTO folders (account_id, path, name, well_known, provider_id)
+                VALUES ('src', 'Projects2', 'Projects2', '', 'Label_BadAuth');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let rev = crate::ops::handle_folder_management_with_secret_provider(
+            &host.dir,
+            &json!({ "action": "review", "accountId": "src", "intent": "delete", "folderId": "Label_Wakeup", "expectedEpoch": 0 }),
+            &|k| Ok(host.secrets.get(k).cloned()),
+            Some(provider.clone()),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let rev_id = rev["reviewId"].as_str().unwrap().to_string();
+        let _del = crate::ops::handle_folder_management_with_secret_provider(
+            &host.dir,
+            &json!({ "action": "delete", "accountId": "src", "reviewId": rev_id, "confirmation": "confirm", "expectedEpoch": 0 }),
+            &|k| Ok(host.secrets.get(k).cloned()),
+            Some(provider.clone()),
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        // Simulate OAuth token rotation while the grace timer is sleeping.
+        *shared_secret.lock().unwrap() = json!({ "accessToken": "tok-post-sleep" }).to_string();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let ops = crate::ops::handle_folder_management_with_secret_provider(
+                &host.dir,
+                &json!({ "action": "operations", "accountId": "src", "expectedEpoch": 0 }),
+                &|k| Ok(host.secrets.get(k).cloned()),
+                Some(provider.clone()),
+                &mut |_, _| {},
+            )
+            .unwrap();
+            let phase = ops["operations"][0]["phase"].as_str().unwrap_or("");
+            if phase == "deleted" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for grace wakeup delete completion: {ops}"
+            );
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert_eq!(
+            captured_auth.lock().unwrap().as_slice(),
+            &["Bearer tok-post-sleep".to_string()],
+            "background grace wakeup must re-read latest token instead of stale pre-sleep capture"
+        );
+
+        // Now verify background wakeup hitting persistent 401 calls force_refresh once and settles to paused (never uncertain).
+        mode_401.store(true, Ordering::SeqCst);
+        let rev2 = crate::ops::handle_folder_management_with_secret_provider(
+            &host.dir,
+            &json!({ "action": "review", "accountId": "src", "intent": "delete", "folderId": "Label_BadAuth", "expectedEpoch": 0 }),
+            &|k| Ok(host.secrets.get(k).cloned()),
+            Some(provider.clone()),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let rev2_id = rev2["reviewId"].as_str().unwrap().to_string();
+        let op2 = crate::ops::handle_folder_management_with_secret_provider(
+            &host.dir,
+            &json!({ "action": "delete", "accountId": "src", "reviewId": rev2_id, "confirmation": "confirm", "expectedEpoch": 0 }),
+            &|k| Ok(host.secrets.get(k).cloned()),
+            Some(provider.clone()),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let op2_id = op2["id"].as_str().unwrap().to_string();
+
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let settled_op2 = loop {
+            let ops = crate::ops::handle_folder_management_with_secret_provider(
+                &host.dir,
+                &json!({ "action": "operations", "accountId": "src", "expectedEpoch": 0 }),
+                &|k| Ok(host.secrets.get(k).cloned()),
+                Some(provider.clone()),
+                &mut |_, _| {},
+            )
+            .unwrap();
+            let found = ops["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["id"] == op2_id)
+                .unwrap()
+                .clone();
+            if found["phase"] != "pending" && found["phase"] != "running" {
+                break found;
+            }
+            assert!(std::time::Instant::now() < deadline2, "timed out waiting for 401 pause");
+            thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(settled_op2["phase"], "paused", "{settled_op2}");
+        assert_eq!(settled_op2["canUndo"], true, "{settled_op2}");
+        assert!(provider.force_refresh_calls.load(Ordering::SeqCst) >= 1);
+    }
 }

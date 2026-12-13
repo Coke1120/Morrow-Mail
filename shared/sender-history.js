@@ -13,35 +13,176 @@
     return ADDR_SPEC.test(text);
   }
 
-  function parseSenderAddresses(header) {
+  function splitSenderEntries(header) {
     const text = String(header == null ? "" : header);
-    const angled = [];
-    const pattern = /<([^<>]+)>/g;
-    let match = pattern.exec(text);
-    while (match) {
-      angled.push(String(match[1] || "").trim());
-      match = pattern.exec(text);
+    const entries = [];
+    let start = 0;
+    let quote = false;
+    let commentDepth = 0;
+    let angle = false;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (quote) {
+        if (ch === "\\") { i += 1; continue; }
+        if (ch === '"') quote = false;
+        continue;
+      }
+      if (commentDepth > 0) {
+        if (ch === "\\") { i += 1; continue; }
+        if (ch === "(") commentDepth += 1;
+        else if (ch === ")") commentDepth -= 1;
+        continue;
+      }
+      if (ch === '"') { quote = true; continue; }
+      if (ch === "(" && !angle) { commentDepth = 1; continue; }
+      if (ch === "<") { angle = true; continue; }
+      if (ch === ">") { if (angle) angle = false; continue; }
+      if (!angle && ch === ",") {
+        const piece = text.slice(start, i).trim();
+        if (piece) entries.push(piece);
+        start = i + 1;
+      }
     }
-    const candidates = angled.length ? angled : [text.trim()];
+    const tail = text.slice(start).trim();
+    if (tail) entries.push(tail);
+    return entries;
+  }
+
+  function stripSenderComments(entry) {
+    let out = "";
+    let quote = false;
+    let commentDepth = 0;
+    for (let i = 0; i < entry.length; i += 1) {
+      const ch = entry[i];
+      if (quote) {
+        out += ch;
+        if (ch === "\\" && i + 1 < entry.length) {
+          i += 1;
+          out += entry[i];
+        } else if (ch === '"') {
+          quote = false;
+        }
+        continue;
+      }
+      if (commentDepth > 0) {
+        if (ch === "\\") { i += 1; continue; }
+        if (ch === "(") commentDepth += 1;
+        else if (ch === ")") {
+          commentDepth -= 1;
+          if (commentDepth === 0) out += " ";
+        }
+        continue;
+      }
+      if (ch === '"') { quote = true; out += ch; continue; }
+      if (ch === "(") { commentDepth = 1; continue; }
+      out += ch;
+    }
+    return out.trim();
+  }
+
+  function cleanSenderDisplayName(raw) {
+    const trimmed = String(raw == null ? "" : raw).trim();
+    if (!trimmed) return "";
+    if (/^"(?:[^"\\]|\\.)*"$/.test(trimmed)) {
+      return trimmed.slice(1, -1).replace(/\\(.)/g, "$1").replace(/"/g, "").trim();
+    }
+    return trimmed.replace(/^"(.*)"$/, "$1").replace(/"/g, "").trim();
+  }
+
+  function parseSenderEntry(entry) {
+    const text = String(entry == null ? "" : entry).trim();
+    if (!text) return null;
+    let quote = false;
+    let commentDepth = 0;
+    let inAngle = false;
+    let angleStart = -1;
+    let lastAngle = null;
+    let hasTrailingBody = false;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (quote) {
+        if (ch === "\\") {
+          if (i + 1 >= text.length) return null;
+          i += 1;
+          continue;
+        }
+        if (ch === '"') quote = false;
+        continue;
+      }
+      if (commentDepth > 0) {
+        if (ch === "\\") {
+          if (i + 1 >= text.length) return null;
+          i += 1;
+          continue;
+        }
+        if (ch === "(") commentDepth += 1;
+        else if (ch === ")") commentDepth -= 1;
+        continue;
+      }
+      if (inAngle) {
+        if (ch === "<") return null;
+        if (ch === ">") {
+          lastAngle = { start: angleStart, inner: text.slice(angleStart + 1, i) };
+          inAngle = false;
+          hasTrailingBody = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        quote = true;
+        if (lastAngle) hasTrailingBody = true;
+        continue;
+      }
+      if (ch === "(") { commentDepth = 1; continue; }
+      if (ch === "<") {
+        inAngle = true;
+        angleStart = i;
+        continue;
+      }
+      if (lastAngle && !/\s/.test(ch)) {
+        hasTrailingBody = true;
+      }
+    }
+    if (quote || commentDepth > 0 || inAngle) return null;
+    if (lastAngle) {
+      if (hasTrailingBody) return null;
+      const address = lastAngle.inner.trim();
+      if (!isAddrSpec(address)) return null;
+      const displayName = lastAngle.start > 0 ? cleanSenderDisplayName(text.slice(0, lastAngle.start)) : "";
+      return { address: address, displayName: displayName };
+    }
+    const bare = stripSenderComments(text);
+    if (!isAddrSpec(bare)) return null;
+    return { address: bare, displayName: "" };
+  }
+
+  function parseSenderMailboxes(header) {
+    const mailboxes = [];
+    for (const entry of splitSenderEntries(header)) {
+      const parsed = parseSenderEntry(entry);
+      if (parsed) mailboxes.push(parsed);
+    }
+    return mailboxes;
+  }
+
+  function parseSenderAddresses(header) {
     const kept = [];
-    for (const candidate of candidates) {
-      if (!isAddrSpec(candidate) || kept.indexOf(candidate) >= 0) continue;
-      kept.push(candidate);
+    for (const mailbox of parseSenderMailboxes(header)) {
+      if (kept.indexOf(mailbox.address) >= 0) continue;
+      kept.push(mailbox.address);
     }
     return kept;
   }
 
   function senderHeader(header) {
-    const addresses = parseSenderAddresses(header);
-    const address = addresses[0] || "";
-    if (!address) return { address: "", displayName: "", addresses: [] };
-    const text = String(header == null ? "" : header).trim();
-    const cut = text.indexOf("<");
-    let displayName = "";
-    if (cut > 0) {
-      displayName = text.slice(0, cut).trim().replace(/^"(.*)"$/, "$1").replace(/"/g, "");
+    const mailboxes = parseSenderMailboxes(header);
+    if (!mailboxes.length) return { address: "", displayName: "", addresses: [] };
+    const addresses = [];
+    for (const mailbox of mailboxes) {
+      if (addresses.indexOf(mailbox.address) >= 0) continue;
+      addresses.push(mailbox.address);
     }
-    return { address: address, displayName: displayName, addresses: addresses };
+    return { address: mailboxes[0].address, displayName: mailboxes[0].displayName, addresses: addresses };
   }
 
   function canonicalAddress(address) {

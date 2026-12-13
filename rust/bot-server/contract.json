@@ -21,6 +21,7 @@
     "UNAUTHENTICATED": {"status":401,"message":"The client is not authenticated.","retryable":false,"action":"REPAIR_IN_MORROW"},
     "FORBIDDEN": {"status":403,"message":"This client cannot access that account or operation.","retryable":false,"action":"REVIEW_ACCESS_IN_MORROW"},
     "SEND_OUTCOME_UNKNOWN": {"status":409,"message":"The send outcome is unknown. Morrow will not send it again.","retryable":false},
+    "WRITE_OUTCOME_UNCONFIRMED": {"status":409,"message":"The write outcome is unconfirmed. Morrow will not repeat it automatically.","retryable":false},
     "SEND_REJECTED": {"status":400,"message":"The mail server refused the message.","retryable":false},
     "NOT_FOUND": {"status":404,"message":"That cached item is not available.","retryable":false},
     "ATTACHMENT_NOT_IN_CACHE": {"status":404,"message":"No cached attachment metadata is stored for that index.","retryable":false},

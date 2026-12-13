@@ -12,6 +12,28 @@ pub const DEFAULT_MODEL: &str = "grok-4.7";
 pub const CONSENT_REQUIRED_CODE: &str = "ai-consent-required";
 pub const AUTO_BLOCKED_MSG: &str =
     "Automatic processing is off. Choose Run background AI under Automatic processing in Settings -> AI.";
+const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_bounded_bytes(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_HTTP_BYTES as u64)
+    {
+        return Err("AI response exceeds the output limit.".to_owned());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading AI response: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > MAX_HTTP_BYTES {
+            return Err("AI response exceeds the output limit.".to_owned());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
 
 #[derive(Clone, Debug)]
 pub struct AiConfig {
@@ -94,15 +116,19 @@ pub fn resolve_profile_dir(host: &dyn SpokeHost) -> Option<PathBuf> {
         .or_else(|| resolve_ai_dir(host))
 }
 
+fn trim_js_ws(val: &str) -> &str {
+    val.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
 fn non_empty(val: Option<&str>) -> Option<String> {
-    val.map(str::trim)
+    val.map(trim_js_ws)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
 }
 
 fn read_api_key_secret(host: &dyn SpokeHost) -> Option<String> {
     let raw = host.read_secret("ai:api_key").ok().flatten()?;
-    let trimmed = raw.trim();
+    let trimmed = trim_js_ws(&raw);
     if trimmed.is_empty() {
         return None;
     }
@@ -116,6 +142,28 @@ fn read_api_key_secret(host: &dyn SpokeHost) -> Option<String> {
 }
 
 pub fn load_ai_config(host: &dyn SpokeHost, ai_dir: &Path) -> AiConfig {
+    let env_url = env::var("MORROW_AI_BASE_URL").ok();
+    let env_model = env::var("MORROW_AI_MODEL").ok();
+    let env_api_key = env::var("MORROW_AI_API_KEY").ok();
+    let env_xai_key = env::var("XAI_API_KEY").ok();
+    load_ai_config_with_env(
+        host,
+        ai_dir,
+        env_url.as_deref(),
+        env_model.as_deref(),
+        env_api_key.as_deref(),
+        env_xai_key.as_deref(),
+    )
+}
+
+pub fn load_ai_config_with_env(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    env_url: Option<&str>,
+    env_model: Option<&str>,
+    env_api_key: Option<&str>,
+    env_xai_key: Option<&str>,
+) -> AiConfig {
     let secret_api_key = read_api_key_secret(host);
     let secret_cfg: Value = host
         .read_secret("ai-config")
@@ -125,34 +173,28 @@ pub fn load_ai_config(host: &dyn SpokeHost, ai_dir: &Path) -> AiConfig {
         .unwrap_or_else(|| json!({}));
     let file_cfg = read_json_or(&ai_dir.join("ai.json"), json!({})).unwrap_or_else(|_| json!({}));
 
-    let env_url = env::var("MORROW_AI_BASE_URL").ok();
-    let env_model = env::var("MORROW_AI_MODEL").ok();
-    let env_key = env::var("MORROW_AI_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| env::var("XAI_API_KEY").ok());
-
-    let auth_mode = if file_cfg["authMode"].as_str() == Some("chatgpt")
-        || secret_cfg["authMode"].as_str() == Some("chatgpt")
-    {
+    let raw_auth_mode = non_empty(file_cfg["authMode"].as_str())
+        .or_else(|| non_empty(secret_cfg["authMode"].as_str()));
+    let auth_mode = if raw_auth_mode.as_deref() == Some("chatgpt") {
         "chatgpt".to_owned()
     } else {
         "api_key".to_owned()
     };
 
     AiConfig {
-        base_url: non_empty(env_url.as_deref())
-            .or_else(|| non_empty(file_cfg["baseUrl"].as_str()))
+        base_url: non_empty(file_cfg["baseUrl"].as_str())
             .or_else(|| non_empty(secret_cfg["baseUrl"].as_str()))
+            .or_else(|| non_empty(env_url))
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned()),
-        model: non_empty(env_model.as_deref())
-            .or_else(|| non_empty(file_cfg["model"].as_str()))
+        model: non_empty(file_cfg["model"].as_str())
             .or_else(|| non_empty(secret_cfg["model"].as_str()))
+            .or_else(|| non_empty(env_model))
             .unwrap_or_else(|| DEFAULT_MODEL.to_owned()),
-        api_key: non_empty(env_key.as_deref())
-            .or(secret_api_key)
+        api_key: secret_api_key
             .or_else(|| non_empty(file_cfg["apiKey"].as_str()))
             .or_else(|| non_empty(secret_cfg["apiKey"].as_str()))
+            .or_else(|| non_empty(env_api_key))
+            .or_else(|| non_empty(env_xai_key))
             .unwrap_or_default(),
         auth_mode,
         chatgpt_model: non_empty(file_cfg["chatgptModel"].as_str())
@@ -624,17 +666,17 @@ pub fn chat_completions(
             .await
             .map_err(|e| format!("AI request failed: {e}"))?;
         let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| format!("Failed reading AI response: {e}"))?;
+        let bytes = read_bounded_bytes(resp).await?;
         if !status.is_success() {
-            let preview: String = body.chars().take(240).collect();
+            let lossy = String::from_utf8_lossy(&bytes);
+            let preview: String = lossy.chars().take(240).collect();
             return Err(format!(
                 "AI endpoint returned HTTP {}: {preview}",
                 status.as_u16()
             ));
         }
+        let body =
+            String::from_utf8(bytes).map_err(|e| format!("Failed reading AI response: {e}"))?;
         if is_chatgpt {
             return parse_chatgpt_responses_body(&body);
         }
@@ -673,4 +715,100 @@ pub fn extract_json(raw: &str) -> Result<Value, String> {
         }
     }
     Err("The model did not return valid JSON.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morrow_ipc_dispatcher::Window;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct StubHost;
+    impl SpokeHost for StubHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            None
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn chat_completions_rejects_oversized_streaming_response_before_full_buffer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent_bytes = Arc::new(AtomicUsize::new(0));
+        let sent_ref = Arc::clone(&sent_bytes);
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf);
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if stream.write_all(header.as_bytes()).is_err() {
+                    return;
+                }
+                let chunk_payload = vec![b'a'; 64 * 1024];
+                let chunk_frame = format!("{:x}\r\n", chunk_payload.len());
+                // Attempt to stream 16 MiB (well over 4 MiB cap) and stop once client closes socket.
+                for _ in 0..256 {
+                    if stream.write_all(chunk_frame.as_bytes()).is_err()
+                        || stream.write_all(&chunk_payload).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                    {
+                        break;
+                    }
+                    sent_ref.fetch_add(chunk_payload.len(), Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+            }
+        });
+
+        let cfg = AiConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "synthetic-model".to_owned(),
+            api_key: "sk-test-1234".to_owned(),
+            auth_mode: "api_key".to_owned(),
+            chatgpt_model: String::new(),
+            chatgpt_endpoint: String::new(),
+        };
+        let err = chat_completions(
+            &StubHost,
+            &cfg,
+            vec![json!({ "role": "user", "content": "hi" })],
+            0.0,
+        )
+        .unwrap_err();
+        let _ = server.join();
+        assert!(
+            err.contains("output limit") || err.contains("too large"),
+            "expected explicit size-limit error, got: {err}"
+        );
+        // Must abort early rather than buffering all 8 MiB.
+        assert!(
+            sent_bytes.load(Ordering::SeqCst) < 6 * 1024 * 1024,
+            "server streamed too many bytes before client aborted: {}",
+            sent_bytes.load(Ordering::SeqCst)
+        );
+    }
 }
