@@ -1014,7 +1014,15 @@ impl LocalStore {
                 "INSERT INTO transfers(source_key,destination,message_id,status,detail)
                  VALUES(?1,?2,?3,'copied','')
                  ON CONFLICT(source_key,destination) DO UPDATE
-                 SET message_id = excluded.message_id, status = excluded.status, detail = excluded.detail",
+                 SET message_id = excluded.message_id,
+                     status = CASE
+                         WHEN transfers.status IN ('moved', 'remote_unknown') THEN transfers.status
+                         ELSE excluded.status
+                     END,
+                     detail = CASE
+                         WHEN transfers.status IN ('moved', 'remote_unknown') THEN transfers.detail
+                         ELSE excluded.detail
+                     END",
                 params![source_key, destination, id],
             )?;
             if let Some(job) = updated_job {
@@ -1235,6 +1243,10 @@ fn register_functions(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+fn is_remote_finalized(status: &str) -> bool {
+    matches!(status, "moved" | "remote_unknown")
+}
+
 fn reconcile_moved_message_transfers(
     tx: &rusqlite::Transaction<'_>,
     message_id: &str,
@@ -1256,7 +1268,7 @@ fn reconcile_moved_message_transfers(
     drop(stmt);
 
     for (source_key, old_dest, status, detail) in rows {
-        let remote_finalized = matches!(status.as_str(), "moved" | "remote_unknown");
+        let remote_finalized = is_remote_finalized(&status);
         if destination == TRASH_ID {
             if !remote_finalized {
                 tx.execute(
@@ -1283,19 +1295,34 @@ fn reconcile_moved_message_transfers(
             .optional()?;
         match existing_live {
             None => {
+                // Preserve an existing trashed finalized receipt when moving a non-finalized local copy into destination.
+                let existing_dest: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT status, detail FROM transfers WHERE source_key = ?1 AND destination = ?2",
+                        params![source_key, destination],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
                 tx.execute(
                     "DELETE FROM transfers WHERE source_key = ?1 AND destination = ?2",
                     params![source_key, destination],
                 )?;
-                tx.execute(
-                    "UPDATE transfers SET destination = ?1 WHERE source_key = ?2 AND destination = ?3",
-                    params![destination, source_key, old_dest],
-                )?;
+                if let Some((dest_status, dest_detail)) = existing_dest
+                    .filter(|(s, _)| !remote_finalized && is_remote_finalized(s))
+                {
+                    tx.execute(
+                        "UPDATE transfers SET destination = ?1, status = ?2, detail = ?3 WHERE source_key = ?4 AND destination = ?5",
+                        params![destination, dest_status, dest_detail, source_key, old_dest],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE transfers SET destination = ?1 WHERE source_key = ?2 AND destination = ?3",
+                        params![destination, source_key, old_dest],
+                    )?;
+                }
             }
             Some(existing_status) => {
-                if remote_finalized
-                    && !matches!(existing_status.as_str(), "moved" | "remote_unknown")
-                {
+                if remote_finalized && !is_remote_finalized(&existing_status) {
                     tx.execute(
                         "UPDATE transfers SET status = ?1, detail = ?2 WHERE source_key = ?3 AND destination = ?4",
                         params![status, detail, source_key, destination],
