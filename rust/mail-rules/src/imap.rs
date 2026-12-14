@@ -107,11 +107,17 @@ impl<'a> Message<'a> {
         let row = self.row;
         self.fields[index].get_or_init(|| {
             let value = match index {
-                0 => text_of(if js::truthy(&row["from"]) {
-                    &row["from"]
-                } else {
-                    &row["from_addr"]
-                }),
+                0 => {
+                    let from_part = first_non_empty(&[&row["from"], &row["from_addr"]]);
+                    let addr_part = first_non_empty(&[&row["fromAddress"], &row["from_address"]]);
+                    if from_part.is_empty() {
+                        addr_part
+                    } else if addr_part.is_empty() || from_part == addr_part {
+                        from_part
+                    } else {
+                        format!("{from_part} {addr_part}")
+                    }
+                }
                 1 => {
                     let to = row
                         .get("to")
@@ -339,5 +345,29 @@ mod tests {
             { "uid": 1, "from": "anyone@example.com" }
         ]);
         assert!(plan_imap(&rules, &messages).is_empty());
+    }
+
+    #[test]
+    fn general_rule_field_zero_reads_from_address_variants() {
+        let rules = json!([
+            {
+                "id": "gen-addr",
+                "kind": "general",
+                "enabled": true,
+                "position": 1,
+                "sinceUid": 0,
+                "match": { "from": "billing@example.com" },
+                "actions": { "moveToId": "Invoices", "stopProcessing": true }
+            }
+        ]);
+        let messages = json!([
+            { "uid": 1, "fromAddress": "Billing@Example.com" },
+            { "uid": 2, "from_address": "billing@example.com" },
+            { "uid": 3, "from": "Display Only", "fromAddress": "billing@example.com" },
+            { "uid": 4, "from": "Display Only", "fromAddress": "other@example.com" }
+        ]);
+        let steps = plan_imap(&rules, &messages);
+        let matched_uids: Vec<f64> = steps.iter().map(|s| s.uid).collect();
+        assert_eq!(matched_uids, vec![1.0, 2.0, 3.0]);
     }
 }
