@@ -698,6 +698,50 @@ pub fn upsert_account_and_folders(
     let tx = db
         .transaction()
         .map_err(|_| fail("storage", "Could not start account transaction."))?;
+    if input.auth_kind == "password"
+        && input.mail_transport == "imap"
+        && !enable_gmail_api
+        && cols.contains("auth_kind")
+        && cols.contains("mail_transport")
+    {
+        if existing {
+            let existing_mode: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT COALESCE(auth_kind, 'password'), COALESCE(mail_transport, 'imap')
+                     FROM accounts WHERE id = ?1 LIMIT 1",
+                    [input.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| fail("storage", "Could not inspect existing account."))?;
+            if existing_mode
+                .as_ref()
+                .is_some_and(|(ak, mt)| ak != "password" || mt != "imap")
+            {
+                return Err(fail(
+                    "conflict",
+                    "This email address is already connected with OAuth. Reconnect or remove that account instead of replacing it with IMAP password credentials.",
+                ));
+            }
+        }
+        let conflicting_email: Option<String> = tx
+            .query_row(
+                "SELECT id FROM accounts
+                 WHERE LOWER(TRIM(email)) = LOWER(TRIM(?1))
+                   AND (COALESCE(auth_kind, 'password') != 'password' OR COALESCE(mail_transport, 'imap') != 'imap')
+                 LIMIT 1",
+                [input.email],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| fail("storage", "Could not inspect existing accounts."))?;
+        if conflicting_email.is_some() {
+            return Err(fail(
+                "conflict",
+                "This email address is already connected with OAuth. Reconnect or remove that account instead of replacing it with IMAP password credentials.",
+            ));
+        }
+    }
     if existing {
         if cols.contains("auth_kind") && cols.contains("mail_transport") {
             tx.execute(
@@ -1185,6 +1229,7 @@ pub fn remove_account(db: &mut Connection, account_id: &str) -> Result<(), Value
         "folders",
         "messages",
         "inbox_rules",
+        "blocked_sender_rules",
         "scheduled_sends",
         "signatures",
         "signature_domains",
@@ -1202,6 +1247,8 @@ pub fn remove_account(db: &mut Connection, account_id: &str) -> Result<(), Value
         "mail_folder_counts",
         "mail_summary_revision",
         "mail_changes",
+        "attachment_bytes",
+        "zip_attachments",
     ] {
         if table_exists(&tx, table) {
             let _ = tx.execute(
@@ -1803,6 +1850,32 @@ fn prepare_and_run_upsert<'a>(
     stmt.execute(rusqlite::params_from_iter(values))
 }
 
+fn build_has_attachments_update_sql(
+    existing_prefix: &str,
+    incoming_expr: &str,
+    preserve_guard: Option<&str>,
+) -> String {
+    let guard_clause = preserve_guard
+        .map(|g| format!("WHEN {g} THEN COALESCE({existing_prefix}has_attachments, 0) "))
+        .unwrap_or_default();
+    format!(
+        "has_attachments = CASE {guard_clause}WHEN {incoming_expr} != 0 THEN 1 ELSE COALESCE({existing_prefix}has_attachments, 0) END"
+    )
+}
+
+fn build_attachments_json_update_sql(
+    existing_prefix: &str,
+    incoming_expr: &str,
+    preserve_guard: Option<&str>,
+) -> String {
+    let guard_clause = preserve_guard
+        .map(|g| format!("WHEN {g} THEN COALESCE({existing_prefix}attachments_json, '[]') "))
+        .unwrap_or_default();
+    format!(
+        "attachments_json = CASE {guard_clause}WHEN {incoming_expr} != '[]' AND {incoming_expr} != '' THEN {incoming_expr} ELSE COALESCE({existing_prefix}attachments_json, '[]') END"
+    )
+}
+
 fn build_compact_upsert_synced_sql(mcols: &HashSet<String>) -> String {
     let mut cols = vec![
         "id",
@@ -1891,15 +1964,28 @@ fn build_compact_upsert_synced_sql(mcols: &HashSet<String>) -> String {
             "html_body = COALESCE(excluded.html_body, messages.html_body)".to_owned()
         });
     }
+    let preserve_complete_attachments_guard = if has_complete {
+        if mcols.contains("is_draft") {
+            Some("COALESCE(messages.is_draft, 0) = 0 AND COALESCE(messages.body_complete, 0) = 1 AND COALESCE(excluded.body_complete, 0) = 0")
+        } else {
+            Some("COALESCE(messages.body_complete, 0) = 1 AND COALESCE(excluded.body_complete, 0) = 0")
+        }
+    } else {
+        None
+    };
     if mcols.contains("has_attachments") {
-        updates.push(
-            "has_attachments = CASE WHEN excluded.has_attachments != 0 THEN 1 ELSE COALESCE(messages.has_attachments, 0) END".to_owned(),
-        );
+        updates.push(build_has_attachments_update_sql(
+            "messages.",
+            "excluded.has_attachments",
+            preserve_complete_attachments_guard,
+        ));
     }
     if mcols.contains("attachments_json") {
-        updates.push(
-            "attachments_json = CASE WHEN excluded.attachments_json != '[]' AND excluded.attachments_json != '' THEN excluded.attachments_json ELSE COALESCE(messages.attachments_json, '[]') END".to_owned(),
-        );
+        updates.push(build_attachments_json_update_sql(
+            "messages.",
+            "excluded.attachments_json",
+            preserve_complete_attachments_guard,
+        ));
     }
     if has_complete {
         updates.push(
@@ -2461,17 +2547,32 @@ pub fn reconcile_gmail_folder_sync(
                         ));
                         vals.push(i64::from(msg.body_complete).into());
                     }
+                    let preserve_complete_attachments_guard = if !msg.body_complete {
+                        if mcols.contains("is_draft") {
+                            Some("COALESCE(is_draft, 0) = 0 AND COALESCE(body_complete, 0) = 1")
+                        } else {
+                            Some("COALESCE(body_complete, 0) = 1")
+                        }
+                    } else {
+                        None
+                    };
                     if mcols.contains("has_attachments") {
                         let p = vals.len() + 1;
-                        sets.push(format!(
-                            "has_attachments = CASE WHEN ?{p} != 0 THEN 1 ELSE COALESCE(has_attachments, 0) END"
+                        let expr = format!("?{p}");
+                        sets.push(build_has_attachments_update_sql(
+                            "",
+                            &expr,
+                            preserve_complete_attachments_guard,
                         ));
                         vals.push(i64::from(msg.has_attachments).into());
                     }
                     if mcols.contains("attachments_json") {
                         let p = vals.len() + 1;
-                        sets.push(format!(
-                            "attachments_json = CASE WHEN ?{p} != '[]' AND ?{p} != '' THEN ?{p} ELSE COALESCE(attachments_json, '[]') END"
+                        let expr = format!("?{p}");
+                        sets.push(build_attachments_json_update_sql(
+                            "",
+                            &expr,
+                            preserve_complete_attachments_guard,
                         ));
                         vals.push(msg.attachments_json.unwrap_or("[]").to_owned().into());
                     }
@@ -3148,22 +3249,59 @@ pub fn record_unknown_delivery_recovery(
     );
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubmittedDraftRemoteRef {
+    pub folder_path: String,
+    pub uid: i64,
+    pub uid_validity: i64,
+    pub gmail_id: Option<String>,
+    pub gmail_draft_id: Option<String>,
+}
+
+fn refresh_folder_total(db: &Connection, account_id: &str, folder_path: &str) {
+    if folder_path.trim().is_empty()
+        || !table_exists(db, "folders")
+        || !table_exists(db, "messages")
+    {
+        return;
+    }
+    let fcols = table_columns(db, "folders");
+    if !fcols.contains("total") {
+        return;
+    }
+    let _ = db.execute(
+        "UPDATE folders
+         SET total = (SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2)
+         WHERE account_id = ?1 AND path = ?2",
+        params![account_id, folder_path],
+    );
+}
+
 pub fn cleanup_submitted_draft(
     db: &Connection,
     account_id: &str,
     draft_id: Option<&str>,
     draft_revision: Option<&str>,
 ) -> bool {
+    cleanup_submitted_draft_with_remote(db, account_id, draft_id, draft_revision).0
+}
+
+pub fn cleanup_submitted_draft_with_remote(
+    db: &Connection,
+    account_id: &str,
+    draft_id: Option<&str>,
+    draft_revision: Option<&str>,
+) -> (bool, Option<SubmittedDraftRemoteRef>) {
     let Some(did) = draft_id.filter(|s| !s.is_empty()) else {
-        return true;
+        return (true, None);
     };
     let Some(rev) =
         draft_revision.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     else {
-        return false;
+        return (false, None);
     };
     if !table_exists(db, "messages") {
-        return false;
+        return (false, None);
     }
     let cols = table_columns(db, "messages");
     let col_or_null = |col: &str| {
@@ -3179,24 +3317,40 @@ pub fn cleanup_submitted_draft(
                 COALESCE(from_addr, ''), {from_address}, {from_display_name},
                 COALESCE(to_json, '[]'), COALESCE(cc_json, '[]'), COALESCE(bcc_json, '[]'),
                 html_body, text_body, COALESCE(attachments_json, '[]'),
-                COALESCE(date_iso, ''), {disposition_json}
+                COALESCE(date_iso, ''), {disposition_json},
+                {uid}, {uid_validity}, {gmail_id}, {gmail_draft_id}
          FROM messages WHERE id = ?1 AND account_id = ?2 AND is_draft = 1",
         from_address = col_or_null("from_address"),
         from_display_name = col_or_null("from_display_name"),
         disposition_json = col_or_null("disposition_json"),
+        uid = col_or_null("uid"),
+        uid_validity = col_or_null("uid_validity"),
+        gmail_id = col_or_null("gmail_id"),
+        gmail_draft_id = col_or_null("gmail_draft_id"),
     );
     let row = db
         .query_row(&sql, params![did, account_id], |r| {
+            let folder_path: String = r.get(2)?;
             let from_addr: String = r.get(7)?;
             let from_address = r
                 .get::<_, Option<String>>(8)?
                 .unwrap_or_else(|| bare_address(&from_addr));
             let from_display_name = r.get::<_, Option<String>>(9)?.unwrap_or_default();
             let disposition_json = r.get::<_, Option<String>>(17)?;
+            let uid = r.get::<_, Option<i64>>(18)?.unwrap_or(0);
+            let uid_validity = r.get::<_, Option<i64>>(19)?.unwrap_or(0);
+            let gmail_id = r
+                .get::<_, Option<String>>(20)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let gmail_draft_id = r
+                .get::<_, Option<String>>(21)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             let mut parts = vec![
                 json!(r.get::<_, String>(0)?),
                 json!(r.get::<_, String>(1)?),
-                json!(r.get::<_, String>(2)?),
+                json!(folder_path.clone()),
                 json!(r.get::<_, Option<String>>(3)?),
                 json!(r.get::<_, String>(4)?),
                 json!(r.get::<_, Option<String>>(5)?),
@@ -3223,23 +3377,39 @@ pub fn cleanup_submitted_draft(
                     parts.push(json!(from_display_name));
                 }
             }
-            Ok(parts)
+            Ok((
+                parts,
+                SubmittedDraftRemoteRef {
+                    folder_path,
+                    uid,
+                    uid_validity,
+                    gmail_id,
+                    gmail_draft_id,
+                },
+            ))
         })
         .optional()
         .ok()
         .flatten();
-    let Some(parts) = row else {
-        return true;
+    let Some((parts, remote_ref)) = row else {
+        return (true, None);
     };
     let candidate = sha256_hex(&serde_json::to_vec(&parts).unwrap_or_default());
     if candidate != rev && rev != sha256_hex(did.as_bytes()) {
-        return false;
+        return (false, None);
     }
-    let _ = db.execute(
-        "DELETE FROM messages WHERE id = ?1 AND account_id = ?2 AND is_draft = 1",
-        params![did, account_id],
-    );
-    true
+    let deleted = db
+        .execute(
+            "DELETE FROM messages WHERE id = ?1 AND account_id = ?2 AND is_draft = 1",
+            params![did, account_id],
+        )
+        .unwrap_or(0);
+    if deleted > 0 {
+        refresh_folder_total(db, account_id, &remote_ref.folder_path);
+        (true, Some(remote_ref))
+    } else {
+        (true, None)
+    }
 }
 
 pub struct SentMessageLocal<'a> {
@@ -3386,6 +3556,7 @@ pub fn file_sent_message_locally(db: &Connection, info: &SentMessageLocal<'_>) -
             [&email_id],
         );
     }
+    refresh_folder_total(db, info.account_id, &sent_path);
     Some(email_id)
 }
 
@@ -4415,5 +4586,515 @@ mod tests {
         let nul_req = validate_outgoing_from(&base, Some("sender@example.test\0"), None)
             .unwrap_err();
         assert_eq!(nul_req["value"]["error"]["code"], "invalid_from");
+    }
+
+    #[test]
+    fn r10_remove_account_cleans_attachment_bytes_and_zip_attachments() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r10-rm-att-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        let mut db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL);
+             CREATE TABLE attachment_bytes (
+                 account_id TEXT NOT NULL,
+                 email_id TEXT NOT NULL,
+                 attachment_id TEXT NOT NULL,
+                 filename TEXT,
+                 mime TEXT,
+                 data BLOB NOT NULL,
+                 PRIMARY KEY (account_id, email_id, attachment_id)
+             );
+             CREATE TABLE zip_attachments (
+                 account_id TEXT NOT NULL,
+                 email_id TEXT NOT NULL,
+                 attachment_id TEXT NOT NULL,
+                 filename TEXT,
+                 data BLOB NOT NULL,
+                 PRIMARY KEY (account_id, email_id, attachment_id)
+             );
+             INSERT INTO accounts (id, email) VALUES ('acct-1', 'a1@ex.test'), ('acct-2', 'a2@ex.test');
+             INSERT INTO messages (id, account_id) VALUES ('m-1', 'acct-1'), ('m-2', 'acct-2');
+             INSERT INTO attachment_bytes VALUES ('acct-1', 'm-1', 'att-1', 'a.txt', 'text/plain', X'61'),
+                                                 ('acct-2', 'm-2', 'att-2', 'b.txt', 'text/plain', X'62');
+             INSERT INTO zip_attachments VALUES ('acct-1', 'm-1', 'z-1', 'a.zip', X'504b'),
+                                                ('acct-2', 'm-2', 'z-2', 'b.zip', X'504b');",
+        )
+        .unwrap();
+
+        remove_account(&mut db, "acct-1").unwrap();
+
+        let count = |conn: &Connection, table: &str, acct: &str| -> i64 {
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1"),
+                [acct],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count(&db, "attachment_bytes", "acct-1"), 0);
+        assert_eq!(count(&db, "zip_attachments", "acct-1"), 0);
+        assert_eq!(count(&db, "attachment_bytes", "acct-2"), 1);
+        assert_eq!(count(&db, "zip_attachments", "acct-2"), 1);
+
+        // Removing an account when attachment_bytes / zip_attachments tables are absent must still succeed.
+        db.execute_batch("DROP TABLE attachment_bytes; DROP TABLE zip_attachments;")
+            .unwrap();
+        remove_account(&mut db, "acct-2").unwrap();
+        let remaining_accts: i64 = db
+            .query_row("SELECT COUNT(*) FROM accounts WHERE id = 'acct-2'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining_accts, 0);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_w2_remove_account_cleans_blocked_sender_rules() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+             CREATE TABLE blocked_sender_rules (
+                 account_id TEXT NOT NULL,
+                 rule_id TEXT NOT NULL,
+                 sender_email TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (account_id, rule_id)
+             );
+             INSERT INTO accounts (id, email) VALUES ('acct-1', 'a1@ex.test'), ('acct-2', 'a2@ex.test');
+             INSERT INTO blocked_sender_rules VALUES
+                 ('acct-1', 'rule-1', 'spam@bad.test', 100),
+                 ('acct-1', 'rule-2', 'phish@bad.test', 101),
+                 ('acct-2', 'rule-3', 'other@bad.test', 102);",
+        )
+        .unwrap();
+
+        remove_account(&mut db, "acct-1").unwrap();
+        let acct1_rules: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM blocked_sender_rules WHERE account_id = 'acct-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let acct2_rules: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM blocked_sender_rules WHERE account_id = 'acct-2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(acct1_rules, 0);
+        assert_eq!(acct2_rules, 1);
+
+        db.execute_batch("DROP TABLE blocked_sender_rules;").unwrap();
+        remove_account(&mut db, "acct-2").unwrap();
+    }
+
+    #[test]
+    fn r10_w2_draft_send_updates_drafts_and_sent_folder_totals() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+             CREATE TABLE folders (
+                 account_id TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 well_known TEXT,
+                 provider_id TEXT,
+                 unread INTEGER NOT NULL DEFAULT 0,
+                 total INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL DEFAULT 0,
+                 uid_validity INTEGER NOT NULL DEFAULT 0,
+                 thread_id TEXT NOT NULL DEFAULT '',
+                 rfc_message_id TEXT,
+                 in_reply_to TEXT,
+                 subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '',
+                 from_addr TEXT NOT NULL DEFAULT '',
+                 from_address TEXT,
+                 from_display_name TEXT,
+                 to_json TEXT NOT NULL DEFAULT '[]',
+                 cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]',
+                 recipient_headers_json TEXT,
+                 html_body TEXT,
+                 text_body TEXT,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 attachments_json TEXT NOT NULL DEFAULT '[]',
+                 date_iso TEXT NOT NULL DEFAULT '',
+                 list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                 unread INTEGER NOT NULL DEFAULT 0,
+                 is_draft INTEGER NOT NULL DEFAULT 0,
+                 draft_pending INTEGER NOT NULL DEFAULT 0,
+                 body_complete INTEGER NOT NULL DEFAULT 0,
+                 has_body INTEGER NOT NULL DEFAULT 0,
+                 gmail_id TEXT,
+                 gmail_draft_id TEXT,
+                 list_unsubscribe_json TEXT
+             );
+             INSERT INTO accounts VALUES ('acct-1', 'owner@ex.test');
+             INSERT INTO folders VALUES
+                 ('acct-1', 'Drafts', 'Drafts', 'drafts', 'DRAFT', 0, 2),
+                 ('acct-1', 'Sent', 'Sent', 'sentitems', 'SENT', 0, 1);
+             INSERT INTO messages (
+                 id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id,
+                 subject, from_addr, to_json, date_iso, is_draft, gmail_id, gmail_draft_id
+             ) VALUES
+                 ('d-1', 'acct-1', 'Drafts', 41, 71, 't1', '<m1@ex.test>', 'S1', 'owner@ex.test', '[]', '2026-12-10T00:00:00Z', 1, 'gm-d1', 'gdraft-1'),
+                 ('d-2', 'acct-1', 'Drafts', 42, 71, 't2', '<m2@ex.test>', 'S2', 'owner@ex.test', '[]', '2026-12-10T00:01:00Z', 1, NULL, NULL),
+                 ('s-1', 'acct-1', 'Sent', 10, 72, 't0', '<s1@ex.test>', 'Prev', 'owner@ex.test', '[]', '2026-12-09T00:00:00Z', 0, NULL, NULL);",
+        )
+        .unwrap();
+
+        let bad_rev = "0".repeat(64);
+        assert_eq!(
+            cleanup_submitted_draft_with_remote(&db, "acct-1", Some("d-1"), Some(&bad_rev)),
+            (false, None)
+        );
+        let rev = sha256_hex(b"d-1");
+        let (ok_clean, remote_ref) =
+            cleanup_submitted_draft_with_remote(&db, "acct-1", Some("d-1"), Some(&rev));
+        assert!(ok_clean);
+        assert_eq!(
+            remote_ref,
+            Some(SubmittedDraftRemoteRef {
+                folder_path: "Drafts".to_owned(),
+                uid: 41,
+                uid_validity: 71,
+                gmail_id: Some("gm-d1".to_owned()),
+                gmail_draft_id: Some("gdraft-1".to_owned()),
+            })
+        );
+
+        let drafts_total: i64 = db
+            .query_row(
+                "SELECT total FROM folders WHERE account_id = 'acct-1' AND path = 'Drafts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(drafts_total, 1);
+
+        let sent_id = file_sent_message_locally(
+            &db,
+            &SentMessageLocal {
+                account_id: "acct-1",
+                rfc_message_id: "<new@ex.test>",
+                from_addr: "owner@ex.test",
+                from_display_name: "Owner",
+                to_list: &["dest@ex.test".to_owned()],
+                cc_list: &[],
+                bcc_list: &[],
+                in_reply_to: None,
+                thread_id: Some("t1"),
+                subject: "S1",
+                html_body: "<p>Hi</p>",
+                text_body: "Hi",
+                has_attachments: false,
+                attachments_json: "[]",
+                gmail_id: Some("gm-sent-1"),
+            },
+        );
+        assert!(sent_id.is_some());
+        let sent_total: i64 = db
+            .query_row(
+                "SELECT total FROM folders WHERE account_id = 'acct-1' AND path = 'Sent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sent_total, 2);
+    }
+
+    #[test]
+    fn r10_w2_upsert_account_refuses_password_overwrite_of_oauth_or_gmail_api() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                 id TEXT PRIMARY KEY,
+                 email TEXT NOT NULL,
+                 username TEXT,
+                 profile TEXT,
+                 imap_host TEXT,
+                 imap_port INTEGER,
+                 imap_tls INTEGER,
+                 smtp_host TEXT,
+                 smtp_port INTEGER,
+                 smtp_tls INTEGER,
+                 delimiter TEXT,
+                 auth_error TEXT,
+                 created_at INTEGER,
+                 display_name TEXT,
+                 auth_kind TEXT,
+                 mail_transport TEXT
+             );
+             INSERT INTO accounts (
+                 id, email, username, profile, imap_host, imap_port, imap_tls,
+                 smtp_host, smtp_port, smtp_tls, delimiter, created_at, auth_kind, mail_transport
+             ) VALUES (
+                 'acct-oa', 'User@Gmail.com', 'User@Gmail.com', 'gmail', 'imap.gmail.com', 993, 1,
+                 'smtp.gmail.com', 465, 1, '/', 1000, 'oauth2', 'gmail_api'
+             );",
+        )
+        .unwrap();
+
+        let input_existing = UpsertAccountInput {
+            id: "acct-oa",
+            email: "user@gmail.com",
+            username: "user@gmail.com",
+            profile: "gmail",
+            imap_host: "imap.gmail.com",
+            imap_port: 993,
+            imap_tls: true,
+            smtp_host: "smtp.gmail.com",
+            smtp_port: 465,
+            smtp_tls: true,
+            delimiter: "/",
+            auth_kind: "password",
+            mail_transport: "imap",
+            display_name: None,
+            created_at: 2000,
+        };
+        let err = upsert_account_and_folders(&mut db, true, &input_existing, None, false)
+            .expect_err("must refuse overwriting gmail_api with password imap");
+        assert_eq!(err["value"]["error"]["code"], "conflict");
+
+        let input_new_same_email = UpsertAccountInput {
+            id: "imap-dup",
+            ..input_existing
+        };
+        let err_dup =
+            upsert_account_and_folders(&mut db, false, &input_new_same_email, None, false)
+                .expect_err("must refuse inserting password imap row for existing oauth email");
+        assert_eq!(err_dup["value"]["error"]["code"], "conflict");
+
+        let row = account_by_id(&db, "acct-oa").unwrap();
+        assert_eq!(row.auth_kind, "oauth2");
+        assert_eq!(row.mail_transport, "gmail_api");
+    }
+
+    #[test]
+    fn r10_w2_sync_preserves_complete_non_draft_attachments_across_upsert_and_gmail_reconcile() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE folders (
+                account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+                well_known TEXT, provider_id TEXT, unread INTEGER DEFAULT 0,
+                total INTEGER DEFAULT 0, synced_at INTEGER,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+                subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+                to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                bcc_json TEXT NOT NULL DEFAULT '[]', recipient_headers_json TEXT,
+                date_iso TEXT NOT NULL DEFAULT '', list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                html_body TEXT, text_body TEXT, body_complete INTEGER NOT NULL DEFAULT 0,
+                has_body INTEGER, gmail_id TEXT, list_unsubscribe_json TEXT
+             );
+             INSERT INTO folders (account_id, path, name, well_known, provider_id)
+             VALUES ('g1', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+                    ('g1', 'Drafts', 'Drafts', 'drafts', 'DRAFT');
+             INSERT INTO messages (
+                id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+                from_addr, to_json, date_iso, list_sort_ts, is_draft, draft_pending,
+                has_attachments, attachments_json, html_body, text_body, body_complete, gmail_id
+             ) VALUES
+                ('g1:gm-sig', 'g1', 'INBOX', 1, 1, 't1', 'Sig', 's', 'a@ex', '[]', '2026-12-10T00:00:00Z', 100, 0, 0, 0, '[]', '<p>ok</p>', 'ok', 1, 'gm-sig'),
+                ('g1:gm-mix', 'g1', 'INBOX', 2, 1, 't2', 'Mix', 's', 'a@ex', '[]', '2026-12-10T00:00:00Z', 101, 0, 0, 1, '[{\"filename\":\"report.pdf\"}]', '<p>ok</p>', 'ok', 1, 'gm-mix'),
+                ('g1:gm-inc', 'g1', 'INBOX', 3, 1, 't3', 'Inc', 's', 'a@ex', '[]', '2026-12-10T00:00:00Z', 102, 0, 0, 0, '[]', NULL, 's', 0, 'gm-inc'),
+                ('g1:Drafts:gm-srv-draft', 'g1', 'Drafts', 4, 1, 't4', 'Draft', 's', 'a@ex', '[]', '2026-12-10T00:00:00Z', 103, 1, 0, 0, '[]', '<p>d</p>', 'd', 1, 'gm-srv-draft');",
+        )
+        .unwrap();
+
+        let ghost_sig = "[{\"filename\":\"sig.png\"}]";
+        let ghost_mix = "[{\"filename\":\"logo.png\"},{\"filename\":\"report.pdf\"}]";
+        let draft_att = "[{\"filename\":\"draft-spec.pdf\"}]";
+        let inc_att = "[{\"filename\":\"inc.pdf\"}]";
+
+        // 1. Direct upsert_synced_message (build_compact_upsert_synced_sql ON CONFLICT path)
+        let base_msg = SyncedMessage {
+            id: "g1:gm-sig",
+            account_id: "g1",
+            folder_path: "INBOX",
+            uid: 1,
+            uid_validity: 1,
+            thread_id: "t1",
+            rfc_message_id: None,
+            in_reply_to: None,
+            subject: "Sig",
+            snippet: "s",
+            from_addr: "a@ex",
+            from_address: "a@ex",
+            from_display_name: "",
+            to_json: "[]",
+            cc_json: "[]",
+            recipient_headers_json: "{\"replyTo\":[]}",
+            date_iso: "2026-12-10T00:00:00Z",
+            list_sort_ts: 100,
+            unread: false,
+            is_draft: false,
+            text_body: Some("s"),
+            html_body: None,
+            has_attachments: true,
+            attachments_json: Some(ghost_sig),
+            body_complete: false,
+            gmail_id: Some("gm-sig"),
+            list_unsubscribe_json: None,
+        };
+        upsert_synced_message(&db, &base_msg).unwrap();
+        upsert_synced_message(
+            &db,
+            &SyncedMessage {
+                id: "g1:gm-mix",
+                thread_id: "t2",
+                subject: "Mix",
+                attachments_json: Some(ghost_mix),
+                gmail_id: Some("gm-mix"),
+                ..base_msg
+            },
+        )
+        .unwrap();
+        // Server draft (is_draft = 1, draft_pending = 0) with body_complete = 1 MUST still accept attachment updates.
+        upsert_synced_message(
+            &db,
+            &SyncedMessage {
+                id: "g1:Drafts:gm-srv-draft",
+                folder_path: "Drafts",
+                thread_id: "t4",
+                subject: "Draft",
+                is_draft: true,
+                attachments_json: Some(draft_att),
+                gmail_id: Some("gm-srv-draft"),
+                ..base_msg
+            },
+        )
+        .unwrap();
+
+        let (sig_has, sig_json): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-sig'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((sig_has, sig_json.as_str()), (0, "[]"));
+        let (mix_has, mix_json): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-mix'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((mix_has, mix_json.as_str()), (1, "[{\"filename\":\"report.pdf\"}]"));
+        let (draft_has, draft_json): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:Drafts:gm-srv-draft'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((draft_has, draft_json.as_str()), (1, draft_att));
+
+        // 2. reconcile_gmail_folder_sync path (extended = true): preserves complete non-draft, updates incomplete row & server draft.
+        let inbox_msgs = vec![
+            base_msg.clone(),
+            SyncedMessage {
+                id: "g1:gm-mix",
+                thread_id: "t2",
+                subject: "Mix",
+                attachments_json: Some(ghost_mix),
+                gmail_id: Some("gm-mix"),
+                ..base_msg
+            },
+            SyncedMessage {
+                id: "g1:gm-inc",
+                thread_id: "t3",
+                subject: "Inc",
+                attachments_json: Some(inc_att),
+                gmail_id: Some("gm-inc"),
+                ..base_msg
+            },
+        ];
+        reconcile_gmail_folder_sync(
+            &mut db,
+            "g1",
+            "INBOX",
+            "INBOX",
+            false,
+            false,
+            &HashSet::new(),
+            &[],
+            &[],
+            &inbox_msgs,
+        )
+        .unwrap();
+
+        let (sig_has2, sig_json2): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-sig'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((sig_has2, sig_json2.as_str()), (0, "[]"));
+        let (mix_has2, mix_json2): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-mix'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((mix_has2, mix_json2.as_str()), (1, "[{\"filename\":\"report.pdf\"}]"));
+        let (inc_has, inc_json): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-inc'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((inc_has, inc_json.as_str()), (1, inc_att));
+
+        // 3. Complete non-draft row DOES update when incoming msg has body_complete = true.
+        let full_att = "[{\"filename\":\"updated-full.pdf\"}]";
+        upsert_synced_message(
+            &db,
+            &SyncedMessage {
+                attachments_json: Some(full_att),
+                body_complete: true,
+                ..base_msg
+            },
+        )
+        .unwrap();
+        let (sig_has3, sig_json3): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-sig'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((sig_has3, sig_json3.as_str()), (1, full_att));
     }
 }

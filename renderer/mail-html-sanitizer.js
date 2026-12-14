@@ -594,6 +594,8 @@
     let sheetChars = 0;
     let inlineChars = 0;
     let formattingLimited = false;
+    let unsupportedImages = 0;
+    let blockedRemoteImages = 0;
     function decorate(dest, tag, source) {
       if (typeof source.hasAttributes === "function" && !source.hasAttributes()) return;
       mailCopyLayout(dest, tag, source, imagesOn, scopedNames);
@@ -630,6 +632,8 @@
         indexNode(image);
         return;
       }
+      if (remote) blockedRemoteImages += 1;
+      else unsupportedImages += 1;
       if (remote && (width || height)) {
         const hold = document.createElement("span");
         hold.className = "mail-image-hold";
@@ -776,17 +780,29 @@
       if (!chargeBudget(item.len, true)) break;
       mailSetParsedCss(item.el, item.decls, true);
     }
-    return { formattingLimited };
+    return {
+      formattingLimited,
+      unsupportedImages,
+      blockedRemoteImages,
+      removedImages: unsupportedImages + blockedRemoteImages,
+    };
   }
 
+  let lastReport = null;
+
   function serialize(html, policy) {
+    lastReport = null;
     const root = document.createElement("div");
-    append(root, html, policy);
+    lastReport = append(root, html, policy);
     return root.innerHTML;
   }
 
+  function lastSerializeReport() {
+    return lastReport;
+  }
+
   window.morrowMailSanitizer = Object.freeze({
-    append, parse, serialize, parkStyles: parkMailStyleAttributes, inlineStyle: mailInlineStyle,
+    append, parse, serialize, lastSerializeReport, parkStyles: parkMailStyleAttributes, inlineStyle: mailInlineStyle,
     color: mailColor, href: mailHref, applyEditorStyle: (element, css) => mailApplyCss(element, css, false, false),
   });
 })();

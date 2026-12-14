@@ -392,6 +392,11 @@ let signatureEditorGeneration = 0;
 let signatureEditorDirty = false;
 let signatureListGen = 0;
 let signatureSavePending = null;
+let signatureDeletePending = false;
+let signatureDeleteKey = "";
+let signatureDeleteToken = 0;
+let activeSignatureDeleteToken = 0;
+let searchReturnOutbox = false;
 let scheduledGen = 0;
 let scheduledPending = null;
 let scheduledRequestKey = "";
@@ -633,6 +638,10 @@ function statusDismissKey(event) {
   if (typeof document.querySelector === "function" && document.querySelector("dialog[open]")) return false;
   const menu = typeof document.getElementById === "function" ? document.getElementById("organize-menu") : null;
   if (menu && !menu.hidden) return false;
+  const columnMenu = typeof document.getElementById === "function" ? document.getElementById("mail-column-menu") : null;
+  if (columnMenu && !columnMenu.hidden) return false;
+  const readerFind = typeof document.querySelector === "function" ? document.querySelector("form.reader-find:not([hidden])") : null;
+  if (readerFind) return false;
   if (undoPopoverOpen()) {
     if (typeof event.preventDefault === "function") event.preventDefault();
     closeUndoDetails(true);
@@ -640,7 +649,9 @@ function statusDismissKey(event) {
   }
   if (!statusExpanded) return false;
   const target = event.target;
-  if (target && typeof target.closest === "function" && target.closest("input, textarea, select, [contenteditable='true']")) return false;
+  const formTarget = target && typeof target.closest === "function" ? target.closest("input, textarea, select, [contenteditable='true']") : null;
+  const nonTypingInput = formTarget && formTarget.tagName === "INPUT" && ["button", "checkbox", "radio", "range", "file", "submit", "reset", "color"].includes(String(formTarget.type || "text").toLowerCase());
+  if (formTarget && !nonTypingInput) return false;
   if (typeof event.preventDefault === "function") event.preventDefault();
   collapseStatus();
   return true;
@@ -4363,9 +4374,46 @@ function revealPanel(id) {
   if (motion) motion.enter(el);
 }
 
+const NOTIFICATION_DISMISS_DIALOGS = new Set([
+  "settings",
+  "about-dialog",
+  "changelog",
+  "support-dialog",
+  "setup-guide",
+  "google-onboarding",
+  "mail-ooo-dialog",
+  "scheduled-dialog",
+  "connect",
+  "brain-skill-dialog",
+  "timeline-dialog",
+  "agent-peek",
+  "reader-local-time",
+  "attachment-preview",
+  "reader-save-list",
+  "sender-history",
+  "reader-links-dialog",
+  "calendar-date-dialog",
+]);
+
+function dismissNonDestructiveDialogsForNotification() {
+  if (typeof closeOrganizeMenu === "function") closeOrganizeMenu(false);
+  if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
+  if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+  const open = typeof document.querySelectorAll === "function" ? [...document.querySelectorAll("dialog[open]")] : [];
+  for (const dialog of open) {
+    if (!dialog || !dialog.open || !NOTIFICATION_DISMISS_DIALOGS.has(dialog.id)) continue;
+    dialogCloseGen.set(dialog, (dialogCloseGen.get(dialog) || 0) + 1);
+    dialogClosePromise.delete(dialog);
+    clearDialogMotion(dialog);
+    if (typeof dialog.close === "function") dialog.close();
+    else dialog.removeAttribute?.("open");
+  }
+}
+
 function openDialog(id) {
   const dialog = $(id);
   if (!dialog) return;
+  if (typeof closeOrganizeMenu === "function") closeOrganizeMenu(false);
   const motion = motionApi();
   if (dialog.open) {
     if (dialog.dataset.closing !== "1") return;
@@ -5589,9 +5637,68 @@ function translateNodes(text) {
     .map((part, index) => ({ node_id: "n" + index, text: part }));
 }
 
-// shortcut: one string is one address, upgrade if the host sends a comma-separated To.
+// Split comma-separated mailbox headers outside quotes and find the last real <address>.
 function addressRows(value) {
-  const parts = Array.isArray(value) ? value : (value ? [value] : []);
+  const splitAddressList = (header) => {
+    const text = String(header || "");
+    const out = [];
+    let current = "";
+    let inQuotes = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (escaped) {
+        current += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && inQuotes) {
+        current += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === "\"") {
+        inQuotes = !inQuotes;
+        current += ch;
+        continue;
+      }
+      if (ch === "," && !inQuotes) {
+        const trimmed = current.trim();
+        if (trimmed) out.push(trimmed);
+        current = "";
+        continue;
+      }
+      current += ch;
+    }
+    const tail = current.trim();
+    if (tail) out.push(tail);
+    return out;
+  };
+  const lastAngledAddress = (text) => {
+    const str = String(text || "");
+    let inQuotes = false;
+    let escaped = false;
+    let start = -1;
+    let found = "";
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (escaped) { escaped = false; continue; }
+      if (ch === "\\" && inQuotes) { escaped = true; continue; }
+      if (ch === "\"") { inQuotes = !inQuotes; continue; }
+      if (inQuotes) continue;
+      if (ch === "<" && start < 0) start = i + 1;
+      else if (ch === ">" && start >= 0) {
+        found = str.slice(start, i);
+        start = -1;
+      }
+    }
+    return found;
+  };
+  const parts = [];
+  for (const item of Array.isArray(value) ? value : (value ? [value] : [])) {
+    if (item && typeof item === "object" && item.address) parts.push(item);
+    else parts.push(...splitAddressList(item));
+  }
   const rows = [];
   for (const item of parts) {
     const structured = item && typeof item === "object" && item.address;
@@ -5599,8 +5706,8 @@ function addressRows(value) {
       ? (item.name ? JSON.stringify(item.name) + " <" + item.address + ">" : item.address)
       : String(item || "").trim();
     if (!text) continue;
-    const angled = structured ? null : [...text.matchAll(/<([^<>]+)>/g)];
-    const addr = String(structured ? item.address : angled && angled.length ? angled[angled.length - 1][1] : text).trim().toLowerCase();
+    const angled = structured ? "" : lastAngledAddress(text);
+    const addr = String(structured ? item.address : angled || text).trim().toLowerCase();
     if (!addr.includes("@")) continue;
     rows.push({ addr, text });
   }
@@ -6877,21 +6984,23 @@ function syncSidebarFolderRowBadges(entry, row, folder, isCurrent) {
   }
   if (!folder) return;
   const account = entry.account;
-  const rawUnread = Number(folder.unreadCount);
-  const unreadCount = Number.isFinite(rawUnread) && rawUnread > 0 ? rawUnread : 0;
-  if (row.unreadCount !== unreadCount) {
-    row.unreadCount = unreadCount;
-    row.count.textContent = unreadCount ? String(unreadCount) : "";
-    row.count.hidden = !unreadCount;
-    const unread = unreadCount ? `, ${unreadCount} unread` : "";
-    if (row.virtual) {
+  const virtual = !!(isVirtualMailbox(folder) || row.virtual);
+  const rawBadge = virtual ? Number(folder.totalCount) : Number(folder.unreadCount);
+  const badgeCount = Number.isFinite(rawBadge) && rawBadge > 0 ? Math.floor(rawBadge) : 0;
+  if (row.unreadCount !== badgeCount) {
+    row.unreadCount = badgeCount;
+    row.count.textContent = badgeCount ? String(badgeCount) : "";
+    row.count.hidden = !badgeCount;
+    const isUnreadBadge = !virtual || canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === "unread" || folder.view?.unread === true;
+    const badgeLabel = badgeCount ? (isUnreadBadge ? `, ${badgeCount} unread` : `, ${badgeCount}`) : "";
+    if (virtual) {
       row.button.title = folder.title || row.folderTitle || row.labelText;
-      row.button.setAttribute("aria-label", (folder.ariaLabel || row.folderAriaLabel || row.labelText) + unread);
+      row.button.setAttribute("aria-label", (folder.ariaLabel || row.folderAriaLabel || row.labelText) + badgeLabel);
     } else if (account.isLocal) {
       row.button.title = row.baseTitle + ". Stored on this computer. Right-click to manage.";
-      row.button.setAttribute("aria-label", row.labelText + unread + ". Local folder");
+      row.button.setAttribute("aria-label", row.labelText + badgeLabel + ". Local folder");
     } else {
-      const baseLabel = `${row.labelText || "Folder"}${unread}. Right-click to move.`;
+      const baseLabel = `${row.labelText || "Folder"}${badgeLabel}. Right-click to move.`;
       const nest = entry.recoveryBlocked ? { ok: false, reason: entry.recoveryBlocked } : (row.nest || folder._nest || folderCanNest("imap", folder));
       row.button.setAttribute("aria-label", nest.ok ? baseLabel + " Drag onto a folder to nest, or onto Top level to unnest." : baseLabel + (nest.reason ? " " + nest.reason : ""));
     }
@@ -6960,14 +7069,18 @@ function sidebarFolderRowElement(entry, folder, liveFolder) {
       if (virtual) return;
       event.preventDefault();
       const rect = button.getBoundingClientRect();
-      if (account.isLocal) openLocalFolderMenu(folder, rect.left, rect.bottom);
+      const protocol = sidebarFolderProtocol(entry.account);
+      if (protocol === "local") openLocalFolderMenu(folder, rect.left, rect.bottom);
+      else if (protocol === "gmail" || protocol === "outlook") openFolderMenu(folder, protocol, rect.left, rect.bottom, entry.account, { sidebar: true });
       else openImapFolderMenu(folder, entry.account, rect.left, rect.bottom);
     });
     if (!virtual) {
       line.addEventListener("contextmenu", (event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (account.isLocal) openLocalFolderMenu(folder, event.clientX, event.clientY);
+        const protocol = sidebarFolderProtocol(entry.account);
+        if (protocol === "local") openLocalFolderMenu(folder, event.clientX, event.clientY);
+        else if (protocol === "gmail" || protocol === "outlook") openFolderMenu(folder, protocol, event.clientX, event.clientY, entry.account, { sidebar: true });
         else openImapFolderMenu(folder, entry.account, event.clientX, event.clientY);
       });
     }
@@ -8433,8 +8546,11 @@ function showProviderPage() {
 }
 
 function providerPayloadFor(account) {
+  if (!account || !account.id) return { accountId: "", api: false, reason: "loading", folders: [] };
   const payload = state.providerFolders;
   if (payload && payload.accountId === account.id) return payload;
+  const cached = providerFoldersByAccount.get(account.id);
+  if (cached && cached.key === accountFolderKey(account) && cached.payload) return cached.payload;
   return { accountId: account.id, api: false, reason: "loading", folders: [] };
 }
 
@@ -8763,8 +8879,10 @@ function toggleSelectionId(selected, id) {
   return { ids: ids, anchor: key };
 }
 
-function selectAllVisible(visibleIds) {
-  const ids = selectionIds(visibleIds);
+function selectAllVisible(visibleIds, existingIds = []) {
+  const visible = selectionIds(visibleIds);
+  const preserved = Array.isArray(existingIds) ? existingIds : [];
+  const ids = selectionIds(visible.concat(preserved));
   return { ids: ids, anchor: ids[0] || "" };
 }
 
@@ -10259,12 +10377,16 @@ function readerDeleteLabel() {
   return n ? `Delete ${n} selected ${n === 1 ? "message" : "messages"}` : "Delete";
 }
 
-function paintReaderDelete() {
-  const button = $("reader")?.querySelector?.('[data-action="trash"]');
+function paintReaderDelete(pane = $("reader"), email = state.email) {
+  const button = pane?.querySelector?.('[data-action="trash"]');
   if (!button) return;
   const label = readerDeleteLabel();
+  const selection = typeof shellDeleteSelection === "function" ? shellDeleteSelection() : null;
+  const targets = selection === null ? (email ? [email] : []) : selection;
+  const trashReason = targets.length > 0 && typeof contextTrashReason === "function" ? contextTrashReason(targets) : "";
+  button.disabled = !!trashReason;
   button.setAttribute("aria-label", label);
-  button.title = label;
+  button.title = trashReason || label;
   const text = button.querySelector("span");
   if (text) text.textContent = label;
 }
@@ -10355,11 +10477,20 @@ function paintSelectionBar(shownById) {
     starButton.classList.toggle("is-starred", starred);
     starButton.setAttribute("aria-pressed", starred ? "true" : "false");
   }
+  const trashButton = $("selection-trash");
+  if (trashButton) {
+    const trashReason = typeof contextTrashReason === "function" ? contextTrashReason(selectedRows) : "";
+    trashButton.disabled = !selectedRows.length || !!trashReason;
+    trashButton.title = trashReason || "Trash";
+  }
   const account = messages[0]
     ? (state.accounts.find((item) => item.id === messages[0].accountId) || selectedAccount())
     : selectedAccount();
   const provider = folderProvider(account);
   const listed = account ? providerPayloadFor(account) : null;
+  if (account && isLive(account) && (provider === "gmail" || provider === "outlook") && listed?.reason === "loading") {
+    ensureProviderFolders(account).catch(() => {});
+  }
   const model = messages[0]
     ? organizeMenu(messages[0], foldersOf(account), listed, provider)
     : { add: [], remove: [], outlook: [] };
@@ -10873,7 +11004,15 @@ function renderList() {
 
 function snoozedUntilOf(email) {
   if (!email) return "";
-  return state.snoozed.get(email.threadId || email.id) || "";
+  const threadId = email.threadId || email.id;
+  if (!threadId) return "";
+  if (email.accountId && snoozedMode === "all") {
+    return snoozedAccountKeys.get(email.accountId + "\0" + threadId) || "";
+  }
+  if (email.accountId && snoozedAccountKeys.has(email.accountId + "\0" + threadId)) {
+    return snoozedAccountKeys.get(email.accountId + "\0" + threadId) || "";
+  }
+  return state.snoozed.get(threadId) || "";
 }
 
 function option(value, text) {
@@ -10998,6 +11137,7 @@ function renderActions(pane, email) {
       bar.appendChild(reading);
     }
     pane.appendChild(bar);
+    paintReaderDelete(pane, email);
     const note = document.createElement("p"); note.className = "hint local-reader-note";
     note.textContent = "Stored on this computer · Available offline. Reply and AI actions are unavailable for local copies. Use Move / Copy to other mailbox to make a verified Copy in a supported connected destination. Connected Move is unavailable for Local Folders sources.";
     pane.appendChild(note); return;
@@ -11115,6 +11255,7 @@ function renderActions(pane, email) {
   }
   appendLabelActions(bar, email);
   pane.appendChild(bar);
+  paintReaderDelete(pane, email);
 }
 
 let dsnRedraftView = null;
@@ -11519,7 +11660,8 @@ function placeReaderMenu(bar, node, beforeAction) {
 }
 
 function appendLabelActions(bar, email) {
-  const payload = state.providerFolders;
+  const account = email?.accountId ? state.accounts.find((item) => item && item.id === email.accountId) : null;
+  const payload = account ? providerPayloadFor(account) : state.providerFolders;
   if (!payload || payload.accountId !== email.accountId) return;
   const view = providerFolderState(payload);
   if (view.mode !== "live") return;
@@ -11996,12 +12138,14 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   }
   const pane = $("reader");
   const emailView = state.email;
+  const emailAccount = emailView?.accountId ? state.accounts.find((item) => item.id === emailView.accountId) : null;
+  const readerProviderFolders = emailAccount ? providerPayloadFor(emailAccount) : state.providerFolders;
   if (!pendingOpenId && (!emailView || emailView.bodyError || emailView.outbox)) clearShellReaderLocalLink();
   const signature = [emailView, emailView?.htmlBody, emailView?.textBody, emailView?.bodyWarning, emailView?.encodingWarning, emailView?.bodyError,
     emailView?.unread, emailView?.isStarred, emailView?.outboxStatus, emailView?.subject, emailView?.from, emailView?.date,
     emailView?.unsubscribe?.kind, emailView?.unsubscribe?.destination, emailView?.unsubscribeChecked,
     state.thread, state.translate, state.prefs.images, state.prefs.snooze,
-    state.remoteAllowed?.[emailView?.id], snoozedUntilOf(emailView), state.accounts.length, state.providerFolders];
+    state.remoteAllowed?.[emailView?.id], snoozedUntilOf(emailView), state.accounts.length, readerProviderFolders];
   if (onlyChanged && pane.morrowReaderSignature?.every((value, index) => value === signature[index])) return;
   const previous = pane.morrowReaderSignature?.[0];
   const sameMessage = previous && emailView && String(previous.id) === String(emailView.id)
@@ -14076,6 +14220,14 @@ function showUndo(text, opIds, isError, items) {
   showStatus(text, isError);
 }
 
+function armReadUndoTimer() {
+  clearReadUndoTimer();
+  readUndoTimer = armStatusTimer(() => {
+    readUndoTimer = 0;
+    if (undoKind === "read" || undoKind === "gmail_spam") clearUndo();
+  }, STATUS_SUCCESS_DWELL_MS);
+}
+
 function showReadUndo(text, items, kind = "read") {
   if (undoKind === "removal" && (undoOpIds?.length || hasPendingRemovalUndo())) {
     showStatus(text);
@@ -14103,10 +14255,7 @@ function showReadUndo(text, items, kind = "read") {
     details.disabled = false;
   }
   showStatus(text);
-  readUndoTimer = armStatusTimer(() => {
-    readUndoTimer = 0;
-    if (undoKind === "read" || undoKind === "gmail_spam") clearUndo();
-  }, STATUS_SUCCESS_DWELL_MS);
+  armReadUndoTimer();
 }
 
 function clearUndo() {
@@ -14845,6 +14994,8 @@ async function requestUndoRemoval(requested) {
   const single = ids.length === 1 ? reviewedItems[0] : null;
   undoConfirmationPending = true;
   clearStatusTimer();
+  clearReadUndoTimer();
+  let executedUndo = false;
   try {
     const answer = await askConfirm({
       title: "Undo " + count + (count === 1 ? " change?" : " changes?"),
@@ -14867,9 +15018,14 @@ async function requestUndoRemoval(requested) {
       showStatus("Undo changed while you were reviewing. Review the current changes and try again.", true);
       return;
     }
+    executedUndo = true;
     await undoRemoval(kind === "read" || kind === "gmail_spam" ? undefined : ids);
   } finally {
     undoConfirmationPending = false;
+    if (!executedUndo && epoch === undoEpoch && (undoKind === "read" || undoKind === "gmail_spam")
+        && readItems === readUndoItems && readUndoItems?.length) {
+      armReadUndoTimer();
+    }
     if (!document.querySelector("dialog[open]") && opener?.isConnected && !opener.hidden && !opener.disabled &&
         (!opener.closest("#undo-details-popover") || undoPopoverOpen())) opener.focus();
     scheduleStatusCollapse();
@@ -14994,12 +15150,102 @@ async function undoSelected() {
   await undoRemoval(ids);
 }
 
+let snoozeGen = 0;
+let snoozeWakeTimer = null;
+let snoozeExpiredWatermark = 0;
+let snoozedAccountKeys = new Map();
+let snoozedMode = "";
+
+function clearSnoozeExpiryTimer() {
+  if (snoozeWakeTimer !== null) {
+    clearTimeout(snoozeWakeTimer);
+    snoozeWakeTimer = null;
+  }
+}
+
+function earliestSnoozeExpiryMs() {
+  let earliest = null;
+  const consider = (until) => {
+    const ms = Date.parse(until);
+    if (!Number.isFinite(ms) || ms <= snoozeExpiredWatermark) return;
+    if (earliest === null || ms < earliest) earliest = ms;
+  };
+  if (snoozedMode === "all" && snoozedAccountKeys.size) {
+    for (const until of snoozedAccountKeys.values()) consider(until);
+  } else {
+    for (const until of state.snoozed.values()) consider(until);
+    for (const until of snoozedAccountKeys.values()) consider(until);
+  }
+  return earliest;
+}
+
+function pruneExpiredSnoozes(now = Date.now()) {
+  for (const [key, until] of snoozedAccountKeys) {
+    const ms = Date.parse(until);
+    if (Number.isFinite(ms) && ms <= now) snoozedAccountKeys.delete(key);
+  }
+  for (const [threadId, until] of state.snoozed) {
+    const ms = Date.parse(until);
+    if (Number.isFinite(ms) && ms <= now) state.snoozed.delete(threadId);
+  }
+  if (snoozedMode === "all") {
+    for (const [key, until] of snoozedAccountKeys) {
+      const sep = key.indexOf("\0");
+      if (sep >= 0) {
+        const tid = key.slice(sep + 1);
+        if (!state.snoozed.has(tid)) state.snoozed.set(tid, until);
+      }
+    }
+  }
+}
+
+async function onSnoozeExpiry() {
+  const now = Date.now();
+  snoozeExpiredWatermark = Math.max(snoozeExpiredWatermark, now);
+  pruneExpiredSnoozes(now);
+  if (state.view === "mail" && !state.outbox && !state.query) {
+    renderReader(false, true);
+    await loadSnoozed({ pruneExpired: true });
+    if (state.view === "mail" && !state.outbox && !state.query) {
+      await loadList();
+      renderReader(false, true);
+    }
+  } else {
+    mailListDirty = true;
+    snoozeDirty = true;
+    scheduleSnoozeExpiryRefresh();
+  }
+  scheduleAccountBadgeRefresh();
+}
+
+function scheduleSnoozeExpiryRefresh() {
+  clearSnoozeExpiryTimer();
+  if (isReaderWindow() || isComposeWindow() || isTranslateWindow()) return;
+  const earliest = earliestSnoozeExpiryMs();
+  if (earliest === null) return;
+  const remaining = Math.max(0, earliest - Date.now());
+  const MAX_TIMEOUT_MS = 2147483647;
+  const waitMs = Math.min(remaining, MAX_TIMEOUT_MS);
+  snoozeWakeTimer = setTimeout(() => {
+    snoozeWakeTimer = null;
+    if (remaining > MAX_TIMEOUT_MS) {
+      scheduleSnoozeExpiryRefresh();
+      return;
+    }
+    onSnoozeExpiry().catch(() => {});
+  }, waitMs);
+}
+
 async function snoozeOpen(email, preset) {
   const threadId = email.threadId || email.id;
   const snoozedUntil = snoozeUntil(preset, new Date()).toISOString();
   const data = await call("mail:snoozeThread", { accountId: email.accountId, threadId, snoozedUntil });
-  state.snoozed.set(threadId, (data && data.snoozedUntil) || snoozedUntil);
-  const when = new Date(state.snoozed.get(threadId));
+  snoozeGen += 1;
+  const until = (data && data.snoozedUntil) || snoozedUntil;
+  if (email.accountId) snoozedAccountKeys.set(email.accountId + "\0" + threadId, until);
+  state.snoozed.set(threadId, until);
+  scheduleSnoozeExpiryRefresh();
+  const when = new Date(until);
   showStatus(Number.isNaN(when.getTime()) ? "Snoozed." : `Snoozed until ${shownWhen(when)}.`);
   await loadList();
   renderReader(false);
@@ -15010,7 +15256,19 @@ async function snoozeOpen(email, preset) {
 async function unsnoozeOpen(email) {
   const threadId = email.threadId || email.id;
   await call("mail:unsnoozeThread", { accountId: email.accountId, threadId });
+  snoozeGen += 1;
+  if (email.accountId) snoozedAccountKeys.delete(email.accountId + "\0" + threadId);
   state.snoozed.delete(threadId);
+  if (snoozedMode === "all") {
+    for (const [key, until] of snoozedAccountKeys) {
+      const sep = key.indexOf("\0");
+      if (sep >= 0 && key.slice(sep + 1) === threadId) {
+        state.snoozed.set(threadId, until);
+        break;
+      }
+    }
+  }
+  scheduleSnoozeExpiryRefresh();
   showStatus("Unsnoozed.");
   await loadList();
   renderReader(false);
@@ -15018,21 +15276,95 @@ async function unsnoozeOpen(email) {
   scheduleAccountBadgeRefresh();
 }
 
-async function loadSnoozed() {
+async function loadSnoozed(options = {}) {
+  const gen = ++snoozeGen;
+  const pruneExpired = !!options?.pruneExpired;
+  if (state.allInbox) {
+    const accounts = (Array.isArray(state.accounts) ? state.accounts : []).filter(Boolean);
+    if (!accounts.length) {
+      snoozedAccountKeys = new Map();
+      snoozedMode = "";
+      state.snoozed = new Map();
+      clearSnoozeExpiryTimer();
+      return;
+    }
+    const results = await Promise.allSettled(
+      accounts.map((account) => call("mail:listSnoozed", { accountId: account.id })),
+    );
+    if (gen !== snoozeGen || !state.allInbox) return;
+    if (!results.some((entry) => entry.status === "fulfilled")) return;
+    const next = new Map();
+    const nextByAccount = new Map();
+    const now = Date.now();
+    for (let i = 0; i < accounts.length; i += 1) {
+      const account = accounts[i];
+      const settled = results[i];
+      if (settled.status === "fulfilled") {
+        const data = settled.value;
+        const records = data && Array.isArray(data.records) ? data.records : [];
+        for (const row of records) {
+          if (!row || !row.threadId) continue;
+          const until = row.snoozedUntil || "snoozed";
+          if (pruneExpired) {
+            const ms = Date.parse(until);
+            if (Number.isFinite(ms) && ms <= now) continue;
+          }
+          nextByAccount.set(account.id + "\0" + row.threadId, until);
+          if (!next.has(row.threadId) || String(until) < String(next.get(row.threadId))) {
+            next.set(row.threadId, until);
+          }
+        }
+      } else {
+        const prefix = account.id + "\0";
+        for (const [key, until] of snoozedAccountKeys) {
+          if (!key.startsWith(prefix)) continue;
+          if (pruneExpired) {
+            const ms = Date.parse(until);
+            if (Number.isFinite(ms) && ms <= now) continue;
+          }
+          nextByAccount.set(key, until);
+          const tid = key.slice(prefix.length);
+          if (!next.has(tid) || String(until) < String(next.get(tid))) {
+            next.set(tid, until);
+          }
+        }
+      }
+    }
+    snoozedAccountKeys = nextByAccount;
+    snoozedMode = "all";
+    state.snoozed = next;
+    scheduleSnoozeExpiryRefresh();
+    return;
+  }
   const account = selectedAccount();
   if (!account) {
+    snoozedAccountKeys = new Map();
+    snoozedMode = "";
     state.snoozed = new Map();
+    clearSnoozeExpiryTimer();
     return;
   }
   try {
     const data = await call("mail:listSnoozed", { accountId: account.id });
-    if (state.accountId !== account.id) return;
+    if (gen !== snoozeGen || state.allInbox || state.accountId !== account.id) return;
     const records = data && Array.isArray(data.records) ? data.records : [];
     const next = new Map();
+    const nextByAccount = new Map();
+    const now = Date.now();
     for (const row of records) {
-      if (row && row.threadId) next.set(row.threadId, row.snoozedUntil || "snoozed");
+      if (!row || !row.threadId) continue;
+      const until = row.snoozedUntil || "snoozed";
+      if (pruneExpired) {
+        const ms = Date.parse(until);
+        if (Number.isFinite(ms) && ms <= now) continue;
+      }
+      nextByAccount.set(account.id + "\0" + row.threadId, until);
+      next.set(row.threadId, until);
     }
+    snoozedAccountKeys = nextByAccount;
+    snoozedMode = account.id;
     state.snoozed = next;
+    scheduleSnoozeExpiryRefresh();
   } catch {
     // Keep the marks already shown when this account has no snooze list.
   }
@@ -15337,6 +15669,8 @@ async function loadList(fromNetwork, requestedOffset, options) {
   const scope = currentMailListScope();
   const scopeChanged = state.listScope !== scope;
   const filterChanged = state.loadedListFilter !== listFilter;
+  const currentSortKey = JSON.stringify(state.listSort || null);
+  const unfilteredView = !listFilter && !state.hasFilesOnly && !state.toMeOnly && !state.recipientFilter;
   state.loadedListFilter = listFilter;
   if (filterChanged) {
     state.listOffset = 0;
@@ -15345,6 +15679,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
   if (scopeChanged) {
     listFilterEditPending = false;
     filterSelection.clear();
+    loadedListMeta = null;
     state.listScope = scope;
     state.listOffset = 0;
     state.listTotal = 0;
@@ -15360,6 +15695,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
     if (state.outbox && !state.query) {
       await loadScheduled();
       if (gen !== listGen) return null;
+      loadedListMeta = null;
       state.emails = outboxEmails(state.outboxRows);
       state.listOffset = 0;
       state.listTotal = state.outboxCount ?? state.emails.length;
@@ -15374,7 +15710,27 @@ async function loadList(fromNetwork, requestedOffset, options) {
       const data = await call(request.channel, request.params);
       if (gen !== listGen) return null;
       completedSearchScope = currentMailListScope();
-      state.emails = takeEmails(Array.isArray(data) ? data : []);
+      if (listFilterEditPending && state.selectedIds.length) {
+        for (const email of selectedMessages()) filterSelection.set(String(email.id), email);
+      }
+      listFilterEditPending = false;
+      const searchRows = Array.isArray(data) ? data : [];
+      state.emails = takeEmails(searchRows);
+      const loadedIds = new Set(state.emails.map((row) => row && String(row.id)).filter(Boolean));
+      if (!scopeChanged && unfilteredView) {
+        if (searchRows.length < 100) {
+          for (const id of filterSelection.keys()) {
+            if (!loadedIds.has(id)) filterSelection.delete(id);
+          }
+        } else if (loadedListMeta && loadedListMeta.scope === scope && loadedListMeta.filter === listFilter
+            && loadedListMeta.sort === currentSortKey) {
+          for (const id of filterSelection.keys()) {
+            if (loadedListMeta.ids.has(id) && !loadedIds.has(id)) filterSelection.delete(id);
+          }
+        }
+      }
+      loadedListMeta = { scope, filter: listFilter, offset: 0, sort: currentSortKey, total: state.emails.length, ids: loadedIds };
+      preloadProviderFoldersForEmails(state.emails);
       state.listLoading = false;
       renderList();
       noteMailListLoaded(gen);
@@ -15431,6 +15787,22 @@ async function loadList(fromNetwork, requestedOffset, options) {
     }
     state.listTotal = Number.isFinite(data?.total) ? data.total : offset + state.emails.length;
     state.listSyncDone = data?.initialSyncDone !== false;
+    const loadedIds = new Set(state.emails.map((row) => row && String(row.id)).filter(Boolean));
+    if (!scopeChanged && unfilteredView) {
+      if (offset === 0 && state.emails.length >= state.listTotal) {
+        for (const id of filterSelection.keys()) {
+          if (!loadedIds.has(id)) filterSelection.delete(id);
+        }
+      } else if (loadedListMeta && loadedListMeta.scope === scope && loadedListMeta.filter === listFilter
+        && loadedListMeta.offset === offset && loadedListMeta.sort === currentSortKey
+        && state.listTotal <= loadedListMeta.total) {
+        for (const id of filterSelection.keys()) {
+          if (loadedListMeta.ids.has(id) && !loadedIds.has(id)) filterSelection.delete(id);
+        }
+      }
+    }
+    loadedListMeta = { scope, filter: listFilter, offset, sort: currentSortKey, total: state.listTotal, ids: loadedIds };
+    if (state.allInbox) preloadProviderFoldersForEmails(state.emails);
     if (listFilter && request.params.accountId === LOCAL_ACCOUNT_ID && data?.total === 0
       && Array.isArray(data.emails) && !data.emails.length) {
       emptyLocalFilterResult = { gen, folderId: request.params.folderId, filter: listFilter };
@@ -15461,6 +15833,89 @@ async function loadList(fromNetwork, requestedOffset, options) {
 
 let mailAccountKey = "";
 let mailAllAccountsKey = "";
+let loadedListMeta = null;
+let openDraftDirty = false;
+function isDraftsFolderNode(folder) {
+  return !!(folder && canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === "drafts");
+}
+function isDraftsMailView() {
+  if (state.view !== "mail" || state.outbox) return false;
+  if (state.allInbox) return state.allInboxFolder === "drafts";
+  return isDraftsFolderNode(selectedFolderNode())
+    || (state.emails || []).some(row => row && row.isDraft);
+}
+function purgeDraftReferences(accountId, emailId) {
+  const id = String(emailId || "");
+  if (!id) return false;
+  let changed = false;
+  if (Array.isArray(state.emails)) {
+    const kept = state.emails.filter(row => !(row && String(row.id) === id && (!accountId || row.accountId === accountId)));
+    if (kept.length !== state.emails.length) {
+      state.emails = kept;
+      changed = true;
+    }
+  }
+  const filtered = filterSelection.get(id);
+  if (filtered && (!accountId || filtered.accountId === accountId)) {
+    filterSelection.delete(id);
+    changed = true;
+  }
+  if (Array.isArray(state.selectedIds) && state.selectedIds.includes(id)) {
+    state.selectedIds = state.selectedIds.filter(item => item !== id);
+    if (state.selectionAnchor === id) state.selectionAnchor = state.selectedIds[0] || "";
+    changed = true;
+  }
+  for (const [key, entry] of latestBodies) {
+    if (entry?.body && String(entry.body.id) === id && (!accountId || entry.body.accountId === accountId)) dropBody(key);
+  }
+  return changed;
+}
+async function refreshOpenDraft() {
+  openDraftDirty = false;
+  const open = state.email;
+  if (!open || !open.isDraft || !open.id || !open.accountId || pendingOpenId) return false;
+  const targetId = String(open.id);
+  const targetAccountId = open.accountId;
+  let data = null;
+  let gone = false;
+  try {
+    data = await call("mail:openEmail", {
+      emailId: targetId,
+      accountId: targetAccountId,
+      includeThread: false,
+      cacheOnly: true,
+    });
+  } catch (error) {
+    const message = String(error?.message || "");
+    if (error?.code === "email-gone" || error?.code === "not-found" || /no longer|not found/i.test(message)) gone = true;
+    else return false;
+  }
+  if (!state.email || String(state.email.id) !== targetId || state.email.accountId !== targetAccountId) return false;
+  const next = data && data.email;
+  if (next && next.isDraft) {
+    noteBody(next);
+    state.email = preferBody(next);
+    if (Array.isArray(state.emails)) {
+      const idx = state.emails.findIndex(row => row && String(row.id) === targetId && row.accountId === targetAccountId);
+      if (idx >= 0) {
+        state.emails[idx] = { ...state.emails[idx], ...next, hasBody: true };
+        renderList();
+      }
+    }
+    renderReader(false);
+    return true;
+  }
+  if (gone || !data || !next || !next.isDraft) {
+    invalidateReaderOpen();
+    state.email = null;
+    state.thread = [];
+    purgeDraftReferences(targetAccountId, targetId);
+    renderList();
+    renderReader(false);
+    return true;
+  }
+  return false;
+}
 function accountFolderKey(account) {
   return JSON.stringify([account?.id, account?.bodyEpoch, account?.authKind, account?.mailTransport, account?.needsReauth,
     foldersOf(account).map(folder => [
@@ -15505,49 +15960,106 @@ async function loadAccounts(preferredId, supplied) {
   mailAllAccountsKey = allKey;
   if (state.view === "folders" && (providerChanged || !state.providerFolders)) loadProviderFolders(gen);
   if (state.view !== "mail") { mailListDirty = true; return; }
-  if (supplied && !(state.allInbox ? allAccountsChanged : providerChanged)) return;
-  if (!supplied || previous?.id !== account?.id) await loadSnoozed();
+  const draftView = isDraftsMailView();
+  if (supplied && !draftView && !(state.allInbox ? allAccountsChanged : providerChanged)) {
+    if (openDraftDirty || (state.email && state.email.isDraft)) await refreshOpenDraft();
+    return;
+  }
+  if (!supplied || (state.allInbox ? allAccountsChanged : previous?.id !== account?.id)) await loadSnoozed();
   if (gen !== accountGen) return;
   await loadList();
   if (gen !== accountGen) return;
+  if (openDraftDirty || (state.email && state.email.isDraft)) {
+    await refreshOpenDraft();
+    if (gen !== accountGen) return;
+  }
   if (providerChanged || !state.providerFolders) loadProviderFolders(gen);
   if (state.view === "folders") paintProviderPage();
   renderReader(false, true);
   return true;
 }
 
+const providerFoldersByAccount = new Map();
 const providerFolderPending = new Map();
-async function loadProviderFolders(gen) {
-  const generation = gen ?? accountGen;
-  if (generation !== accountGen) return;
-  const account = selectedAccount();
-  if (!isLive(account)) {
-    state.providerFolders = null;
-    paintProviderPage();
-    return;
+function isProviderOrganizeAccount(account) {
+  if (!account || !account.id || !isLive(account)) return false;
+  const provider = folderProvider(account);
+  return provider === "gmail" || provider === "outlook";
+}
+function preloadProviderFoldersForEmails(rows) {
+  const seen = new Set();
+  for (const row of rows || []) {
+    if (!row || !row.accountId || seen.has(row.accountId)) continue;
+    seen.add(row.accountId);
+    const account = state.accounts.find((item) => item && item.id === row.accountId);
+    if (isProviderOrganizeAccount(account)) ensureProviderFolders(account).catch(() => {});
   }
+}
+async function ensureProviderFolders(accountOrId, { force = false, generation = accountGen } = {}) {
+  const account = typeof accountOrId === "string"
+    ? state.accounts.find((item) => item && item.id === accountOrId)
+    : accountOrId;
+  if (!isProviderOrganizeAccount(account)) return null;
   const requestId = account.id;
   const requestKey = accountFolderKey(account);
-  const pendingKey = JSON.stringify([requestId, requestKey, generation]);
+  if (!force) {
+    const existing = providerFoldersByAccount.get(requestId);
+    if (existing && existing.key === requestKey && existing.payload && existing.payload.reason !== "error") {
+      if (state.accountId === requestId && generation === accountGen
+          && (!state.providerFolders || state.providerFolders.accountId !== requestId || state.providerFolders.reason === "loading")) {
+        state.providerFolders = existing.payload;
+      }
+      return existing.payload;
+    }
+  } else {
+    providerFoldersByAccount.delete(requestId);
+  }
+  const pendingKey = JSON.stringify([requestId, requestKey]);
   try {
     if (!providerFolderPending.has(pendingKey)) {
       const pending = call("mail:listProviderFolders", { accountId: requestId }).finally(() => providerFolderPending.delete(pendingKey));
       providerFolderPending.set(pendingKey, pending);
     }
-    const payload = await providerFolderPending.get(pendingKey);
-    if (generation !== accountGen || state.accountId !== requestId || accountFolderKey(selectedAccount()) !== requestKey) return;
-    state.providerFolders = { ...(payload || {}), accountId: requestId };
+    const raw = await providerFolderPending.get(pendingKey);
+    const current = state.accounts.find((item) => item && item.id === requestId) || account;
+    if (accountFolderKey(current) !== requestKey) return null;
+    const payload = { ...(raw || {}), accountId: requestId };
+    providerFoldersByAccount.set(requestId, { key: requestKey, payload });
+    if (state.accountId === requestId && generation === accountGen) state.providerFolders = payload;
+    if (state.view === "folders" && state.accountId === requestId) paintProviderPage();
+    if (state.email && state.email.accountId === requestId) renderReader(false, true);
+    if (state.selectedIds?.length && selectedMessages().some((row) => row.accountId === requestId)) {
+      paintSelectionBar(visibleMessageRows);
+    }
+    return payload;
   } catch (error) {
-    if (generation !== accountGen || state.accountId !== requestId || accountFolderKey(selectedAccount()) !== requestKey) return;
-    state.providerFolders = {
+    const current = state.accounts.find((item) => item && item.id === requestId) || account;
+    if (accountFolderKey(current) !== requestKey) return null;
+    const payload = {
       accountId: requestId,
       api: false,
       reason: "error",
       message: error instanceof Error ? error.message : String(error),
       folders: [],
     };
+    providerFoldersByAccount.set(requestId, { key: requestKey, payload });
+    if (state.accountId === requestId && generation === accountGen) state.providerFolders = payload;
+    if (state.view === "folders" && state.accountId === requestId) paintProviderPage();
+    if (state.email && state.email.accountId === requestId) renderReader(false, true);
+    return payload;
   }
-  if (state.view === "folders") paintProviderPage();
+}
+async function loadProviderFolders(gen) {
+  const generation = gen ?? accountGen;
+  if (generation !== accountGen) return;
+  const account = selectedAccount();
+  if (!isProviderOrganizeAccount(account)) {
+    state.providerFolders = null;
+    if (state.view === "folders" || !isLive(account)) paintProviderPage();
+    return;
+  }
+  await ensureProviderFolders(account, { force: true, generation });
+  if (generation === accountGen && state.view === "folders") paintProviderPage();
 }
 
 async function grantOrganize() {
@@ -15565,17 +16077,33 @@ async function grantOrganize() {
   }
 }
 
+function providerFolderOwnerSignature(folder) {
+  if (!folder) return null;
+  return JSON.stringify([
+    folder.id || "",
+    folder.name || "",
+    folder.type || "",
+    folder.wellKnown || folder.wellKnownName || "",
+    folder.parentId || "",
+  ]);
+}
+
 function folderActionOwner(account = selectedAccount(), folder = null) {
-  if (!account || !isLive(account) || account.id !== state.accountId) throw new Error("Choose this mailbox again before changing its folders.");
-  return { accountId: account.id, generation: accountGen, key: accountFolderKey(account),
-    folder: folder ? JSON.stringify([folder.id, folder.name, folder.type, folder.wellKnown, folder.parentId]) : null };
+  if (!account || !isLive(account) || !state.accounts.some(item => item.id === account.id)) throw new Error("Choose this mailbox again before changing its folders.");
+  return { accountId: account.id, selectedId: state.accountId, generation: accountGen, key: accountFolderKey(account),
+    folder: providerFolderOwnerSignature(folder) };
 }
 
 function folderActionOwnerCurrent(owner) {
-  if (!owner || owner.generation !== accountGen || owner.accountId !== state.accountId || owner.key !== accountFolderKey(selectedAccount())) return false;
+  if (!owner || owner.generation !== accountGen || owner.selectedId !== state.accountId) return false;
+  const account = state.accounts.find(item => item.id === owner.accountId);
+  if (!account || !isLive(account) || owner.key !== accountFolderKey(account)) return false;
   if (!owner.folder) return true;
-  if (state.providerFolders?.accountId !== owner.accountId) return false;
-  return (state.providerFolders.folders || []).some(folder => JSON.stringify([folder.id, folder.name, folder.type, folder.wellKnown, folder.parentId]) === owner.folder);
+  const payload = providerPayloadFor(account);
+  if (!payload || payload.accountId !== owner.accountId) return false;
+  const rawFolders = Array.isArray(payload.folders) ? payload.folders : [];
+  return rawFolders.some(folder => providerFolderOwnerSignature(folder) === owner.folder)
+    || providerLabelTree(rawFolders).some(folder => providerFolderOwnerSignature(folder) === owner.folder);
 }
 
 function requireFolderActionOwner(owner) {
@@ -15595,9 +16123,14 @@ async function renameProviderFolder(folderId, name, owner = folderActionOwner())
   requireFolderActionOwner(owner);
   requireFolderManagementRecovery(state.accounts.find(account => account.id === owner.accountId));
   await call("mail:renameProviderFolder", { accountId: owner.accountId, folderId, name });
-  if (!folderActionOwnerCurrent(owner)) return;
-  showStatus("Saved on the provider.");
-  await loadProviderFolders(accountGen);
+  const targetId = owner.accountId;
+  const sameOwner = folderActionOwnerCurrent(owner);
+  if (sameOwner) showStatus("Saved on the provider.");
+  if (targetId && targetId !== state.accountId) {
+    await ensureProviderFolders(targetId, { force: true, generation: accountGen });
+  } else if (sameOwner) {
+    await loadProviderFolders(accountGen);
+  }
 }
 
 async function deleteProviderFolder(folderId, owner = folderActionOwner()) {
@@ -15608,9 +16141,10 @@ async function deleteProviderFolder(folderId, owner = folderActionOwner()) {
   await loadProviderFolders(accountGen);
 }
 
-async function confirmRenameFolder(folder, provider) {
-  const owner = folderActionOwner(selectedAccount(), folder);
-  const managementOwner = folderManagementOwner(selectedAccount());
+async function confirmRenameFolder(folder, provider, targetAccount = selectedAccount()) {
+  const account = targetAccount || selectedAccount();
+  const owner = folderActionOwner(account, folder);
+  const managementOwner = folderManagementOwner(account);
   const name = String((folder && folder.name) || "");
   if (confirmsBefore("mail:renameProviderFolder")) {
     const answer = await askConfirm(actionConfirm("rename", { provider: provider, name: name }));
@@ -15663,7 +16197,8 @@ async function changeLabels(email, addLabelIds, removeLabelIds, labels) {
 }
 
 async function moveOutlook(email, destinationId, targetCurrent) {
-  const payload = state.providerFolders;
+  const account = state.accounts.find((item) => item.id === email.accountId) || selectedAccount();
+  const payload = account ? providerPayloadFor(account) : state.providerFolders;
   const folders = payload && Array.isArray(payload.folders) ? payload.folders : [];
   const target = folderTitle(folders, destinationId);
   if (!(await confirmRelocation("mail:moveProviderMessage", email, target))) return;
@@ -15701,8 +16236,8 @@ function closeOrganizeMenu(restoreFocus = false) {
   if (!menu) return;
   organizeMenuSerial++;
   menu.hidden = true;
-  menu.dataset.open = "";
-  menu.replaceChildren();
+  if (menu.dataset) menu.dataset.open = "";
+  if (typeof menu.replaceChildren === "function") menu.replaceChildren();
   const origin = organizeMenuOrigin;
   organizeMenuOrigin = null;
   if (restoreFocus && origin?.isConnected) (window.morrowCompactMail?.focusTarget(origin) || origin).focus();
@@ -16459,7 +16994,9 @@ async function commitFolderMove(session, target) {
     await call("mail:moveProviderFolder", request);
     showStatus(session.kind === "outlook" ? "Folder moved." : "Label moved.");
   } finally {
-    if (state.accountId === session.accountId) await loadProviderFolders(accountGen);
+    const targetId = session.accountId;
+    if (state.accountId === targetId) await loadProviderFolders(accountGen);
+    else if (targetId) await ensureProviderFolders(targetId, { force: true, generation: accountGen });
   }
 }
 
@@ -16490,17 +17027,63 @@ function onMovePickerKey(event) {
   paintMoveTree();
 }
 
-function openFolderMenu(folder, provider, x, y) {
-  const model = folderActionMenu(folder, provider);
+function sidebarFolderProtocol(account) {
+  if (!account) return "imap";
+  if (account.isLocal) return "local";
+  const transport = String(account.mailTransport || "").toLowerCase();
+  if (transport === "gmail_api") return "gmail";
+  if (transport === "graph") return "outlook";
+  if (transport === "imap") return "imap";
+  const provider = folderProvider(account);
+  return provider === "gmail" || provider === "outlook" ? provider : "imap";
+}
+
+function resolveSidebarProviderFolder(folder, view) {
+  if (!folder || view?.mode !== "live" || !Array.isArray(view.folders)) return folder;
+  return view.folders.find((row) => row && (
+    (folder.providerId && String(row.id) === String(folder.providerId))
+    || (folder.id && String(row.id) === String(folder.id))
+    || (folder.name && row.name === folder.name && (!folder.parentId || row.parentId === folder.parentId))
+  )) || folder;
+}
+
+function openFolderMenu(folder, provider, x, y, targetAccount = selectedAccount(), { sidebar = false } = {}) {
   const menu = ensureOrganizeMenu();
   menu.setAttribute("aria-label", provider === "outlook" ? "Folder" : "Label");
   menu.replaceChildren();
-  const account = selectedAccount();
+  const account = targetAccount || selectedAccount();
   const payload = account ? providerPayloadFor(account) : null;
   const view = providerFolderState(payload);
+  const resolved = sidebar ? resolveSidebarProviderFolder(folder, view) : folder;
+  const model = folderActionMenu(resolved, provider);
+  if (sidebar && folder && account?.id && !isVirtualMailbox(folder) && favoriteFoldersHelper()) {
+    const pinned = isFavoriteFolder(account.id, folder.id, folder.providerId);
+    appendMenuAction(menu, pinned ? "Unpin from Favorites" : "Pin to Favorites", () => {
+      if (pinned) unpinFavoriteFolder(account.id, folder.id, folder.providerId);
+      else pinFavoriteFolder(account.id, folder.id, folder.providerId);
+    });
+  }
+  if (sidebar) appendSidebarFolderManagement(menu, account, folder);
+  const isProtectedFolder = (entry) => !!(entry && (
+    entry.wellKnownName || entry.wellKnown || entry.type === "system"
+    || String(entry.id || "").toUpperCase() === "INBOX"
+    || isVirtualMailbox(entry)
+    || entry.editable === false
+  ));
+  const systemFolder = isProtectedFolder(resolved) || isProtectedFolder(folder);
   for (const item of model.items) {
+    if (sidebar && (item.id === "create" || item.id === "delete")) continue;
     const blocked = folderManagementRecoveryBlocked(account);
-    const safeItem = blocked ? { ...item, disabled: true, reason: blocked } : item.id === "delete" && provider !== "gmail" ? { ...item, disabled: true, reason: "Recoverable Outlook folder deletion is not yet verified. No irreversible delete is available." } : item;
+    const loadingSidebarMove = sidebar && item.id === "move" && view.reason === "loading" && isProviderOrganizeAccount(account) && !systemFolder;
+    const unavailableMove = item.id === "move" && view.mode !== "live" && !loadingSidebarMove && !systemFolder;
+    const effectiveItem = loadingSidebarMove ? { ...item, disabled: false, reason: "" } : item;
+    const safeItem = blocked
+      ? { ...effectiveItem, disabled: true, reason: blocked }
+      : unavailableMove
+      ? { ...effectiveItem, disabled: true, reason: (payload && payload.message) || providerCopy(view.reason, provider) }
+      : effectiveItem.id === "delete" && provider !== "gmail"
+      ? { ...effectiveItem, disabled: true, reason: "Recoverable Outlook folder deletion is not yet verified. No irreversible delete is available." }
+      : effectiveItem;
     const owner = account ? folderManagementOwner(account) : null;
     appendFolderMenuItem(menu, safeItem, () => {
       if (item.id === "create") {
@@ -16509,16 +17092,34 @@ function openFolderMenu(folder, provider, x, y) {
         return;
       }
       if (item.id === "rename") {
-        guard(async () => { requireFolderManagementOwner(owner); await confirmRenameFolder(folder, provider); });
+        guard(async () => { requireFolderManagementOwner(owner); await confirmRenameFolder(resolved, provider, account); });
         return;
       }
       if (item.id === "move") {
         if (!folderManagementOwnerCurrent(owner)) { showStatus("The mailbox changed. Open its menu again.", true); return; }
+        if (loadingSidebarMove) {
+          guard(async () => {
+            const fetched = await ensureProviderFolders(account);
+            const liveView = providerFolderState(fetched);
+            if (!folderManagementOwnerCurrent(owner)) { showStatus("The mailbox changed. Open its menu again.", true); return; }
+            if (liveView.mode !== "live") {
+              showStatus((fetched && fetched.message) || providerCopy(liveView.reason, provider), true);
+              return;
+            }
+            const nextFolder = resolveSidebarProviderFolder(folder, liveView);
+            if (!nextFolder?.editable) {
+              showStatus(provider === "outlook" ? "This Outlook folder cannot be moved." : "This Gmail label cannot be moved.", true);
+              return;
+            }
+            openRelocatePicker(provider, nextFolder, account, liveView.folders, "/");
+          });
+          return;
+        }
         if (!account || view.mode !== "live") {
           showStatus("That list is not available.", true);
           return;
         }
-        openRelocatePicker(provider, folder, account, view.folders, "/");
+        openRelocatePicker(provider, resolved, account, view.folders, "/");
         return;
       }
       guard(async () => { requireFolderManagementOwner(owner); await reviewManagedFolder(account, "delete", folder, true); });
@@ -16534,6 +17135,11 @@ function openFolderMenu(folder, provider, x, y) {
 }
 
 function openImapFolderMenu(folder, account, x, y) {
+  const protocol = sidebarFolderProtocol(account);
+  if (protocol === "gmail" || protocol === "outlook") {
+    openFolderMenu(folder, protocol, x, y, account, { sidebar: true });
+    return;
+  }
   const model = imapFolderMenu(folder);
   const menu = ensureOrganizeMenu();
   menu.setAttribute("aria-label", "Folder");
@@ -16767,6 +17373,9 @@ function openOrganizeMenu(email, x, y, origin, { reader = false, body = null } =
   const account = state.accounts.find((item) => item.id === email.accountId);
   const provider = folderProvider(account);
   const listed = account ? providerPayloadFor(account) : null;
+  if (account && isProviderOrganizeAccount(account) && listed?.reason === "loading") {
+    ensureProviderFolders(account).catch(() => {});
+  }
   const model = organizeMenu(email, foldersOf(account), listed, provider);
   const menu = ensureOrganizeMenu();
   menu.setAttribute("aria-label", "Message actions");
@@ -17091,11 +17700,12 @@ async function bulkStar(isStarred, messages = selectedMessages()) {
 
 function dropTargetName(target) {
   if (!target) return "that folder";
+  const account = state.accounts.find((item) => item.id === target.accountId) || selectedAccount();
   if (target.kind === "imap") {
-    const account = state.accounts.find((item) => item.id === target.accountId) || selectedAccount();
     return folderTitle(foldersOf(account), target.id);
   }
-  const folders = state.providerFolders && Array.isArray(state.providerFolders.folders) ? state.providerFolders.folders : [];
+  const payload = account ? providerPayloadFor(account) : state.providerFolders;
+  const folders = payload && Array.isArray(payload.folders) ? payload.folders : [];
   return folderTitle(folders, target.id);
 }
 
@@ -17180,6 +17790,9 @@ function openSelectionMenu(x, y, origin) {
   const account = state.accounts.find((item) => item.id === email.accountId);
   const provider = folderProvider(account);
   const listed = account ? providerPayloadFor(account) : null;
+  if (account && isProviderOrganizeAccount(account) && listed?.reason === "loading") {
+    ensureProviderFolders(account).catch(() => {});
+  }
   const model = organizeMenu(email, foldersOf(account), listed, provider);
   const menu = ensureOrganizeMenu();
   menu.setAttribute("aria-label", "Selected messages");
@@ -17251,10 +17864,7 @@ function wireSelection() {
   });
   $("recipient-filter-clear")?.addEventListener("click", () => guard(() => applyRecipientFilter(true)));
   $("search-dates-clear")?.addEventListener("click", () => {
-    $("search-date-from").value = "";
-    $("search-date-through").value = "";
-    $("search-dates-error").textContent = "";
-    state.searchDateRange = null;
+    clearSearchDateRange();
     state.selectedIds = [];
     state.selectionAnchor = "";
     if (state.query) guard(() => loadList(false, 0));
@@ -17296,41 +17906,57 @@ function wireSelection() {
   if (selectAll) {
     selectAll.addEventListener("change", () => {
       if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
-      const shown = shownEmails().map(email => email.id);
-      const ids = selectAll.checked
-        ? selectionIds(state.selectedIds.concat(shown))
-        : state.selectedIds.filter(id => !shown.includes(id));
-      commitSelection({ ids, anchor: ids[0] || "" });
+      const shown = shownEmails().map(email => email && email.id);
+      if (selectAll.checked) {
+        commitSelection(selectAllVisible(shown, state.selectedIds));
+      } else {
+        const shownSet = new Set(shown.map(id => String(id || "")));
+        const ids = state.selectedIds.filter(id => !shownSet.has(id));
+        commitSelection({ ids, anchor: ids[0] || "" });
+      }
     });
   }
+}
+
+function typingInputTarget(target) {
+  if (editableField(target)) return true;
+  const raw = target && typeof target.closest === "function" ? target.closest("input, textarea, select, [contenteditable='true']") : null;
+  if (!raw) return false;
+  if (raw.tagName === "INPUT") {
+    const type = String(raw.type || "text").toLowerCase();
+    if (type === "button" || type === "checkbox" || type === "radio" || type === "range" || type === "file" || type === "submit" || type === "reset" || type === "color") return false;
+  }
+  return true;
 }
 
 function onSelectionKey(event) {
   if (state.view !== "mail" || $("mail-view-menu")?.hidden === false) return;
   const menu = $("organize-menu");
   const menuOpen = menu && !menu.hidden;
+  const typing = typingInputTarget(event.target);
   if (event.key === "Escape") {
-    if (menuOpen || document.querySelector("dialog[open]")) return;
+    if (menuOpen || document.querySelector("dialog[open]") || document.querySelector("form.reader-find:not([hidden])")) return;
     // Details is a role=dialog popover, not a <dialog>. Close it without clearing the mailbox selection.
     if (undoPopoverOpen()) return;
     if (event.target && typeof event.target.closest === "function" && event.target.closest("[role='dialog']")) return;
-    const typing = event.target && event.target.closest && event.target.closest("input, textarea, select");
-    if (selectionShortcut({ key: "Escape" }, !!typing) !== "clear") return;
+    if (selectionShortcut({ key: "Escape" }, typing) !== "clear") return;
     if (!state.selectedIds.length && !state.selectionAnchor) return;
     event.preventDefault();
     commitSelection(clearListSelection());
     return;
   }
+  const blocked = typing || !!event.target?.closest?.("#undo-details-popover, #body-sync")
+    || !!document.querySelector("dialog[open]") || state.view !== "mail";
   const shortcut = selectionShortcut({
     key: event.key,
     meta: event.metaKey,
     ctrl: event.ctrlKey,
     alt: event.altKey,
     shift: event.shiftKey,
-  }, shellBlocked(event.target) || state.view !== "mail");
+  }, blocked);
   if (shortcut !== "all") return;
   event.preventDefault();
-  commitSelection(selectAllVisible(shownEmails().map((email) => email && email.id)));
+  commitSelection(selectAllVisible(shownEmails().map((email) => email && email.id), state.selectedIds));
 }
 
 async function dropOrganized(target, message) {
@@ -17402,9 +18028,13 @@ function onReaderContext(event) {
 
 function onReaderContextKey(event) {
   if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
-  if (event.target !== $("reader").querySelector(".body")) return;
-  const rect = event.target.getBoundingClientRect();
-  onReaderContext({ target: event.target, clientX: rect.left + 16, clientY: rect.top + 16, preventDefault: () => event.preventDefault() });
+  const body = $("reader")?.querySelector?.(".body");
+  const target = readerContextTarget(event);
+  if (!body || !body.contains(target)) return;
+  if (target?.closest?.(".sender-address, .reader-checklist, input, textarea, select")) return;
+  const rect = typeof target.getBoundingClientRect === "function" ? target.getBoundingClientRect() : body.getBoundingClientRect();
+  const contextTarget = target?.closest?.("a") ? body : target;
+  onReaderContext({ target: contextTarget, clientX: rect.left + 16, clientY: rect.top + 16, preventDefault: () => event.preventDefault() });
 }
 
 function onMessagePointerDown(event) {
@@ -17731,18 +18361,33 @@ function wireOrganize() {
   }, true);
 }
 
+function clearSearchDateRange() {
+  state.searchDateRange = null;
+  const from = $("search-date-from");
+  const through = $("search-date-through");
+  const error = $("search-dates-error");
+  if (from) from.value = "";
+  if (through) through.value = "";
+  if (error) error.textContent = "";
+}
+
 async function selectOutbox() {
+  if (typeof closeOrganizeMenu === "function") closeOrganizeMenu(false);
   if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
   if (!state.accounts.length) return;
   checkpointReaderHistory(true);
   if (state.allInbox) readerHistory?.reset();
   defaultMailSearchScope(null);
+  searchReturnOutbox = false;
+  clearSearchDateRange();
   ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   ++listGen;
   state.listLoading = false;
   invalidateReaderOpen();
   state.outbox = true;
+  clearSnoozeExpiryTimer();
+  snoozedMode = "";
   state.allInbox = false;
   state.allInboxUnreadOnly = false;
   state.allInboxStarredOnly = false;
@@ -17773,6 +18418,7 @@ function selectAllInbox(unreadOnly, starredOnly = false) {
 }
 
 async function selectAggregateMail(view, historyContext = null) {
+  if (typeof closeOrganizeMenu === "function") closeOrganizeMenu(false);
   if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
   if (!state.accounts.length) return;
   const nextUnread = view === "unread";
@@ -17780,12 +18426,15 @@ async function selectAggregateMail(view, historyContext = null) {
   const nextFolder = view === "sent" || view === "drafts" ? view : "inbox";
   const staying = state.allInbox && !state.outbox && !state.query
     && state.allInboxFolder === nextFolder && state.allInboxStarredOnly === starredOnly;
+  const hasSearchDate = !!(state.searchDateRange || $("search-date-from")?.value || $("search-date-through")?.value);
   if (staying && state.allInboxUnreadOnly === nextUnread && state.searchAccountId !== LOCAL_ACCOUNT_ID
-      && !historyContext && !state.listFilterError && state.listScope === currentMailListScope()) return;
+      && !historyContext && !state.listFilterError && !hasSearchDate && state.listScope === currentMailListScope()) return;
   checkpointReaderHistory(true);
   if (!state.allInbox) readerHistory?.reset();
   defaultMailSearchScope(null);
-  ++mailboxNavigationGen;
+  searchReturnOutbox = false;
+  clearSearchDateRange();
+  const navigation = ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
   if (!staying) {
@@ -17800,6 +18449,8 @@ async function selectAggregateMail(view, historyContext = null) {
     state.selectedIds = [];
     state.selectionAnchor = "";
   }
+  const wasAllInbox = state.allInbox;
+  const wasOutbox = state.outbox;
   state.outbox = false;
   state.allInbox = true;
   state.allInboxUnreadOnly = nextUnread;
@@ -17813,12 +18464,23 @@ async function selectAggregateMail(view, historyContext = null) {
   if (!staying || state.email) renderReader(false);
   if (!undoOpIds && !sendTimer) showStatus("");
   await loadList(false, historyContext?.offset, historyContext ? { cacheOnly: true, restoreOffset: true } : undefined);
+  if (navigation === mailboxNavigationGen && state.allInbox && (!wasAllInbox || wasOutbox || snoozedMode !== "all" || snoozeDirty)) {
+    snoozeDirty = false;
+    clearSnoozeExpiryTimer();
+    loadSnoozed().then(() => {
+      if (navigation === mailboxNavigationGen && state.allInbox && !state.outbox && state.view === "mail") {
+        renderList();
+        renderReader(false, true);
+      }
+    });
+  }
 }
 
 async function selectFolderFromControl(accountId, folderId) {
   const sameFolder = !state.allInbox && !state.outbox && state.accountId === accountId && state.folderId === folderId;
   if (sameFolder && loadedFolderListGen === listGen && state.listScope === currentMailListScope()) {
-    const hasSearch = state.query || $("search-query").value;
+    const hasSearch = state.query || $("search-query").value || state.searchDateRange
+      || $("search-date-from")?.value || $("search-date-through")?.value;
     const hasFilter = state.loadedListFilter || $("list-filter").value || filterBeforeComposition !== null;
     const localSearch = state.searchAccountId === LOCAL_ACCOUNT_ID;
     if (!hasSearch && !hasFilter && localSearch === (accountId === LOCAL_ACCOUNT_ID)
@@ -17828,6 +18490,7 @@ async function selectFolderFromControl(accountId, folderId) {
 }
 
 async function selectFolder(accountId, folderId, reveal = null) {
+  if (typeof closeOrganizeMenu === "function") closeOrganizeMenu(false);
   if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
   checkpointReaderHistory(true);
   if (state.allInbox || state.accountId !== accountId) readerHistory?.reset();
@@ -17835,6 +18498,10 @@ async function selectFolder(accountId, folderId, reveal = null) {
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
   const previous = state.accountId;
+  searchReturnOutbox = false;
+  clearSearchDateRange();
+  const wasAllInbox = state.allInbox;
+  const wasOutbox = state.outbox;
   state.outbox = false;
   state.allInbox = false;
   state.allInboxUnreadOnly = false;
@@ -17865,18 +18532,23 @@ async function selectFolder(accountId, folderId, reveal = null) {
   if (!undoOpIds && !sendTimer) showStatus("");
   // Paint downloaded mail before waiting for IMAP or provider APIs.
   await loadList(false, reveal?.offset, reveal ? { resolvedPage: reveal.page, cacheOnly: true, restoreOffset: !!reveal.historyContext } : undefined);
-  if (reveal) return;
   if (navigation !== mailboxNavigationGen || state.accountId !== accountId || state.folderId !== folderId) return;
-  if (live) loadList(true).then(() => {
+  if (!reveal && live) loadList(true).then(() => {
     if (navigation === mailboxNavigationGen && state.accountId === accountId && state.folderId === folderId) paintSyncControl();
   }).catch((error) => {
     if (navigation === mailboxNavigationGen && state.accountId === accountId && state.folderId === folderId) showStatus(error.message, true);
   });
-  if (previous !== accountId) {
-    loadSnoozed();
-    loadProviderFolders(accountGen);
+  if (previous !== accountId || wasAllInbox || wasOutbox || snoozedMode !== accountId || snoozeDirty) {
+    snoozeDirty = false;
+    clearSnoozeExpiryTimer();
+    loadSnoozed().then(() => {
+      if (navigation === mailboxNavigationGen && !state.outbox && !state.allInbox && state.accountId === accountId && state.view === "mail") {
+        renderReader(false, true);
+      }
+    });
+    if (!reveal && (previous !== accountId || wasAllInbox)) loadProviderFolders(accountGen);
   }
-  refreshMailVacation();
+  if (!reveal) refreshMailVacation();
 }
 
 function readerHistoryPosition(selection) {
@@ -18434,6 +19106,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   noteBody(email);
   state.email = preferBody(email);
   state.thread = state.prefs.conversation === false ? [] : threadMembers(fromOpen, listed);
+  if (email.accountId) ensureProviderFolders(email.accountId).catch(() => {});
   state.unreadHold = applyUnreadHold(state.unreadHold, {
     kind: "open",
     view: currentUnreadView(),
@@ -18469,6 +19142,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
 }
 
 async function applySearch() {
+  if (typeof closeOrganizeMenu === "function") closeOrganizeMenu(false);
   const query = $("search-query").value.trim();
   const dateFrom = $("search-date-from")?.value || "";
   const dateThrough = $("search-date-through")?.value || "";
@@ -18498,7 +19172,15 @@ async function applySearch() {
   const navigation = ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
-  if (query) state.outbox = false;
+  const wasOutbox = state.outbox;
+  if (query) {
+    if (state.outbox) searchReturnOutbox = true;
+    state.outbox = false;
+  } else if (searchReturnOutbox) {
+    searchReturnOutbox = false;
+    state.outbox = true;
+  }
+  if (wasOutbox !== state.outbox) renderAccounts();
   state.query = query;
   const origin = query ? null : endLocalFilterSearch();
   if (origin && origin.folderId === localFilterSearchFolder()?.id) {
@@ -18575,21 +19257,31 @@ function onEmailsUpdated(payload) {
       listSort: state.listSort, allInbox: state.allInbox, aggregateView: aggregateMailView(), accountId: state.accountId, folderId: state.folderId,
     accounts: state.accounts, query: state.query, searchAccountId: state.searchAccountId, searchFolderId: state.searchFolderId });
   const params = request.params || {};
+  const paths = payload?.folderIds || (payload?.folderId ? [payload.folderId] : []);
+  const openDraftMatches = !!(state.email && state.email.isDraft && !pendingOpenId && (
+    !payload?.accountId || (
+      payload.accountId === state.email.accountId
+      && (!paths.length || !state.email.folderId || paths.some(path => samePath(path, state.email.folderId)))
+    )
+  ));
+  if (openDraftMatches) openDraftDirty = true;
+  const refreshStaleOpenDraft = () => {
+    if (openDraftMatches && state.view === "mail") refreshOpenDraft().catch(() => {});
+  };
   if (payload?.accountId) {
-    if (params.accountId && params.accountId !== payload.accountId) { scheduleAccountBadgeRefresh(); return; }
-    const paths = payload.folderIds || (payload.folderId ? [payload.folderId] : []);
+    if (params.accountId && params.accountId !== payload.accountId) { refreshStaleOpenDraft(); scheduleAccountBadgeRefresh(); return; }
     const folderNode = selectedFolderNode();
     const virtualFolder = isVirtualMailbox(folderNode) || !!(folderNode?.view && (folderNode.view.unread || folderNode.view.flagged));
-    if (paths.length && params.folderId && !paths.some(path => samePath(path, params.folderId)) && !virtualFolder) { scheduleAccountBadgeRefresh(); return; }
+    if (paths.length && params.folderId && !paths.some(path => samePath(path, params.folderId)) && !virtualFolder) { refreshStaleOpenDraft(); scheduleAccountBadgeRefresh(); return; }
     if (params.mailboxes?.length && !params.mailboxes.some(box => box.accountId === payload.accountId
-      && (!paths.length || paths.some(path => samePath(path, box.path) || (box.role === "all" && String(path).toUpperCase() === "INBOX"))))) { scheduleAccountBadgeRefresh(); return; }
+      && (!paths.length || paths.some(path => samePath(path, box.path) || (box.role === "all" && String(path).toUpperCase() === "INBOX"))))) { refreshStaleOpenDraft(); scheduleAccountBadgeRefresh(); return; }
     if (paths.length && (params.aggregateView === "sent" || params.aggregateView === "drafts")) {
       const account = state.accounts.find(row => row.id === payload.accountId);
       const role = params.aggregateView === "sent" ? "sentitems" : "drafts";
       const folders = foldersOf(account);
       if (paths.every(path => folders.some(folder => folder.id === path))
         && !folders.some(folder => paths.includes(folder.id)
-          && canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === role)) { scheduleAccountBadgeRefresh(); return; }
+          && canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === role)) { refreshStaleOpenDraft(); scheduleAccountBadgeRefresh(); return; }
     }
   }
   if (!payload?.folderId && !payload?.folderIds?.length) snoozeDirty = true;
@@ -18628,8 +19320,9 @@ function scheduleReload(preferredId, accountsChanged = false, snapshot = null) {
       const wantMail = mail || (reloadMail && !reloadListStarted);
       if (wantMail || loaded) reloadMail = false;
       if (wantMail && state.view === "mail") {
-        if (snoozeDirty) { snoozeDirty = false; await loadSnoozed(); renderReader(false, true); }
+        if (snoozeDirty && !state.outbox) { snoozeDirty = false; await loadSnoozed(); renderReader(false, true); }
         if (!loaded) { mailListDirty = false; await loadList(); }
+        if (openDraftDirty || (state.email && state.email.isDraft)) await refreshOpenDraft();
       } else if (wantMail) mailListDirty = true;
     } catch (error) { pushDebug("sync", error.message); }
     finally {
@@ -19332,6 +20025,108 @@ function steppedComposeFontSize(editor, direction) {
   return next + 1;
 }
 
+function pastedImageFiles(clipboardData) {
+  if (!clipboardData) return [];
+  const normalize = (file, fallbackType = "") => {
+    if (!file) return null;
+    const mime = String(file.type || fallbackType || "").toLowerCase();
+    const rawName = String(file.name || "").trim();
+    const isImage = mime.startsWith("image/") || /\.(?:png|jpe?g|gif|webp|bmp|tiff?|heic|heif|avif|svg)$/i.test(rawName);
+    if (!isImage) return null;
+    if (rawName) return file;
+    const subtype = mime.startsWith("image/") ? mime.slice(6).split("+")[0].replace(/[^a-z0-9]/gi, "") : "";
+    const ext = subtype === "jpeg" ? "jpg" : (subtype || "png");
+    const name = `pasted-image.${ext}`;
+    return {
+      name,
+      type: mime || `image/${ext === "jpg" ? "jpeg" : ext}`,
+      size: file.size,
+      arrayBuffer: () => file.arrayBuffer(),
+    };
+  };
+  const out = [];
+  for (const file of Array.from(clipboardData.files || [])) {
+    const normalized = normalize(file);
+    if (normalized) out.push(normalized);
+  }
+  if (!out.length) {
+    for (const item of Array.from(clipboardData.items || [])) {
+      if (!item || item.kind !== "file") continue;
+      const mime = String(item.type || "").toLowerCase();
+      if (mime && !mime.startsWith("image/")) continue;
+      const file = typeof item.getAsFile === "function" ? item.getAsFile() : null;
+      const normalized = normalize(file, mime);
+      if (normalized) out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function pastedHtmlNonImageText(html) {
+  if (!html) return "";
+  try {
+    const fragment = window.morrowMailSanitizer?.parse?.(html);
+    if (!fragment) return "";
+    const walk = (node) => {
+      if (!node) return "";
+      if (node.nodeType === 3) return node.textContent || "";
+      if (node.nodeType !== 1 && node.nodeType !== 11) return "";
+      const tag = String(node.localName || "").toLowerCase();
+      if (tag === "img" || tag === "style" || tag === "meta" || tag === "title" || tag === "link" || tag === "script") return "";
+      let text = "";
+      for (const child of node.childNodes || []) text += walk(child);
+      return text;
+    };
+    return walk(fragment).trim();
+  } catch {
+    return "";
+  }
+}
+
+let composePasteStatusShown = false;
+
+function reportRemovedPastedImages(editor, report) {
+  if (!report || (!report.unsupportedImages && !report.blockedRemoteImages)) {
+    if (editor && editor.id === "compose-editor" && composePasteStatusShown) {
+      composePasteStatusShown = false;
+      setComposeStatus("");
+    }
+    return;
+  }
+  const isUnsupported = report.unsupportedImages > 0;
+  const message = editor && editor.id === "compose-editor"
+    ? (isUnsupported
+      ? "Unsupported pasted image was removed (only PNG, JPEG, GIF, and WebP data images paste inline). Use Attach files or drop the image file to attach it."
+      : "External pasted image was blocked. Use Attach files or drop the image file to attach it.")
+    : "Unsupported pasted image was removed. Only PNG, JPEG, GIF, and WebP images are supported.";
+  if (editor && editor.id === "compose-editor") {
+    composePasteStatusShown = true;
+    setComposeStatus(message, true);
+  } else if (typeof showSignatureStatus === "function") {
+    showSignatureStatus(message, true);
+  }
+}
+
+function attachPastedComposeImages(imageFiles) {
+  if (!imageFiles || !imageFiles.length) return;
+  if (composeDropLocked()) {
+    setComposeStatus("Wait for the current compose action to finish before attaching pasted images.", true);
+    return;
+  }
+  const session = state.composeSession;
+  const label = imageFiles.length === 1 ? (imageFiles[0].name || "pasted image") : `${imageFiles.length} pasted images`;
+  setComposeStatus(`Attaching ${label}…`);
+  Promise.resolve(addComposeFiles(imageFiles)).then(() => {
+    if (state.composeSession !== session || !$("compose")?.open) return;
+    if ($("compose-attach-error")?.textContent) setComposeStatus("");
+    else setComposeStatus(`Attached ${label}.`);
+  }).catch((error) => {
+    if (state.composeSession !== session || !$("compose")?.open) return;
+    setComposeStatus("");
+    setComposeAttachError(error instanceof Error ? error.message : String(error));
+  });
+}
+
 function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
   if (!bar && !editor) return;
   let saved = null;
@@ -19405,15 +20200,32 @@ function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
     if (!event || !event.clipboardData) return;
     const html = event.clipboardData.getData("text/html");
     const text = event.clipboardData.getData("text/plain");
+    const imageFiles = editor.id === "compose-editor" ? pastedImageFiles(event.clipboardData) : [];
+    const textTrimmed = String(text || "").trim();
+    const pureImage = imageFiles.length > 0
+      && (!html ? (!textTrimmed || imageFiles.some((file) => file.name && file.name === textTrimmed))
+        : (!pastedHtmlNonImageText(html) && (!textTrimmed || imageFiles.some((file) => file.name && file.name === textTrimmed))));
+    if (pureImage) {
+      event.preventDefault();
+      attachPastedComposeImages(imageFiles);
+      return;
+    }
     if (!html && !text) return;
     event.preventDefault();
     let markup;
-    try { markup = html ? window.morrowMailSanitizer.serialize(html, pastePolicy) : toHtml(text); }
-    catch { markup = toHtml(text); }
-    if (!markup) return;
-    insertComposeMarkup(markup, editor);
-    revealEditorStyles(editor);
-    if (onInput) onInput();
+    let report = null;
+    try {
+      markup = html ? window.morrowMailSanitizer.serialize(html, pastePolicy) : toHtml(text);
+      if (html) report = window.morrowMailSanitizer?.lastSerializeReport?.() || null;
+    } catch {
+      markup = toHtml(text);
+    }
+    if (markup) {
+      insertComposeMarkup(markup, editor);
+      revealEditorStyles(editor);
+      if (onInput) onInput();
+    }
+    reportRemovedPastedImages(editor, report || {});
   });
   editor.addEventListener("keyup", () => { rememberSelection(); paintFormatState(bar); });
   editor.addEventListener("mouseup", () => { rememberSelection(); paintFormatState(bar); });
@@ -20217,6 +21029,7 @@ async function addComposeFiles(list) {
 }
 
 let composeDropDepth = 0;
+const wiredComposeDropTargets = new WeakSet();
 
 function composeDragFiles(transfer) {
   if (!transfer || typeof transfer !== "object") return null;
@@ -20230,9 +21043,9 @@ function composeDropLocked() {
 }
 
 function setComposeDropHighlight(on) {
-  const editor = $("compose-editor");
-  if (!editor || !editor.classList) return;
-  editor.classList.toggle("drop-target", !!on);
+  const dialog = $("compose");
+  if (!dialog || !dialog.classList) return;
+  dialog.classList.toggle("drop-target", !!on);
 }
 
 function resetComposeDrop() {
@@ -20252,7 +21065,7 @@ function onComposeDragOver(event) {
   if (!event || !composeDragFiles(event.dataTransfer)) return;
   event.preventDefault();
   if (composeDropLocked()) {
-    setComposeDropHighlight(false);
+    resetComposeDrop();
     return;
   }
   if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
@@ -20260,8 +21073,7 @@ function onComposeDragOver(event) {
 }
 
 function onComposeDragLeave() {
-  if (!composeDropDepth) return;
-  composeDropDepth -= 1;
+  if (composeDropDepth > 0) composeDropDepth -= 1;
   if (!composeDropDepth) setComposeDropHighlight(false);
 }
 
@@ -20276,12 +21088,14 @@ function onComposeDrop(event) {
 }
 
 function wireComposeFileDrop() {
-  const editor = $("compose-editor");
-  if (!editor || typeof editor.addEventListener !== "function") return;
-  editor.addEventListener("dragenter", onComposeDragEnter);
-  editor.addEventListener("dragover", onComposeDragOver);
-  editor.addEventListener("dragleave", onComposeDragLeave);
-  editor.addEventListener("drop", onComposeDrop);
+  const dialog = $("compose");
+  if (!dialog || typeof dialog.addEventListener !== "function" || wiredComposeDropTargets.has(dialog)) return;
+  wiredComposeDropTargets.add(dialog);
+  dialog.addEventListener("dragenter", onComposeDragEnter);
+  dialog.addEventListener("dragover", onComposeDragOver);
+  dialog.addEventListener("dragleave", onComposeDragLeave);
+  dialog.addEventListener("drop", onComposeDrop);
+  dialog.addEventListener("dragend", resetComposeDrop);
 }
 
 function paintComposeSuggestions() {
@@ -20853,10 +21667,13 @@ function signatureIdentityLine(identity) {
     const del = document.createElement("button");
     del.type = "button";
     del.className = "ghost";
-    del.textContent = "Delete";
+    del.dataset.action = "delete-signature";
+    const deleting = signatureDeletePending && signatureDeleteKey === identity.key;
+    del.disabled = !!signatureDeletePending;
+    del.textContent = deleting ? "Deleting…" : "Delete";
     del.setAttribute("aria-label", "Delete " + identity.label);
     del.addEventListener("click", () => {
-      removeSignatureIdentity(identity).catch((error) => {
+      removeSignatureIdentity(identity, del).catch((error) => {
         showSignatureStatus(error instanceof Error ? error.message : String(error), true);
       });
     });
@@ -20993,11 +21810,28 @@ function ensureSignatureSettings() {
   }).catch(() => {});
 }
 
+function syncSignatureDeleteButtons() {
+  const root = $("signature-list");
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  for (const row of root.querySelectorAll(".signature-row")) {
+    const del = row.querySelector('button[data-action="delete-signature"]');
+    if (!del) continue;
+    const key = row.dataset?.signatureKey || "";
+    const active = signatureDeletePending && key && key === signatureDeleteKey;
+    del.disabled = !!signatureDeletePending;
+    del.textContent = active ? "Deleting…" : "Delete";
+  }
+}
+
 function openSignatures(accountId, focus) {
   const explicit = typeof accountId === "string" ? accountId : "";
   const request = focus && typeof focus === "object" && !focus.preventDefault ? focus : null;
   signatureEditorAccountId = explicit || ($("settings").open ? settingsAccount() : composeAccount())?.id || settingsAccount()?.id || "";
   $("signatures-title").textContent = "Signatures · " + (signatureAccount()?.email || "No mailbox");
+  signatureDeleteToken += 1;
+  activeSignatureDeleteToken = 0;
+  signatureDeletePending = false;
+  signatureDeleteKey = "";
   clearSignatureForm();
   signatureEditorSettings = null;
   if (request && request.settings) signatureEditorSettings = request.settings;
@@ -21090,25 +21924,67 @@ async function submitSignature(event) {
 }
 
 async function removeSignature(id) {
-  await call("mail:deleteSignature", { id });
-  if (signatureEditId === id) clearSignatureForm();
-  showSignatureStatus("Deleted.");
-  await loadSignatureEditor(true);
-  await refreshComposeSignatures();
+  if (signatureDeletePending) return;
+  const token = ++signatureDeleteToken;
+  activeSignatureDeleteToken = token;
+  signatureDeletePending = true;
+  signatureDeleteKey = "";
+  syncSignatureDeleteButtons();
+  showSignatureStatus("Deleting…");
+  try {
+    await call("mail:deleteSignature", { id });
+    if (activeSignatureDeleteToken !== token) return;
+    if (signatureEditId === id) clearSignatureForm();
+    showSignatureStatus("Deleted.");
+    await loadSignatureEditor(true);
+    if (activeSignatureDeleteToken !== token) return;
+    await refreshComposeSignatures();
+  } finally {
+    if (activeSignatureDeleteToken === token) {
+      signatureDeletePending = false;
+      signatureDeleteKey = "";
+    }
+    syncSignatureDeleteButtons();
+  }
 }
 
-async function removeSignatureIdentity(identity) {
+async function removeSignatureIdentity(identity, button = null) {
+  if (signatureDeletePending) return;
   const account = signatureAccount();
   const plan = signatureDeletePlan(signatureEditorPack, account, signatureSettings(), identity);
   if (!plan.length) return;
-  for (const step of plan) {
-    if (step.delete) await call("mail:deleteSignature", { id: step.id });
-    else await call("mail:upsertSignature", step);
+  const token = ++signatureDeleteToken;
+  activeSignatureDeleteToken = token;
+  signatureDeletePending = true;
+  signatureDeleteKey = String(identity?.key || "");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Deleting…";
   }
-  if (signatureEditorIdentity && identity && signatureEditorIdentity.key === identity.key) clearSignatureForm();
-  showSignatureStatus("Deleted.");
-  await loadSignatureEditor(true);
-  await refreshComposeSignatures();
+  syncSignatureDeleteButtons();
+  showSignatureStatus("Deleting…");
+  try {
+    for (const step of plan) {
+      if (step.delete) await call("mail:deleteSignature", { id: step.id });
+      else await call("mail:upsertSignature", step);
+      if (activeSignatureDeleteToken !== token) return;
+    }
+    if (signatureEditorIdentity && identity && signatureEditorIdentity.key === identity.key) clearSignatureForm();
+    showSignatureStatus("Deleted.");
+    await loadSignatureEditor(true);
+    if (activeSignatureDeleteToken !== token) return;
+    await refreshComposeSignatures();
+  } finally {
+    if (activeSignatureDeleteToken === token) {
+      signatureDeletePending = false;
+      signatureDeleteKey = "";
+    }
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Delete";
+    }
+    syncSignatureDeleteButtons();
+  }
 }
 
 function readAiMode() {
@@ -21779,7 +22655,14 @@ async function initializeComposeIdentity(fields) {
     ? window.morrowComposePolicy.displayName(fields.fromDisplayName) : context.fromDisplayName || "";
   let parties;
   if ((fields.kind === "reply" || fields.kind === "all") && fields.quoteEmail && !fields.draftId && !fields.botDraft) {
-    parties = replyParties({ ...fields.quoteEmail, ...(Array.isArray(context.replyTo) ? { replyTo: context.replyTo } : {}) }, context.selfAddresses, fields.kind === "all");
+    const computed = replyParties({ ...fields.quoteEmail, ...(Array.isArray(context.replyTo) ? { replyTo: context.replyTo } : {}) }, context.selfAddresses, fields.kind === "all");
+    const hasSeed = context.seed && (typeof context.seed.to === "string" || typeof context.seed.cc === "string");
+    parties = hasSeed
+      ? {
+          to: typeof context.seed.to === "string" ? context.seed.to : computed.to,
+          cc: typeof context.seed.cc === "string" ? context.seed.cc : computed.cc,
+        }
+      : computed;
     if (!edits || edits.to === versions.to) $("compose-to").value = parties.to;
     if (!edits || edits.cc === versions.cc) $("compose-cc").value = parties.cc;
   }
@@ -22327,6 +23210,7 @@ async function loadReaderWindowSeed(seed) {
   state.thread = state.prefs.conversation === false ? [] : (Array.isArray(opened?.threadMessages) ? opened.threadMessages : []);
   state.accountId = email.accountId || accountId || state.accountId;
   publishReaderTitle(email.subject || "");
+  if (state.accountId) await ensureProviderFolders(state.accountId);
   renderReader(false);
   if (seed.openedFromLocalLink) return;
   pumpBodyRefreshes();
@@ -22354,7 +23238,11 @@ async function bootReaderWindow() {
   if (typeof api.on === "function") api.on("mail:bodyUpdated", applyBodyUpdate);
   if (typeof api.on === "function") api.on("mail:actionsSettled", applyActionSettlement);
   if (typeof api.on === "function") api.on("mail:accountsUpdated", payload => {
-    if (Array.isArray(payload?.accounts)) acceptBodyAccounts(payload.accounts);
+    if (Array.isArray(payload?.accounts)) {
+      acceptBodyAccounts(payload.accounts);
+      const targetId = state.email?.accountId || state.accountId;
+      if (targetId) ensureProviderFolders(targetId).catch(() => {});
+    }
   });
   if (typeof api.on === "function") api.on("mail:localFoldersUpdated", payload => { if (payload?.account) state.localAccount = payload.account; });
   publishReaderTitle("");
@@ -22388,6 +23276,7 @@ async function openCompose(seed) {
   window.morrowComposeDraftTools?.close();
   const fields = seed || {};
   state.composeSession = (state.composeSession || 0) + 1;
+  resetComposeDrop();
   window.morrowComposeRecipientReview?.reset();
   composeCalendarCaret = null;
   state.composePdfBytes?.clear();
@@ -22547,6 +23436,7 @@ async function openCompose(seed) {
 
 function setComposeStatus(text, isError) {
   const el = $("compose-status");
+  if (!el) return;
   el.textContent = text || "";
   el.classList.toggle("error", !!isError);
 }
@@ -22596,6 +23486,7 @@ async function requestComposeClose() {
   state.composeInboxDraft = null;
   state.composeInitializing = false;
   signatureGen += 1;
+  resetComposeDrop();
   await closeDialog("compose");
   return true;
 }
@@ -23812,26 +24703,129 @@ async function sendMail(reviewedPayload) {
   loadScheduled().catch(() => {});
 }
 
+function resetRemovedAccountUiState(removedId) {
+  const remaining = Array.isArray(state.accounts) ? state.accounts : [];
+  snoozeGen += 1;
+  const removedSnoozeThreads = new Set();
+  if (removedId) {
+    const prefix = removedId + "\0";
+    for (const key of snoozedAccountKeys.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      removedSnoozeThreads.add(key.slice(prefix.length));
+      snoozedAccountKeys.delete(key);
+    }
+  }
+  if (!remaining.length || snoozedMode === removedId) {
+    state.snoozed = new Map();
+    snoozedMode = "";
+    clearSnoozeExpiryTimer();
+    if (!remaining.length) snoozedAccountKeys.clear();
+  } else if (snoozedMode === "all" || removedSnoozeThreads.size) {
+    const next = new Map();
+    for (const [key, until] of snoozedAccountKeys) {
+      const sep = key.indexOf("\0");
+      if (sep < 0) continue;
+      const tid = key.slice(sep + 1);
+      if (!next.has(tid) || String(until) < String(next.get(tid))) next.set(tid, until);
+    }
+    if (snoozedMode === "all") {
+      state.snoozed = next;
+    } else {
+      for (const tid of removedSnoozeThreads) {
+        if (next.has(tid)) state.snoozed.set(tid, next.get(tid));
+        else state.snoozed.delete(tid);
+      }
+    }
+  }
+  if (state.view !== "mail") {
+    clearSnoozeExpiryTimer();
+    snoozeDirty = true;
+    mailListDirty = true;
+  } else if (remaining.length > 0 && snoozeWakeTimer === null && !state.outbox) {
+    scheduleSnoozeExpiryRefresh();
+  }
+  if (!remaining.length) {
+    state.providerFolders = null;
+    providerFoldersByAccount.clear();
+    calendarCache.clear();
+    calendarPending.clear();
+    state.calendarAccountId = "";
+    state.calendarId = "";
+    state.calendarEventId = "";
+    state.calendarPayload = null;
+  } else {
+    const keepIds = new Set(remaining.map(row => row.id));
+    for (const id of providerFoldersByAccount.keys()) {
+      if (!keepIds.has(id)) providerFoldersByAccount.delete(id);
+    }
+    if (state.providerFolders && !keepIds.has(state.providerFolders.accountId)) {
+      state.providerFolders = null;
+    }
+  }
+  if (!remaining.some((row) => row.id === inboxRulesAccountId) || inboxRulesAccountId === removedId) {
+    inboxRulesGen += 1;
+    const nextOwner = remaining.some((row) => row.id === state.accountId)
+      ? state.accountId
+      : (remaining[0]?.id || "");
+    inboxRulesAccountId = nextOwner;
+    inboxRulesState = {
+      api: false,
+      backend: "",
+      rules: [],
+      destinations: [],
+      reason: "",
+      message: nextOwner ? "Loading rules…" : "Connect an account to add an inbox automation rule.",
+      ...(nextOwner ? { accountId: nextOwner } : {}),
+    };
+    if (typeof document.getElementById === "function" && $("inbox-rule-name")) {
+      clearInboxRuleForm();
+      paintInboxRules();
+    } else {
+      inboxRuleEditId = "";
+      inboxRuleBaseline = "";
+    }
+    if (state.view === "brain" && typeof document.getElementById === "function" && $("brain-rules") && !$("brain-rules").hidden) {
+      loadInboxRules().catch((error) => {
+        showInboxRuleStatus(error instanceof Error ? error.message : String(error), true);
+      });
+    }
+  }
+  if (state.view === "folders") paintProviderPage();
+}
+
 async function removeAccount() {
   const account = settingsAccount();
   if (!isLive(account)) return;
-  const label = account.email || account.id;
+  const removedId = account.id;
+  const label = account.email || removedId;
   if (!window.confirm(`Remove ${label} from Morrow Mail? Messages stay on the server. Every related local timeline is deleted, including multi-account results. Exported files, backups and historical journal bytes remain.`)) return;
   hideUndoSend();
   hideOutboxUndoBanner();
   clearUndo();
+  clearSnoozeExpiryTimer();
   showStatus("Removing account…");
-  await call("mail:removeAccount", { accountId: account.id });
+  await call("mail:removeAccount", { accountId: removedId });
   endLocalFilterSearch();
   state.accountId = null;
   state.folderId = null;
   state.query = "";
-  $("search-query").value = "";
+  const searchQuery = $("search-query");
+  if (searchQuery) searchQuery.value = "";
   clearListFilterInput();
   state.email = null;
   state.thread = [];
+  if (state.providerFolders?.accountId === removedId) state.providerFolders = null;
+  providerFoldersByAccount.delete(removedId);
+  invalidateCalendarAccount(removedId);
+  if (state.calendarAccountId === removedId) {
+    state.calendarAccountId = "";
+    state.calendarId = "";
+    state.calendarEventId = "";
+    state.calendarPayload = null;
+  }
   showStatus("Account removed.");
   await loadAccounts();
+  resetRemovedAccountUiState(removedId);
 }
 
 async function refresh() {
@@ -24095,14 +25089,19 @@ function mailShortcutContext(event) {
     textSelected = !!(selection && selection.isCollapsed === false && String(selection));
   }
   const selection = shellDeleteSelection();
+  const openTarget = mailShortcutTarget();
+  const deleteTargets = selection === null ? (openTarget ? [openTarget] : []) : selection;
+  const trashBlocked = typeof contextTrashReason === "function" && deleteTargets.length > 0 && !!contextTrashReason(deleteTargets);
   return {
     typing: !!editableField(event && event.target),
     dialog: !!top || undoPopoverOpen() || !!event?.target?.closest?.("#body-sync"),
     menu: !!(menu && menu.hidden === false) || $("mail-view-menu")?.hidden === false
       || window.morrowCompactMail?.hasOpenPanel() === true,
     topDialog: top && top.id ? top.id : "",
-    mailOpen: !!mailShortcutTarget(),
-    deleteAvailable: selection === null ? !!mailShortcutTarget() : selection.length > 0,
+    composeWindow: typeof isComposeWindow === "function" && isComposeWindow(),
+    translateWindow: typeof isTranslateWindow === "function" && isTranslateWindow(),
+    mailOpen: !!openTarget,
+    deleteAvailable: (selection === null ? !!openTarget : selection.length > 0) && !trashBlocked,
     view: state.view,
     textSelected: textSelected,
   };
@@ -24133,8 +25132,14 @@ function mailShortcut(event, context) {
     if (top === "compose") return "save-draft";
     return "";
   }
-  if (command && !alt && !shift && lower === "n") return "new-mail";
-  if (command && !alt && !shift && key === ",") return "settings";
+  if (command && !alt && !shift && lower === "n") {
+    if (dialog || top || ctx.composeWindow === true || ctx.translateWindow === true) return "";
+    return "new-mail";
+  }
+  if (command && !alt && !shift && key === ",") {
+    if (dialog || top || ctx.composeWindow === true || ctx.translateWindow === true) return "";
+    return "settings";
+  }
   if (command && !alt && !shift && lower === "f") {
     if (typing || dialog || menu) return "";
     return "search";
@@ -24198,6 +25203,8 @@ function runMailShortcut(action) {
     return;
   }
   if (action === "delete") {
+    const targets = selection !== null ? selection : [target];
+    if (typeof contextTrashReason === "function" && contextTrashReason(targets)) return;
     guard(() => selection !== null ? bulkTrash(selection) : trashOpen(target));
     return;
   }
@@ -24224,6 +25231,8 @@ function onMailShortcut(event) {
   const action = mailShortcut(event, mailShortcutContext(event));
   if (!action) return;
   if (isReaderWindow() && !readerWindowShortcut(action)) return;
+  if (isComposeWindow() && action !== "send" && action !== "save-draft" && action !== "send-confirm") return;
+  if (isTranslateWindow()) return;
   event.preventDefault();
   runMailShortcut(action);
 }
@@ -24245,13 +25254,22 @@ async function onMailNotificationClick() {
       || (target.messageId !== null && !validId(target.messageId))) return;
     if (!state.accounts.some(account => account.id === target.accountId)) await loadAccounts();
     if (gen !== notificationNavigationGen || !state.accounts.some(account => account.id === target.accountId)) return;
+    dismissNonDestructiveDialogsForNotification();
     showMail();
     await selectFolder(target.accountId, target.folderId);
     if (gen !== notificationNavigationGen || state.accountId !== target.accountId || state.folderId !== target.folderId) return;
     if (target.messageId) {
       if (effectiveMailViewLayout() === "window") await openSenderReader({ id: target.messageId, accountId: target.accountId });
       else await openMessage(target.messageId);
-    } else showStatus("That message is no longer available. Its Inbox is open.");
+    } else {
+      const account = state.accounts.find(item => item.id === target.accountId);
+      const folder = foldersOf(account).find(item => String(item.id) === String(target.folderId));
+      const role = String(folder?.wellKnownName || folder?.wellKnown || target.folderId || "").toLowerCase();
+      const folderName = role === "inbox"
+        ? "Its Inbox"
+        : (folder ? (chipLabel(folder) || folderTitle(foldersOf(account), target.folderId)) : folderTitle(foldersOf(account), target.folderId));
+      showStatus(`That message is no longer available. ${folderName} is open.`);
+    }
   } catch {
     if (gen === notificationNavigationGen) showStatus("That notification's message is no longer available. Refresh the mailbox to check.", true);
   }
@@ -24886,29 +25904,91 @@ function composeHasRecipient() {
   return ["compose-to", "compose-cc", "compose-bcc"].some((id) => $(id).value.trim());
 }
 
-// shortcut: CSP allows http/https images. They stay out until this message is allowed or remote images is on.
+// Align blocked-image detection with mail-html-sanitizer.js while keeping standalone regex fallback for VM tests.
 function remoteImageSrcs(html) {
+  const source = String(html || "");
+  const remoteUrl = (value) => {
+    const clean = String(value || "").replace(/\s+/g, "").trim();
+    return /^https?:\/\/[^/?#\s"'<>\\]+(?:[/?#][^\s"'<>]*)?$/i.test(clean) ? clean : "";
+  };
+  const cssRemoteUrls = (css, seen, out) => {
+    const cleanCss = String(css || "").replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "");
+    const urlRe = /url\(\s*(?:"([^"<>]*)"|'([^'<>]*)'|([^\s)'"<>]+))\s*\)/gi;
+    for (const match of cleanCss.matchAll(urlRe)) {
+      const raw = String(match[1] ?? match[2] ?? match[3] ?? "").trim();
+      if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) continue;
+      const src = /^https?:\/\/[^/?#\s"'<>\\]+(?:[/?#][^\s"'<>]*)?$/i.test(raw) ? raw : "";
+      if (src && !seen.has(src)) {
+        out.push({ src, alt: "" });
+        seen.add(src);
+      }
+    }
+  };
+  const sanitizer = typeof window === "object" && window && window.morrowMailSanitizer;
+  if (sanitizer && typeof sanitizer.parse === "function" && typeof document === "object" && document) {
+    const fragment = sanitizer.parse(source);
+    const blocked = new Set("script iframe object embed svg math title template link meta base audio video source input textarea select noscript".split(" "));
+    const bgTags = new Set(["table", "thead", "tbody", "tfoot", "tr", "td", "th"]);
+    const srcs = [];
+    const cssQueue = [];
+    const walk = (node) => {
+      if (!node || !node.childNodes) return;
+      for (let i = 0; i < node.childNodes.length; i++) {
+        const child = node.childNodes[i];
+        if (!child || child.nodeType !== 1) continue;
+        const tag = String(child.localName || child.tagName || "").toLowerCase();
+        if (blocked.has(tag)) continue;
+        if (tag === "style") {
+          cssQueue.push(child.textContent || "");
+          continue;
+        }
+        const styleAttr = child.getAttribute?.("data-mail-style") ?? child.getAttribute?.("style") ?? "";
+        if (styleAttr) cssQueue.push(styleAttr);
+        if (tag === "img") {
+          const src = remoteUrl(child.getAttribute?.("src"));
+          if (src) {
+            const alt = String(child.getAttribute?.("alt") || "").trim();
+            srcs.push({ src, alt });
+          }
+          continue;
+        }
+        if (bgTags.has(tag) && child.hasAttribute?.("background")) {
+          const bg = remoteUrl(child.getAttribute("background"));
+          if (bg) cssQueue.push(`url("${bg}")`);
+        }
+        walk(child);
+      }
+    };
+    walk(fragment);
+    const seen = new Set(srcs.map((image) => image.src));
+    for (const css of cssQueue) cssRemoteUrls(css, seen, srcs);
+    return srcs;
+  }
+  const stripped = source
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, "")
+    .replace(/<(script|iframe|object|embed|svg|math|title|template|noscript|textarea)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, "");
   const srcs = [];
   const re = /<img\b([^>]*)>/gi;
   let match;
-  while ((match = re.exec(String(html || "")))) {
+  while ((match = re.exec(stripped))) {
     const tag = match[1] || "";
     const srcMatch = tag.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i);
-    const src = srcMatch ? (srcMatch[1] || srcMatch[2] || srcMatch[3] || "").trim() : "";
-    if (!/^https?:\/\/\S+$/i.test(src)) continue;
+    const src = remoteUrl(srcMatch ? (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? "") : "");
+    if (!src) continue;
     const altMatch = tag.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i);
-    const alt = altMatch ? (altMatch[1] || altMatch[2] || altMatch[3] || "").trim() : "";
+    const alt = altMatch ? (altMatch[1] ?? altMatch[2] ?? altMatch[3] ?? "").trim() : "";
     srcs.push({ src, alt });
   }
   const seen = new Set(srcs.map((image) => image.src));
-  const references = /url\(\s*(?:"([^"<>]*)"|'([^'<>]*)'|([^\s)'"<>]+))\s*\)|\bbackground\s*=\s*(?:"([^"<>]*)"|'([^'<>]*)'|([^\s"'=<>`]+))/gi;
-  for (const reference of String(html || "").matchAll(references)) {
-    const src = reference.slice(1).find((value) => value != null)?.trim() || "";
-    if (/^https?:\/\/\S+$/i.test(src) && !seen.has(src)) {
+  const bgRe = /\bbackground\s*=\s*(?:"([^"<>]*)"|'([^'<>]*)'|([^\s"'=<>`]+))/gi;
+  for (const reference of stripped.matchAll(bgRe)) {
+    const src = remoteUrl(reference.slice(1).find((value) => value != null) || "");
+    if (src && !seen.has(src)) {
       srcs.push({ src, alt: "" });
       seen.add(src);
     }
   }
+  cssRemoteUrls(stripped, seen, srcs);
   return srcs;
 }
 
@@ -27646,7 +28726,11 @@ async function changeInboxRulesAccount(id) {
 
 async function loadInboxRules() {
   const gen = ++inboxRulesGen;
-  if (!inboxRulesAccountId) inboxRulesAccountId = state.accountId || "";
+  if (!inboxRulesAccountId || !state.accounts.some((row) => row.id === inboxRulesAccountId)) {
+    inboxRulesAccountId = state.accounts.some((row) => row.id === state.accountId)
+      ? state.accountId
+      : (state.accounts[0]?.id || "");
+  }
   const account = state.accounts.find((row) => row.id === inboxRulesAccountId);
   const previous = inboxRulesState.accountId === (account && account.id) ? inboxRulesState : {};
   inboxRulesState = { backend: "", rules: [], destinations: [], ...previous, accountId: account && account.id, api: false,
@@ -31858,7 +32942,7 @@ function showPrimary(view, id) {
   }
   if (view !== "agent") stopAgentPoll();
   markRail(view);
-  if (view === "mail" && mailListDirty) { mailListDirty = false; scheduleReload(); }
+  if (view === "mail" && (mailListDirty || snoozeDirty)) { mailListDirty = false; scheduleReload(); }
   paintBodySyncStatus();
   for (const pane of ["shell", "calendar-panel", "agent-panel", "brain", "provider-panel", "log-panel", "features-panel", "templates-panel"]) {
     if (pane === id) continue;
@@ -35088,6 +36172,7 @@ function wire() {
   wireAgentTodoView();
   for (const dialog of document.querySelectorAll("dialog")) {
     dialog.addEventListener("cancel", (event) => {
+      if (event.target !== dialog) return;
       if (dialog.id === "template-edit" || dialog.id === "compose-template-picker") return;
       if (dialog.id === "compose-preview") {
         event.preventDefault();
@@ -35549,7 +36634,7 @@ function wire() {
   $("confirm-cancel").addEventListener("click", () => cancelConfirm());
   $("attachment-preview-arrange").addEventListener("click", arrangePdfReaders);
   $("attachment-preview-close").addEventListener("click", () => closeAttachmentPreview());
-  window.addEventListener("beforeunload", () => { cancelCrossMailboxMoveIntent(localTransfer, "Window closing. Remaining Gmail Trash actions are cancelled; a started request cannot be recalled."); clearMessageSummary(); for (const task of attachmentTasks.values()) cancelAttachmentTask(task); });
+  window.addEventListener("beforeunload", () => { clearSnoozeExpiryTimer(); cancelCrossMailboxMoveIntent(localTransfer, "Window closing. Remaining Gmail Trash actions are cancelled; a started request cannot be recalled."); clearMessageSummary(); for (const task of attachmentTasks.values()) cancelAttachmentTask(task); });
   $("attachment-preview").addEventListener("close", finishAttachmentPreview);
   $("agent-peek-close").addEventListener("click", () => closeDialog("agent-peek"));
   $("agent-peek-mail").addEventListener("click", () => {
@@ -35833,6 +36918,9 @@ function wire() {
   }
   const fileInput = $("compose-file");
   if (fileInput && typeof fileInput.addEventListener === "function") {
+    fileInput.addEventListener("cancel", (event) => {
+      event.stopPropagation();
+    });
     fileInput.addEventListener("change", () => {
       const picked = Array.from(fileInput.files || []);
       fileInput.value = "";

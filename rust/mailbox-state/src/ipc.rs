@@ -60,6 +60,10 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
     )))
 }
 
+fn reader_scope_error() -> StateError {
+    StateError::new("invalid", "Action does not belong to this reader.")
+}
+
 fn check_reader_scope(
     host: &dyn SpokeHost,
     channel: &str,
@@ -88,96 +92,64 @@ fn check_reader_scope(
     }
     if matches!(channel, "mail:snoozeThread" | "mail:unsnoozeThread") {
         if payload.get("accountId").and_then(Value::as_str) != Some(seed_account) {
-            return Err(StateError::new(
-                "invalid",
-                "Action does not belong to this reader.",
-            ));
+            return Err(reader_scope_error());
         }
         return Ok(());
     }
-    if let Some(req_acc) = payload.get("accountId").and_then(Value::as_str) {
-        if req_acc != seed_account {
-            return Err(StateError::new(
-                "invalid",
-                "Action does not belong to this reader.",
-            ));
+    if let Some(req_acc) = payload.get("accountId").filter(|v| !v.is_null()) {
+        if req_acc.as_str() != Some(seed_account) {
+            return Err(reader_scope_error());
         }
     }
-    if channel == "mail:markReadBatch" {
-        let mut saw_id = false;
-        if let Some(items_val) = payload.get("items") {
-            let Some(items) = items_val.as_array() else {
-                return Err(StateError::new(
-                    "invalid",
-                    "Action does not belong to this reader.",
-                ));
-            };
-            if items.len() != 1 {
-                return Err(StateError::new(
-                    "invalid",
-                    "Action does not belong to this reader.",
-                ));
-            }
-            let item = &items[0];
-            if let Some(item_acc) = item.get("accountId").and_then(Value::as_str) {
-                if item_acc != seed_account {
-                    return Err(StateError::new(
-                        "invalid",
-                        "Action does not belong to this reader.",
-                    ));
-                }
-            }
-            let item_msg = item
-                .get("emailId")
-                .or_else(|| item.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if item_msg != seed_message {
-                return Err(StateError::new(
-                    "invalid",
-                    "Action does not belong to this reader.",
-                ));
-            }
-            saw_id = true;
+
+    let mut saw_id = false;
+    if let Some(items_val) = payload.get("items").filter(|v| !v.is_null()) {
+        let items = items_val.as_array().ok_or_else(reader_scope_error)?;
+        if items.len() != 1 {
+            return Err(reader_scope_error());
         }
-        if let Some(ids_val) = payload.get("emailIds") {
-            let Some(ids) = ids_val.as_array() else {
-                return Err(StateError::new(
-                    "invalid",
-                    "Action does not belong to this reader.",
-                ));
-            };
-            if ids.len() != 1 || ids[0].as_str() != Some(seed_message) {
-                return Err(StateError::new(
-                    "invalid",
-                    "Action does not belong to this reader.",
-                ));
+        let item = &items[0];
+        if let Some(item_acc) = item.get("accountId").filter(|v| !v.is_null()) {
+            if item_acc.as_str() != Some(seed_account) {
+                return Err(reader_scope_error());
             }
-            saw_id = true;
         }
-        if let Some(single_id) = payload.get("emailId").and_then(Value::as_str) {
-            if single_id != seed_message {
-                return Err(StateError::new(
-                    "invalid",
-                    "Action does not belong to this reader.",
-                ));
-            }
-            saw_id = true;
+        let item_email_id = item.get("emailId").filter(|v| !v.is_null());
+        let item_id = item.get("id").filter(|v| !v.is_null());
+        if (item_email_id.is_none() && item_id.is_none())
+            || item_email_id.is_some_and(|v| v.as_str() != Some(seed_message))
+            || item_id.is_some_and(|v| v.as_str() != Some(seed_message))
+        {
+            return Err(reader_scope_error());
         }
-        if !saw_id {
-            return Err(StateError::new(
-                "invalid",
-                "Action does not belong to this reader.",
-            ));
-        }
-        return Ok(());
+        saw_id = true;
     }
-    let req_msg = payload.get("emailId").and_then(Value::as_str).unwrap_or("");
-    if req_msg != seed_message {
-        return Err(StateError::new(
-            "invalid",
-            "Action does not belong to this reader.",
-        ));
+    if let Some(ids_val) = payload.get("emailIds").filter(|v| !v.is_null()) {
+        let ids = ids_val.as_array().ok_or_else(reader_scope_error)?;
+        if ids.len() != 1 || ids[0].as_str() != Some(seed_message) {
+            return Err(reader_scope_error());
+        }
+        saw_id = true;
+    }
+    if let Some(single_val) = payload.get("emailId").filter(|v| !v.is_null()) {
+        if single_val.as_str() != Some(seed_message) {
+            return Err(reader_scope_error());
+        }
+        saw_id = true;
+    }
+    if let Some(msg_val) = payload.get("messageId").filter(|v| !v.is_null()) {
+        if msg_val.as_str() != Some(seed_message) {
+            return Err(reader_scope_error());
+        }
+        saw_id = true;
+    }
+    if !saw_id {
+        return Err(reader_scope_error());
+    }
+    if channel != "mail:markReadBatch"
+        && payload.get("emailId").and_then(Value::as_str) != Some(seed_message)
+    {
+        return Err(reader_scope_error());
     }
     Ok(())
 }
@@ -1583,5 +1555,243 @@ mod tests {
         .unwrap();
         assert_eq!(extreme["value"]["success"], false);
         assert_eq!(extreme["value"]["error"]["code"], "snoozed_until_in_past");
+    }
+
+    #[test]
+    fn r11_reader_window_blocks_items_bypass_across_all_channels() {
+        let mut host = TestHost::new("r11-reader-items");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, mail_transport) VALUES ('a2', 'imap');
+             INSERT INTO folders (account_id, path, well_known)
+                VALUES ('a2', 'INBOX', 'inbox'),
+                       ('a2', 'Archive', 'archive'),
+                       ('a2', 'Trash', 'deleteditems');
+             INSERT INTO messages VALUES
+                ('m_a2_del', 'a2', 'INBOX', 10, 1, 'ta1', '<a2del@x>', '', 1, 0, 0),
+                ('m_a2_flag', 'a2', 'INBOX', 11, 1, 'ta2', '<a2flag@x>', '', 1, 0, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut reader_host = StubWindowHost {
+            dir: host.dir.clone(),
+            win: Window::Reader,
+            seed: Some(json!({ "accountId": "a1", "messageId": "m_uid0" })),
+        };
+
+        let payloads = [
+            ("mail:delete", json!({ "emailId": "m_uid0", "items": [{ "accountId": "a2", "emailId": "m_a2_del" }] })),
+            ("mail:archive", json!({ "emailId": "m_uid0", "items": [{ "accountId": "a2", "emailId": "m_a2_del" }] })),
+            ("mail:moveToFolder", json!({ "emailId": "m_uid0", "targetFolderId": "Archive", "items": [{ "accountId": "a2", "emailId": "m_a2_del" }] })),
+            ("mail:markRead", json!({ "emailId": "m_uid0", "isRead": true, "items": [{ "emailId": "m_a2_flag" }] })),
+            ("mail:toggleStar", json!({ "emailId": "m_uid0", "isStarred": true, "items": [{ "emailId": "m_a2_flag" }] })),
+            ("mail:delete", json!({ "items": [{ "accountId": "a2", "emailId": "m_a2_del" }] })),
+            ("mail:delete", json!({ "emailId": "m_uid0", "items": [] })),
+            ("mail:markReadBatch", json!({ "items": [{ "emailId": "m_uid0", "id": "m_a2_flag" }], "isRead": true })),
+            ("mail:markReadBatch", json!({ "items": [{ "accountId": "a2", "emailId": "m_uid0" }], "isRead": true })),
+        ];
+        for (channel, payload) in payloads {
+            let res = dispatch(&mut reader_host, channel, &payload).unwrap();
+            assert_eq!(
+                res["value"]["success"], false,
+                "reader must reject {channel} with {payload}: {res}"
+            );
+            assert_eq!(res["value"]["error"]["code"], "invalid");
+        }
+
+        // Main window single-message channel also ignores injected items array.
+        let main_single = dispatch(
+            &mut host,
+            "mail:delete",
+            &json!({
+                "accountId": "a1",
+                "emailId": "m_uid0",
+                "items": [{ "accountId": "a2", "emailId": "m_a2_del" }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(main_single["value"]["success"], true);
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let del_state: (String, i64, i64) = conn
+            .query_row(
+                "SELECT folder_path, unread, starred FROM messages WHERE id = 'm_a2_del'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(del_state, ("INBOX".into(), 1, 0));
+        let flag_state: (String, i64, i64) = conn
+            .query_row(
+                "SELECT folder_path, unread, starred FROM messages WHERE id = 'm_a2_flag'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(flag_state, ("INBOX".into(), 1, 0));
+    }
+
+    #[test]
+    fn r11_mark_read_and_toggle_star_enforce_account_id() {
+        let mut host = TestHost::new("r11-account-check");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, mail_transport) VALUES ('a2', 'imap');
+             INSERT INTO folders (account_id, path, well_known) VALUES ('a2', 'INBOX', 'inbox');
+             INSERT INTO messages VALUES ('m_a2', 'a2', 'INBOX', 20, 1, 'ta2', '<a2@x>', '', 1, 0, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        for (channel, payload) in [
+            ("mail:markRead", json!({ "accountId": "a1", "emailId": "m_a2", "isRead": true })),
+            ("mail:markReadBatch", json!({ "accountId": "a1", "items": [{ "emailId": "m_uid5" }, { "emailId": "m_a2" }], "isRead": true })),
+            ("mail:markReadBatch", json!({ "items": [{ "accountId": "a1", "emailId": "m_a2" }], "isRead": true })),
+            ("mail:toggleStar", json!({ "accountId": "a1", "emailId": "m_a2", "isStarred": true })),
+            ("mail:toggleStarBatch", json!({ "accountId": "a1", "items": [{ "emailId": "m_a2" }], "isStarred": true })),
+            ("mail:toggleStarBatch", json!({ "items": [{ "accountId": "a1", "emailId": "m_a2" }], "isStarred": true })),
+        ] {
+            let res = dispatch(&mut host, channel, &payload).unwrap();
+            assert_eq!(
+                res["value"]["success"], false,
+                "mismatched accountId must fail on {channel}: {res}"
+            );
+            assert_eq!(res["value"]["error"]["code"], "email-gone");
+        }
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let a2_state: (i64, i64) = conn
+            .query_row(
+                "SELECT unread, starred FROM messages WHERE id = 'm_a2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(a2_state, (1, 0));
+        let a1_unread: i64 = conn
+            .query_row("SELECT unread FROM messages WHERE id = 'm_uid5'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(a1_unread, 1);
+        drop(conn);
+
+        // Matching accountId succeeds across markRead / toggleStar and restoreRead rejects mismatched top-level accountId.
+        let ok_read = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "accountId": "a2", "emailId": "m_a2", "isRead": true }),
+        )
+        .unwrap();
+        assert_eq!(ok_read["value"]["success"], true);
+        let gen = ok_read["value"]["data"]["pending"][0]["generation"]
+            .as_i64()
+            .unwrap();
+
+        let bad_restore = dispatch(
+            &mut host,
+            "mail:markReadBatch",
+            &json!({ "restoreRead": true, "accountId": "a1", "items": [{ "emailId": "m_a2", "generation": gen }] }),
+        )
+        .unwrap();
+        assert!(bad_restore["value"]["data"]["outcomes"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let ok_star = dispatch(
+            &mut host,
+            "mail:toggleStar",
+            &json!({ "accountId": "a2", "emailId": "m_a2", "isStarred": true }),
+        )
+        .unwrap();
+        assert_eq!(ok_star["value"]["success"], true);
+        assert_eq!(ok_star["value"]["data"]["isStarred"], true);
+    }
+
+    #[test]
+    fn r11_stop_batch_halts_on_command_error_and_identity_not_ready() {
+        let mut host = TestHost::new("r11-stop-batch");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mail_actions (
+                id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                account_id TEXT NOT NULL, generation INTEGER NOT NULL, intent_json TEXT NOT NULL,
+                prior_json TEXT NOT NULL, prior_row_json TEXT, source_json TEXT NOT NULL,
+                phase TEXT NOT NULL, receipt TEXT, error TEXT, undo_op_id TEXT,
+                created_at INTEGER NOT NULL, reconciled_at INTEGER
+            );
+            INSERT INTO messages VALUES
+                ('m_good_1', 'a1', 'INBOX', 21, 1, 'tg1', '<g1@x>', '', 1, 0, 0),
+                ('m_good_2', 'a1', 'INBOX', 22, 1, 'tg2', '<g2@x>', '', 1, 0, 0),
+                ('m_locked', 'a1', 'INBOX', 23, 1, 'tl1', '<l1@x>', '', 1, 0, 0);
+            INSERT INTO mail_actions VALUES (
+                'act_unk', 'b0', 'm_locked', 'a1', 1, '{\"kind\":\"remove\"}', '{}', NULL,
+                '{\"folderPath\":\"INBOX\",\"uid\":23,\"uidValidity\":1}',
+                'closed', 'unknown', NULL, NULL, 1000, NULL
+            );",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Case A: cmd.error on first item stops batch before m_good_1 and before a second cmd.error item.
+        let res_a = dispatch(
+            &mut host,
+            "mail:deleteBatch",
+            &json!({
+                "items": [
+                    { "emailId": "missing_1" },
+                    { "emailId": "m_good_1" },
+                    { "emailId": "missing_2" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res_a["value"]["success"], true);
+        let outcomes_a = res_a["value"]["data"]["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes_a.len(), 3);
+        assert_eq!(outcomes_a[0]["id"], "missing_1");
+        assert_eq!(outcomes_a[0]["status"], "failed");
+        assert_eq!(outcomes_a[1]["id"], "m_good_1");
+        assert_eq!(outcomes_a[1]["status"], "not_attempted");
+        assert_eq!(outcomes_a[2]["id"], "missing_2");
+        assert_eq!(outcomes_a[2]["status"], "not_attempted");
+        assert!(res_a["value"]["data"]["pending"].as_array().unwrap().is_empty());
+
+        // Case B: assert_identity_ready failure on m_locked stops batch before m_good_2.
+        let res_b = dispatch(
+            &mut host,
+            "mail:deleteBatch",
+            &json!({
+                "items": [
+                    { "emailId": "m_locked" },
+                    { "emailId": "m_good_2" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res_b["value"]["success"], true);
+        let outcomes_b = res_b["value"]["data"]["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes_b.len(), 2);
+        assert_eq!(outcomes_b[0]["id"], "m_locked");
+        assert_eq!(outcomes_b[0]["status"], "failed");
+        assert_eq!(outcomes_b[1]["id"], "m_good_2");
+        assert_eq!(outcomes_b[1]["status"], "not_attempted");
+        assert!(res_b["value"]["data"]["pending"].as_array().unwrap().is_empty());
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        for id in ["m_good_1", "m_good_2"] {
+            let folder: String = conn
+                .query_row("SELECT folder_path FROM messages WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(folder, "INBOX", "{id} must remain untouched");
+        }
+        let new_actions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE id != 'act_unk'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_actions, 0);
     }
 }

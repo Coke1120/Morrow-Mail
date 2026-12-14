@@ -1056,10 +1056,13 @@ fn is_microsoft_system_folder_name(name: &str) -> bool {
 }
 
 fn normalize_provider_folder(mut folder: Value, provider: &str) -> Value {
+    let editable = is_editable_provider_folder(&folder, provider);
     if provider != "microsoft" {
+        if let Some(obj) = folder.as_object_mut() {
+            obj.insert("editable".to_string(), Value::Bool(editable));
+        }
         return folder;
     }
-    let editable = is_editable_provider_folder(&folder, provider);
     let display_name = provider_folder_name(&folder).map(str::to_owned);
     let parent_folder_id = folder
         .get("parentFolderId")
@@ -1175,7 +1178,19 @@ fn rename_folder_sqlite(
     provider_id: &str,
 ) -> Result<(), OpError> {
     let has_pid = column_exists(conn, "folders", "provider_id");
-    let dest_exists: i64 = if new_path != old_path {
+    let matched_old_path: Option<String> = if has_pid && !provider_id.is_empty() {
+        conn.query_row(
+            "SELECT path FROM folders WHERE account_id = ?1 AND provider_id = ?2 LIMIT 1",
+            params![account_id, provider_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| OpError::new("mail_db", "Folder cache lookup failed."))?
+    } else {
+        None
+    };
+    let dest_exists: i64 = if new_path != old_path && matched_old_path.as_deref() != Some(new_path)
+    {
         conn.query_row(
             "SELECT COUNT(*) FROM folders WHERE account_id = ?1 AND path = ?2",
             params![account_id, new_path],
@@ -1206,12 +1221,23 @@ fn rename_folder_sqlite(
     if updated == 0 {
         upsert_folder_row(conn, account_id, new_path, new_name, "", provider_id)?;
     }
-    if !old_path.is_empty() && old_path != new_path && table_exists(conn, "messages") {
-        conn.execute(
-            "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND folder_path = ?3",
-            params![new_path, account_id, old_path],
-        )
-        .map_err(|_| OpError::new("mail_db", "Message folder cache rewrite failed."))?;
+    if table_exists(conn, "messages") {
+        if !old_path.is_empty() && old_path != new_path {
+            conn.execute(
+                "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND folder_path = ?3",
+                params![new_path, account_id, old_path],
+            )
+            .map_err(|_| OpError::new("mail_db", "Message folder cache rewrite failed."))?;
+        }
+        if let Some(actual_old) = matched_old_path.as_deref() {
+            if !actual_old.is_empty() && actual_old != old_path && actual_old != new_path {
+                conn.execute(
+                    "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND folder_path = ?3",
+                    params![new_path, account_id, actual_old],
+                )
+                .map_err(|_| OpError::new("mail_db", "Message folder cache rewrite failed."))?;
+            }
+        }
     }
     Ok(())
 }
@@ -1497,7 +1523,7 @@ pub fn handle_create_provider_folder(
     }
     let out_raw = res.body.unwrap_or_else(|| {
         if provider == "google" {
-            json!({ "name": target_path })
+            json!({ "name": target_path, "type": "user" })
         } else {
             json!({ "displayName": display_name })
         }
@@ -1621,17 +1647,166 @@ pub fn handle_rename_provider_folder(
         .and_then(Value::as_str)
         .unwrap_or(folder_id);
     let old_name = provider_folder_name(source).unwrap_or(folder_id);
-    let (patch_url, patch_body) = if provider == "google" {
-        (
-            format!("{base}/labels/{}", percent_encode_segment(actual_id)),
-            json!({ "name": name }),
-        )
+    let delimiter = if acc.delimiter.is_empty() {
+        "/"
     } else {
-        (
-            format!("{base}/mailFolders/{}", percent_encode_segment(actual_id)),
-            json!({ "displayName": name }),
-        )
+        acc.delimiter.as_str()
     };
+
+    if provider == "google" {
+        let child_prefix = format!("{old_name}{delimiter}");
+        let mut renames: Vec<(String, String, String)> = vec![(
+            actual_id.to_string(),
+            old_name.to_string(),
+            name.to_string(),
+        )];
+        let mut children: Vec<(String, String)> = folders
+            .iter()
+            .filter_map(|f| {
+                let id = f.get("id").and_then(Value::as_str)?;
+                let cname = f.get("name").and_then(Value::as_str)?;
+                if cname.starts_with(&child_prefix) {
+                    Some((id.to_string(), cname.to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        children.sort_by_key(|(_, cname)| cname.len());
+        for (cid, cname) in children {
+            let next_child = format!("{name}{}", &cname[old_name.len()..]);
+            renames.push((cid, cname, next_child));
+        }
+        if renames
+            .iter()
+            .skip(1)
+            .any(|(_, old_child, _)| old_child.eq_ignore_ascii_case(name))
+        {
+            return Err(OpError::new(
+                "invalid",
+                "A label cannot be renamed into one of its own sub-labels.",
+            ));
+        }
+        let moving_ids: HashSet<&str> = renames.iter().map(|(id, _, _)| id.as_str()).collect();
+        for (_, _, target) in &renames {
+            let collision = folders.iter().any(|f| {
+                let id = f.get("id").and_then(Value::as_str).unwrap_or("");
+                let fname = f.get("name").and_then(Value::as_str).unwrap_or("");
+                !moving_ids.contains(id) && fname.eq_ignore_ascii_case(target)
+            });
+            if collision {
+                return Err(OpError::new(
+                    "collision",
+                    format!("“{target}” already exists, so this rename was not started."),
+                ));
+            }
+        }
+
+        let mut primary_body: Option<Value> = None;
+        let mut new_root = name.to_string();
+        let mut updated_steps: Vec<(String, String, String)> = Vec::new();
+        for (idx, (lbl_id, old_lbl_path, next_lbl_path)) in renames.iter().enumerate() {
+            let target_name = if idx == 0 {
+                next_lbl_path.clone()
+            } else {
+                format!("{new_root}{}", &old_lbl_path[old_name.len()..])
+            };
+            let res = http_json(
+                "PATCH",
+                &format!("{base}/labels/{}", percent_encode_segment(lbl_id)),
+                token,
+                Some(&json!({ "name": target_name })),
+            );
+            if !res.status.is_some_and(|s| (200..300).contains(&s)) {
+                if idx == 0 {
+                    return Err(OpError::new(
+                        "PROVIDER_ERROR",
+                        "Could not rename provider folder.",
+                    ));
+                }
+                let mut conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+                if let Ok(tx) =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                {
+                    for (u_id, u_old, u_new) in &updated_steps {
+                        let db_old = local_rows
+                            .iter()
+                            .find(|r| {
+                                (!r.provider_id.is_empty() && r.provider_id == *u_id)
+                                    || r.path == *u_old
+                            })
+                            .map(|r| r.path.as_str())
+                            .unwrap_or(u_old.as_str());
+                        let _ = rename_folder_sqlite(&tx, &acc.id, db_old, u_new, u_new, u_id);
+                        if db_old != u_old && table_exists(&tx, "messages") {
+                            let _ = tx.execute(
+                                "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND folder_path = ?3",
+                                params![u_new, acc.id, u_old],
+                            );
+                        }
+                    }
+                    let _ = tx.commit();
+                }
+                emit("mail:accountsUpdated", json!({ "source": "server" }));
+                emit(
+                    "mail:folderManagementChanged",
+                    json!({ "accountId": acc.id }),
+                );
+                return Err(OpError::new(
+                    "partial",
+                    "The label was renamed, but one or more nested child labels could not be renamed.",
+                ));
+            }
+            if idx == 0 {
+                if let Some(ref body) = res.body {
+                    if let Some(returned) = provider_folder_name(body) {
+                        new_root = returned.to_string();
+                    }
+                }
+                primary_body = res.body;
+            }
+            let effective_next = if idx == 0 {
+                new_root.clone()
+            } else {
+                target_name
+            };
+            updated_steps.push((lbl_id.clone(), old_lbl_path.clone(), effective_next));
+        }
+
+        let mut conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| OpError::new("mail_db", "Folder cache transaction failed."))?;
+        for (u_id, u_old, u_new) in &updated_steps {
+            let db_old = local_rows
+                .iter()
+                .find(|r| (!r.provider_id.is_empty() && r.provider_id == *u_id) || r.path == *u_old)
+                .map(|r| r.path.as_str())
+                .unwrap_or(u_old.as_str());
+            rename_folder_sqlite(&tx, &acc.id, db_old, u_new, u_new, u_id)?;
+            if db_old != u_old && table_exists(&tx, "messages") {
+                tx.execute(
+                    "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND folder_path = ?3",
+                    params![u_new, acc.id, u_old],
+                )
+                .map_err(|_| OpError::new("mail_db", "Message folder cache rewrite failed."))?;
+            }
+        }
+        tx.commit()
+            .map_err(|_| OpError::new("mail_db", "Folder cache commit failed."))?;
+        let out_raw = primary_body
+            .unwrap_or_else(|| json!({ "id": actual_id, "name": new_root, "type": "user" }));
+        let out = normalize_provider_folder(out_raw, provider);
+        emit("mail:accountsUpdated", json!({ "source": "server" }));
+        emit(
+            "mail:folderManagementChanged",
+            json!({ "accountId": acc.id }),
+        );
+        return Ok(out);
+    }
+
+    let patch_url = format!("{base}/mailFolders/{}", percent_encode_segment(actual_id));
+    let patch_body = json!({ "displayName": name });
     let res = http_json("PATCH", &patch_url, token, Some(&patch_body));
     if !res.status.is_some_and(|s| (200..300).contains(&s)) {
         return Err(OpError::new(
@@ -1639,27 +1814,16 @@ pub fn handle_rename_provider_folder(
             "Could not rename provider folder.",
         ));
     }
-    let out_raw = res.body.unwrap_or_else(|| {
-        if provider == "google" {
-            json!({ "id": actual_id, "name": name })
-        } else {
-            json!({ "id": actual_id, "displayName": name })
-        }
-    });
+    let out_raw = res
+        .body
+        .unwrap_or_else(|| json!({ "id": actual_id, "displayName": name }));
     let new_display = provider_folder_name(&out_raw).unwrap_or(name).to_string();
     let old_path = local_rows
         .iter()
         .find(|r| (!r.provider_id.is_empty() && r.provider_id == actual_id) || r.path == old_name)
         .map(|r| r.path.as_str())
         .unwrap_or(old_name);
-    let delimiter = if acc.delimiter.is_empty() {
-        "/"
-    } else {
-        acc.delimiter.as_str()
-    };
-    let (new_path, new_name) = if provider == "google" {
-        (new_display.clone(), new_display)
-    } else if let Some((parent_prefix, _)) = old_path.rsplit_once(delimiter) {
+    let (new_path, new_name) = if let Some((parent_prefix, _)) = old_path.rsplit_once(delimiter) {
         (
             format!("{parent_prefix}{delimiter}{new_display}"),
             new_display,
@@ -1668,8 +1832,84 @@ pub fn handle_rename_provider_folder(
         (new_display.clone(), new_display)
     };
     let out = normalize_provider_folder(out_raw, provider);
-    let conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
-    rename_folder_sqlite(&conn, &acc.id, old_path, &new_path, &new_name, actual_id)?;
+    let child_prefix = format!("{old_path}{delimiter}");
+    let mut child_rows: Vec<&FolderRow> = local_rows
+        .iter()
+        .filter(|r| r.path.starts_with(&child_prefix))
+        .collect();
+    child_rows.sort_by_key(|r| r.path.len());
+    let mut steps: Vec<(String, String, String, String)> = vec![(
+        old_path.to_string(),
+        new_path.clone(),
+        new_name.clone(),
+        actual_id.to_string(),
+    )];
+    for child in child_rows {
+        let suffix = &child.path[old_path.len()..];
+        let child_new_path = format!("{new_path}{suffix}");
+        let child_name = if child.name.is_empty() {
+            child_new_path
+                .rsplit_once(delimiter)
+                .map_or(child_new_path.as_str(), |(_, leaf)| leaf)
+                .to_string()
+        } else {
+            child.name.clone()
+        };
+        steps.push((
+            child.path.clone(),
+            child_new_path,
+            child_name,
+            child.provider_id.clone(),
+        ));
+    }
+    let moving_old_paths: HashSet<&str> = steps.iter().map(|(old_p, _, _, _)| old_p.as_str()).collect();
+    let mut conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| OpError::new("mail_db", "Folder cache transaction failed."))?;
+    for (s_old, s_new, _, _) in &steps {
+        if s_new != s_old && !moving_old_paths.contains(s_new.as_str()) {
+            let dest_exists: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM folders WHERE account_id = ?1 AND path = ?2",
+                    params![acc.id, s_new],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if dest_exists > 0 {
+                return Err(OpError::new(
+                    "conflict",
+                    "The local folder cache already has a folder at the target path.",
+                ));
+            }
+        }
+    }
+    for (s_old, s_new, s_name, s_pid) in &steps {
+        rename_folder_sqlite(&tx, &acc.id, s_old, s_new, s_name, s_pid)?;
+    }
+    if old_path != new_path && table_exists(&tx, "messages") {
+        let mut msg_paths_stmt = tx
+            .prepare("SELECT DISTINCT folder_path FROM messages WHERE account_id = ?1")
+            .map_err(|_| OpError::new("mail_db", "Message folder lookup failed."))?;
+        let msg_paths: Vec<String> = msg_paths_stmt
+            .query_map([&acc.id], |r| r.get(0))
+            .map_err(|_| OpError::new("mail_db", "Message folder lookup failed."))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| OpError::new("mail_db", "Message folder lookup failed."))?;
+        drop(msg_paths_stmt);
+        for fp in msg_paths {
+            if fp.starts_with(&child_prefix) {
+                let next_fp = format!("{new_path}{}", &fp[old_path.len()..]);
+                tx.execute(
+                    "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND folder_path = ?3",
+                    params![next_fp, acc.id, fp],
+                )
+                .map_err(|_| OpError::new("mail_db", "Message folder cache rewrite failed."))?;
+            }
+        }
+    }
+    tx.commit()
+        .map_err(|_| OpError::new("mail_db", "Folder cache commit failed."))?;
     emit("mail:accountsUpdated", json!({ "source": "server" }));
     emit(
         "mail:folderManagementChanged",
@@ -9099,6 +9339,389 @@ mod tests {
         );
         assert_eq!(percent_encode_segment(".."), "%2E%2E");
         assert_eq!(percent_encode_segment("."), "%2E");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_mock_http_server(
+        handler: impl Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let target = parts.next().unwrap_or("/");
+                let body_str = String::from_utf8_lossy(&body);
+                let (status, resp) = handler(method, target, &body_str);
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        (port, stop, srv)
+    }
+
+    #[test]
+    fn r10_gmail_user_label_gets_editable_flag_and_protects_system_labels() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-gmail-editable-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             INSERT INTO accounts VALUES ('g1', 'u@gmail.com', 'u@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let (port, stop, srv) = spawn_mock_http_server(|_method, _target, _body| {
+            (
+                200,
+                json!({
+                    "labels": [
+                        { "id": "INBOX", "name": "INBOX", "type": "system" },
+                        { "id": "Label_1", "name": "Work", "type": "user" },
+                        { "id": "Label_2", "name": "Work/2026", "type": "user" },
+                        { "id": "Label_locked", "name": "Locked", "type": "user", "editable": false }
+                    ]
+                })
+                .to_string(),
+            )
+        });
+        let secret = json!({
+            "accessToken": "tok-gm",
+            "apiBaseUrl": format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let read_secret = |_k: &str| Ok(Some(secret.clone()));
+        let listed = handle_list_provider_folders(
+            &dir,
+            &json!({ "accountId": "g1" }),
+            &read_secret,
+        )
+        .unwrap();
+        let folders = listed["folders"].as_array().unwrap();
+        assert_eq!(folders[0]["editable"], json!(false));
+        assert_eq!(folders[1]["editable"], json!(true));
+        assert_eq!(folders[2]["editable"], json!(true));
+        assert_eq!(folders[3]["editable"], json!(false));
+
+        let sys_spoof = normalize_provider_folder(
+            json!({ "id": "SENT", "name": "SENT", "type": "system", "editable": true }),
+            "google",
+        );
+        assert_eq!(sys_spoof["editable"], json!(false));
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_rename_provider_folder_gmail_cascades_children_and_sqlite_paths() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-gmail-rename-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let db_path = dir.join("mail.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO accounts VALUES ('g1', 'u@gmail.com', 'u@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, provider_id) VALUES
+               ('g1', 'Work', 'Work', 'Label_1'),
+               ('g1', 'Work/Projects', 'Work/Projects', 'Label_2'),
+               ('g1', 'Work/Projects/2026', 'Work/Projects/2026', 'Label_3'),
+               ('g1', 'Working', 'Working', 'Label_4');
+             INSERT INTO messages (id, account_id, folder_path, uid) VALUES
+               ('m1', 'g1', 'Work', 1),
+               ('m2', 'g1', 'Work/Projects', 2),
+               ('m3', 'g1', 'Work/Projects/2026', 3),
+               ('m4', 'g1', 'Working', 4);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let patches: std::sync::Arc<Mutex<Vec<(String, Value)>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let patches_srv = std::sync::Arc::clone(&patches);
+        let (port, stop, srv) = spawn_mock_http_server(move |method, target, body| {
+            if method == "GET" && target.ends_with("/labels") {
+                return (
+                    200,
+                    json!({
+                        "labels": [
+                            { "id": "Label_1", "name": "Work", "type": "user" },
+                            { "id": "Label_2", "name": "Work/Projects", "type": "user" },
+                            { "id": "Label_3", "name": "Work/Projects/2026", "type": "user" },
+                            { "id": "Label_4", "name": "Working", "type": "user" }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" {
+                let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let new_name = parsed.get("name").and_then(Value::as_str).unwrap_or("");
+                let lbl_id = target.rsplit('/').next().unwrap_or("");
+                patches_srv
+                    .lock()
+                    .unwrap()
+                    .push((lbl_id.to_string(), parsed.clone()));
+                return (
+                    200,
+                    json!({ "id": lbl_id, "name": new_name, "type": "user" }).to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        });
+
+        let secret = json!({
+            "accessToken": "tok-gm-rn",
+            "apiBaseUrl": format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let read_secret = |_k: &str| Ok(Some(secret.clone()));
+
+        let collision_err = handle_rename_provider_folder(
+            &dir,
+            &json!({ "accountId": "g1", "folderId": "Label_1", "name": "Working" }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(collision_err.code, "collision");
+        assert!(patches.lock().unwrap().is_empty());
+
+        let out = handle_rename_provider_folder(
+            &dir,
+            &json!({ "accountId": "g1", "folderId": "Label_1", "name": "Clients" }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out["name"], json!("Clients"));
+        assert_eq!(out["editable"], json!(true));
+
+        let sent = patches.lock().unwrap();
+        assert_eq!(
+            sent.as_slice(),
+            &[
+                ("Label_1".to_string(), json!({ "name": "Clients" })),
+                ("Label_2".to_string(), json!({ "name": "Clients/Projects" })),
+                (
+                    "Label_3".to_string(),
+                    json!({ "name": "Clients/Projects/2026" })
+                ),
+            ]
+        );
+
+        let check = Connection::open(&db_path).unwrap();
+        let mut stmt = check
+            .prepare("SELECT path, name FROM folders WHERE account_id = 'g1' ORDER BY path")
+            .unwrap();
+        let folder_rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            folder_rows,
+            vec![
+                ("Clients".into(), "Clients".into()),
+                ("Clients/Projects".into(), "Clients/Projects".into()),
+                (
+                    "Clients/Projects/2026".into(),
+                    "Clients/Projects/2026".into()
+                ),
+                ("Working".into(), "Working".into()),
+            ]
+        );
+        let mut mstmt = check
+            .prepare("SELECT id, folder_path FROM messages WHERE account_id = 'g1' ORDER BY id")
+            .unwrap();
+        let msg_rows: Vec<(String, String)> = mstmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            msg_rows,
+            vec![
+                ("m1".into(), "Clients".into()),
+                ("m2".into(), "Clients/Projects".into()),
+                ("m3".into(), "Clients/Projects/2026".into()),
+                ("m4".into(), "Working".into()),
+            ]
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_rename_provider_folder_outlook_cascades_sqlite_children_and_messages() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-outlook-rename-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let db_path = dir.join("mail.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO accounts VALUES ('o1', 'u@outlook.com', 'u@outlook.com', 'outlook', 'oauth2', '/', 'graph', 1, 'outlook.office365.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, provider_id) VALUES
+               ('o1', 'Projects', 'Projects', 'f1'),
+               ('o1', 'Projects/Q1', 'Q1', 'f2'),
+               ('o1', 'Projects/Q1/Receipts', 'Receipts', 'f3'),
+               ('o1', 'ProjectsOther', 'ProjectsOther', 'f4');
+             INSERT INTO messages (id, account_id, folder_path, uid) VALUES
+               ('m1', 'o1', 'Projects', 1),
+               ('m2', 'o1', 'Projects/Q1', 2),
+               ('m3', 'o1', 'Projects/Q1/Receipts', 3),
+               ('m4', 'o1', 'ProjectsOther', 4);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let (port, stop, srv) = spawn_mock_http_server(|method, target, body| {
+            if method == "GET" && target.ends_with("/mailFolders") {
+                return (
+                    200,
+                    json!({
+                        "value": [
+                            { "id": "f1", "displayName": "Projects", "parentFolderId": "msgfolderroot" },
+                            { "id": "f4", "displayName": "ProjectsOther", "parentFolderId": "msgfolderroot" }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && target.ends_with("/mailFolders/f1") {
+                let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let name = parsed
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Clients");
+                return (
+                    200,
+                    json!({ "id": "f1", "displayName": name, "parentFolderId": "msgfolderroot" })
+                        .to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        });
+
+        let secret = json!({
+            "accessToken": "tok-ms-rn",
+            "apiBaseUrl": format!("http://127.0.0.1:{port}/v1.0/me")
+        })
+        .to_string();
+        let read_secret = |_k: &str| Ok(Some(secret.clone()));
+
+        let out = handle_rename_provider_folder(
+            &dir,
+            &json!({ "accountId": "o1", "folderId": "f1", "name": "Clients" }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out["name"], json!("Clients"));
+        assert_eq!(out["editable"], json!(true));
+
+        let check = Connection::open(&db_path).unwrap();
+        let mut stmt = check
+            .prepare("SELECT path, name FROM folders WHERE account_id = 'o1' ORDER BY path")
+            .unwrap();
+        let folder_rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            folder_rows,
+            vec![
+                ("Clients".into(), "Clients".into()),
+                ("Clients/Q1".into(), "Q1".into()),
+                ("Clients/Q1/Receipts".into(), "Receipts".into()),
+                ("ProjectsOther".into(), "ProjectsOther".into()),
+            ]
+        );
+        let mut mstmt = check
+            .prepare("SELECT id, folder_path FROM messages WHERE account_id = 'o1' ORDER BY id")
+            .unwrap();
+        let msg_rows: Vec<(String, String)> = mstmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            msg_rows,
+            vec![
+                ("m1".into(), "Clients".into()),
+                ("m2".into(), "Clients/Q1".into()),
+                ("m3".into(), "Clients/Q1/Receipts".into()),
+                ("m4".into(), "ProjectsOther".into()),
+            ]
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

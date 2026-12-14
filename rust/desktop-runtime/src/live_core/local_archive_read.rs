@@ -3,6 +3,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -10,6 +11,7 @@ use morrow_attachment_store::{
     eml_preview, filename, fs_nofollow, preview, requests, save_list::TransferBudget, store,
     zip_pack, FILE_BYTES,
 };
+use regex::Regex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -23,6 +25,99 @@ const TRASH_FOLDER_ID: &str = "local-folder:trash";
 const READONLY_BUSY_TIMEOUT_MS: u64 = 2_500;
 const READONLY_CACHE_SIZE_KIB: i64 = -16_384;
 const PREVIEW_MAX_CHARS: usize = 240;
+const MAX_LOCAL_LEAF_BYTES: usize = 240;
+
+fn controls_re() -> &'static Regex {
+    static CONTROLS: OnceLock<Regex> = OnceLock::new();
+    CONTROLS.get_or_init(|| Regex::new(r"[\p{Cc}\p{Cf}]").expect("control and format categories"))
+}
+
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(|c| {
+        matches!(
+            c,
+            '\u{9}'..='\u{d}'
+                | ' '
+                | '\u{a0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+        )
+    })
+}
+
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let lower = stem.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+    ) || lower
+        .strip_prefix("com")
+        .or_else(|| lower.strip_prefix("lpt"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+fn trim_to_utf8_bytes(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn sanitize_local_leaf(raw_name: &str, max_bytes: usize) -> String {
+    let clean = controls_re().replace_all(raw_name, "");
+    let basename = filename::PathStyle::Windows
+        .basename(&clean)
+        .replace(['<', '>', ':', '"', '|', '?', '*'], "_");
+    let mut name = js_trim(&basename).trim_end_matches(['.', ' ']).to_owned();
+    if name.is_empty() {
+        name = "attachment".into();
+    }
+    if is_windows_device_name(&name) {
+        name.insert(0, '_');
+    }
+    let dot = name
+        .rfind('.')
+        .filter(|&i| i > 0 && name.len() - i <= 16)
+        .unwrap_or(name.len());
+    let (stem, extension) = (&name[..dot], &name[dot..]);
+    let room = max_bytes.saturating_sub(extension.len());
+    let clipped = |limit: usize| {
+        let part = trim_to_utf8_bytes(stem, limit).trim_end_matches(['.', ' ']);
+        if part.is_empty() {
+            trim_to_utf8_bytes("attachment", limit)
+        } else {
+            part
+        }
+    };
+    let candidate = format!("{}{extension}", clipped(room));
+    let out = if is_windows_device_name(&candidate) {
+        format!("_{}{extension}", clipped(room.saturating_sub(1)))
+    } else {
+        candidate
+    };
+    if out.is_empty() {
+        "attachment".into()
+    } else {
+        out
+    }
+}
 
 pub(crate) fn fold_nfc_lower(text: &str) -> String {
     text.nfc().collect::<String>().to_lowercase()
@@ -1428,12 +1523,7 @@ fn resolve_local_save_target(payload: &Value, default_filename: &str) -> Result<
     if let Some(dir_str) = payload.get("directory").and_then(Value::as_str) {
         let dir = PathBuf::from(dir_str);
         let (real_dir, _) = fs_nofollow::inspect_regular_dir(&dir).map_err(map_att_err)?;
-        let leaf = filename::PathStyle::native().basename(default_filename);
-        let leaf = if leaf.is_empty() || leaf == "." || leaf == ".." {
-            "attachment"
-        } else {
-            leaf
-        };
+        let leaf = sanitize_local_leaf(default_filename, MAX_LOCAL_LEAF_BYTES);
         return Ok(real_dir.join(leaf));
     }
     Err(error_envelope("cancelled", "cancelled"))
@@ -1937,5 +2027,185 @@ mod tests {
             assert_eq!(fs::read(&written).unwrap(), b"local");
             let _ = fs::remove_file(&written);
         }
+    }
+
+    #[test]
+    fn resolve_local_save_target_directory_sanitizes_windows_separators_controls_and_long_names() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-local-save-target-")
+            .tempdir()
+            .unwrap();
+        let real_dir = fs::canonicalize(dir.path()).unwrap();
+        let payload = json!({ "directory": dir.path() });
+
+        assert_eq!(
+            resolve_local_save_target(&payload, "C:\\Users\\alice\\Q4.pdf").unwrap(),
+            real_dir.join("Q4.pdf")
+        );
+        assert_eq!(
+            resolve_local_save_target(&payload, "..\\..\\secret\\Q4.pdf").unwrap(),
+            real_dir.join("Q4.pdf")
+        );
+        assert_eq!(
+            resolve_local_save_target(&payload, "dir/CON.txt. ").unwrap(),
+            real_dir.join("_CON.txt")
+        );
+        assert_eq!(
+            resolve_local_save_target(&payload, "bad\x07\u{202e}name.pdf . ").unwrap(),
+            real_dir.join("badname.pdf")
+        );
+        assert_eq!(
+            resolve_local_save_target(&payload, "a/..\\COM1.zip").unwrap(),
+            real_dir.join("_COM1.zip")
+        );
+        assert_eq!(
+            resolve_local_save_target(&payload, "...   ").unwrap(),
+            real_dir.join("attachment")
+        );
+
+        let long_ascii = format!("{}.pdf", "a".repeat(260));
+        assert_eq!(long_ascii.len(), 264);
+        let long_target = resolve_local_save_target(&payload, &long_ascii).unwrap();
+        assert_eq!(long_target.parent(), Some(real_dir.as_path()));
+        let long_leaf = long_target.file_name().unwrap().to_str().unwrap();
+        assert!(long_leaf.len() <= 255, "leaf too long: {}", long_leaf.len());
+        assert!(long_leaf.ends_with(".pdf"), "expected .pdf extension: {long_leaf}");
+
+        let long_utf8 = format!("{}.pdf", "報".repeat(90));
+        assert!(long_utf8.len() > 255);
+        let utf8_target = resolve_local_save_target(&payload, &long_utf8).unwrap();
+        assert_eq!(utf8_target.parent(), Some(real_dir.as_path()));
+        let utf8_leaf = utf8_target.file_name().unwrap().to_str().unwrap();
+        assert!(utf8_leaf.len() <= 255, "utf8 leaf too long: {}", utf8_leaf.len());
+        assert!(utf8_leaf.ends_with(".pdf"), "expected .pdf extension: {utf8_leaf}");
+    }
+
+    #[test]
+    fn local_download_attachment_writes_windows_backslash_and_long_filenames_inside_directory() {
+        let profile = tempfile::Builder::new()
+            .prefix("morrow-local-dl-profile-")
+            .tempdir()
+            .unwrap();
+        let dest = tempfile::Builder::new()
+            .prefix("morrow-local-dl-dest-")
+            .tempdir()
+            .unwrap();
+        let real_dest = fs::canonicalize(dest.path()).unwrap();
+
+        let long_ascii = format!("{}.pdf", "a".repeat(260));
+        let long_utf8 = format!("{}.pdf", "報".repeat(90));
+        let info = json!({
+            "subject": "C:\\Users\\alice\\Subject",
+            "attachments": [
+                { "id": "a-win", "filename": "C:\\Users\\alice\\Q4.pdf", "mimeType": "application/pdf", "size": 7 },
+                { "id": "a-long", "filename": long_ascii, "mimeType": "application/pdf", "size": 7 },
+                { "id": "a-utf8", "filename": long_utf8, "mimeType": "application/pdf", "size": 7 },
+                { "id": "a-trav", "filename": "..\\..\\evil.txt", "mimeType": "text/plain", "size": 7 }
+            ]
+        })
+        .to_string();
+
+        let ldb = Connection::open(profile.path().join(LOCAL_FOLDERS_DB)).unwrap();
+        ldb.execute_batch(
+            "CREATE TABLE messages (id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL);
+             CREATE TABLE attachments (message_id TEXT NOT NULL, id TEXT NOT NULL, data BLOB NOT NULL, sha256 TEXT NOT NULL);",
+        )
+        .unwrap();
+        ldb.execute(
+            "INSERT INTO messages VALUES ('local-message:m1', 'local-folder:archive', ?1)",
+            [info],
+        )
+        .unwrap();
+        for att_id in ["a-win", "a-long", "a-utf8", "a-trav"] {
+            ldb.execute(
+                "INSERT INTO attachments VALUES ('local-message:m1', ?1, ?2, 'unused')",
+                params![att_id, b"payload".as_slice()],
+            )
+            .unwrap();
+        }
+        drop(ldb);
+
+        let effects = LocalOpenTestEffects::default();
+
+        let win_res = handle_local_download_attachment(
+            &effects,
+            profile.path(),
+            &json!({
+                "accountId": LOCAL_ACCOUNT_ID,
+                "emailId": "local-message:m1",
+                "attachmentId": "a-win",
+                "directory": dest.path(),
+            }),
+        )
+        .unwrap();
+        let win_path = PathBuf::from(win_res["path"].as_str().unwrap());
+        assert_eq!(win_path, real_dest.join("Q4.pdf"));
+        assert_eq!(fs::read(&win_path).unwrap(), b"payload");
+
+        let long_res = handle_local_download_attachment(
+            &effects,
+            profile.path(),
+            &json!({
+                "accountId": LOCAL_ACCOUNT_ID,
+                "emailId": "local-message:m1",
+                "attachmentId": "a-long",
+                "directory": dest.path(),
+            }),
+        )
+        .unwrap();
+        let long_path = PathBuf::from(long_res["path"].as_str().unwrap());
+        assert_eq!(long_path.parent(), Some(real_dest.as_path()));
+        let long_leaf = long_path.file_name().unwrap().to_str().unwrap();
+        assert!(long_leaf.len() <= 255);
+        assert!(long_leaf.ends_with(".pdf"));
+        assert_eq!(fs::read(&long_path).unwrap(), b"payload");
+
+        let utf8_res = handle_local_download_attachment(
+            &effects,
+            profile.path(),
+            &json!({
+                "accountId": LOCAL_ACCOUNT_ID,
+                "emailId": "local-message:m1",
+                "attachmentId": "a-utf8",
+                "directory": dest.path(),
+            }),
+        )
+        .unwrap();
+        let utf8_path = PathBuf::from(utf8_res["path"].as_str().unwrap());
+        assert_eq!(utf8_path.parent(), Some(real_dest.as_path()));
+        let utf8_leaf = utf8_path.file_name().unwrap().to_str().unwrap();
+        assert!(utf8_leaf.len() <= 255);
+        assert!(utf8_leaf.ends_with(".pdf"));
+        assert_eq!(fs::read(&utf8_path).unwrap(), b"payload");
+
+        let trav_res = handle_local_download_attachment(
+            &effects,
+            profile.path(),
+            &json!({
+                "accountId": LOCAL_ACCOUNT_ID,
+                "emailId": "local-message:m1",
+                "attachmentId": "a-trav",
+                "directory": dest.path(),
+            }),
+        )
+        .unwrap();
+        let trav_path = PathBuf::from(trav_res["path"].as_str().unwrap());
+        assert_eq!(trav_path, real_dest.join("evil.txt"));
+        assert_eq!(fs::read(&trav_path).unwrap(), b"payload");
+
+        let zip_res = handle_local_download_attachments_zip(
+            &effects,
+            profile.path(),
+            &json!({
+                "accountId": LOCAL_ACCOUNT_ID,
+                "emailId": "local-message:m1",
+                "directory": dest.path(),
+                "filename": "C:\\Users\\alice\\..\\bundle.zip",
+            }),
+        )
+        .unwrap();
+        let zip_path = PathBuf::from(zip_res["path"].as_str().unwrap());
+        assert_eq!(zip_path, real_dest.join("bundle.zip"));
+        assert!(!fs::read(&zip_path).unwrap().is_empty());
     }
 }

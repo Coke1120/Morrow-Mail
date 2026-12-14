@@ -293,6 +293,8 @@ pub fn handle_prepare_forward(host: &mut dyn SpokeHost, payload: &Value) -> Valu
         Ok(t) => t,
         Err(_) => return fail("mail_db", "Could not start forward attachment transaction."),
     };
+    let has_attachment_bytes = table_exists(&tx, "attachment_bytes");
+    let mut has_blobs = table_exists(&tx, "blobs");
     for file in &files {
         let file_id = file.get("id").and_then(Value::as_str).unwrap_or("");
         let storage_url = file.get("storageUrl").and_then(Value::as_str).unwrap_or("");
@@ -305,12 +307,16 @@ pub fn handle_prepare_forward(host: &mut dyn SpokeHost, payload: &Value) -> Valu
             .and_then(Value::as_str)
             .unwrap_or("application/octet-stream");
         let bytes: Option<Vec<u8>> = if let Some(blob_id) = storage_url.strip_prefix("local:") {
-            tx.query_row("SELECT data FROM blobs WHERE id = ?1", [blob_id], |r| {
-                r.get(0)
-            })
-            .optional()
-            .ok()
-            .flatten()
+            if has_blobs {
+                tx.query_row("SELECT data FROM blobs WHERE id = ?1", [blob_id], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
         } else if let Some(ref lconn) = local_conn {
             lconn
                 .query_row(
@@ -322,12 +328,34 @@ pub fn handle_prepare_forward(host: &mut dyn SpokeHost, payload: &Value) -> Valu
                 .ok()
                 .flatten()
         } else {
-            tx.query_row("SELECT data FROM blobs WHERE id = ?1", [file_id], |r| {
-                r.get(0)
+            let cached: Option<Vec<u8>> = if has_attachment_bytes && !file_id.is_empty() {
+                tx.query_row(
+                    "SELECT data FROM main.attachment_bytes
+                     WHERE account_id COLLATE BINARY = ?1
+                       AND email_id COLLATE BINARY = ?2
+                       AND attachment_id COLLATE BINARY = ?3
+                     LIMIT 1",
+                    params![source_account_id, email_id, file_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            cached.filter(|b| !b.is_empty()).or_else(|| {
+                if has_blobs {
+                    tx.query_row("SELECT data FROM blobs WHERE id = ?1", [file_id], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                }
             })
-            .optional()
-            .ok()
-            .flatten()
         };
         let Some(data) = bytes.filter(|b| !b.is_empty()) else {
             return fail(
@@ -344,6 +372,17 @@ pub fn handle_prepare_forward(host: &mut dyn SpokeHost, payload: &Value) -> Valu
         }
         let mut out_file = file.clone();
         let new_id = random_hex(9);
+        if !has_blobs {
+            if tx
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+                )
+                .is_err()
+            {
+                return fail("mail_db", "Could not persist forward attachment blob.");
+            }
+            has_blobs = true;
+        }
         if tx
             .execute(
                 "INSERT INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
