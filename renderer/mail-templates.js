@@ -32,10 +32,25 @@
     for (const button of $("templates-list").querySelectorAll("button")) {
       button.setAttribute("aria-current", String(button.dataset.templateId === row?.id));
     }
-    if (!row) return;
+    $("template-preview").replaceChildren();
+    if (!row) {
+      $("template-title").textContent = "";
+      $("template-subject").textContent = "";
+      return;
+    }
     $("template-title").textContent = row.name;
     $("template-subject").textContent = row.subject || "(no subject)";
-    renderTemplateBody($("template-preview"), row.htmlBody, true);
+    try {
+      renderTemplateBody($("template-preview"), row.htmlBody, true);
+      status("templates-status");
+    } catch (error) {
+      const message = error?.message || "Could not preview template.";
+      const notice = document.createElement("p");
+      notice.className = "hint";
+      notice.textContent = message;
+      $("template-preview").replaceChildren(notice);
+      status("templates-status", message, true);
+    }
     if (focus) $("template-title").focus();
   }
 
@@ -84,11 +99,20 @@
   function openEditor(row, opener) {
     const account = activeMailbox();
     if (!account || account.id !== pageMailbox || $("template-edit").open || edit?.busy) return;
+    $("template-body").replaceChildren();
+    try {
+      renderTemplateBody($("template-body"), row?.htmlBody || "");
+    } catch (error) {
+      $("template-name").value = "";
+      $("template-email-subject").value = "";
+      $("template-body").replaceChildren();
+      status("templates-status", error?.message || "Could not edit template.", true);
+      return;
+    }
     $("template-edit-title").textContent = row ? "Edit template" : "New template";
     $("template-edit-mailbox").textContent = mailboxLabel(account);
     $("template-name").value = row?.name || "";
     $("template-email-subject").value = row?.subject || "";
-    renderTemplateBody($("template-body"), row?.htmlBody || "");
     status("template-edit-status");
     // The modal keeps the edit bound to the mailbox where it was opened.
     edit = { accountId: account.id, id: row?.id, opener, baseline: editSnapshot() };
@@ -180,15 +204,15 @@
     const accountId = pageMailbox;
     if (!row || activeMailbox()?.id !== accountId) return;
     const holder = document.createElement("div");
-    renderTemplateBody(holder, row.htmlBody);
     try {
+      renderTemplateBody(holder, row.htmlBody);
       await presentCompose({
         kind: "new", accountId, subject: row.subject,
         body: plainFromComposeHtml(holder.innerHTML), htmlBody: holder.innerHTML,
         skipRecipientDefaults: true, fromMailTemplate: true,
       });
     } catch (error) {
-      status("templates-status", error.message, true);
+      status("templates-status", error?.message || "Could not open template.", true);
     }
   }
 
@@ -244,6 +268,9 @@
     const row = picker?.rows.find(item => item.id === $("compose-template-select").value);
     $("compose-template-apply").disabled = !row;
     $("compose-template-preview").hidden = !row;
+    if (picker?.rows.length && $("compose-template-status").classList.contains("error") && composeTemplateOwner() === picker.owner) {
+      status("compose-template-status");
+    }
     if (!row) return;
     const body = [...plainFromComposeHtml(row.htmlBody).replace(/\s+/g, " ")];
     const excerpt = body.slice(0, 240).join("");
@@ -291,7 +318,12 @@
     }
     const row = picker.rows.find(item => item.id === $("compose-template-select").value);
     if (!row) return;
-    renderTemplateBody($("compose-editor"), row.htmlBody);
+    try {
+      renderTemplateBody($("compose-editor"), row.htmlBody);
+    } catch (error) {
+      status("compose-template-status", error?.message || "Could not apply template.", true);
+      return;
+    }
     $("compose-subject").value = row.subject;
     const signature = $("signature");
     const chosen = !signature.hidden && state.signatures.find(item => String(item.id) === signature.value);
