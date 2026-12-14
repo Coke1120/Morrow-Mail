@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.6": [
+      "Harden IMAP, SMTP, OAuth, Sieve, DKIM, CJK full-text search, mail-journal recovery, and Calendar OAuth handling: reject malformed sender or control characters, encode Modified UTF-7 mailbox names, tighten FETCH and IDLE parsing, fix RFC 8058 non-UTF-8 DKIM canonicalization, improve CJK search tokens, and wrap Calendar OAuth connects and batch state changes atomically.",
+      "Support full 25 MiB Compose attachments over native macOS and Windows bridges via chunked base64 payload encoding and aligned 38 MB bridge limits, verify per-account attachment ownership when preparing drafts, improve Reply-All multi-address parsing and scheduled recovery validation, isolate detached Reader windows, enforce OS Save dialogs for Timeline exports, and harden ZIP/EML/DPAPI/shell file safety.",
+      "Strengthen HTML/CSS email sanitization, preserve Compose quote-comparison focus and spreadsheet cell unwrapping, improve Reader find/link visibility checks, eliminate stale Timeline, AI Setup, Compose picker, settings, checklist, and translation-stream races, and encode Receipt PDF subjects accurately.",
+      "Fix the Sync/Fetch dropdown stacking order and narrow-pane alignment so it never overlaps the View layout menu, display immediate email-open loading spinners in the message list and Reader, decouple Brain Refresh spinners from form locks, and refine tactile spring animations for buttons, dialogs, and popovers with reduced-motion support.",
+    ],
     "2.3.5": [
       "Enable full ChatGPT OAuth sign-in with PKCE, JWKS token verification, single-flight token refresh, sign-out revocation, model catalog listing, and live Responses streaming, while keeping saved AI settings prioritized over MORROW_AI_* environment overrides.",
       "Scope Timeline AI progress events directly to the originating window and upgrade Timeline PDF export to multi-page UTF-8 output with system font subsetting for CJK text and emoji.",
