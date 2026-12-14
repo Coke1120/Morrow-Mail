@@ -111,6 +111,17 @@ test("parseBatch, stripTrailingBlankLines, and parseRecipientTokens handle valid
   assert.deepStrictEqual(csvWrapped.valid.map(row => row.text), ['"Doe, Jane" <jane@example.com>']);
   assert.equal(csvWrapped.invalid.length, 0);
 
+  const csvPlainMulti = pasteApi.parseBatch('"a@example.com, b@example.com"\n', "", "To");
+  assert.deepStrictEqual(csvPlainMulti.valid.map(row => row.text), ["a@example.com", "b@example.com"]);
+  assert.equal(csvPlainMulti.invalid.length, 0);
+
+  const csvMixedQuoted = pasteApi.parseBatch('"Alice <alice@example.com>, ""Doe, Jane"" <jane@example.com>"\n', "", "To");
+  assert.deepStrictEqual(csvMixedQuoted.valid.map(row => row.text), [
+    "Alice <alice@example.com>",
+    '"Doe, Jane" <jane@example.com>',
+  ]);
+  assert.equal(csvMixedQuoted.invalid.length, 0);
+
   const idnDup = pasteApi.parseBatch("user@münchen.de\nuser@xn--mnchen-3ya.de", "", "Cc");
   assert.equal(idnDup.valid.length, 1);
   assert.equal(idnDup.duplicates.length, 1);

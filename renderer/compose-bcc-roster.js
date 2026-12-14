@@ -12,11 +12,23 @@
   const findings = document.getElementById("compose-preview-bcc-roster-findings");
 
   function address(value) {
-    if (value.length > 254) return null;
-    const [local, domain, ...rest] = value.split("@");
-    if (!domain || rest.length || local.length > 64
+    if (value.length > 254 || /[\p{Cc}\p{Cf}]/u.test(value)) return null;
+    const [local, rawDomain, ...rest] = value.split("@");
+    if (!rawDomain || rest.length || local.length > 64
         || !/^[a-z\d!#$%&'*+/=?^_`{|}~.-]+$/i.test(local)
         || local.startsWith(".") || local.endsWith(".") || local.includes("..")) return null;
+    let domain = rawDomain;
+    if (/[^\x00-\x7f]/.test(domain)) {
+      if (!/^[a-z0-9.\-\u0080-\u{10ffff}]+$/iu.test(domain)) return null;
+      const UrlCtor = (typeof window === "object" && window.URL) || globalThis.URL;
+      if (typeof UrlCtor !== "function") return null;
+      try {
+        domain = new UrlCtor("https://" + domain).hostname;
+      } catch {
+        return null;
+      }
+    }
+    if ((local.length + 1 + domain.length) > 254) return null;
     if (!domain.split(".").every(label => /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(label))) return null;
     return local + "@" + domain.toLowerCase();
   }
