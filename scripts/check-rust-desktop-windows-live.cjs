@@ -158,7 +158,7 @@ async function checkLivePreload() {
   assert.equal(legacySetupDoc.window.morrow, undefined);
   assert.equal(legacySetupDoc.window.receiptPdf, undefined);
 
-  // >4KB large-request admission + 32MB transport ceiling
+  // >4KB large-request admission, Uint8Array->base64 upload & 38MB transport ceiling
   for (const [channel, payload] of [
     ["mail:translateStart", { reqId: "tr-big", targetLanguage: "en", nodes: [{ node_id: "n1", text: "a".repeat(10_000) }] }],
     ["compose:translateSelection", { action: "prepare", text: "b".repeat(10_000), source: "auto", target: "en" }],
@@ -169,8 +169,20 @@ async function checkLivePreload() {
     assert.equal(await window.morrow.invoke(channel, payload), true);
     assert.equal(calls.length, before + 1);
   }
+  const upload25MiB = new Uint8Array(25 * 1024 * 1024);
+  upload25MiB[0] = 0xca;
+  upload25MiB[upload25MiB.length - 1] = 0xfe;
+  assert.equal(
+    await window.morrow.invoke("mail:uploadAttachment", {
+      filename: "live-25mib.bin", mimeType: "application/octet-stream", fileBytes: upload25MiB,
+    }),
+    true,
+  );
+  const uploadReq = calls.at(-1);
+  assert.equal(uploadReq.channel, "mail:uploadAttachment");
+  assert.equal(uploadReq.payload.fileBytes.length, 34_952_536);
   await assert.rejects(
-    window.morrow.invoke("mail:translateStart", "x".repeat(32_000_000)),
+    window.morrow.invoke("mail:translateStart", "x".repeat(38_000_000)),
     /Invalid bridge request/,
   );
 

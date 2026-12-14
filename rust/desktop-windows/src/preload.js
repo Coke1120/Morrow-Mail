@@ -38,7 +38,7 @@ const EVENT_CHANNELS = [
 ];
 const EVENT_SET = new Set(EVENT_CHANNELS);
 const DEFAULT_MAX_PAYLOAD_BYTES = 4096;
-const LARGE_MAX_PAYLOAD_BYTES = 32_000_000;
+const LARGE_MAX_PAYLOAD_BYTES = 38_000_000;
 const LARGE_PAYLOAD_CHANNELS = new Set([
   "compose:open",
   "compose:setTitle",
@@ -107,12 +107,94 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
   const pending = new Map();
   let nextId = 0;
 
+  const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const B64_CHUNK_BYTES = 12288;
+
+  function bytesToBase64(bytes) {
+    if (!bytes.length) return "";
+    if (typeof btoa === "function") {
+      const chunks = [];
+      for (let i = 0; i < bytes.length; i += B64_CHUNK_BYTES) {
+        chunks.push(btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + B64_CHUNK_BYTES))));
+      }
+      return chunks.join("");
+    }
+    const chunks = [];
+    for (let i = 0; i < bytes.length; i += B64_CHUNK_BYTES) {
+      const end = Math.min(i + B64_CHUNK_BYTES, bytes.length);
+      const out = [];
+      for (let j = i; j < end; j += 3) {
+        const a = bytes[j];
+        const hasB = j + 1 < end;
+        const hasC = j + 2 < end;
+        const b = hasB ? bytes[j + 1] : 0;
+        const c = hasC ? bytes[j + 2] : 0;
+        const n = (a << 16) | (b << 8) | c;
+        out.push(
+          B64_ALPHABET[(n >> 18) & 63],
+          B64_ALPHABET[(n >> 12) & 63],
+          hasB ? B64_ALPHABET[(n >> 6) & 63] : "=",
+          hasC ? B64_ALPHABET[n & 63] : "=",
+        );
+      }
+      chunks.push(out.join(""));
+    }
+    return chunks.join("");
+  }
+
+  function toUint8Slice(value) {
+    if (ArrayBuffer.isView(value)) {
+      return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    }
+    const tag = Object.prototype.toString.call(value);
+    if (tag === "[object ArrayBuffer]" || tag === "[object SharedArrayBuffer]") {
+      return new Uint8Array(value);
+    }
+    return null;
+  }
+
+  function encodeBridgeValue(value, ancestors) {
+    if (value === null || typeof value !== "object") return value;
+    const binary = toUint8Slice(value);
+    if (binary) return bytesToBase64(binary);
+    if (ancestors && ancestors.has(value)) return value;
+    if (Array.isArray(value)) {
+      const nextAncestors = ancestors || new Set();
+      nextAncestors.add(value);
+      let changed = false;
+      const copy = new Array(value.length);
+      for (let i = 0; i < value.length; i += 1) {
+        const item = value[i];
+        const encoded = encodeBridgeValue(item, nextAncestors);
+        if (encoded !== item) changed = true;
+        copy[i] = encoded;
+      }
+      nextAncestors.delete(value);
+      return changed ? copy : value;
+    }
+    if (Object.prototype.toString.call(value) !== "[object Object]") {
+      return value;
+    }
+    const nextAncestors = ancestors || new Set();
+    nextAncestors.add(value);
+    let changed = false;
+    const copy = {};
+    for (const key of Object.keys(value)) {
+      const prop = value[key];
+      const encoded = encodeBridgeValue(prop, nextAncestors);
+      if (encoded !== prop) changed = true;
+      copy[key] = encoded;
+    }
+    nextAncestors.delete(value);
+    return changed ? copy : value;
+  }
+
   function postBridge(operation, channel, payload) {
     return new Promise((resolve, reject) => {
       const id = ++nextId;
       const bodyObj = { operation };
       if (channel !== undefined) bodyObj.channel = channel;
-      if (payload !== undefined) bodyObj.payload = payload;
+      if (payload !== undefined) bodyObj.payload = encodeBridgeValue(payload);
       const body = JSON.stringify(bodyObj);
       const message = JSON.stringify([id, body]);
       const cap = LARGE_PAYLOAD_CHANNELS.has(channel) ? LARGE_MAX_PAYLOAD_BYTES : DEFAULT_MAX_PAYLOAD_BYTES;

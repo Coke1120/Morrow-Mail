@@ -60,6 +60,63 @@ async function checkPreload() {
   await assert.rejects(window.morrow.invoke("mail:getSyncStatus", "🌱".repeat(2500)), /Invalid bridge request/);
   assert.equal(calls.length, 0);
 
+  // Uint8Array / ArrayBuffer / DataView serialization to base64 without mutating caller inputs or stack overflow
+  const rawBytes = new Uint8Array([72, 101, 108, 108, 111]);
+  const uploadPayload = { filename: "hello.txt", mimeType: "text/plain", fileBytes: rawBytes };
+  assert.equal(await window.morrow.invoke("mail:uploadAttachment", uploadPayload), true);
+  assert.ok(uploadPayload.fileBytes instanceof Uint8Array, "Caller Uint8Array must not be mutated");
+  assert.equal(calls.pop().payload.fileBytes, "SGVsbG8=");
+
+  const sliceSource = new Uint8Array([10, 20, 30, 40, 50]);
+  assert.equal(await window.morrow.invoke("mail:uploadAttachment", {
+    filename: "slice.bin", mimeType: "application/octet-stream", fileBytes: sliceSource.subarray(1, 4),
+  }), true);
+  assert.equal(calls.pop().payload.fileBytes, "FB4o");
+
+  const abPayload = new Uint8Array([1, 2, 3, 4]).buffer;
+  assert.equal(await window.morrow.invoke("mail:uploadAttachment", {
+    filename: "ab.bin", mimeType: "application/octet-stream", fileBytes: abPayload,
+  }), true);
+  assert.equal(calls.pop().payload.fileBytes, "AQIDBA==");
+
+  const dv = new DataView(abPayload, 1, 2);
+  assert.equal(await window.morrow.invoke("mail:uploadAttachment", {
+    filename: "dv.bin", mimeType: "application/octet-stream", fileBytes: dv,
+  }), true);
+  assert.equal(calls.pop().payload.fileBytes, "AgM=");
+
+  const emptyBytes = new Uint8Array(0);
+  assert.equal(await window.morrow.invoke("mail:uploadAttachment", {
+    filename: "empty.bin", mimeType: "application/octet-stream", fileBytes: emptyBytes,
+  }), true);
+  assert.equal(calls.pop().payload.fileBytes, "");
+
+  const bigLen = 131077;
+  const bigBytes = new Uint8Array(bigLen);
+  for (let i = 0; i < bigLen; i += 1) bigBytes[i] = (i * 17 + 3) & 255;
+  assert.equal(await window.morrow.invoke("mail:uploadAttachment", {
+    filename: "big.bin", mimeType: "application/octet-stream", fileBytes: bigBytes,
+  }), true);
+  const bigEncoded = calls.pop().payload.fileBytes;
+  assert.ok(Buffer.from(bigEncoded, "base64").equals(Buffer.from(bigBytes)));
+
+  const max25MiB = new Uint8Array(25 * 1024 * 1024);
+  max25MiB[0] = 0xde;
+  max25MiB[max25MiB.length - 1] = 0xef;
+  assert.equal(await window.morrow.invoke("mail:uploadAttachment", {
+    filename: "exact-25mib.bin", mimeType: "application/octet-stream", fileBytes: max25MiB,
+  }), true);
+  const maxEncoded = calls.pop().payload.fileBytes;
+  assert.equal(maxEncoded.length, 34_952_536);
+  assert.equal(Buffer.from(maxEncoded, "base64").length, 25 * 1024 * 1024);
+
+  await assert.rejects(
+    window.morrow.invoke("mail:uploadAttachment", {
+      filename: "too-big.bin", mimeType: "application/octet-stream", fileBytes: "x".repeat(38_000_000),
+    }),
+    /Invalid bridge request/,
+  );
+
   // Large-payload allowlist alignment with ipc-dispatcher: ghosts rejected >4KiB, all real additions accepted.
   const largePayload = "x".repeat(5000);
   for (const ghost of ["nativeAgent:sendChat", "nativeAgent:saveMemory", "emailBrain:saveRules", "receipt-pdf:prepare"]) {
