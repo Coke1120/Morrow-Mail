@@ -12,8 +12,9 @@ use crate::{
     },
     native_shell::{
         apply_dialog_outcome, dialog_error_envelope, native_dialog_spec, normalize_clean_path,
-        parse_smoke_native_panel, plan_external_open_action, plan_reveal_saved_action,
-        NativeDialogKind, NativeDialogOutcome, SavedLocationLru, ShellActionKind,
+        parse_smoke_native_panel, plan_external_open_action, resolve_reveal_saved_reply,
+        ActiveDialogEntry, ActiveDialogTracker, DialogSlot, NativeDialogKind, NativeDialogOutcome,
+        SavedLocationLru, ShellActionKind,
     },
     receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
@@ -59,6 +60,10 @@ use std::{
     io::{self, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tao::{
@@ -326,12 +331,6 @@ impl Source {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum DialogSlot {
-    Main,
-    Reader,
-}
-
 fn dialog_slot(source: Source) -> Option<DialogSlot> {
     match source {
         Source::Main => Some(DialogSlot::Main),
@@ -347,6 +346,11 @@ enum HostEvent {
         id: Option<u64>,
         channel: String,
         reveal_token: Option<String>,
+        reply: Value,
+    },
+    ShellActionCompleted {
+        source: Source,
+        id: Option<u64>,
         reply: Value,
     },
     NativeDialogCompleted {
@@ -522,6 +526,20 @@ fn check_before_quit(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn request_exit_when_dialogs_clear(
+    active_dialogs: &mut ActiveDialogTracker,
+    pending_main_exit: &mut bool,
+    control: &mut ControlFlow,
+) {
+    if active_dialogs.any_active() {
+        active_dialogs.cancel_all(crate::os_dialogs_ffi::cancel_owned_dialog);
+        *pending_main_exit = true;
+    } else {
+        *control = ControlFlow::Exit;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_close_main_window(
     window: &Window,
     webview: &WebView,
@@ -537,6 +555,11 @@ fn try_close_main_window(
     translate: &mut TranslateWindows,
     translate_windows: &mut HashMap<u64, TranslateWindow>,
     shell_lifecycle: &mut ShellLifecycle,
+    active_dialogs: &mut ActiveDialogTracker,
+    pending_main_close: &mut bool,
+    pending_main_exit: &mut bool,
+    pending_reader_close: &mut bool,
+    pending_reader_open: &mut Option<(Source, Option<u64>, String)>,
     control: &mut ControlFlow,
 ) {
     if quit_guard.pending_update_install && !compose_windows.is_empty() {
@@ -562,12 +585,21 @@ fn try_close_main_window(
             }
         }
     }
+    if active_dialogs.any_active() {
+        active_dialogs.cancel_all(crate::os_dialogs_ffi::cancel_owned_dialog);
+        *pending_main_close = true;
+        return;
+    }
+    *pending_main_close = false;
+    *pending_reader_close = false;
+    *pending_reader_open = None;
     save_window_state(window, WindowKind::Main, backend);
     drop(receipt_render.take());
-    close_reader_window(reader, backend);
-    match backend {
-        Backend::Fixture(desktop) => desktop.close_reader(),
-        Backend::Live(live) => live.close_reader(),
+    if close_reader_window(reader, backend, active_dialogs) {
+        match backend {
+            Backend::Fixture(desktop) => desktop.close_reader(),
+            Backend::Live(live) => live.close_reader(),
+        }
     }
     close_receipt(receipt, receipts, backend);
     if quit_guard.pending_update_install {
@@ -588,7 +620,7 @@ fn try_close_main_window(
         compose_windows,
         translate_windows,
     )) {
-        *control = ControlFlow::Exit;
+        request_exit_when_dialogs_clear(active_dialogs, pending_main_exit, control);
     }
 }
 
@@ -1055,11 +1087,19 @@ fn close_receipt(
     }
 }
 
-fn close_reader_window(reader: &mut Option<Reader>, backend: &mut Backend) {
+fn close_reader_window(
+    reader: &mut Option<Reader>,
+    backend: &mut Backend,
+    active_dialogs: &ActiveDialogTracker,
+) -> bool {
+    if active_dialogs.is_slot_occupied(DialogSlot::Reader) {
+        return false;
+    }
     if let Some(child) = reader.take() {
         save_window_state(&child.window, WindowKind::Reader, backend);
         drop(child);
     }
+    true
 }
 
 fn child_window_counts(
@@ -1078,10 +1118,27 @@ fn child_window_counts(
     }
 }
 
-fn spawn_winrt_shell_action(action: ShellActionKind) {
+fn spawn_winrt_shell_action(
+    proxy: EventLoopProxy<HostEvent>,
+    source: Source,
+    id: Option<u64>,
+    channel: String,
+    mut reply: Value,
+    action: ShellActionKind,
+) {
+    let err_msg = if channel == "mail:revealSavedAttachment" {
+        "This save location is no longer available. The file may have moved or changed."
+    } else {
+        "That attachment could not be opened."
+    };
     std::thread::spawn(move || {
         if let Err(err) = execute_winrt_shell_action(&action) {
             eprintln!("Windows attachment shell action failed: {err}");
+            let mut envelope = dialog_error_envelope(err_msg);
+            reply["value"] = envelope["value"].take();
+        }
+        if id.is_some() {
+            let _ = proxy.send_event(HostEvent::ShellActionCompleted { source, id, reply });
         }
     });
 }
@@ -1097,11 +1154,13 @@ struct PendingNativeDialog {
 
 struct DialogCompletionGuard {
     proxy: EventLoopProxy<HostEvent>,
+    finished: Arc<AtomicBool>,
     pending: Option<PendingNativeDialog>,
 }
 
 impl DialogCompletionGuard {
     fn complete(&mut self, outcome: NativeDialogOutcome) {
+        self.finished.store(true, Ordering::Release);
         if let Some(pending) = self.pending.take() {
             let _ = self.proxy.send_event(HostEvent::NativeDialogCompleted {
                 token: pending.token,
@@ -1125,24 +1184,30 @@ impl Drop for DialogCompletionGuard {
 fn spawn_native_dialog_thread(
     proxy: EventLoopProxy<HostEvent>,
     owner_hwnd: isize,
+    cancel_requested: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
     pending: PendingNativeDialog,
-) -> io::Result<()> {
+) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("morrow-win-dialog".to_owned())
         .spawn(move || {
             let mut guard = DialogCompletionGuard {
                 proxy,
+                finished,
                 pending: Some(pending),
             };
-            let outcome = guard
-                .pending
-                .as_ref()
-                .map_or(NativeDialogOutcome::Cancelled, |item| {
-                    crate::os_dialogs_ffi::run_native_dialog(owner_hwnd, &item.spec)
-                });
+            let outcome = if cancel_requested.load(Ordering::Acquire) {
+                NativeDialogOutcome::Cancelled
+            } else {
+                guard
+                    .pending
+                    .as_ref()
+                    .map_or(NativeDialogOutcome::Cancelled, |item| {
+                        crate::os_dialogs_ffi::run_native_dialog(owner_hwnd, &item.spec)
+                    })
+            };
             guard.complete(outcome);
         })
-        .map(|_| ())
 }
 
 fn execute_winrt_shell_action(action: &ShellActionKind) -> Result<(), String> {
@@ -1221,14 +1286,31 @@ fn resolve_external_open_reply(reply: &mut Value) -> Option<(ShellActionKind, bo
     planned
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_or_record_shell_action(
     channel: &str,
     action: ShellActionKind,
     downgraded_to_select: bool,
     smoke: bool,
+    fail_next_shell_action: &mut bool,
     last_shell_action: &mut Option<Value>,
-) {
+    reply: &mut Value,
+    proxy: &EventLoopProxy<HostEvent>,
+    source: Source,
+    id: Option<u64>,
+) -> bool {
     if smoke {
+        if *fail_next_shell_action {
+            *fail_next_shell_action = false;
+            let err_msg = if channel == "mail:revealSavedAttachment" {
+                "This save location is no longer available. The file may have moved or changed."
+            } else {
+                "That attachment could not be opened."
+            };
+            let mut err = dialog_error_envelope(err_msg);
+            reply["value"] = err["value"].take();
+            return false;
+        }
         let kind = match &action {
             ShellActionKind::LaunchFile(_) => "launchFile",
             ShellActionKind::SelectInFolder(_) => "selectInFolder",
@@ -1239,8 +1321,17 @@ fn dispatch_or_record_shell_action(
             "path": action.path().to_string_lossy(),
             "downgradedToSelect": downgraded_to_select,
         }));
+        false
     } else {
-        spawn_winrt_shell_action(action);
+        spawn_winrt_shell_action(
+            proxy.clone(),
+            source,
+            id,
+            channel.to_owned(),
+            reply.clone(),
+            action,
+        );
+        id.is_some()
     }
 }
 
@@ -1289,6 +1380,9 @@ fn finalize_bridge_reply(
     shell_lifecycle: ShellLifecycle,
     quit_guard: &mut QuitGuard,
     saved_locations: &mut SavedLocationLru,
+    active_dialogs: &mut ActiveDialogTracker,
+    pending_main_exit: &mut bool,
+    fail_next_shell_action: &mut bool,
     last_shell_action: &mut Option<Value>,
     smoke: bool,
     result: &mut Result<String, String>,
@@ -1394,19 +1488,25 @@ fn finalize_bridge_reply(
         if !matches!(source, Source::ReceiptPdf(_)) {
             close_receipt(receipt, receipts, backend);
         }
-        if !matches!(source, Source::Reader(_)) {
-            close_reader_window(reader, backend);
-        }
-        match open_reader_window(
-            context, target, generation, backend, window, root, preload, proxy,
-        ) {
-            Ok(child) => *reader = Some(child),
-            Err(error) => {
-                match &mut *backend {
-                    Backend::Fixture(desktop) => desktop.close_reader(),
-                    Backend::Live(live) => live.close_reader(),
+        let closed_existing = if matches!(source, Source::Reader(_)) {
+            !active_dialogs.is_slot_occupied(DialogSlot::Reader)
+        } else {
+            close_reader_window(reader, backend, active_dialogs)
+        };
+        if !closed_existing {
+            reply = serde_json::json!({ "error": "Close the open Reader dialog before opening another message." });
+        } else {
+            match open_reader_window(
+                context, target, generation, backend, window, root, preload, proxy,
+            ) {
+                Ok(child) => *reader = Some(child),
+                Err(error) => {
+                    match &mut *backend {
+                        Backend::Fixture(desktop) => desktop.close_reader(),
+                        Backend::Live(live) => live.close_reader(),
+                    }
+                    reply = serde_json::json!({ "error": format!("Unable to open fixture Reader: {error}") });
                 }
-                reply = serde_json::json!({ "error": format!("Unable to open fixture Reader: {error}") });
             }
         }
     }
@@ -1470,24 +1570,47 @@ fn finalize_bridge_reply(
             });
         }
     }
+    let mut defer_shell_reply = false;
     if matches!(source, Source::Main | Source::Reader(_)) {
         if channel == "mail:openAttachmentExternally" {
             if let Some((action, downgraded)) = resolve_external_open_reply(&mut reply) {
-                dispatch_or_record_shell_action(
+                defer_shell_reply = dispatch_or_record_shell_action(
                     channel,
                     action,
                     downgraded,
                     smoke,
+                    fail_next_shell_action,
                     last_shell_action,
+                    &mut reply,
+                    proxy,
+                    source,
+                    id,
                 );
             }
-        } else if let Some(data) = reply
-            .get("value")
-            .filter(|v| v.get("success") == Some(&Value::Bool(true)))
-            .and_then(|v| v.get("data"))
-            .filter(|d| d.is_object())
-        {
-            if channel == "mail:downloadAttachment" {
+        } else if channel == "mail:revealSavedAttachment" {
+            if let Some(action) =
+                resolve_reveal_saved_reply(&mut reply, saved_locations, reveal_token.as_deref())
+            {
+                defer_shell_reply = dispatch_or_record_shell_action(
+                    channel,
+                    action,
+                    true,
+                    smoke,
+                    fail_next_shell_action,
+                    last_shell_action,
+                    &mut reply,
+                    proxy,
+                    source,
+                    id,
+                );
+            }
+        } else if channel == "mail:downloadAttachment" {
+            if let Some(data) = reply
+                .get("value")
+                .filter(|v| v.get("success") == Some(&Value::Bool(true)))
+                .and_then(|v| v.get("data"))
+                .filter(|d| d.is_object())
+            {
                 let token = data
                     .get("savedLocation")
                     .and_then(|sl| sl.get("token"))
@@ -1500,20 +1623,6 @@ fn finalize_bridge_reply(
                     .and_then(|raw| normalize_clean_path(Path::new(raw)));
                 if let (Some(tok), Some(path)) = (token, saved_path) {
                     saved_locations.insert(tok.to_owned(), path);
-                }
-            } else if channel == "mail:revealSavedAttachment"
-                && data.get("revealed") == Some(&Value::Bool(true))
-            {
-                if let Some(action) =
-                    plan_reveal_saved_action(saved_locations, reveal_token.as_deref())
-                {
-                    dispatch_or_record_shell_action(
-                        channel,
-                        action,
-                        true,
-                        smoke,
-                        last_shell_action,
-                    );
                 }
             }
         }
@@ -1531,7 +1640,8 @@ fn finalize_bridge_reply(
             &child.webview
         }
     };
-    if id.is_some()
+    let reply_id = if defer_shell_reply { None } else { id };
+    if reply_id.is_some()
         || sync_status.is_some()
         || translate_event.is_some()
         || draft_event.is_some()
@@ -1541,7 +1651,7 @@ fn finalize_bridge_reply(
         || delivered_events.is_some()
     {
         let eval_result = build_reply_script(
-            id,
+            reply_id,
             &reply,
             &[
                 ("__morrowFixtureSyncStatus", sync_status.as_ref()),
@@ -1582,7 +1692,7 @@ fn finalize_bridge_reply(
             compose_windows,
             translate_windows,
         )) {
-            *control = ControlFlow::Exit;
+            request_exit_when_dialogs_clear(active_dialogs, pending_main_exit, control);
         }
     }
     if let Some(id) = close_translate {
@@ -1602,7 +1712,7 @@ fn finalize_bridge_reply(
             compose_windows,
             translate_windows,
         )) {
-            *control = ControlFlow::Exit;
+            request_exit_when_dialogs_clear(active_dialogs, pending_main_exit, control);
         }
     }
 }
@@ -2062,10 +2172,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut shell_lifecycle = ShellLifecycle::default();
     let mut quit_guard = QuitGuard::default();
     let mut saved_locations = SavedLocationLru::default();
-    let mut active_dialogs = HashMap::<DialogSlot, (u64, Option<u64>)>::new();
+    let mut active_dialogs = ActiveDialogTracker::default();
     let mut dialog_seq: u64 = 0;
+    let mut pending_main_close = false;
+    let mut pending_main_exit = false;
+    let mut pending_reader_close = false;
+    let mut pending_second_instance: Option<Vec<String>> = None;
+    let mut pending_reader_open: Option<(Source, Option<u64>, String)> = None;
     let mut smoke_native_panel_queue = VecDeque::<Value>::new();
     let mut smoke_confirm_queue = VecDeque::<bool>::new();
+    let mut fail_next_shell_action = false;
     let mut last_shell_action: Option<Value> = None;
     let smoke_scratch = if live_smoke {
         Some(
@@ -2078,8 +2194,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut generation = 0;
     let mut smoke_readers_closed = 0;
-    let close_reader = |reader: &mut Option<Reader>, backend: &mut Backend, focus_main: bool| {
-        close_reader_window(reader, backend);
+    let close_reader = |reader: &mut Option<Reader>,
+                        backend: &mut Backend,
+                        active_dialogs: &ActiveDialogTracker,
+                        focus_main: bool|
+     -> bool {
+        if !close_reader_window(reader, backend, active_dialogs) {
+            return false;
+        }
         match backend {
             Backend::Fixture(desktop) => desktop.close_reader(),
             Backend::Live(live) => live.close_reader(),
@@ -2088,6 +2210,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             window.set_focus();
             let _ = webview.focus();
         }
+        true
     };
     println!("WebView2 Runtime: {}", wry::webview_version()?);
     if live_mode && !live_smoke && extract_message_link_args(&message_link_args).is_some() {
@@ -2099,11 +2222,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         Err("WebView2 window closed before smoke completed".to_owned());
     let exit_code = event_loop.run_return(|event, target, control| {
         let now = Instant::now();
-        let next_wait = match (deadline, quit_guard.prompt_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let dialog_cancel_wait = active_dialogs
+            .has_pending_cancellations()
+            .then(|| now + Duration::from_millis(50));
+        let next_wait = [deadline, quit_guard.prompt_deadline, dialog_cancel_wait]
+            .into_iter()
+            .flatten()
+            .min();
         *control = next_wait.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+        if active_dialogs.has_pending_cancellations() {
+            active_dialogs.retry_cancellations(crate::os_dialogs_ffi::cancel_owned_dialog);
+        }
         if deadline.is_some_and(|time| now >= time) {
             result = Err("WebView2 smoke timed out".into());
             *control = ControlFlow::Exit;
@@ -2153,6 +2282,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &mut translate,
                     &mut translate_windows,
                     &mut shell_lifecycle,
+                    &mut active_dialogs,
+                    &mut pending_main_close,
+                    &mut pending_main_exit,
+                    &mut pending_reader_close,
+                    &mut pending_reader_open,
                     control,
                 );
             }
@@ -2161,15 +2295,31 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 window_id,
                 ..
             } if reader.as_ref().is_some_and(|child| child.window.id() == window_id) => {
-                close_reader(&mut reader, &mut backend, !shell_lifecycle.is_shell_closed());
-                if shell_lifecycle.should_exit(child_window_counts(
-                    &reader,
-                    &link_notice,
-                    &receipt,
-                    &compose_windows,
-                    &translate_windows,
-                )) {
-                    *control = ControlFlow::Exit;
+                if active_dialogs.cancel_slot(
+                    DialogSlot::Reader,
+                    crate::os_dialogs_ffi::cancel_owned_dialog,
+                ) {
+                    pending_reader_close = true;
+                } else {
+                    close_reader(
+                        &mut reader,
+                        &mut backend,
+                        &active_dialogs,
+                        !shell_lifecycle.is_shell_closed(),
+                    );
+                    if shell_lifecycle.should_exit(child_window_counts(
+                        &reader,
+                        &link_notice,
+                        &receipt,
+                        &compose_windows,
+                        &translate_windows,
+                    )) {
+                        request_exit_when_dialogs_clear(
+                            &mut active_dialogs,
+                            &mut pending_main_exit,
+                            control,
+                        );
+                    }
                 }
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
@@ -2182,7 +2332,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         &compose_windows,
                         &translate_windows,
                     )) {
-                        *control = ControlFlow::Exit;
+                        request_exit_when_dialogs_clear(
+                            &mut active_dialogs,
+                            &mut pending_main_exit,
+                            control,
+                        );
                     }
                     return;
                 }
@@ -2198,7 +2352,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         &compose_windows,
                         &translate_windows,
                     )) {
-                        *control = ControlFlow::Exit;
+                        request_exit_when_dialogs_clear(
+                            &mut active_dialogs,
+                            &mut pending_main_exit,
+                            control,
+                        );
                     }
                     return;
                 }
@@ -2218,7 +2376,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         &compose_windows,
                         &translate_windows,
                     )) {
-                        *control = ControlFlow::Exit;
+                        request_exit_when_dialogs_clear(
+                            &mut active_dialogs,
+                            &mut pending_main_exit,
+                            control,
+                        );
                     }
                     return;
                 }
@@ -2244,15 +2406,34 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &mut translate,
                     &mut translate_windows,
                     &mut shell_lifecycle,
+                    &mut active_dialogs,
+                    &mut pending_main_close,
+                    &mut pending_main_exit,
+                    &mut pending_reader_close,
+                    &mut pending_reader_open,
                     control,
                 );
             }
             Event::UserEvent(HostEvent::SecondInstance(args)) => {
                 let link_arg = extract_message_link_args(&args);
+                if link_arg.is_some()
+                    && active_dialogs.cancel_slot(
+                        DialogSlot::Reader,
+                        crate::os_dialogs_ffi::cancel_owned_dialog,
+                    )
+                {
+                    pending_second_instance = Some(args);
+                    return;
+                }
                 match shell_lifecycle.handle_second_instance(link_arg.is_some()) {
                     SecondInstanceAction::OpenMessageLink => {
                         let link_opt = link_arg.expect("message link argument");
-                        close_reader(&mut reader, &mut backend, !shell_lifecycle.is_shell_closed());
+                        close_reader(
+                            &mut reader,
+                            &mut backend,
+                            &active_dialogs,
+                            !shell_lifecycle.is_shell_closed(),
+                        );
                         let open_res = match &mut backend {
                             Backend::Live(live) => Some(live.open_local_message_link(link_opt.as_deref())),
                             Backend::Fixture(_) => None,
@@ -2297,10 +2478,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             &compose_windows,
                             &translate_windows,
                         )) {
-                            *control = ControlFlow::Exit;
+                            request_exit_when_dialogs_clear(
+                                &mut active_dialogs,
+                                &mut pending_main_exit,
+                                control,
+                            );
                         }
                     }
                     SecondInstanceAction::ShowMainWindow => {
+                        pending_main_close = false;
+                        pending_main_exit = false;
+                        active_dialogs.reclaim_finished(DialogSlot::Main);
                         window.set_visible(true);
                         window.set_minimized(false);
                         window.set_focus();
@@ -2311,6 +2499,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(HostEvent::NotificationClicked(notification_id)) => {
                 if let Backend::Live(live) = &mut backend {
                     if !shell_lifecycle.is_shell_closed() {
+                        pending_main_close = false;
+                        pending_main_exit = false;
+                        active_dialogs.reclaim_finished(DialogSlot::Main);
                         window.set_visible(true);
                         window.set_minimized(false);
                         window.set_focus();
@@ -2373,7 +2564,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Backend::Live(live) = &mut backend {
                     for (key, batch) in live.drain_all_events() {
                         let target_view = match key {
-                            WindowKey::Main => (!shell_lifecycle.is_shell_closed()).then_some(&webview),
+                            WindowKey::Main => (!pending_main_exit).then_some(&webview),
                             WindowKey::Reader(_) => reader.as_ref().map(|r| &r.webview),
                             WindowKey::Compose(id) => compose_windows.get(&id).map(|c| &c.webview),
                             WindowKey::Translate(id) => {
@@ -2399,7 +2590,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 reply,
             }) => {
                 let still_open = match source {
-                    Source::Main => !shell_lifecycle.is_shell_closed(),
+                    Source::Main => !pending_main_exit,
                     Source::Reader(gen_id) => {
                         reader.as_ref().is_some_and(|child| child.generation == gen_id)
                     }
@@ -2440,11 +2631,33 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     shell_lifecycle,
                     &mut quit_guard,
                     &mut saved_locations,
+                    &mut active_dialogs,
+                    &mut pending_main_exit,
+                    &mut fail_next_shell_action,
                     &mut last_shell_action,
                     smoke,
                     &mut result,
                     control,
                 );
+            }
+            Event::UserEvent(HostEvent::ShellActionCompleted { source, id, reply }) => {
+                let reply_view = match source {
+                    Source::Main if !pending_main_exit => Some(&webview),
+                    Source::Reader(gen_id) => reader
+                        .as_ref()
+                        .filter(|child| child.generation == gen_id)
+                        .map(|child| &child.webview),
+                    _ => None,
+                };
+                if let (Some(view), Some(req_id)) = (reply_view, id) {
+                    if let Err(error) = build_reply_script(Some(req_id), &reply, &[])
+                        .map_err(|e| e.to_string())
+                        .and_then(|script| view.evaluate_script(&script).map_err(|e| e.to_string()))
+                    {
+                        result = Err(error);
+                        *control = ControlFlow::Exit;
+                    }
+                }
             }
             Event::UserEvent(HostEvent::NativeDialogCompleted {
                 token,
@@ -2456,81 +2669,140 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 outcome,
             }) => {
                 if let Some(slot) = dialog_slot(source) {
-                    if active_dialogs.get(&slot).is_some_and(|(t, _)| *t == token) {
-                        active_dialogs.remove(&slot);
-                    }
+                    let _ = active_dialogs.complete(slot, token);
                 }
                 let still_open = match source {
-                    Source::Main => !shell_lifecycle.is_shell_closed(),
+                    Source::Main => !pending_main_exit,
                     Source::Reader(gen_id) => {
                         reader.as_ref().is_some_and(|child| child.generation == gen_id)
                     }
                     _ => false,
                 };
-                if !still_open {
-                    return;
+                if still_open {
+                    let origin = match source {
+                        Source::Main => Some(Origin::Main),
+                        Source::Reader(_) => Some(Origin::Reader),
+                        _ => None,
+                    };
+                    let mut deferred = false;
+                    let reply = match apply_dialog_outcome(&spec, &request, outcome) {
+                        Ok(next_request) => dispatch_standard_backend(
+                            &mut backend,
+                            origin,
+                            source,
+                            id,
+                            &channel,
+                            &next_request,
+                            None,
+                            None,
+                            &spoke_pool,
+                            &proxy,
+                            use_persistent_udf,
+                            &mut deferred,
+                        ),
+                        Err(message) => dialog_error_envelope(&message),
+                    };
+                    if !deferred {
+                        finalize_bridge_reply(
+                            source,
+                            id,
+                            &channel,
+                            None,
+                            None,
+                            reply,
+                            None,
+                            false,
+                            &mut backend,
+                            use_persistent_udf,
+                            &webview,
+                            &window,
+                            &mut reader,
+                            &link_notice,
+                            &mut receipt,
+                            &mut receipts,
+                            &mut compose,
+                            &mut compose_windows,
+                            &mut translate,
+                            &mut translate_windows,
+                            &mut context,
+                            target,
+                            &root,
+                            &preload,
+                            &proxy,
+                            &mut generation,
+                            shell_lifecycle,
+                            &mut quit_guard,
+                            &mut saved_locations,
+                            &mut active_dialogs,
+                            &mut pending_main_exit,
+                            &mut fail_next_shell_action,
+                            &mut last_shell_action,
+                            smoke,
+                            &mut result,
+                            control,
+                        );
+                    }
                 }
-                let origin = match source {
-                    Source::Main => Some(Origin::Main),
-                    Source::Reader(_) => Some(Origin::Reader),
-                    _ => None,
-                };
-                let mut deferred = false;
-                let reply = match apply_dialog_outcome(&spec, &request, outcome) {
-                    Ok(next_request) => dispatch_standard_backend(
+                if pending_reader_close && !active_dialogs.is_slot_occupied(DialogSlot::Reader) {
+                    pending_reader_close = false;
+                    close_reader(
+                        &mut reader,
                         &mut backend,
-                        origin,
-                        source,
-                        id,
-                        &channel,
-                        &next_request,
-                        None,
-                        None,
-                        &spoke_pool,
-                        &proxy,
-                        use_persistent_udf,
-                        &mut deferred,
-                    ),
-                    Err(message) => dialog_error_envelope(&message),
-                };
-                if deferred {
-                    return;
+                        &active_dialogs,
+                        !shell_lifecycle.is_shell_closed(),
+                    );
+                    if shell_lifecycle.should_exit(child_window_counts(
+                        &reader,
+                        &link_notice,
+                        &receipt,
+                        &compose_windows,
+                        &translate_windows,
+                    )) {
+                        request_exit_when_dialogs_clear(
+                            &mut active_dialogs,
+                            &mut pending_main_exit,
+                            control,
+                        );
+                    }
                 }
-                finalize_bridge_reply(
-                    source,
-                    id,
-                    &channel,
-                    None,
-                    None,
-                    reply,
-                    None,
-                    false,
-                    &mut backend,
-                    use_persistent_udf,
-                    &webview,
-                    &window,
-                    &mut reader,
-                    &link_notice,
-                    &mut receipt,
-                    &mut receipts,
-                    &mut compose,
-                    &mut compose_windows,
-                    &mut translate,
-                    &mut translate_windows,
-                    &mut context,
-                    target,
-                    &root,
-                    &preload,
-                    &proxy,
-                    &mut generation,
-                    shell_lifecycle,
-                    &mut quit_guard,
-                    &mut saved_locations,
-                    &mut last_shell_action,
-                    smoke,
-                    &mut result,
-                    control,
-                );
+                if pending_main_close && !active_dialogs.any_active() {
+                    try_close_main_window(
+                        &window,
+                        &webview,
+                        &mut backend,
+                        &mut quit_guard,
+                        smoke,
+                        &mut receipt_render,
+                        &mut reader,
+                        &mut link_notice,
+                        &mut receipt,
+                        &mut receipts,
+                        &mut compose_windows,
+                        &mut translate,
+                        &mut translate_windows,
+                        &mut shell_lifecycle,
+                        &mut active_dialogs,
+                        &mut pending_main_close,
+                        &mut pending_main_exit,
+                        &mut pending_reader_close,
+                        &mut pending_reader_open,
+                        control,
+                    );
+                }
+                if !pending_main_close
+                    && !pending_main_exit
+                    && !active_dialogs.is_slot_occupied(DialogSlot::Reader)
+                {
+                    if let Some(si_args) = pending_second_instance.take() {
+                        let _ = proxy.send_event(HostEvent::SecondInstance(si_args));
+                    } else if let Some((req_source, req_id, req_body)) = pending_reader_open.take()
+                    {
+                        let _ = proxy.send_event(HostEvent::Bridge(req_source, req_id, req_body));
+                    }
+                }
+                if pending_main_exit && !active_dialogs.any_active() {
+                    *control = ControlFlow::Exit;
+                }
             }
             Event::UserEvent(HostEvent::Bridge(source, id, body)) => {
                 let origin = match source {
@@ -2547,7 +2819,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outcome: Result<String, String> = serde_json::from_str(&body)
                             .unwrap_or_else(|_| Err("Invalid WebView2 smoke result".into()));
                         if matches!(source, Source::Reader(_)) && outcome.is_ok() {
-                            close_reader(&mut reader, &mut backend, !shell_lifecycle.is_shell_closed());
+                            close_reader(
+                                &mut reader,
+                                &mut backend,
+                                &active_dialogs,
+                                !shell_lifecycle.is_shell_closed(),
+                            );
                             smoke_readers_closed += 1;
                         } else if let Source::Translate(id) = source {
                             if outcome.is_err() {
@@ -2565,6 +2842,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let request: Value = serde_json::from_str(&body).unwrap_or_default();
                 let channel = request["channel"].as_str().unwrap_or_default();
+                if matches!(
+                    source,
+                    Source::Main | Source::ReceiptPdf(_) | Source::Reader(_)
+                ) && request["operation"] == "invoke"
+                    && channel == "reader:open"
+                    && active_dialogs.cancel_slot(
+                        DialogSlot::Reader,
+                        crate::os_dialogs_ffi::cancel_owned_dialog,
+                    )
+                {
+                    pending_reader_open = Some((source, id, body));
+                    return;
+                }
                 let smoke_hook = smoke && id.is_some() && request["operation"] == "invoke"
                     && matches!((source, channel),
                         (Source::Main, "reader:smokeStatus")
@@ -2788,23 +3078,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 } else {
                                     let slot = dialog_slot(source).expect("Main or Reader dialog slot");
-                                    let reader_gen = match source {
-                                        Source::Reader(gen_id) => Some(gen_id),
-                                        _ => None,
-                                    };
-                                    let already_open = match slot {
-                                        DialogSlot::Main => active_dialogs.contains_key(&slot),
-                                        DialogSlot::Reader => active_dialogs
-                                            .get(&slot)
-                                            .is_some_and(|(_, active_gen)| *active_gen == reader_gen),
-                                    };
-                                    if already_open {
+                                    active_dialogs.reclaim_finished(slot);
+                                    if active_dialogs.is_slot_occupied(slot) {
                                         dialog_error_envelope(
                                             "A native dialog is already open for this window.",
                                         )
                                     } else {
                                         let owner_hwnd = match source {
-                                            Source::Main => window.hwnd(),
+                                            Source::Main if !shell_lifecycle.is_shell_closed() => {
+                                                window.hwnd()
+                                            }
                                             Source::Reader(gen_id) => reader
                                                 .as_ref()
                                                 .filter(|r| r.generation == gen_id)
@@ -2816,10 +3099,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         } else {
                                             dialog_seq = dialog_seq.wrapping_add(1);
                                             let token = dialog_seq;
-                                            active_dialogs.insert(slot, (token, reader_gen));
-                                            if spawn_native_dialog_thread(
+                                            let cancel_requested = Arc::new(AtomicBool::new(false));
+                                            let finished = Arc::new(AtomicBool::new(false));
+                                            match spawn_native_dialog_thread(
                                                 proxy.clone(),
                                                 owner_hwnd,
+                                                Arc::clone(&cancel_requested),
+                                                Arc::clone(&finished),
                                                 PendingNativeDialog {
                                                     token,
                                                     source,
@@ -2828,16 +3114,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                     request: request.clone(),
                                                     spec,
                                                 },
-                                            )
-                                            .is_ok()
-                                            {
-                                                deferred = true;
-                                                Value::Null
-                                            } else {
-                                                active_dialogs.remove(&slot);
-                                                dialog_error_envelope(
+                                            ) {
+                                                Ok(handle) => {
+                                                    active_dialogs.insert(
+                                                        slot,
+                                                        ActiveDialogEntry {
+                                                            token,
+                                                            owner_hwnd,
+                                                            cancel_requested,
+                                                            finished,
+                                                            handle: Some(handle),
+                                                        },
+                                                    );
+                                                    deferred = true;
+                                                    Value::Null
+                                                }
+                                                Err(_) => dialog_error_envelope(
                                                     "Failed to start native dialog.",
-                                                )
+                                                ),
                                             }
                                         }
                                     }
@@ -2983,7 +3277,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 json!({ "value": live.smoke_clipboard_text() })
                             }
                             ("openMessageLink", Backend::Live(_)) => {
-                                close_reader(&mut reader, &mut backend, !shell_lifecycle.is_shell_closed());
+                                if !close_reader(
+                                    &mut reader,
+                                    &mut backend,
+                                    &active_dialogs,
+                                    !shell_lifecycle.is_shell_closed(),
+                                ) {
+                                    json!({ "value": { "ok": false, "message": "Close the open Reader dialog first." } })
+                                } else {
                                 let link = payload["link"].as_str();
                                 let open_res = match &mut backend {
                                     Backend::Live(live) => live.open_local_message_link(link),
@@ -3020,6 +3321,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         };
                                         json!({ "value": { "ok": false, "message": notice, "lastNotice": last_notice } })
                                     }
+                                }
                                 }
                             }
                             ("instanceState", Backend::Live(_)) => json!({
@@ -3073,6 +3375,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             ("lastShellAction", Backend::Live(_)) => {
                                 json!({ "value": last_shell_action.take().unwrap_or(Value::Null) })
+                            }
+                            ("failNextShellAction", Backend::Live(_)) => {
+                                fail_next_shell_action = true;
+                                json!({ "value": true })
                             }
                             _ => unsupported(),
                         }
@@ -3158,6 +3464,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     shell_lifecycle,
                     &mut quit_guard,
                     &mut saved_locations,
+                    &mut active_dialogs,
+                    &mut pending_main_exit,
+                    &mut fail_next_shell_action,
                     &mut last_shell_action,
                     smoke,
                     &mut result,
@@ -3167,6 +3476,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     });
+    active_dialogs.cleanup_on_exit(
+        crate::os_dialogs_ffi::cancel_owned_dialog,
+        crate::os_dialogs_ffi::pump_sent_messages,
+        Duration::from_secs(2),
+    );
     spoke_pool.shutdown();
     drop(receipt_render);
     drop(link_notice);

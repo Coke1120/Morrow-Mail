@@ -530,6 +530,58 @@ await wait(async () => {
 assert((await morrow.invoke("live:smokeWindowAction", { action: "secondaryClosedCount" })) >= 2,
   "Expected both Translate and Reader to close via host:closeSecondaryWindow");
 
+// Verify macOS attachment reveal/external-open fail-closed shell guards and attachedSheet close guard
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", scratchFilename: "saved-notes.txt" });
+const dlOk = await morrow.invoke("mail:downloadAttachment", {
+  accountId: "syn-live", emailId: "msg-2", attachmentId: "att-txt", filename: "notes.txt", renameStem: "saved-notes",
+});
+assert(dlOk?.success === true && typeof dlOk.data?.savedLocation?.token === "string" && dlOk.data?.path?.endsWith("saved-notes.txt"),
+  `macOS mail:downloadAttachment failed: ${JSON.stringify(dlOk)}`);
+const revOk = await morrow.invoke("mail:revealSavedAttachment", { token: dlOk.data.savedLocation.token });
+assert(revOk?.success === true && revOk.data?.revealed === true, `macOS mail:revealSavedAttachment failed: ${JSON.stringify(revOk)}`);
+const revAct = await morrow.invoke("live:smokeWindowAction", { action: "lastShellAction" });
+assert(revAct?.channel === "mail:revealSavedAttachment" && revAct.kind === "selectInFolder" && revAct.path?.endsWith("saved-notes.txt"),
+  `Unexpected macOS reveal action: ${JSON.stringify(revAct)}`);
+
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", scratchFilename: "saved-notes-2.txt" });
+const dlFail = await morrow.invoke("mail:downloadAttachment", {
+  accountId: "syn-live", emailId: "msg-2", attachmentId: "att-txt", filename: "notes.txt", renameStem: "saved-notes-2",
+});
+assert(dlFail?.success === true && typeof dlFail.data?.savedLocation?.token === "string", "Second download failed");
+await morrow.invoke("live:smokeWindowAction", { action: "failNextShellAction" });
+const revFail = await morrow.invoke("mail:revealSavedAttachment", { token: dlFail.data.savedLocation.token });
+assert(revFail?.success === false && revFail.error?.code === "invalid",
+  `macOS revealSavedAttachment did not fail closed when reveal failed: ${JSON.stringify(revFail)}`);
+
+const openTxt = await morrow.invoke("mail:openAttachmentExternally", {
+  accountId: "syn-live", emailId: "msg-2", attachmentId: "att-txt", filename: "notes.txt",
+});
+assert(openTxt?.success === true && openTxt.data?.path?.endsWith(".txt"), `macOS openAttachmentExternally .txt failed: ${JSON.stringify(openTxt)}`);
+const openTxtAct = await morrow.invoke("live:smokeWindowAction", { action: "lastShellAction" });
+assert(openTxtAct?.channel === "mail:openAttachmentExternally" && openTxtAct.kind === "launchFile" && openTxtAct.downgradedToSelect === false,
+  `Expected launchFile for .txt: ${JSON.stringify(openTxtAct)}`);
+
+const openSh = await morrow.invoke("mail:openAttachmentExternally", {
+  accountId: "syn-live", emailId: "msg-2", attachmentId: "att-sh", filename: "script.sh",
+});
+assert(openSh?.success === true && openSh.data?.path?.endsWith("script.sh"), `macOS openAttachmentExternally .sh failed: ${JSON.stringify(openSh)}`);
+const openShAct = await morrow.invoke("live:smokeWindowAction", { action: "lastShellAction" });
+assert(openShAct?.channel === "mail:openAttachmentExternally" && openShAct.kind === "selectInFolder" && openShAct.downgradedToSelect === true,
+  `Expected selectInFolder downgrade for .sh: ${JSON.stringify(openShAct)}`);
+
+await morrow.invoke("live:smokeWindowAction", { action: "failNextShellAction" });
+const openFail = await morrow.invoke("mail:openAttachmentExternally", {
+  accountId: "syn-live", emailId: "msg-2", attachmentId: "att-txt", filename: "notes.txt",
+});
+assert(openFail?.success === false && openFail.error?.code === "invalid",
+  `macOS openAttachmentExternally did not fail closed when NSWorkspace failed: ${JSON.stringify(openFail)}`);
+
+const shellGuards = await morrow.invoke("live:smokeWindowAction", { action: "verifyAttachmentShellGuards" });
+assert(shellGuards?.ok === true, `macOS shell attachment guard check failed: ${JSON.stringify(shellGuards)}`);
+
+const sheetGuard = await morrow.invoke("live:smokeWindowAction", { action: "testSheetCloseGuard" });
+assert(sheetGuard?.ok === true, `macOS reader/pdf attachedSheet close guard failed: ${JSON.stringify(sheetGuard)}`);
+
 // 6c. In-process secrets-store sandbox & updater-policy + quiescence gate
 const secretsSvc = await morrow.invoke("live:smokeWindowAction", { action: "secretsService" });
 assert(secretsSvc === "memory", `Expected sandbox MemoryStore service, got ${secretsSvc}`);
