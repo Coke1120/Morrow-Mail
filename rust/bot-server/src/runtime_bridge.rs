@@ -1844,14 +1844,17 @@ impl Backend for LiveBackend {
         let op_name = call.operation.clone();
 
         let blocking_res = tokio::task::spawn_blocking(move || {
-            execute_blocking(
+            let _budget_guard = budget_guard;
+            let res = execute_blocking(
                 &profile_dir,
                 &*ops,
                 &receipts,
                 &claim_state_inner,
                 &grant_clone,
                 call,
-            )
+            );
+            drop(_budget_guard);
+            res
         })
         .await;
 
@@ -1869,7 +1872,6 @@ impl Backend for LiveBackend {
             }),
         };
 
-        drop(budget_guard);
         let dur = started.elapsed().as_millis() as u64;
 
         match result {
@@ -3383,6 +3385,8 @@ mod tests {
         send_release: Mutex<Option<mpsc::Receiver<()>>>,
         pre_arm_started: Mutex<Option<oneshot::Sender<()>>>,
         pre_arm_release: Mutex<Option<mpsc::Receiver<()>>>,
+        search_started: Mutex<Option<oneshot::Sender<()>>>,
+        search_release: Mutex<Option<mpsc::Receiver<()>>>,
     }
 
     impl Default for MockMailOps {
@@ -3397,6 +3401,8 @@ mod tests {
                 send_release: Mutex::new(None),
                 pre_arm_started: Mutex::new(None),
                 pre_arm_release: Mutex::new(None),
+                search_started: Mutex::new(None),
+                search_release: Mutex::new(None),
             }
         }
     }
@@ -3469,6 +3475,12 @@ mod tests {
             _query: &str,
             limit: usize,
         ) -> Result<CachedMessageList, BotOpError> {
+            if let Some(tx) = self.search_started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.search_release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
             self.list_cached_messages(account_id, "inbox", limit)
         }
 
@@ -4595,5 +4607,75 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
         assert_eq!(cleaned["proposals"].as_array().unwrap().len(), 1);
         assert_eq!(cleaned["proposals"][0]["id"], "dprop-still-valid");
+    }
+
+    #[tokio::test]
+    async fn search_budget_guard_held_while_blocking_survives_timeout_cancel() {
+        let dir = TempDir::new("search-budget-timeout");
+        let ops_impl = Arc::new(MockMailOps::default());
+        let (started_tx, mut started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *ops_impl.search_started.lock().unwrap() = Some(started_tx);
+        *ops_impl.search_release.lock().unwrap() = Some(release_rx);
+
+        let ops: Arc<dyn HostMailOps> = ops_impl.clone();
+        let backend = LiveBackend::new(dir.0.clone(), ops);
+        let make_search_grant = |client_id: &str| Grant {
+            client_id: client_id.to_owned(),
+            installation_id: "install-1".to_owned(),
+            verifier: [0u8; 32],
+            revision: 1,
+            expires_at: None,
+            account_ids: vec!["acct-1".to_owned()],
+            capabilities: vec!["mail.headers.read".to_owned()],
+        };
+        let search_call = |req_id: &str| Call {
+            request_id: Some(req_id.to_owned()),
+            operation: "mail.search_cached".to_owned(),
+            params: json!({
+                "accountId": "acct-1",
+                "query": "invoice",
+                "limit": 10,
+            }),
+        };
+
+        let mut fut1 = Box::pin(backend.execute(
+            make_search_grant("client-search-1"),
+            search_call("33333333-3333-4333-8333-333333333333"),
+        ));
+        tokio::select! {
+            biased;
+            res = &mut fut1 => panic!("expected search_cached to block until released, ok={}", res.is_ok()),
+            _ = &mut started_rx => {}
+        }
+        // Dropping the future simulates an HTTP timeout/client disconnect while spawn_blocking is still running.
+        drop(fut1);
+
+        let second = backend
+            .execute(
+                make_search_grant("client-search-2"),
+                search_call("44444444-4444-4444-8444-444444444444"),
+            )
+            .await;
+        let Err(err) = second else {
+            panic!("expected second concurrent search_cached to be RATE_LIMITED while first blocking worker runs");
+        };
+        assert_eq!(err.code, "RATE_LIMITED");
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&ops_impl) > 2 {
+            assert!(Instant::now() < deadline, "blocking search task did not finish");
+            std::thread::yield_now();
+        }
+
+        // Once the blocking search completes, subsequent search succeeds.
+        let third = backend
+            .execute(
+                make_search_grant("client-search-2"),
+                search_call("55555555-5555-4555-8555-555555555555"),
+            )
+            .await;
+        assert!(third.is_ok(), "search after blocking release failed: {:?}", third.err().map(|e| e.code));
     }
 }

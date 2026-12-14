@@ -917,6 +917,16 @@ impl LiveProfile {
         self.core.reply_for_key(key, body)
     }
 
+    pub fn reply_for_key_with_shell_save_auth(
+        &self,
+        key: WindowKey,
+        body: &Value,
+        shell_save_authorized: bool,
+    ) -> Value {
+        self.core
+            .reply_for_key_with_shell_save_auth(key, body, shell_save_authorized)
+    }
+
     pub fn close_window(&self, key: WindowKey) -> bool {
         self.core.close_window(key)
     }

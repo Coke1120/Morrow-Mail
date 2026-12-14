@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::credential_commit::{AccountIdentity, LoginType};
+use morrow_ipc_dispatcher::recipients::validate_bare_email;
 use morrow_mail_client::redacted_diag::RedactedError;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -2766,20 +2767,25 @@ pub fn validate_outgoing_from(
     requested_from: Option<&str>,
     requested_name: Option<&str>,
 ) -> Result<(String, String), Value> {
-    let default_addr = account.email.trim().to_ascii_lowercase();
-    let mut allowed: HashSet<String> = HashSet::new();
-    if !default_addr.is_empty() {
-        allowed.insert(default_addr.clone());
+    if account.email.chars().any(char::is_control) {
+        return Err(fail("invalid_from", "Invalid sender email address."));
     }
+    let Some(default_addr) = validate_bare_email(account.email.trim()) else {
+        return Err(fail("invalid_from", "Invalid sender email address."));
+    };
+    let mut allowed: HashSet<String> = HashSet::new();
+    allowed.insert(default_addr.clone());
     if let Some(raw_json) = account.send_as_json.as_deref() {
         if let Ok(parsed) = serde_json::from_str::<Value>(raw_json) {
             if let Some(arr) = parsed["identities"].as_array() {
                 for item in arr {
                     if item["verified"].as_bool() != Some(false) {
                         if let Some(addr) = item["email"].as_str() {
-                            let bare = bare_address(addr);
-                            if !bare.is_empty() {
-                                allowed.insert(bare);
+                            if !addr.chars().any(char::is_control) {
+                                let bare = bare_address(addr);
+                                if let Some(valid) = validate_bare_email(&bare) {
+                                    allowed.insert(valid);
+                                }
                             }
                         }
                     }
@@ -2789,17 +2795,20 @@ pub fn validate_outgoing_from(
     }
     let chosen_addr = match requested_from.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
-            if raw.contains(['\r', '\n']) {
+            if raw.chars().any(char::is_control) {
                 return Err(fail("invalid_from", "Invalid sender email address."));
             }
             let bare = bare_address(raw);
-            if bare.is_empty() || !allowed.contains(&bare) {
+            let Some(valid) = validate_bare_email(&bare) else {
+                return Err(fail("invalid_from", "Invalid sender email address."));
+            };
+            if !allowed.contains(&valid) {
                 return Err(fail(
                     "invalid_from",
                     "The selected From address is not verified for this mailbox.",
                 ));
             }
-            bare
+            valid
         }
         None => default_addr,
     };
@@ -4354,5 +4363,57 @@ mod tests {
         assert_eq!(retried_after_pre.state, OutboxState::IntentLogged);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_outgoing_from_rejects_malformed_account_email_and_control_chars() {
+        let base = AccountRecord {
+            id: "acct-from-test".into(),
+            email: "sender@example.test".into(),
+            username: "sender@example.test".into(),
+            profile: "custom".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: 993,
+            imap_tls: true,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: true,
+            delimiter: "/".into(),
+            auth_error: None,
+            created_at: 1000,
+            display_name: Some("Sender".into()),
+            label: None,
+            auth_kind: "password".into(),
+            mail_transport: "imap".into(),
+            gmail_generation: None,
+            send_as_json: None,
+        };
+        assert_eq!(
+            validate_outgoing_from(&base, None, None).unwrap(),
+            ("sender@example.test".to_owned(), "Sender".to_owned())
+        );
+
+        for bad_email in [
+            "sender@example.test\r\nRCPT TO:<evil@attacker.test>",
+            "sender@example.test\n",
+            "sender@example.test\0",
+            "<sender@example.test>",
+            "Sender <sender@example.test>",
+            "sender@example.test>",
+            "not-an-email",
+            "",
+        ] {
+            let mut acct = base.clone();
+            acct.email = bad_email.to_owned();
+            let err = validate_outgoing_from(&acct, None, None).unwrap_err();
+            assert_eq!(
+                err["value"]["error"]["code"], "invalid_from",
+                "must reject account.email={bad_email:?}"
+            );
+        }
+
+        let nul_req = validate_outgoing_from(&base, Some("sender@example.test\0"), None)
+            .unwrap_err();
+        assert_eq!(nul_req["value"]["error"]["code"], "invalid_from");
     }
 }

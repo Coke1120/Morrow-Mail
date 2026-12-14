@@ -40,42 +40,94 @@ fn last_angled(text: &str) -> Option<&str> {
     last
 }
 
-fn address_rows(value: &Value) -> impl Iterator<Item = (String, String)> + '_ {
-    rows(value).iter().filter_map(|item| {
+fn split_address_list(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut angle_depth = 0usize;
+    let mut chars = text.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '"' && angle_depth == 0 {
+            let mut snapshot = chars.clone();
+            let mut closed = false;
+            while let Some((_, qch)) = snapshot.next() {
+                if qch == '\\' {
+                    snapshot.next();
+                    continue;
+                }
+                if qch == '"' {
+                    closed = true;
+                    break;
+                }
+            }
+            if closed {
+                chars = snapshot;
+                continue;
+            }
+        }
+        match ch {
+            '<' => angle_depth += 1,
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            ',' if angle_depth == 0 && text[start..i].contains('@') => {
+                let piece = trim(&text[start..i]);
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = i + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = trim(&text[start..]);
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn address_rows(value: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for item in rows(value) {
         let structured = string(&item["address"]);
-        let (address, text) = if structured.is_empty() {
-            let text = trim(string(item));
-            (last_angled(text).unwrap_or(text), text.to_owned())
+        if structured.is_empty() {
+            for part in split_address_list(trim(string(item))) {
+                let address = last_angled(part).unwrap_or(part);
+                let key = trim(address).to_lowercase();
+                if key.contains('@') {
+                    out.push((key, part.to_owned()));
+                }
+            }
         } else {
             let text = if truthy(&item["name"]) {
                 format!("{} <{structured}>", item["name"])
             } else {
                 structured.to_owned()
             };
-            (structured, text)
-        };
-        // Renderer reply recipients use the original label and a looser key
-        // than the sender authorization policy.
-        let key = trim(address).to_lowercase();
-        key.contains('@').then_some((key, text))
-    })
+            // Renderer reply recipients use the original label and a looser key
+            // than the sender authorization policy.
+            let key = trim(structured).to_lowercase();
+            if key.contains('@') {
+                out.push((key, text));
+            }
+        }
+    }
+    out
 }
 
 fn parties(message: &Value, reply_to: &Value, own: &Value, all: bool) -> (String, String) {
-    let mine: HashSet<_> = address_rows(own).map(|(key, _)| key).collect();
+    let mine: HashSet<_> = address_rows(own).into_iter().map(|(key, _)| key).collect();
     let mut seen = HashSet::new();
     let mut take = |rows: Vec<(String, String)>| {
         rows.into_iter()
             .filter_map(|(key, text)| (!mine.contains(&key) && seen.insert(key)).then_some(text))
             .collect::<Vec<_>>()
     };
-    let mut authors: Vec<_> = address_rows(reply_to).collect();
+    let mut authors = address_rows(reply_to);
     if authors.is_empty() {
-        authors.extend(address_rows(&message["from"]).take(1));
+        authors.extend(address_rows(&message["from"]).into_iter().take(1));
     }
     let authors = take(authors);
-    let mut to = take(address_rows(&message["to"]).collect());
-    let mut cc = take(address_rows(&message["cc"]).collect());
+    let mut to = take(address_rows(&message["to"]));
+    let mut cc = take(address_rows(&message["cc"]));
     if !authors.is_empty() {
         to.append(&mut cc);
         return (
@@ -361,6 +413,43 @@ mod tests {
                 "<root@example.test>".to_string(),
                 "<child@example.test>".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn reply_all_splits_mixed_multi_address_strings_filters_self_and_dedups() {
+        let own = json!(["me@example.test"]);
+
+        // Order 1: peer first, self second.
+        let msg_peer_first = json!({
+            "id": "m1",
+            "from": "Sender <sender@example.test>",
+            "replyTo": [],
+            "to": ["\"Doe, Jane\" <jane@example.test>, Me <me@example.test>, bob@example.test"],
+            "cc": ["ME@EXAMPLE.TEST, Carol <carol@example.test>, \"Doe, Jane\" <JANE@example.test>"],
+            "subject": "Status"
+        });
+        let all_1 = seed(&msg_peer_first, "all", &own);
+        assert_eq!(all_1["to"], "Sender <sender@example.test>");
+        assert_eq!(
+            all_1["cc"],
+            "\"Doe, Jane\" <jane@example.test>, bob@example.test, Carol <carol@example.test>"
+        );
+
+        // Order 2: self first, peer second (including unquoted display-name commas).
+        let msg_self_first = json!({
+            "id": "m2",
+            "from": "Sender <sender@example.test>",
+            "replyTo": [],
+            "to": ["Me <me@example.test>, \"Doe, Jane\" <jane@example.test>, Peer, One <peer@example.test>"],
+            "cc": ["Carol <carol@example.test>, me@example.test, Bob <bob@example.test>"],
+            "subject": "Status"
+        });
+        let all_2 = seed(&msg_self_first, "all", &own);
+        assert_eq!(all_2["to"], "Sender <sender@example.test>");
+        assert_eq!(
+            all_2["cc"],
+            "\"Doe, Jane\" <jane@example.test>, Peer, One <peer@example.test>, Carol <carol@example.test>, Bob <bob@example.test>"
         );
     }
 }

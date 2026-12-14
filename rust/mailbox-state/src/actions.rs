@@ -541,6 +541,15 @@ fn folder_provider_id(conn: &Connection, account_id: &str, path: &str) -> String
 }
 
 fn sync_gmail_labels_on_move(conn: &Connection, msg: &MessageRow, src_path: &str, dest_path: &str) {
+    let _ = try_sync_gmail_labels_on_move(conn, msg, src_path, dest_path);
+}
+
+fn try_sync_gmail_labels_on_move(
+    conn: &Connection,
+    msg: &MessageRow,
+    src_path: &str,
+    dest_path: &str,
+) -> rusqlite::Result<()> {
     if msg.gmail_id.is_empty()
         || !table_exists(conn, "gmail_messages")
         || account_exists(conn, &msg.account_id)
@@ -549,7 +558,7 @@ fn sync_gmail_labels_on_move(conn: &Connection, msg: &MessageRow, src_path: &str
             .as_deref()
             != Some("gmail_api")
     {
-        return;
+        return Ok(());
     }
     let Ok(Some(raw_json)) = conn
         .query_row(
@@ -559,10 +568,10 @@ fn sync_gmail_labels_on_move(conn: &Connection, msg: &MessageRow, src_path: &str
         )
         .optional()
     else {
-        return;
+        return Ok(());
     };
     let Ok(mut labels) = serde_json::from_str::<Vec<String>>(&raw_json) else {
-        return;
+        return Ok(());
     };
 
     let src_label = folder_provider_id(conn, &msg.account_id, src_path);
@@ -588,18 +597,27 @@ fn sync_gmail_labels_on_move(conn: &Connection, msg: &MessageRow, src_path: &str
     }
 
     if let Ok(next_json) = serde_json::to_string(&labels) {
-        let _ = conn.execute(
+        conn.execute(
             "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
             params![next_json, msg.account_id, msg.gmail_id],
-        );
+        )?;
     }
+    Ok(())
 }
 
 fn recompute_folder_counts(conn: &Connection, account_id: &str, folder_paths: &[&str]) {
+    let _ = try_recompute_folder_counts(conn, account_id, folder_paths);
+}
+
+fn try_recompute_folder_counts(
+    conn: &Connection,
+    account_id: &str,
+    folder_paths: &[&str],
+) -> rusqlite::Result<()> {
     let has_unread = column_exists(conn, "folders", "unread");
     let has_total = column_exists(conn, "folders", "total");
     if !has_unread && !has_total {
-        return;
+        return Ok(());
     }
     let not_pending = if column_exists(conn, "messages", "draft_pending") {
         "COALESCE(draft_pending, 0) = 0"
@@ -619,50 +637,51 @@ fn recompute_folder_counts(conn: &Connection, account_id: &str, folder_paths: &[
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         }) {
             if has_unread && has_total {
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE folders SET total = ?1, unread = ?2 WHERE account_id = ?3 AND path = ?4",
                     params![total, unread, account_id, fp],
-                );
+                )?;
             } else if has_unread {
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE folders SET unread = ?1 WHERE account_id = ?2 AND path = ?3",
                     params![unread, account_id, fp],
-                );
+                )?;
             } else {
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE folders SET total = ?1 WHERE account_id = ?2 AND path = ?3",
                     params![total, account_id, fp],
-                );
+                )?;
             }
         }
     }
+    Ok(())
 }
 
-fn project_intent(conn: &Connection, message_id: &str, intent: &Value) {
+fn try_project_intent(conn: &Connection, message_id: &str, intent: &Value) -> rusqlite::Result<()> {
     let kind = intent.get("kind").and_then(Value::as_str).unwrap_or("");
     let prev = load_message(conn, message_id).ok().flatten();
     match kind {
         "star" => {
             let val = intent.get("starred").and_then(Value::as_i64).unwrap_or(0);
-            let _ = conn.execute(
+            conn.execute(
                 "UPDATE messages SET starred = ?1 WHERE id = ?2",
                 params![val, message_id],
-            );
+            )?;
         }
         "read" => {
             let val = intent.get("unread").and_then(Value::as_i64).unwrap_or(0);
-            let _ = conn.execute(
+            conn.execute(
                 "UPDATE messages SET unread = ?1 WHERE id = ?2",
                 params![val, message_id],
-            );
+            )?;
             if let Some(ref p) = prev {
-                recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str()]);
+                try_recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str()])?;
             }
         }
         "remove" if intent.get("permanent").and_then(Value::as_bool) == Some(true) => {
-            let _ = conn.execute("DELETE FROM messages WHERE id = ?1", [message_id]);
+            conn.execute("DELETE FROM messages WHERE id = ?1", [message_id])?;
             if let Some(ref p) = prev {
-                recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str()]);
+                try_recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str()])?;
             }
         }
         "remove" => {
@@ -672,13 +691,13 @@ fn project_intent(conn: &Connection, message_id: &str, intent: &Value) {
             } else {
                 0
             };
-            let _ = conn.execute(
+            conn.execute(
                 "UPDATE messages SET folder_path = ?1, is_draft = ?2 WHERE id = ?3",
                 params![dest_path, is_draft, message_id],
-            );
+            )?;
             if let Some(ref p) = prev {
-                sync_gmail_labels_on_move(conn, p, &p.folder_path, dest_path);
-                recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str(), dest_path]);
+                try_sync_gmail_labels_on_move(conn, p, &p.folder_path, dest_path)?;
+                try_recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str(), dest_path])?;
             }
         }
         "undo" => {
@@ -693,18 +712,19 @@ fn project_intent(conn: &Connection, message_id: &str, intent: &Value) {
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
                 let is_draft = restore.get("isDraft").and_then(Value::as_i64).unwrap_or(0);
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
                     params![fp, uid, uv, is_draft, message_id],
-                );
+                )?;
                 if let Some(ref p) = prev {
-                    sync_gmail_labels_on_move(conn, p, &p.folder_path, fp);
-                    recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str(), fp]);
+                    try_sync_gmail_labels_on_move(conn, p, &p.folder_path, fp)?;
+                    try_recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str(), fp])?;
                 }
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn list_table_columns(conn: &Connection, table: &str) -> Vec<String> {
@@ -770,13 +790,13 @@ fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn restore_message_row(conn: &Connection, row_val: &Value) {
+fn try_restore_message_row(conn: &Connection, row_val: &Value) -> rusqlite::Result<()> {
     let Some(obj) = row_val.as_object() else {
-        return;
+        return Ok(());
     };
     let valid_cols: HashSet<String> = list_table_columns(conn, "messages").into_iter().collect();
     if valid_cols.is_empty() {
-        return;
+        return Ok(());
     }
     let mut cols = Vec::with_capacity(obj.len());
     let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(obj.len());
@@ -814,7 +834,7 @@ fn restore_message_row(conn: &Connection, row_val: &Value) {
         vals.push(sql_val);
     }
     if cols.is_empty() {
-        return;
+        return Ok(());
     }
     let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
     let sql = format!(
@@ -822,17 +842,22 @@ fn restore_message_row(conn: &Connection, row_val: &Value) {
         cols.join(", "),
         placeholders.join(", ")
     );
-    let _ = conn.execute(&sql, rusqlite::params_from_iter(vals));
+    conn.execute(&sql, rusqlite::params_from_iter(vals))?;
+    Ok(())
 }
 
 fn write_prior(conn: &Connection, action: &ActionRow) {
+    let _ = try_write_prior(conn, action);
+}
+
+fn try_write_prior(conn: &Connection, action: &ActionRow) -> rusqlite::Result<()> {
     let kind = action
         .intent
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or("");
     if kind == "undo" {
-        return;
+        return Ok(());
     }
     let prev = load_message(conn, &action.message_id).ok().flatten();
     if kind == "read" {
@@ -841,14 +866,14 @@ fn write_prior(conn: &Connection, action: &ActionRow) {
             .get("unread")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let _ = conn.execute(
+        conn.execute(
             "UPDATE messages SET unread = ?1 WHERE id = ?2",
             params![unread, action.message_id],
-        );
+        )?;
         if let Some(ref p) = prev {
-            recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str()]);
+            try_recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str()])?;
         }
-        return;
+        return Ok(());
     }
     if kind == "star" {
         let starred = action
@@ -856,15 +881,15 @@ fn write_prior(conn: &Connection, action: &ActionRow) {
             .get("starred")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let _ = conn.execute(
+        conn.execute(
             "UPDATE messages SET starred = ?1 WHERE id = ?2",
             params![starred, action.message_id],
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if action.intent.get("permanent").and_then(Value::as_bool) == Some(true) {
         if let Some(ref prior_row) = action.prior_row {
-            restore_message_row(conn, prior_row);
+            try_restore_message_row(conn, prior_row)?;
             let fp = action
                 .prior
                 .get("folderPath")
@@ -872,10 +897,10 @@ fn write_prior(conn: &Connection, action: &ActionRow) {
                 .or_else(|| prior_row.get("folder_path").and_then(Value::as_str))
                 .unwrap_or("");
             if !fp.is_empty() {
-                recompute_folder_counts(conn, &action.account_id, &[fp]);
+                try_recompute_folder_counts(conn, &action.account_id, &[fp])?;
             }
         }
-        return;
+        return Ok(());
     }
     let fp = action
         .prior
@@ -893,14 +918,15 @@ fn write_prior(conn: &Connection, action: &ActionRow) {
         .get("isDraft")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let _ = conn.execute(
+    conn.execute(
         "UPDATE messages SET folder_path = ?1, uid = ?2, uid_validity = ?3, is_draft = ?4 WHERE id = ?5",
         params![fp, uid, uv, is_draft, action.message_id],
-    );
+    )?;
     if let Some(ref p) = prev {
-        sync_gmail_labels_on_move(conn, p, &p.folder_path, fp);
-        recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str(), fp]);
+        try_sync_gmail_labels_on_move(conn, p, &p.folder_path, fp)?;
+        try_recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str(), fp])?;
     }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1158,15 +1184,15 @@ fn can_restore_read(conn: &Connection, msg: &MessageRow, generation: i64) -> boo
         && changes_unread_to_read(&latest_read.prior, &latest_read.intent)
 }
 
-fn remember_move_op(
+fn try_remember_move_op(
     conn: &Connection,
     msg: &MessageRow,
     source: &Value,
     prior: &Value,
     dest_path: &str,
     dest_uv: i64,
-) -> Option<String> {
-    remember_move_op_with_dest(conn, msg, source, prior, dest_path, 0, dest_uv)
+) -> rusqlite::Result<String> {
+    try_remember_move_op_with_dest(conn, msg, source, prior, dest_path, 0, dest_uv)
 }
 
 fn remember_move_op_with_dest(
@@ -1178,6 +1204,18 @@ fn remember_move_op_with_dest(
     dest_uid: i64,
     dest_uv: i64,
 ) -> Option<String> {
+    try_remember_move_op_with_dest(conn, msg, source, prior, dest_path, dest_uid, dest_uv).ok()
+}
+
+fn try_remember_move_op_with_dest(
+    conn: &Connection,
+    msg: &MessageRow,
+    source: &Value,
+    prior: &Value,
+    dest_path: &str,
+    dest_uid: i64,
+    dest_uv: i64,
+) -> rusqlite::Result<String> {
     let op_id = next_id("op");
     let payload = json!({
         "moves": [{
@@ -1197,9 +1235,8 @@ fn remember_move_op_with_dest(
     conn.execute(
         "INSERT OR REPLACE INTO ops (id, payload_json) VALUES (?1, ?2)",
         params![op_id, payload.to_string()],
-    )
-    .ok()
-    .map(|_| op_id)
+    )?;
+    Ok(op_id)
 }
 
 fn accept_all(
@@ -1207,268 +1244,316 @@ fn accept_all(
     ro_conn: &Connection,
     commands: Vec<Command>,
     emit: &mut dyn FnMut(&str, Value),
-) -> Value {
+) -> Result<Value, StateError> {
     let batch_id = next_id("batch");
     let mut pending = Vec::new();
     let mut outcomes = Vec::new();
     let mut stopped = false;
     let mut gmail_seen = HashSet::new();
     let mut rw_conn: Option<Connection> = None;
+    let mut started_tx = false;
 
-    for cmd in commands {
-        let conn = rw_conn.as_ref().unwrap_or(ro_conn);
-        if let Ok(Some(row)) = load_message(conn, &cmd.message_id) {
-            let kind = cmd.intent.get("kind").and_then(Value::as_str).unwrap_or("");
-            if cmd.error.is_none()
-                && matches!(kind, "remove" | "undo")
-                && account_exists(conn, &row.account_id)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some("gmail_api")
-            {
-                let ident = if !row.gmail_id.is_empty() {
-                    format!("id:{}", row.gmail_id)
-                } else if row.uid > 0 && !row.rfc_message_id.is_empty() {
-                    format!("rfc:{}", row.rfc_message_id)
-                } else {
-                    String::new()
-                };
-                if !ident.is_empty()
-                    && !gmail_seen.insert((row.account_id.clone(), kind.to_string(), ident))
+    let run_commands = || -> Result<(), StateError> {
+        for cmd in commands {
+            let conn = rw_conn.as_ref().unwrap_or(ro_conn);
+            if let Ok(Some(row)) = load_message(conn, &cmd.message_id) {
+                let kind = cmd.intent.get("kind").and_then(Value::as_str).unwrap_or("");
+                if cmd.error.is_none()
+                    && matches!(kind, "remove" | "undo")
+                    && account_exists(conn, &row.account_id)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == Some("gmail_api")
                 {
-                    continue;
-                }
-            }
-        }
-
-        if let Some((err_msg, _)) = cmd.error {
-            outcomes.push(json!({
-                "id": if cmd.message_id.is_empty() { cmd.op_id.unwrap_or_default() } else { cmd.message_id },
-                "status": "failed",
-                "error": err_msg,
-                "kind": cmd.intent.get("kind").and_then(Value::as_str).unwrap_or(""),
-            }));
-            continue;
-        }
-        if stopped {
-            outcomes.push(json!({
-                "id": cmd.message_id,
-                "status": "not_attempted",
-                "kind": cmd.intent.get("kind").and_then(Value::as_str).unwrap_or(""),
-            }));
-            continue;
-        }
-        let kind = cmd.intent.get("kind").and_then(Value::as_str).unwrap_or("");
-        let row = load_message(conn, &cmd.message_id).ok().flatten();
-        if row.is_none() && kind != "undo" {
-            stopped = true;
-            outcomes.push(json!({
-                "id": cmd.message_id,
-                "status": "failed",
-                "error": "Message or account is no longer available.",
-                "kind": kind,
-            }));
-            continue;
-        }
-        if let Err(err_msg) = assert_identity_ready(conn, &cmd.message_id) {
-            let proj = display_of(row.as_ref());
-            outcomes.push(json!({
-                "id": cmd.message_id,
-                "status": "failed",
-                "kind": kind,
-                "error": err_msg,
-                "projection": proj,
-                "generation": max_action_generation(conn, &cmd.message_id),
-            }));
-            continue;
-        }
-
-        let current = row.unwrap();
-        let transport = account_exists(conn, &current.account_id).ok().flatten();
-        let gmail_archive = transport.as_deref() == Some("gmail_api")
-            && kind == "remove"
-            && matches!(
-                cmd.intent.get("well").and_then(Value::as_str),
-                Some("archive")
-            );
-        let actions = load_actions_for_message(conn, &cmd.message_id);
-        let open = actions
-            .into_iter()
-            .find(|a| matches!(a.phase.as_str(), "accepted" | "publishing"));
-
-        if rw_conn.is_none() {
-            match open_rw_mail_db(profile_dir) {
-                Ok(opened) => rw_conn = Some(opened),
-                Err(err) => {
-                    stopped = true;
-                    outcomes.push(json!({
-                        "id": cmd.message_id,
-                        "status": "failed",
-                        "error": err.message,
-                        "kind": kind,
-                    }));
-                    continue;
-                }
-            }
-        }
-        let conn = rw_conn.as_ref().expect("rw_conn opened");
-
-        if let Some(open_row) = open {
-            if open_row.phase == "accepted"
-                && open_row.intent.get("kind").and_then(Value::as_str) == Some(kind)
-            {
-                let new_gen = open_row.generation + 1;
-                let _ = conn.execute(
-                    "UPDATE mail_actions SET generation = ?1, intent_json = ?2 WHERE id = ?3",
-                    params![new_gen, cmd.intent.to_string(), open_row.id],
-                );
-                if intent_matches_prior(&open_row.prior, &cmd.intent) && !gmail_archive {
-                    let restored = ActionRow {
-                        intent: cmd.intent.clone(),
-                        generation: new_gen,
-                        ..open_row
+                    let ident = if !row.gmail_id.is_empty() {
+                        format!("id:{}", row.gmail_id)
+                    } else if row.uid > 0 && !row.rfc_message_id.is_empty() {
+                        format!("rfc:{}", row.rfc_message_id)
+                    } else {
+                        String::new()
                     };
-                    write_prior(conn, &restored);
-                    let _ = conn.execute(
-                        "UPDATE mail_actions SET phase = 'closed', receipt = 'completed' WHERE id = ?1",
-                        [restored.id.clone()],
-                    );
+                    if !ident.is_empty()
+                        && !gmail_seen.insert((row.account_id.clone(), kind.to_string(), ident))
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            if let Some((err_msg, _)) = cmd.error {
+                outcomes.push(json!({
+                    "id": if cmd.message_id.is_empty() { cmd.op_id.unwrap_or_default() } else { cmd.message_id },
+                    "status": "failed",
+                    "error": err_msg,
+                    "kind": cmd.intent.get("kind").and_then(Value::as_str).unwrap_or(""),
+                }));
+                continue;
+            }
+            if stopped {
+                outcomes.push(json!({
+                    "id": cmd.message_id,
+                    "status": "not_attempted",
+                    "kind": cmd.intent.get("kind").and_then(Value::as_str).unwrap_or(""),
+                }));
+                continue;
+            }
+            let kind = cmd.intent.get("kind").and_then(Value::as_str).unwrap_or("");
+            let row = load_message(conn, &cmd.message_id).ok().flatten();
+            if row.is_none() && kind != "undo" {
+                stopped = true;
+                outcomes.push(json!({
+                    "id": cmd.message_id,
+                    "status": "failed",
+                    "error": "Message or account is no longer available.",
+                    "kind": kind,
+                }));
+                continue;
+            }
+            if let Err(err_msg) = assert_identity_ready(conn, &cmd.message_id) {
+                let proj = display_of(row.as_ref());
+                outcomes.push(json!({
+                    "id": cmd.message_id,
+                    "status": "failed",
+                    "kind": kind,
+                    "error": err_msg,
+                    "projection": proj,
+                    "generation": max_action_generation(conn, &cmd.message_id),
+                }));
+                continue;
+            }
+
+            let current = row.unwrap();
+            let transport = account_exists(conn, &current.account_id).ok().flatten();
+            let gmail_archive = transport.as_deref() == Some("gmail_api")
+                && kind == "remove"
+                && matches!(
+                    cmd.intent.get("well").and_then(Value::as_str),
+                    Some("archive")
+                );
+            let actions = load_actions_for_message(conn, &cmd.message_id);
+            let open = actions
+                .into_iter()
+                .find(|a| matches!(a.phase.as_str(), "accepted" | "publishing"));
+
+            if rw_conn.is_none() {
+                match open_rw_mail_db(profile_dir) {
+                    Ok(opened) => {
+                        if opened.is_autocommit() {
+                            opened.execute_batch("BEGIN IMMEDIATE").map_err(|_| {
+                                StateError::new(
+                                    "mail_db",
+                                    "Could not start mailbox state transaction.",
+                                )
+                            })?;
+                            started_tx = true;
+                        }
+                        rw_conn = Some(opened);
+                    }
+                    Err(err) => {
+                        stopped = true;
+                        outcomes.push(json!({
+                            "id": cmd.message_id,
+                            "status": "failed",
+                            "error": err.message,
+                            "kind": kind,
+                        }));
+                        continue;
+                    }
+                }
+            }
+            let conn = rw_conn.as_ref().expect("rw_conn opened");
+
+            if let Some(open_row) = open {
+                if open_row.phase == "accepted"
+                    && open_row.intent.get("kind").and_then(Value::as_str) == Some(kind)
+                {
+                    let new_gen = open_row.generation + 1;
+                    conn.execute(
+                        "UPDATE mail_actions SET generation = ?1, intent_json = ?2 WHERE id = ?3",
+                        params![new_gen, cmd.intent.to_string(), open_row.id],
+                    )
+                    .map_err(|_| StateError::new("mail_db", "Could not update mail action."))?;
+                    if intent_matches_prior(&open_row.prior, &cmd.intent) && !gmail_archive {
+                        let restored = ActionRow {
+                            intent: cmd.intent.clone(),
+                            generation: new_gen,
+                            ..open_row
+                        };
+                        try_write_prior(conn, &restored)
+                            .map_err(|_| StateError::new("mail_db", "Could not restore mail state."))?;
+                        conn.execute(
+                            "UPDATE mail_actions SET phase = 'closed', receipt = 'completed' WHERE id = ?1",
+                            [restored.id.clone()],
+                        )
+                        .map_err(|_| StateError::new("mail_db", "Could not close mail action."))?;
+                        let fresh_row = load_message(conn, &cmd.message_id).ok().flatten();
+                        outcomes.push(json!({
+                            "id": cmd.message_id,
+                            "actionId": restored.id,
+                            "generation": new_gen,
+                            "status": "completed",
+                            "kind": kind,
+                            "projection": display_of(fresh_row.as_ref()),
+                        }));
+                        continue;
+                    }
+                    try_project_intent(conn, &cmd.message_id, &cmd.intent)
+                        .map_err(|_| StateError::new("mail_db", "Could not update mail state."))?;
                     let fresh_row = load_message(conn, &cmd.message_id).ok().flatten();
-                    outcomes.push(json!({
+                    pending.push(json!({
                         "id": cmd.message_id,
-                        "actionId": restored.id,
+                        "actionId": open_row.id,
                         "generation": new_gen,
-                        "status": "completed",
-                        "kind": kind,
+                        "readUndoable": changes_unread_to_read(&open_row.prior, &cmd.intent),
                         "projection": display_of(fresh_row.as_ref()),
                     }));
                     continue;
                 }
-                project_intent(conn, &cmd.message_id, &cmd.intent);
-                let fresh_row = load_message(conn, &cmd.message_id).ok().flatten();
-                pending.push(json!({
+            }
+
+            let prior = prior_of(&current);
+            let source = cmd.source.clone().unwrap_or_else(|| source_of(&current));
+            let generation = max_action_generation(conn, &cmd.message_id) + 1;
+            let act_id = next_id("act");
+            let created_at = next_clock();
+            let source_uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
+            let has_account = transport.is_some();
+
+            let settle_local = source_uid == 0 || !has_account;
+            let is_permanent_remove =
+                kind == "remove" && cmd.intent.get("permanent").and_then(Value::as_bool) == Some(true);
+            let prior_row_json = if is_permanent_remove && !settle_local {
+                snapshot_message_row(conn, &cmd.message_id).map(|v| v.to_string())
+            } else {
+                None
+            };
+            if kind != "undo" || settle_local {
+                try_project_intent(conn, &cmd.message_id, &cmd.intent)
+                    .map_err(|_| StateError::new("mail_db", "Could not update mail state."))?;
+            }
+
+            let mut undo_op_id: Option<String> = None;
+            if settle_local {
+                if kind == "undo" {
+                    if let Some(op_id) = cmd.intent.get("opId").and_then(Value::as_str) {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO ops (id, payload_json) VALUES (?1, '{\"moves\":[]}')",
+                            [op_id],
+                        )
+                        .map_err(|_| StateError::new("mail_db", "Could not record undo operation."))?;
+                    }
+                } else if kind == "remove"
+                    && cmd.intent.get("permanent").and_then(Value::as_bool) != Some(true)
+                {
+                    let dest_path = cmd
+                        .intent
+                        .get("destPath")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let src_path = source
+                        .get("folderPath")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let same_gmail = transport.as_deref() == Some("gmail_api") && src_path == dest_path;
+                    if !same_gmail {
+                        undo_op_id = Some(
+                            try_remember_move_op(
+                                conn,
+                                &current,
+                                &source,
+                                &prior,
+                                dest_path,
+                                source
+                                    .get("uidValidity")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                            )
+                            .map_err(|_| StateError::new("mail_db", "Could not record undo operation."))?,
+                        );
+                    }
+                }
+            }
+
+            let phase = if settle_local { "closed" } else { "accepted" };
+            let receipt = if settle_local {
+                Some("completed")
+            } else {
+                None
+            };
+            conn.execute(
+                "INSERT INTO mail_actions (id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt, error, undo_op_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13)",
+                params![
+                    act_id,
+                    batch_id,
+                    cmd.message_id,
+                    current.account_id,
+                    generation,
+                    cmd.intent.to_string(),
+                    prior.to_string(),
+                    prior_row_json,
+                    source.to_string(),
+                    phase,
+                    receipt,
+                    undo_op_id,
+                    created_at,
+                ],
+            )
+            .map_err(|_| StateError::new("mail_db", "Could not record mail action."))?;
+
+            let fresh_row = load_message(conn, &cmd.message_id).ok().flatten();
+            if settle_local {
+                outcomes.push(json!({
                     "id": cmd.message_id,
-                    "actionId": open_row.id,
-                    "generation": new_gen,
-                    "readUndoable": changes_unread_to_read(&open_row.prior, &cmd.intent),
+                    "actionId": act_id,
+                    "generation": generation,
+                    "status": "completed",
+                    "kind": kind,
+                    "readUndoable": if kind == "read" { Value::Bool(changes_unread_to_read(&prior, &cmd.intent)) } else { Value::Null },
+                    "opId": undo_op_id,
                     "projection": display_of(fresh_row.as_ref()),
                 }));
-                continue;
+            } else {
+                let mut p = json!({
+                    "id": cmd.message_id,
+                    "actionId": act_id,
+                    "generation": generation,
+                    "projection": display_of(fresh_row.as_ref()),
+                });
+                if changes_unread_to_read(&prior, &cmd.intent) {
+                    p["readUndoable"] = json!(true);
+                }
+                pending.push(p);
+            }
+            if cmd.stop_batch && outcomes.last().is_some_and(|o| o["status"] == "failed") {
+                stopped = true;
             }
         }
+        Ok(())
+    };
 
-        let prior = prior_of(&current);
-        let source = cmd.source.clone().unwrap_or_else(|| source_of(&current));
-        let generation = max_action_generation(conn, &cmd.message_id) + 1;
-        let act_id = next_id("act");
-        let created_at = next_clock();
-        let source_uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
-        let has_account = transport.is_some();
-
-        let settle_local = source_uid == 0 || !has_account;
-        let is_permanent_remove =
-            kind == "remove" && cmd.intent.get("permanent").and_then(Value::as_bool) == Some(true);
-        let prior_row_json = if is_permanent_remove && !settle_local {
-            snapshot_message_row(conn, &cmd.message_id).map(|v| v.to_string())
-        } else {
-            None
-        };
-        if kind != "undo" || settle_local {
-            project_intent(conn, &cmd.message_id, &cmd.intent);
-        }
-
-        let mut undo_op_id: Option<String> = None;
-        if settle_local {
-            if kind == "undo" {
-                if let Some(op_id) = cmd.intent.get("opId").and_then(Value::as_str) {
-                    let _ = conn.execute(
-                        "INSERT OR REPLACE INTO ops (id, payload_json) VALUES (?1, '{\"moves\":[]}')",
-                        [op_id],
-                    );
-                }
-            } else if kind == "remove"
-                && cmd.intent.get("permanent").and_then(Value::as_bool) != Some(true)
-            {
-                let dest_path = cmd
-                    .intent
-                    .get("destPath")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let src_path = source
-                    .get("folderPath")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let same_gmail = transport.as_deref() == Some("gmail_api") && src_path == dest_path;
-                if !same_gmail {
-                    undo_op_id = remember_move_op(
-                        conn,
-                        &current,
-                        &source,
-                        &prior,
-                        dest_path,
-                        source
-                            .get("uidValidity")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0),
-                    );
+    let res = run_commands();
+    if let Some(conn) = rw_conn.as_ref() {
+        match res {
+            Ok(()) => {
+                if started_tx && !conn.is_autocommit() && conn.execute_batch("COMMIT").is_err() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(StateError::new(
+                        "mail_db",
+                        "Could not commit mailbox state changes.",
+                    ));
                 }
             }
-        }
-
-        let phase = if settle_local { "closed" } else { "accepted" };
-        let receipt = if settle_local {
-            Some("completed")
-        } else {
-            None
-        };
-        let _ = conn.execute(
-            "INSERT INTO mail_actions (id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt, error, undo_op_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13)",
-            params![
-                act_id,
-                batch_id,
-                cmd.message_id,
-                current.account_id,
-                generation,
-                cmd.intent.to_string(),
-                prior.to_string(),
-                prior_row_json,
-                source.to_string(),
-                phase,
-                receipt,
-                undo_op_id,
-                created_at,
-            ],
-        );
-
-        let fresh_row = load_message(conn, &cmd.message_id).ok().flatten();
-        if settle_local {
-            outcomes.push(json!({
-                "id": cmd.message_id,
-                "actionId": act_id,
-                "generation": generation,
-                "status": "completed",
-                "kind": kind,
-                "readUndoable": if kind == "read" { Value::Bool(changes_unread_to_read(&prior, &cmd.intent)) } else { Value::Null },
-                "opId": undo_op_id,
-                "projection": display_of(fresh_row.as_ref()),
-            }));
-        } else {
-            let mut p = json!({
-                "id": cmd.message_id,
-                "actionId": act_id,
-                "generation": generation,
-                "projection": display_of(fresh_row.as_ref()),
-            });
-            if changes_unread_to_read(&prior, &cmd.intent) {
-                p["readUndoable"] = json!(true);
+            Err(err) => {
+                if started_tx && !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Err(err);
             }
-            pending.push(p);
         }
-        if cmd.stop_batch && outcomes.last().is_some_and(|o| o["status"] == "failed") {
-            stopped = true;
-        }
+    } else {
+        res?;
     }
 
     let op_ids: Vec<String> = outcomes
@@ -1485,11 +1570,11 @@ fn accept_all(
             json!({ "outcomes": outcomes, "opIds": op_ids }),
         );
     }
-    json!({
+    Ok(json!({
         "pending": pending,
         "outcomes": outcomes,
         "opIds": op_ids,
-    })
+    }))
 }
 
 pub fn handle_action(
@@ -1545,7 +1630,7 @@ pub fn handle_action(
                         stop_batch: true,
                     });
                 }
-                return Ok(accept_all(profile_dir, &conn, commands, emit));
+                return accept_all(profile_dir, &conn, commands, emit);
             }
             if channel == "mail:markRead" {
                 let Some(id) = payload
@@ -1595,7 +1680,7 @@ pub fn handle_action(
                     stop_batch: true,
                 })
                 .collect();
-            Ok(accept_all(profile_dir, &conn, commands, emit))
+            accept_all(profile_dir, &conn, commands, emit)
         }
         "mail:toggleStar" | "mail:toggleStarBatch" => {
             if channel == "mail:toggleStar" {
@@ -1635,7 +1720,7 @@ pub fn handle_action(
                     stop_batch: true,
                 })
                 .collect();
-            let mut data = accept_all(profile_dir, &conn, commands, emit);
+            let mut data = accept_all(profile_dir, &conn, commands, emit)?;
             if channel == "mail:toggleStar" {
                 data["isStarred"] = json!(starred);
             }
@@ -1657,7 +1742,7 @@ pub fn handle_action(
                 return Err(StateError::new("invalid", "No operation to undo."));
             }
             let commands = undo_commands(&conn, &op_ids);
-            Ok(accept_all(profile_dir, &conn, commands, emit))
+            accept_all(profile_dir, &conn, commands, emit)
         }
         "mail:archive" | "mail:archiveBatch" | "mail:threadArchive" | "mail:delete"
         | "mail:deleteBatch" | "mail:threadTrash" | "mail:moveToFolder" => {
@@ -1850,7 +1935,7 @@ pub fn handle_action(
                 .into_iter()
                 .map(|id| build_remove_command(&conn, &id, well, target_path, permanent))
                 .collect();
-            Ok(accept_all(profile_dir, &conn, commands, emit))
+            accept_all(profile_dir, &conn, commands, emit)
         }
         _ => Err(StateError::new("unsupported", "Unsupported channel.")),
     }
@@ -1961,7 +2046,11 @@ fn parse_iso8601_millis(raw: &str) -> Option<i64> {
     let year: i64 = d.next()?.parse().ok()?;
     let month: i64 = d.next()?.parse().ok()?;
     let day: i64 = d.next()?.parse().ok()?;
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if d.next().is_some()
+        || !(0..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
         return None;
     }
 
@@ -1974,7 +2063,7 @@ fn parse_iso8601_millis(raw: &str) -> Option<i64> {
         let (oh, om) = off[1..].split_once(':')?;
         let h: i64 = oh.parse().ok()?;
         let m: i64 = om.parse().ok()?;
-        if h > 23 || m > 59 {
+        if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
             return None;
         }
         (t, sign * (h * 3600 + m * 60) * 1000)
@@ -1985,7 +2074,11 @@ fn parse_iso8601_millis(raw: &str) -> Option<i64> {
     let hour: i64 = t.next()?.parse().ok()?;
     let min: i64 = t.next()?.parse().ok()?;
     let sec: i64 = t.next()?.parse().ok()?;
-    if t.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+    if t.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=59).contains(&sec)
+    {
         return None;
     }
     if !ms_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -1995,8 +2088,12 @@ fn parse_iso8601_millis(raw: &str) -> Option<i64> {
     let ms: i64 = ms_padded.parse().ok()?;
 
     let days = days_from_civil(year, month, day);
-    let secs = days * 86_400 + hour * 3600 + min * 60 + sec;
-    Some(secs * 1000 + ms - offset_ms)
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?;
+    secs.checked_mul(1000)?
+        .checked_add(ms)?
+        .checked_sub(offset_ms)
 }
 
 pub fn format_iso8601_millis(epoch_ms: i64) -> String {
@@ -2977,5 +3074,21 @@ mod tests {
         assert_eq!(parse_iso8601_millis("2026-12-12T00:00:00.1é0Z"), None);
         assert_eq!(parse_iso8601_millis("2026-12-12T00:00:00.é€Z"), None);
         assert!(parse_iso8601_millis("2026-12-12T00:00:00.1234Z").is_some());
+    }
+
+    #[test]
+    fn r7_parse_iso8601_millis_rejects_extreme_years_without_overflow_panic() {
+        for bad in [
+            "10000-01-01T00:00:00Z",
+            "292278994-08-17T07:12:56Z",
+            "999999999999999-01-01T00:00:00Z",
+            "9223372036854775807-01-01T00:00:00Z",
+            "-2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00+-5:00",
+        ] {
+            assert_eq!(parse_iso8601_millis(bad), None, "{bad}");
+        }
+        assert!(parse_iso8601_millis("9999-12-31T23:59:59.999Z").is_some());
+        assert!(parse_iso8601_millis("0000-01-01T00:00:00.000Z").is_some());
     }
 }

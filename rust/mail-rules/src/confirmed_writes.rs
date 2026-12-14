@@ -786,14 +786,8 @@ where
         }
         let mut out = Vec::new();
         for line in &reply.lines {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            let Some((raw_name, active)) = split_active_script_line(line) else {
                 continue;
-            }
-            let (raw_name, active) = if let Some(prefix) = trimmed.strip_suffix(" ACTIVE") {
-                (prefix.trim(), true)
-            } else {
-                (trimmed, false)
             };
             let name = raw_name.trim_matches('"').to_owned();
             out.push((name, active));
@@ -1320,17 +1314,35 @@ where
     ))
 }
 
+fn split_active_script_line(line: &str) -> Option<(&str, bool)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("ACTIVE") {
+        return Some(("", true));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b"ACTIVE") {
+        let before = &trimmed[..bytes.len() - 6];
+        if before.ends_with(|c: char| c.is_ascii_whitespace()) {
+            return Some((before.trim(), true));
+        }
+    }
+    Some((trimmed, false))
+}
+
 fn find_foreign_active_script(lines: &[String]) -> Option<String> {
     for line in lines {
-        let trimmed = line.trim();
-        if !trimmed.ends_with("ACTIVE") {
+        let Some((raw_name, is_active)) = split_active_script_line(line) else {
+            continue;
+        };
+        if !is_active {
             continue;
         }
-        if let Some(stripped) = trimmed.strip_suffix("ACTIVE") {
-            let name = stripped.trim().trim_matches('"');
-            if name != MANAGESIEVE_SCRIPT_NAME {
-                return Some(name.to_owned());
-            }
+        let name = raw_name.trim_matches('"');
+        if name != MANAGESIEVE_SCRIPT_NAME {
+            return Some(name.to_owned());
         }
     }
     None
@@ -1452,9 +1464,14 @@ fn read_managesieve_reply<R: SieveRead>(reader: &mut R) -> io::Result<SieveReply
                 }
                 let mut buf = vec![0u8; literal_len];
                 reader.read_exact(&mut buf)?;
-                let mut crlf = String::new();
-                let _ = reader.next_line(&mut crlf);
-                lines.push(String::from_utf8_lossy(&buf).into_owned());
+                let mut trailing = String::new();
+                let _ = reader.next_line(&mut trailing);
+                let trailing = trailing.trim_end_matches(['\r', '\n']);
+                let mut item = String::from_utf8_lossy(&buf).into_owned();
+                if !trailing.is_empty() {
+                    item.push_str(trailing);
+                }
+                lines.push(item);
                 continue;
             }
         }
@@ -1641,6 +1658,58 @@ mod tests {
         server.join().unwrap();
         assert_eq!(err.code, "sieve_active_conflict");
         assert_eq!(err.status, 409);
+    }
+
+    #[test]
+    fn managesieve_rejects_foreign_literal_active_script_with_409() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            sock.write_all(b"\"IMPLEMENTATION\" \"MorrowTest\"\r\n\"STARTTLS\"\r\nOK\r\n")
+                .unwrap();
+            let mut cmd = String::new();
+            reader.read_line(&mut cmd).unwrap();
+            assert_eq!(cmd.trim(), "STARTTLS");
+            sock.write_all(b"OK \"Begin TLS\"\r\n").unwrap();
+            sock.write_all(b"\"SIEVE\" \"fileinto vacation\"\r\n\"SASL\" \"PLAIN\"\r\nOK\r\n")
+                .unwrap();
+            cmd.clear();
+            reader.read_line(&mut cmd).unwrap();
+            assert!(cmd.starts_with("AUTHENTICATE \"PLAIN\""));
+            sock.write_all(b"OK\r\n").unwrap();
+            cmd.clear();
+            reader.read_line(&mut cmd).unwrap();
+            assert_eq!(cmd.trim(), "LISTSCRIPTS");
+            sock.write_all(b"{9}\r\nmy-ACTIVE\r\n{11}\r\nuser-custom ACTIVE\r\nOK\r\n")
+                .unwrap();
+            cmd.clear();
+            reader.read_line(&mut cmd).unwrap();
+            assert_eq!(cmd.trim(), "LOGOUT");
+            sock.write_all(b"OK\r\n").unwrap();
+        });
+
+        let err = apply_managesieve_vacation_loopback(
+            &ManageSievePutRequest {
+                port,
+                allow_loopback_test_port: true,
+                auth_plain_base64: "AHVzZXIAc2VjcmV0",
+                script_body: "require [\"vacation\"];\nvacation \"Out\";",
+                activate: true,
+            },
+            Ok,
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.code, "sieve_active_conflict");
+        assert_eq!(err.status, 409);
+
+        // Inactive literal script ending in "ACTIVE" must not trigger conflict, while own literal active script is allowed.
+        let inactive_and_self =
+            b"{9}\r\nmy-ACTIVE\r\n{15+}\r\nmorrow-vacation ACTIVE\r\nOK\r\n";
+        let reply = read_managesieve_reply(&mut BufReader::new(inactive_and_self.as_slice())).unwrap();
+        assert_eq!(find_foreign_active_script(&reply.lines), None);
     }
 
     #[test]

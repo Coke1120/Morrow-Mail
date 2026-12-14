@@ -203,6 +203,15 @@ pub(super) fn replay(storage: &mut Storage, file: &mut File, repair_tail: bool) 
         if !repair_tail {
             return Err(invalid("incomplete sealed mail journal").into());
         }
+        let remaining = (size - offset) as usize;
+        if remaining < HEADER_SIZE {
+            let mut tail = vec![0u8; remaining];
+            file.read_exact(&mut tail)?;
+            let prefix_len = tail.len().min(MAGIC.len());
+            if tail[..prefix_len] != MAGIC[..prefix_len] {
+                return Err(invalid("invalid mail journal header or checksum").into());
+            }
+        }
         truncate(file, offset)?;
     }
     Ok(())

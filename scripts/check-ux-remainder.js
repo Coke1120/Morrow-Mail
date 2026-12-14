@@ -240,17 +240,18 @@ async function runW23Checks() {
       assert.ok(localMenuLabels.includes('Move to folder…'));
       assert.ok(!localMenuLabels.includes('Move / Copy to other mailbox…'));
 
-      // Sender History click when Reader is already open loads in-place & closing clears synchronously
+      // Standalone Reader keeps the sender visible without offering Sender History.
       invoked.length = 0;
-      readerFixture.run(`senderHistoryView = { address: 'alice@example.test', rows: [], accounts: [], loading: false }; $("sender-history").showModal();`);
-      await readerFixture.run(`openSenderReader({ id: 'm3', accountId: 'a1' })`);
+      readerFixture.run(`state.email = { id: 'm1', accountId: 'a1', from: 'Alice <alice@example.test>', subject: 'Subj m1', textBody: 'Body m1', unread: false }; renderReader(false);`);
+      assert.equal(readerFixture.document.querySelector('#reader .sender-address'), null, 'standalone Reader must not render .sender-address trigger');
+      assert.equal(readerFixture.document.querySelector('#reader .reader-from .meta')?.textContent, 'Alice <alice@example.test>');
+      readerFixture.run(`openSenderHistory('alice@example.test')`);
+      readerFixture.run(`openSenderAddressMenu('alice@example.test', 10, 10)`);
       assert.equal(readerFixture.document.getElementById('sender-history').open, false);
       assert.equal(readerFixture.run('senderHistoryView'), null);
-      assert.ok(invoked.some((c) => c.channel === 'mail:openEmail' && c.payload.emailId === 'm3' && c.payload.accountId === 'a1'));
-      invoked.length = 0;
-      readerFixture.run(`senderHistoryView = { address: 'bob@example.test', rows: [] }; $("sender-history").showModal(); closeDialog('sender-history');`);
-      assert.equal(readerFixture.run('senderHistoryView'), null);
-      assert.equal(invoked.length, 0, 'closing #sender-history triggers zero IPC calls');
+      const readerMenuLabels = [...readerFixture.document.querySelectorAll('#organize-menu button')].map((button) => button.textContent);
+      assert.deepEqual(readerMenuLabels, localMenuLabels, 'Sender History must leave the existing Reader menu alone');
+      assert.ok(!invoked.some((c) => c.channel === 'mail:searchSender'), 'standalone Reader must never invoke mail:searchSender');
 
       // Draft in Reader hides Reply / Reply All / Forward / Summary / Suggest; prepareDraftCompose passes accountId
       readerFixture.run(`state.email = { id: 'd1', accountId: 'a2', isDraft: true, textBody: 'Draft body', unread: false }; renderReader(false);`);
@@ -310,6 +311,17 @@ async function runW23Checks() {
         if (channel === 'mail:cancelScheduled') {
           pendingOutbox = false;
           return { success: true, data: { emailId: 'draft-ob1', accountId: 'a1' } };
+        }
+        if (channel === 'mail:searchSender') {
+          return {
+            success: true,
+            data: {
+              rows: [{ id: 'hist-1', accountId: 'a1', subject: 'Earlier note', date: '2026-12-08T08:00:00Z', unread: false }],
+              accounts: [{ accountId: 'a1', email: 'a@example.test', status: 'ok' }],
+              exhausted: true,
+              resume: null,
+            },
+          };
         }
         return { success: true, data: null };
       },
@@ -380,6 +392,32 @@ async function runW23Checks() {
       }));
       assert.equal(mainFixture.document.documentElement.dataset.theme, 'dark');
       assert.equal(mainFixture.document.documentElement.style.getPropertyValue('--accent'), '#2867BD');
+      // Main window keeps Sender History button, right-click menu, mail:searchSender, and synchronous close cleanup
+      const senderHistoryOpens = [];
+      mainFixture.window.morrow.openReaderWindow = async (seed) => { senderHistoryOpens.push(seed); };
+      calls.length = 0;
+      mainFixture.run(`state.email = { id: 'm1', accountId: 'a1', from: 'Alice <alice@example.test>', subject: 'Subj', textBody: 'Body', unread: false }; renderReader(false);`);
+      const mainSenderBtn = mainFixture.document.querySelector('#reader .sender-address');
+      assert.ok(mainSenderBtn, 'Main window must render .sender-address button');
+      assert.equal(mainSenderBtn.textContent, 'alice@example.test');
+      mainSenderBtn.dispatchEvent(new mainFixture.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
+      const senderMenuItems = [...mainFixture.document.querySelectorAll('#organize-menu button')].map((b) => b.textContent);
+      assert.ok(senderMenuItems.includes('Previous emails…'));
+      mainSenderBtn.click();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(calls.some((c) => c.channel === 'mail:searchSender' && c.payload.address === 'alice@example.test'));
+      assert.equal(mainFixture.document.getElementById('sender-history').open, true);
+      const senderHistoryRow = mainFixture.document.querySelector('#sender-history-body .sender-history-row');
+      assert.match(senderHistoryRow.textContent, /Earlier note/);
+      senderHistoryRow.click();
+      assert.equal(senderHistoryOpens.length, 1);
+      assert.equal(senderHistoryOpens[0].accountId, 'a1');
+      assert.equal(senderHistoryOpens[0].messageId, 'hist-1');
+      calls.length = 0;
+      mainFixture.run(`closeDialog('sender-history')`);
+      assert.equal(mainFixture.document.getElementById('sender-history').open, false);
+      assert.equal(mainFixture.run('senderHistoryView'), null);
+      assert.equal(calls.length, 0, 'closing #sender-history in Main triggers zero IPC calls');
     } finally {
       mainFixture.dom.window.close();
     }
@@ -855,6 +893,306 @@ async function runW23Checks() {
       assert.equal(doc.getElementById('bot-retry').hidden, true);
     } finally {
       w3Fixture.dom.window.close();
+    }
+
+    // R6-W1 regressions: reader-links inline overflow, timeline busy/serial guards, compose-draft-tools async close focus guard
+    {
+      // 1. reader-links: inline overflow:hidden stays visible; block overflow:hidden with 0 clientHeight stays hidden
+      const rlDom = new JSDOM('<!doctype html><html><body><div id="controls"></div><div id="body"><a id="inl" href="https://example.com" target="_blank" style="overflow-x:hidden;overflow-y:hidden">Inline</a><div style="display:block;overflow-x:hidden;overflow-y:hidden"><a id="hid" href="https://hidden.invalid" target="_blank">Hidden</a></div></div></body></html>', { url: 'https://fixture.invalid/', runScripts: 'outside-only' });
+      try {
+        const rlWin = rlDom.window;
+        const rlDoc = rlWin.document;
+        rlWin.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+        rlWin.HTMLDialogElement.prototype.close = function () { this.open = false; };
+        for (const a of rlDoc.querySelectorAll('a')) a.getClientRects = () => [{ width: 40, height: 14 }];
+        const rlCtx = rlDom.getInternalVMContext();
+        vm.runInContext(fs.readFileSync(path.join(root, 'reader-links.js'), 'utf8'), rlCtx);
+        const body = rlDoc.getElementById('body');
+        const controls = rlDoc.getElementById('controls');
+        rlWin.morrowReaderLinks.mount(body, () => true, controls);
+        controls.querySelector('.reader-links-trigger').click();
+        assert.deepEqual([...rlDoc.querySelectorAll('#reader-links-dialog li code')].map(n => n.textContent), ['https://example.com']);
+        rlWin.morrowReaderLinks.clear();
+      } finally {
+        rlDom.window.close();
+      }
+
+      // 2. timeline.js: open() blocked by active/cancelling job hides residual form and shows status; late generate does not clobber status or leave stale flags
+      const tlDom = new JSDOM(html, { url: 'https://fixture.invalid/', runScripts: 'outside-only' });
+      try {
+        const tlWin = tlDom.window;
+        const tlDoc = tlWin.document;
+        for (const d of tlDoc.querySelectorAll('dialog')) {
+          d.showModal = function () { this.open = true; };
+          d.close = function () { this.open = false; this.dispatchEvent(new tlWin.Event('close')); };
+        }
+        const tlCtx = tlDom.getInternalVMContext();
+        vm.runInContext(fs.readFileSync(path.join(root, 'timeline.js'), 'utf8'), tlCtx);
+        let resolveGenerate, rejectGenerate, resolveCancel, rejectCancel, rejectNextPrepare, progressCb;
+        let failNextGenerate = false, failNextPrepare = false, failNextCancel = false, cancelCalls = 0;
+        const tl = tlWin.morrowTimeline.mount({
+          document: tlDoc,
+          openDialog: id => tlDoc.getElementById(id).showModal(),
+          closeDialog: id => tlDoc.getElementById(id).close(),
+          api: {
+            on(ch, fn) { if (ch === 'timeline:progress') progressCb = fn; },
+            invoke(ch) {
+              if (ch === 'timeline:prepare') {
+                if (failNextPrepare) {
+                  failNextPrepare = false;
+                  return new Promise((_res, rej) => { rejectNextPrepare = rej; });
+                }
+                return Promise.resolve({
+                  success: true,
+                  data: {
+                    manifestToken: 'tok', optionsDigest: 'dig', allowed: true, accounts: ['a@fixture.invalid'], threads: 1,
+                    coverage: { selected_message_count: 1, included_message_count: 1, omitted_message_count: 0 },
+                    limits: { calls: 1, outputTokens: 100, jobMs: 60000, inputBytes: 1000, sourceBytes: 1000 },
+                  },
+                });
+              }
+              if (ch === 'timeline:check' || ch === 'timeline:list') return Promise.resolve({ success: true, data: ch === 'timeline:list' ? [] : {} });
+              if (ch === 'timeline:generate') {
+                return new Promise((res, rej) => {
+                  if (failNextGenerate) { failNextGenerate = false; rejectGenerate = rej; }
+                  else resolveGenerate = res;
+                });
+              }
+              if (ch === 'timeline:cancel') {
+                cancelCalls += 1;
+                return new Promise((res, rej) => {
+                  if (failNextCancel) { failNextCancel = false; rejectCancel = rej; }
+                  else resolveCancel = res;
+                });
+              }
+              return Promise.resolve({ success: true, data: {} });
+            },
+          },
+        });
+        await tl.open({ id: 'm1', accountId: 'a1', subject: 'First' });
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm2', accountId: 'a1', subject: 'Second' });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, true);
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /Cancelling/i);
+
+        resolveGenerate({ success: true, data: { jobId: 'job-1' } });
+        await new Promise(r => setTimeout(r, 5));
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /Cancelling/i, 'stale generate must not overwrite cancelling status');
+        assert.doesNotMatch(tlDoc.getElementById('timeline-status').textContent, /Starting timeline extraction/);
+        resolveCancel({ success: true, data: {} });
+        await new Promise(r => setTimeout(r, 5));
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /Cancellation requested/);
+
+        // Opening while active job is running (non-cancelling) shows busy state and keeps form hidden
+        await progressCb({ jobId: 'job-1', phase: 'cancelled', code: 'timeline-cancelled', calls: 0 });
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm3', accountId: 'a1', subject: 'Third' });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, false);
+        failNextGenerate = true;
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm4', accountId: 'a1', subject: 'Fourth' });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, true);
+        rejectGenerate(Object.assign(new Error('Timeline operation failed'), { code: 'timeline-busy' }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm5', accountId: 'a1', subject: 'Fifth' });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, false, 'flags reset cleanly after rejected stale generate');
+
+        // Stale prepare() rejection after close+reopen must not overwrite newer m2 status bar, clobber earlyProgress, or fall through to cancel()
+        failNextPrepare = true;
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm6', accountId: 'a1', subject: 'Sixth' });
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /^Choose Generate/);
+        rejectNextPrepare(Object.assign(new Error('Timeline operation failed'), { code: 'timeline-input' }));
+        await new Promise(r => setTimeout(r, 5));
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /^Choose Generate/, 'stale prepare reject must not overwrite newly opened dialog status');
+
+        failNextPrepare = true;
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm7', accountId: 'a1', subject: 'Seventh' });
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        await progressCb({ jobId: 'job-7', phase: 'extracting', completed: 1, total: 2, calls: 1 });
+        assert.equal(tlDoc.getElementById('timeline-status').textContent, 'Preparing downloaded messages…');
+        rejectNextPrepare(Object.assign(new Error('Timeline operation failed'), { code: 'timeline-input' }));
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(tlDoc.getElementById('timeline-status').textContent, 'Preparing downloaded messages…', 'stale prepare reject must not overwrite submitting m7 status');
+        resolveGenerate({ success: true, data: { jobId: 'job-7' } });
+        await new Promise(r => setTimeout(r, 5));
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /^Extracting downloaded messages: 1 \/ 2 · 1 calls\./, 'm7 earlyProgress preserved after stale prepare reject');
+        await progressCb({ jobId: 'job-7', phase: 'cancelled', code: 'timeline-cancelled', calls: 1 });
+        tlDoc.getElementById('timeline-close').click();
+
+        await tl.open({ id: 'm8', accountId: 'a1', subject: 'Eighth' });
+        failNextPrepare = true;
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm9', accountId: 'a1', subject: 'Ninth' });
+        failNextCancel = true;
+        const cancelCountBefore = cancelCalls;
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        resolveGenerate({ success: true, data: { jobId: 'job-9' } });
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(cancelCalls, cancelCountBefore + 1);
+        rejectCancel(new Error('cancel failed'));
+        await new Promise(r => setTimeout(r, 5));
+        rejectNextPrepare(Object.assign(new Error('Timeline operation failed'), { code: 'timeline-input' }));
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(cancelCalls, cancelCountBefore + 1, 'stale prepare reject must not fall through to duplicate cancel()');
+        await progressCb({ jobId: 'job-9', phase: 'cancelled', code: 'timeline-cancelled', calls: 0 });
+      } finally {
+        tlDom.window.close();
+      }
+
+      // 3. compose-draft-tools: superseded dialog async close does not steal focus via stale restoreFocus
+      const dtDom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://fixture.invalid/', runScripts: 'outside-only' });
+      try {
+        const dtWin = dtDom.window;
+        dtWin.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+        dtWin.HTMLDialogElement.prototype.close = function () {
+          this.open = false;
+          setTimeout(() => this.dispatchEvent(new dtWin.Event('close')), 0);
+        };
+        const dtCtx = dtDom.getInternalVMContext();
+        vm.runInContext(fs.readFileSync(path.join(root, 'compose-draft-tools.js'), 'utf8'), dtCtx);
+        const restored = [];
+        dtWin.morrowComposeDraftTools.compare({ subject: 'A', textBody: '1' }, { subject: 'B', textBody: '2' }, () => restored.push('r1'));
+        dtWin.morrowComposeDraftTools.compare({ subject: 'C', textBody: '3' }, { subject: 'D', textBody: '4' }, () => restored.push('r2'));
+        await new Promise(r => setTimeout(r, 20));
+        assert.deepEqual(restored, []);
+        dtWin.morrowComposeDraftTools.close();
+        await new Promise(r => setTimeout(r, 20));
+        assert.deepEqual(restored, ['r2']);
+      } finally {
+        dtDom.window.close();
+      }
+    }
+
+    // R8-W2 regression: mail-templates catches sanitizer style-budget throws without stale previews or uncaught exceptions
+    {
+      const oversizedHtml = '<style>p{font-family:"' + 'x'.repeat(10000) + '"}</style>'
+        + '<p>Oversized body</p>'.repeat(30);
+      const templates = [
+        { id: 'tpl-a', name: 'Alpha', subject: 'Sub Alpha', htmlBody: '<p>Valid A</p>' },
+        { id: 'tpl-bad', name: 'Beta', subject: 'Sub Beta', htmlBody: oversizedHtml },
+        { id: 'tpl-c', name: 'Gamma', subject: 'Sub Gamma', htmlBody: '<p>Valid C</p>' },
+      ];
+      let presentCalls = 0;
+      const tplFixture = bootDom({
+        role: 'main',
+        url: 'https://fixture.invalid/?role=compose',
+        invoke: async (channel) => {
+          if (channel === 'mail:listTemplates') return { success: true, data: templates };
+          return { success: true, data: null };
+        },
+      });
+      try {
+        const win = tplFixture.window;
+        const doc = tplFixture.document;
+        if (!win.CSS || !win.CSS.highlights) {
+          const hl = new Map();
+          win.CSS = { highlights: { set: (k, v) => hl.set(k, v), get: k => hl.get(k), delete: k => hl.delete(k), has: k => hl.has(k), clear: () => hl.clear() } };
+        }
+        if (typeof win.matchMedia !== 'function') {
+          win.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
+        }
+        const tplComposeEditor = doc.getElementById('compose-editor');
+        if (tplComposeEditor && tplComposeEditor.isContentEditable === undefined) {
+          Object.defineProperty(tplComposeEditor, 'isContentEditable', {
+            configurable: true,
+            get() { return this.getAttribute('contenteditable') === 'true'; },
+          });
+        }
+        tplFixture.run(`
+          state.accounts = [{ id: 'box-1', email: 'me@example.test', platform: 'imap', bodyEpoch: 0, folders: { primary: [], more: [] } }];
+          state.accountId = 'box-1';
+          state.composeInputVersions = { to: 0, cc: 0, bcc: 0, subject: 0, body: 0 };
+          wire();
+          presentCompose = async () => { globalThis.__presentCalls = (globalThis.__presentCalls || 0) + 1; };
+        `);
+        doc.getElementById('rail-templates').click();
+        await new Promise(r => setImmediate(r));
+        const buttons = [...doc.querySelectorAll('#templates-list button')];
+        assert.equal(buttons.length, 3);
+
+        // 1. selectTemplate clears old preview and catches oversized style throw
+        buttons[0].click();
+        assert.equal(doc.getElementById('template-title').textContent, 'Alpha');
+        assert.equal(doc.getElementById('template-preview').textContent, 'Valid A');
+        buttons[1].click();
+        assert.equal(doc.getElementById('template-title').textContent, 'Beta');
+        assert.equal(doc.getElementById('template-subject').textContent, 'Sub Beta');
+        assert.doesNotMatch(doc.getElementById('template-preview').textContent, /Valid A/);
+        assert.equal(doc.getElementById('templates-status').classList.contains('error'), true);
+        assert.match(doc.getElementById('templates-status').textContent, /Quoted HTML style limit exceeded/);
+
+        // 2. openEditor and writeEmail catch oversized style throw cleanly
+        doc.getElementById('template-edit-open').click();
+        assert.equal(doc.getElementById('template-edit').open, false);
+        assert.equal(doc.getElementById('template-body').innerHTML, '');
+        assert.match(doc.getElementById('templates-status').textContent, /Quoted HTML style limit exceeded/);
+
+        await doc.getElementById('template-write').onclick();
+        presentCalls = tplFixture.run('globalThis.__presentCalls || 0');
+        assert.equal(presentCalls, 0);
+        assert.match(doc.getElementById('templates-status').textContent, /Quoted HTML style limit exceeded/);
+
+        // Switching to valid template C clears error status and renders preview
+        buttons[2].click();
+        assert.equal(doc.getElementById('template-title').textContent, 'Gamma');
+        assert.equal(doc.getElementById('template-preview').textContent, 'Valid C');
+        assert.equal(doc.getElementById('templates-status').classList.contains('error'), false);
+
+        // 3. applyPicker catches oversized style throw without wiping compose editor or closing picker
+        tplFixture.run(`
+          state.composeMeta = { kind: 'new', accountId: 'box-1', fromAddress: 'me@example.test', ordinaryDraftResume: false };
+          state.composeSession = 1;
+          state.composeIdentity = { accountId: 'box-1', fromAddress: 'me@example.test' };
+          state.composeInitializing = false;
+          state.composePending = false;
+          state.composeQueued = false;
+          state.composeIdentityError = null;
+          state.draftWrite = null;
+          state.signatures = [];
+          $('compose-subject').value = 'Keep subject';
+          $('compose-editor').innerHTML = '<p>Keep existing</p>';
+          openDialog('compose');
+          morrowMailTemplates.syncComposeButton();
+        `);
+        doc.getElementById('compose-template-open').click();
+        await new Promise(r => setImmediate(r));
+        assert.equal(doc.getElementById('compose-template-picker').open, true);
+        const tplSelect = doc.getElementById('compose-template-select');
+        tplSelect.value = 'tpl-bad';
+        tplSelect.onchange();
+        doc.getElementById('compose-template-apply').click();
+        assert.equal(doc.getElementById('compose-template-picker').open, true);
+        assert.equal(doc.getElementById('compose-subject').value, 'Keep subject');
+        assert.match(doc.getElementById('compose-editor').textContent, /Keep existing/);
+        assert.equal(doc.getElementById('compose-template-status').classList.contains('error'), true);
+        assert.match(doc.getElementById('compose-template-status').textContent, /Quoted HTML style limit exceeded/);
+
+        tplSelect.value = 'tpl-a';
+        tplSelect.onchange();
+        assert.equal(doc.getElementById('compose-template-status').classList.contains('error'), false);
+        doc.getElementById('compose-template-apply').click();
+        assert.equal(doc.getElementById('compose-template-picker').open, false);
+        assert.equal(doc.getElementById('compose-subject').value, 'Sub Alpha');
+        assert.match(doc.getElementById('compose-editor').textContent, /Valid A/);
+      } finally {
+        tplFixture.dom.window.close();
+      }
     }
   }
 }

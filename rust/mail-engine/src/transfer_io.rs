@@ -3,7 +3,8 @@ use crate::storage::{
     account_by_id, folders_for, open_mail_db, table_columns, table_exists, AccountRecord,
 };
 use crate::transport::{
-    is_online, read_bounded_line_bytes_timeout, read_bounded_line_timeout,
+    encode_imap_wire_mailbox, is_online, maybe_enable_imap_utf8, parse_fetch_rfc822_size,
+    parse_fetch_uid, read_bounded_line_bytes_timeout, read_bounded_line_timeout,
     refresh_oauth_token_for_transfer, TestLoopbackEndpoints, MAX_IMAP_FETCH_HEADER_LINE_BYTES,
     MAX_IMAP_PROTOCOL_LINE_BYTES,
 };
@@ -575,21 +576,6 @@ fn extract_capabilities(lines: &[String]) -> Vec<String> {
     caps
 }
 
-fn find_imap_token_index(upper: &str, token_with_space: &str) -> Option<usize> {
-    let bytes = upper.as_bytes();
-    let needle = token_with_space.as_bytes();
-    if bytes.len() < needle.len() {
-        return None;
-    }
-    for i in 0..=bytes.len() - needle.len() {
-        let at_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'(');
-        if at_boundary && &bytes[i..i + needle.len()] == needle {
-            return Some(i);
-        }
-    }
-    None
-}
-
 fn is_transfer_raw_body_literal(upper_prefix: &str) -> bool {
     let trimmed = upper_prefix.trim_end();
     let candidate = if let Some(no_gt) = trimmed.strip_suffix('>') {
@@ -620,20 +606,8 @@ fn parse_imap_fetch_header_tokens(
     header_line: &str,
 ) -> (Option<i64>, Option<usize>, Option<(usize, bool)>) {
     let upper = header_line.to_ascii_uppercase();
-    let uid = find_imap_token_index(&upper, "UID ").and_then(|idx| {
-        let rest = upper[idx + 4..].trim_start();
-        let end = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        rest[..end].parse::<i64>().ok()
-    });
-    let rfc_size = find_imap_token_index(&upper, "RFC822.SIZE ").and_then(|idx| {
-        let rest = upper[idx + "RFC822.SIZE ".len()..].trim_start();
-        let end = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        rest[..end].parse::<usize>().ok()
-    });
+    let uid = parse_fetch_uid(header_line);
+    let rfc_size = parse_fetch_rfc822_size(header_line);
     let literal_len = header_line.rfind('{').and_then(|open| {
         let after = &header_line[open + 1..];
         let close = after.find('}')?;
@@ -856,17 +830,27 @@ fn fetch_imap_raw(
             if !greeting.starts_with("* OK") {
                 return Err(("greet", "IMAP greeting failed.".to_owned()));
             }
+            let mut caps = extract_capabilities(&[greeting]);
 
-            let (auth_ok, _, _) = authenticate_imap_session(&mut reader, &mut wr, &auth_cmd)
-                .await
-                .map_err(|e| ("auth", e))?;
+            let (auth_ok, auth_line, auth_lines) =
+                authenticate_imap_session(&mut reader, &mut wr, &auth_cmd)
+                    .await
+                    .map_err(|e| ("fetch", e))?;
             if !auth_ok {
                 return Err(("auth", "IMAP authentication rejected.".to_owned()));
             }
+            caps.extend(extract_capabilities(&[auth_line]));
+            caps.extend(extract_capabilities(&auth_lines));
 
+            let mut tag_num = 2usize;
+            let utf8_accept =
+                maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut tag_num).await;
+            let select_tag = format!("A{tag_num:03}");
+            tag_num += 1;
+            let wire_folder = encode_imap_wire_mailbox(&snap.folder_path, utf8_accept);
             let select_cmd = format!(
-                "A002 SELECT \"{}\"\r\n",
-                escape_imap_quoted(&snap.folder_path)
+                "{select_tag} SELECT \"{}\"\r\n",
+                escape_imap_quoted(&wire_folder)
             );
             wr.write_all(select_cmd.as_bytes())
                 .await
@@ -874,7 +858,7 @@ fn fetch_imap_raw(
             wr.flush()
                 .await
                 .map_err(|_| ("select", "IMAP SELECT failed.".to_owned()))?;
-            let (select_ok, _, select_lines) = read_imap_tagged_lines(&mut reader, "A002")
+            let (select_ok, _, select_lines) = read_imap_tagged_lines(&mut reader, &select_tag)
                 .await
                 .map_err(|e| ("select", e))?;
             if !select_ok {
@@ -891,8 +875,10 @@ fn fetch_imap_raw(
                 }
             }
 
+            let fetch_tag = format!("A{tag_num:03}");
+            tag_num += 1;
             let fetch_cmd = format!(
-                "A003 UID FETCH {} (UID RFC822.SIZE BODY.PEEK[])\r\n",
+                "{fetch_tag} UID FETCH {} (UID RFC822.SIZE BODY.PEEK[])\r\n",
                 snap.uid
             );
             wr.write_all(fetch_cmd.as_bytes())
@@ -901,10 +887,13 @@ fn fetch_imap_raw(
             wr.flush()
                 .await
                 .map_err(|_| ("fetch", "IMAP FETCH failed.".to_owned()))?;
-            let raw = read_imap_fetch_raw(&mut reader, "A003", snap.uid, max_bytes)
+            let raw = read_imap_fetch_raw(&mut reader, &fetch_tag, snap.uid, max_bytes)
                 .await
                 .map_err(|e| ("fetch", e))?;
-            let _ = wr.write_all(b"A004 LOGOUT\r\n").await;
+            let logout_tag = format!("A{tag_num:03}");
+            let _ = wr
+                .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                .await;
             let _ = wr.flush().await;
             Ok(raw)
         });
@@ -1552,15 +1541,26 @@ fn remove_imap_source(
             caps.extend(extract_capabilities(&[auth_line]));
             caps.extend(extract_capabilities(&auth_lines));
 
+            let mut tag_num = 2usize;
+            let utf8_accept =
+                maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut tag_num).await;
+
             if !caps.iter().any(|c| c == "MOVE") {
-                if wr.write_all(b"A002 CAPABILITY\r\n").await.is_err() || wr.flush().await.is_err() {
+                let cap_tag = format!("A{tag_num:03}");
+                tag_num += 1;
+                if wr
+                    .write_all(format!("{cap_tag} CAPABILITY\r\n").as_bytes())
+                    .await
+                    .is_err()
+                    || wr.flush().await.is_err()
+                {
                     return ImapMoveOutcome::NotMoved(
                         "Local copy saved. Could not check IMAP CAPABILITY; original preserved."
                             .to_owned(),
                     );
                 }
                 if let Ok((cap_ok, cap_line, cap_lines)) =
-                    read_imap_tagged_lines(&mut reader, "A002").await
+                    read_imap_tagged_lines(&mut reader, &cap_tag).await
                 {
                     if cap_ok {
                         caps.extend(extract_capabilities(&[cap_line]));
@@ -1569,7 +1569,10 @@ fn remove_imap_source(
                 }
             }
             if !caps.iter().any(|c| c == "MOVE") {
-                let _ = wr.write_all(b"A009 LOGOUT\r\n").await;
+                let logout_tag = format!("A{tag_num:03}");
+                let _ = wr
+                    .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                    .await;
                 let _ = wr.flush().await;
                 return ImapMoveOutcome::NotMoved(
                     "Local copy saved. IMAP server does not support RFC 6851 MOVE; original preserved without EXPUNGE."
@@ -1577,9 +1580,12 @@ fn remove_imap_source(
                 );
             }
 
+            let select_tag = format!("A{tag_num:03}");
+            tag_num += 1;
+            let wire_src = encode_imap_wire_mailbox(&snap.folder_path, utf8_accept);
             let select_cmd = format!(
-                "A003 SELECT \"{}\"\r\n",
-                escape_imap_quoted(&snap.folder_path)
+                "{select_tag} SELECT \"{}\"\r\n",
+                escape_imap_quoted(&wire_src)
             );
             if wr.write_all(select_cmd.as_bytes()).await.is_err() || wr.flush().await.is_err() {
                 return ImapMoveOutcome::NotMoved(
@@ -1587,7 +1593,7 @@ fn remove_imap_source(
                 );
             }
             let Ok((select_ok, _, select_lines)) =
-                read_imap_tagged_lines(&mut reader, "A003").await
+                read_imap_tagged_lines(&mut reader, &select_tag).await
             else {
                 return ImapMoveOutcome::NotMoved(
                     "Local copy saved. IMAP SELECT failed before MOVE.".to_owned(),
@@ -1609,10 +1615,13 @@ fn remove_imap_source(
                 }
             }
 
+            let move_tag = format!("A{tag_num:03}");
+            tag_num += 1;
+            let wire_trash = encode_imap_wire_mailbox(trash, utf8_accept);
             let move_cmd = format!(
-                "A004 UID MOVE {} \"{}\"\r\n",
+                "{move_tag} UID MOVE {} \"{}\"\r\n",
                 snap.uid,
-                escape_imap_quoted(trash)
+                escape_imap_quoted(&wire_trash)
             );
             if wr.write_all(move_cmd.as_bytes()).await.is_err() || wr.flush().await.is_err() {
                 return ImapMoveOutcome::NotMoved(
@@ -1620,14 +1629,20 @@ fn remove_imap_source(
                         .to_owned(),
                 );
             }
-            match read_imap_tagged_lines(&mut reader, "A004").await {
+            match read_imap_tagged_lines(&mut reader, &move_tag).await {
                 Ok((true, _, _)) => {
-                    let _ = wr.write_all(b"A005 LOGOUT\r\n").await;
+                    let logout_tag = format!("A{tag_num:03}");
+                    let _ = wr
+                        .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                        .await;
                     let _ = wr.flush().await;
                     ImapMoveOutcome::Moved
                 }
                 Ok((false, _, _)) => {
-                    let _ = wr.write_all(b"A005 LOGOUT\r\n").await;
+                    let logout_tag = format!("A{tag_num:03}");
+                    let _ = wr
+                        .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                        .await;
                     let _ = wr.flush().await;
                     ImapMoveOutcome::NotMoved(
                         "Local copy saved. IMAP server refused UID MOVE; original preserved."
@@ -1681,16 +1696,23 @@ fn remove_imap_source(
 fn read_cross_mailbox_password(host: &dyn SpokeHost, account_id: &str) -> Result<String, String> {
     for key in [account_id.to_owned(), format!("{account_id}:imap")] {
         if let Ok(Some(raw)) = host.read_secret(&key) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                let candidate = parsed
-                    .get("password")
-                    .or_else(|| parsed.get("accessToken"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
-                if let Some(pw) = candidate {
-                    return Ok(pw.to_owned());
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
+                let has_cred_fields = obj.contains_key("password")
+                    || obj.contains_key("accessToken")
+                    || obj.contains_key("refreshToken");
+                if has_cred_fields {
+                    let candidate = obj
+                        .get("password")
+                        .or_else(|| obj.get("accessToken"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    if let Some(pw) = candidate {
+                        return Ok(pw.to_owned());
+                    }
+                    continue;
                 }
-            } else if !raw.is_empty() {
+            }
+            if !raw.is_empty() {
                 return Ok(raw);
             }
         }
@@ -3555,6 +3577,249 @@ mod tests {
         let _ = flood_srv.join();
         imap_srv.join().unwrap();
         tok_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_read_cross_mailbox_password_accepts_json_primitives_and_mutf7_transfer() {
+        let mut secrets = HashMap::new();
+        secrets.insert("acct-num".to_owned(), "123456".to_owned());
+        secrets.insert("acct-bool".to_owned(), "true".to_owned());
+        secrets.insert("acct-null".to_owned(), "null".to_owned());
+        secrets.insert("acct-obj".to_owned(), r#"{"password":"real-pw"}"#.to_owned());
+        secrets.insert(
+            "acct-empty-obj".to_owned(),
+            r#"{"password":"","accessToken":""}"#.to_owned(),
+        );
+        secrets.insert("acct-empty-obj:imap".to_owned(), "987654".to_owned());
+        secrets.insert("acct-noncred-json".to_owned(), r#"{"pw":1}"#.to_owned());
+
+        struct MemHost(HashMap<String, String>);
+        impl SpokeHost for MemHost {
+            fn profile_dir(&self) -> Option<&std::path::Path> {
+                None
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _ch: &str, _payload: Value) {}
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                Ok(self.0.get(account).cloned())
+            }
+            fn write_secret(&mut self, account: &str, val: &str) -> Result<(), String> {
+                self.0.insert(account.to_owned(), val.to_owned());
+                Ok(())
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                Ok(self.0.remove(account).is_some())
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn list_accounts(&self) -> Result<Value, String> {
+                Ok(Value::Array(Vec::new()))
+            }
+            fn open_external_url(&mut self, _url: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let host = MemHost(secrets);
+        assert_eq!(
+            read_cross_mailbox_password(&host, "acct-num").unwrap(),
+            "123456"
+        );
+        assert_eq!(
+            read_cross_mailbox_password(&host, "acct-bool").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            read_cross_mailbox_password(&host, "acct-null").unwrap(),
+            "null"
+        );
+        assert_eq!(
+            read_cross_mailbox_password(&host, "acct-obj").unwrap(),
+            "real-pw"
+        );
+        assert_eq!(
+            read_cross_mailbox_password(&host, "acct-empty-obj").unwrap(),
+            "987654"
+        );
+        assert_eq!(
+            read_cross_mailbox_password(&host, "acct-noncred-json").unwrap(),
+            r#"{"pw":1}"#
+        );
+
+        // Verify SELECT and UID MOVE encode non-ASCII / '&' folder paths as Modified UTF-7.
+        use std::io::{BufRead as _, Write as _};
+        use std::sync::Mutex;
+
+        struct TransferMemHost {
+            dir: PathBuf,
+            secrets: Arc<Mutex<HashMap<String, String>>>,
+        }
+        impl SpokeHost for TransferMemHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                Ok(self.secrets.lock().unwrap().get(account).cloned())
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.secrets
+                    .lock()
+                    .unwrap()
+                    .insert(account.to_owned(), secret_json.to_owned());
+                Ok(())
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                Ok(self.secrets.lock().unwrap().remove(account).is_some())
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r7-transfer-mutf7-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, message_id TEXT, gmail_id TEXT, is_draft INTEGER, draft_pending INTEGER);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO accounts VALUES ('t-m7','u@ex.test','u@ex.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1700000000,'U',NULL,'password','imap',NULL)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders VALUES ('t-m7','R&D','R&D',NULL,NULL),('t-m7','垃圾桶','垃圾桶','deleteditems',NULL)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('m-m7','t-m7','R&D',7,1,'<m@ex.test>',NULL,0,0)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let captured_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cmds_srv = Arc::clone(&captured_cmds);
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let raw_mime = b"From: a@ex.test\r\nSubject: mUTF7\r\n\r\nBody";
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE] ready\r\n");
+                let _ = s.flush();
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    cmds_srv.lock().unwrap().push(cmd.clone());
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    if cmd.starts_with("A001 LOGIN ") {
+                        let _ = s.write_all(b"A001 OK login ok\r\n");
+                    } else if cmd.contains(" SELECT ") {
+                        let _ = s.write_all(
+                            format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{tag} OK SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if cmd.contains(" UID FETCH ") {
+                        let resp = format!(
+                            "* 1 FETCH (UID 7 RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                            raw_mime.len(),
+                            raw_mime.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.write_all(raw_mime);
+                        let _ = s.write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes());
+                    } else if cmd.contains(" UID MOVE ") {
+                        let _ = s.write_all(format!("{tag} OK UID MOVE\r\n").as_bytes());
+                    } else if cmd.ends_with(" LOGOUT") {
+                        let _ = s.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let secrets = Arc::new(Mutex::new(HashMap::from([(
+            "t-m7".to_owned(),
+            "123456".to_owned(),
+        )])));
+        let mut h = TransferMemHost {
+            dir: dir.clone(),
+            secrets,
+        };
+        let _loopback = LoopbackGuard::set(json!({ "imapPort": port }));
+        let fetched = fetch_source_raw(
+            &mut h,
+            &TransferFetchRequest {
+                account_id: "t-m7".into(),
+                folder_path: "R&D".into(),
+                uid: 7,
+                uid_validity: 1,
+                gmail_id: None,
+                max_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(fetched, raw_mime);
+
+        let moved = remove_transfer_source(
+            &mut h,
+            &TransferRemoveRequest {
+                account_id: "t-m7".into(),
+                email_id: "m-m7".into(),
+                folder_path: "R&D".into(),
+                uid: 7,
+                uid_validity: 1,
+                gmail_id: None,
+                rfc_message_id: None,
+                source_key: "t-m7:R&D:7".into(),
+            },
+        );
+        assert!(matches!(moved, TransferRemoveOutcome::Removed { .. }), "{moved:?}");
+
+        let cmds = captured_cmds.lock().unwrap();
+        assert!(
+            cmds.iter().any(|c| c.contains("SELECT \"R&-D\"")),
+            "expected mUTF-7 SELECT \"R&-D\" in {cmds:?}"
+        );
+        let expected_trash_wire = crate::transport::encode_imap_mutf7("垃圾桶");
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains(&format!("UID MOVE 7 \"{expected_trash_wire}\""))),
+            "expected mUTF-7 UID MOVE to Trash ({expected_trash_wire}) in {cmds:?}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -390,6 +390,19 @@ assert(
   `Unsafe host:getDebugLog path was not rejected: ${JSON.stringify(debugExportRejected)}`,
 );
 
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", path: "relative/unsafe-timeline.md" });
+const timelineBypassRejected = await morrow.invoke("timeline:export", {
+  id: "00000000-0000-4000-8000-000000000001",
+  revision: 1,
+  format: "markdown",
+  confirmed: true,
+  targetPath: "relative/should-be-ignored-by-shell.md",
+});
+assert(
+  timelineBypassRejected?.success === false && timelineBypassRejected.error?.code === "invalid",
+  `Windows timeline:export with pre-filled targetPath bypassed Save panel queue: ${JSON.stringify(timelineBypassRejected)}`,
+);
+
 await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", scratchFilename: "saved-notes.txt" });
 const downloaded = await morrow.invoke("mail:downloadAttachment", {
   accountId: "syn-live",
@@ -462,6 +475,39 @@ for (const [attId, filename] of [["att-bat", "script.bat"], ["att-lnk", "shortcu
     `Dangerous ${filename} must downgrade to folder selection: ${JSON.stringify(dangerousAction)}`,
   );
 }
+
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", scratchFilename: "saved-notes-2.txt" });
+const downloadedForFail = await morrow.invoke("mail:downloadAttachment", {
+  accountId: "syn-live",
+  emailId: "msg-2",
+  attachmentId: "att-txt",
+  filename: "notes.txt",
+  renameStem: "saved-notes-2",
+});
+assert(
+  downloadedForFail?.success === true && typeof downloadedForFail.data?.savedLocation?.token === "string",
+  `Second mail:downloadAttachment failed: ${JSON.stringify(downloadedForFail)}`,
+);
+await morrow.invoke("live:smokeWindowAction", { action: "failNextShellAction" });
+const revealFail = await morrow.invoke("mail:revealSavedAttachment", {
+  token: downloadedForFail.data.savedLocation.token,
+});
+assert(
+  revealFail?.success === false && revealFail.error?.code === "invalid",
+  `mail:revealSavedAttachment did not fail closed on reveal failure: ${JSON.stringify(revealFail)}`,
+);
+
+await morrow.invoke("live:smokeWindowAction", { action: "failNextShellAction" });
+const openFail = await morrow.invoke("mail:openAttachmentExternally", {
+  accountId: "syn-live",
+  emailId: "msg-2",
+  attachmentId: "att-txt",
+  filename: "notes.txt",
+});
+assert(
+  openFail?.success === false && openFail.error?.code === "invalid",
+  `mail:openAttachmentExternally did not fail closed on launch failure: ${JSON.stringify(openFail)}`,
+);
 
 // 7. Unknown channels remain rejected, and credential / destructive boundaries fail closed
 for (const [channel, payload] of [

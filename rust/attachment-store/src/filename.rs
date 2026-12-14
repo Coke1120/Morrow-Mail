@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
 use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::js;
 
@@ -129,4 +130,64 @@ pub fn native_selection(basename: &str, original: &str) -> bool {
 
 pub fn native_target(target: &str, original: &str, style: PathStyle) -> bool {
     style.is_absolute(target) && native_selection(style.basename(target), original)
+}
+
+pub(crate) fn trim_to_bytes(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+pub(crate) fn normalize_leaf_parts(raw_name: &str, normalize_nfc: bool) -> (String, String) {
+    let clean = controls().replace_all(raw_name, "");
+    let basename = PathStyle::Windows
+        .basename(&clean)
+        .replace(['<', '>', ':', '"', '|', '?', '*'], "_");
+    let trimmed = js::trim(&basename).trim_end_matches(['.', ' ']);
+    let mut name: String = if normalize_nfc {
+        trimmed.nfc().collect()
+    } else {
+        trimmed.to_owned()
+    };
+    if name.is_empty() {
+        name = "attachment".into();
+    }
+    if device_name(&name) {
+        name.insert(0, '_');
+    }
+    let dot = name
+        .rfind('.')
+        .filter(|&i| i > 0 && name.len() - i <= 16)
+        .unwrap_or(name.len());
+    (name[..dot].to_owned(), name[dot..].to_owned())
+}
+
+pub(crate) fn fit_leaf(stem: &str, extension: &str, suffix: &str, max_bytes: usize) -> String {
+    let room = max_bytes.saturating_sub(suffix.len() + extension.len());
+    let clipped = |limit: usize| {
+        let part = trim_to_bytes(stem, limit).trim_end_matches(['.', ' ']);
+        if part.is_empty() {
+            trim_to_bytes("attachment", limit)
+        } else {
+            part
+        }
+    };
+    let candidate = format!("{}{suffix}{extension}", clipped(room));
+    if device_name(&candidate) {
+        format!("_{}{suffix}{extension}", clipped(room.saturating_sub(1)))
+    } else {
+        candidate
+    }
+}
+
+pub(crate) fn sanitize_leaf(raw_name: &str, max_bytes: usize) -> String {
+    let (stem, extension) = normalize_leaf_parts(raw_name, false);
+    let candidate = fit_leaf(&stem, &extension, "", max_bytes);
+    if candidate.is_empty() {
+        "attachment".into()
+    } else {
+        candidate
+    }
 }
