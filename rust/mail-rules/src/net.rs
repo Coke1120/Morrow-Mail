@@ -747,6 +747,7 @@ fn parse_http_bytes(raw: &[u8]) -> Result<ApiResponse, ApiError> {
 fn decode_chunked_bytes(input: &[u8]) -> Result<Vec<u8>, ApiError> {
     let mut out = Vec::new();
     let mut rest = input;
+    let mut saw_terminator = false;
     while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
         let len_line = &rest[..pos];
         let hex_bytes = len_line.split(|&b| b == b';').next().unwrap_or(&[]);
@@ -757,7 +758,8 @@ fn decode_chunked_bytes(input: &[u8]) -> Result<Vec<u8>, ApiError> {
             .map_err(|_| ApiError::new("provider", "Malformed HTTP chunk size."))?;
         let after = &rest[pos + 2..];
         if len == 0 {
-            return Ok(out);
+            saw_terminator = true;
+            break;
         }
         if after.len() < len {
             return Err(ApiError::new("provider", "Truncated HTTP chunked body.").retryable(true));
@@ -770,7 +772,17 @@ fn decode_chunked_bytes(input: &[u8]) -> Result<Vec<u8>, ApiError> {
             ));
         }
         let next = &after[len..];
-        rest = next.strip_prefix(b"\r\n").unwrap_or(next);
+        let Some(rem) = next.strip_prefix(b"\r\n") else {
+            return if next.len() < 2 && b"\r\n".starts_with(next) {
+                Err(ApiError::new("provider", "Truncated HTTP chunked body.").retryable(true))
+            } else {
+                Err(ApiError::new("provider", "Malformed HTTP chunk framing."))
+            };
+        };
+        rest = rem;
+    }
+    if !saw_terminator {
+        return Err(ApiError::new("provider", "Truncated HTTP chunked body.").retryable(true));
     }
     Ok(out)
 }
@@ -1201,6 +1213,22 @@ pub(crate) mod tests {
         // Truncated chunk fails closed.
         let bad = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabc\r\n";
         assert!(parse_http_bytes(bad).is_err());
+
+        // Missing terminating 0\r\n chunk or missing \r\n after chunk data must fail closed (retryable).
+        for truncated in [
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0".as_slice(),
+        ] {
+            let err = parse_http_bytes(truncated).unwrap_err();
+            assert_eq!(err.code, "provider");
+            assert!(err.retryable, "truncated chunked response must be retryable");
+        }
+        let bad_framing =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n";
+        assert!(parse_http_bytes(bad_framing).is_err());
 
         #[cfg(unix)]
         {

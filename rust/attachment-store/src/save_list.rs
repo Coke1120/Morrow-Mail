@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::filename::{controls, device_name, portable_leaf, PathStyle};
+use crate::filename::{fit_leaf, normalize_leaf_parts, portable_leaf, PathStyle};
 use crate::{js, EntryIdentity, Error, FILE_BYTES, ZIP_BYTES};
 
 const NAME_BYTES: usize = 120;
@@ -64,56 +64,20 @@ fn name_key(name: &str) -> String {
     name.nfc().collect::<String>().to_uppercase()
 }
 
-fn trim_to_bytes(text: &str, limit: usize) -> &str {
-    let mut end = text.len().min(limit);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
 fn output_name(
     raw_name: &Value,
     taken: &mut HashSet<String>,
     cursors: &mut HashMap<String, usize>,
 ) -> String {
     let raw_name = js::string_or_empty(raw_name);
-    let clean = controls().replace_all(&raw_name, "");
-    let basename = PathStyle::Windows
-        .basename(&clean)
-        .replace(['<', '>', ':', '"', '|', '?', '*'], "_");
-    let mut name: String = js::trim(&basename)
-        .trim_end_matches(['.', ' '])
-        .nfc()
-        .collect();
-    if name.is_empty() {
-        name = "attachment".into();
-    }
-    if device_name(&name) {
-        name.insert(0, '_');
-    }
-    let dot = name
-        .rfind('.')
-        .filter(|&i| i > 0 && name.len() - i <= 16)
-        .unwrap_or(name.len());
-    let (stem, extension) = name.split_at(dot);
-    let fit = |suffix: &str| {
-        let room = NAME_BYTES - suffix.len() - extension.len();
-        let clipped = |limit| trim_to_bytes(stem, limit).trim_end_matches(['.', ' ']);
-        let candidate = format!("{}{suffix}{extension}", clipped(room));
-        if device_name(&candidate) {
-            format!("_{}{suffix}{extension}", clipped(room - 1))
-        } else {
-            candidate
-        }
-    };
-    let mut candidate = fit("");
+    let (stem, extension) = normalize_leaf_parts(&raw_name, true);
+    let mut candidate = fit_leaf(&stem, &extension, "", NAME_BYTES);
     if candidate.is_empty() {
         candidate = "attachment".into();
     }
     let next = cursors.entry(name_key(&candidate)).or_insert(2);
     while !taken.insert(name_key(&candidate)) {
-        candidate = fit(&format!("-{next}"));
+        candidate = fit_leaf(&stem, &extension, &format!("-{next}"), NAME_BYTES);
         *next += 1;
     }
     candidate
@@ -229,5 +193,33 @@ mod tests {
         assert_eq!(check_target(&created, Some(&created)), Ok(()));
         assert_eq!(check_target(&created, Some(&recycled)), Err(PATH_CHANGED));
         assert_eq!(check_target(&created, None), Err(PATH_CHANGED));
+    }
+
+    #[test]
+    fn plan_avoids_hidden_dotfile_for_pure_dot_stems() {
+        let dir = if cfg!(windows) {
+            serde_json::json!("C:\\temp")
+        } else {
+            serde_json::json!("/tmp")
+        };
+        let style = PathStyle::native();
+        let dots_130 = format!("{}.txt", ".".repeat(130));
+        let sources = serde_json::json!([
+            { "accountId": "a1", "emailId": "e1", "attachmentId": "1", "filename": "..txt" },
+            { "accountId": "a1", "emailId": "e1", "attachmentId": "2", "filename": ". .txt" },
+            { "accountId": "a1", "emailId": "e1", "attachmentId": "3", "filename": dots_130 },
+            { "accountId": "a1", "emailId": "e1", "attachmentId": "4", "filename": ".hidden" },
+        ]);
+        let rows = plan(&dir, &sources, &[], style).unwrap();
+        let names: Vec<&str> = rows.iter().map(|r| r.filename.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "attachment.txt",
+                "attachment-2.txt",
+                "attachment-3.txt",
+                ".hidden"
+            ]
+        );
     }
 }

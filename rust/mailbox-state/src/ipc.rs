@@ -1523,4 +1523,65 @@ mod tests {
         .unwrap();
         assert_eq!(mark_after["value"]["data"]["pending"].as_array().unwrap().len(), 1);
     }
+
+    #[test]
+    fn r7_accept_all_rolls_back_projection_and_fails_when_mail_actions_insert_aborts() {
+        let mut host = TestHost::new("accept-all-tx-rollback");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mail_actions (
+                id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                account_id TEXT NOT NULL, generation INTEGER NOT NULL, intent_json TEXT NOT NULL,
+                prior_json TEXT NOT NULL, prior_row_json TEXT, source_json TEXT NOT NULL,
+                phase TEXT NOT NULL, receipt TEXT, error TEXT, undo_op_id TEXT,
+                created_at INTEGER NOT NULL, reconciled_at INTEGER
+            );
+            CREATE TRIGGER abort_mail_actions_insert
+            BEFORE INSERT ON mail_actions
+            BEGIN
+                SELECT RAISE(ABORT, 'injected mail_actions insert failure');
+            END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let reply = dispatch(
+            &mut host,
+            "mail:markRead",
+            &json!({ "emailId": "m_uid5", "isRead": true }),
+        )
+        .unwrap();
+        assert_ne!(
+            reply["value"]["success"], true,
+            "failed mail_actions insert must not return success: true: {reply}"
+        );
+        assert!(
+            host.events.is_empty(),
+            "rolled-back accept_all must emit no events: {:?}",
+            host.events
+        );
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let unread: i64 = conn
+            .query_row("SELECT unread FROM messages WHERE id = 'm_uid5'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unread, 1, "messages.unread must roll back to 1");
+        let action_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM mail_actions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(action_count, 0);
+
+        let extreme = dispatch(
+            &mut host,
+            "mail:snoozeThread",
+            &json!({
+                "accountId": "a1",
+                "threadId": "t2",
+                "snoozedUntil": "292278994-08-17T07:12:56Z"
+            }),
+        )
+        .unwrap();
+        assert_eq!(extreme["value"]["success"], false);
+        assert_eq!(extreme["value"]["error"]["code"], "snoozed_until_in_past");
+    }
 }

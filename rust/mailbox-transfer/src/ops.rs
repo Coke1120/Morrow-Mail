@@ -1623,7 +1623,7 @@ pub fn handle_rename_provider_folder(
     let old_name = provider_folder_name(source).unwrap_or(folder_id);
     let (patch_url, patch_body) = if provider == "google" {
         (
-            format!("{base}/labels/{actual_id}"),
+            format!("{base}/labels/{}", percent_encode_segment(actual_id)),
             json!({ "name": name }),
         )
     } else {
@@ -1823,7 +1823,7 @@ pub fn handle_move_provider_folder(
         for (idx, (lbl_id, old_path, next_path)) in moves.iter().enumerate() {
             let res = http_json(
                 "PATCH",
-                &format!("{base}/labels/{lbl_id}"),
+                &format!("{base}/labels/{}", percent_encode_segment(lbl_id)),
                 token,
                 Some(&json!({ "name": next_path })),
             );
@@ -2195,7 +2195,10 @@ pub fn handle_modify_message_labels(
         .unwrap_or_else(|| Value::Array(Vec::new()));
     let res = http_json(
         "POST",
-        &format!("{base}/messages/{provider_id}/modify"),
+        &format!(
+            "{base}/messages/{}/modify",
+            percent_encode_segment(&provider_id)
+        ),
         secret.access_token.as_deref().unwrap_or(""),
         Some(&json!({
             "addLabelIds": add_labels,
@@ -3059,9 +3062,10 @@ fn commit_pending_folder_delete_with(
         }
     };
     let mut token = active_secret.access_token.as_deref().unwrap_or("").to_owned();
+    let enc_target_id = percent_encode_segment(&target_provider_id);
     let mut res = http_json(
         "DELETE",
-        &format!("{base}/labels/{target_provider_id}"),
+        &format!("{base}/labels/{enc_target_id}"),
         &token,
         None,
     );
@@ -3079,7 +3083,7 @@ fn commit_pending_folder_delete_with(
                     token = refreshed_tok;
                     res = http_json(
                         "DELETE",
-                        &format!("{base}/labels/{target_provider_id}"),
+                        &format!("{base}/labels/{enc_target_id}"),
                         &token,
                         None,
                     );
@@ -4288,6 +4292,12 @@ fn base64_url_decode(encoded: &str) -> Result<Vec<u8>, OpError> {
 }
 
 fn percent_encode_segment(seg: &str) -> String {
+    if seg == "." {
+        return "%2E".to_owned();
+    }
+    if seg == ".." {
+        return "%2E%2E".to_owned();
+    }
     let mut out = String::with_capacity(seg.len());
     for b in seg.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -6773,7 +6783,7 @@ fn verify_mock_http_readback(
     }
     let read_res = http_json(
         "GET",
-        &format!("{dest_base}/messages/{dest_id}"),
+        &format!("{dest_base}/messages/{}", percent_encode_segment(dest_id)),
         dest_token,
         None,
     );
@@ -7202,20 +7212,27 @@ pub fn handle_cross_mailbox_move_with_transport(
             let dest_acc = load_account(&mail_db, dest_acc_id)?
                 .ok_or_else(|| OpError::new("move_review", "Destination mailbox not found."))?;
             let dest_folders = load_folders(&mail_db, &dest_acc.id)?;
-            let dest_folder_name = dest_folders
+            let dest_folder = dest_folders
                 .iter()
                 .find(|f| {
                     f.path == dest_folder_id
                         || (!f.provider_id.is_empty() && f.provider_id == dest_folder_id)
                 })
-                .map(|f| f.name.clone())
-                .unwrap_or_else(|| dest_folder_id.to_string());
+                .ok_or_else(|| {
+                    OpError::new(
+                        "move_conflict",
+                        "Destination folder is no longer available.",
+                    )
+                })?;
+            let resolved_dest_folder_id = &dest_folder.path;
+            let dest_folder_name = &dest_folder.name;
 
             let mut ids = Vec::with_capacity(items.len());
             let mut entries = Vec::with_capacity(items.len());
-            let mut source_acc_id = String::new();
+            let mut source_acc_id: Option<String> = None;
             let mut source_labels = Vec::<String>::new();
-            let dest_key = sha256_hex(format!("{}:{}", dest_acc.id, dest_folder_id).as_bytes());
+            let dest_key =
+                sha256_hex(format!("{}:{}", dest_acc.id, resolved_dest_folder_id).as_bytes());
 
             for item in items {
                 let email_id = item
@@ -7262,7 +7279,16 @@ pub fn handle_cross_mailbox_move_with_transport(
                 if !source_labels.contains(&src_acc.email) {
                     source_labels.push(src_acc.email.clone());
                 }
-                source_acc_id = src_acc.id;
+                if let Some(prev) = &source_acc_id {
+                    if prev != &src_acc.id {
+                        return Err(OpError::new(
+                            "move_review",
+                            "Move messages from one source mailbox at a time.",
+                        ));
+                    }
+                } else {
+                    source_acc_id = Some(src_acc.id);
+                }
                 let mut copy_receipt_id = String::new();
                 if let Some(raw) = msg.raw_bytes.as_ref().filter(|b| !b.is_empty()) {
                     let raw_sha = sha256_hex(raw);
@@ -7326,9 +7352,9 @@ pub fn handle_cross_mailbox_move_with_transport(
             let review_id = next_id("mrev");
             let ticket = MoveReviewTicket {
                 id: review_id.clone(),
-                source_account_id: source_acc_id,
+                source_account_id: source_acc_id.unwrap_or_default(),
                 dest_account_id: dest_acc.id.clone(),
-                dest_folder_id: dest_folder_id.to_string(),
+                dest_folder_id: resolved_dest_folder_id.clone(),
                 sources: ids.clone(),
                 created_at_secs: now_secs(),
             };
@@ -7343,7 +7369,7 @@ pub fn handle_cross_mailbox_move_with_transport(
             Ok(json!({
                 "reviewId": review_id,
                 "accountId": dest_acc.id,
-                "folderId": dest_folder_id,
+                "folderId": resolved_dest_folder_id,
                 "sourceCount": ids.len(),
                 "count": ids.len(),
                 "sourceIds": ids,
@@ -7389,6 +7415,12 @@ pub fn handle_cross_mailbox_move_with_transport(
 
             let msg = load_message(&mail_db, email_id)?
                 .ok_or_else(|| OpError::new("move_review", "Source message no longer exists."))?;
+            if msg.account_id != ticket.source_account_id {
+                return Err(OpError::new(
+                    "move_conflict",
+                    "Source mailbox changed after review.",
+                ));
+            }
             if let Some(hint) = payload.get("accountId").and_then(Value::as_str) {
                 if hint != msg.account_id {
                     return Err(OpError::new(
@@ -8855,6 +8887,218 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_move_review_resolves_provider_id_and_rejects_mixed_source_accounts() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-move-review-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let raw = b"From: a@gmail.com\r\nSubject: Provider ID Move\r\n\r\nBody\r\n";
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, raw_mime BLOB);
+             INSERT INTO accounts VALUES
+               ('g1', 'g1@gmail.com', 'g1@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, '', 993, 1),
+               ('g2', 'g2@gmail.com', 'g2@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, '', 993, 1),
+               ('dst', 'dst@gmail.com', 'dst@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, '', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity) VALUES
+               ('g1', 'Clients', 'Clients', '', 'Label_Clients', 1),
+               ('g2', 'Clients', 'Clients', '', 'Label_Clients', 1),
+               ('dst', 'Archive', 'Archive', '', 'Label_Archive', 1);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, gmail_id, raw_mime) VALUES
+               ('m1', 'g1', 'Clients', 10, 1, '<m1@g>', 'gm1', ?1),
+               ('m2', 'g2', 'Clients', 11, 1, '<m2@g>', 'gm2', ?1)",
+            rusqlite::params![raw.as_slice()],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Seed a verified copy receipt keyed on destination path ("Archive") as Copy review writes it.
+        let copy_db = open_copy_journal(&dir.join("copy-recovery.sqlite")).unwrap();
+        let raw_sha = sha256_hex(raw);
+        let src_key = sha256_hex(format!("g1:Clients:10:gm1:{raw_sha}").as_bytes());
+        let dest_key = sha256_hex(b"dst:Archive");
+        let copy_key = sha256_hex(format!("{src_key}:{dest_key}").as_bytes());
+        let receipt_body = json!({
+            "id": "copy-prov-1",
+            "copyKey": copy_key,
+            "sourceKey": src_key,
+            "destinationKey": dest_key,
+            "phase": "verified",
+            "rawSha": raw_sha,
+            "source": { "accountId": "g1", "emailId": "m1", "folderPath": "Clients" },
+            "destination": { "accountId": "dst", "folderId": "Archive" }
+        });
+        save_copy_receipt(
+            &copy_db,
+            "copy-prov-1",
+            &copy_key,
+            &src_key,
+            &dest_key,
+            CopyPhase::Verified,
+            1_000,
+            &receipt_body,
+        )
+        .unwrap();
+        drop(copy_db);
+
+        let read_secret = |_k: &str| Ok(None);
+        let mut plaintext = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+
+        // 1. Passing destination provider_id ("Label_Archive") resolves folderId to path ("Archive") and matches copyReceiptId.
+        let rev = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst",
+                "folderId": "Label_Archive",
+                "items": [{ "emailId": "m1", "accountId": "g1" }]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut plaintext,
+        )
+        .unwrap();
+        assert_eq!(rev["folderId"], "Archive");
+        assert_eq!(rev["entries"][0]["copyReceiptId"], "copy-prov-1");
+
+        // 2. Mixed source accounts must be rejected in Move review.
+        let mixed_err = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst",
+                "folderId": "Archive",
+                "items": [
+                    { "emailId": "m1", "accountId": "g1" },
+                    { "emailId": "m2", "accountId": "g2" }
+                ]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut plaintext,
+        )
+        .unwrap_err();
+        assert_eq!(mixed_err.code, "move_review");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_gmail_url_segment_encoding_blocks_path_traversal_and_query_injection() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-url-enc-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE gmail_messages (account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO accounts VALUES ('g1', 'u@gmail.com', 'u@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total) VALUES
+               ('g1', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 1);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, gmail_id, subject, unread) VALUES
+               ('m-inj', 'g1', 'INBOX', 10, 1, 'th-1', '../other?x=1#frag', 'Inj', 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let seen_paths: std::sync::Arc<Mutex<Vec<String>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen_paths_srv = std::sync::Arc::clone(&seen_paths);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                seen_paths_srv.lock().unwrap().push(target);
+                let resp = json!({ "id": "../other?x=1#frag", "labelIds": ["INBOX"] }).to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let secret = json!({
+            "accessToken": "tok-enc",
+            "apiBaseUrl": format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let read_secret = |_k: &str| Ok(Some(secret.clone()));
+        let res = handle_modify_message_labels(
+            &dir,
+            &json!({
+                "accountId": "g1",
+                "emailId": "m-inj",
+                "addLabelIds": ["STARRED"],
+                "removeLabelIds": []
+            }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(res["labelIds"], json!(["INBOX"]));
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        let paths = seen_paths.lock().unwrap();
+        assert_eq!(
+            paths.as_slice(),
+            &["/gmail/v1/users/me/messages/..%2Fother%3Fx%3D1%23frag/modify"]
+        );
+        assert_eq!(percent_encode_segment(".."), "%2E%2E");
+        assert_eq!(percent_encode_segment("."), "%2E");
         let _ = fs::remove_dir_all(&dir);
     }
 }

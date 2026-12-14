@@ -2422,12 +2422,7 @@ fn resolve_save_target(payload: &Value, default_filename: &str) -> Result<PathBu
     if let Some(dir_str) = payload.get("directory").and_then(Value::as_str) {
         let dir = PathBuf::from(dir_str);
         let (real_dir, _) = fs_nofollow::inspect_regular_dir(&dir)?;
-        let leaf = PathStyle::native().basename(default_filename);
-        let leaf = if leaf.is_empty() || leaf == "." || leaf == ".." {
-            "attachment"
-        } else {
-            leaf
-        };
+        let leaf = filename::sanitize_leaf(default_filename, 240);
         return Ok(real_dir.join(leaf));
     }
     Err(err("cancelled", "cancelled"))
@@ -2713,5 +2708,37 @@ mod tests {
             );
             assert_eq!(fs::read(&written).unwrap(), b"hello");
         }
+    }
+
+    #[test]
+    fn resolve_save_target_directory_sanitizes_controls_trailing_dots_and_device_names() {
+        let dir = TempDirGuard::new("resolve-save-dir");
+        let real_dir = fs::canonicalize(&dir.0).unwrap();
+        let payload = json!({ "directory": &dir.0 });
+
+        assert_eq!(
+            resolve_save_target(&payload, "dir/CON.txt. ").unwrap(),
+            real_dir.join("_CON.txt")
+        );
+        assert_eq!(
+            resolve_save_target(&payload, "bad\x07\u{202e}name.pdf . ").unwrap(),
+            real_dir.join("badname.pdf")
+        );
+        assert_eq!(
+            resolve_save_target(&payload, "..txt").unwrap(),
+            real_dir.join("attachment.txt")
+        );
+        assert_eq!(
+            resolve_save_target(&payload, "aux. ").unwrap(),
+            real_dir.join("_aux")
+        );
+        assert_eq!(
+            resolve_save_target(&payload, "a/..\\COM1.zip").unwrap(),
+            real_dir.join("_COM1.zip")
+        );
+        assert_eq!(
+            resolve_save_target(&payload, "...   ").unwrap(),
+            real_dir.join("attachment")
+        );
     }
 }
