@@ -939,12 +939,58 @@ struct Command {
     stop_batch: bool,
 }
 
+fn verify_payload_account_targets(
+    conn: &Connection,
+    channel: &str,
+    payload: &Value,
+) -> Result<(), StateError> {
+    let mismatch_err = || StateError::new("email-gone", "That message is no longer in this mailbox.");
+    let top_acc_val = payload.get("accountId").filter(|v| !v.is_null());
+    if top_acc_val.is_some_and(|v| v.as_str().is_none()) {
+        return Err(mismatch_err());
+    }
+    let top_acc = top_acc_val.and_then(Value::as_str);
+
+    let mut check_targets: Vec<(Option<&str>, Option<&str>)> = Vec::new();
+    if channel.ends_with("Batch") {
+        if let Some(items) = payload.get("items").and_then(Value::as_array) {
+            for item in items {
+                let item_acc_val = item.get("accountId").filter(|v| !v.is_null());
+                if item_acc_val.is_some_and(|v| v.as_str().is_none()) {
+                    return Err(mismatch_err());
+                }
+                check_targets.push((
+                    item_acc_val.and_then(Value::as_str).or(top_acc),
+                    item.get("emailId")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str),
+                ));
+            }
+        }
+    } else if let Some(id) = payload.get("emailId").and_then(Value::as_str) {
+        check_targets.push((top_acc, Some(id)));
+    }
+
+    for (hint_acc, msg_id) in check_targets {
+        if let (Some(acc), Some(id)) = (hint_acc, msg_id.filter(|s| !s.is_empty())) {
+            if let Some(row) = load_message(conn, id)? {
+                if row.account_id != acc {
+                    return Err(mismatch_err());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ids_from(conn: &Connection, channel: &str, params: &Value) -> Vec<String> {
     let mut ids = Vec::new();
-    if matches!(
+    let is_thread = matches!(
         channel,
         "mail:threadArchive" | "mail:threadTrash" | "mail:threadMove"
-    ) {
+    );
+    let is_batch = channel.ends_with("Batch");
+    if is_thread {
         if let (Some(account_id), Some(thread_id)) = (
             params.get("accountId").and_then(Value::as_str),
             params.get("threadId").and_then(Value::as_str),
@@ -968,18 +1014,19 @@ fn ids_from(conn: &Connection, channel: &str, params: &Value) -> Vec<String> {
             }
         }
     }
-    if let Some(items) = params.get("items").and_then(Value::as_array) {
-        for item in items {
-            if let Some(id) = item
-                .get("emailId")
-                .or_else(|| item.get("id"))
-                .and_then(Value::as_str)
-            {
-                ids.push(id.to_string());
+    if is_batch {
+        if let Some(items) = params.get("items").and_then(Value::as_array) {
+            for item in items {
+                if let Some(id) = item
+                    .get("emailId")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    ids.push(id.to_string());
+                }
             }
         }
-    }
-    if let Some(id) = params.get("emailId").and_then(Value::as_str) {
+    } else if let Some(id) = params.get("emailId").and_then(Value::as_str) {
         ids.push(id.to_string());
     }
     let mut seen = HashSet::new();
@@ -1281,7 +1328,18 @@ fn accept_all(
                 }
             }
 
+            if stopped {
+                outcomes.push(json!({
+                    "id": if cmd.message_id.is_empty() { cmd.op_id.unwrap_or_default() } else { cmd.message_id },
+                    "status": "not_attempted",
+                    "kind": cmd.intent.get("kind").and_then(Value::as_str).unwrap_or(""),
+                }));
+                continue;
+            }
             if let Some((err_msg, _)) = cmd.error {
+                if cmd.stop_batch {
+                    stopped = true;
+                }
                 outcomes.push(json!({
                     "id": if cmd.message_id.is_empty() { cmd.op_id.unwrap_or_default() } else { cmd.message_id },
                     "status": "failed",
@@ -1290,18 +1348,12 @@ fn accept_all(
                 }));
                 continue;
             }
-            if stopped {
-                outcomes.push(json!({
-                    "id": cmd.message_id,
-                    "status": "not_attempted",
-                    "kind": cmd.intent.get("kind").and_then(Value::as_str).unwrap_or(""),
-                }));
-                continue;
-            }
             let kind = cmd.intent.get("kind").and_then(Value::as_str).unwrap_or("");
             let row = load_message(conn, &cmd.message_id).ok().flatten();
             if row.is_none() && kind != "undo" {
-                stopped = true;
+                if cmd.stop_batch {
+                    stopped = true;
+                }
                 outcomes.push(json!({
                     "id": cmd.message_id,
                     "status": "failed",
@@ -1311,6 +1363,9 @@ fn accept_all(
                 continue;
             }
             if let Err(err_msg) = assert_identity_ready(conn, &cmd.message_id) {
+                if cmd.stop_batch {
+                    stopped = true;
+                }
                 let proj = display_of(row.as_ref());
                 outcomes.push(json!({
                     "id": cmd.message_id,
@@ -1610,8 +1665,12 @@ pub fn handle_action(
                     let Ok(Some(row)) = load_message(&conn, id) else {
                         continue;
                     };
-                    if let Some(acc) = item.get("accountId").and_then(Value::as_str) {
-                        if row.account_id != acc {
+                    if let Some(acc_val) = item
+                        .get("accountId")
+                        .filter(|v| !v.is_null())
+                        .or_else(|| payload.get("accountId").filter(|v| !v.is_null()))
+                    {
+                        if acc_val.as_str() != Some(row.account_id.as_str()) {
                             continue;
                         }
                     }
@@ -1664,6 +1723,7 @@ pub fn handle_action(
                     .and_then(Value::as_bool)
                     .unwrap_or(true)
             };
+            verify_payload_account_targets(&conn, channel, payload)?;
             let ids = ids_from(&conn, channel, payload);
             if ids.is_empty() {
                 return Err(StateError::new("invalid", "Select at least one message."));
@@ -1705,6 +1765,7 @@ pub fn handle_action(
                 .get("isStarred")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| StateError::new("flags", "Star needs a true or false value."))?;
+            verify_payload_account_targets(&conn, channel, payload)?;
             let ids = ids_from(&conn, channel, payload);
             if ids.is_empty() {
                 return Err(StateError::new("invalid", "Select at least one message."));
@@ -1806,34 +1867,7 @@ pub fn handle_action(
                 }
             }
 
-            let mut check_targets = Vec::new();
-            if let Some(items) = payload.get("items").and_then(Value::as_array) {
-                for item in items {
-                    check_targets.push((
-                        item.get("accountId")
-                            .or_else(|| payload.get("accountId"))
-                            .and_then(Value::as_str),
-                        item.get("emailId")
-                            .or_else(|| item.get("id"))
-                            .and_then(Value::as_str),
-                    ));
-                }
-            }
-            if let Some(id) = payload.get("emailId").and_then(Value::as_str) {
-                check_targets.push((payload.get("accountId").and_then(Value::as_str), Some(id)));
-            }
-            for (hint_acc, msg_id) in check_targets {
-                if let (Some(acc), Some(id)) = (hint_acc, msg_id) {
-                    if let Some(row) = load_message(&conn, id)? {
-                        if row.account_id != acc {
-                            return Err(StateError::new(
-                                "email-gone",
-                                "That message is no longer in this mailbox.",
-                            ));
-                        }
-                    }
-                }
-            }
+            verify_payload_account_targets(&conn, channel, payload)?;
 
             let ids = ids_from(&conn, channel, payload);
             if ids.is_empty() {
