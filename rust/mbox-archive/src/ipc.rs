@@ -952,20 +952,42 @@ fn handle_export_local_message(host: &dyn SpokeHost, payload: &Value) -> Handler
             "Refusing to write inside a symbolic link directory.",
         )
     })?;
-    match fs::symlink_metadata(target) {
-        Ok(meta) => {
-            check_regular_single_link(&meta).map_err(|_| {
+    let check_target_safe = || -> Result<(), HandlerError> {
+        match fs::symlink_metadata(target) {
+            Ok(meta) => check_regular_single_link(&meta).map_err(|_| {
                 HandlerError::new(
                     "local_export",
                     "Refusing to write to a symbolic or hard link.",
                 )
-            })?;
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(HandlerError::new("local_export", err.to_string())),
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(HandlerError::new("local_export", err.to_string())),
+    };
+    check_target_safe()?;
+
+    let staged_dir = parent.join(format!(".morrow-eml-{}", new_uuid()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staged_dir)
+            .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
     }
+    #[cfg(not(unix))]
+    fs::create_dir(&staged_dir).map_err(|e| HandlerError::new("local_export", e.to_string()))?;
+    let _cleanup = StagedDirGuard(staged_dir.clone());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
+    }
+    let temp_archive = staged_dir.join("message.eml");
+
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     apply_o_nofollow(&mut opts);
     #[cfg(unix)]
     {
@@ -973,12 +995,12 @@ fn handle_export_local_message(host: &dyn SpokeHost, payload: &Value) -> Handler
         opts.mode(0o600);
     }
     let mut file = opts
-        .open(target)
+        .open(&temp_archive)
         .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
-    let post_meta = file
+    let staged_meta = file
         .metadata()
         .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
-    check_regular_single_link(&post_meta).map_err(|_| {
+    check_regular_single_link(&staged_meta).map_err(|_| {
         HandlerError::new(
             "local_export",
             "Refusing to write to a symbolic or hard link.",
@@ -987,6 +1009,12 @@ fn handle_export_local_message(host: &dyn SpokeHost, payload: &Value) -> Handler
     file.write_all(&raw)
         .and_then(|()| file.sync_all())
         .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
+    drop(file);
+
+    check_target_safe()?;
+    fs::rename(&temp_archive, target)
+        .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
+    sync_dir(parent);
     Ok(json!({ "saved": true }))
 }
 
@@ -2476,6 +2504,19 @@ mod tests {
         assert_eq!(eml_res["value"]["success"], true);
         assert_eq!(fs::read(&out_eml).unwrap(), raw_eml);
 
+        // Overwriting an existing single-link EML atomically replaces it without leaving staging dirs.
+        fs::write(&out_eml, b"stale-eml-bytes").unwrap();
+        let eml_overwrite_res = host.call(
+            "mail:exportLocalMessage",
+            json!({ "accountId": ACCOUNT_ID, "emailId": msg_id, "filePath": out_eml }),
+        );
+        assert_eq!(eml_overwrite_res["value"]["success"], true);
+        assert_eq!(fs::read(&out_eml).unwrap(), raw_eml);
+        assert!(!fs::read_dir(&profile.dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(".morrow-eml-")));
+
         let review = host.call(
             "mail:exportLocalMbox",
             json!({
@@ -2791,6 +2832,38 @@ mod tests {
         );
         assert_eq!(export_res["value"]["success"], false);
         assert_eq!(fs::read(&real_target).unwrap(), b"real");
+
+        let hard_out = profile.dir.join("hard-export.eml");
+        fs::hard_link(&real_target, &hard_out).unwrap();
+        let hard_res = host.call(
+            "mail:exportLocalMessage",
+            json!({ "accountId": ACCOUNT_ID, "emailId": saved_id, "filePath": hard_out }),
+        );
+        assert_eq!(hard_res["value"]["success"], false);
+        assert_eq!(fs::read(&real_target).unwrap(), b"real");
+
+        use std::os::unix::fs::PermissionsExt;
+        let existing_out = profile.dir.join("existing-export.eml");
+        fs::write(&existing_out, b"previous-content").unwrap();
+        let replace_res = host.call(
+            "mail:exportLocalMessage",
+            json!({ "accountId": ACCOUNT_ID, "emailId": saved_id, "filePath": existing_out }),
+        );
+        assert_eq!(replace_res["value"]["success"], true);
+        assert_eq!(fs::read(&existing_out).unwrap(), raw_eml);
+        assert_eq!(
+            fs::symlink_metadata(&existing_out)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let leftover_stage = fs::read_dir(&profile.dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(".morrow-eml-"));
+        assert!(!leftover_stage);
     }
 
     #[test]
