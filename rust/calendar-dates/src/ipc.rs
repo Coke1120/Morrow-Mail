@@ -1,4 +1,8 @@
-use std::{cell::RefCell, collections::HashMap, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use morrow_ipc_dispatcher::{
     spoke::{validate_external_url, SpokeHost},
@@ -327,20 +331,42 @@ fn handle_connect(host: &mut dyn CalendarHost, params: &Value) -> Result<Value, 
         )
     }?;
     let pending_writes = state.into_inner().1;
+    let mut previous_by_key: HashMap<String, Option<String>> = HashMap::new();
+    for (k, _) in &pending_writes {
+        if !previous_by_key.contains_key(k) {
+            let prev = host
+                .read_secret(k)
+                .map_err(|_| ApiError::new("keychain", "Could not read saved permissions."))?;
+            previous_by_key.insert(k.clone(), prev);
+        }
+    }
 
+    let mut applied_keys: Vec<String> = Vec::with_capacity(pending_writes.len());
     for (k, v_opt) in pending_writes {
-        match v_opt {
-            Some(v) => {
-                host.write_secret(&k, &v).map_err(|_| {
-                    ApiError::new(
-                        "keychain",
-                        "Could not save permissions. Previous credentials were restored.",
-                    )
-                })?;
+        applied_keys.push(k.clone());
+        let step_res = match v_opt {
+            Some(v) => host.write_secret(&k, &v),
+            None => host.delete_secret(&k).map(|_| ()),
+        };
+        if step_res.is_err() {
+            let mut restored = HashSet::new();
+            for prev_key in applied_keys.iter().rev() {
+                if !restored.insert(prev_key.as_str()) {
+                    continue;
+                }
+                match previous_by_key.get(prev_key).and_then(|v| v.as_deref()) {
+                    Some(prev_val) => {
+                        let _ = host.write_secret(prev_key, prev_val);
+                    }
+                    None => {
+                        let _ = host.delete_secret(prev_key);
+                    }
+                }
             }
-            None => {
-                let _ = host.delete_secret(&k);
-            }
+            return Err(ApiError::new(
+                "keychain",
+                "Could not save permissions. Previous credentials were restored.",
+            ));
         }
     }
     Ok(ok_envelope(result))
@@ -1502,5 +1528,225 @@ mod tests {
         assert_eq!(g_saved_val["refreshToken"], "rotated-rt-2");
         assert_eq!(g_saved_val["accessToken"], "rotated-at-2");
         assert_eq!(g_saved_val["googleClientId"], g_cid);
+    }
+
+    #[test]
+    fn handle_connect_rolls_back_partial_writes_when_keychain_write_fails() {
+        clear_rate_limits_for_tests();
+        let (base, _hits) = spawn_mock_http(move |method, path, _head, _body| {
+            if method == "POST" && path == "/oauth/token" {
+                return (
+                    200,
+                    vec![],
+                    json!({
+                        "access_token": "new-ms-at",
+                        "refresh_token": "new-ms-rt",
+                        "expires_in": 3600,
+                        "scope": "offline_access Calendars.ReadWrite",
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/oauth/userinfo" {
+                return (
+                    200,
+                    vec![],
+                    json!({ "userPrincipalName": "bob@example.invalid" }).to_string(),
+                );
+            }
+            (404, vec![], "{}".to_owned())
+        });
+
+        struct FailSecondWriteHost {
+            inner: FakeCalendarHost,
+            fail_target_key: String,
+            write_ops: Vec<(String, String)>,
+        }
+
+        impl CalendarHost for FailSecondWriteHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                self.inner.profile_dir()
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRow>, String> {
+                self.inner.list_accounts()
+            }
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                self.inner.read_secret(account)
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.write_ops
+                    .push(("write".to_owned(), account.to_owned()));
+                if account == self.fail_target_key {
+                    return Err("simulated keychain failure".to_owned());
+                }
+                self.inner.write_secret(account, secret_json)
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                self.write_ops
+                    .push(("delete".to_owned(), account.to_owned()));
+                self.inner.delete_secret(account)
+            }
+            fn open_external_url(&mut self, url: &str) -> Result<(), String> {
+                self.inner.open_external_url(url)
+            }
+            fn calendar_endpoints(&self) -> CalendarEndpoints {
+                self.inner.calendar_endpoints()
+            }
+            fn oauth_endpoints(&self) -> OAuthEndpoints {
+                self.inner.oauth_endpoints()
+            }
+        }
+
+        // Old m1:bundle had organize+vacation+calendar scopes; new OAuth returns only User.Read + Calendars.ReadWrite.
+        // connect_calendar_pkce emits: (1) preserve m1:organize (previously None), (2) preserve m1:vacation
+        // (previously Some(old_vac)), (3) overwrite m1:bundle (fails).
+        // Rollback must restore m1:vacation to old_vac, delete m1:organize, and leave m1:bundle untouched.
+        let prev_bundle = json!({
+            "provider": "microsoft",
+            "purpose": "bundle",
+            "refreshToken": "old-bundle-rt",
+            "accessToken": "old-bundle-at",
+            "expiresAt": 1,
+            "grantedScopes": "offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite MailboxSettings.ReadWrite",
+            "requestedScopes": BUNDLE_SCOPES_MICROSOFT,
+        })
+        .to_string();
+        let prev_vacation = json!({
+            "provider": "microsoft",
+            "purpose": "vacation",
+            "refreshToken": "old-vac-rt",
+            "accessToken": "old-vac-at",
+            "expiresAt": 1,
+            "grantedScopes": "offline_access User.Read MailboxSettings.ReadWrite",
+            "requestedScopes": BUNDLE_SCOPES_MICROSOFT,
+        })
+        .to_string();
+
+        let mut secrets = HashMap::new();
+        secrets.insert("m1:bundle".to_owned(), prev_bundle.clone());
+        secrets.insert("m1:vacation".to_owned(), prev_vacation.clone());
+
+        let mut host = FailSecondWriteHost {
+            inner: FakeCalendarHost {
+                dir: tempfile_dir::TempDir::new("cal-connect-rollback"),
+                accounts: vec![outlook_account("m1", "bob@example.invalid")],
+                secrets,
+                opened_urls: Vec::new(),
+                auto_callback_code: Some("auth-code-ms".to_owned()),
+                cal_endpoints: CalendarEndpoints {
+                    google_root: format!("{base}/google"),
+                    graph_root: format!("{base}/graph"),
+                    graph_next_origin: Some(base.clone()),
+                },
+                oauth_endpoints: OAuthEndpoints {
+                    google_authorize: format!("{base}/oauth/auth"),
+                    google_token: format!("{base}/oauth/token"),
+                    google_userinfo: format!("{base}/oauth/userinfo"),
+                    microsoft_authorize: format!("{base}/oauth/auth"),
+                    microsoft_token: format!("{base}/oauth/token"),
+                    microsoft_profile: format!("{base}/oauth/userinfo"),
+                },
+            },
+            fail_target_key: "m1:bundle".to_owned(),
+            write_ops: Vec::new(),
+        };
+
+        let res = dispatch_with_host(
+            &mut host,
+            "calendar:connect",
+            &json!({ "accountId": "m1", "forceReauthorize": true }),
+        )
+        .unwrap();
+        assert_eq!(res["value"]["success"], false, "{res}");
+        assert_eq!(res["value"]["error"]["code"], "keychain", "{res}");
+        assert_eq!(
+            host.inner.secrets.get("m1:bundle").map(String::as_str),
+            Some(prev_bundle.as_str())
+        );
+        assert_eq!(
+            host.inner.secrets.get("m1:vacation").map(String::as_str),
+            Some(prev_vacation.as_str())
+        );
+        assert_eq!(
+            host.inner.secrets.get("m1:organize"),
+            None,
+            "newly written key whose prior value was None must be deleted on rollback"
+        );
+        let org_write_idx = host
+            .write_ops
+            .iter()
+            .position(|op| op == &("write".to_owned(), "m1:organize".to_owned()))
+            .expect("m1:organize should be written before failing on m1:bundle");
+        let vac_write_idx = host
+            .write_ops
+            .iter()
+            .position(|op| op == &("write".to_owned(), "m1:vacation".to_owned()))
+            .expect("m1:vacation should be written before failing on m1:bundle");
+        let bundle_write_idx = host
+            .write_ops
+            .iter()
+            .position(|op| op == &("write".to_owned(), "m1:bundle".to_owned()))
+            .expect("m1:bundle write should be attempted");
+        let vac_restore_idx = host
+            .write_ops
+            .iter()
+            .rposition(|op| op == &("write".to_owned(), "m1:vacation".to_owned()))
+            .expect("m1:vacation should be restored during reverse rollback");
+        let org_delete_idx = host
+            .write_ops
+            .iter()
+            .rposition(|op| op == &("delete".to_owned(), "m1:organize".to_owned()))
+            .expect("m1:organize should be deleted during reverse rollback");
+        assert!(org_write_idx < vac_write_idx && vac_write_idx < bundle_write_idx);
+        assert!(bundle_write_idx < vac_restore_idx && vac_restore_idx < org_delete_idx);
+    }
+
+    #[test]
+    fn oauth_token_refresh_handles_i64_max_expires_in_without_overflow() {
+        let (base, _hits) = spawn_mock_http(move |method, path, _head, _body| {
+            if method == "POST" && path == "/oauth/token" {
+                return (
+                    200,
+                    vec![],
+                    json!({
+                        "access_token": "tok-max-exp",
+                        "refresh_token": "rt-max-exp",
+                        "expires_in": i64::MAX,
+                        "scope": BUNDLE_SCOPES_MICROSOFT,
+                    })
+                    .to_string(),
+                );
+            }
+            (404, vec![], "{}".to_owned())
+        });
+        let http = build_http_client().unwrap();
+        let endpoints = OAuthEndpoints {
+            google_authorize: format!("{base}/oauth/auth"),
+            google_token: format!("{base}/oauth/token"),
+            google_userinfo: format!("{base}/oauth/userinfo"),
+            microsoft_authorize: format!("{base}/oauth/auth"),
+            microsoft_token: format!("{base}/oauth/token"),
+            microsoft_profile: format!("{base}/oauth/userinfo"),
+        };
+        let prev = crate::oauth::GrantRecord {
+            provider: "microsoft".to_owned(),
+            purpose: "bundle".to_owned(),
+            refresh_token: "old-rt".to_owned(),
+            access_token: "old-at".to_owned(),
+            expires_at: 1,
+            granted_scopes: BUNDLE_SCOPES_MICROSOFT.to_owned(),
+            requested_scopes: BUNDLE_SCOPES_MICROSOFT.to_owned(),
+            google_client_id: None,
+        };
+        let refreshed = crate::oauth::exchange_refresh_token(
+            &http,
+            &endpoints,
+            Provider::Microsoft,
+            &prev,
+            None,
+        )
+        .unwrap();
+        assert_eq!(refreshed.access_token, "tok-max-exp");
+        assert!(refreshed.expires_at > 1_700_000_000_000);
     }
 }

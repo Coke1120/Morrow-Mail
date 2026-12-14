@@ -243,6 +243,19 @@ pub fn handle_prepare_forward(host: &mut dyn SpokeHost, payload: &Value) -> Valu
         (row.account_id, list, false)
     };
 
+    if let Some(req_acc) = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if req_acc != source_account_id {
+            return fail(
+                "forward_prepare",
+                "That message is no longer available. The forward was not opened. Retry from the original message; nothing was sent.",
+            );
+        }
+    }
+
     let expected_ids: Vec<String> = files
         .iter()
         .filter_map(|f| f.get("id").and_then(Value::as_str).map(str::to_owned))
@@ -330,20 +343,18 @@ pub fn handle_prepare_forward(host: &mut dyn SpokeHost, payload: &Value) -> Valu
             );
         }
         let mut out_file = file.clone();
-        if !storage_url.starts_with("local:") {
-            let new_id = random_hex(9);
-            if tx
-                .execute(
-                    "INSERT INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
-                    params![new_id, filename, mime_type, data],
-                )
-                .is_err()
-            {
-                return fail("mail_db", "Could not persist forward attachment blob.");
-            }
-            out_file["id"] = json!(new_id);
-            out_file["storageUrl"] = json!(format!("local:{new_id}"));
+        let new_id = random_hex(9);
+        if tx
+            .execute(
+                "INSERT INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
+                params![new_id, filename, mime_type, data],
+            )
+            .is_err()
+        {
+            return fail("mail_db", "Could not persist forward attachment blob.");
         }
+        out_file["id"] = json!(new_id);
+        out_file["storageUrl"] = json!(format!("local:{new_id}"));
         out_file["size"] = json!(data.len());
         result_attachments.push(out_file);
     }
@@ -1281,14 +1292,20 @@ fn find_confirmed_reply_for_followup(
     let sent_floor = (sent_ms / 1000) * 1000;
     let excluded = non_reply_folders(conn, account_id);
 
+    let norm_rfc =
+        normalize_message_id(Some(&json!(rfc_id))).unwrap_or_else(|| rfc_id.trim().to_owned());
+    let bare_rfc = norm_rfc
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(norm_rfc.as_str());
     let sql = format!(
-        "{} WHERE account_id = ?1 AND is_draft = 0 AND LOWER(TRIM(COALESCE(in_reply_to, ''))) = LOWER(TRIM(?2))
+        "{} WHERE account_id = ?1 AND is_draft = 0 AND LOWER(TRIM(COALESCE(in_reply_to, ''))) IN (LOWER(TRIM(?2)), LOWER(TRIM(?3)))
          ORDER BY body_complete DESC, date_iso ASC, id ASC",
         message_select_sql(conn)
     );
     let mut stmt = conn.prepare(&sql).ok()?;
     let rows = stmt
-        .query_map(params![account_id, rfc_id], map_message_row)
+        .query_map(params![account_id, &norm_rfc, bare_rfc], map_message_row)
         .ok()?;
     for row in rows.flatten() {
         if row.id == orig_id || excluded.contains(&row.folder_path) {
@@ -1306,7 +1323,7 @@ fn find_confirmed_reply_for_followup(
         else {
             continue;
         };
-        if !reply_norm_irt.eq_ignore_ascii_case(rfc_id) {
+        if !reply_norm_irt.eq_ignore_ascii_case(&norm_rfc) {
             continue;
         }
         let reply_from = crate::address(if !row.from_address.is_empty() {
@@ -1720,5 +1737,43 @@ mod tests {
             }),
         );
         assert_eq!(dismissed["value"]["success"], true, "{dismissed}");
+    }
+
+    #[test]
+    fn sent_followup_reconciles_angleless_and_mixed_case_in_reply_to() {
+        let profile = TempProfile::new("angleless-irt");
+        let conn = seed_followup_db(&profile.0, true);
+        let mut host = FollowupHost(profile.0.clone());
+        let future = now_ms() + 300_000;
+
+        let saved = handle_sent_followups(
+            &mut host,
+            &json!({
+                "action": "save",
+                "accountId": "acct-1",
+                "emailId": "sent-1",
+                "messageId": "<orig-1@example.test>",
+                "dueAt": future,
+                "expectedDueAt": null,
+            }),
+        );
+        assert_eq!(saved["value"]["success"], true, "{saved}");
+
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to, subject, from_addr, from_address, to_json, date_iso, list_sort_ts, text_body, is_draft, body_complete)
+             VALUES ('reply-bare-irt', 'acct-1', 'INBOX', 25, 1, 'thr-1', '<r-bare@example.test>', 'ORIG-1@EXAMPLE.TEST', 'Re: Contract Review', 'Bob <bob@example.test>', 'bob@example.test', '[\"owner@example.test\"]', '2026-01-02T12:00:00Z', 3000, 'Got it.', 0, 1)",
+            [],
+        )
+        .unwrap();
+
+        let overview = handle_sent_followups(&mut host, &json!({ "action": "overview" }));
+        assert_eq!(
+            overview["value"]["data"]["sent"].as_array().unwrap().len(),
+            0
+        );
+        let hist = overview["value"]["data"]["history"].as_array().unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["messageId"], "<orig-1@example.test>");
+        assert_eq!(hist[0]["canOpen"], true);
     }
 }
