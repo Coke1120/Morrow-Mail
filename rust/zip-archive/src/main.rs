@@ -68,8 +68,18 @@ fn device(name: &str) -> bool {
     })
 }
 
-fn clip(text: &str, units: usize) -> String {
-    String::from_utf16_lossy(&text.encode_utf16().take(units).collect::<Vec<_>>())
+fn clip(text: &str, units: usize) -> &str {
+    let mut used = 0;
+    let mut byte_end = 0;
+    for (idx, ch) in text.char_indices() {
+        let len = ch.len_utf16();
+        if used + len > units {
+            break;
+        }
+        used += len;
+        byte_end = idx + ch.len_utf8();
+    }
+    &text[..byte_end]
 }
 
 fn export_name(raw: &str, used: &mut HashSet<String>, next: &mut HashMap<String, usize>) -> String {
@@ -343,5 +353,23 @@ mod tests {
         ] {
             assert_eq!(export_name(raw, &mut used, &mut next), expected);
         }
+    }
+
+    #[test]
+    fn clip_preserves_utf16_surrogate_pairs_without_replacement_chars() {
+        let mut used = HashSet::new();
+        let mut next = HashMap::new();
+        let raw = format!("a{}.txt", "😀".repeat(59));
+        let first = export_name(&raw, &mut used, &mut next);
+        assert_eq!(first, format!("a{}.txt", "😀".repeat(57)));
+        assert!(!first.contains('\u{fffd}'));
+        assert!(first.encode_utf16().count() <= NAME_UNITS);
+
+        let second = export_name(&raw, &mut used, &mut next);
+        assert_eq!(second, format!("a{}-2.txt", "😀".repeat(56)));
+        assert!(!second.contains('\u{fffd}'));
+        assert!(second.encode_utf16().count() <= NAME_UNITS);
+
+        assert_eq!(clip("😀.txt", 1), "");
     }
 }
