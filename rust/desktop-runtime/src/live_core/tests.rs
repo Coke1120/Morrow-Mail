@@ -5870,7 +5870,7 @@ fn w2_2_read_full_email_projects_headers_dsn_unsub_and_secondary_windows() {
     assert_eq!(c_csv["value"]["data"]["type"], "csv", "{c_csv}");
 
     // 4. Window::Reader isolates omitted includeThread (live-smoke invariant), expands when includeThread=true,
-    // supports searchSender, and admits reader:open only without link!
+    // rejects mail:searchSender, and admits reader:open only without link!
     core.with_state(|s| {
         s.reader_seed = Some(json!({ "accountId": "sec-1", "messageId": "m-1" }));
     });
@@ -5904,8 +5904,7 @@ fn w2_2_read_full_email_projects_headers_dsn_unsub_and_secondary_windows() {
         Window::Reader,
         &json!({ "channel": "mail:searchSender", "payload": { "address": "a@example.com" } }),
     );
-    assert_eq!(r_sender["value"]["success"], true);
-    assert_eq!(r_sender["value"]["data"]["rows"][0]["id"], "m-2");
+    assert_eq!(r_sender["error"], "Unsupported channel", "{r_sender}");
 
     let r_link_rejected = core.reply(
         Window::Reader,
@@ -11772,7 +11771,7 @@ fn r8_w1_reader_open_and_search_sender_isolate_account_and_message() {
         "{unthreaded_to_other}"
     );
 
-    // 4. mail:searchSender in Window::Reader restricts rows and accounts strictly to seed.account_id (FTS + fallback).
+    // 4. Option A strict isolation: Window::Reader rejects mail:searchSender (both FTS and fallback states).
     core.with_state(|s| {
         s.reader_seed = Some(json!({ "accountId": "acct-a", "messageId": "m-a1" }));
     });
@@ -11780,28 +11779,16 @@ fn r8_w1_reader_open_and_search_sender_isolate_account_and_message() {
         Window::Reader,
         &json!({ "channel": "mail:searchSender", "payload": { "address": "alice@example.invalid" } }),
     );
-    assert_eq!(r_fts["value"]["success"], true, "{r_fts}");
-    let r_rows = r_fts["value"]["data"]["rows"].as_array().unwrap();
-    assert_eq!(r_rows.len(), 2, "{r_fts}");
-    assert!(r_rows.iter().all(|row| row["accountId"] == "acct-a"));
-    let r_accounts = r_fts["value"]["data"]["accounts"].as_array().unwrap();
-    assert_eq!(r_accounts.len(), 1, "{r_fts}");
-    assert_eq!(r_accounts[0]["accountId"], "acct-a");
+    assert_eq!(r_fts["error"], "Unsupported channel", "{r_fts}");
 
-    // Fallback path (pending FTS resync forces non-FTS query path) also restricts rows & accounts.
+    // Fallback path (pending FTS resync) also rejects mail:searchSender in Window::Reader.
     core.fts_resync_needed
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let r_fallback = core.reply(
         Window::Reader,
         &json!({ "channel": "mail:searchSender", "payload": { "address": "alice@example.invalid" } }),
     );
-    assert_eq!(r_fallback["value"]["success"], true, "{r_fallback}");
-    let fb_rows = r_fallback["value"]["data"]["rows"].as_array().unwrap();
-    assert_eq!(fb_rows.len(), 2, "{r_fallback}");
-    assert!(fb_rows.iter().all(|row| row["accountId"] == "acct-a"));
-    let fb_accounts = r_fallback["value"]["data"]["accounts"].as_array().unwrap();
-    assert_eq!(fb_accounts.len(), 1, "{r_fallback}");
-    assert_eq!(fb_accounts[0]["accountId"], "acct-a");
+    assert_eq!(r_fallback["error"], "Unsupported channel", "{r_fallback}");
 
     // Window::Main still searches across all accounts.
     let main_search = core.reply(
@@ -11821,7 +11808,7 @@ fn r8_w1_reader_open_and_search_sender_isolate_account_and_message() {
         2
     );
 
-    // Invalid/unbound reader_seed fails closed on mail:searchSender and reader:open.
+    // Invalid/unbound reader_seed fails closed on mail:searchSender and reader:open; closed reader returns Reader is closed.
     core.with_state(|s| {
         s.reader_seed = Some(json!({ "accountId": "", "messageId": "m-a1" }));
     });
@@ -11829,12 +11816,21 @@ fn r8_w1_reader_open_and_search_sender_isolate_account_and_message() {
         Window::Reader,
         &json!({ "channel": "mail:searchSender", "payload": { "address": "alice@example.invalid" } }),
     );
-    assert_eq!(invalid_sender["value"]["success"], false, "{invalid_sender}");
+    assert_eq!(invalid_sender["error"], "Unsupported channel", "{invalid_sender}");
     let invalid_open = core.reply(
         Window::Reader,
         &json!({ "channel": "reader:open", "payload": { "accountId": "acct-a", "messageId": "m-a1" } }),
     );
     assert_eq!(invalid_open["error"], "Reader is closed", "{invalid_open}");
+
+    core.with_state(|s| {
+        s.reader_seed = None;
+    });
+    let closed_sender = core.reply(
+        Window::Reader,
+        &json!({ "channel": "mail:searchSender", "payload": { "address": "alice@example.invalid" } }),
+    );
+    assert_eq!(closed_sender["error"], "Reader is closed", "{closed_sender}");
 }
 
 #[test]

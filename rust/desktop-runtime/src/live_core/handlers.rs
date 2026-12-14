@@ -635,7 +635,7 @@ fn reply_reader<E: PlatformEffects>(
         "mail:previewAttachmentData" => {
             handle_preview_attachment_data_live(core, window_key, Some(&seed), payload)
         }
-        "mail:searchSender" => handle_search_sender_for_reader(core, &seed, payload),
+        "mail:searchSender" => json!({ "error": "Unsupported channel" }),
         "reader:open" => {
             if payload.get("link").is_some() {
                 return json!({ "error": "Unsupported channel" });
@@ -2242,57 +2242,14 @@ fn handle_preview_attachment_data_live<E: PlatformEffects>(
     core.wrap_result(res)
 }
 
-fn handle_search_sender_for_reader<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    seed: &Value,
-    payload: &Value,
-) -> Value {
-    let Some(seed_acc) = seed
-        .get("accountId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return core.wrap_result(Err(error_envelope(
-            "invalid",
-            "Reader window is not bound.",
-        )));
-    };
-    let Some(_) = seed
-        .get("messageId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return core.wrap_result(Err(error_envelope(
-            "invalid",
-            "Reader window is not bound.",
-        )));
-    };
-    handle_search_sender_live_scoped(core, Some(seed_acc), payload)
-}
-
 fn handle_search_sender_live<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
-    handle_search_sender_live_scoped(core, None, payload)
-}
-
-fn handle_search_sender_live_scoped<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    account_scope: Option<&str>,
-    payload: &Value,
-) -> Value {
     let gen = core.begin_cancellable_query(QueryLane::SearchSender);
     let pending_fts = core.has_pending_fts_resync();
     let res = core.with_cancellable_mail_db(
         QueryLane::SearchSender,
         gen,
         || json!({ "rows": [], "accounts": [], "resume": Value::Null, "interrupted": true }),
-        |cached| {
-            db::handle_search_sender_with_cache_and_dirty_scoped(
-                cached,
-                pending_fts,
-                account_scope,
-                payload,
-            )
-        },
+        |cached| db::handle_search_sender_with_cache_and_dirty(cached, pending_fts, payload),
     );
     core.wrap_result(res)
 }

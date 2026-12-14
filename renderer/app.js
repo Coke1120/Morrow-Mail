@@ -34157,7 +34157,7 @@ function paintSenderAddress(node, from) {
   const header = String(from || "");
   const history = senderHistoryApi();
   if (!node) return;
-  if (!history || typeof history.senderHeader !== "function") {
+  if (isReaderWindow() || !history || typeof history.senderHeader !== "function") {
     node.textContent = header;
     return;
   }
@@ -34187,6 +34187,7 @@ function paintSenderAddress(node, from) {
 }
 
 function openSenderAddressMenu(address, x, y) {
+  if (isReaderWindow()) return;
   const menu = ensureOrganizeMenu();
   menu.setAttribute("aria-label", "Previous emails");
   menu.replaceChildren();
@@ -34341,7 +34342,7 @@ function paintSenderHistory() {
 
 async function requestSenderHistory(gen, append, retryAccountId) {
   const view = senderHistoryView;
-  if (!view || !api) return;
+  if (!view || !api || isReaderWindow()) return;
   const payload = {
     address: view.address,
     preferAccountId: view.preferAccountId,
@@ -34375,6 +34376,7 @@ async function requestSenderHistory(gen, append, retryAccountId) {
 }
 
 function openSenderHistory(address) {
+  if (isReaderWindow()) return;
   const email = state.email || {};
   senderHistoryGen += 1;
   const gen = senderHistoryGen;

@@ -4942,7 +4942,7 @@ pub(crate) fn handle_search_sender_with_db(
     let has_fts = has_table(db, "message_fts");
     let has_fts_doc = has_table(db, "message_fts_doc");
     let fts_complete = has_fts && has_fts_doc && !has_missing_fts_doc(db);
-    handle_search_sender_inner(db, cols, has_fts, fts_complete, None, payload)
+    handle_search_sender_inner(db, cols, has_fts, fts_complete, payload)
 }
 
 #[allow(dead_code)]
@@ -4958,22 +4958,12 @@ pub(crate) fn handle_search_sender_with_cache_and_dirty(
     pending_fts_resync: bool,
     payload: &Value,
 ) -> Result<Value, Value> {
-    handle_search_sender_with_cache_and_dirty_scoped(cached, pending_fts_resync, None, payload)
-}
-
-pub(crate) fn handle_search_sender_with_cache_and_dirty_scoped(
-    cached: &mut CachedDb,
-    pending_fts_resync: bool,
-    account_scope: Option<&str>,
-    payload: &Value,
-) -> Result<Value, Value> {
     let fts_complete = !pending_fts_resync && cached.has_fts && cached.check_fts_doc_complete();
     handle_search_sender_inner(
         &cached.conn,
         cached.summary_cols,
         cached.has_fts,
         fts_complete,
-        account_scope,
         payload,
     )
 }
@@ -4983,14 +4973,8 @@ fn handle_search_sender_inner(
     cols: SummaryColumns,
     has_fts: bool,
     fts_complete: bool,
-    account_scope: Option<&str>,
     payload: &Value,
 ) -> Result<Value, Value> {
-    if let Some(acct) = account_scope {
-        if acct.is_empty() {
-            return Err(error_envelope("invalid", "Reader window is not bound."));
-        }
-    }
     let raw_address = payload["address"]
         .as_str()
         .map(str::trim)
@@ -5063,31 +5047,22 @@ fn handle_search_sender_inner(
                 bindings.push(tok.clone().into());
             }
             let last_cte = probed.len() - 1;
-            let mut where_parts: Vec<String> = Vec::new();
-            if let Some(acct) = account_scope {
-                let p = bindings.len() + 1;
-                bindings.push(acct.to_owned().into());
-                where_parts.push(format!("m.account_id COLLATE BINARY = ?{p}"));
-            }
-            if let Some((ts, ref lid)) = resume_cursor {
+            let cursor_clause = if let Some((ts, ref lid)) = resume_cursor {
                 let p1 = bindings.len() + 1;
                 let p2 = bindings.len() + 2;
                 bindings.push(ts.into());
                 bindings.push(lid.clone().into());
-                where_parts.push(format!(
-                    "(m.list_sort_ts < ?{p1} OR (m.list_sort_ts = ?{p1} AND m.id COLLATE BINARY < ?{p2}))"
-                ));
-            }
-            let where_clause = if where_parts.is_empty() {
-                String::new()
+                format!(
+                    " WHERE (m.list_sort_ts < ?{p1} OR (m.list_sort_ts = ?{p1} AND m.id COLLATE BINARY < ?{p2}))"
+                )
             } else {
-                format!(" WHERE {}", where_parts.join(" AND "))
+                String::new()
             };
             let _ = write!(
                 sql,
                 " SELECT m.id, m.from_addr, m.list_sort_ts, m.rfc_message_id
                   FROM s{last_cte} t
-                  CROSS JOIN main.messages m ON m.id COLLATE BINARY = t.message_id{where_clause}
+                  CROSS JOIN main.messages m ON m.id COLLATE BINARY = t.message_id{cursor_clause}
                   ORDER BY m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
             );
 
@@ -5117,27 +5092,15 @@ fn handle_search_sender_inner(
                         parsed == target_bare
                     } else if cols.has_from_address {
                         // Rare legacy row where from_addr had no email; verify from_address on candidate only.
-                        if let Some(acct) = account_scope {
-                            tx.prepare_cached(
-                                "SELECT from_address FROM main.messages WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2",
-                            )
-                            .ok()
-                            .and_then(|mut s| {
-                                s.query_row(params![&id, acct], |row| row.get::<_, Option<String>>(0))
-                                    .ok()
-                                    .flatten()
-                            })
-                        } else {
-                            tx.prepare_cached(
-                                "SELECT from_address FROM main.messages WHERE id COLLATE BINARY = ?1",
-                            )
-                            .ok()
-                            .and_then(|mut s| {
-                                s.query_row([&id], |row| row.get::<_, Option<String>>(0))
-                                    .ok()
-                                    .flatten()
-                            })
-                        }
+                        tx.prepare_cached(
+                            "SELECT from_address FROM main.messages WHERE id COLLATE BINARY = ?1",
+                        )
+                        .ok()
+                        .and_then(|mut s| {
+                            s.query_row([&id], |row| row.get::<_, Option<String>>(0))
+                                .ok()
+                                .flatten()
+                        })
                         .is_some_and(|fa| bare_address(&fa) == target_bare)
                     } else {
                         false
@@ -5154,26 +5117,17 @@ fn handle_search_sender_inner(
     } else {
         // Head-only fallback (col < 20 ONLY) when message_fts_doc is unavailable or incomplete.
         let mut bindings: Vec<morrow_sqlite_fts::Value> = vec![address_needle.clone().into()];
-        let mut extra_clauses = String::new();
-        if let Some(acct) = account_scope {
-            let p = bindings.len() + 1;
-            bindings.push(acct.to_owned().into());
-            let _ = write!(extra_clauses, " AND account_id COLLATE BINARY = ?{p}");
-        }
-        if let Some((ts, ref lid)) = resume_cursor {
-            let p1 = bindings.len() + 1;
-            let p2 = bindings.len() + 2;
+        let cursor_clause = if let Some((ts, ref lid)) = resume_cursor {
             bindings.push(ts.into());
             bindings.push(lid.clone().into());
-            let _ = write!(
-                extra_clauses,
-                " AND (list_sort_ts < ?{p1} OR (list_sort_ts = ?{p1} AND id COLLATE BINARY < ?{p2}))"
-            );
-        }
+            " AND (list_sort_ts < ?2 OR (list_sort_ts = ?2 AND id COLLATE BINARY < ?3))"
+        } else {
+            ""
+        };
         let fallback_sql = format!(
             "SELECT id, from_addr, list_sort_ts, rfc_message_id
              FROM main.messages
-             WHERE morrow_list_contains(from_addr, ?1) = 1{extra_clauses}
+             WHERE morrow_list_contains(from_addr, ?1) = 1{cursor_clause}
              ORDER BY list_sort_ts DESC, id COLLATE BINARY DESC"
         );
         let mut stmt = tx
@@ -5224,13 +5178,7 @@ fn handle_search_sender_inner(
     };
 
     let select_cols = cols.select_exprs();
-    let row_sql = if account_scope.is_some() {
-        format!(
-            "SELECT {select_cols} FROM main.messages WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2"
-        )
-    } else {
-        format!("SELECT {select_cols} FROM main.messages WHERE id COLLATE BINARY = ?1")
-    };
+    let row_sql = format!("SELECT {select_cols} FROM main.messages WHERE id COLLATE BINARY = ?1");
     let rows = if matched.is_empty() {
         Vec::new()
     } else {
@@ -5239,12 +5187,7 @@ fn handle_search_sender_inner(
             .map_err(|err| map_db_err(err, "mail_db", "Sender history projection failed."))?;
         let mut out = Vec::with_capacity(matched.len());
         for cand in matched {
-            let row_res = if let Some(acct) = account_scope {
-                row_stmt.query_row(params![&cand.id, acct], map_summary_row)
-            } else {
-                row_stmt.query_row([&cand.id], map_summary_row)
-            };
-            match row_res {
+            match row_stmt.query_row([&cand.id], map_summary_row) {
                 Ok(mut item) => {
                     let msg_id = cand.rfc.unwrap_or_default();
                     let is_current = (!current_id.is_empty() && cand.id == current_id)
@@ -5279,35 +5222,12 @@ fn handle_search_sender_inner(
     } else {
         "''"
     };
-    let accounts = if let Some(acct) = account_scope {
-        let accounts_sql = format!(
-            "SELECT id, email, COALESCE(label, ''), {name_col} FROM main.accounts WHERE id COLLATE BINARY = ?1 ORDER BY id"
-        );
-        query_sender_accounts(&tx, &accounts_sql, [acct])
-    } else {
-        let accounts_sql = format!(
-            "SELECT id, email, COALESCE(label, ''), {name_col} FROM main.accounts ORDER BY id"
-        );
-        query_sender_accounts(&tx, &accounts_sql, [])
-    };
-
-    drop(tx);
-    Ok(json!({
-        "rows": rows,
-        "accounts": accounts,
-        "resume": next_resume.unwrap_or(Value::Null),
-        "exhausted": !has_more,
-    }))
-}
-
-fn query_sender_accounts<P: rusqlite::Params>(
-    db: &Connection,
-    sql: &str,
-    params: P,
-) -> Vec<Value> {
-    db.prepare_cached(sql)
+    let accounts_sql =
+        format!("SELECT id, email, COALESCE(label, ''), {name_col} FROM main.accounts ORDER BY id");
+    let accounts = tx
+        .prepare_cached(&accounts_sql)
         .and_then(|mut s| {
-            s.query_map(params, |row| {
+            s.query_map([], |row| {
                 Ok(json!({
                     "accountId": row.get::<_, String>(0)?,
                     "email": row.get::<_, String>(1)?,
@@ -5319,7 +5239,15 @@ fn query_sender_accounts<P: rusqlite::Params>(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    drop(tx);
+    Ok(json!({
+        "rows": rows,
+        "accounts": accounts,
+        "resume": next_resume.unwrap_or(Value::Null),
+        "exhausted": !has_more,
+    }))
 }
 
 pub fn handle_suggest_recipients(
