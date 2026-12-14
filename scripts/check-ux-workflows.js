@@ -10,7 +10,7 @@ function loadComposeBodyModules(context) {
 }
 
 function renderer(extra = {}) {
-  const context = vm.createContext({ window: { morrow: {} }, document: {}, console, setTimeout, clearTimeout, ...extra });
+  const context = vm.createContext({ window: { morrow: {} }, document: {}, console, URL, setTimeout, clearTimeout, ...extra });
   context.window.morrowComposePolicy = require('../shared/compose-policy');
   context.window.morrowMailContextOwner = require('../shared/mail-context-owner');
   loadComposeBodyModules(context);
@@ -186,7 +186,7 @@ function createSanitizerDomFixture() {
       return t;
     },
   };
-  const ctx = vm.createContext({ window: {}, document, console, Set, Map });
+  const ctx = vm.createContext({ window: {}, document, console, URL, Set, Map });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../renderer/mail-html-sanitizer.js"), "utf8"), ctx);
   return { document, sanitizer: ctx.window.morrowMailSanitizer };
 }
@@ -253,6 +253,83 @@ function runMailHtmlSanitizerChecks() {
   // Strict mail-template policy still throws when maxStyleChars is exceeded.
   const templateRoot = document.createElement("div");
   assert.throws(() => sanitizer.append(templateRoot, oversizedSheetHtml, "mail-template"), /Quoted HTML style limit exceeded/);
+
+  // R6-W1 regressions: unclosed CSS url() / unbalanced parens or quotes, control chars & URL authority confusion, rawtext parking.
+  const cssTrap = document.createElement("div");
+  const setCalls = [];
+  const trackStyle = (el) => {
+    const orig = el.style.setProperty.bind(el.style);
+    el.style.setProperty = (prop, val, prio) => {
+      setCalls.push([prop, val]);
+      return orig(prop, val, prio);
+    };
+  };
+  const origCreate = document.createElement.bind(document);
+  document.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (el.style) trackStyle(el);
+    return el;
+  };
+  try {
+    for (const badCss of [
+      'background-image:url(https://evil.com/track',
+      "background-image:url('https://evil.com/track",
+      'background-image:url(data:image/svg+xml;base64,PHN2Zz4=',
+      'background-image:url("https://good.example/a.png") url(https://evil.com/b',
+      'background-image:url (https://evil.com/c)',
+      'color:rgb(1, 2, 3',
+      'width:calc(10px))',
+    ]) {
+      setCalls.length = 0;
+      sanitizer.append(cssTrap, `<p style="${badCss.replace(/"/g, "&quot;")}">x</p>`, "received", { remoteImages: true });
+      assert.deepEqual(setCalls, [], `Expected rejected CSS for ${badCss}`);
+      sanitizer.append(cssTrap, `<p style="${badCss.replace(/"/g, "&quot;")}">x</p>`, "received", { remoteImages: false });
+      assert.deepEqual(setCalls, [], `Expected rejected CSS (!imagesOn) for ${badCss}`);
+    }
+    setCalls.length = 0;
+    sanitizer.append(cssTrap, '<p style="background:#ffffff url(https://good.example/a.png) no-repeat">ok</p>', "received", { remoteImages: false });
+    assert.deepEqual(setCalls, [["background", "#ffffff no-repeat"]]);
+  } finally {
+    document.createElement = origCreate;
+  }
+
+  for (const badUrl of [
+    "https://evil.com/\u0000a",
+    "https://evil.com/\u007f",
+    "mailto:user@example.com\u0007",
+    "https://evil.com\\@good.com",
+    "https:///evil.com",
+    "https://.",
+    "https://..",
+  ]) {
+    assert.equal(sanitizer.href(badUrl), "", `Expected rejected href: ${JSON.stringify(badUrl)}`);
+  }
+  assert.equal(sanitizer.href("https://good.example/path?q=1"), "https://good.example/path?q=1");
+  assert.equal(sanitizer.href("mailto:user@example.com"), "mailto:user@example.com");
+
+  const urlRoot = document.createElement("div");
+  sanitizer.append(
+    urlRoot,
+    '<img src="https://evil.com\\@good.com" alt="x"><img src="https:///evil.com" alt="y">' +
+      '<table background="https://evil.com\\@good.com"><tr><td>T</td></tr></table>' +
+      '<div style="background-image:url(https:///evil.com)">D</div>',
+    "received",
+    { remoteImages: true },
+  );
+  assert.equal(urlRoot.querySelectorAll("img").length, 0);
+  assert.equal(urlRoot.querySelector("table").getAttribute("background"), null);
+  assert.equal(urlRoot.querySelector("div").style.getPropertyValue("background-image"), "");
+
+  assert.match(
+    sanitizer.parkStyles('<style foo>a{}</style bar="1"><p style="color:red">hi</p>'),
+    /<p data-mail-style="color:red">hi<\/p>/,
+  );
+  for (const rawTag of ["iframe", "xmp", "noembed", "noframes"]) {
+    assert.match(
+      sanitizer.parkStyles(`<${rawTag}><span title="unclosed</${rawTag} data-x="1"><p style="color:red">hi</p>`),
+      /<p data-mail-style="color:red">hi<\/p>/,
+    );
+  }
 }
 
 async function run() {

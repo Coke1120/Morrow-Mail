@@ -856,6 +856,130 @@ async function runW23Checks() {
     } finally {
       w3Fixture.dom.window.close();
     }
+
+    // R6-W1 regressions: reader-links inline overflow, timeline busy/serial guards, compose-draft-tools async close focus guard
+    {
+      // 1. reader-links: inline overflow:hidden stays visible; block overflow:hidden with 0 clientHeight stays hidden
+      const rlDom = new JSDOM('<!doctype html><html><body><div id="controls"></div><div id="body"><a id="inl" href="https://example.com" target="_blank" style="overflow-x:hidden;overflow-y:hidden">Inline</a><div style="display:block;overflow-x:hidden;overflow-y:hidden"><a id="hid" href="https://hidden.invalid" target="_blank">Hidden</a></div></div></body></html>', { url: 'https://fixture.invalid/', runScripts: 'outside-only' });
+      try {
+        const rlWin = rlDom.window;
+        const rlDoc = rlWin.document;
+        rlWin.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+        rlWin.HTMLDialogElement.prototype.close = function () { this.open = false; };
+        for (const a of rlDoc.querySelectorAll('a')) a.getClientRects = () => [{ width: 40, height: 14 }];
+        const rlCtx = rlDom.getInternalVMContext();
+        vm.runInContext(fs.readFileSync(path.join(root, 'reader-links.js'), 'utf8'), rlCtx);
+        const body = rlDoc.getElementById('body');
+        const controls = rlDoc.getElementById('controls');
+        rlWin.morrowReaderLinks.mount(body, () => true, controls);
+        controls.querySelector('.reader-links-trigger').click();
+        assert.deepEqual([...rlDoc.querySelectorAll('#reader-links-dialog li code')].map(n => n.textContent), ['https://example.com']);
+        rlWin.morrowReaderLinks.clear();
+      } finally {
+        rlDom.window.close();
+      }
+
+      // 2. timeline.js: open() blocked by active/cancelling job hides residual form and shows status; late generate does not clobber status or leave stale flags
+      const tlDom = new JSDOM(html, { url: 'https://fixture.invalid/', runScripts: 'outside-only' });
+      try {
+        const tlWin = tlDom.window;
+        const tlDoc = tlWin.document;
+        for (const d of tlDoc.querySelectorAll('dialog')) {
+          d.showModal = function () { this.open = true; };
+          d.close = function () { this.open = false; this.dispatchEvent(new tlWin.Event('close')); };
+        }
+        const tlCtx = tlDom.getInternalVMContext();
+        vm.runInContext(fs.readFileSync(path.join(root, 'timeline.js'), 'utf8'), tlCtx);
+        let resolveGenerate, rejectGenerate, resolveCancel, progressCb;
+        let failNextGenerate = false;
+        const tl = tlWin.morrowTimeline.mount({
+          document: tlDoc,
+          openDialog: id => tlDoc.getElementById(id).showModal(),
+          closeDialog: id => tlDoc.getElementById(id).close(),
+          api: {
+            on(ch, fn) { if (ch === 'timeline:progress') progressCb = fn; },
+            invoke(ch) {
+              if (ch === 'timeline:prepare') {
+                return Promise.resolve({
+                  success: true,
+                  data: {
+                    manifestToken: 'tok', optionsDigest: 'dig', allowed: true, accounts: ['a@fixture.invalid'], threads: 1,
+                    coverage: { selected_message_count: 1, included_message_count: 1, omitted_message_count: 0 },
+                    limits: { calls: 1, outputTokens: 100, jobMs: 60000, inputBytes: 1000, sourceBytes: 1000 },
+                  },
+                });
+              }
+              if (ch === 'timeline:check' || ch === 'timeline:list') return Promise.resolve({ success: true, data: ch === 'timeline:list' ? [] : {} });
+              if (ch === 'timeline:generate') {
+                return new Promise((res, rej) => {
+                  if (failNextGenerate) { failNextGenerate = false; rejectGenerate = rej; }
+                  else resolveGenerate = res;
+                });
+              }
+              if (ch === 'timeline:cancel') return new Promise(res => { resolveCancel = res; });
+              return Promise.resolve({ success: true, data: {} });
+            },
+          },
+        });
+        await tl.open({ id: 'm1', accountId: 'a1', subject: 'First' });
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm2', accountId: 'a1', subject: 'Second' });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, true);
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /Cancelling/i);
+
+        resolveGenerate({ success: true, data: { jobId: 'job-1' } });
+        await new Promise(r => setTimeout(r, 5));
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /Cancelling/i, 'stale generate must not overwrite cancelling status');
+        assert.doesNotMatch(tlDoc.getElementById('timeline-status').textContent, /Starting timeline extraction/);
+        resolveCancel({ success: true, data: {} });
+        await new Promise(r => setTimeout(r, 5));
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /Cancellation requested/);
+
+        // Opening while active job is running (non-cancelling) shows busy state and keeps form hidden
+        await progressCb({ jobId: 'job-1', phase: 'cancelled', code: 'timeline-cancelled', calls: 0 });
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm3', accountId: 'a1', subject: 'Third' });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, false);
+        failNextGenerate = true;
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm4', accountId: 'a1', subject: 'Fourth' });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, true);
+        rejectGenerate(Object.assign(new Error('Timeline operation failed'), { code: 'timeline-busy' }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm5', accountId: 'a1', subject: 'Fifth' });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, false, 'flags reset cleanly after rejected stale generate');
+      } finally {
+        tlDom.window.close();
+      }
+
+      // 3. compose-draft-tools: superseded dialog async close does not steal focus via stale restoreFocus
+      const dtDom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://fixture.invalid/', runScripts: 'outside-only' });
+      try {
+        const dtWin = dtDom.window;
+        dtWin.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+        dtWin.HTMLDialogElement.prototype.close = function () {
+          this.open = false;
+          setTimeout(() => this.dispatchEvent(new dtWin.Event('close')), 0);
+        };
+        const dtCtx = dtDom.getInternalVMContext();
+        vm.runInContext(fs.readFileSync(path.join(root, 'compose-draft-tools.js'), 'utf8'), dtCtx);
+        const restored = [];
+        dtWin.morrowComposeDraftTools.compare({ subject: 'A', textBody: '1' }, { subject: 'B', textBody: '2' }, () => restored.push('r1'));
+        dtWin.morrowComposeDraftTools.compare({ subject: 'C', textBody: '3' }, { subject: 'D', textBody: '4' }, () => restored.push('r2'));
+        await new Promise(r => setTimeout(r, 20));
+        assert.deepEqual(restored, []);
+        dtWin.morrowComposeDraftTools.close();
+        await new Promise(r => setTimeout(r, 20));
+        assert.deepEqual(restored, ['r2']);
+      } finally {
+        dtDom.window.close();
+      }
+    }
   }
 }
 module.exports={run};

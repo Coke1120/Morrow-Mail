@@ -509,6 +509,30 @@ test("Bcc roster matches reordered bare addresses and understands quoted and unq
   assert.ok(f.rows("Extra in Bcc").includes("ada.lo+tag@fixture.invalid"));
 });
 
+test("Bcc roster normalizes IDN domains to Punycode while preserving local-part case checks", t => {
+  const f = rosterFixture(t);
+  f.get("compose-bcc").value = "Hans <user@xn--mnchen-3ya.de>, Other <other@münchen.de>";
+  assert.equal(f.run("openComposePreview(null)"), true);
+  f.compare("user@münchen.de\nother@xn--mnchen-3ya.de");
+  assert.equal(f.status.textContent, "Bcc matches the roster.");
+  assert.equal(f.findings.hidden, true);
+
+  f.get("compose-bcc").value = "User@münchen.de";
+  assert.equal(f.run("openComposePreview(null)"), true);
+  f.compare("user@xn--mnchen-3ya.de");
+  assert.match(f.status.textContent, /^Manual review needed/);
+  assert.deepEqual(f.rows("Manual review"), [
+    "Local-part case differs: user@xn--mnchen-3ya.de / User@xn--mnchen-3ya.de.",
+  ]);
+
+  f.compare("user@münchen.de:8080\nuser@münchen.de/path");
+  assert.match(f.status.textContent, /^Manual review needed/);
+  assert.deepEqual(f.rows("Manual review"), [
+    "Roster row 1 needs one bare email address.",
+    "Roster row 2 needs one bare email address.",
+  ]);
+});
+
 test("Bcc roster requires manual review for ambiguous case, malformed inputs or oversized paste", t => {
   const f = rosterFixture(t);
   f.get("compose-cc").value = 'Broken <cc@fixture.invalid> <still@fixture.invalid>';

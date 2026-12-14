@@ -99,9 +99,10 @@
     done.addEventListener("click", () => dialog.close());
     dialog.append(title, hint, columns, done);
     dialog.addEventListener("close", () => {
-      if (comparison === dialog) comparison = null;
+      const isCurrent = comparison === dialog;
+      if (isCurrent) comparison = null;
       dialog.remove();
-      restoreFocus?.();
+      if (isCurrent) restoreFocus?.();
     });
     document.body.append(dialog);
     comparison = dialog;

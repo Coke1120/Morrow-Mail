@@ -228,7 +228,14 @@
     async function open(email) {
       if (!email?.id || !email.accountId) return;
       openDialog("timeline-dialog");
-      if (working || starting || jobId) return;
+      if (working || starting || jobId) {
+        if (!stored && (!source || starting || jobId)) node("timeline-form").hidden = true;
+        status(cancelling || cancelRequested
+          ? "Cancelling the previous timeline operation. Wait for cancellation to finish."
+          : errorText["timeline-busy"]);
+        buttons();
+        return;
+      }
       const current = ++serial;
       sourceToken = null;
       source = { messages: [{ accountId: email.accountId, messageId: email.id }], expandThreads: true };
@@ -379,7 +386,9 @@
           if (["timeline-source-changed", "timeline-manifest"].includes(value.code)) node("timeline-processing").hidden = true;
           report({ code: value.code || "timeline-cancelled", budget: value.budget, calls: value.calls, validation: value.validation });
         }
-      } else status(`${value.phase === "merging" ? "Consolidating validated summaries" : "Extracting downloaded messages"}: ${value.completed} / ${value.total} · ${value.calls} calls. Cancel stops later calls, not data already delivered.`);
+      } else if (!cancelling && !cancelRequested) {
+        status(`${value.phase === "merging" ? "Consolidating validated summaries" : "Extracting downloaded messages"}: ${value.completed} / ${value.total} · ${value.calls} calls. Cancel stops later calls, not data already delivered.`);
+      }
     }
     dialog.addEventListener("keydown", event => event.stopPropagation());
     dialog.addEventListener("cancel", event => { event.preventDefault(); dismiss(); });
@@ -439,16 +448,29 @@
       working = true; buttons(); status("Preparing downloaded messages…");
       try {
         const value = caseMode() ? prepared : await prepare(current);
+        if (serial !== current) return;
         if (!value || value.budget || !value.allowed || !value.coverage.included_message_count) return;
         if (caseMode() && !node("timeline-case-confirm").checked) return;
         if (value.coverage.omitted_message_count && !node("timeline-partial").checked) { status("Some messages cannot be included. Accept the shown omissions before generating."); return; }
         submitted = true; starting = true; earlyProgress = null; cancelRequested = false; buttons();
         const result = await invoke("timeline:generate", { manifestToken: value.manifestToken, optionsDigest: value.optionsDigest, acceptPartial: node("timeline-partial").checked, ...(caseMode() ? { reviewed: true } : {}) });
         jobId = result.jobId;
-        status("Starting timeline extraction…");
-      } catch (error) { if (serial === current) report({ ...error, calls: 0 }); }
-      finally { if (serial === current || submitted) { working = false; starting = false; buttons(); } }
-      if (earlyProgress) await progress(earlyProgress).catch(report);
+        if (serial === current) status("Starting timeline extraction…");
+      } catch (error) {
+        if (serial === current) report({ ...error, calls: 0 });
+        else if (dialog.open && !jobId) report(cancelRequested ? { code: "timeline-cancelled", calls: 0 } : { ...error, calls: 0 });
+      }
+      finally {
+        if (serial === current || submitted) {
+          working = false;
+          starting = false;
+          if (!jobId) { cancelRequested = false; cancelling = false; earlyProgress = null; }
+          buttons();
+        }
+      }
+      const pendingProgress = earlyProgress;
+      earlyProgress = null;
+      if (pendingProgress) await progress(pendingProgress).catch(err => { if (serial === current) report(err); });
       if (cancelRequested && jobId) await cancel().catch(report);
     });
     node("timeline-cancel").addEventListener("click", () => cancel().catch(report));
