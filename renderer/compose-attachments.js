@@ -2,6 +2,14 @@
 
 window.morrowCreateComposeInboxPicker = function ({ list, heading, newer, older, confirm, addOlder, status, cancel,
   shownWhen, fileSize, owns, reportError, listPage, pinPart }) {
+  let renderedPicker = null;
+
+  function isOwned(picker) {
+    if (owns(picker)) return true;
+    if (renderedPicker === picker) renderedPicker = null;
+    return false;
+  }
+
   function sync(picker) {
     list.inert = picker.busy;
     newer.disabled = picker.busy || picker.page === 0;
@@ -13,6 +21,7 @@ window.morrowCreateComposeInboxPicker = function ({ list, heading, newer, older,
 
   function paintSources(picker, sources) {
     list.replaceChildren();
+    renderedPicker = null;
     for (const [index, source] of sources.entries()) {
       const group = document.createElement("fieldset");
       group.className = "preview-meta";
@@ -40,10 +49,11 @@ window.morrowCreateComposeInboxPicker = function ({ list, heading, newer, older,
       }
       list.appendChild(group);
     }
+    renderedPicker = picker;
   }
 
   async function selectFile(picker, source, file, input) {
-    if (picker.busy || !owns(picker)) return;
+    if (!picker || picker.busy || !isOwned(picker)) return;
     if (input.checked) {
       const hadFocus = document.activeElement === input;
       picker.busy = true;
@@ -53,19 +63,19 @@ window.morrowCreateComposeInboxPicker = function ({ list, heading, newer, older,
       try {
         const part = { emailId: source.id, partId: file.id, proof: file.proof };
         const result = await pinPart(picker.review, picker.requestId, part);
-        if (!owns(picker)) return;
+        if (!isOwned(picker)) return;
         const contentProof = result?.attachments?.[0]?.contentProof;
         if (!contentProof) throw new Error("Could not verify the selected Inbox file.");
         picker.selected.set(file.proof, { ...file, emailId: source.id, contentProof });
       } catch (error) {
-        if (!owns(picker)) return;
+        if (!isOwned(picker)) return;
         input.checked = false;
         reportError(picker, error, "Check the file again to retry.");
         return;
       } finally {
         picker.busy = false;
         picker.requestId = null;
-        if (owns(picker)) {
+        if (isOwned(picker)) {
           sync(picker);
           if (hadFocus && document.activeElement === document.body) input.focus();
         }
@@ -76,14 +86,18 @@ window.morrowCreateComposeInboxPicker = function ({ list, heading, newer, older,
   }
 
   async function loadPage(picker, page) {
-    if (!picker || picker.busy || !owns(picker) || page < 0 || page >= picker.cursors.length) return;
+    if (!picker || picker.busy || !isOwned(picker) || page < 0 || page >= picker.cursors.length) return;
+    if (renderedPicker !== picker) {
+      list.replaceChildren();
+      renderedPicker = null;
+    }
     picker.busy = true;
     sync(picker);
     status.textContent = "Checking stored Inbox files…";
     if (page !== picker.page) cancel.focus();
     try {
       const result = await listPage(picker.review, picker.cursors[page]);
-      if (!owns(picker)) return;
+      if (!isOwned(picker)) return;
       if (!Array.isArray(result?.sources)) throw new Error("Could not list stored Inbox files.");
       picker.selected.clear();
       picker.page = page;
@@ -94,14 +108,14 @@ window.morrowCreateComposeInboxPicker = function ({ list, heading, newer, older,
         : result.nextCursor ? "No stored Inbox files on this page. Choose Older to keep looking." : "No stored Inbox files on this page.";
       if (document.activeElement === cancel) heading.focus();
     } catch (error) {
-      if (!owns(picker)) return;
+      if (!isOwned(picker)) return;
       const retry = page > picker.page ? "Choose Older to try again."
         : page < picker.page ? "Choose Newer to try again." : "Reopen the picker to try again.";
       reportError(picker, error, retry);
     }
     finally {
       picker.busy = false;
-      if (owns(picker)) sync(picker);
+      if (isOwned(picker)) sync(picker);
     }
   }
 
