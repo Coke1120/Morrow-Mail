@@ -890,8 +890,8 @@ async function runW23Checks() {
         }
         const tlCtx = tlDom.getInternalVMContext();
         vm.runInContext(fs.readFileSync(path.join(root, 'timeline.js'), 'utf8'), tlCtx);
-        let resolveGenerate, rejectGenerate, resolveCancel, progressCb;
-        let failNextGenerate = false;
+        let resolveGenerate, rejectGenerate, resolveCancel, rejectCancel, rejectNextPrepare, progressCb;
+        let failNextGenerate = false, failNextPrepare = false, failNextCancel = false, cancelCalls = 0;
         const tl = tlWin.morrowTimeline.mount({
           document: tlDoc,
           openDialog: id => tlDoc.getElementById(id).showModal(),
@@ -900,6 +900,10 @@ async function runW23Checks() {
             on(ch, fn) { if (ch === 'timeline:progress') progressCb = fn; },
             invoke(ch) {
               if (ch === 'timeline:prepare') {
+                if (failNextPrepare) {
+                  failNextPrepare = false;
+                  return new Promise((_res, rej) => { rejectNextPrepare = rej; });
+                }
                 return Promise.resolve({
                   success: true,
                   data: {
@@ -916,7 +920,13 @@ async function runW23Checks() {
                   else resolveGenerate = res;
                 });
               }
-              if (ch === 'timeline:cancel') return new Promise(res => { resolveCancel = res; });
+              if (ch === 'timeline:cancel') {
+                cancelCalls += 1;
+                return new Promise((res, rej) => {
+                  if (failNextCancel) { failNextCancel = false; rejectCancel = rej; }
+                  else resolveCancel = res;
+                });
+              }
               return Promise.resolve({ success: true, data: {} });
             },
           },
@@ -953,6 +963,56 @@ async function runW23Checks() {
         tlDoc.getElementById('timeline-close').click();
         await tl.open({ id: 'm5', accountId: 'a1', subject: 'Fifth' });
         assert.equal(tlDoc.getElementById('timeline-form').hidden, false, 'flags reset cleanly after rejected stale generate');
+
+        // Stale prepare() rejection after close+reopen must not overwrite newer m2 status bar, clobber earlyProgress, or fall through to cancel()
+        failNextPrepare = true;
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm6', accountId: 'a1', subject: 'Sixth' });
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /^Choose Generate/);
+        rejectNextPrepare(Object.assign(new Error('Timeline operation failed'), { code: 'timeline-input' }));
+        await new Promise(r => setTimeout(r, 5));
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /^Choose Generate/, 'stale prepare reject must not overwrite newly opened dialog status');
+
+        failNextPrepare = true;
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm7', accountId: 'a1', subject: 'Seventh' });
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        await progressCb({ jobId: 'job-7', phase: 'extracting', completed: 1, total: 2, calls: 1 });
+        assert.equal(tlDoc.getElementById('timeline-status').textContent, 'Preparing downloaded messages…');
+        rejectNextPrepare(Object.assign(new Error('Timeline operation failed'), { code: 'timeline-input' }));
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(tlDoc.getElementById('timeline-status').textContent, 'Preparing downloaded messages…', 'stale prepare reject must not overwrite submitting m7 status');
+        resolveGenerate({ success: true, data: { jobId: 'job-7' } });
+        await new Promise(r => setTimeout(r, 5));
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /^Extracting downloaded messages: 1 \/ 2 · 1 calls\./, 'm7 earlyProgress preserved after stale prepare reject');
+        await progressCb({ jobId: 'job-7', phase: 'cancelled', code: 'timeline-cancelled', calls: 1 });
+        tlDoc.getElementById('timeline-close').click();
+
+        await tl.open({ id: 'm8', accountId: 'a1', subject: 'Eighth' });
+        failNextPrepare = true;
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm9', accountId: 'a1', subject: 'Ninth' });
+        failNextCancel = true;
+        const cancelCountBefore = cancelCalls;
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        resolveGenerate({ success: true, data: { jobId: 'job-9' } });
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(cancelCalls, cancelCountBefore + 1);
+        rejectCancel(new Error('cancel failed'));
+        await new Promise(r => setTimeout(r, 5));
+        rejectNextPrepare(Object.assign(new Error('Timeline operation failed'), { code: 'timeline-input' }));
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(cancelCalls, cancelCountBefore + 1, 'stale prepare reject must not fall through to duplicate cancel()');
+        await progressCb({ jobId: 'job-9', phase: 'cancelled', code: 'timeline-cancelled', calls: 0 });
       } finally {
         tlDom.window.close();
       }

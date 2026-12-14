@@ -458,7 +458,7 @@
         if (serial === current) status("Starting timeline extraction…");
       } catch (error) {
         if (serial === current) report({ ...error, calls: 0 });
-        else if (dialog.open && !jobId) report(cancelRequested ? { code: "timeline-cancelled", calls: 0 } : { ...error, calls: 0 });
+        else if (submitted && dialog.open && !jobId) report(cancelRequested ? { code: "timeline-cancelled", calls: 0 } : { ...error, calls: 0 });
       }
       finally {
         if (serial === current || submitted) {
@@ -468,6 +468,7 @@
           buttons();
         }
       }
+      if (!submitted) return;
       const pendingProgress = earlyProgress;
       earlyProgress = null;
       if (pendingProgress) await progress(pendingProgress).catch(err => { if (serial === current) report(err); });
