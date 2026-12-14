@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.7": [
+      "Clean up sent Gmail and IMAP remote drafts, filter inline cid: images from attachment lists while preserving complete attachment metadata on resync, guard OAuth2/Gmail/Graph accounts against password-setup overwrites and invalid folder moves, enforce checked date math and warm-sync checks, clean up attachment, ZIP, and blocked-sender rows on account removal, and verify destination membership with preserved transfer receipts before remote deletion.",
+      "Prefetch remote attachments for forwards and reopened drafts with attachment_bytes hydration, improve Outbox failure recovery and scheduled-draft reuse without duplicates, harden attachment save-retry flows, EML multipart/RFC 2047/256-attachment parsing, and Unicode-safe ZIP entry names, isolate Reader translation sessions with clean cancelled states, and sanitize saved archive/ZIP filenames.",
+      "Scope AI assistant chat queries to the selected account with checked Sunday/cron stepping, bound Bot server reply payloads cleanly within 128 KiB with truncation markers, and manage Timeline AI manifests with idle LRU eviction and multi-account source lookups.",
+      "Deliver Gmail folder/child-label renaming and All-Accounts Snooze expiry refresh, fix Compose clipboard image paste, full-dialog drag-and-drop, file-picker Escape handling, Reply All address splitting, and standalone Draft sync, protect Trash against selection/delete shortcuts, add undo confirmation timer pausing, refine virtual folder badges, sidebar context menus, Reader link/find focus, and disable disallowed shortcuts in Compose/dialogs.",
+    ],
     "2.3.6": [
       "Harden IMAP, SMTP, OAuth, Sieve, DKIM, CJK full-text search, mail-journal recovery, and Calendar OAuth handling: reject malformed sender or control characters, encode Modified UTF-7 mailbox names, tighten FETCH and IDLE parsing, fix RFC 8058 non-UTF-8 DKIM canonicalization, improve CJK search tokens, and wrap Calendar OAuth connects and batch state changes atomically.",
       "Support full 25 MiB Compose attachments over native macOS and Windows bridges via chunked base64 payload encoding and aligned 38 MB bridge limits, verify per-account attachment ownership when preparing drafts, improve Reply-All multi-address parsing and scheduled recovery validation, isolate detached Reader windows, enforce OS Save dialogs for Timeline exports, and harden ZIP/EML/DPAPI/shell file safety.",
