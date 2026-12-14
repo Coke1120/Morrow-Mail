@@ -17957,6 +17957,7 @@ async function selectOutbox() {
   invalidateReaderOpen();
   state.outbox = true;
   clearSnoozeExpiryTimer();
+  snoozedMode = "";
   state.allInbox = false;
   state.allInboxUnreadOnly = false;
   state.allInboxStarredOnly = false;
@@ -18002,7 +18003,7 @@ async function selectAggregateMail(view, historyContext = null) {
   defaultMailSearchScope(null);
   searchReturnOutbox = false;
   clearSearchDateRange();
-  ++mailboxNavigationGen;
+  const navigation = ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
   if (!staying) {
@@ -18018,6 +18019,7 @@ async function selectAggregateMail(view, historyContext = null) {
     state.selectionAnchor = "";
   }
   const wasAllInbox = state.allInbox;
+  const wasOutbox = state.outbox;
   state.outbox = false;
   state.allInbox = true;
   state.allInboxUnreadOnly = nextUnread;
@@ -18030,13 +18032,17 @@ async function selectAggregateMail(view, historyContext = null) {
   if (historyContext) restoreReaderHistoryFilters(historyContext);
   if (!staying || state.email) renderReader(false);
   if (!undoOpIds && !sendTimer) showStatus("");
-  if (!wasAllInbox) {
+  await loadList(false, historyContext?.offset, historyContext ? { cacheOnly: true, restoreOffset: true } : undefined);
+  if (navigation === mailboxNavigationGen && state.allInbox && (!wasAllInbox || wasOutbox || snoozedMode !== "all" || snoozeDirty)) {
+    snoozeDirty = false;
     clearSnoozeExpiryTimer();
     loadSnoozed().then(() => {
-      if (state.allInbox && state.view === "mail") renderReader(false, true);
+      if (navigation === mailboxNavigationGen && state.allInbox && !state.outbox && state.view === "mail") {
+        renderList();
+        renderReader(false, true);
+      }
     });
   }
-  await loadList(false, historyContext?.offset, historyContext ? { cacheOnly: true, restoreOffset: true } : undefined);
 }
 
 async function selectFolderFromControl(accountId, folderId) {
@@ -18063,6 +18069,7 @@ async function selectFolder(accountId, folderId, reveal = null) {
   searchReturnOutbox = false;
   clearSearchDateRange();
   const wasAllInbox = state.allInbox;
+  const wasOutbox = state.outbox;
   state.outbox = false;
   state.allInbox = false;
   state.allInboxUnreadOnly = false;
@@ -18093,19 +18100,23 @@ async function selectFolder(accountId, folderId, reveal = null) {
   if (!undoOpIds && !sendTimer) showStatus("");
   // Paint downloaded mail before waiting for IMAP or provider APIs.
   await loadList(false, reveal?.offset, reveal ? { resolvedPage: reveal.page, cacheOnly: true, restoreOffset: !!reveal.historyContext } : undefined);
-  if (reveal) return;
   if (navigation !== mailboxNavigationGen || state.accountId !== accountId || state.folderId !== folderId) return;
-  if (live) loadList(true).then(() => {
+  if (!reveal && live) loadList(true).then(() => {
     if (navigation === mailboxNavigationGen && state.accountId === accountId && state.folderId === folderId) paintSyncControl();
   }).catch((error) => {
     if (navigation === mailboxNavigationGen && state.accountId === accountId && state.folderId === folderId) showStatus(error.message, true);
   });
-  if (previous !== accountId || wasAllInbox) {
+  if (previous !== accountId || wasAllInbox || wasOutbox || snoozedMode !== accountId || snoozeDirty) {
+    snoozeDirty = false;
     clearSnoozeExpiryTimer();
-    loadSnoozed();
-    loadProviderFolders(accountGen);
+    loadSnoozed().then(() => {
+      if (navigation === mailboxNavigationGen && !state.outbox && !state.allInbox && state.accountId === accountId && state.view === "mail") {
+        renderReader(false, true);
+      }
+    });
+    if (!reveal && (previous !== accountId || wasAllInbox)) loadProviderFolders(accountGen);
   }
-  refreshMailVacation();
+  if (!reveal) refreshMailVacation();
 }
 
 function readerHistoryPosition(selection) {
@@ -18865,7 +18876,7 @@ function scheduleReload(preferredId, accountsChanged = false, snapshot = null) {
       const wantMail = mail || (reloadMail && !reloadListStarted);
       if (wantMail || loaded) reloadMail = false;
       if (wantMail && state.view === "mail") {
-        if (snoozeDirty) { snoozeDirty = false; await loadSnoozed(); renderReader(false, true); }
+        if (snoozeDirty && !state.outbox) { snoozeDirty = false; await loadSnoozed(); renderReader(false, true); }
         if (!loaded) { mailListDirty = false; await loadList(); }
       } else if (wantMail) mailListDirty = true;
     } catch (error) { pushDebug("sync", error.message); }
@@ -24237,6 +24248,45 @@ async function sendMail(reviewedPayload) {
 
 function resetRemovedAccountUiState(removedId) {
   const remaining = Array.isArray(state.accounts) ? state.accounts : [];
+  snoozeGen += 1;
+  const removedSnoozeThreads = new Set();
+  if (removedId) {
+    const prefix = removedId + "\0";
+    for (const key of snoozedAccountKeys.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      removedSnoozeThreads.add(key.slice(prefix.length));
+      snoozedAccountKeys.delete(key);
+    }
+  }
+  if (!remaining.length || snoozedMode === removedId) {
+    state.snoozed = new Map();
+    snoozedMode = "";
+    clearSnoozeExpiryTimer();
+    if (!remaining.length) snoozedAccountKeys.clear();
+  } else if (snoozedMode === "all" || removedSnoozeThreads.size) {
+    const next = new Map();
+    for (const [key, until] of snoozedAccountKeys) {
+      const sep = key.indexOf("\0");
+      if (sep < 0) continue;
+      const tid = key.slice(sep + 1);
+      if (!next.has(tid) || String(until) < String(next.get(tid))) next.set(tid, until);
+    }
+    if (snoozedMode === "all") {
+      state.snoozed = next;
+    } else {
+      for (const tid of removedSnoozeThreads) {
+        if (next.has(tid)) state.snoozed.set(tid, next.get(tid));
+        else state.snoozed.delete(tid);
+      }
+    }
+  }
+  if (state.view !== "mail") {
+    clearSnoozeExpiryTimer();
+    snoozeDirty = true;
+    mailListDirty = true;
+  } else if (remaining.length > 0 && snoozeWakeTimer === null && !state.outbox) {
+    scheduleSnoozeExpiryRefresh();
+  }
   if (!remaining.length) {
     state.providerFolders = null;
     calendarCache.clear();
@@ -32341,7 +32391,7 @@ function showPrimary(view, id) {
   }
   if (view !== "agent") stopAgentPoll();
   markRail(view);
-  if (view === "mail" && mailListDirty) { mailListDirty = false; scheduleReload(); }
+  if (view === "mail" && (mailListDirty || snoozeDirty)) { mailListDirty = false; scheduleReload(); }
   paintBodySyncStatus();
   for (const pane of ["shell", "calendar-panel", "agent-panel", "brain", "provider-panel", "log-panel", "features-panel", "templates-panel"]) {
     if (pane === id) continue;

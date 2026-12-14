@@ -1,7 +1,9 @@
 // Regression checks for R10 Wave 1 S2 renderer fixes:
 // 1. Provider Tools folderActionOwner parentId consistency (Gmail & Outlook top-level/nested)
-// 2. removeAccount resets inboxRulesAccountId, inboxRulesState, calendarCache, providerFolders
+// 2. removeAccount resets inboxRulesAccountId, inboxRulesState, calendarCache, providerFolders, and snooze state (incl. off-mail views)
 // 3. All Accounts snooze merge across background refreshes + single expiry auto-wakeup & cleanup
+// 4. selectAggregateMail list-before-snooze ordering, navigation fencing, and renderList + renderReader refresh
+// 5. selectOutbox -> selectFolder back to same account (and via search) re-arms snoozeWakeTimer
 //
 // Run offline JSDOM checks: node scripts/check-r10-w1-s2-ui-fixes.js
 // Run live Headless Chrome CDP checks: node scripts/check-r10-w1-s2-ui-fixes.js --cdp
@@ -239,6 +241,232 @@ async function runOfflineTests() {
     assert.ok(h.run(`__listRefreshCount >= 1`), "expiry wakeup must refresh message list");
     h.run(`clearSnoozeExpiryTimer();`);
     assert.equal(h.run(`snoozeWakeTimer`), null, "snooze timer must be cleared cleanly");
+
+    // 4. selectAggregateMail calls loadList BEFORE loadSnoozed, fences stale navigations, and re-renders list + reader
+    h.run(`
+      const now4 = Date.now();
+      globalThis.__aggChannels = [];
+      globalThis.__aggRenderListCount = 0;
+      globalThis.__aggRenderReaderCount = 0;
+      globalThis.__pendingSnoozeResolvers = [];
+      const origRenderList = renderList;
+      const origRenderReader = renderReader;
+      renderList = () => { __aggRenderListCount += 1; };
+      renderReader = (...args) => { if (args[0] === false && args[1] === true) __aggRenderReaderCount += 1; };
+      globalThis.__restoreRenders = () => { renderList = origRenderList; renderReader = origRenderReader; };
+      state.accounts = [
+        { id: "acc1", email: "one@example.invalid", platform: "imap", folders: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }] },
+      ];
+      state.accountId = "acc1";
+      state.folderId = "INBOX";
+      state.allInbox = false;
+      state.outbox = false;
+      state.view = "mail";
+      snoozedMode = "acc1";
+      snoozeDirty = false;
+      state.emails = [{ id: "m1", threadId: "t1", accountId: "acc1", folderId: "INBOX", subject: "S" }];
+      call = (channel, payload) => {
+        if (channel === "mail:listFromCache" || channel === "mail:listFromNetwork" || channel === "mail:listSnoozed") {
+          __aggChannels.push(channel);
+        }
+        if (channel === "mail:listSnoozed") {
+          return new Promise((resolve) => __pendingSnoozeResolvers.push(resolve));
+        }
+        if (channel === "mail:listFromCache" || channel === "mail:listFromNetwork") {
+          return Promise.resolve({ emails: state.emails, total: 1, initialSyncDone: true });
+        }
+        return Promise.resolve({});
+      };
+    `);
+    await h.run(`selectAggregateMail("sent")`);
+    assert.equal(h.run(`__aggChannels[0]`), "mail:listFromCache", "selectAggregateMail must request mail list before mail:listSnoozed");
+    assert.equal(h.run(`__aggChannels[1]`), "mail:listSnoozed", "selectAggregateMail must fetch snoozes after loadList resolves");
+    h.run(`__aggRenderListCount = 0; __aggRenderReaderCount = 0;`);
+    h.run(`__pendingSnoozeResolvers.shift()({ records: [{ threadId: "t1", accountId: "acc1", state: "snoozed", snoozedUntil: new Date(Date.now() + 60000).toISOString() }] });`);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.run(`__aggRenderListCount`), 1, "active aggregate snooze resolve must call renderList()");
+    assert.equal(h.run(`__aggRenderReaderCount`), 1, "active aggregate snooze resolve must call renderReader(false, true)");
+
+    // Rapid switch Single -> All Sent -> All Unread must still load All Accounts snooze and fence stale Sent
+    h.run(`
+      __aggChannels = [];
+      __pendingSnoozeResolvers = [];
+      state.allInbox = false;
+      state.accountId = "acc1";
+      snoozedMode = "acc1";
+      globalThis.__listResolvers = [];
+      call = (channel) => {
+        if (channel === "mail:listFromCache" || channel === "mail:listFromNetwork" || channel === "mail:listSnoozed") {
+          __aggChannels.push(channel);
+        }
+        if (channel === "mail:listFromCache") {
+          return new Promise((resolve) => __listResolvers.push(resolve));
+        }
+        if (channel === "mail:listSnoozed") {
+          return Promise.resolve({ records: [{ threadId: "t-rapid", accountId: "acc1", state: "snoozed", snoozedUntil: new Date(Date.now() + 60000).toISOString() }] });
+        }
+        return Promise.resolve({});
+      };
+      globalThis.__pSent = selectAggregateMail("sent");
+      globalThis.__pUnread = selectAllInbox(true, false);
+    `);
+    assert.deepEqual(JSON.parse(h.run(`JSON.stringify(__aggChannels)`)), ["mail:listFromCache", "mail:listFromCache"]);
+    h.run(`__listResolvers[1]({ emails: [{ id: "u1", threadId: "t-rapid", accountId: "acc1", unread: true }], total: 1 });`);
+    await h.run(`__pUnread`);
+    h.run(`__listResolvers[0]({ emails: [{ id: "s1", threadId: "t-old", accountId: "acc1" }], total: 1 });`);
+    await h.run(`__pSent`);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.run(`snoozedMode`), "all", "rapid switch to All Unread must still establish snoozedMode='all'");
+    assert.notEqual(h.run(`snoozedUntilOf({ id: "u1", threadId: "t-rapid", accountId: "acc1" })`), "");
+    h.run(`__restoreRenders(); clearSnoozeExpiryTimer();`);
+
+    // 5. selectOutbox clears snoozeWakeTimer while preserving accountId; returning via selectFolder re-arms timer
+    h.run(`
+      const now5 = Date.now();
+      globalThis.__snoozeByAccount = {
+        acc1: [{ threadId: "t-outbox-return", accountId: "acc1", state: "snoozed", snoozedUntil: new Date(now5 + 110).toISOString() }],
+      };
+      globalThis.__outboxRefreshCount = 0;
+      state.accounts = [
+        { id: "acc1", email: "one@example.invalid", platform: "imap", folders: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }, { id: "Sent", name: "Sent", wellKnownName: "sentitems" }] },
+      ];
+      state.accountId = "acc1";
+      state.folderId = "INBOX";
+      state.allInbox = false;
+      state.outbox = false;
+      state.view = "mail";
+      state.prefs.snooze = true;
+      state.emails = [{ id: "m-ret", threadId: "t-outbox-return", accountId: "acc1", folderId: "INBOX", subject: "Return" }];
+      state.email = state.emails[0];
+      call = async (channel, payload) => {
+        if (channel === "mail:listSnoozed") {
+          const nowMs = Date.now();
+          return { records: (__snoozeByAccount[payload.accountId] || []).filter(r => Date.parse(r.snoozedUntil) > nowMs) };
+        }
+        if (channel === "mail:listScheduled") return { rows: [], count: 0 };
+        if (channel === "mail:listFromCache" || channel === "mail:listFromNetwork") {
+          __outboxRefreshCount += 1;
+          return { emails: state.emails, total: state.emails.length, initialSyncDone: true };
+        }
+        if (channel === "mail:listProviderFolders") return { accountId: "acc1", api: false, folders: [] };
+        if (channel === "mail:getVacation") return { api: false };
+        return {};
+      };
+    `);
+    await h.run(`loadSnoozed()`);
+    assert.notEqual(h.run(`snoozeWakeTimer`), null, "snooze timer must be armed before entering Outbox");
+    await h.run(`selectOutbox()`);
+    assert.equal(h.run(`state.outbox`), true);
+    assert.equal(h.run(`state.accountId`), "acc1", "selectOutbox preserves state.accountId");
+    assert.equal(h.run(`snoozeWakeTimer`), null, "selectOutbox must clear snoozeWakeTimer");
+    await h.run(`selectFolder("acc1", "INBOX")`);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.notEqual(h.run(`snoozeWakeTimer`), null, "returning from Outbox to same account folder must re-arm snoozeWakeTimer");
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(h.run(`snoozedUntilOf({ id: "m-ret", threadId: "t-outbox-return", accountId: "acc1" })`), "", "re-armed timer must auto-clear expired snooze");
+
+    // Outbox -> Search -> selectFolder back to same account also re-arms snoozeWakeTimer
+    h.run(`__snoozeByAccount.acc1[0].snoozedUntil = new Date(Date.now() + 20000).toISOString();`);
+    await h.run(`selectOutbox()`);
+    assert.equal(h.run(`snoozeWakeTimer`), null);
+    h.run(`document.getElementById("search-query").value = "Return";`);
+    await h.run(`applySearch()`);
+    assert.equal(h.run(`state.outbox`), false);
+    await h.run(`selectFolder("acc1", "INBOX")`);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.notEqual(h.run(`snoozeWakeTimer`), null, "Outbox -> Search -> same-account selectFolder must re-arm snoozeWakeTimer");
+    h.run(`clearSnoozeExpiryTimer();`);
+
+    // 6. removeAccount while state.view !== "mail" clears removed snooze state & sets snoozeDirty, reloading on showMail()
+    // 6a. All Accounts mode off-mail
+    h.run(`
+      const now6 = Date.now();
+      globalThis.__accountsList = [
+        { id: "acc1", email: "one@example.invalid", platform: "imap", folders: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }] },
+        { id: "acc2", email: "two@example.invalid", platform: "imap", folders: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }] },
+      ];
+      globalThis.__snoozeByAccount = {
+        acc1: [{ threadId: "t-rem-1", accountId: "acc1", state: "snoozed", snoozedUntil: new Date(now6 + 5000).toISOString() }],
+        acc2: [{ threadId: "t-keep-2", accountId: "acc2", state: "snoozed", snoozedUntil: new Date(now6 + 240).toISOString() }],
+      };
+      state.accounts = __accountsList.slice();
+      state.accountId = null;
+      state.allInbox = true;
+      state.outbox = false;
+      state.view = "mail";
+      snoozeDirty = false;
+      mailListDirty = false;
+      state.emails = [{ id: "m2", threadId: "t-keep-2", accountId: "acc2", folderId: "INBOX", subject: "Keep" }];
+      state.email = state.emails[0];
+      call = async (channel, payload) => {
+        if (channel === "mail:removeAccount") {
+          __accountsList = __accountsList.filter(a => a.id !== payload.accountId);
+          return { removed: true };
+        }
+        if (channel === "mail:listAccounts") return __accountsList.slice();
+        if (channel === "mail:localFolders") return null;
+        if (channel === "mail:listSnoozed") {
+          const nowMs = Date.now();
+          return { records: (__snoozeByAccount[payload.accountId] || []).filter(r => Date.parse(r.snoozedUntil) > nowMs) };
+        }
+        if (channel === "mail:listFromCache" || channel === "mail:listFromNetwork") {
+          return { emails: state.emails, total: state.emails.length, initialSyncDone: true };
+        }
+        return {};
+      };
+    `);
+    await h.run(`loadSnoozed()`);
+    assert.notEqual(h.run(`snoozeWakeTimer`), null);
+    h.run(`showPrimary("folders", "provider-panel"); state.settingsAccountId = "acc1";`);
+    assert.equal(h.run(`state.view`), "folders");
+    const genBeforeRemove = h.run(`snoozeGen`);
+    await h.run(`removeAccount()`);
+    assert.ok(h.run(`snoozeGen`) > genBeforeRemove, "resetRemovedAccountUiState must increment snoozeGen");
+    assert.equal(h.run(`snoozedAccountKeys.has("acc1\\0t-rem-1")`), false, "removed account key must be purged from snoozedAccountKeys");
+    assert.equal(h.run(`state.snoozed.has("t-rem-1")`), false, "removed-only thread must be purged from state.snoozed");
+    assert.equal(h.run(`snoozedAccountKeys.has("acc2\\0t-keep-2")`), true, "remaining account snooze stays intact");
+    assert.equal(h.run(`snoozeDirty`), true, "removing account off mail view must mark snoozeDirty=true");
+    assert.equal(h.run(`snoozeWakeTimer`), null, "snoozeWakeTimer must stay cleared while off mail view");
+    h.run(`showMail()`);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(h.run(`snoozeDirty`), false, "returning to Mail must reload snoozes and clear snoozeDirty");
+    assert.notEqual(h.run(`snoozeWakeTimer`), null, "returning to Mail must re-arm snoozeWakeTimer for remaining account");
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(h.run(`snoozedUntilOf({ id: "m2", threadId: "t-keep-2", accountId: "acc2" })`), "", "re-armed timer after returning to Mail must expire acc2 snooze");
+
+    // 6b. Single-account mode off-mail + last account removal off-mail
+    h.run(`
+      __accountsList = [
+        { id: "acc1", email: "one@example.invalid", platform: "imap", folders: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }] },
+        { id: "acc2", email: "two@example.invalid", platform: "imap", folders: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }] },
+      ];
+      __snoozeByAccount = {
+        acc1: [{ threadId: "t-single-1", accountId: "acc1", state: "snoozed", snoozedUntil: new Date(Date.now() + 20000).toISOString() }],
+        acc2: [{ threadId: "t-single-2", accountId: "acc2", state: "snoozed", snoozedUntil: new Date(Date.now() + 20000).toISOString() }],
+      };
+      state.accounts = __accountsList.slice();
+      state.allInbox = false;
+      state.accountId = "acc1";
+      state.folderId = "INBOX";
+      state.view = "mail";
+    `);
+    await h.run(`loadSnoozed()`);
+    assert.equal(h.run(`snoozedMode`), "acc1");
+    h.run(`showPrimary("brain", "brain"); state.settingsAccountId = "acc1";`);
+    await h.run(`removeAccount()`);
+    assert.equal(h.run(`snoozedMode`), "", "removing active single account off-mail clears snoozedMode");
+    assert.equal(h.run(`state.snoozed.size`), 0, "removing active single account off-mail clears state.snoozed");
+    assert.equal(h.run(`snoozeDirty`), true);
+    h.run(`showMail()`);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(h.run(`snoozedMode`), "acc2", "returning to Mail loads remaining account snoozes");
+    assert.notEqual(h.run(`snoozeWakeTimer`), null, "returning to Mail re-arms snoozeWakeTimer for acc2");
+    h.run(`showPrimary("brain", "brain"); state.settingsAccountId = "acc2";`);
+    await h.run(`removeAccount()`);
+    assert.equal(h.run(`snoozedAccountKeys.size`), 0);
+    assert.equal(h.run(`state.snoozed.size`), 0);
+    assert.equal(h.run(`snoozedMode`), "");
+    assert.equal(h.run(`snoozeWakeTimer`), null);
   } finally {
     h.run(`clearSnoozeExpiryTimer();`);
     h.dom.window.close();
@@ -447,8 +675,12 @@ async function runCdpBrowserVerification() {
       // B. All Accounts Snooze merge + background refresh retention + auto expiry wakeup
       window.__snoozeDb["gm-1"][0].snoozedUntil = new Date(Date.now() + 280).toISOString();
       showMail();
+      const allInboxLogStart = window.__cdpLogs.length;
       await selectAllInbox(false);
       await new Promise(r => setTimeout(r, 40));
+      const allInboxLogs = window.__cdpLogs.slice(allInboxLogStart);
+      const allInboxListIdx = allInboxLogs.findIndex(x => x.ch === "mail:listFromCache");
+      const allInboxSnoozeIdx = allInboxLogs.findIndex(x => x.ch === "mail:listSnoozed");
       await openMessage("e1", false);
       const beforeRefreshSnooze = document.querySelector('#reader [data-action="snooze"]')?.options?.[0]?.textContent || "";
       onEmailsUpdated({});
@@ -457,30 +689,81 @@ async function runCdpBrowserVerification() {
       await new Promise(r => setTimeout(r, 220));
       const afterExpiryText = document.querySelector('#reader [data-action="snooze"]')?.options?.[0]?.textContent || "";
 
-      // C. Remove Account resets inboxRulesAccountId
+      // B2. Outbox -> same account selectFolder re-arms snoozeWakeTimer & fires expiry
+      window.__snoozeDb["gm-1"][0].snoozedUntil = new Date(Date.now() + 240).toISOString();
+      await selectFolder("gm-1", "INBOX");
+      await new Promise(r => setTimeout(r, 40));
+      await openMessage("e1", false);
+      await selectOutbox();
+      const timerInOutbox = snoozeWakeTimer;
+      await selectFolder("gm-1", "INBOX");
+      await new Promise(r => setTimeout(r, 30));
+      const timerAfterOutboxReturn = Boolean(snoozeWakeTimer);
+      await openMessage("e1", false);
+      await new Promise(r => setTimeout(r, 260));
+      const afterOutboxReturnExpiryText = document.querySelector('#reader [data-action="snooze"]')?.options?.[0]?.textContent || "";
+
+      // C. Remove Account while off Mail view cleans snooze state, marks snoozeDirty, and re-arms on showMail()
+      window.__snoozeDb["gm-1"][0].snoozedUntil = new Date(Date.now() + 60000).toISOString();
+      window.__snoozeDb["ms-1"][0].snoozedUntil = new Date(Date.now() + 340).toISOString();
+      await selectAllInbox(false);
+      await new Promise(r => setTimeout(r, 40));
+      showProviderPage();
       inboxRulesAccountId = "gm-1";
       state.settingsAccountId = "gm-1";
       await removeAccount();
       const rulesAccAfterRemove = inboxRulesAccountId;
+      const removedKeyRemainingOffMail = snoozedAccountKeys.has("gm-1\0th-expire");
+      const removedThreadRemainingOffMail = state.snoozed.has("th-expire");
+      const snoozeDirtyOffMail = snoozeDirty;
+      const timerOffMailAfterRemove = snoozeWakeTimer;
+      showMail();
+      await new Promise(r => setTimeout(r, 200));
+      const snoozeDirtyAfterShowMail = snoozeDirty;
+      const timerRearmedAfterShowMail = Boolean(snoozeWakeTimer);
+      await new Promise(r => setTimeout(r, 220));
+      const remainingExpiredAfterShowMail = snoozedUntilOf({ id: "e2", threadId: "th-stay", accountId: "ms-1" });
       clearSnoozeExpiryTimer();
 
       return {
         menuLabels,
         renamePayloads: window.__cdpLogs.filter(x => x.ch === "mail:renameProviderFolder").map(x => x.p),
+        allInboxListBeforeSnooze: allInboxListIdx >= 0 && (allInboxSnoozeIdx === -1 || allInboxListIdx < allInboxSnoozeIdx),
         beforeRefreshSnooze,
         afterRefreshWhileActive: Boolean(afterRefreshWhileActive),
         afterExpiryText,
+        timerInOutbox,
+        timerAfterOutboxReturn,
+        afterOutboxReturnExpiryText,
         rulesAccAfterRemove,
+        removedKeyRemainingOffMail,
+        removedThreadRemainingOffMail,
+        snoozeDirtyOffMail,
+        timerOffMailAfterRemove,
+        snoozeDirtyAfterShowMail,
+        timerRearmedAfterShowMail,
+        remainingExpiredAfterShowMail,
       };
     })()`);
 
     assert.equal(result.menuLabels.includes("Rename"), true, "Gmail user label menu must include Rename");
     assert.equal(result.renamePayloads.length, 1, "Nested Gmail label rename must reach mail:renameProviderFolder");
     assert.deepEqual(result.renamePayloads[0], { accountId: "gm-1", folderId: "Label_Sub", name: "Work/SubRenamed" });
+    assert.equal(result.allInboxListBeforeSnooze, true, "selectAggregateMail must request list before snoozes");
     assert.equal(result.beforeRefreshSnooze, "Snoozed", "Reader must show Snoozed in All Accounts view");
     assert.equal(result.afterRefreshWhileActive, true, "Unexpired snooze on second account must survive background refresh");
     assert.equal(result.afterExpiryText, "Snooze", "Expired snooze must auto-clear on timer wakeup");
+    assert.equal(result.timerInOutbox, null, "Outbox must clear snoozeWakeTimer");
+    assert.equal(result.timerAfterOutboxReturn, true, "Returning from Outbox to same account must re-arm snoozeWakeTimer");
+    assert.equal(result.afterOutboxReturnExpiryText, "Snooze", "Re-armed snooze timer after Outbox return must auto-clear expired snooze");
     assert.equal(result.rulesAccAfterRemove, "ms-1", "Removing gm-1 must update inboxRulesAccountId to ms-1");
+    assert.equal(result.removedKeyRemainingOffMail, false, "Off-mail removeAccount must purge removed account from snoozedAccountKeys");
+    assert.equal(result.removedThreadRemainingOffMail, false, "Off-mail removeAccount must purge removed-only thread from state.snoozed");
+    assert.equal(result.snoozeDirtyOffMail, true, "Off-mail removeAccount must set snoozeDirty=true");
+    assert.equal(result.timerOffMailAfterRemove, null, "Off-mail removeAccount must keep snoozeWakeTimer cleared");
+    assert.equal(result.snoozeDirtyAfterShowMail, false, "Returning to Mail must reload snoozes and clear snoozeDirty");
+    assert.equal(result.timerRearmedAfterShowMail, true, "Returning to Mail must re-arm snoozeWakeTimer");
+    assert.equal(result.remainingExpiredAfterShowMail, "", "Remaining account snooze must auto-expire after returning to Mail");
     console.log("cdp-r10-w1-s2-ok");
   } finally {
     if (ws) ws.close();
