@@ -816,11 +816,11 @@ pub fn normalize_scope_token(scope: &str) -> String {
 }
 
 fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    if value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&value[prefix.len()..])
-    } else {
-        None
-    }
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        .then(|| value.get(prefix.len()..))
+        .flatten()
 }
 
 fn scope_token_set(scopes: &str) -> HashSet<String> {
@@ -1323,7 +1323,7 @@ impl<'a> LiveTokenSession<'a> {
         let now = now_epoch_ms();
         if !force_refresh
             && !grant.access_token.is_empty()
-            && grant.expires_at > now + EXPIRY_MARGIN_MS
+            && grant.expires_at > now.saturating_add(EXPIRY_MARGIN_MS)
         {
             self.current = grant.clone();
             return Ok(grant);
@@ -1404,6 +1404,15 @@ impl TokenSession for LiveTokenSession<'_> {
     fn rate_limited(&self, delay_ms: u64) {
         record_rate_limit(&self.account.id, &self.secret_key, delay_ms);
     }
+}
+
+const MAX_OAUTH_EXPIRES_IN_SECS: i64 = 365 * 24 * 60 * 60;
+
+fn expires_at_from_seconds(now_ms: i64, raw_expires_in: Option<i64>) -> i64 {
+    let expires_in = raw_expires_in
+        .unwrap_or(3600)
+        .clamp(60, MAX_OAUTH_EXPIRES_IN_SECS);
+    now_ms.saturating_add(expires_in.saturating_mul(1000))
 }
 
 pub fn exchange_refresh_token(
@@ -1491,7 +1500,7 @@ pub fn exchange_refresh_token(
         .filter(|s| !s.is_empty())
         .unwrap_or(&previous.refresh_token)
         .to_owned();
-    let expires_in = json["expires_in"].as_i64().unwrap_or(3600).max(60);
+    let expires_at = expires_at_from_seconds(now_epoch_ms(), json["expires_in"].as_i64());
     let granted_scopes = json["scope"]
         .as_str()
         .map(str::trim)
@@ -1512,7 +1521,7 @@ pub fn exchange_refresh_token(
         },
         refresh_token,
         access_token,
-        expires_at: now_epoch_ms() + expires_in * 1000,
+        expires_at,
         granted_scopes,
         requested_scopes: previous.requested_scopes.clone(),
         google_client_id: previous.google_client_id.clone(),
@@ -1931,7 +1940,7 @@ pub fn connect_calendar_pkce(
             )
         })?
         .to_owned();
-    let expires_in = token_json["expires_in"].as_i64().unwrap_or(3600).max(60);
+    let expires_at = expires_at_from_seconds(now_epoch_ms(), token_json["expires_in"].as_i64());
     let granted_scopes = token_json["scope"]
         .as_str()
         .map(str::trim)
@@ -2045,7 +2054,7 @@ pub fn connect_calendar_pkce(
         purpose: slot_purpose.to_owned(),
         refresh_token,
         access_token,
-        expires_at: now_epoch_ms() + expires_in * 1000,
+        expires_at,
         granted_scopes,
         requested_scopes: scope.to_owned(),
         google_client_id: (provider == Provider::Google).then_some(client_id),
@@ -2442,5 +2451,43 @@ mod tests {
         .unwrap();
         assert_eq!(code, "auth-code-ok");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn normalize_scope_token_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(
+            strip_prefix_ci("a😀😀😀😀😀😀😀😀", "https://graph.microsoft.com/"),
+            None
+        );
+        assert_eq!(
+            normalize_scope_token("a😀😀😀😀😀😀😀😀"),
+            "a😀😀😀😀😀😀😀😀"
+        );
+        assert_eq!(
+            normalize_scope_token("😀https://graph.microsoft.com/Calendars.Read"),
+            "😀https://graph.microsoft.com/calendars.read"
+        );
+        assert_eq!(
+            normalize_scope_token("HTTPS://GRAPH.MICROSOFT.COM/Calendars.ReadWrite/"),
+            "calendars.readwrite"
+        );
+        assert_eq!(
+            normalize_scope_token("https://graph.microsoft.com/📅"),
+            "📅"
+        );
+    }
+
+    #[test]
+    fn expires_in_i64_max_clamps_without_overflow_or_negative_wrap() {
+        let now = 1_750_000_000_000i64;
+        let max_exp = expires_at_from_seconds(now, Some(i64::MAX));
+        assert_eq!(max_exp, now + MAX_OAUTH_EXPIRES_IN_SECS * 1000);
+        assert!(max_exp > now);
+
+        let sat_exp = expires_at_from_seconds(i64::MAX - 100, Some(i64::MAX));
+        assert_eq!(sat_exp, i64::MAX);
+
+        let min_exp = expires_at_from_seconds(now, Some(-999));
+        assert_eq!(min_exp, now + 60_000);
     }
 }
