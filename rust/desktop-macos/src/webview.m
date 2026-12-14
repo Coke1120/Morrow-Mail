@@ -2125,7 +2125,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:message.body options:0 error:nil];
     id channel = message.body[@"channel"];
-    if (!data || data.length > 32000000) {
+    if (!data || data.length > 38000000) {
         reply(nil, @"Invalid bridge request");
         return;
     }
@@ -2460,24 +2460,61 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             reply(@([self validateMenuItem:dummy]), nil);
             return;
         }
+        if (main && [action isEqual:@"composeAttachRect"]) {
+            NSNumber *cid = [payload[@"composeId"] isKindOfClass:NSNumber.class] ? payload[@"composeId"] : nil;
+            ComposeWindow *compose = cid ? self.composeWindows[cid] : nil;
+            WKWebView *targetView = compose.view;
+            if (!targetView || ![self entryForView:targetView]) {
+                reply(@{@"ok": @NO, @"error": @"Missing compose window"}, nil);
+                return;
+            }
+            NSString *script =
+                @"(() => {"
+                "const btn = document.getElementById('compose-attach');"
+                "if (!btn || btn.disabled) return null;"
+                "btn.scrollIntoView({ block: 'center', inline: 'center' });"
+                "const r = btn.getBoundingClientRect();"
+                "return { x: r.left + r.width / 2, y: r.top + r.height / 2 };"
+                "})()";
+            [targetView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
+                if (error || ![result isKindOfClass:NSDictionary.class]) {
+                    reply(@{@"ok": @NO, @"error": error.localizedDescription ?: @"Missing attach button"}, nil);
+                    return;
+                }
+                reply(@{@"ok": @YES, @"x": result[@"x"], @"y": result[@"y"]}, nil);
+            }];
+            return;
+        }
         if (main && [action isEqual:@"smokeClickPoint"]) {
             if (![payload[@"x"] isKindOfClass:NSNumber.class] || ![payload[@"y"] isKindOfClass:NSNumber.class]) {
                 reply(@NO, nil);
                 return;
             }
+            NSString *targetKind = [payload[@"target"] isKindOfClass:NSString.class] ? payload[@"target"] : @"main";
+            NSWindow *targetWin = self.window;
+            WKWebView *targetView = self.webView;
+            if ([targetKind isEqual:@"compose"] && [payload[@"composeId"] isKindOfClass:NSNumber.class]) {
+                ComposeWindow *compose = self.composeWindows[payload[@"composeId"]];
+                targetWin = compose.window;
+                targetView = compose.view;
+            }
+            if (!targetWin || !targetView) {
+                reply(@NO, nil);
+                return;
+            }
             CGFloat cx = [payload[@"x"] doubleValue];
             CGFloat cy = [payload[@"y"] doubleValue];
-            CGFloat viewY = self.webView.isFlipped ? cy : (self.webView.bounds.size.height - cy);
+            CGFloat viewY = targetView.isFlipped ? cy : (targetView.bounds.size.height - cy);
             NSPoint viewPt = NSMakePoint(cx, viewY);
-            NSPoint winPt = [self.webView convertPoint:viewPt toView:nil];
-            NSView *superview = self.webView.superview ?: self.webView;
-            NSPoint superPt = [self.webView convertPoint:viewPt toView:superview];
-            NSView *hitView = [self.webView hitTest:superPt] ?: self.webView;
+            NSPoint winPt = [targetView convertPoint:viewPt toView:nil];
+            NSView *superview = targetView.superview ?: targetView;
+            NSPoint superPt = [targetView convertPoint:viewPt toView:superview];
+            NSView *hitView = [targetView hitTest:superPt] ?: targetView;
             NSString *hitName = NSStringFromClass(hitView.class) ?: @"";
-            NSInteger winNum = self.window.windowNumber;
+            NSInteger winNum = targetWin.windowNumber;
             NSTimeInterval t0 = NSProcessInfo.processInfo.systemUptime;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self.window makeFirstResponder:hitView];
+                [targetWin makeFirstResponder:hitView];
                 NSEvent *moved = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
                                                     location:winPt
                                                modifierFlags:0
@@ -2514,10 +2551,10 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             reply(@{
                 @"ok": @YES,
                 @"hitView": hitName,
-                @"flipped": @(self.webView.isFlipped),
+                @"flipped": @(targetView.isFlipped),
                 @"winX": @(winPt.x),
                 @"winY": @(winPt.y),
-                @"isKey": @(self.window.isKeyWindow),
+                @"isKey": @(targetWin.isKeyWindow),
             }, nil);
             return;
         }

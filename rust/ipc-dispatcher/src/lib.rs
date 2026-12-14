@@ -11,7 +11,7 @@ pub mod session;
 pub mod spoke;
 
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 4096;
-pub const LARGE_MAX_PAYLOAD_BYTES: usize = 32_000_000;
+pub const LARGE_MAX_PAYLOAD_BYTES: usize = 38_000_000;
 
 /// Returns the maximum admitted bridge JSON payload size in bytes for `channel`.
 pub fn max_payload_bytes(channel: &str) -> usize {
@@ -341,6 +341,7 @@ mod tests {
         for ch in [
             "compose:open",
             "mail:upsertDraft",
+            "mail:uploadAttachment",
             "mail-list:copyAsTable",
             "nativeAgent:chat",
             "nativeAgent:memorySet",

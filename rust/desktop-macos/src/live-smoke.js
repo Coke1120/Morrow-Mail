@@ -96,7 +96,15 @@ if (location.search === "?role=compose") {
     await morrow.setComposeTitle("New Mail Menu Ready");
     return "Live New Mail Compose passed";
   }
-  assert(seed?.subject === "Live Compose Assist", "Live Compose seed mismatch");
+  assert(
+    seed?.subject === "Live Compose Assist" || seed?.subject === "Live Compose Upload",
+    "Live Compose seed mismatch",
+  );
+  await wait(
+    () => document.getElementById("compose")?.open === true && !state.composeInitializing && !document.getElementById("compose-attach")?.disabled,
+    "Standalone Compose dialog did not finish initializing",
+    80,
+  );
   assert(await rejection("config:setTheme", "light") === "Unsupported channel", "Compose admitted settings write");
 
   const emptySel = await morrow.invoke("compose:translateSelection", {
@@ -133,6 +141,70 @@ if (location.search === "?role=compose") {
   morrow.on("compose:requestClose", () => {
     morrow.allowComposeClose();
   });
+  if (seed?.subject === "Live Compose Upload") {
+    await morrow.setComposeTitle("Live Compose Upload Ready");
+    await wait(
+      () => document.querySelectorAll("#compose-attachments li").length === 1,
+      () => `Compose #compose-attach did not attach file (err=${document.querySelector("#compose-attach-error")?.textContent || ""})`,
+      120,
+    );
+    const errText = document.querySelector("#compose-attach-error")?.textContent?.trim() || "";
+    assert(!errText, `Unexpected compose attach error: ${errText}`);
+    const attachedName = document.querySelector("#compose-attachments .name")?.textContent || "";
+    assert(attachedName === "README.md", `Expected README.md in #compose-attachments, got ${attachedName}`);
+    const attachedMeta = state.composeAttachments?.[0];
+    assert(attachedMeta?.storageUrl?.startsWith("local:") && attachedMeta.size > 0,
+      `Missing compose attachment metadata: ${JSON.stringify(attachedMeta)}`);
+    const fetchedReadme = await morrow.invoke("mail:fetchAttachmentBytes", { storageUrl: attachedMeta.storageUrl });
+    assert(fetchedReadme?.success === true && fetchedReadme.data?.type === "Buffer" &&
+      Array.isArray(fetchedReadme.data?.data) && fetchedReadme.data.data.length === attachedMeta.size,
+      `mail:fetchAttachmentBytes failed for README.md: ${JSON.stringify(fetchedReadme?.error || fetchedReadme?.success)}`);
+
+    const chunkedLen = 131077;
+    const chunkedBytes = new Uint8Array(chunkedLen);
+    for (let i = 0; i < chunkedLen; i += 1) chunkedBytes[i] = (i * 31 + 7) & 255;
+    const chunkedUp = await morrow.invoke("mail:uploadAttachment", {
+      filename: "chunked-compose.bin",
+      mimeType: "application/octet-stream",
+      fileBytes: chunkedBytes,
+    });
+    assert(chunkedUp?.success === true && chunkedUp.data?.size === chunkedLen &&
+      chunkedUp.data?.storageUrl?.startsWith("local:"),
+      `Compose >64KB Uint8Array upload failed: ${JSON.stringify(chunkedUp)}`);
+    const fetchedChunked = await morrow.invoke("mail:fetchAttachmentBytes", { storageUrl: chunkedUp.data.storageUrl });
+    assert(fetchedChunked?.success === true && fetchedChunked.data?.data?.length === chunkedLen,
+      "Compose >64KB Uint8Array fetch length mismatch");
+    for (let i = 0; i < chunkedLen; i += 4093) {
+      assert(fetchedChunked.data.data[i] === chunkedBytes[i], `Byte mismatch at offset ${i}`);
+    }
+
+    const capBytes = 25 * 1024 * 1024;
+    const maxUpload = new Uint8Array(capBytes);
+    maxUpload[0] = 0xde;
+    maxUpload[1] = 0xad;
+    maxUpload[capBytes - 2] = 0xbe;
+    maxUpload[capBytes - 1] = 0xef;
+    const maxUp = await morrow.invoke("mail:uploadAttachment", {
+      filename: "exact-25mib.bin",
+      mimeType: "application/octet-stream",
+      fileBytes: maxUpload,
+    });
+    assert(maxUp?.success === true && maxUp.data?.size === capBytes &&
+      maxUp.data?.storageUrl?.startsWith("local:"),
+      `Compose 25 MiB Uint8Array upload failed: ${JSON.stringify(maxUp)}`);
+
+    const overUpload = new Uint8Array(capBytes + 1);
+    const overUp = await morrow.invoke("mail:uploadAttachment", {
+      filename: "over-25mib.bin",
+      mimeType: "application/octet-stream",
+      fileBytes: overUpload,
+    });
+    assert(overUp?.success === false && overUp.error?.code === "too-large",
+      `Expected too-large for 25 MiB + 1 upload, got ${JSON.stringify(overUp)}`);
+
+    await morrow.setComposeTitle("Live Compose Upload Passed");
+    return "Live Compose Upload passed";
+  }
   await morrow.setComposeTitle("Live Compose Ready");
   return "Live Compose passed";
 }
@@ -295,14 +367,48 @@ assert(aiBlocked?.success === false && aiBlocked.error?.code === "ai-unconfigure
 const cancelSum = await morrow.invoke("mail:cancelSummary", { reqId: "sum-1" });
 assert(cancelSum?.success === true && cancelSum.data === true, "mail:cancelSummary failed");
 
-// 5. Open Compose window and exercise compose-assist + close
+// 5. Open Compose window and exercise compose-assist, standalone attach panel + close
 const composeWin = await morrow.openComposeWindow({ title: "Live Compose", subject: "Live Compose Assist", body: "Draft" });
 assert(composeWin?.ok === true && Number.isSafeInteger(composeWin.id), "Failed to open Compose window");
 await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: composeWin.id })) === "Live Compose Ready — Morrow Mail",
   "Compose window did not become ready");
+const composePanelsBefore = (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" })).openPanelCount || 0;
+const composeAttachRect = await morrow.invoke("live:smokeWindowAction", { action: "composeAttachRect", composeId: composeWin.id });
+assert(composeAttachRect?.ok === true && Number.isFinite(composeAttachRect.x) && Number.isFinite(composeAttachRect.y),
+  `Failed to query #compose-attach rect in standalone Compose window: ${JSON.stringify(composeAttachRect)}`);
+await morrow.invoke("live:smokeWindowAction", { action: "queueOpenPanel", cancelled: true });
+await morrow.invoke("live:smokeWindowAction", {
+  action: "smokeClickPoint", target: "compose", composeId: composeWin.id, x: composeAttachRect.x, y: composeAttachRect.y,
+});
+await wait(async () => ((await morrow.invoke("live:smokeWindowAction", { action: "receiptState" })).openPanelCount || 0) === composePanelsBefore + 1,
+  "Standalone Compose #compose-attach click did not invoke WKUIDelegate runOpenPanelWithParameters", 80);
 await morrow.invoke("compose:smokeWindow", { id: composeWin.id, close: true });
 await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: composeWin.id })) === null,
   "Compose window did not close");
+
+if (accounts.data?.some(a => a.label === "Synthetic Compose Attach")) {
+  const upWin = await morrow.openComposeWindow({
+    title: "Live Compose Upload",
+    subject: "Live Compose Upload",
+    body: "Draft upload",
+    accountId: "syn-live",
+  });
+  assert(upWin?.ok === true && Number.isSafeInteger(upWin.id), "Failed to open Compose Upload window");
+  await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: upWin.id })) === "Live Compose Upload Ready — Morrow Mail",
+    "Compose Upload window did not become ready", 100);
+  const upRect = await morrow.invoke("live:smokeWindowAction", { action: "composeAttachRect", composeId: upWin.id });
+  assert(upRect?.ok === true && Number.isFinite(upRect.x) && Number.isFinite(upRect.y),
+    `Failed to query #compose-attach rect in Compose Upload window: ${JSON.stringify(upRect)}`);
+  await morrow.invoke("live:smokeWindowAction", { action: "queueOpenPanel", sampleReadme: true });
+  await morrow.invoke("live:smokeWindowAction", {
+    action: "smokeClickPoint", target: "compose", composeId: upWin.id, x: upRect.x, y: upRect.y,
+  });
+  await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: upWin.id })) === "Live Compose Upload Passed — Morrow Mail",
+    "Standalone Compose window file attach + 25 MiB Uint8Array upload did not complete", 240);
+  await morrow.invoke("compose:smokeWindow", { id: upWin.id, close: true });
+  await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: upWin.id })) === null,
+    "Compose Upload window did not close", 80);
+}
 
 // 6. Open Reader window -> triggers inert Receipt PDF generation + preview + cancel + Reader close
 const openedReader = await morrow.openReaderWindow({ accountId: "syn-live", messageId: "msg-1" });

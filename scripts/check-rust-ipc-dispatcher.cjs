@@ -297,9 +297,10 @@ async function check(decide) {
     "morrow:configSetSidebarCollapsedFolders",
     "timeline:prepare",
     "reader:privateChecklist",
+    "mail:uploadAttachment",
   ]) {
     const cap = await decide({ request: "inspectMaxPayload", channel: largeCh });
-    assert.equal(cap.maxBytes, 32_000_000, largeCh);
+    assert.equal(cap.maxBytes, 38_000_000, largeCh);
   }
   for (const cappedCh of [
     "nativeAgent:sendChat",
