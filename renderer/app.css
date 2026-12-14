@@ -6011,6 +6011,14 @@ textarea { min-height: 140px; resize: vertical; }
   outline-offset: 2px;
 }
 
+#compose.drop-target {
+  outline: 2px solid #b9d5ad;
+  outline-offset: -3px;
+  box-shadow: inset 0 0 0 9999px rgba(185, 213, 173, 0.14);
+}
+
+#compose.drop-target .compose-files,
+#compose.drop-target #compose-editor,
 #compose-editor.drop-target {
   background: rgba(185, 213, 173, 0.22);
   outline: 2px solid #b9d5ad;

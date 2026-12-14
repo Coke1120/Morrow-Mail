@@ -1194,6 +1194,388 @@ async function runW23Checks() {
         tplFixture.dom.window.close();
       }
     }
+
+    // R9-W1 regressions: 6 basic-feature fixes (paste image, full-dialog drop, #compose-file cancel, virtual folder badges, searchDateRange/Outbox restore, signature Delete lock)
+    {
+      const accounts = [
+        {
+          id: 'a1',
+          email: 'alpha@example.test',
+          platform: 'imap',
+          bodyEpoch: 1,
+          folders: {
+            primary: [
+              { id: 'INBOX', name: 'Inbox', wellKnownName: 'inbox', unreadCount: 2, totalCount: 10 },
+              { id: '__morrow_unread__', name: 'Unread', wellKnownName: 'unread', type: 'virtual', view: { unread: true }, unreadCount: 0, totalCount: 7 },
+              { id: '__morrow_starred__', name: 'Starred', wellKnownName: 'starred', type: 'virtual', view: { flagged: true }, unreadCount: 0, totalCount: 4 },
+              { id: '__morrow_snoozed__', name: 'Snoozed', wellKnownName: 'snoozed', type: 'virtual', view: { snoozed: true }, unreadCount: 0, totalCount: 2 },
+            ],
+            more: [
+              { id: 'Archive', name: 'Archive', wellKnownName: 'archive', unreadCount: 0, totalCount: 3 },
+            ],
+          },
+        },
+        {
+          id: 'a2',
+          email: 'beta@example.test',
+          platform: 'imap',
+          bodyEpoch: 1,
+          folders: {
+            primary: [
+              { id: 'INBOX', name: 'Inbox', wellKnownName: 'inbox', unreadCount: 1, totalCount: 5 },
+            ],
+            more: [],
+          },
+        },
+      ];
+      let uploadCount = 0;
+      const searchCalls = [];
+      const listCacheCalls = [];
+      let deleteRequests = [];
+      let signaturesData = [
+        { id: 'sig-1', accountId: 'a1', name: 'Default Sig', text: 'Alpha Sig', html: '<p>Alpha Sig</p>', isDefault: true, domains: [] },
+        { id: 'sig-2', accountId: 'a1', name: 'Domain Sig', text: 'Domain Sig', html: '<p>Domain Sig</p>', isDefault: false, domains: ['work.example.test'] },
+      ];
+      let outboxRows = [
+        { id: 'out-1', accountId: 'a1', outbox: true, to: 'bob@example.test', subject: 'Queued message', sendAt: '2026-12-15T10:00:00Z', status: 'pending' },
+      ];
+      const r9Fixture = bootDom({
+        role: 'main',
+        url: 'https://fixture.invalid/',
+        invoke: async (channel, payload) => {
+          if (channel === 'mail:uploadAttachment') {
+            uploadCount += 1;
+            return {
+              success: true,
+              data: {
+                id: 'blob-' + uploadCount,
+                storageUrl: 'local:blob-' + uploadCount,
+                filename: payload.filename,
+                mimeType: payload.mimeType,
+                size: payload.fileBytes?.length || 0,
+              },
+            };
+          }
+          if (channel === 'mail:listScheduled') {
+            return { success: true, data: { rows: payload.includeRows ? outboxRows : [], outboxTotal: outboxRows.length, reviewCount: 0, hasMore: false } };
+          }
+          if (channel === 'mail:searchLocal') {
+            searchCalls.push(JSON.parse(JSON.stringify(payload)));
+            return {
+              success: true,
+              data: [{ id: 'sr-1', accountId: payload.accountId || 'a1', folderId: 'INBOX', subject: 'Search match: ' + payload.query, from: 'sender@example.test', date: '2026-12-10T09:00:00Z' }],
+            };
+          }
+          if (channel === 'mail:listFromCache') {
+            listCacheCalls.push(JSON.parse(JSON.stringify(payload)));
+            return {
+              success: true,
+              data: {
+                emails: [{ id: 'msg-' + (payload.folderId || 'all'), accountId: payload.accountId || 'a1', folderId: payload.folderId || 'INBOX', subject: 'Cached ' + (payload.folderId || 'all'), date: '2026-12-10T08:00:00Z' }],
+                total: 1,
+                hasMoreInCache: false,
+              },
+            };
+          }
+          if (channel === 'emailBrain:getComposeSettings') {
+            return { success: true, data: { accounts: { a1: { aliases: [{ address: 'alias@work.example.test' }] } } } };
+          }
+          if (channel === 'mail:listSignatures') {
+            return {
+              success: true,
+              data: {
+                signatures: signaturesData.map(row => ({ ...row })),
+                defaultSignatureByAccount: { a1: signaturesData.find(s => s.isDefault)?.id || '' },
+                signatureByDomainPerAccount: {
+                  a1: signaturesData.some(s => s.id === 'sig-2') ? { 'work.example.test': 'sig-2' } : {},
+                },
+              },
+            };
+          }
+          if (channel === 'mail:deleteSignature') {
+            return new Promise((resolve, reject) => {
+              deleteRequests.push({ id: payload.id, resolve, reject });
+            });
+          }
+          if (channel === 'mail:listAccounts') return { success: true, data: accounts };
+          return { success: true, data: null };
+        },
+      });
+      try {
+        const win = r9Fixture.window;
+        const doc = r9Fixture.document;
+        if (!win.CSS || !win.CSS.highlights) {
+          const hl = new Map();
+          win.CSS = { highlights: { set: (k, v) => hl.set(k, v), get: k => hl.get(k), delete: k => hl.delete(k), has: k => hl.has(k), clear: () => hl.clear() } };
+        }
+        if (typeof win.matchMedia !== 'function') {
+          win.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
+        }
+        const composeEditor = doc.getElementById('compose-editor');
+        if (composeEditor && composeEditor.isContentEditable === undefined) {
+          Object.defineProperty(composeEditor, 'isContentEditable', {
+            configurable: true,
+            get() { return this.getAttribute('contenteditable') === 'true'; },
+          });
+        }
+        r9Fixture.run(`
+          state.accounts = ${JSON.stringify(accounts)};
+          state.accountId = 'a1';
+          state.folderId = 'INBOX';
+          state.prefs.snooze = true;
+          state.composeInputVersions = { to: 0, cc: 0, bcc: 0, subject: 0, body: 0 };
+          wire();
+          renderAccounts();
+        `);
+
+        // Bug 4: virtual folder badges read totalCount (>0 shown, 0 hidden) across initial & cached re-render
+        const unreadBadge = doc.querySelector('#folders button.folder[data-account-id="a1"][data-folder-id="__morrow_unread__"] .count');
+        const starredBadge = doc.querySelector('#folders button.folder[data-account-id="a1"][data-folder-id="__morrow_starred__"] .count');
+        const snoozedBadge = doc.querySelector('#folders button.folder[data-account-id="a1"][data-folder-id="__morrow_snoozed__"] .count');
+        assert.equal(unreadBadge?.hidden, false);
+        assert.equal(unreadBadge?.textContent, '7');
+        assert.equal(starredBadge?.hidden, false);
+        assert.equal(starredBadge?.textContent, '4');
+        assert.equal(snoozedBadge?.hidden, false);
+        assert.equal(snoozedBadge?.textContent, '2');
+        r9Fixture.run(`
+          state.accounts[0].folders.primary[1].totalCount = 1;
+          state.accounts[0].folders.primary[2].totalCount = 0;
+          renderAccounts();
+        `);
+        assert.equal(unreadBadge?.textContent, '1');
+        assert.equal(unreadBadge?.hidden, false);
+        assert.equal(starredBadge?.textContent, '');
+        assert.equal(starredBadge?.hidden, true);
+
+        // Open compose for Bugs 1, 2, 3
+        r9Fixture.run(`
+          state.composeMeta = { kind: 'new', accountId: 'a1', fromAddress: 'alpha@example.test', ordinaryDraftResume: false };
+          state.composeSession = 10;
+          state.composeIdentity = { accountId: 'a1', fromAddress: 'alpha@example.test' };
+          state.composeInitializing = false;
+          state.composePending = false;
+          state.composeQueued = false;
+          state.composeIdentityError = null;
+          state.composeAttachments = [];
+          state.composeFileJobs = [];
+          state.composeBaseline = composeSnapshot();
+          openDialog('compose');
+        `);
+        const composeDialog = doc.getElementById('compose');
+        assert.equal(composeDialog.open, true);
+
+        // Bug 1a: paste screenshot from clipboardData.files attaches image + shows compose status
+        const makePasteEvent = ({ html: htmlData = '', text: textData = '', files = [], items = [] } = {}) => {
+          const ev = new win.Event('paste', { bubbles: true, cancelable: true });
+          ev.clipboardData = {
+            getData: (type) => (type === 'text/html' ? htmlData : type === 'text/plain' ? textData : ''),
+            files,
+            items,
+          };
+          return ev;
+        };
+        const shotBytes = new Uint8Array([137, 80, 78, 71]);
+        const evShot = makePasteEvent({
+          files: [{ name: '', type: 'image/png', size: shotBytes.length, arrayBuffer: async () => shotBytes.buffer }],
+        });
+        composeEditor.dispatchEvent(evShot);
+        assert.equal(evShot.defaultPrevented, true);
+        assert.match(doc.getElementById('compose-status').textContent, /Attaching pasted-image\.png/);
+        await new Promise(r => setImmediate(r));
+        assert.equal(r9Fixture.run('state.composeAttachments.map(a => a.filename).join(",")'), 'pasted-image.png');
+        assert.match(doc.getElementById('compose-status').textContent, /Attached pasted-image\.png/);
+
+        // Bug 1b: paste via clipboardData.items + webkit-fake-url wrapper attaches file cleanly
+        const jpgBytes = new Uint8Array([255, 216, 255]);
+        const evItem = makePasteEvent({
+          html: '<img src="webkit-fake-url://shot-2">',
+          items: [{ kind: 'file', type: 'image/jpeg', getAsFile: () => ({ name: 'clip.jpg', type: 'image/jpeg', size: jpgBytes.length, arrayBuffer: async () => jpgBytes.buffer }) }],
+        });
+        composeEditor.dispatchEvent(evItem);
+        assert.equal(evItem.defaultPrevented, true);
+        await new Promise(r => setImmediate(r));
+        assert.equal(r9Fixture.run('state.composeAttachments.map(a => a.filename).join(",")'), 'pasted-image.png,clip.jpg');
+
+        // Bug 1c: unsupported image sources stripped by sanitizer show clear status notice instead of silent disappear
+        for (const badSrc of [
+          'webkit-fake-url://1234',
+          'file:///Users/alice/shot.png',
+          'blob:https://fixture.invalid/abc',
+          'data:image/svg+xml;base64,PHN2Zz4=',
+        ]) {
+          doc.getElementById('compose-status').textContent = '';
+          const evBad = makePasteEvent({ html: `<img src="${badSrc}">` });
+          composeEditor.dispatchEvent(evBad);
+          assert.equal(evBad.defaultPrevented, true);
+          assert.equal(doc.getElementById('compose-status').classList.contains('error'), true);
+          assert.match(doc.getElementById('compose-status').textContent, /Unsupported pasted image was removed/);
+        }
+
+        // Bug 1d: mixed text + unsupported image inserts text and still notifies about removed image
+        doc.getElementById('compose-status').textContent = '';
+        doc.execCommand = (cmd, _ui, val) => {
+          if (cmd === 'insertHTML') { composeEditor.innerHTML += val; return true; }
+          return false;
+        };
+        const evMixed = makePasteEvent({
+          html: '<p>Keep text</p><img src="file:///Users/alice/shot.png">',
+          text: 'Keep text',
+        });
+        composeEditor.dispatchEvent(evMixed);
+        assert.match(composeEditor.textContent, /Keep text/);
+        assert.equal(composeEditor.querySelector('img'), null);
+        assert.equal(doc.getElementById('compose-status').classList.contains('error'), true);
+        assert.match(doc.getElementById('compose-status').textContent, /Unsupported pasted image was removed/);
+
+        // Bug 1e: supported data:image/png inline paste still works when no clipboard files
+        doc.getElementById('compose-status').textContent = '';
+        const evValidImg = makePasteEvent({ html: '<img src="data:image/png;base64,iVBORw0KGgo=" alt="ok">' });
+        composeEditor.dispatchEvent(evValidImg);
+        assert.ok(composeEditor.querySelector('img[src^="data:image/png;base64,"]'));
+        assert.equal(doc.getElementById('compose-status').classList.contains('error'), false);
+
+        // Bug 2: drag-and-drop covers entire #compose dialog & .compose-files without child-leave flicker
+        const cssText = fs.readFileSync(path.join(root, 'app.css'), 'utf8');
+        assert.ok(cssText.includes('#compose.drop-target') && cssText.includes('#compose.drop-target .compose-files'));
+        const composeFilesZone = composeDialog.querySelector('.compose-files');
+        const makeDragEvent = (type, files = []) => {
+          const ev = new win.Event(type, { bubbles: true, cancelable: true });
+          ev.dataTransfer = { types: ['Files'], files, dropEffect: 'none' };
+          return ev;
+        };
+        composeDialog.dispatchEvent(makeDragEvent('dragenter'));
+        assert.equal(composeDialog.classList.contains('drop-target'), true);
+        composeFilesZone.dispatchEvent(makeDragEvent('dragenter'));
+        composeDialog.dispatchEvent(makeDragEvent('dragleave'));
+        assert.equal(composeDialog.classList.contains('drop-target'), true, 'moving between dialog and .compose-files must keep highlight');
+        composeFilesZone.dispatchEvent(makeDragEvent('dragleave'));
+        assert.equal(composeDialog.classList.contains('drop-target'), false);
+
+        const dropBytes = new Uint8Array([1, 2, 3, 4, 5]);
+        composeFilesZone.dispatchEvent(makeDragEvent('dragenter'));
+        assert.equal(composeDialog.classList.contains('drop-target'), true);
+        composeFilesZone.dispatchEvent(makeDragEvent('drop', [{ name: 'dropped.txt', type: 'text/plain', size: dropBytes.length, arrayBuffer: async () => dropBytes.buffer }]));
+        assert.equal(composeDialog.classList.contains('drop-target'), false);
+        await new Promise(r => setImmediate(r));
+        assert.equal(r9Fixture.run('state.composeAttachments.map(a => a.filename).join(",")'), 'pasted-image.png,clip.jpg,dropped.txt');
+
+        // Bug 3: #compose-file cancel event does not bubble up to close #compose
+        const fileInput = doc.getElementById('compose-file');
+        const fileCancel = new win.Event('cancel', { bubbles: true, cancelable: true });
+        fileInput.dispatchEvent(fileCancel);
+        assert.equal(composeDialog.open, true, '#compose-file cancel must not close compose dialog');
+
+        const childCancel = new win.Event('cancel', { bubbles: true, cancelable: true });
+        composeFilesZone.dispatchEvent(childCancel);
+        assert.equal(composeDialog.open, true, 'non-dialog target cancel must be ignored by dialog listener');
+
+        // Reset compose baseline before direct dialog Escape cancel check
+        r9Fixture.run('state.composeAttachments = []; state.composeBaseline = composeSnapshot();');
+        composeDialog.dispatchEvent(new win.Event('cancel', { bubbles: false, cancelable: true }));
+        await new Promise(r => setImmediate(r));
+        assert.equal(composeDialog.open, false);
+
+        // Bug 5a: searchDateRange resets when switching folders or aggregate views
+        doc.getElementById('search-query').value = 'invoice';
+        doc.getElementById('search-date-from').value = '2026-12-01';
+        doc.getElementById('search-date-through').value = '2026-12-10';
+        await r9Fixture.run('applySearch()');
+        assert.equal(r9Fixture.run('JSON.stringify(state.searchDateRange)'), JSON.stringify({ dateFrom: '2026-12-01', dateThrough: '2026-12-10' }));
+        assert.equal(searchCalls.at(-1).dateFrom, '2026-12-01');
+        assert.equal(searchCalls.at(-1).dateThrough, '2026-12-10');
+        assert.match(doc.getElementById('search-dates-summary').textContent, /2026-12-01 to 2026-12-10/);
+
+        await r9Fixture.run("selectFolder('a1', 'Archive')");
+        assert.equal(r9Fixture.run('state.searchDateRange'), null);
+        assert.equal(doc.getElementById('search-date-from').value, '');
+        assert.equal(doc.getElementById('search-date-through').value, '');
+        assert.equal(doc.getElementById('search-dates-summary').textContent, 'Search dates');
+
+        doc.getElementById('search-query').value = 'tax';
+        doc.getElementById('search-date-from').value = '2026-11-01';
+        await r9Fixture.run('applySearch()');
+        assert.equal(r9Fixture.run('JSON.stringify(state.searchDateRange)'), JSON.stringify({ dateFrom: '2026-11-01', dateThrough: '' }));
+        await r9Fixture.run("selectAggregateMail('inbox')");
+        assert.equal(r9Fixture.run('state.searchDateRange'), null);
+        assert.equal(doc.getElementById('search-date-from').value, '');
+        assert.equal(doc.getElementById('search-dates-summary').textContent, 'Search dates');
+
+        // Bug 5b: Outbox search clear restores Outbox; folder switch clears return origin
+        await r9Fixture.run('selectOutbox()');
+        assert.equal(r9Fixture.run('state.outbox'), true);
+        assert.equal(r9Fixture.run('state.emails.map(e => e.id).join(",")'), 'out-1');
+        doc.getElementById('search-query').value = 'queued';
+        await r9Fixture.run('applySearch()');
+        assert.equal(r9Fixture.run('state.outbox'), false);
+        assert.equal(r9Fixture.run('state.query'), 'queued');
+        assert.equal(r9Fixture.run('state.emails.map(e => e.id).join(",")'), 'sr-1');
+
+        doc.getElementById('search-query').value = '';
+        doc.getElementById('search-query').dispatchEvent(new win.Event('input', { bubbles: true }));
+        await new Promise(r => setImmediate(r));
+        assert.equal(r9Fixture.run('state.query'), '');
+        assert.equal(r9Fixture.run('state.outbox'), true, 'clearing search started from Outbox must restore Outbox');
+        assert.equal(r9Fixture.run('state.emails.map(e => e.id).join(",")'), 'out-1');
+        assert.equal(doc.querySelector('#folders button.outbox')?.getAttribute('aria-current'), 'true');
+
+        // Switching to a regular folder while searching from Outbox cancels Outbox return
+        doc.getElementById('search-query').value = 'queued';
+        await r9Fixture.run('applySearch()');
+        await r9Fixture.run("selectFolder('a1', 'INBOX')");
+        doc.getElementById('search-query').value = 'follow';
+        await r9Fixture.run('applySearch()');
+        doc.getElementById('search-query').value = '';
+        doc.getElementById('search-query').dispatchEvent(new win.Event('input', { bubbles: true }));
+        await new Promise(r => setImmediate(r));
+        assert.equal(r9Fixture.run('state.outbox'), false, 'switching folders clears Outbox search return origin');
+
+        // Bug 6: signature Delete button shows "Deleting…" & locks against rapid double clicks
+        r9Fixture.run("openSignatures('a1')");
+        await new Promise(r => setImmediate(r));
+        await new Promise(r => setImmediate(r));
+        const delButtons = [...doc.querySelectorAll('#signature-list button[data-action="delete-signature"]')];
+        assert.equal(delButtons.length, 2);
+        const firstDel = delButtons[0];
+        const secondDel = delButtons[1];
+        firstDel.click();
+        assert.equal(deleteRequests.length, 1);
+        assert.equal(firstDel.disabled, true);
+        assert.equal(firstDel.textContent, 'Deleting…');
+        assert.equal(secondDel.disabled, true);
+        assert.equal(doc.getElementById('signatures-status').textContent, 'Deleting…');
+
+        // Rapid second click & direct call must be ignored while delete is in flight
+        firstDel.click();
+        await r9Fixture.run("removeSignatureIdentity({ key: 'default', kind: 'default', signatureId: 'sig-1' })");
+        assert.equal(deleteRequests.length, 1);
+
+        // Failure resets lock & button text so user can retry
+        deleteRequests[0].reject(new Error('Delete blocked'));
+        await new Promise(r => setImmediate(r));
+        await new Promise(r => setImmediate(r));
+        assert.equal(firstDel.disabled, false);
+        assert.equal(firstDel.textContent, 'Delete');
+        assert.equal(secondDel.disabled, false);
+        assert.equal(doc.getElementById('signatures-status').classList.contains('error'), true);
+        assert.match(doc.getElementById('signatures-status').textContent, /Delete blocked/);
+
+        // Retry succeeds and reloads signature list
+        firstDel.click();
+        assert.equal(deleteRequests.length, 2);
+        assert.equal(firstDel.disabled, true);
+        assert.equal(firstDel.textContent, 'Deleting…');
+        signaturesData = signaturesData.filter(s => s.id !== 'sig-1');
+        deleteRequests[1].resolve({ deleted: true });
+        await new Promise(r => setImmediate(r));
+        await new Promise(r => setImmediate(r));
+        await new Promise(r => setImmediate(r));
+        assert.equal(doc.getElementById('signatures-status').textContent, 'Deleted.');
+        assert.equal(doc.querySelectorAll('#signature-list button[data-action="delete-signature"]').length, 1);
+      } finally {
+        r9Fixture.dom.window.close();
+      }
+    }
   }
 }
 module.exports={run};

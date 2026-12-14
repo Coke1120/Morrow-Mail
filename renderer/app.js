@@ -392,6 +392,11 @@ let signatureEditorGeneration = 0;
 let signatureEditorDirty = false;
 let signatureListGen = 0;
 let signatureSavePending = null;
+let signatureDeletePending = false;
+let signatureDeleteKey = "";
+let signatureDeleteToken = 0;
+let activeSignatureDeleteToken = 0;
+let searchReturnOutbox = false;
 let scheduledGen = 0;
 let scheduledPending = null;
 let scheduledRequestKey = "";
@@ -6877,21 +6882,23 @@ function syncSidebarFolderRowBadges(entry, row, folder, isCurrent) {
   }
   if (!folder) return;
   const account = entry.account;
-  const rawUnread = Number(folder.unreadCount);
-  const unreadCount = Number.isFinite(rawUnread) && rawUnread > 0 ? rawUnread : 0;
-  if (row.unreadCount !== unreadCount) {
-    row.unreadCount = unreadCount;
-    row.count.textContent = unreadCount ? String(unreadCount) : "";
-    row.count.hidden = !unreadCount;
-    const unread = unreadCount ? `, ${unreadCount} unread` : "";
-    if (row.virtual) {
+  const virtual = !!(isVirtualMailbox(folder) || row.virtual);
+  const rawBadge = virtual ? Number(folder.totalCount) : Number(folder.unreadCount);
+  const badgeCount = Number.isFinite(rawBadge) && rawBadge > 0 ? Math.floor(rawBadge) : 0;
+  if (row.unreadCount !== badgeCount) {
+    row.unreadCount = badgeCount;
+    row.count.textContent = badgeCount ? String(badgeCount) : "";
+    row.count.hidden = !badgeCount;
+    const isUnreadBadge = !virtual || canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === "unread" || folder.view?.unread === true;
+    const badgeLabel = badgeCount ? (isUnreadBadge ? `, ${badgeCount} unread` : `, ${badgeCount}`) : "";
+    if (virtual) {
       row.button.title = folder.title || row.folderTitle || row.labelText;
-      row.button.setAttribute("aria-label", (folder.ariaLabel || row.folderAriaLabel || row.labelText) + unread);
+      row.button.setAttribute("aria-label", (folder.ariaLabel || row.folderAriaLabel || row.labelText) + badgeLabel);
     } else if (account.isLocal) {
       row.button.title = row.baseTitle + ". Stored on this computer. Right-click to manage.";
-      row.button.setAttribute("aria-label", row.labelText + unread + ". Local folder");
+      row.button.setAttribute("aria-label", row.labelText + badgeLabel + ". Local folder");
     } else {
-      const baseLabel = `${row.labelText || "Folder"}${unread}. Right-click to move.`;
+      const baseLabel = `${row.labelText || "Folder"}${badgeLabel}. Right-click to move.`;
       const nest = entry.recoveryBlocked ? { ok: false, reason: entry.recoveryBlocked } : (row.nest || folder._nest || folderCanNest("imap", folder));
       row.button.setAttribute("aria-label", nest.ok ? baseLabel + " Drag onto a folder to nest, or onto Top level to unnest." : baseLabel + (nest.reason ? " " + nest.reason : ""));
     }
@@ -17251,10 +17258,7 @@ function wireSelection() {
   });
   $("recipient-filter-clear")?.addEventListener("click", () => guard(() => applyRecipientFilter(true)));
   $("search-dates-clear")?.addEventListener("click", () => {
-    $("search-date-from").value = "";
-    $("search-date-through").value = "";
-    $("search-dates-error").textContent = "";
-    state.searchDateRange = null;
+    clearSearchDateRange();
     state.selectedIds = [];
     state.selectionAnchor = "";
     if (state.query) guard(() => loadList(false, 0));
@@ -17731,12 +17735,24 @@ function wireOrganize() {
   }, true);
 }
 
+function clearSearchDateRange() {
+  state.searchDateRange = null;
+  const from = $("search-date-from");
+  const through = $("search-date-through");
+  const error = $("search-dates-error");
+  if (from) from.value = "";
+  if (through) through.value = "";
+  if (error) error.textContent = "";
+}
+
 async function selectOutbox() {
   if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
   if (!state.accounts.length) return;
   checkpointReaderHistory(true);
   if (state.allInbox) readerHistory?.reset();
   defaultMailSearchScope(null);
+  searchReturnOutbox = false;
+  clearSearchDateRange();
   ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   ++listGen;
@@ -17780,11 +17796,14 @@ async function selectAggregateMail(view, historyContext = null) {
   const nextFolder = view === "sent" || view === "drafts" ? view : "inbox";
   const staying = state.allInbox && !state.outbox && !state.query
     && state.allInboxFolder === nextFolder && state.allInboxStarredOnly === starredOnly;
+  const hasSearchDate = !!(state.searchDateRange || $("search-date-from")?.value || $("search-date-through")?.value);
   if (staying && state.allInboxUnreadOnly === nextUnread && state.searchAccountId !== LOCAL_ACCOUNT_ID
-      && !historyContext && !state.listFilterError && state.listScope === currentMailListScope()) return;
+      && !historyContext && !state.listFilterError && !hasSearchDate && state.listScope === currentMailListScope()) return;
   checkpointReaderHistory(true);
   if (!state.allInbox) readerHistory?.reset();
   defaultMailSearchScope(null);
+  searchReturnOutbox = false;
+  clearSearchDateRange();
   ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
@@ -17818,7 +17837,8 @@ async function selectAggregateMail(view, historyContext = null) {
 async function selectFolderFromControl(accountId, folderId) {
   const sameFolder = !state.allInbox && !state.outbox && state.accountId === accountId && state.folderId === folderId;
   if (sameFolder && loadedFolderListGen === listGen && state.listScope === currentMailListScope()) {
-    const hasSearch = state.query || $("search-query").value;
+    const hasSearch = state.query || $("search-query").value || state.searchDateRange
+      || $("search-date-from")?.value || $("search-date-through")?.value;
     const hasFilter = state.loadedListFilter || $("list-filter").value || filterBeforeComposition !== null;
     const localSearch = state.searchAccountId === LOCAL_ACCOUNT_ID;
     if (!hasSearch && !hasFilter && localSearch === (accountId === LOCAL_ACCOUNT_ID)
@@ -17835,6 +17855,8 @@ async function selectFolder(accountId, folderId, reveal = null) {
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
   const previous = state.accountId;
+  searchReturnOutbox = false;
+  clearSearchDateRange();
   state.outbox = false;
   state.allInbox = false;
   state.allInboxUnreadOnly = false;
@@ -18498,7 +18520,15 @@ async function applySearch() {
   const navigation = ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
-  if (query) state.outbox = false;
+  const wasOutbox = state.outbox;
+  if (query) {
+    if (state.outbox) searchReturnOutbox = true;
+    state.outbox = false;
+  } else if (searchReturnOutbox) {
+    searchReturnOutbox = false;
+    state.outbox = true;
+  }
+  if (wasOutbox !== state.outbox) renderAccounts();
   state.query = query;
   const origin = query ? null : endLocalFilterSearch();
   if (origin && origin.folderId === localFilterSearchFolder()?.id) {
@@ -19332,6 +19362,108 @@ function steppedComposeFontSize(editor, direction) {
   return next + 1;
 }
 
+function pastedImageFiles(clipboardData) {
+  if (!clipboardData) return [];
+  const normalize = (file, fallbackType = "") => {
+    if (!file) return null;
+    const mime = String(file.type || fallbackType || "").toLowerCase();
+    const rawName = String(file.name || "").trim();
+    const isImage = mime.startsWith("image/") || /\.(?:png|jpe?g|gif|webp|bmp|tiff?|heic|heif|avif|svg)$/i.test(rawName);
+    if (!isImage) return null;
+    if (rawName) return file;
+    const subtype = mime.startsWith("image/") ? mime.slice(6).split("+")[0].replace(/[^a-z0-9]/gi, "") : "";
+    const ext = subtype === "jpeg" ? "jpg" : (subtype || "png");
+    const name = `pasted-image.${ext}`;
+    return {
+      name,
+      type: mime || `image/${ext === "jpg" ? "jpeg" : ext}`,
+      size: file.size,
+      arrayBuffer: () => file.arrayBuffer(),
+    };
+  };
+  const out = [];
+  for (const file of Array.from(clipboardData.files || [])) {
+    const normalized = normalize(file);
+    if (normalized) out.push(normalized);
+  }
+  if (!out.length) {
+    for (const item of Array.from(clipboardData.items || [])) {
+      if (!item || item.kind !== "file") continue;
+      const mime = String(item.type || "").toLowerCase();
+      if (mime && !mime.startsWith("image/")) continue;
+      const file = typeof item.getAsFile === "function" ? item.getAsFile() : null;
+      const normalized = normalize(file, mime);
+      if (normalized) out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function pastedHtmlNonImageText(html) {
+  if (!html) return "";
+  try {
+    const fragment = window.morrowMailSanitizer?.parse?.(html);
+    if (!fragment) return "";
+    const walk = (node) => {
+      if (!node) return "";
+      if (node.nodeType === 3) return node.textContent || "";
+      if (node.nodeType !== 1 && node.nodeType !== 11) return "";
+      const tag = String(node.localName || "").toLowerCase();
+      if (tag === "img" || tag === "style" || tag === "meta" || tag === "title" || tag === "link" || tag === "script") return "";
+      let text = "";
+      for (const child of node.childNodes || []) text += walk(child);
+      return text;
+    };
+    return walk(fragment).trim();
+  } catch {
+    return "";
+  }
+}
+
+let composePasteStatusShown = false;
+
+function reportRemovedPastedImages(editor, report) {
+  if (!report || (!report.unsupportedImages && !report.blockedRemoteImages)) {
+    if (editor && editor.id === "compose-editor" && composePasteStatusShown) {
+      composePasteStatusShown = false;
+      setComposeStatus("");
+    }
+    return;
+  }
+  const isUnsupported = report.unsupportedImages > 0;
+  const message = editor && editor.id === "compose-editor"
+    ? (isUnsupported
+      ? "Unsupported pasted image was removed (only PNG, JPEG, GIF, and WebP data images paste inline). Use Attach files or drop the image file to attach it."
+      : "External pasted image was blocked. Use Attach files or drop the image file to attach it.")
+    : "Unsupported pasted image was removed. Only PNG, JPEG, GIF, and WebP images are supported.";
+  if (editor && editor.id === "compose-editor") {
+    composePasteStatusShown = true;
+    setComposeStatus(message, true);
+  } else if (typeof showSignatureStatus === "function") {
+    showSignatureStatus(message, true);
+  }
+}
+
+function attachPastedComposeImages(imageFiles) {
+  if (!imageFiles || !imageFiles.length) return;
+  if (composeDropLocked()) {
+    setComposeStatus("Wait for the current compose action to finish before attaching pasted images.", true);
+    return;
+  }
+  const session = state.composeSession;
+  const label = imageFiles.length === 1 ? (imageFiles[0].name || "pasted image") : `${imageFiles.length} pasted images`;
+  setComposeStatus(`Attaching ${label}…`);
+  Promise.resolve(addComposeFiles(imageFiles)).then(() => {
+    if (state.composeSession !== session || !$("compose")?.open) return;
+    if ($("compose-attach-error")?.textContent) setComposeStatus("");
+    else setComposeStatus(`Attached ${label}.`);
+  }).catch((error) => {
+    if (state.composeSession !== session || !$("compose")?.open) return;
+    setComposeStatus("");
+    setComposeAttachError(error instanceof Error ? error.message : String(error));
+  });
+}
+
 function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
   if (!bar && !editor) return;
   let saved = null;
@@ -19405,15 +19537,32 @@ function bindRichEditor(bar, editor, onInput, pastePolicy = "editor-input") {
     if (!event || !event.clipboardData) return;
     const html = event.clipboardData.getData("text/html");
     const text = event.clipboardData.getData("text/plain");
+    const imageFiles = editor.id === "compose-editor" ? pastedImageFiles(event.clipboardData) : [];
+    const textTrimmed = String(text || "").trim();
+    const pureImage = imageFiles.length > 0
+      && (!html ? (!textTrimmed || imageFiles.some((file) => file.name && file.name === textTrimmed))
+        : (!pastedHtmlNonImageText(html) && (!textTrimmed || imageFiles.some((file) => file.name && file.name === textTrimmed))));
+    if (pureImage) {
+      event.preventDefault();
+      attachPastedComposeImages(imageFiles);
+      return;
+    }
     if (!html && !text) return;
     event.preventDefault();
     let markup;
-    try { markup = html ? window.morrowMailSanitizer.serialize(html, pastePolicy) : toHtml(text); }
-    catch { markup = toHtml(text); }
-    if (!markup) return;
-    insertComposeMarkup(markup, editor);
-    revealEditorStyles(editor);
-    if (onInput) onInput();
+    let report = null;
+    try {
+      markup = html ? window.morrowMailSanitizer.serialize(html, pastePolicy) : toHtml(text);
+      if (html) report = window.morrowMailSanitizer?.lastSerializeReport?.() || null;
+    } catch {
+      markup = toHtml(text);
+    }
+    if (markup) {
+      insertComposeMarkup(markup, editor);
+      revealEditorStyles(editor);
+      if (onInput) onInput();
+    }
+    reportRemovedPastedImages(editor, report || {});
   });
   editor.addEventListener("keyup", () => { rememberSelection(); paintFormatState(bar); });
   editor.addEventListener("mouseup", () => { rememberSelection(); paintFormatState(bar); });
@@ -20217,6 +20366,7 @@ async function addComposeFiles(list) {
 }
 
 let composeDropDepth = 0;
+const wiredComposeDropTargets = new WeakSet();
 
 function composeDragFiles(transfer) {
   if (!transfer || typeof transfer !== "object") return null;
@@ -20230,9 +20380,9 @@ function composeDropLocked() {
 }
 
 function setComposeDropHighlight(on) {
-  const editor = $("compose-editor");
-  if (!editor || !editor.classList) return;
-  editor.classList.toggle("drop-target", !!on);
+  const dialog = $("compose");
+  if (!dialog || !dialog.classList) return;
+  dialog.classList.toggle("drop-target", !!on);
 }
 
 function resetComposeDrop() {
@@ -20252,7 +20402,7 @@ function onComposeDragOver(event) {
   if (!event || !composeDragFiles(event.dataTransfer)) return;
   event.preventDefault();
   if (composeDropLocked()) {
-    setComposeDropHighlight(false);
+    resetComposeDrop();
     return;
   }
   if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
@@ -20260,8 +20410,7 @@ function onComposeDragOver(event) {
 }
 
 function onComposeDragLeave() {
-  if (!composeDropDepth) return;
-  composeDropDepth -= 1;
+  if (composeDropDepth > 0) composeDropDepth -= 1;
   if (!composeDropDepth) setComposeDropHighlight(false);
 }
 
@@ -20276,12 +20425,14 @@ function onComposeDrop(event) {
 }
 
 function wireComposeFileDrop() {
-  const editor = $("compose-editor");
-  if (!editor || typeof editor.addEventListener !== "function") return;
-  editor.addEventListener("dragenter", onComposeDragEnter);
-  editor.addEventListener("dragover", onComposeDragOver);
-  editor.addEventListener("dragleave", onComposeDragLeave);
-  editor.addEventListener("drop", onComposeDrop);
+  const dialog = $("compose");
+  if (!dialog || typeof dialog.addEventListener !== "function" || wiredComposeDropTargets.has(dialog)) return;
+  wiredComposeDropTargets.add(dialog);
+  dialog.addEventListener("dragenter", onComposeDragEnter);
+  dialog.addEventListener("dragover", onComposeDragOver);
+  dialog.addEventListener("dragleave", onComposeDragLeave);
+  dialog.addEventListener("drop", onComposeDrop);
+  dialog.addEventListener("dragend", resetComposeDrop);
 }
 
 function paintComposeSuggestions() {
@@ -20853,10 +21004,13 @@ function signatureIdentityLine(identity) {
     const del = document.createElement("button");
     del.type = "button";
     del.className = "ghost";
-    del.textContent = "Delete";
+    del.dataset.action = "delete-signature";
+    const deleting = signatureDeletePending && signatureDeleteKey === identity.key;
+    del.disabled = !!signatureDeletePending;
+    del.textContent = deleting ? "Deleting…" : "Delete";
     del.setAttribute("aria-label", "Delete " + identity.label);
     del.addEventListener("click", () => {
-      removeSignatureIdentity(identity).catch((error) => {
+      removeSignatureIdentity(identity, del).catch((error) => {
         showSignatureStatus(error instanceof Error ? error.message : String(error), true);
       });
     });
@@ -20993,11 +21147,28 @@ function ensureSignatureSettings() {
   }).catch(() => {});
 }
 
+function syncSignatureDeleteButtons() {
+  const root = $("signature-list");
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  for (const row of root.querySelectorAll(".signature-row")) {
+    const del = row.querySelector('button[data-action="delete-signature"]');
+    if (!del) continue;
+    const key = row.dataset?.signatureKey || "";
+    const active = signatureDeletePending && key && key === signatureDeleteKey;
+    del.disabled = !!signatureDeletePending;
+    del.textContent = active ? "Deleting…" : "Delete";
+  }
+}
+
 function openSignatures(accountId, focus) {
   const explicit = typeof accountId === "string" ? accountId : "";
   const request = focus && typeof focus === "object" && !focus.preventDefault ? focus : null;
   signatureEditorAccountId = explicit || ($("settings").open ? settingsAccount() : composeAccount())?.id || settingsAccount()?.id || "";
   $("signatures-title").textContent = "Signatures · " + (signatureAccount()?.email || "No mailbox");
+  signatureDeleteToken += 1;
+  activeSignatureDeleteToken = 0;
+  signatureDeletePending = false;
+  signatureDeleteKey = "";
   clearSignatureForm();
   signatureEditorSettings = null;
   if (request && request.settings) signatureEditorSettings = request.settings;
@@ -21090,25 +21261,67 @@ async function submitSignature(event) {
 }
 
 async function removeSignature(id) {
-  await call("mail:deleteSignature", { id });
-  if (signatureEditId === id) clearSignatureForm();
-  showSignatureStatus("Deleted.");
-  await loadSignatureEditor(true);
-  await refreshComposeSignatures();
+  if (signatureDeletePending) return;
+  const token = ++signatureDeleteToken;
+  activeSignatureDeleteToken = token;
+  signatureDeletePending = true;
+  signatureDeleteKey = "";
+  syncSignatureDeleteButtons();
+  showSignatureStatus("Deleting…");
+  try {
+    await call("mail:deleteSignature", { id });
+    if (activeSignatureDeleteToken !== token) return;
+    if (signatureEditId === id) clearSignatureForm();
+    showSignatureStatus("Deleted.");
+    await loadSignatureEditor(true);
+    if (activeSignatureDeleteToken !== token) return;
+    await refreshComposeSignatures();
+  } finally {
+    if (activeSignatureDeleteToken === token) {
+      signatureDeletePending = false;
+      signatureDeleteKey = "";
+    }
+    syncSignatureDeleteButtons();
+  }
 }
 
-async function removeSignatureIdentity(identity) {
+async function removeSignatureIdentity(identity, button = null) {
+  if (signatureDeletePending) return;
   const account = signatureAccount();
   const plan = signatureDeletePlan(signatureEditorPack, account, signatureSettings(), identity);
   if (!plan.length) return;
-  for (const step of plan) {
-    if (step.delete) await call("mail:deleteSignature", { id: step.id });
-    else await call("mail:upsertSignature", step);
+  const token = ++signatureDeleteToken;
+  activeSignatureDeleteToken = token;
+  signatureDeletePending = true;
+  signatureDeleteKey = String(identity?.key || "");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Deleting…";
   }
-  if (signatureEditorIdentity && identity && signatureEditorIdentity.key === identity.key) clearSignatureForm();
-  showSignatureStatus("Deleted.");
-  await loadSignatureEditor(true);
-  await refreshComposeSignatures();
+  syncSignatureDeleteButtons();
+  showSignatureStatus("Deleting…");
+  try {
+    for (const step of plan) {
+      if (step.delete) await call("mail:deleteSignature", { id: step.id });
+      else await call("mail:upsertSignature", step);
+      if (activeSignatureDeleteToken !== token) return;
+    }
+    if (signatureEditorIdentity && identity && signatureEditorIdentity.key === identity.key) clearSignatureForm();
+    showSignatureStatus("Deleted.");
+    await loadSignatureEditor(true);
+    if (activeSignatureDeleteToken !== token) return;
+    await refreshComposeSignatures();
+  } finally {
+    if (activeSignatureDeleteToken === token) {
+      signatureDeletePending = false;
+      signatureDeleteKey = "";
+    }
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Delete";
+    }
+    syncSignatureDeleteButtons();
+  }
 }
 
 function readAiMode() {
@@ -22388,6 +22601,7 @@ async function openCompose(seed) {
   window.morrowComposeDraftTools?.close();
   const fields = seed || {};
   state.composeSession = (state.composeSession || 0) + 1;
+  resetComposeDrop();
   window.morrowComposeRecipientReview?.reset();
   composeCalendarCaret = null;
   state.composePdfBytes?.clear();
@@ -22547,6 +22761,7 @@ async function openCompose(seed) {
 
 function setComposeStatus(text, isError) {
   const el = $("compose-status");
+  if (!el) return;
   el.textContent = text || "";
   el.classList.toggle("error", !!isError);
 }
@@ -22596,6 +22811,7 @@ async function requestComposeClose() {
   state.composeInboxDraft = null;
   state.composeInitializing = false;
   signatureGen += 1;
+  resetComposeDrop();
   await closeDialog("compose");
   return true;
 }
@@ -35088,6 +35304,7 @@ function wire() {
   wireAgentTodoView();
   for (const dialog of document.querySelectorAll("dialog")) {
     dialog.addEventListener("cancel", (event) => {
+      if (event.target !== dialog) return;
       if (dialog.id === "template-edit" || dialog.id === "compose-template-picker") return;
       if (dialog.id === "compose-preview") {
         event.preventDefault();
@@ -35833,6 +36050,9 @@ function wire() {
   }
   const fileInput = $("compose-file");
   if (fileInput && typeof fileInput.addEventListener === "function") {
+    fileInput.addEventListener("cancel", (event) => {
+      event.stopPropagation();
+    });
     fileInput.addEventListener("change", () => {
       const picked = Array.from(fileInput.files || []);
       fileInput.value = "";
