@@ -756,7 +756,7 @@ fn handle_transfer_to_local(
             }
         }
         if let Some(existing) = saved {
-            store.verify(&existing.message_id)?;
+            store.verify_in_folder(&existing.message_id, destination)?;
             (prior_source, Some(existing), mutated)
         } else {
             (prior_source, None, mutated)
@@ -807,7 +807,7 @@ fn handle_transfer_to_local(
             source.starred,
             None,
         )?;
-        store.verify(&saved.message_id)?;
+        store.verify_in_folder(&saved.message_id, destination)?;
         receipt = Some(saved);
         mutated = true;
     }
@@ -815,7 +815,7 @@ fn handle_transfer_to_local(
     let mut receipt = receipt.unwrap();
     {
         let store = LocalStore::open(&profile_dir)?;
-        store.verify(&receipt.message_id)?;
+        store.verify_in_folder(&receipt.message_id, destination)?;
         if move_mode {
             if let Some(prior) = &prior_source {
                 if matches!(prior.status.as_str(), "moved" | "remote_unknown")
@@ -3173,5 +3173,337 @@ mod tests {
             *transport.removed_folders.borrow(),
             vec!["INBOX".to_owned(), "Work".to_owned()]
         );
+    }
+
+    #[test]
+    fn r11_stale_transfers_receipt_after_move_and_trash_reconciles_recopy_reimport_and_transfer() {
+        use std::cell::Cell;
+
+        let profile = TempProfile::new("r11-stale-transfers");
+        let mut host = TestHost::new(&profile.dir);
+
+        let custom = host.call(
+            "mail:manageLocalFolder",
+            json!({ "action": "create", "name": "Custom" }),
+        )["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let other = host.call(
+            "mail:manageLocalFolder",
+            json!({ "action": "create", "name": "Other" }),
+        )["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let eml_path = profile.dir.join("reimport.eml");
+        fs::write(
+            &eml_path,
+            b"From: a@example.invalid\r\nSubject: Reimportable\r\n\r\nBody\r\n",
+        )
+        .unwrap();
+        let pick1 = host.call("mail:emlPick", json!({ "paths": [&eml_path] }));
+        let job1 = pick1["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let start1 = host.call("mail:mboxStart", json!({ "jobId": job1, "folderId": &custom }));
+        assert_eq!(start1["value"]["data"]["imported"], 1);
+        assert_eq!(start1["value"]["data"]["skipped"], 0);
+
+        let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
+        let m1_id: String = conn
+            .query_row(
+                "SELECT id FROM messages WHERE folder_id = ?1",
+                params![&custom],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(conn);
+
+        // 1. Copy M1 -> Other (M2), trash M2, then re-copy M1 -> Other MUST create a new copy in Other.
+        let cp1 = host.call(
+            "mail:moveLocalMessage",
+            json!({ "mode": "copy", "accountId": ACCOUNT_ID, "folderId": &other, "emailId": &m1_id }),
+        );
+        assert_eq!(cp1["value"]["success"], true);
+        let m2_id = cp1["value"]["data"][0]["message_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            host.call(
+                "mail:moveLocalMessage",
+                json!({ "mode": "move", "accountId": ACCOUNT_ID, "folderId": TRASH_ID, "emailId": &m2_id }),
+            )["value"]["success"],
+            true
+        );
+
+        let cp2 = host.call(
+            "mail:moveLocalMessage",
+            json!({ "mode": "copy", "accountId": ACCOUNT_ID, "folderId": &other, "emailId": &m1_id }),
+        );
+        assert_eq!(cp2["value"]["success"], true);
+        let m3_id = cp2["value"]["data"][0]["message_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(m3_id, m2_id);
+
+        let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
+        let other_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE folder_id = ?1",
+                params![&other],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_count, 1);
+        drop(conn);
+
+        // 2. Move M1 from Custom -> Trash, then re-import the same EML into Custom MUST import instead of skipping.
+        assert_eq!(
+            host.call(
+                "mail:moveLocalMessage",
+                json!({ "mode": "move", "accountId": ACCOUNT_ID, "folderId": TRASH_ID, "emailId": &m1_id }),
+            )["value"]["success"],
+            true
+        );
+        let pick2 = host.call("mail:emlPick", json!({ "paths": [&eml_path] }));
+        let job2 = pick2["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let start2 = host.call("mail:mboxStart", json!({ "jobId": job2, "folderId": &custom }));
+        assert_eq!(start2["value"]["data"]["imported"], 1);
+        assert_eq!(start2["value"]["data"]["skipped"], 0);
+
+        // 3. Server transfer: copy srv-1 to Archive -> move local copy to Trash -> move srv-1 to Archive.
+        let mail_db = Connection::open(profile.dir.join("mail.sqlite")).unwrap();
+        mail_db
+            .execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, mail_transport TEXT, gmail_generation INTEGER, email TEXT);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, rfc_message_id TEXT, gmail_id TEXT, date_iso TEXT, date_source TEXT, unread INTEGER, starred INTEGER, replied INTEGER, forwarded INTEGER, is_draft INTEGER, draft_pending INTEGER, body_complete INTEGER, body_retry_blocked INTEGER, list_sort_ts INTEGER);
+                 INSERT INTO accounts VALUES('acct-1',1700000000,'u','imap.invalid',993,1,'imap',NULL,'u@example.invalid');
+                 INSERT INTO messages VALUES('srv-1','acct-1','INBOX',50,99,'<srv1@example.invalid>',NULL,'2026-01-01T00:00:00Z','header',1,0,0,0,0,0,1,0,100);
+                 INSERT INTO messages VALUES('srv-2','acct-1','INBOX',51,99,'<srv2@example.invalid>',NULL,'2026-01-01T00:00:00Z','header',1,0,0,0,0,0,1,0,101);",
+            )
+            .unwrap();
+        drop(mail_db);
+
+        struct MockTransferHost {
+            dir: PathBuf,
+        }
+        impl SpokeHost for MockTransferHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        struct ToggleTransport {
+            raw: Vec<u8>,
+            offline: Cell<bool>,
+            unknown_remove: Cell<bool>,
+            remove_calls: Cell<usize>,
+        }
+        impl TransferTransport for ToggleTransport {
+            fn fetch_raw(
+                &mut self,
+                _req: &TransferFetchRequest,
+            ) -> Result<Vec<u8>, TransferFetchError> {
+                if self.offline.get() {
+                    Err(TransferFetchError::Offline)
+                } else {
+                    Ok(self.raw.clone())
+                }
+            }
+            fn remove_source(&mut self, _req: &TransferRemoveRequest) -> TransferRemoveOutcome {
+                self.remove_calls.set(self.remove_calls.get() + 1);
+                if self.unknown_remove.get() {
+                    TransferRemoveOutcome::Unknown {
+                        detail: "Outcome unknown".into(),
+                    }
+                } else {
+                    TransferRemoveOutcome::Removed {
+                        cache_refresh_pending: false,
+                        detail: "Removed".into(),
+                    }
+                }
+            }
+        }
+
+        let mut xfer_host = MockTransferHost {
+            dir: profile.dir.clone(),
+        };
+        let mut transport = ToggleTransport {
+            raw: b"From: s@example.invalid\r\nSubject: Server\r\n\r\nServer body\r\n".to_vec(),
+            offline: Cell::new(false),
+            unknown_remove: Cell::new(false),
+            remove_calls: Cell::new(0),
+        };
+
+        let copy_srv1 = dispatch_transfer_to_local_with_transport(
+            &mut xfer_host,
+            &json!({ "mode": "copy", "accountId": "acct-1", "emailId": "srv-1", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(copy_srv1["value"]["data"]["status"], "copied");
+        let archived_id = copy_srv1["value"]["data"]["localId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Trash the local archive copy.
+        assert_eq!(
+            host.call(
+                "mail:moveLocalMessage",
+                json!({ "mode": "move", "accountId": ACCOUNT_ID, "folderId": TRASH_ID, "emailId": &archived_id }),
+            )["value"]["success"],
+            true
+        );
+
+        // Moving srv-1 offline must fail WITHOUT deleting server source!
+        transport.offline.set(true);
+        let offline_move = dispatch_transfer_to_local_with_transport(
+            &mut xfer_host,
+            &json!({ "mode": "move", "accountId": "acct-1", "emailId": "srv-1", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(offline_move["value"]["success"], false);
+        assert_eq!(offline_move["value"]["error"]["code"], "local_copy");
+        assert_eq!(transport.remove_calls.get(), 0);
+
+        // Moving srv-1 online creates a fresh Archive copy BEFORE calling remove_source.
+        transport.offline.set(false);
+        let online_move = dispatch_transfer_to_local_with_transport(
+            &mut xfer_host,
+            &json!({ "mode": "move", "accountId": "acct-1", "emailId": "srv-1", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(online_move["value"]["data"]["status"], "moved");
+        assert_eq!(transport.remove_calls.get(), 1);
+        let fresh_id = online_move["value"]["data"]["localId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(fresh_id, archived_id);
+
+        let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
+        let fresh_folder: String = conn
+            .query_row(
+                "SELECT folder_id FROM messages WHERE id = ?1",
+                params![&fresh_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fresh_folder, ARCHIVE_ID);
+
+        // 4. Pre-fix stale receipt row in DB (status='copied' pointing to a trashed message) is ignored.
+        conn.execute(
+            "INSERT INTO transfers(source_key, destination, message_id, status, detail) VALUES('legacy-stale', ?1, ?2, 'copied', '')",
+            params![&custom, &archived_id],
+        )
+        .unwrap();
+        drop(conn);
+        let store = LocalStore::open(&profile.dir).unwrap();
+        assert!(store.receipt("legacy-stale", &custom).unwrap().is_none());
+        assert!(store.source_receipt("legacy-stale").unwrap().is_none());
+        drop(store);
+
+        // 5. remote_unknown moved to Trash preserves anti-retry guard and restores Archive copy without calling remove_source again.
+        transport.unknown_remove.set(true);
+        let unk = dispatch_transfer_to_local_with_transport(
+            &mut xfer_host,
+            &json!({ "mode": "move", "accountId": "acct-1", "emailId": "srv-2", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(unk["value"]["data"]["status"], "remote_unknown");
+        assert_eq!(transport.remove_calls.get(), 2);
+        let unk_id = unk["value"]["data"]["localId"].as_str().unwrap().to_owned();
+
+        assert_eq!(
+            host.call(
+                "mail:moveLocalMessage",
+                json!({ "mode": "move", "accountId": ACCOUNT_ID, "folderId": TRASH_ID, "emailId": &unk_id }),
+            )["value"]["success"],
+            true
+        );
+
+        transport.unknown_remove.set(false);
+        let retry_unk = dispatch_transfer_to_local_with_transport(
+            &mut xfer_host,
+            &json!({ "mode": "move", "accountId": "acct-1", "emailId": "srv-2", "folderId": ARCHIVE_ID }),
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(retry_unk["value"]["data"]["status"], "remote_unknown");
+        assert_eq!(transport.remove_calls.get(), 2);
+        let restored_unk_id = retry_unk["value"]["data"]["localId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
+        let restored_folder: String = conn
+            .query_row(
+                "SELECT folder_id FROM messages WHERE id = ?1",
+                params![&restored_unk_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored_folder, ARCHIVE_ID);
+    }
+
+    #[test]
+    fn r11_eml_import_rejects_message_over_256_attachments() {
+        let profile = TempProfile::new("r11-over-256-eml");
+        let mut host = TestHost::new(&profile.dir);
+        let eml_path = profile.dir.join("over256.eml");
+        let mut raw = String::from(
+            "From: a@example.invalid\r\nSubject: Over256\r\nContent-Type: multipart/mixed; boundary=\"b258\"\r\n\r\n",
+        );
+        for i in 0..258 {
+            raw.push_str(&format!(
+                "--b258\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"a{i}.bin\"\r\n\r\nX\r\n"
+            ));
+        }
+        raw.push_str("--b258--\r\n");
+        fs::write(&eml_path, raw.as_bytes()).unwrap();
+
+        let pick = host.call("mail:emlPick", json!({ "paths": [&eml_path] }));
+        let job_id = pick["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let start = host.call(
+            "mail:mboxStart",
+            json!({ "jobId": job_id, "folderId": ARCHIVE_ID }),
+        );
+        assert_eq!(start["value"]["success"], true);
+        assert_eq!(start["value"]["data"]["imported"], 0);
+        assert_eq!(start["value"]["data"]["failed"], 1);
+        assert!(!start["value"]["data"]["errors"].as_array().unwrap().is_empty());
+
+        let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
+        let msg_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        let att_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(msg_count, 0);
+        assert_eq!(att_count, 0);
     }
 }

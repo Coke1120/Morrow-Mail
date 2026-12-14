@@ -865,6 +865,25 @@ impl LocalStore {
         }))
     }
 
+    pub fn verify_in_folder(&self, id: &str, expected_folder: &str) -> Result<(), StoreError> {
+        self.verify(id)?;
+        let actual_folder: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT folder_id FROM messages WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if actual_folder.as_deref() != Some(expected_folder) {
+            return Err(StoreError::new(
+                "local_archive",
+                "Local copy destination verification failed.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn receipt(
         &self,
         source_key: &str,
@@ -872,7 +891,12 @@ impl LocalStore {
     ) -> Result<Option<TransferReceipt>, StoreError> {
         self.conn
             .query_row(
-                "SELECT message_id, status, detail FROM transfers WHERE source_key = ?1 AND destination = ?2",
+                "SELECT t.message_id, t.status, t.detail
+                 FROM transfers t
+                 JOIN messages m ON m.id = t.message_id
+                 WHERE t.source_key = ?1
+                   AND t.destination = ?2
+                   AND m.folder_id = t.destination",
                 params![source_key, destination],
                 |row| {
                     Ok(TransferReceipt {
@@ -889,9 +913,14 @@ impl LocalStore {
     pub fn source_receipt(&self, source_key: &str) -> Result<Option<TransferReceipt>, StoreError> {
         self.conn
             .query_row(
-                "SELECT message_id, status, detail FROM transfers WHERE source_key = ?1
-                 ORDER BY CASE status WHEN 'remote_unknown' THEN 0 WHEN 'moved' THEN 1 ELSE 2 END LIMIT 1",
-                params![source_key],
+                "SELECT t.message_id, t.status, t.detail
+                 FROM transfers t
+                 JOIN messages m ON m.id = t.message_id
+                 WHERE t.source_key = ?1
+                   AND (m.folder_id != ?2 OR t.status IN ('moved', 'remote_unknown'))
+                 ORDER BY CASE t.status WHEN 'remote_unknown' THEN 0 WHEN 'moved' THEN 1 ELSE 2 END
+                 LIMIT 1",
+                params![source_key, TRASH_ID],
                 |row| {
                     Ok(TransferReceipt {
                         message_id: row.get(0)?,
@@ -936,7 +965,7 @@ impl LocalStore {
     ) -> Result<TransferReceipt, StoreError> {
         self.ensure_folder(destination)?;
         if let Some(prior) = self.receipt(source_key, destination)? {
-            self.verify(&prior.message_id)?;
+            self.verify_in_folder(&prior.message_id, destination)?;
             if let Some(job) = updated_job {
                 self.job_write(job)?;
             }
@@ -982,7 +1011,10 @@ impl LocalStore {
                 }
             }
             tx.execute(
-                "INSERT INTO transfers(source_key,destination,message_id,status) VALUES(?1,?2,?3,'copied')",
+                "INSERT INTO transfers(source_key,destination,message_id,status,detail)
+                 VALUES(?1,?2,?3,'copied','')
+                 ON CONFLICT(source_key,destination) DO UPDATE
+                 SET message_id = excluded.message_id, status = excluded.status, detail = excluded.detail",
                 params![source_key, destination, id],
             )?;
             if let Some(job) = updated_job {
@@ -997,7 +1029,7 @@ impl LocalStore {
             tx.commit()?;
         }
 
-        self.verify(&id)?;
+        self.verify_in_folder(&id, destination)?;
         self.receipt(source_key, destination)?.ok_or_else(|| {
             StoreError::new(
                 "local_archive",
@@ -1020,10 +1052,19 @@ impl LocalStore {
         if mode == "move" {
             let tx = self.conn.transaction()?;
             for id in ids {
+                let current_folder: String = tx.query_row(
+                    "SELECT folder_id FROM messages WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )?;
+                if current_folder == destination {
+                    continue;
+                }
                 tx.execute(
                     "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
                     params![destination, id],
                 )?;
+                reconcile_moved_message_transfers(&tx, id, destination)?;
             }
             tx.commit()?;
             for id in ids {
@@ -1191,6 +1232,82 @@ fn register_functions(conn: &Connection) -> Result<(), rusqlite::Error> {
             Ok(v.unwrap_or_default().to_lowercase())
         },
     )?;
+    Ok(())
+}
+
+fn reconcile_moved_message_transfers(
+    tx: &rusqlite::Transaction<'_>,
+    message_id: &str,
+    destination: &str,
+) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT source_key, destination, status, detail FROM transfers WHERE message_id = ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![message_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (source_key, old_dest, status, detail) in rows {
+        let remote_finalized = matches!(status.as_str(), "moved" | "remote_unknown");
+        if destination == TRASH_ID {
+            if !remote_finalized {
+                tx.execute(
+                    "DELETE FROM transfers WHERE source_key = ?1 AND destination = ?2",
+                    params![source_key, old_dest],
+                )?;
+            }
+            continue;
+        }
+        if old_dest == destination {
+            continue;
+        }
+        let existing_live: Option<String> = tx
+            .query_row(
+                "SELECT t.status
+                 FROM transfers t
+                 JOIN messages m ON m.id = t.message_id
+                 WHERE t.source_key = ?1
+                   AND t.destination = ?2
+                   AND m.folder_id = t.destination",
+                params![source_key, destination],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match existing_live {
+            None => {
+                tx.execute(
+                    "DELETE FROM transfers WHERE source_key = ?1 AND destination = ?2",
+                    params![source_key, destination],
+                )?;
+                tx.execute(
+                    "UPDATE transfers SET destination = ?1 WHERE source_key = ?2 AND destination = ?3",
+                    params![destination, source_key, old_dest],
+                )?;
+            }
+            Some(existing_status) => {
+                if remote_finalized
+                    && !matches!(existing_status.as_str(), "moved" | "remote_unknown")
+                {
+                    tx.execute(
+                        "UPDATE transfers SET status = ?1, detail = ?2 WHERE source_key = ?3 AND destination = ?4",
+                        params![status, detail, source_key, destination],
+                    )?;
+                }
+                tx.execute(
+                    "DELETE FROM transfers WHERE source_key = ?1 AND destination = ?2",
+                    params![source_key, old_dest],
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
