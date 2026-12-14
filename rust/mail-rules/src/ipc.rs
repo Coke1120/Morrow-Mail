@@ -1046,7 +1046,14 @@ fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
 
     if backend == "gmail" {
         return match save_gmail_rule(host, &account, &normalized, check_current) {
-            Ok(saved) => ok(saved),
+            Ok(saved) => {
+                if !normalized.id.is_empty() {
+                    if let Err(err) = delete_blocked_sender_rule(&db, &account.id, &normalized.id) {
+                        return fail_api(err);
+                    }
+                }
+                ok(saved)
+            }
             Err(err) => fail_api(err),
         };
     }
@@ -1061,7 +1068,14 @@ fn handle_save_inbox_rule(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         .unwrap_or("")
         .to_owned();
     match save_graph_rule(host, &account, &normalized, &archive_id, check_current) {
-        Ok(saved) => ok(saved),
+        Ok(saved) => {
+            if !normalized.id.is_empty() {
+                if let Err(err) = delete_blocked_sender_rule(&db, &account.id, &normalized.id) {
+                    return fail_api(err);
+                }
+            }
+            ok(saved)
+        }
         Err(err) => fail_api(err),
     }
 }
@@ -2007,6 +2021,87 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0);
+
+        // Re-create a block_sender rule, then update it to kind="general": must clear blocked_sender_rules and reclassify.
+        let blk2 = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "accountId": "imap-junk",
+                "rule": { "kind": "block_sender", "match": { "from": "promo@coldleads.test" } }
+            }),
+        )
+        .unwrap();
+        let blk2_id = blk2["value"]["data"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(blk2["value"]["data"]["kind"], "block_sender");
+
+        let converted = dispatch(
+            &mut host,
+            "mail:saveInboxRule",
+            &json!({
+                "accountId": "imap-junk",
+                "rule": {
+                    "id": blk2_id,
+                    "kind": "general",
+                    "name": "Cold leads domain",
+                    "enabled": true,
+                    "match": { "from": "coldleads.test" },
+                    "actions": { "markRead": true, "moveToId": "SpamFolder", "stopProcessing": true }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(converted["value"]["success"], true);
+        assert_eq!(converted["value"]["data"]["kind"], "general");
+        assert!(converted["value"]["data"].get("blockedSender").is_none());
+
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let tracked_after: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM blocked_sender_rules WHERE account_id = 'imap-junk' AND rule_id = ?1",
+                [&blk2_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tracked_after, 0);
+
+        let listed_after = dispatch(
+            &mut host,
+            "mail:listInboxRules",
+            &json!({ "accountId": "imap-junk" }),
+        )
+        .unwrap();
+        let converted_listed = listed_after["value"]["data"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == blk2_id)
+            .unwrap()
+            .clone();
+        assert_eq!(converted_listed["kind"], "general");
+        assert!(converted_listed.get("blockedSender").is_none());
+
+        let converted_rules = json!([converted_listed]);
+        let steps = crate::imap::plan_imap(
+            &converted_rules,
+            &json!([{ "uid": 80, "from": "Other <other@coldleads.test>" }]),
+        );
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].rule_id.and_then(Value::as_str), Some(blk2_id.as_str()));
+
+        // Shape check in annotate_rule_kinds rejects stale blocked_map entries whose rule shape is general.
+        let mut stale_general = vec![json!({
+            "id": "r-stale",
+            "name": "Blocked sender: promo@coldleads.test",
+            "editable": true,
+            "match": { "from": "promo@coldleads.test", "subject": "Weekly" },
+            "actions": { "trash": true }
+        })];
+        let mut stale_map = HashMap::new();
+        stale_map.insert("r-stale".to_owned(), "promo@coldleads.test".to_owned());
+        annotate_rule_kinds(&mut stale_general, "imap", &stale_map);
+        assert_eq!(stale_general[0]["kind"], "general");
+        assert!(stale_general[0].get("blockedSender").is_none());
     }
 
     #[test]

@@ -837,25 +837,42 @@ fn has_only_from_match(rule: &Value) -> bool {
         && m["hasAttachment"].is_null()
 }
 
-fn implicit_named_block_sender(rule: &Value) -> Option<String> {
+fn matches_block_sender_shape(
+    rule: &Value,
+    backend: &str,
+    expected_addr: &str,
+) -> Option<String> {
     if rule["editable"].as_bool() == Some(false) || !has_only_from_match(rule) {
         return None;
     }
-    let name = rule["name"].as_str().unwrap_or("").trim();
-    let suffix = name.strip_prefix(BLOCKED_SENDER_PREFIX)?;
-    let name_addr = normalize_block_sender_email(suffix).ok()?;
     let from_addr =
         normalize_block_sender_email(rule["match"]["from"].as_str().unwrap_or("")).ok()?;
-    if name_addr != from_addr {
+    if from_addr != expected_addr {
         return None;
     }
     let actions = &rule["actions"];
     if actions["star"].as_bool() == Some(true) || actions["archive"].as_bool() == Some(true) {
         return None;
     }
-    let has_block_action = actions["trash"].as_bool() == Some(true)
-        || !actions["moveToId"].as_str().unwrap_or("").trim().is_empty();
-    has_block_action.then_some(name_addr)
+    let move_empty = actions["moveToId"].as_str().unwrap_or("").trim().is_empty();
+    let trash = actions["trash"].as_bool() == Some(true);
+    let valid_actions = if backend == "gmail" {
+        trash
+            && move_empty
+            && actions["addLabelIds"]
+                .as_array()
+                .is_none_or(|items| items.is_empty())
+    } else {
+        trash || !move_empty
+    };
+    valid_actions.then_some(from_addr)
+}
+
+fn implicit_named_block_sender(rule: &Value, backend: &str) -> Option<String> {
+    let name = rule["name"].as_str().unwrap_or("").trim();
+    let suffix = name.strip_prefix(BLOCKED_SENDER_PREFIX)?;
+    let name_addr = normalize_block_sender_email(suffix).ok()?;
+    matches_block_sender_shape(rule, backend, &name_addr)
 }
 
 pub fn annotate_rule_kinds(
@@ -865,16 +882,15 @@ pub fn annotate_rule_kinds(
 ) {
     for rule in rules {
         let id = rule["id"].as_str().unwrap_or("").to_owned();
-        let tracked = blocked_map.get(&id).and_then(|s| {
-            normalize_block_sender_email(s)
-                .ok()
-                .or_else(|| (!s.is_empty()).then(|| s.clone()))
-        });
+        let tracked = blocked_map
+            .get(&id)
+            .and_then(|s| normalize_block_sender_email(s).ok())
+            .and_then(|addr| matches_block_sender_shape(rule, backend, &addr));
         let matched = tracked.or_else(|| {
             if backend == "gmail" {
                 None
             } else {
-                implicit_named_block_sender(rule)
+                implicit_named_block_sender(rule, backend)
             }
         });
         if let Some(obj) = rule.as_object_mut() {
@@ -1096,6 +1112,7 @@ pub fn save_local_rule(
             ],
         )
         .map_err(|_| ApiError::new("mail_db", "Could not update inbox rule."))?;
+        delete_blocked_sender_rule(db, account_id, &id)?;
     } else {
         let since_uid = folders
             .iter()

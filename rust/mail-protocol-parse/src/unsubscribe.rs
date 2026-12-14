@@ -331,28 +331,33 @@ pub fn verify_one_click_bytes(
     let header_bytes = &raw[..header_end];
     let body_bytes = &raw[header_end + 4..];
 
-    let header_str = std::str::from_utf8(header_bytes).ok()?;
-    let mut dkim_headers = Vec::new();
-    let mut current: Option<String> = None;
-    for raw_line in header_str.split("\r\n") {
-        if raw_line.starts_with([' ', '\t']) {
+    let mut dkim_headers: Vec<String> = Vec::new();
+    let mut current: Option<Vec<u8>> = None;
+    for raw_line in split_crlf(header_bytes) {
+        if raw_line.first().is_some_and(|&b| matches!(b, b' ' | b'\t')) {
             if let Some(buf) = &mut current {
-                buf.push(' ');
-                buf.push_str(raw_line.trim());
+                buf.push(b' ');
+                buf.extend_from_slice(trim_ascii_wsp(raw_line));
             }
             continue;
         }
         if let Some(prev) = current.take() {
-            dkim_headers.push(prev);
+            if let Ok(s) = String::from_utf8(prev) {
+                dkim_headers.push(s);
+            }
         }
-        if let Some((name, val)) = raw_line.split_once(':') {
-            if name.eq_ignore_ascii_case("dkim-signature") {
-                current = Some(val.trim().to_string());
+        if let Some(colon) = raw_line.iter().position(|&b| b == b':') {
+            let name = &raw_line[..colon];
+            let val = &raw_line[colon + 1..];
+            if name.eq_ignore_ascii_case(b"dkim-signature") {
+                current = Some(trim_ascii_wsp(val).to_vec());
             }
         }
     }
     if let Some(last) = current.take() {
-        dkim_headers.push(last);
+        if let Ok(s) = String::from_utf8(last) {
+            dkim_headers.push(s);
+        }
     }
 
     for dkim in dkim_headers {
@@ -460,6 +465,57 @@ fn verify_single_dkim(
     .then(|| domain.to_string())
 }
 
+fn split_crlf(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    struct SplitCrlf<'a>(Option<&'a [u8]>);
+    impl<'a> Iterator for SplitCrlf<'a> {
+        type Item = &'a [u8];
+        fn next(&mut self) -> Option<&'a [u8]> {
+            let rest = self.0?;
+            if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+                self.0 = Some(&rest[pos + 2..]);
+                Some(&rest[..pos])
+            } else {
+                self.0 = None;
+                Some(rest)
+            }
+        }
+    }
+    SplitCrlf(Some(bytes))
+}
+
+fn trim_ascii_wsp(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    trim_end_ascii_wsp(bytes)
+}
+
+fn trim_end_ascii_wsp(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn trim_end_wsp(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = bytes.split_last() {
+        if matches!(last, b' ' | b'\t') {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 fn canonicalize_body(body: &[u8], mode: &str) -> Option<Vec<u8>> {
     match mode {
         "simple" => {
@@ -472,19 +528,19 @@ fn canonicalize_body(body: &[u8], mode: &str) -> Option<Vec<u8>> {
             Some(out)
         }
         "relaxed" => {
-            let text = std::str::from_utf8(body).ok()?;
-            let mut lines: Vec<String> = Vec::new();
-            for raw_line in text.split("\r\n") {
-                let mut collapsed = String::with_capacity(raw_line.len());
+            let mut lines: Vec<Vec<u8>> = Vec::new();
+            for raw_line in split_crlf(body) {
+                let trimmed_end = trim_end_wsp(raw_line);
+                let mut collapsed = Vec::with_capacity(trimmed_end.len());
                 let mut prev_ws = false;
-                for ch in raw_line.trim_end_matches([' ', '\t']).chars() {
-                    if matches!(ch, ' ' | '\t') {
+                for &b in trimmed_end {
+                    if matches!(b, b' ' | b'\t') {
                         if !prev_ws {
-                            collapsed.push(' ');
+                            collapsed.push(b' ');
                             prev_ws = true;
                         }
                     } else {
-                        collapsed.push(ch);
+                        collapsed.push(b);
                         prev_ws = false;
                     }
                 }
@@ -496,7 +552,7 @@ fn canonicalize_body(body: &[u8], mode: &str) -> Option<Vec<u8>> {
             if lines.is_empty() {
                 return Some(Vec::new());
             }
-            let mut out = lines.join("\r\n").into_bytes();
+            let mut out = lines.join(b"\r\n".as_slice());
             out.extend_from_slice(b"\r\n");
             Some(out)
         }
@@ -1244,5 +1300,70 @@ mod tests {
         let post_res = post_one_click(&format!("http://127.0.0.1:{port}/unsub"), true, || true);
         assert_eq!(post_res["status"], "uncertain");
         assert_eq!(post_res["issued"], true);
+    }
+
+    #[test]
+    fn verify_one_click_bytes_accepts_non_utf8_headers_and_relaxed_body() {
+        let body = b"Bonjour Ren\xe9  \t monde\r\n\r\n";
+        let canon = canonicalize_body(body, "relaxed").unwrap();
+        assert_eq!(canon, b"Bonjour Ren\xe9 monde\r\n");
+        let bh_b64 = {
+            const B64: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let d = sha256_digest(&canon);
+            let mut out = String::new();
+            for chunk in d.chunks(3) {
+                let b0 = chunk[0] as usize;
+                let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+                let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+                out.push(B64[b0 >> 2] as char);
+                out.push(B64[((b0 & 0x3) << 4) | (b1 >> 4)] as char);
+                out.push(if chunk.len() > 1 { B64[((b1 & 0xf) << 2) | (b2 >> 6)] as char } else { '=' });
+                out.push(if chunk.len() > 2 { B64[b2 & 0x3f] as char } else { '=' });
+            }
+            out
+        };
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"From: \"Ren\xe9\" <news@example.com>\r\n");
+        raw.extend_from_slice(b"Subject: Caf\xe9\r\n");
+        raw.extend_from_slice(b"List-Unsubscribe: <https://example.com/unsub>\r\n");
+        raw.extend_from_slice(b"List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n");
+        raw.extend_from_slice(
+            format!(
+                "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com;\r\n\ts=sel1; h=from:list-unsubscribe:list-unsubscribe-post;\r\n\tbh={bh_b64}; b=c2ln\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(body);
+
+        assert_eq!(
+            list::dkim_candidate(&raw).as_deref(),
+            Some("https://example.com/unsub")
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_bh_hex = hex_lower(&sha256_digest(&canon));
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains(&expected_bh_hex), "unexpected bh in {req}");
+            let reply_body = r#"{"valid":true}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply_body.len(),
+                reply_body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+
+        let endpoint = format!("http://127.0.0.1:{port}/verify");
+        assert_eq!(
+            verify_one_click_bytes(&raw, 1_700_000_000, Some(&endpoint), false),
+            Some(("https://example.com/unsub".to_owned(), "example.com".to_owned()))
+        );
+        handle.join().unwrap();
     }
 }
