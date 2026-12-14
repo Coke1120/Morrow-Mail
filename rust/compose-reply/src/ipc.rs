@@ -1767,4 +1767,313 @@ mod tests {
         assert_eq!(null_rh["value"]["success"], false);
         assert_eq!(null_rh["value"]["error"]["code"], "read");
     }
+
+    #[test]
+    fn local_blob_attachments_enforce_account_and_draft_ownership() {
+        let mut host = setup_fixture_profile("blob-ownership");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, display_name, send_as_json)
+             VALUES ('acct-2', 'other@example.test', 'other@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 587, 1, 2000, 'Other', '{\"email\":\"other@example.test\",\"identities\":[{\"email\":\"other@example.test\",\"name\":\"Other\",\"verified\":true}]}');
+             INSERT INTO folders (account_id, path, name, well_known)
+             VALUES ('acct-1', 'Archive', 'Archive', 'archive'), ('acct-2', 'INBOX', 'Inbox', 'inbox'), ('acct-2', 'Drafts', 'Drafts', 'drafts');
+             INSERT INTO blobs (id, filename, mime, data) VALUES
+               ('blob-upload', 'upload.txt', 'text/plain', X'75706c6f6164'),
+               ('blob-inbox-1', 'inbox.pdf', 'application/pdf', X'696e626f78'),
+               ('blob-arch-1', 'arch.txt', 'text/plain', X'61726368'),
+               ('blob-acct2-inbox', 'secret2.txt', 'text/plain', X'73656332'),
+               ('blob-acct2-draft', 'draft2.txt', 'text/plain', X'647261667432'),
+               ('blob-acct2-sched', 'sched2.txt', 'text/plain', X'73636832');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, is_draft, attachments_json, body_complete)
+             VALUES
+               ('m-inbox-1', 'acct-1', 'INBOX', 1, 1, 't1', 'In', '2026-12-09T00:00:00Z', 100, 0, '[{\"id\":\"p1\",\"filename\":\"inbox.pdf\",\"mimeType\":\"application/pdf\",\"size\":5,\"storageUrl\":\"local:blob-inbox-1\"}]', 1),
+               ('m-arch-1', 'acct-1', 'Archive', 2, 1, 't2', 'Arch', '2026-12-09T00:00:00Z', 101, 0, '[{\"id\":\"p2\",\"filename\":\"arch.txt\",\"mimeType\":\"text/plain\",\"size\":4,\"storageUrl\":\"local:blob-arch-1\"}]', 1),
+               ('m-acct2-in', 'acct-2', 'INBOX', 1, 1, 't3', 'In2', '2026-12-09T00:00:00Z', 102, 0, '[{\"id\":\"p3\",\"filename\":\"secret2.txt\",\"mimeType\":\"text/plain\",\"size\":4,\"storageUrl\":\"local:blob-acct2-inbox\"}]', 1),
+               ('m-acct2-dr', 'acct-2', 'Drafts', 0, 0, 't4', 'Dr2', '2026-12-09T00:00:00Z', 103, 1, '[{\"id\":\"p4\",\"filename\":\"draft2.txt\",\"mimeType\":\"text/plain\",\"size\":6,\"storageUrl\":\"local:blob-acct2-draft\"}]', 1);
+             INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, created_at)
+             VALUES ('sched-acct2', 'acct-2', '{\"fromAddress\":\"other@example.test\",\"to\":[\"x@example.test\"],\"subject\":\"S2\",\"body\":\"<p>B</p>\",\"attachments\":[{\"id\":\"p5\",\"filename\":\"sched2.txt\",\"mimeType\":\"text/plain\",\"size\":4,\"storageUrl\":\"local:blob-acct2-sched\"}]}', 9999999999999, 'pending', 1000);",
+        )
+        .unwrap();
+
+        let future = crate::storage::now_ms() + 180_000;
+        for bad_blob in [
+            "blob-inbox-1",
+            "blob-arch-1",
+            "blob-acct2-inbox",
+            "blob-acct2-draft",
+            "blob-acct2-sched",
+        ] {
+            let att = json!([{
+                "id": bad_blob,
+                "filename": "hijack.txt",
+                "mimeType": "text/plain",
+                "size": 4,
+                "storageUrl": format!("local:{bad_blob}")
+            }]);
+            let bad_draft = dispatch(
+                &mut host,
+                "mail:upsertDraft",
+                &json!({
+                    "accountId": "acct-1",
+                    "fromAddress": "owner@example.test",
+                    "to": ["alice@example.test"],
+                    "subject": "Hijack",
+                    "body": "<p>Body</p>",
+                    "attachments": att
+                }),
+            )
+            .unwrap();
+            assert_eq!(bad_draft["value"]["success"], false, "{bad_blob} draft");
+            assert_eq!(bad_draft["value"]["error"]["code"], "invalid", "{bad_blob}");
+
+            let bad_sched = dispatch(
+                &mut host,
+                "mail:scheduleSend",
+                &json!({
+                    "accountId": "acct-1",
+                    "fromAddress": "owner@example.test",
+                    "to": ["alice@example.test"],
+                    "subject": "Hijack Sched",
+                    "body": "<p>Body</p>",
+                    "sendAt": future,
+                    "attachments": att
+                }),
+            )
+            .unwrap();
+            assert_eq!(bad_sched["value"]["success"], false, "{bad_blob} sched");
+            assert_eq!(bad_sched["value"]["error"]["code"], "invalid", "{bad_blob}");
+        }
+
+        // Unreferenced uploaded blob can be saved to draft, re-saved, scheduled, canceled, restored, and edited.
+        let up_att = json!([{
+            "id": "blob-upload",
+            "filename": "upload.txt",
+            "mimeType": "text/plain",
+            "size": 6,
+            "storageUrl": "local:blob-upload"
+        }]);
+        let ok_draft = dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Legit",
+                "body": "<p>Body</p>",
+                "attachments": up_att
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok_draft["value"]["success"], true, "{ok_draft}");
+        let draft_id = ok_draft["value"]["data"]["draftId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let draft_rev = ok_draft["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let resave = dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": draft_id,
+                "draftRevision": draft_rev,
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Legit v2",
+                "body": "<p>Body 2</p>",
+                "attachments": up_att
+            }),
+        )
+        .unwrap();
+        assert_eq!(resave["value"]["success"], true, "{resave}");
+
+        // Forward of an INBOX message with local blob mints a fresh blob that works in upsertDraft/scheduleSend.
+        let fwd = dispatch(
+            &mut host,
+            "mail:prepareForward",
+            &json!({ "accountId": "acct-1", "emailId": "m-inbox-1", "attachmentIds": ["p1"] }),
+        )
+        .unwrap();
+        assert_eq!(fwd["value"]["success"], true, "{fwd}");
+        let fwd_atts = fwd["value"]["data"]["attachments"].clone();
+        assert_ne!(fwd_atts[0]["storageUrl"], "local:blob-inbox-1");
+        let fwd_sched = dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Fwd",
+                "body": "<p>Fwd</p>",
+                "sendAt": future,
+                "attachments": fwd_atts
+            }),
+        )
+        .unwrap();
+        assert_eq!(fwd_sched["value"]["success"], true, "{fwd_sched}");
+    }
+
+    #[test]
+    fn restore_scheduled_enforces_identity_headers_attachments_and_status_whitelist() {
+        let mut host = setup_fixture_profile("restore-sched-sec");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, display_name)
+             VALUES ('acct-2', 'other@example.test', 'other@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 587, 1, 2000, 'Other');
+             INSERT INTO blobs (id, filename, mime, data) VALUES
+               ('blob-ok', 'ok.txt', 'text/plain', X'6f6b'),
+               ('blob-other-msg', 'secret.txt', 'text/plain', X'736563');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, date_iso, list_sort_ts, is_draft, attachments_json, body_complete)
+             VALUES ('m-other', 'acct-2', 'INBOX', 1, 1, 't1', 'Other', '2026-12-09T00:00:00Z', 100, 0, '[{\"id\":\"p1\",\"filename\":\"secret.txt\",\"mimeType\":\"text/plain\",\"size\":3,\"storageUrl\":\"local:blob-other-msg\"}]', 1);",
+        )
+        .unwrap();
+
+        let future = crate::storage::now_ms() + 180_000;
+        let base_payload = json!({
+            "fromAddress": "owner@example.test",
+            "fromDisplayName": "Owner Name",
+            "to": ["alice@example.test"],
+            "cc": [],
+            "bcc": [],
+            "subject": "Safe",
+            "body": "<p>Hi</p>"
+        });
+
+        let make_snap = |id: &str, status: Value, payload: Value| {
+            json!({
+                "snapshot": {
+                    "id": id,
+                    "accountId": "acct-1",
+                    "payloadJson": serde_json::to_string(&payload).unwrap(),
+                    "sendAt": future,
+                    "status": status,
+                    "createdAt": 1000
+                }
+            })
+        };
+
+        // Unknown / empty / non-string status must be rejected, never fallback to "pending".
+        for (idx, bad_status) in [json!("bogus"), json!(""), json!(null), json!(42)]
+            .into_iter()
+            .enumerate()
+        {
+            let res = dispatch(
+                &mut host,
+                "mail:restoreScheduled",
+                &make_snap(
+                    &format!("sched-bad-st-{idx}"),
+                    bad_status,
+                    base_payload.clone(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(res["value"]["success"], false);
+            assert_eq!(res["value"]["error"]["code"], "invalid");
+        }
+
+        // Spoofed fromAddress, CRLF displayName, CRLF recipient, invalid recipient, CRLF subject, CRLF inReplyTo.
+        let mut p_spoof = base_payload.clone();
+        p_spoof["fromAddress"] = json!("spoof@evil.invalid");
+        let r_spoof = dispatch(
+            &mut host,
+            "mail:restoreScheduled",
+            &make_snap("sched-spoof", json!("pending"), p_spoof),
+        )
+        .unwrap();
+        assert_eq!(r_spoof["value"]["error"]["code"], "invalid_from");
+
+        let mut p_name = base_payload.clone();
+        p_name["fromDisplayName"] = json!("Boss\r\nBcc: evil@evil.invalid");
+        let r_name = dispatch(
+            &mut host,
+            "mail:restoreScheduled",
+            &make_snap("sched-name", json!("pending"), p_name),
+        )
+        .unwrap();
+        assert_eq!(r_name["value"]["error"]["code"], "invalid_from");
+
+        for (tag, mut payload) in [
+            ("crlf-rcpt", {
+                let mut p = base_payload.clone();
+                p["to"] = json!(["Bad\r\nUser <alice@example.test>"]);
+                p
+            }),
+            ("bad-rcpt", {
+                let mut p = base_payload.clone();
+                p["cc"] = json!(["not-an-email"]);
+                p
+            }),
+            ("ctrl-subject", {
+                let mut p = base_payload.clone();
+                p["subject"] = json!("Hi\r\nX-Injected: 1");
+                p
+            }),
+            ("ctrl-irt", {
+                let mut p = base_payload.clone();
+                p["inReplyTo"] = json!("<id@ex>\r\nBcc: x@y.test");
+                p
+            }),
+            ("too-many-atts", {
+                let mut p = base_payload.clone();
+                p["attachments"] = Value::Array(
+                    (0..26)
+                        .map(|i| json!({ "id": format!("a{i}"), "filename": "ok.txt", "mimeType": "text/plain", "size": 2, "storageUrl": "local:blob-ok" }))
+                        .collect(),
+                );
+                p
+            }),
+            ("cross-acct-blob", {
+                let mut p = base_payload.clone();
+                p["attachments"] = json!([{ "id": "p1", "filename": "secret.txt", "mimeType": "text/plain", "size": 3, "storageUrl": "local:blob-other-msg" }]);
+                p
+            }),
+        ] {
+            let res = dispatch(
+                &mut host,
+                "mail:restoreScheduled",
+                &make_snap(&format!("sched-{tag}"), json!("pending"), payload.take()),
+            )
+            .unwrap();
+            assert_eq!(res["value"]["success"], false, "{tag}: {res}");
+            assert_eq!(res["value"]["error"]["code"], "invalid", "{tag}");
+        }
+
+        // >25 MiB blob total is rejected with attachment_limit.
+        conn.execute(
+            "INSERT INTO blobs (id, filename, mime, data) VALUES ('blob-big', 'big.bin', 'application/octet-stream', zeroblob(13107201))",
+            [],
+        )
+        .unwrap();
+        let mut p_big = base_payload.clone();
+        p_big["attachments"] = json!([
+            { "id": "b1", "filename": "big1.bin", "mimeType": "application/octet-stream", "size": 1, "storageUrl": "local:blob-big" },
+            { "id": "b2", "filename": "big2.bin", "mimeType": "application/octet-stream", "size": 1, "storageUrl": "local:blob-big" }
+        ]);
+        let r_big = dispatch(
+            &mut host,
+            "mail:restoreScheduled",
+            &make_snap("sched-big", json!("pending"), p_big),
+        )
+        .unwrap();
+        assert_eq!(r_big["value"]["success"], false);
+        assert_eq!(r_big["value"]["error"]["code"], "attachment_limit");
+
+        // Valid snapshot with legitimate uploaded blob restores cleanly.
+        let mut p_ok = base_payload;
+        p_ok["attachments"] = json!([{ "id": "blob-ok", "filename": "ok.txt", "mimeType": "text/plain", "size": 1, "storageUrl": "local:blob-ok" }]);
+        let r_ok = dispatch(
+            &mut host,
+            "mail:restoreScheduled",
+            &make_snap("sched-good", json!("pending"), p_ok),
+        )
+        .unwrap();
+        assert_eq!(r_ok["value"]["success"], true, "{r_ok}");
+        assert_eq!(r_ok["value"]["data"]["status"], "pending");
+    }
 }

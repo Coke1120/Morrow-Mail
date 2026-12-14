@@ -301,6 +301,9 @@ pub fn receipt_html<I: IntoIterator<Item = HtmlEvent>>(
     if subject.len().saturating_add(sender.len()) > MAX_BODY_BYTES {
         return Err(ReceiptError::TooLarge);
     }
+    if breaks(subject) > MAX_EXPLICIT_BREAKS {
+        return Err(ReceiptError::TooLarge);
+    }
     if !email.body_complete
         || !email.has_body
         || email.body_warning.as_ref().is_some_and(|s| !s.is_empty())
@@ -360,5 +363,31 @@ mod tests {
         .unwrap();
         assert!(html.contains("(No subject)"));
         assert!(html.contains("收據 &amp; &lt;b&gt;\x01"));
+    }
+
+    #[test]
+    fn subject_exceeding_max_explicit_breaks_is_rejected() {
+        let ok_email = Email {
+            subject: Some("\n".repeat(MAX_EXPLICIT_BREAKS)),
+            has_body: true,
+            body_complete: true,
+            text_body: Some("Body".into()),
+            ..Email::default()
+        };
+        assert!(receipt_html(&ok_email, "plain", |_| -> Vec<HtmlEvent> { vec![] }).is_ok());
+
+        for sep in ["\n", "\r", "\r\n"] {
+            let over_email = Email {
+                subject: Some(sep.repeat(MAX_EXPLICIT_BREAKS + 1)),
+                has_body: true,
+                body_complete: true,
+                text_body: Some("Body".into()),
+                ..Email::default()
+            };
+            assert_eq!(
+                receipt_html(&over_email, "plain", |_| -> Vec<HtmlEvent> { vec![] }),
+                Err(ReceiptError::TooLarge)
+            );
+        }
     }
 }

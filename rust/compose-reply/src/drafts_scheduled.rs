@@ -25,31 +25,6 @@ const MAX_WORDING_BYTES: usize = 500_000;
 const MAX_OUTBOX_DELAY_MS: i64 = 31_000;
 const DRAFT_INBOX_PAGE_FILES: usize = 40;
 
-fn address_strings(input: Option<&Value>) -> Vec<String> {
-    let Some(val) = input else {
-        return Vec::new();
-    };
-    if let Some(arr) = val.as_array() {
-        return arr
-            .iter()
-            .filter_map(|v| {
-                v.as_str()
-                    .map(str::trim)
-                    .or_else(|| v.get("address").and_then(Value::as_str).map(str::trim))
-            })
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-    }
-    if let Some(s) = val.as_str() {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return vec![trimmed.to_owned()];
-        }
-    }
-    Vec::new()
-}
-
 fn draft_recipient_list(input: Option<&Value>) -> Result<Vec<String>, Value> {
     let Some(val) = input else {
         return Ok(Vec::new());
@@ -108,14 +83,126 @@ fn draft_recipient_list(input: Option<&Value>) -> Result<Vec<String>, Value> {
     Ok(out)
 }
 
-fn has_any_recipient(to: &Value, cc: &Value, bcc: &Value) -> bool {
-    !address_strings(Some(to)).is_empty()
-        || !address_strings(Some(cc)).is_empty()
-        || !address_strings(Some(bcc)).is_empty()
+fn has_forbidden_control_char(s: &str) -> bool {
+    s.chars()
+        .any(|c| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+struct BlobOwnership {
+    other_account: bool,
+    same_account_draft_or_scheduled: bool,
+    same_account_nondraft: bool,
+}
+
+fn blob_ownership(conn: &Connection, account_id: &str, storage_url: &str) -> BlobOwnership {
+    let mut ownership = BlobOwnership {
+        other_account: false,
+        same_account_draft_or_scheduled: false,
+        same_account_nondraft: false,
+    };
+    if has_table(conn, "messages") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT account_id, is_draft, attachments_json FROM messages WHERE instr(attachments_json, ?1) > 0",
+        ) {
+            if let Ok(rows) = stmt.query_map([storage_url], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) {
+                for (msg_account_id, is_draft, attachments_json) in rows.flatten() {
+                    let matches_url = json_string_array(&attachments_json).iter().any(|item| {
+                        item.get("storageUrl").and_then(Value::as_str) == Some(storage_url)
+                    });
+                    if !matches_url {
+                        continue;
+                    }
+                    if msg_account_id != account_id {
+                        ownership.other_account = true;
+                    } else if is_draft != 0 {
+                        ownership.same_account_draft_or_scheduled = true;
+                    } else {
+                        ownership.same_account_nondraft = true;
+                    }
+                }
+            }
+        }
+    }
+    if has_scheduled_sends_table(conn) {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT account_id, payload_json FROM scheduled_sends WHERE instr(payload_json, ?1) > 0",
+        ) {
+            if let Ok(rows) = stmt.query_map([storage_url], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (sched_account_id, payload_json) in rows.flatten() {
+                    let Ok(payload_val) = serde_json::from_str::<Value>(&payload_json) else {
+                        continue;
+                    };
+                    let matches_url = payload_val
+                        .get("attachments")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter().any(|item| {
+                                item.get("storageUrl").and_then(Value::as_str) == Some(storage_url)
+                            })
+                        });
+                    if !matches_url {
+                        continue;
+                    }
+                    if sched_account_id != account_id {
+                        ownership.other_account = true;
+                    } else {
+                        ownership.same_account_draft_or_scheduled = true;
+                    }
+                }
+            }
+        }
+    }
+    ownership
+}
+
+struct ValidatedRecipients {
+    to: Vec<String>,
+    cc: Vec<String>,
+    bcc: Vec<String>,
+}
+
+fn parse_and_validate_recipients(payload: &Value) -> Result<ValidatedRecipients, Value> {
+    let to_recipients = parse_outgoing_recipients(payload.get("to").unwrap_or(&Value::Null), "To")
+        .map_err(|msg| fail("invalid", &msg))?;
+    let cc_recipients = parse_outgoing_recipients(payload.get("cc").unwrap_or(&Value::Null), "Cc")
+        .map_err(|msg| fail("invalid", &msg))?;
+    let bcc_recipients =
+        parse_outgoing_recipients(payload.get("bcc").unwrap_or(&Value::Null), "Bcc")
+            .map_err(|msg| fail("invalid", &msg))?;
+    let total_recipients = to_recipients.len() + cc_recipients.len() + bcc_recipients.len();
+    if total_recipients == 0 {
+        return Err(fail("invalid", "Add a recipient."));
+    }
+    if total_recipients > MAX_OUTGOING_RECIPIENTS {
+        return Err(fail("invalid", "Add at most 1000 recipients per message."));
+    }
+    Ok(ValidatedRecipients {
+        to: to_recipients
+            .iter()
+            .map(OutgoingRecipient::canonical)
+            .collect(),
+        cc: cc_recipients
+            .iter()
+            .map(OutgoingRecipient::canonical)
+            .collect(),
+        bcc: bcc_recipients
+            .iter()
+            .map(OutgoingRecipient::canonical)
+            .collect(),
+    })
 }
 
 fn resolve_attachments(
     conn: &Connection,
+    account_id: &str,
     attachments: Option<&Value>,
     hydrate_missing: bool,
 ) -> Result<(Vec<Value>, u64), Value> {
@@ -134,9 +221,15 @@ fn resolve_attachments(
         let storage_url = obj.get("storageUrl").and_then(Value::as_str).unwrap_or("");
         let mut entry = Value::Object(obj.clone());
         let size = if let Some(blob_id) = storage_url.strip_prefix("local:") {
+            if blob_id.is_empty() || blob_id.len() > 200 || blob_id.chars().any(char::is_control) {
+                return Err(fail(
+                    "invalid",
+                    "An attachment has an invalid local storage reference.",
+                ));
+            }
             let blob_len: Option<i64> = conn
                 .query_row(
-                    "SELECT length(data) FROM blobs WHERE id = ?1",
+                    "SELECT length(data) FROM blobs WHERE id COLLATE BINARY = ?1",
                     [blob_id],
                     |row| row.get(0),
                 )
@@ -145,6 +238,16 @@ fn resolve_attachments(
                 .flatten();
             match blob_len {
                 Some(len) if len > 0 => {
+                    let ownership = blob_ownership(conn, account_id, &format!("local:{blob_id}"));
+                    if ownership.other_account
+                        || (ownership.same_account_nondraft
+                            && !ownership.same_account_draft_or_scheduled)
+                    {
+                        return Err(fail(
+                            "invalid",
+                            "That attachment cannot be used with this draft or mailbox.",
+                        ));
+                    }
                     let len_u = u64::try_from(len).unwrap_or(0);
                     entry["size"] = json!(len_u);
                     len_u
@@ -163,10 +266,19 @@ fn resolve_attachments(
                 }
             }
         } else if hydrate_missing {
+            let raw_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+            if raw_id.is_empty()
+                || blob_ownership(conn, account_id, &format!("local:{raw_id}")).other_account
+            {
+                return Err(fail(
+                    "draft_prepare",
+                    "A draft attachment is unavailable locally. Reload the draft to retry.",
+                ));
+            }
             let data_bytes: Option<Vec<u8>> = conn
                 .query_row(
-                    "SELECT data FROM blobs WHERE id = ?1",
-                    [obj.get("id").and_then(Value::as_str).unwrap_or("")],
+                    "SELECT data FROM blobs WHERE id COLLATE BINARY = ?1",
+                    [raw_id],
                     |row| row.get(0),
                 )
                 .optional()
@@ -383,6 +495,18 @@ pub fn handle_prepare_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value 
     let Some(row) = get_message(&conn, email_id) else {
         return fail("draft_prepare", "That draft is no longer available.");
     };
+    if let Some(req_acc) = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if req_acc != row.account_id {
+            return fail(
+                "draft_prepare",
+                "That draft does not belong to this mailbox.",
+            );
+        }
+    }
     if row.is_draft == 0
         || row.body_complete != 1
         || row.body_warning.as_deref().is_some_and(|w| !w.is_empty())
@@ -400,10 +524,11 @@ pub fn handle_prepare_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         );
     }
     let raw_attachments = Value::Array(json_string_array(&row.attachments_json));
-    let attachments = match resolve_attachments(&conn, Some(&raw_attachments), true) {
-        Ok((list, _)) => list,
-        Err(err) => return err,
-    };
+    let attachments =
+        match resolve_attachments(&conn, &row.account_id, Some(&raw_attachments), true) {
+            Ok((list, _)) => list,
+            Err(err) => return err,
+        };
     let mut detail = message_detail(&row);
     detail["attachments"] = Value::Array(attachments);
     ok(json!({ "email": detail }))
@@ -457,10 +582,11 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         }
     }
 
-    let (attachments, _) = match resolve_attachments(&conn, payload.get("attachments"), false) {
-        Ok(v) => v,
-        Err(err) => return err,
-    };
+    let (attachments, _) =
+        match resolve_attachments(&conn, &account.id, payload.get("attachments"), false) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
     let subject = payload
         .get("subject")
         .and_then(Value::as_str)
@@ -1157,40 +1283,10 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
             Ok(pair) => pair,
             Err(err) => return err,
         };
-    let to_recipients =
-        match parse_outgoing_recipients(payload.get("to").unwrap_or(&Value::Null), "To") {
-            Ok(list) => list,
-            Err(msg) => return fail("invalid", &msg),
-        };
-    let cc_recipients =
-        match parse_outgoing_recipients(payload.get("cc").unwrap_or(&Value::Null), "Cc") {
-            Ok(list) => list,
-            Err(msg) => return fail("invalid", &msg),
-        };
-    let bcc_recipients =
-        match parse_outgoing_recipients(payload.get("bcc").unwrap_or(&Value::Null), "Bcc") {
-            Ok(list) => list,
-            Err(msg) => return fail("invalid", &msg),
-        };
-    let total_recipients = to_recipients.len() + cc_recipients.len() + bcc_recipients.len();
-    if total_recipients == 0 {
-        return fail("invalid", "Add a recipient.");
-    }
-    if total_recipients > MAX_OUTGOING_RECIPIENTS {
-        return fail("invalid", "Add at most 1000 recipients per message.");
-    }
-    let to: Vec<String> = to_recipients
-        .iter()
-        .map(OutgoingRecipient::canonical)
-        .collect();
-    let cc: Vec<String> = cc_recipients
-        .iter()
-        .map(OutgoingRecipient::canonical)
-        .collect();
-    let bcc: Vec<String> = bcc_recipients
-        .iter()
-        .map(OutgoingRecipient::canonical)
-        .collect();
+    let ValidatedRecipients { to, cc, bcc } = match parse_and_validate_recipients(payload) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
 
     let outbox = payload.get("outbox").and_then(Value::as_bool) == Some(true);
     let Some(send_at) = payload.get("sendAt").and_then(parse_timestamp_ms) else {
@@ -1215,10 +1311,11 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         return fail("send_at_in_past", "Pick a time in the future.");
     }
 
-    let (attachments, _) = match resolve_attachments(&conn, payload.get("attachments"), false) {
-        Ok(v) => v,
-        Err(err) => return err,
-    };
+    let (attachments, _) =
+        match resolve_attachments(&conn, &account.id, payload.get("attachments"), false) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
     let subject = payload
         .get("subject")
         .and_then(Value::as_str)
@@ -1393,9 +1490,9 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
         return fail("invalid", "That scheduled send cannot be restored.");
     }
     let account_id = snap.get("accountId").and_then(Value::as_str).unwrap_or("");
-    if get_account(&conn, account_id).is_none() {
+    let Some(account) = get_account(&conn, account_id) else {
         return fail("not-found", "That mailbox is no longer connected.");
-    }
+    };
     if query_scheduled(&conn, id).is_some() {
         return fail("conflict", "That scheduled send is already queued.");
     }
@@ -1403,27 +1500,81 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
         .get("payloadJson")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let Ok(parsed_payload) = serde_json::from_str::<Value>(raw) else {
+    let Ok(mut parsed_payload) = serde_json::from_str::<Value>(raw) else {
         return fail("invalid", "That scheduled send cannot be restored.");
     };
     if !parsed_payload.is_object() {
         return fail("invalid", "That scheduled send cannot be restored.");
     }
-    if !has_any_recipient(
-        &parsed_payload["to"],
-        &parsed_payload["cc"],
-        &parsed_payload["bcc"],
-    ) {
-        return fail("invalid", "That scheduled send cannot be restored.");
-    }
     let Some(send_at) = snap.get("sendAt").and_then(parse_timestamp_ms) else {
         return fail("invalid", "That scheduled send cannot be restored.");
     };
-    let status = match snap.get("status").and_then(Value::as_str).unwrap_or("") {
-        "failed" | "unknown" | "sent" | "partial" => snap["status"].as_str().unwrap_or("pending"),
-        "sending" => "unknown",
-        _ => "pending",
+    let status = match snap.get("status").and_then(Value::as_str) {
+        Some("pending") => "pending",
+        Some("failed") => "failed",
+        Some("unknown") => "unknown",
+        Some("sent") => "sent",
+        Some("partial") => "partial",
+        Some("sending") => "unknown",
+        _ => return fail("invalid", "That scheduled send cannot be restored."),
     };
+    let settings = load_settings(profile);
+    let (from_address, from_display_name) =
+        match validate_outgoing_identity(&account, &settings, &parsed_payload) {
+            Ok(pair) => pair,
+            Err(err) => return err,
+        };
+    let ValidatedRecipients { to, cc, bcc } = match parse_and_validate_recipients(&parsed_payload) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    let subject = match parsed_payload.get("subject") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(_) => return fail("invalid", "Subject cannot contain control characters."),
+    };
+    if has_forbidden_control_char(&subject) {
+        return fail("invalid", "Subject cannot contain control characters.");
+    }
+    match parsed_payload.get("inReplyTo") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if !has_forbidden_control_char(s) => {}
+        _ => return fail("invalid", "Reply header cannot contain control characters."),
+    }
+    match parsed_payload.get("references") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if !has_forbidden_control_char(s) => {}
+        Some(Value::Array(items))
+            if items
+                .iter()
+                .all(|v| v.as_str().is_some_and(|s| !has_forbidden_control_char(s))) => {}
+        _ => {
+            return fail(
+                "invalid",
+                "References header cannot contain control characters.",
+            )
+        }
+    }
+    let (attachments, _) =
+        match resolve_attachments(&conn, &account.id, parsed_payload.get("attachments"), false) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+    if let Some(obj) = parsed_payload.as_object_mut() {
+        obj.insert("fromAddress".to_owned(), json!(from_address));
+        obj.insert("fromDisplayName".to_owned(), json!(from_display_name));
+        obj.insert("to".to_owned(), json!(to));
+        obj.insert("cc".to_owned(), json!(cc));
+        obj.insert("bcc".to_owned(), json!(bcc));
+        obj.insert("subject".to_owned(), json!(subject));
+        if attachments.is_empty() {
+            obj.remove("attachments");
+        } else {
+            obj.insert("attachments".to_owned(), Value::Array(attachments));
+        }
+    }
+    let normalized_json =
+        serde_json::to_string(&parsed_payload).unwrap_or_else(|_| "{}".to_owned());
     let error = if status != "pending" {
         Some(
             snap.get("error")
@@ -1440,14 +1591,14 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
         .unwrap_or_else(now_ms);
     let message_id = snap.get("messageId").and_then(Value::as_str);
     let receipt_json = snap.get("receiptJson").and_then(Value::as_str);
-    let summary_json = scheduled_summary_json(raw);
+    let summary_json = scheduled_summary_json(&normalized_json);
 
     if let Err(err) = append_morrowj1_record(
         profile,
         id,
         account_id,
         "mail.restoreScheduled",
-        raw.as_bytes(),
+        normalized_json.as_bytes(),
         MutationState::IntentLogged,
         None,
     ) {
@@ -1462,7 +1613,7 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
             params![
                 id,
                 account_id,
-                raw,
+                normalized_json,
                 send_at,
                 status,
                 error,
@@ -1479,7 +1630,7 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
             params![
                 id,
                 account_id,
-                raw,
+                normalized_json,
                 send_at,
                 status,
                 error,
@@ -1497,7 +1648,7 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
         id,
         account_id,
         "mail.restoreScheduled",
-        raw.as_bytes(),
+        normalized_json.as_bytes(),
         MutationState::Confirmed,
         Some(id.to_owned()),
     );
@@ -1570,7 +1721,7 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
         }
     }
     let (attachments, _) =
-        match resolve_attachments(&conn, parsed_payload.get("attachments"), false) {
+        match resolve_attachments(&conn, &account.id, parsed_payload.get("attachments"), false) {
             Ok(v) => v,
             Err(err) => return err,
         };
