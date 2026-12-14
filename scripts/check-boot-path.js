@@ -127,6 +127,7 @@ const syntax = [
   "scripts/check-sync-and-reader-ux.js",
   "scripts/check-ui-motion-and-sync-overlap.js",
   "scripts/check-rules-context.js",
+  "scripts/check-r10-w1-s2-ui-fixes.js",
 ];
 for (const file of syntax) {
   const result = spawnSync(process.execPath, ["--check", path.join(root, file)], { stdio: "inherit" });

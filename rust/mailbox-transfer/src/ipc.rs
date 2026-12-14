@@ -2639,12 +2639,20 @@ mod tests {
         let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
         let child_exists: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM folders WHERE account_id = 'ms-1' AND path = 'Projects/VIP'",
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'ms-1' AND path = 'ActiveProjects/VIP'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(child_exists, 1);
+        let stale_child_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'ms-1' AND path = 'Projects/VIP'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_child_exists, 0);
 
         let (folder_path, uid, uid_validity): (String, i64, i64) = conn
             .query_row(
