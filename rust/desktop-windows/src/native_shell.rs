@@ -6,6 +6,12 @@ use std::{
     collections::{HashMap, VecDeque},
     fs, io,
     path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 pub const MAX_SAVED_LOCATIONS: usize = 32;
@@ -879,6 +885,188 @@ pub fn plan_reveal_saved_action(
     Some(ShellActionKind::SelectInFolder(clean))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn resolve_reveal_saved_reply(
+    reply: &mut Value,
+    saved_locations: &SavedLocationLru,
+    reveal_token: Option<&str>,
+) -> Option<ShellActionKind> {
+    if reply.get("value").and_then(|v| v.get("success")) != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let revealed_flag = reply
+        .get("value")
+        .and_then(|v| v.get("data"))
+        .and_then(|d| d.get("revealed"))
+        == Some(&Value::Bool(true));
+    let planned = if revealed_flag {
+        plan_reveal_saved_action(saved_locations, reveal_token)
+    } else {
+        None
+    };
+    if planned.is_none() {
+        let mut err = dialog_error_envelope(
+            "This save location is no longer available. The file may have moved or changed.",
+        );
+        reply["value"] = err["value"].take();
+    }
+    planned
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DialogSlot {
+    Main,
+    Reader,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct ActiveDialogEntry {
+    pub token: u64,
+    pub owner_hwnd: isize,
+    pub cancel_requested: Arc<AtomicBool>,
+    pub finished: Arc<AtomicBool>,
+    pub handle: Option<JoinHandle<()>>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Default)]
+pub struct ActiveDialogTracker {
+    entries: HashMap<DialogSlot, ActiveDialogEntry>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ActiveDialogTracker {
+    pub fn is_slot_occupied(&self, slot: DialogSlot) -> bool {
+        self.entries.contains_key(&slot)
+    }
+
+    pub fn any_active(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    pub fn reclaim_finished(&mut self, slot: DialogSlot) {
+        if self
+            .entries
+            .get(&slot)
+            .is_some_and(|entry| entry.finished.load(Ordering::Acquire))
+        {
+            if let Some(mut entry) = self.entries.remove(&slot) {
+                if let Some(handle) = entry.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+
+    pub fn insert(&mut self, slot: DialogSlot, entry: ActiveDialogEntry) {
+        self.entries.insert(slot, entry);
+    }
+
+    pub fn complete(&mut self, slot: DialogSlot, token: u64) -> Option<ActiveDialogEntry> {
+        if self
+            .entries
+            .get(&slot)
+            .is_some_and(|entry| entry.token == token)
+        {
+            let mut entry = self.entries.remove(&slot)?;
+            if let Some(handle) = entry.handle.take() {
+                let _ = handle.join();
+            }
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    pub fn cancel_slot(
+        &mut self,
+        slot: DialogSlot,
+        mut cancel_hwnd: impl FnMut(isize) -> bool,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(&slot) else {
+            return false;
+        };
+        entry.cancel_requested.store(true, Ordering::Release);
+        if !entry.finished.load(Ordering::Acquire) {
+            let _ = cancel_hwnd(entry.owner_hwnd);
+        }
+        true
+    }
+
+    pub fn cancel_all(&mut self, mut cancel_hwnd: impl FnMut(isize) -> bool) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        for entry in self.entries.values() {
+            entry.cancel_requested.store(true, Ordering::Release);
+            if !entry.finished.load(Ordering::Acquire) {
+                let _ = cancel_hwnd(entry.owner_hwnd);
+            }
+        }
+        true
+    }
+
+    pub fn has_pending_cancellations(&self) -> bool {
+        self.entries.values().any(|entry| {
+            entry.cancel_requested.load(Ordering::Acquire)
+                && !entry.finished.load(Ordering::Acquire)
+        })
+    }
+
+    pub fn retry_cancellations(&self, mut cancel_hwnd: impl FnMut(isize) -> bool) {
+        for entry in self.entries.values() {
+            if entry.cancel_requested.load(Ordering::Acquire)
+                && !entry.finished.load(Ordering::Acquire)
+            {
+                let _ = cancel_hwnd(entry.owner_hwnd);
+            }
+        }
+    }
+
+    pub fn cleanup_on_exit(
+        &mut self,
+        mut cancel_hwnd: impl FnMut(isize) -> bool,
+        mut pump_messages: impl FnMut(),
+        timeout: Duration,
+    ) -> usize {
+        if self.entries.is_empty() {
+            return 0;
+        }
+        self.cancel_all(&mut cancel_hwnd);
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self
+                .entries
+                .values()
+                .all(|entry| entry.finished.load(Ordering::Acquire))
+            {
+                break;
+            }
+            self.retry_cancellations(&mut cancel_hwnd);
+            pump_messages();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut joined = 0;
+        let remaining: Vec<DialogSlot> = self.entries.keys().copied().collect();
+        for slot in remaining {
+            if self
+                .entries
+                .get(&slot)
+                .is_some_and(|entry| entry.finished.load(Ordering::Acquire))
+            {
+                if let Some(mut entry) = self.entries.remove(&slot) {
+                    if let Some(handle) = entry.handle.take() {
+                        let _ = handle.join();
+                    }
+                    joined += 1;
+                }
+            }
+        }
+        joined
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,5 +1279,167 @@ mod tests {
             assert!(!is_safe_regular_single_link_file(&sym));
             assert!(!is_safe_save_target_path(&sym));
         }
+    }
+
+    #[test]
+    fn reveal_saved_reply_fails_closed_on_lru_eviction_missing_or_link_targets() {
+        let tmp = tempfile::Builder::new()
+            .prefix("morrow-win-reveal-")
+            .tempdir()
+            .unwrap();
+        let mut lru = SavedLocationLru::default();
+        for idx in 0..35 {
+            let fp = tmp.path().join(format!("saved-{idx}.txt"));
+            if idx >= 32 {
+                fs::write(&fp, format!("file-{idx}")).unwrap();
+            }
+            lru.insert(format!("tok-{idx}"), fp);
+        }
+
+        // Evicted token (>32 LRU) must fail closed instead of returning success:true
+        let mut evicted_reply =
+            json!({ "value": { "success": true, "data": { "revealed": true } } });
+        assert_eq!(
+            resolve_reveal_saved_reply(&mut evicted_reply, &lru, Some("tok-0")),
+            None
+        );
+        assert_eq!(evicted_reply["value"]["success"], false);
+        assert_eq!(evicted_reply["value"]["error"]["code"], "invalid");
+
+        // Missing data / revealed:false must fail closed
+        for mut bad in [
+            json!({ "value": { "success": true } }),
+            json!({ "value": { "success": true, "data": {} } }),
+            json!({ "value": { "success": true, "data": { "revealed": false } } }),
+        ] {
+            assert_eq!(
+                resolve_reveal_saved_reply(&mut bad, &lru, Some("tok-34")),
+                None
+            );
+            assert_eq!(bad["value"]["success"], false);
+            assert_eq!(bad["value"]["error"]["code"], "invalid");
+        }
+
+        // Deleted file must fail closed
+        let deleted_path = tmp.path().join("saved-32.txt");
+        fs::remove_file(&deleted_path).unwrap();
+        let mut missing_file_reply =
+            json!({ "value": { "success": true, "data": { "revealed": true } } });
+        assert_eq!(
+            resolve_reveal_saved_reply(&mut missing_file_reply, &lru, Some("tok-32")),
+            None
+        );
+        assert_eq!(missing_file_reply["value"]["success"], false);
+        assert_eq!(missing_file_reply["value"]["error"]["code"], "invalid");
+
+        // Hardlink (nlink == 2) must fail closed
+        let target_33 = tmp.path().join("saved-33.txt");
+        let hardlink = tmp.path().join("saved-33-hard.txt");
+        fs::hard_link(&target_33, &hardlink).unwrap();
+        let mut hardlink_reply =
+            json!({ "value": { "success": true, "data": { "revealed": true } } });
+        assert_eq!(
+            resolve_reveal_saved_reply(&mut hardlink_reply, &lru, Some("tok-33")),
+            None
+        );
+        assert_eq!(hardlink_reply["value"]["success"], false);
+        assert_eq!(hardlink_reply["value"]["error"]["code"], "invalid");
+
+        #[cfg(unix)]
+        {
+            let sym_path = tmp.path().join("saved-sym.txt");
+            std::os::unix::fs::symlink(&target_33, &sym_path).unwrap();
+            lru.insert("tok-sym".to_owned(), sym_path);
+            let mut sym_reply =
+                json!({ "value": { "success": true, "data": { "revealed": true } } });
+            assert_eq!(
+                resolve_reveal_saved_reply(&mut sym_reply, &lru, Some("tok-sym")),
+                None
+            );
+            assert_eq!(sym_reply["value"]["success"], false);
+            assert_eq!(sym_reply["value"]["error"]["code"], "invalid");
+        }
+
+        // Existing backend error must pass through untouched
+        let mut backend_err = json!({
+            "value": {
+                "success": false,
+                "error": { "code": "saved-location-unavailable", "message": "Gone" }
+            }
+        });
+        assert_eq!(
+            resolve_reveal_saved_reply(&mut backend_err, &lru, Some("tok-34")),
+            None
+        );
+        assert_eq!(
+            backend_err["value"]["error"]["code"],
+            "saved-location-unavailable"
+        );
+
+        // Valid retained file succeeds and plans SelectInFolder
+        let mut ok_reply = json!({ "value": { "success": true, "data": { "revealed": true } } });
+        let expected = normalize_clean_path(&tmp.path().join("saved-34.txt")).unwrap();
+        assert_eq!(
+            resolve_reveal_saved_reply(&mut ok_reply, &lru, Some("tok-34")),
+            Some(ShellActionKind::SelectInFolder(expected))
+        );
+        assert_eq!(ok_reply["value"]["success"], true);
+    }
+
+    #[test]
+    fn active_dialog_tracker_cancels_joins_and_reclaims_without_stale_lock() {
+        let mut tracker = ActiveDialogTracker::default();
+        let cancel_req = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel_req);
+        let finished_bg = Arc::clone(&finished);
+        let handle = std::thread::spawn(move || {
+            while !cancel_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            finished_bg.store(true, Ordering::Release);
+        });
+        tracker.insert(
+            DialogSlot::Reader,
+            ActiveDialogEntry {
+                token: 1,
+                owner_hwnd: 0x1234,
+                cancel_requested: Arc::clone(&cancel_req),
+                finished: Arc::clone(&finished),
+                handle: Some(handle),
+            },
+        );
+        assert!(tracker.is_slot_occupied(DialogSlot::Reader));
+        assert!(tracker.any_active());
+
+        let mut cancelled_hwnds = Vec::new();
+        assert!(tracker.cancel_slot(DialogSlot::Reader, |hwnd| {
+            cancelled_hwnds.push(hwnd);
+            true
+        }));
+        assert_eq!(cancelled_hwnds, vec![0x1234]);
+        assert_eq!(
+            tracker.cleanup_on_exit(|_| true, || {}, Duration::from_secs(1)),
+            1
+        );
+        assert!(!tracker.is_slot_occupied(DialogSlot::Reader));
+        assert!(!tracker.any_active());
+
+        // Reclaim finished Main dialog on reopen even if completion event lagged
+        let cancel_main = Arc::new(AtomicBool::new(false));
+        let finished_main = Arc::new(AtomicBool::new(true));
+        let handle_main = std::thread::spawn(|| {});
+        tracker.insert(
+            DialogSlot::Main,
+            ActiveDialogEntry {
+                token: 2,
+                owner_hwnd: 0x5678,
+                cancel_requested: cancel_main,
+                finished: finished_main,
+                handle: Some(handle_main),
+            },
+        );
+        tracker.reclaim_finished(DialogSlot::Main);
+        assert!(!tracker.is_slot_occupied(DialogSlot::Main));
     }
 }
