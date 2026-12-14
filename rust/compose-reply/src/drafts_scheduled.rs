@@ -94,73 +94,135 @@ struct BlobOwnership {
     same_account_nondraft: bool,
 }
 
-fn blob_ownership(conn: &Connection, account_id: &str, storage_url: &str) -> BlobOwnership {
+fn blob_ownership(
+    conn: &Connection,
+    account_id: &str,
+    blob_id: &str,
+) -> rusqlite::Result<BlobOwnership> {
+    let storage_url = format!("local:{blob_id}");
     let mut ownership = BlobOwnership {
         other_account: false,
         same_account_draft_or_scheduled: false,
         same_account_nondraft: false,
     };
-    if has_table(conn, "messages") {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT account_id, is_draft, attachments_json FROM messages WHERE instr(attachments_json, ?1) > 0",
-        ) {
-            if let Ok(rows) = stmt.query_map([storage_url], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            }) {
-                for (msg_account_id, is_draft, attachments_json) in rows.flatten() {
-                    let matches_url = json_string_array(&attachments_json).iter().any(|item| {
-                        item.get("storageUrl").and_then(Value::as_str) == Some(storage_url)
-                    });
-                    if !matches_url {
-                        continue;
-                    }
-                    if msg_account_id != account_id {
-                        ownership.other_account = true;
-                    } else if is_draft != 0 {
-                        ownership.same_account_draft_or_scheduled = true;
-                    } else {
-                        ownership.same_account_nondraft = true;
-                    }
-                }
+    // Include escaped JSON in the prefilter so encoded IDs are checked after decoding.
+    let mut stmt = conn.prepare(
+        "SELECT account_id, is_draft, attachments_json FROM main.messages
+         WHERE instr(attachments_json, ?1) > 0 OR instr(attachments_json, char(92)) > 0",
+    )?;
+    let rows = stmt.query_map([blob_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (msg_account_id, is_draft, attachments_json) = row?;
+        for item in json_string_array(&attachments_json) {
+            let item_url = item.get("storageUrl").and_then(Value::as_str).unwrap_or("");
+            let matches_url = item_url == storage_url;
+            let matches_legacy_id =
+                item_url.is_empty() && item.get("id").and_then(Value::as_str) == Some(blob_id);
+            if !matches_url && !matches_legacy_id {
+                continue;
+            }
+            if msg_account_id != account_id {
+                ownership.other_account = true;
+            } else if is_draft == 0 {
+                ownership.same_account_nondraft = true;
+            } else if matches_url {
+                // A draft's legacy ID alone cannot grant access to an existing blob.
+                ownership.same_account_draft_or_scheduled = true;
             }
         }
     }
-    if has_scheduled_sends_table(conn) {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT account_id, payload_json FROM scheduled_sends WHERE instr(payload_json, ?1) > 0",
-        ) {
-            if let Ok(rows) = stmt.query_map([storage_url], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                for (sched_account_id, payload_json) in rows.flatten() {
-                    let Ok(payload_val) = serde_json::from_str::<Value>(&payload_json) else {
-                        continue;
-                    };
-                    let matches_url = payload_val
-                        .get("attachments")
-                        .and_then(Value::as_array)
-                        .is_some_and(|arr| {
-                            arr.iter().any(|item| {
-                                item.get("storageUrl").and_then(Value::as_str) == Some(storage_url)
-                            })
-                        });
-                    if !matches_url {
-                        continue;
-                    }
-                    if sched_account_id != account_id {
-                        ownership.other_account = true;
-                    } else {
-                        ownership.same_account_draft_or_scheduled = true;
-                    }
-                }
+    if table_exists(conn, "scheduled_sends")? {
+        let mut stmt = conn.prepare(
+            "SELECT account_id, payload_json FROM main.scheduled_sends
+             WHERE instr(payload_json, ?1) > 0 OR instr(payload_json, char(92)) > 0",
+        )?;
+        let rows = stmt.query_map([storage_url.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (sched_account_id, payload_json) = row?;
+            let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+                continue;
+            };
+            let matches_url = payload["attachments"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("storageUrl").and_then(Value::as_str) == Some(storage_url.as_str())
+                })
+            });
+            if !matches_url {
+                continue;
+            }
+            if sched_account_id != account_id {
+                ownership.other_account = true;
+            } else {
+                ownership.same_account_draft_or_scheduled = true;
             }
         }
     }
-    ownership
+    Ok(ownership)
+}
+
+fn valid_blob_id(blob_id: &str) -> bool {
+    (1..=200).contains(&blob_id.len()) && !blob_id.chars().any(char::is_control)
+}
+
+fn can_use_local_blob(conn: &Connection, account_id: &str, blob_id: &str) -> Result<bool, Value> {
+    let ownership = blob_ownership(conn, account_id, blob_id)
+        .map_err(|_| fail("mail_db", "Could not verify local attachment ownership."))?;
+    Ok(!ownership.other_account
+        && (!ownership.same_account_nondraft || ownership.same_account_draft_or_scheduled))
+}
+
+#[cfg(test)]
+mod blob_ownership_tests {
+    use super::*;
+
+    #[test]
+    fn checks_legacy_and_explicit_attachment_owners() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE messages (account_id TEXT, is_draft INTEGER, attachments_json TEXT);
+               INSERT INTO messages VALUES
+                 ('owner', 0, '[{"storageUrl":"local:inbox"}]'),
+                 ('owner', 0, '[{"id":"\u0061rchive"}]'),
+                 ('owner', 1, '[{"id":"inbox"},{"id":"archive"},{"id":"legacy-draft"}]'),
+                 ('other', 0, '[{"id":"other-inbox"}]'),
+                 ('other', 1, '[{"id":"other-draft"}]'),
+                 ('owner', 1, '[{"storageUrl":"local:attached"}]'),
+                 ('owner', 0, '[{"storageUrl":"local:attached"},{"storageUrl":"local:pending"}]');
+               CREATE TABLE scheduled_sends (account_id TEXT, payload_json TEXT);
+               INSERT INTO scheduled_sends VALUES
+                 ('owner', '{"attachments":[{"storageUrl":"local:pending"}]}'),
+                 ('other', '{"attachments":[{"storageUrl":"local:attached"}]}');"#,
+        )
+        .unwrap();
+        for id in ["inbox", "archive", "other-inbox", "other-draft", "attached"] {
+            assert!(!can_use_local_blob(&conn, "owner", id).unwrap(), "{id}");
+        }
+        for id in ["legacy-draft", "pending", "new-upload"] {
+            assert!(can_use_local_blob(&conn, "owner", id).unwrap(), "{id}");
+        }
+    }
+
+    #[test]
+    fn denies_access_when_ownership_rows_cannot_be_read() {
+        let conn = Connection::open_in_memory().unwrap();
+        let check = || can_use_local_blob(&conn, "owner", "attachment");
+        assert_eq!(check().unwrap_err()["value"]["error"]["code"], "mail_db");
+        conn.execute_batch(
+            "CREATE TABLE messages (account_id TEXT, is_draft INTEGER, attachments_json TEXT);
+             CREATE TABLE scheduled_sends (account_id TEXT, payload_json TEXT);
+             INSERT INTO scheduled_sends VALUES (NULL, '{\"attachments\":[{\"storageUrl\":\"local:attachment\"}]}');",
+        )
+        .unwrap();
+        assert_eq!(check().unwrap_err()["value"]["error"]["code"], "mail_db");
+    }
 }
 
 struct ValidatedRecipients {
@@ -221,7 +283,7 @@ fn resolve_attachments(
         let storage_url = obj.get("storageUrl").and_then(Value::as_str).unwrap_or("");
         let mut entry = Value::Object(obj.clone());
         let size = if let Some(blob_id) = storage_url.strip_prefix("local:") {
-            if blob_id.is_empty() || blob_id.len() > 200 || blob_id.chars().any(char::is_control) {
+            if !valid_blob_id(blob_id) {
                 return Err(fail(
                     "invalid",
                     "An attachment has an invalid local storage reference.",
@@ -238,11 +300,7 @@ fn resolve_attachments(
                 .flatten();
             match blob_len {
                 Some(len) if len > 0 => {
-                    let ownership = blob_ownership(conn, account_id, &format!("local:{blob_id}"));
-                    if ownership.other_account
-                        || (ownership.same_account_nondraft
-                            && !ownership.same_account_draft_or_scheduled)
-                    {
+                    if !can_use_local_blob(conn, account_id, blob_id)? {
                         return Err(fail(
                             "invalid",
                             "That attachment cannot be used with this draft or mailbox.",
@@ -267,9 +325,7 @@ fn resolve_attachments(
             }
         } else if hydrate_missing {
             let raw_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
-            if raw_id.is_empty()
-                || blob_ownership(conn, account_id, &format!("local:{raw_id}")).other_account
-            {
+            if !valid_blob_id(raw_id) || !can_use_local_blob(conn, account_id, raw_id)? {
                 return Err(fail(
                     "draft_prepare",
                     "A draft attachment is unavailable locally. Reload the draft to retry.",
@@ -485,14 +541,18 @@ pub fn handle_prepare_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         Ok(p) => p,
         Err(err) => return err,
     };
-    let conn = match open_mail_rw(profile) {
+    let mut conn = match open_mail_rw(profile) {
         Ok(c) => c,
         Err(err) => return err,
     };
     let Some(email_id) = payload.get("emailId").and_then(Value::as_str) else {
         return fail("draft_prepare", "That draft is no longer available.");
     };
-    let Some(row) = get_message(&conn, email_id) else {
+    let tx = match conn.transaction() {
+        Ok(tx) => tx,
+        Err(_) => return fail("mail_db", "Could not start draft preparation."),
+    };
+    let Some(row) = get_message(&tx, email_id) else {
         return fail("draft_prepare", "That draft is no longer available.");
     };
     if let Some(req_acc) = payload
@@ -524,11 +584,14 @@ pub fn handle_prepare_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         );
     }
     let raw_attachments = Value::Array(json_string_array(&row.attachments_json));
-    let attachments =
-        match resolve_attachments(&conn, &row.account_id, Some(&raw_attachments), true) {
-            Ok((list, _)) => list,
-            Err(err) => return err,
-        };
+    let attachments = match resolve_attachments(&tx, &row.account_id, Some(&raw_attachments), true)
+    {
+        Ok((list, _)) => list,
+        Err(err) => return err,
+    };
+    if tx.commit().is_err() {
+        return fail("mail_db", "Could not finish draft preparation.");
+    }
     let mut detail = message_detail(&row);
     detail["attachments"] = Value::Array(attachments);
     ok(json!({ "email": detail }))
@@ -1104,12 +1167,7 @@ fn is_active_outbox_row(row: &ScheduledRow) -> bool {
 }
 
 fn has_scheduled_sends_table(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_list('scheduled_sends') WHERE schema = 'main' AND type = 'table')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+    has_table(conn, "scheduled_sends")
 }
 
 fn empty_list_scheduled_reply(summary_mode: bool) -> Value {
@@ -1883,12 +1941,15 @@ fn valid_local_storage_blob_id(storage_url: &str) -> Option<&str> {
 }
 
 fn has_table(conn: &Connection, name: &str) -> bool {
+    table_exists(conn, name).unwrap_or(false)
+}
+
+fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = 'main' AND type = 'table')",
         [name],
         |row| row.get::<_, bool>(0),
     )
-    .unwrap_or(false)
 }
 
 struct InboxReviewInput {

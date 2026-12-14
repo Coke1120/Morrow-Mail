@@ -1779,6 +1779,7 @@ mod tests {
              VALUES ('acct-1', 'Archive', 'Archive', 'archive'), ('acct-2', 'INBOX', 'Inbox', 'inbox'), ('acct-2', 'Drafts', 'Drafts', 'drafts');
              INSERT INTO blobs (id, filename, mime, data) VALUES
                ('blob-upload', 'upload.txt', 'text/plain', X'75706c6f6164'),
+               ('legacy-upload', 'legacy.txt', 'text/plain', X'6c6567616379'),
                ('blob-inbox-1', 'inbox.pdf', 'application/pdf', X'696e626f78'),
                ('blob-arch-1', 'arch.txt', 'text/plain', X'61726368'),
                ('blob-acct2-inbox', 'secret2.txt', 'text/plain', X'73656332'),
@@ -1844,14 +1845,22 @@ mod tests {
             assert_eq!(bad_sched["value"]["error"]["code"], "invalid", "{bad_blob}");
         }
 
-        // Unreferenced uploaded blob can be saved to draft, re-saved, scheduled, canceled, restored, and edited.
-        let up_att = json!([{
-            "id": "blob-upload",
-            "filename": "upload.txt",
-            "mimeType": "text/plain",
-            "size": 6,
-            "storageUrl": "local:blob-upload"
-        }]);
+        // An uploaded attachment remains usable when reopening and saving its draft.
+        let up_att = json!([
+            {
+                "id": "blob-upload",
+                "filename": "upload.txt",
+                "mimeType": "text/plain",
+                "size": 6,
+                "storageUrl": "local:blob-upload"
+            },
+            {
+                "id": "legacy-upload",
+                "filename": "legacy.txt",
+                "mimeType": "text/plain",
+                "size": 6
+            }
+        ]);
         let ok_draft = dispatch(
             &mut host,
             "mail:upsertDraft",
@@ -1874,6 +1883,27 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+
+        let prepared = dispatch(
+            &mut host,
+            "mail:prepareDraft",
+            &json!({ "emailId": draft_id, "draftRevision": draft_rev }),
+        )
+        .unwrap();
+        assert_eq!(prepared["value"]["success"], true, "{prepared}");
+        let attachments = &prepared["value"]["data"]["email"]["attachments"];
+        assert_eq!(attachments[0]["storageUrl"], "local:blob-upload");
+        let hydrated_id = attachments[1]["id"].as_str().unwrap();
+        assert_ne!(hydrated_id, "legacy-upload");
+        assert_eq!(attachments[1]["storageUrl"], format!("local:{hydrated_id}"));
+        let staged_bytes: Vec<u8> = conn
+            .query_row(
+                "SELECT data FROM blobs WHERE id = ?1",
+                [hydrated_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(staged_bytes, b"legacy");
 
         let resave = dispatch(
             &mut host,
