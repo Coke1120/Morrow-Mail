@@ -17,6 +17,23 @@ test("risk and actionable categories beat promotional keywords, attachments stay
   ]);
   assert.deepEqual(rows.map(x => x.tier), ["review", "cleanup", "ordinary", "review", "ordinary", "review"]);
 });
+test("duplicate message appearing in a later higher-risk section upgrades tier instead of downgrading", () => {
+  const rows = review.snapshotRows([
+    ...sections([make("dup-1"), make("dup-2")], "other", "Other"),
+    ...sections([make("dup-1")], "needs-you", "Needs You"),
+    ...sections([make("dup-2", { hasAttachments: true })], "inbox", "Inbox"),
+    ...sections([make("dup-3", { subject: "Action required" })], "upcoming-today", "Upcoming Today"),
+    ...sections([make("dup-3", { subject: "Weekly newsletter" })], "other", "Other"),
+  ]);
+  assert.deepEqual(rows.map(x => [x.messageId, x.tier]), [["dup-1", "review"], ["dup-2", "ordinary"], ["dup-3", "review"]]);
+  const preview = review.previewExact(rows, {
+    accountId: "one",
+    sender: "Sender <sender@example.test>",
+    subject: "Weekly newsletter",
+  });
+  assert.deepEqual(preview.candidates, []);
+  assert.deepEqual(preview.held.map(x => x.messageId), ["dup-1", "dup-2"]);
+});
 test("attention outranks ordinary and cleanup inside the mailbox thread only", () => {
   const rows = review.snapshotRows(sections([
     make("a", { threadId: "b" }), make("b"), make("c", { threadId: "b", subject: "Action required" }),
