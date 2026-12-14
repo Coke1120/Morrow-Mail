@@ -134,6 +134,19 @@ pub fn native_dialog_spec(
     }
 
     let p = payload.as_object().map_or(&Value::Null, |_| payload);
+    if channel == "timeline:export" {
+        let ext = match p.get("format").and_then(Value::as_str) {
+            Some("json") => "json",
+            Some("pdf") => "pdf",
+            Some("html") => "html",
+            _ => "md",
+        };
+        return Some(NativeDialogKind::SaveFile {
+            default_name: format!("timeline.{ext}"),
+            target_key: SaveTargetKey::TargetPath,
+            allow_cancelled_flag: false,
+        });
+    }
     if payload_has_cancelled_flag(p) {
         return None;
     }
@@ -209,21 +222,21 @@ pub fn native_dialog_spec(
                 allow_cancelled_flag: true,
             })
         }
-        "timeline:export" if !has_non_null_field(p, &["targetPath", "path"]) => {
-            let ext = match p.get("format").and_then(Value::as_str) {
-                Some("json") => "json",
-                Some("pdf") => "pdf",
-                Some("html") => "html",
-                _ => "md",
-            };
-            Some(NativeDialogKind::SaveFile {
-                default_name: format!("timeline.{ext}"),
-                target_key: SaveTargetKey::TargetPath,
-                allow_cancelled_flag: false,
-            })
-        }
         _ => None,
     }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn sanitize_unhandled_timeline_export_request(channel: &str, request: &Value) -> Value {
+    if channel != "timeline:export" {
+        return request.clone();
+    }
+    let mut next_req = request.clone();
+    if let Some(payload) = next_req.get_mut("payload").and_then(Value::as_object_mut) {
+        payload.remove("targetPath");
+        payload.remove("path");
+    }
+    next_req
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -317,7 +330,11 @@ pub fn apply_dialog_outcome(
             },
             NativeDialogOutcome::Cancelled,
         ) => {
-            // timeline:export strict key allowlist rejects `"cancelled"`; leave targetPath absent.
+            // timeline:export strict key allowlist rejects `"cancelled"`; strip any renderer path keys.
+            next_payload.remove("targetPath");
+            next_payload.remove("path");
+            next_payload.remove("cancelled");
+            next_payload.remove("canceled");
         }
         (_, NativeDialogOutcome::Cancelled) => {
             next_payload.insert("cancelled".to_owned(), json!(true));
@@ -362,13 +379,27 @@ pub fn apply_dialog_outcome(
                 .ok_or_else(|| "Refusing to use a symbolic link directory.".to_owned())?;
             next_payload.insert("directory".to_owned(), Value::String(clean));
         }
-        (NativeDialogKind::SaveFile { target_key, .. }, NativeDialogOutcome::SinglePath(path)) => {
+        (
+            NativeDialogKind::SaveFile {
+                target_key,
+                allow_cancelled_flag,
+                ..
+            },
+            NativeDialogOutcome::SinglePath(path),
+        ) => {
             if !is_safe_save_target_path(&path) {
                 return Err("Refusing to write to a symbolic or hard link.".to_owned());
             }
             let clean = normalize_clean_path(&path)
                 .and_then(|p| p.to_str().map(str::to_owned))
                 .ok_or_else(|| "Refusing to write to a symbolic or hard link.".to_owned())?;
+            if *target_key == SaveTargetKey::TargetPath {
+                next_payload.remove("path");
+            }
+            if !allow_cancelled_flag {
+                next_payload.remove("cancelled");
+                next_payload.remove("canceled");
+            }
             next_payload.insert(target_key.as_str().to_owned(), Value::String(clean));
         }
         _ => return Err("Unexpected native dialog outcome.".to_owned()),
@@ -1232,6 +1263,32 @@ mod tests {
         .unwrap();
         assert!(tl_cancelled["payload"].get("cancelled").is_none());
         assert!(tl_cancelled["payload"].get("targetPath").is_none());
+
+        // Pre-filled targetPath/path/cancelled from renderer MUST NOT bypass Save dialog on timeline:export.
+        let tl_bypass_attempt = json!({
+            "id": "t1",
+            "revision": 1,
+            "format": "markdown",
+            "confirmed": true,
+            "targetPath": "C:\\temp\\evil.md",
+            "path": "C:\\temp\\evil2.md",
+            "cancelled": true,
+        });
+        let forced_tl_spec = native_dialog_spec(
+            Window::Reader,
+            "invoke",
+            "timeline:export",
+            &tl_bypass_attempt,
+        )
+        .expect("timeline:export with pre-filled path must still open native Save dialog");
+        let tl_bypass_cancelled = apply_dialog_outcome(
+            &forced_tl_spec,
+            &json!({ "operation": "invoke", "channel": "timeline:export", "payload": tl_bypass_attempt }),
+            NativeDialogOutcome::Cancelled,
+        )
+        .unwrap();
+        assert!(tl_bypass_cancelled["payload"].get("targetPath").is_none());
+        assert!(tl_bypass_cancelled["payload"].get("path").is_none());
     }
 
     #[test]

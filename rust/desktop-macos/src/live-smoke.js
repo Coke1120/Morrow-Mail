@@ -509,6 +509,19 @@ const cancelledMbox = await morrow.invoke("mail:mboxPick");
 assert(cancelledMbox?.success === true && cancelledMbox.data?.cancelled === true,
   `Simulated cancelled mail:mboxPick failed: ${JSON.stringify(cancelledMbox)}`);
 
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", path: "relative/unsafe-timeline.md" });
+const timelineBypassRejected = await morrow.invoke("timeline:export", {
+  id: "00000000-0000-4000-8000-000000000001",
+  revision: 1,
+  format: "markdown",
+  confirmed: true,
+  targetPath: "/tmp/should-be-ignored-by-shell.md",
+});
+assert(
+  timelineBypassRejected?.success === false && timelineBypassRejected.error?.code === "invalid",
+  `macOS timeline:export with pre-filled targetPath bypassed Save panel queue: ${JSON.stringify(timelineBypassRejected)}`,
+);
+
 // Verify secondary window.close() closes both Translate and Reader via host:closeSecondaryWindow.
 const trWin = await morrow.openTranslateWindow({
   reqId: "live-tr-win",

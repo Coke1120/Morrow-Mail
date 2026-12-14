@@ -5,7 +5,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat};
-use morrow_ipc_dispatcher::spoke::{AsyncEventSink, SpokeHost};
+use morrow_ipc_dispatcher::{
+    spoke::{AsyncEventSink, SpokeHost},
+    Window,
+};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -1516,6 +1519,67 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
     Ok(json!({ "jobId": job_id }))
 }
 
+fn emit_timeline_progress_event(
+    async_sink: Option<&AsyncEventSink>,
+    events_buf: &Mutex<Vec<Value>>,
+    val: Value,
+) {
+    if let Some(sink) = async_sink {
+        sink("timeline:progress", val);
+    } else {
+        let mut q = events_buf.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(val);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+struct ActiveJobGuard {
+    profile_dir: PathBuf,
+    st: Arc<Mutex<ProfileTimelineState>>,
+    manifest_token: String,
+    job_id: String,
+    async_sink: Option<AsyncEventSink>,
+    events_buf: Arc<Mutex<Vec<Value>>>,
+    calls: usize,
+    finished: bool,
+}
+
+impl ActiveJobGuard {
+    fn finish(&mut self, state_str: &str, calls: usize) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.calls = calls;
+        if let Ok(conn) = open_timeline_db(&self.profile_dir) {
+            finish_job(&conn, &self.job_id, state_str, calls);
+        }
+        let mut lock = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        lock.jobs.remove(&self.job_id);
+        if let Some(m) = lock.manifests.get_mut(&self.manifest_token) {
+            m.expires_at = Instant::now() + MANIFEST_TTL;
+        }
+    }
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish("failed", self.calls);
+            emit_timeline_progress_event(
+                self.async_sink.as_ref(),
+                &self.events_buf,
+                json!({
+                    "jobId": self.job_id,
+                    "phase": "failed",
+                    "code": "timeline-failed",
+                    "calls": self.calls,
+                }),
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_generation_worker(
     profile_dir: PathBuf,
@@ -1532,6 +1596,17 @@ fn run_generation_worker(
     async_sink: Option<AsyncEventSink>,
     start_gate: Arc<(Mutex<bool>, Condvar)>,
 ) {
+    let mut job_guard = ActiveJobGuard {
+        profile_dir: profile_dir.clone(),
+        st: Arc::clone(&st),
+        manifest_token: manifest_token.clone(),
+        job_id: job_id.clone(),
+        async_sink: async_sink.clone(),
+        events_buf: Arc::clone(&events_buf),
+        calls: 0,
+        finished: false,
+    };
+
     {
         let (lock, cvar) = &*start_gate;
         let mut started = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1550,14 +1625,7 @@ fn run_generation_worker(
         }
     }
 
-    let push_event = |val: Value| {
-        if let Some(ref sink) = async_sink {
-            sink("timeline:progress", val);
-        } else {
-            let mut q = events_buf.lock().unwrap_or_else(|e| e.into_inner());
-            q.push(val);
-        }
-    };
+    let push_event = |val: Value| emit_timeline_progress_event(async_sink.as_ref(), &events_buf, val);
 
     let mut calls = 0usize;
     let outcome: Result<String, TimelineError> = (|| {
@@ -1830,17 +1898,7 @@ fn run_generation_worker(
         Err(_) => "failed",
     };
 
-    if let Ok(conn) = open_timeline_db(&profile_dir) {
-        finish_job(&conn, &job_id, state_str, calls);
-    }
-
-    {
-        let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
-        lock.jobs.remove(&job_id);
-        if let Some(m) = lock.manifests.get_mut(&manifest_token) {
-            m.expires_at = Instant::now() + MANIFEST_TTL;
-        }
-    }
+    job_guard.finish(state_str, calls);
 
     match outcome {
         Ok(timeline_id) => {
@@ -1950,7 +2008,7 @@ async fn call_model_with_retry<T>(
         if usage.calls >= CALLS_LIMIT {
             return Err(TimelineError::budget(
                 "call-count",
-                usage.calls + 1,
+                usage.calls.saturating_add(1),
                 CALLS_LIMIT,
             ));
         }
@@ -1966,22 +2024,23 @@ async fn call_model_with_retry<T>(
             };
             return Err(TimelineError::budget(kind, input_bytes, REQUEST_BYTES));
         }
-        if usage.input_bytes + input_bytes > INPUT_BYTES {
+        let next_input_bytes = usage.input_bytes.saturating_add(input_bytes);
+        if next_input_bytes > INPUT_BYTES {
             return Err(TimelineError::budget(
                 "input-bytes",
-                usage.input_bytes + input_bytes,
+                next_input_bytes,
                 INPUT_BYTES,
             ));
         }
         if output_limit < 512 {
             return Err(TimelineError::budget(
                 "output-tokens",
-                usage.output_tokens + 512,
+                usage.output_tokens.saturating_add(512),
                 OUTPUT_TOKENS,
             ));
         }
-        usage.calls += 1;
-        usage.input_bytes += input_bytes;
+        usage.calls = usage.calls.saturating_add(1);
+        usage.input_bytes = next_input_bytes;
 
         let is_chatgpt = ai_cfg.auth_mode == "chatgpt";
         let req_body = if is_chatgpt {
@@ -2065,8 +2124,12 @@ async fn call_model_with_retry<T>(
         } else {
             let payload: Value = serde_json::from_slice(&body_bytes)
                 .map_err(|_| TimelineError::new("timeline-validation", "Invalid provider JSON."))?;
-            let prompt_toks = payload["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize;
-            let comp_toks = payload["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
+            let prompt_toks = payload["usage"]["prompt_tokens"]
+                .as_u64()
+                .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
+            let comp_toks = payload["usage"]["completion_tokens"]
+                .as_u64()
+                .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
             let choice = &payload["choices"][0];
             let finish_reason = match choice["finish_reason"].as_str() {
                 Some("stop") => "stop",
@@ -2092,13 +2155,13 @@ async fn call_model_with_retry<T>(
                 output_limit,
             ));
         }
-        usage.output_tokens += if comp_toks > 0 {
+        usage.output_tokens = usage.output_tokens.saturating_add(if comp_toks > 0 {
             comp_toks
         } else {
             output_limit
-        };
-        usage.reported_input_tokens += prompt_toks;
-        usage.reported_output_tokens += comp_toks;
+        });
+        usage.reported_input_tokens = usage.reported_input_tokens.saturating_add(prompt_toks);
+        usage.reported_output_tokens = usage.reported_output_tokens.saturating_add(comp_toks);
         if usage.output_tokens > OUTPUT_TOKENS {
             return Err(TimelineError::budget(
                 "output-tokens",
@@ -2217,8 +2280,12 @@ fn parse_chatgpt_responses_body(
                     && !resp_obj.get("error").is_some_and(|v| !v.is_null())
                 {
                     seen_completed = true;
-                    prompt_toks = resp_obj["usage"]["input_tokens"].as_u64().unwrap_or(0) as usize;
-                    comp_toks = resp_obj["usage"]["output_tokens"].as_u64().unwrap_or(0) as usize;
+                    prompt_toks = resp_obj["usage"]["input_tokens"]
+                        .as_u64()
+                        .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
+                    comp_toks = resp_obj["usage"]["output_tokens"]
+                        .as_u64()
+                        .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
                     completed_text = extract_responses_output_text(resp_obj);
                 } else {
                     failed = true;
@@ -2324,6 +2391,15 @@ pub fn handle_export(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
         ],
         &["id", "revision", "format", "confirmed"],
     )?;
+    if host.window() == Window::Reader
+        && (obj.contains_key("targetPath") || obj.contains_key("path"))
+        && !host.timeline_export_shell_authorized()
+    {
+        return Err(TimelineError::new(
+            "invalid",
+            "Timeline export path requires a shell save dialog.",
+        ));
+    }
     let id = validate_token_str(obj.get("id"))?;
     let rev = obj["revision"]
         .as_i64()
@@ -2416,7 +2492,6 @@ pub fn handle_export(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use morrow_ipc_dispatcher::Window;
     use rusqlite::params;
     use std::sync::atomic::AtomicU64;
 
@@ -3160,5 +3235,252 @@ mod tests {
             "timeline-ai-core buffered {} bytes instead of aborting above 160 KiB cap",
             streamed_bytes.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn huge_prompt_tokens_fail_budget_without_overflow_or_busy_wedge() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_seq = Arc::new(AtomicUsize::new(0));
+        let req_seq_bg = Arc::clone(&req_seq);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut req_buf = [0u8; 32 * 1024];
+                        let _ = stream.read(&mut req_buf);
+                        let idx = req_seq_bg.fetch_add(1, Ordering::SeqCst);
+                        // Call 0 returns ungrounded/invalid JSON with prompt_tokens=100 so retry runs;
+                        // Call 1 returns prompt_tokens=u64::MAX (overflow hazard when added to 100!).
+                        let body = if idx == 0 {
+                            json!({
+                                "choices": [{ "finish_reason": "stop", "message": { "content": "not json" } }],
+                                "usage": { "prompt_tokens": 100u64, "completion_tokens": 50u64 }
+                            })
+                        } else {
+                            json!({
+                                "choices": [{ "finish_reason": "stop", "message": { "content": "{\"events\":[]}" } }],
+                                "usage": { "prompt_tokens": u64::MAX, "completion_tokens": 10u64 }
+                            })
+                        }
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let profile = TestProfile::new();
+        std::fs::write(
+            profile.0.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "api_key",
+                "baseUrl": format!("http://{addr}/v1"),
+                "model": "synthetic-model",
+                "apiKey": "sk-synthetic"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let db_path = profile.0.join("mail.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, created_at INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid', 1000);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 body_complete INTEGER NOT NULL DEFAULT 1, date_source TEXT,
+                 body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT, gmail_id TEXT
+             );
+             INSERT INTO messages (
+                 id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+                 from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete,
+                 date_source, from_display_name, from_address
+             ) VALUES (
+                 'm-tok-1', 'acct-1', 'INBOX', 1, 1, 'th-tok-1', 'Token overflow test',
+                 'Snippet.', 'Alice <alice@example.invalid>', '[\"owner@example.invalid\"]',
+                 '[]', '2026-06-01T10:00:00Z', 1780308000000,
+                 'Body for token overflow test.', 1, 'header', 'Alice', 'alice@example.invalid'
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+        let prep = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-tok-1" }], "expandThreads": false },
+                "options": { "title": "Token Overflow", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let gen = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep["manifestToken"],
+                "optionsDigest": prep["optionsDigest"],
+                "acceptPartial": true,
+                "reviewed": true,
+            }),
+        )
+        .unwrap();
+        let job_id = gen["jobId"].as_str().unwrap().to_string();
+        let mut final_job = Value::Null;
+        for _ in 0..200 {
+            let _ = handle_list(&mut host, &json!({})).unwrap();
+            if let Some((_, ev)) = host.events.iter().rev().find(|(ch, ev)| {
+                ch == "timeline:progress"
+                    && ev.get("jobId").and_then(Value::as_str) == Some(job_id.as_str())
+                    && matches!(
+                        ev.get("phase").and_then(Value::as_str),
+                        Some("completed" | "failed" | "cancelled")
+                    )
+            }) {
+                final_job = ev.clone();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+        assert_eq!(final_job["phase"], "failed", "job={final_job}");
+        assert_eq!(final_job["code"], "timeline-budget", "job={final_job}");
+        assert_eq!(final_job["budget"]["kind"], "input-tokens", "job={final_job}");
+
+        // Must NOT wedge timeline-busy after budget failure.
+        let prep2 = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-tok-1" }], "expandThreads": false },
+                "options": { "title": "Token Overflow 2", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let gen2 = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep2["manifestToken"],
+                "optionsDigest": prep2["optionsDigest"],
+                "acceptPartial": true,
+                "reviewed": true,
+            }),
+        );
+        assert!(gen2.is_ok(), "subsequent generate must not wedge on timeline-busy: {gen2:?}");
+        let job2 = gen2.unwrap()["jobId"].as_str().unwrap().to_string();
+        for _ in 0..100 {
+            let _ = handle_list(&mut host, &json!({})).unwrap();
+            if host.events.iter().any(|(ch, ev)| {
+                ch == "timeline:progress"
+                    && ev.get("jobId").and_then(Value::as_str) == Some(job2.as_str())
+                    && matches!(
+                        ev.get("phase").and_then(Value::as_str),
+                        Some("completed" | "failed" | "cancelled")
+                    )
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn active_job_guard_clears_jobs_and_emits_failed_on_worker_panic() {
+        let profile = TestProfile::new();
+        drop(Connection::open(profile.0.join("mail.sqlite")).unwrap());
+        let conn = open_timeline_db(&profile.0).unwrap();
+        let st = state_for_profile(Some(&profile.0)).unwrap();
+        let job_id = "job-panic-raii-1".to_owned();
+        let manifest_token = "tok-panic-raii-1".to_owned();
+        start_job(&conn, &job_id, 1, "2026-12-14T00:00:00Z").unwrap();
+        {
+            let mut lock = st.lock().unwrap();
+            lock.jobs.insert(
+                job_id.clone(),
+                ActiveJob {
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    notify: Arc::new(tokio::sync::Notify::new()),
+                },
+            );
+        }
+        let events_buf = {
+            let lock = st.lock().unwrap();
+            Arc::clone(&lock.pending_events)
+        };
+        let st_bg = Arc::clone(&st);
+        let profile_bg = profile.0.clone();
+        let job_bg = job_id.clone();
+        let tok_bg = manifest_token.clone();
+        let events_bg = Arc::clone(&events_buf);
+
+        let handle = std::thread::spawn(move || {
+            let _guard = ActiveJobGuard {
+                profile_dir: profile_bg,
+                st: st_bg,
+                manifest_token: tok_bg,
+                job_id: job_bg,
+                async_sink: None,
+                events_buf: events_bg,
+                calls: 2,
+                finished: false,
+            };
+            panic!("simulated worker panic before finish");
+        });
+        assert!(handle.join().is_err());
+
+        {
+            let lock = st.lock().unwrap();
+            assert!(
+                !lock.jobs.contains_key(&job_id),
+                "ActiveJobGuard drop must remove panicked job from lock.jobs"
+            );
+        }
+        let state_row: String = conn
+            .query_row(
+                "SELECT state FROM main.timeline_jobs WHERE id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_row, "failed");
+        let events = events_buf.lock().unwrap();
+        assert!(events.iter().any(|ev| {
+            ev.get("jobId").and_then(Value::as_str) == Some("job-panic-raii-1")
+                && ev.get("phase").and_then(Value::as_str) == Some("failed")
+                && ev.get("code").and_then(Value::as_str) == Some("timeline-failed")
+                && ev.get("calls").and_then(Value::as_u64) == Some(2)
+        }));
     }
 }

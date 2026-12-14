@@ -19,6 +19,11 @@ pub trait SpokeHost {
     fn profile_dir(&self) -> Option<&Path>;
     fn window(&self) -> Window;
     fn reader_seed(&self) -> Option<&Value>;
+    /// Whether the native desktop shell explicitly authorized a save destination
+    /// (for example via an OS Save dialog) for the current `timeline:export` dispatch.
+    fn timeline_export_shell_authorized(&self) -> bool {
+        false
+    }
     fn emit_event(&mut self, channel: &str, payload: Value);
     fn async_event_sink(&self) -> Option<AsyncEventSink> {
         None
