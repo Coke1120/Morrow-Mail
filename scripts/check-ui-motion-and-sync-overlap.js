@@ -79,6 +79,11 @@ function checkStylesheetContracts() {
   assert.match(css, /\.message-row\.is-opening \.gutter/);
   assert.match(css, /\.row-opening-spin\s*\{/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*button\.is-syncing svg[\s\S]*animation:\s*none !important/);
+  assert.equal(css.includes(":not([data-motion])"), false, "CSS must gate motion fallbacks via :root:not([data-motion-js]), not transient :not([data-motion])");
+  assert.equal(css.includes("#side-mail #compose-open:active { transform: scale(0.98); }"), false, "Duplicate #compose-open:active transform must be removed");
+  assert.match(css, /:root:not\(\[data-motion-js\]\)\s+\.mail-view-menu:not\(\[hidden\]\)/);
+  assert.match(css, /:root:not\(\[data-motion-js\]\)\s+button\.is-btn-activated:not\(:disabled\)/);
+  assert.match(css, /:root:not\(\[data-motion-js\]\)\s+#undo-details-popover:not\(\[hidden\]\)/);
 }
 
 async function run() {
@@ -149,11 +154,22 @@ async function run() {
     syncControl.matches = origMatches;
 
     // 2. Click pulse & reduced-motion behavior.
+    assert.equal(doc.documentElement.dataset.motionJs, "1");
     const pulseBtn = doc.getElementById("compose-open");
     assert.equal(f.window.morrowMotion.reduced(), false);
     pulseBtn.click();
     await new Promise((r) => setTimeout(r, 35));
     assert.equal(pulseBtn.classList.contains("is-btn-activated"), true);
+
+    // pointerdown -> pointerup without click must trigger releasePressButton and clear data-motion.
+    viewOpen.dispatchEvent(new f.window.Event("pointerdown", { bubbles: true }));
+    const downToken = viewOpen.dataset.motion;
+    assert.ok(downToken);
+    viewOpen.dispatchEvent(new f.window.Event("pointerup", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.notEqual(viewOpen.dataset.motion, downToken);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(viewOpen.dataset.motion, undefined);
 
     const rowBtn = doc.createElement("button");
     rowBtn.type = "button";

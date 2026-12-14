@@ -4,6 +4,7 @@ const media = window.matchMedia("(prefers-reduced-motion: reduce)");
 const boundChrome = new WeakSet();
 const pulseTimers = new WeakMap();
 const activePressed = new WeakMap();
+const pendingReleases = new WeakMap();
 const SKIP_BUTTON_PULSE = "button.message, button.folder, button.favorite-folder, button.account, button.thread-item, button.sender-history-row, button.calendar-search-result, button.calendar-event, button.agenda-item, button.mini-day, button.provider-row, button.move-node, .mail-list-columns button";
 const SUBTLE_MENU_PULSE = ".mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button, .compose-translate-context";
 let sequence = 0;
@@ -42,7 +43,7 @@ function run(el, keyframes, options) {
   reset(el);
   if (!el || reduced()) return Promise.resolve();
   const value = token(el);
-  try { return finish(el, value, animate(el, keyframes, options)); }
+  try { return finish(el, value, animate(el, keyframes, options), finishTimeoutMs(options)); }
   catch { reset(el); return Promise.resolve(); }
 }
 
@@ -66,8 +67,15 @@ function whenDone(animation, ms) {
   });
 }
 
-function finish(el, value, animation) {
-  return whenDone(animation, 220).finally(() => {
+function finishTimeoutMs(options) {
+  const base = options && (options.duration || options.visualDuration);
+  const delay = options && options.delay;
+  const total = ((Number.isFinite(base) ? base : 0.25) + (Number.isFinite(delay) ? delay : 0)) * 1000;
+  return Math.max(600, Math.ceil(total) + 300);
+}
+
+function finish(el, value, animation, timeoutMs = 600) {
+  return whenDone(animation, timeoutMs).finally(() => {
     if (el.dataset.motion !== value) return;
     clearStyles(el);
     delete el.dataset.motion;
@@ -107,7 +115,7 @@ function dialogIn(dialog) {
   finish(
     dialog,
     value,
-    animate(dialog, { opacity: [0, 1], y: [8, 0], scale: [0.97, 1] }, { type: spring, visualDuration: 0.2, bounce: 0.08 }),
+    animate(dialog, { opacity: [0, 1], y: [8, 0], scale: [0.97, 1] }, { type: spring, visualDuration: 0.2, bounce: 0.08, opacity: { duration: 0.16 } }),
   );
 }
 
@@ -176,8 +184,29 @@ function isSubtleMenuButton(el) {
   return !!(typeof el?.matches === "function" && el.matches(SUBTLE_MENU_PULSE));
 }
 
+function cancelPendingRelease(el) {
+  const cancel = el && pendingReleases.get(el);
+  if (cancel) {
+    cancel();
+    pendingReleases.delete(el);
+  }
+}
+
+function currentPressScale(el, fallback) {
+  if (typeof getComputedStyle === "function") {
+    const tf = getComputedStyle(el).transform;
+    const match = tf && tf.match(/^matrix\(([^,]+),\s*0,\s*0,\s*([^,]+),/);
+    if (match) {
+      const sx = Number(match[1]);
+      if (Number.isFinite(sx) && sx >= 0.8 && sx < 0.999) return sx;
+    }
+  }
+  return fallback;
+}
+
 function pressDownButton(el) {
   if (!isInteractiveButton(el) || reduced()) return;
+  cancelPendingRelease(el);
   const downScale = isSubtleMenuButton(el) ? 0.975 : 0.945;
   reset(el);
   token(el);
@@ -190,24 +219,26 @@ function pressDownButton(el) {
 
 function releasePressButton(el) {
   if (!el || el.nodeType !== 1) return;
+  cancelPendingRelease(el);
   if (reduced() || !el.isConnected) {
     reset(el);
     return;
   }
-  run(el, { scale: 1 }, { type: spring, visualDuration: 0.16, bounce: 0.18 });
+  const fromScale = currentPressScale(el, isSubtleMenuButton(el) ? 0.975 : 0.945);
+  run(el, { scale: [fromScale, 1] }, { type: spring, visualDuration: 0.16, bounce: 0.18 });
 }
 
 function pulseButton(el) {
   if (!isInteractiveButton(el) || reduced()) return;
+  cancelPendingRelease(el);
   const previousTimer = pulseTimers.get(el);
   if (previousTimer) clearTimeout(previousTimer);
   el.classList.remove("is-btn-activated");
   const subtle = isSubtleMenuButton(el);
   const fromScale = subtle ? 0.975 : 0.945;
-  const peakScale = subtle ? 1.005 : 1.022;
   run(
     el,
-    { scale: [fromScale, peakScale, 1] },
+    { scale: [fromScale, 1] },
     { type: spring, visualDuration: subtle ? 0.16 : 0.22, bounce: subtle ? 0.12 : 0.26 },
   );
   const start = () => {
@@ -227,17 +258,42 @@ function bindChrome(root) {
   const host = root || document;
   if (!host || boundChrome.has(host) || typeof host.addEventListener !== "function") return;
   boundChrome.add(host);
-  const clearPressed = (target) => {
+  const releaseActive = (except) => {
     const current = activePressed.get(host);
-    if (!current || (target && target === current)) return;
+    if (!current || (except && current === except)) return;
     activePressed.delete(host);
     releasePressButton(current);
+  };
+  const scheduleSafeRelease = (el) => {
+    cancelPendingRelease(el);
+    let settled = false;
+    let rafId = 0;
+    let timerId = 0;
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+      if (timerId) clearTimeout(timerId);
+    };
+    const releaseIfUnclicked = () => {
+      if (settled) return;
+      cleanup();
+      if (pendingReleases.get(el) === cleanup) pendingReleases.delete(el);
+      if (activePressed.get(host) === el) {
+        activePressed.delete(host);
+        releasePressButton(el);
+      }
+    };
+    pendingReleases.set(el, cleanup);
+    if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(releaseIfUnclicked);
+    timerId = setTimeout(releaseIfUnclicked, 48);
   };
   host.addEventListener("pointerdown", (event) => {
     if (event.button && event.button !== 0 && event.pointerType !== "touch") return;
     const target = event.target && typeof event.target.closest === "function"
       ? event.target.closest("button")
       : null;
+    releaseActive(target);
     if (!target || !isInteractiveButton(target)) return;
     activePressed.set(host, target);
     pressDownButton(target);
@@ -249,25 +305,30 @@ function bindChrome(root) {
     const target = event.target && typeof event.target.closest === "function"
       ? event.target.closest("button")
       : null;
-    if (target !== current) {
+    if (target !== current || !isInteractiveButton(current)) {
       activePressed.delete(host);
       releasePressButton(current);
+      return;
     }
+    scheduleSafeRelease(current);
   }, true);
-  cancelTarget.addEventListener("pointercancel", () => clearPressed(), true);
-  cancelTarget.addEventListener("blur", () => clearPressed());
+  cancelTarget.addEventListener("pointercancel", () => releaseActive(), true);
+  cancelTarget.addEventListener("blur", () => releaseActive());
   host.addEventListener("click", (event) => {
     const target = event.target && typeof event.target.closest === "function"
       ? event.target.closest("button")
       : null;
-    if (target) {
-      if (activePressed.get(host) === target) activePressed.delete(host);
-      pulseButton(target);
-    }
+    if (!target) return;
+    cancelPendingRelease(target);
+    const wasPressed = activePressed.get(host) === target;
+    if (wasPressed) activePressed.delete(host);
+    if (isInteractiveButton(target)) pulseButton(target);
+    else if (wasPressed) releasePressButton(target);
   }, true);
 }
 
 if (typeof document !== "undefined") {
+  if (document.documentElement) document.documentElement.dataset.motionJs = "1";
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => bindChrome(document), { once: true });
   } else {

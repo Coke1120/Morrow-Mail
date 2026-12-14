@@ -775,10 +775,14 @@ button.icon-label svg { display: block; flex: none; }
   background: var(--paper);
   box-shadow: var(--shadow-card);
 }
-.sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]) .body-sync-scroll:not([data-motion]),
-.sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]) .body-sync-scroll:not([data-motion]),
-.sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within .body-sync-scroll:not([data-motion]) {
+.sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]) .body-sync-scroll,
+.sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]) .body-sync-scroll,
+.sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within .body-sync-scroll {
   transform-origin: top right;
+}
+:root:not([data-motion-js]) .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]) .body-sync-scroll,
+:root:not([data-motion-js]) .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]) .body-sync-scroll,
+:root:not([data-motion-js]) .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within .body-sync-scroll {
   animation: morrow-dropdown-in 160ms var(--ease-out);
 }
 .body-sync-scroll:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: -2px; }
@@ -6632,7 +6636,6 @@ textarea { min-height: 140px; resize: vertical; }
 }
 #side-mail #compose-open svg { display: block; flex: none; }
 #side-mail #compose-open:hover { background: color-mix(in srgb, var(--accent) 8%, #fff); }
-#side-mail #compose-open:active { transform: scale(0.98); }
 #side-mail #compose-open:focus-visible { outline: 2px solid #b9d5ad; outline-offset: 2px; }
 .sidebar-mail-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 8px; }
 .sidebar-mail-actions > button.ghost {
@@ -7131,7 +7134,7 @@ html[data-window="translate"] #reader .translate-column h2 {
   transform-origin: top right;
 }
 .mail-view-menu.mail-view-menu--align-left { left: 0; right: auto; transform-origin: top left; }
-.mail-view-menu:not([hidden]):not([data-motion]) { animation: morrow-dropdown-in 160ms var(--ease-out); }
+:root:not([data-motion-js]) .mail-view-menu:not([hidden]) { animation: morrow-dropdown-in 160ms var(--ease-out); }
 .mail-view-menu[hidden] { display: none; }
 .mail-view-menu button {
   display: block; width: 100%; min-height: 36px; padding: 6px 10px 6px 30px;
@@ -7596,8 +7599,8 @@ button.primary:active:not(:disabled),
   transition-duration: 70ms;
 }
 
-button.primary:active:not(:disabled):not([data-motion]),
-#side-mail #compose-open:active:not(:disabled):not([data-motion]) {
+:root:not([data-motion-js]) button.primary:active:not(:disabled),
+:root:not([data-motion-js]) #side-mail #compose-open:active:not(:disabled) {
   scale: 0.96;
 }
 
@@ -7666,7 +7669,7 @@ header button.ghost:hover:not(:disabled),
   transition-duration: 70ms;
 }
 
-:is(button.ghost, button.chip, .rail-btn, .compact-trigger, .folder-collapse-all, .local-folder-action, .select-visible, .selection-action, .agent-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-ai-modes button, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .reader-actions .icon-btn, #reader .reader-history-btn, .attachment-zip, .attachment-toggle, #status-chip, #compose button.field-toggle, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle):active:not(:disabled):not([data-motion]) {
+:root:not([data-motion-js]) :is(button.ghost, button.chip, .rail-btn, .compact-trigger, .folder-collapse-all, .local-folder-action, .select-visible, .selection-action, .agent-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-ai-modes button, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .reader-actions .icon-btn, #reader .reader-history-btn, .attachment-zip, .attachment-toggle, #status-chip, #compose button.field-toggle, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle):active:not(:disabled) {
   scale: 0.95;
 }
 
@@ -7674,21 +7677,21 @@ header button.ghost:hover:not(:disabled),
   scale: 1.08;
 }
 
-:is(.row-action, .folder-filter-clear, button.folder-twist, button.favorite-unpin, .recipient-chip-remove):active:not(:disabled):not([data-motion]) {
+:root:not([data-motion-js]) :is(.row-action, .folder-filter-clear, button.folder-twist, button.favorite-unpin, .recipient-chip-remove):active:not(:disabled) {
   scale: 0.9;
   transition-duration: 70ms;
 }
 
-:is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button, .compose-translate-context):active:not(:disabled):not([data-motion]) {
+:root:not([data-motion-js]) :is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button, .compose-translate-context):active:not(:disabled) {
   scale: 0.98;
   transition-duration: 70ms;
 }
 
-button.is-btn-activated:not(:disabled):not([data-motion]) {
+:root:not([data-motion-js]) button.is-btn-activated:not(:disabled) {
   animation: morrow-btn-tap 220ms var(--ease-out);
 }
 
-:is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button).is-btn-activated:not(:disabled):not([data-motion]) {
+:root:not([data-motion-js]) :is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button).is-btn-activated:not(:disabled) {
   animation: morrow-menu-tap 180ms var(--ease-out);
 }
 
@@ -7802,19 +7805,22 @@ button:is(.is-syncing, .is-fetching) svg {
   transform: translateY(-50%) scale(1);
 }
 
-.mail-column-menu:not([hidden]):not([data-motion]),
-.organize-menu:not([hidden]):not([data-motion]),
-.recipient-suggest:not([hidden]):not([data-motion]),
-.compose-color-palette:not([hidden]):not([data-motion]),
-.compose-ai-popover:not([hidden]):not([data-motion]),
-.compact-menu:popover-open:not([data-motion]),
-.message-summary:not([hidden]):not([data-motion]),
-.agent-card-detail:not([hidden]):not([data-motion]) {
+:root:not([data-motion-js]) .mail-column-menu:not([hidden]),
+:root:not([data-motion-js]) .organize-menu:not([hidden]),
+:root:not([data-motion-js]) .compose-color-palette:not([hidden]),
+:root:not([data-motion-js]) .compose-ai-popover:not([hidden]),
+:root:not([data-motion-js]) .compact-menu:popover-open,
+.recipient-suggest:not([hidden]),
+.message-summary:not([hidden]),
+.agent-card-detail:not([hidden]) {
   animation: morrow-dropdown-in 150ms var(--ease-out);
 }
 
-#undo-details-popover:not([hidden]):not([data-motion]) {
+#undo-details-popover:not([hidden]) {
   transform-origin: bottom right;
+}
+
+:root:not([data-motion-js]) #undo-details-popover:not([hidden]) {
   animation: morrow-popover-up 160ms var(--ease-out);
 }
 
