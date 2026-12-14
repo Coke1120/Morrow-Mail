@@ -2515,20 +2515,54 @@ fn prefetch_remote_attachments_if_needed<E: PlatformEffects>(
             | "mail:downloadAttachmentsZip"
             | "mail:openAttachmentExternally"
             | "mail:previewAttachedMessage"
-    ) || (channel == "mail:attachmentSaveList"
-        && payload.get("action").and_then(Value::as_str) == Some("add"));
+            | "mail:prepareForward"
+    ) || (channel == "mail:prepareDraft"
+        && payload.get("inboxAttachmentReview").is_none()
+        && payload.get("strictLocal").is_none())
+        || (channel == "mail:attachmentSaveList"
+            && payload.get("action").and_then(Value::as_str) == Some("add"));
     if !should_prefetch || !host.core.live_sqlite || !is_online() {
         return;
     }
-    let acct_id = payload
-        .get("accountId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
     let email_id = payload
         .get("emailId")
         .or_else(|| payload.get("messageId"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    let raw_acct_id = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let looked_up_acct = if raw_acct_id.is_empty()
+        && !email_id.is_empty()
+        && !email_id.starts_with("local-message:")
+        && matches!(channel, "mail:prepareForward" | "mail:prepareDraft")
+    {
+        host.core
+            .with_mail_db(|cached| {
+                if !db::has_table(&cached.conn, "messages") {
+                    return Ok(None);
+                }
+                Ok(cached
+                    .conn
+                    .query_row(
+                        "SELECT account_id FROM messages WHERE id COLLATE BINARY = ?1 LIMIT 1",
+                        [email_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .unwrap_or(None))
+            })
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let acct_id = if !raw_acct_id.is_empty() {
+        raw_acct_id
+    } else {
+        looked_up_acct.as_deref().unwrap_or("")
+    };
     if acct_id.is_empty() || acct_id == LOCAL_ACCOUNT_ID || email_id.is_empty() {
         return;
     }
@@ -4844,6 +4878,18 @@ fn settle_scheduled_send<E: PlatformEffects>(
                 "outboxReceipt": {
                     "uncertain": true,
                     "message": err_msg,
+                }
+            })
+        } else if !success {
+            let message = if err_msg.is_empty() {
+                "Message was not sent. The failed message is saved in Scheduled mail for recovery.".to_owned()
+            } else {
+                format!("Message was not sent. The failed message is saved in Scheduled mail for recovery. {err_msg}")
+            };
+            json!({
+                "scheduledUpdated": true,
+                "outboxRestore": {
+                    "message": message,
                 }
             })
         } else {
@@ -10372,6 +10418,319 @@ mod transfer_to_local_tests {
         dkim_srv.join().unwrap();
         unsub_srv.join().unwrap();
         gm_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_live_core_prepare_forward_draft_prefetch_and_outbox_restore_contract() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+                std::env::remove_var("MORROW_MAIL_TEST_LOOPBACK_JSON");
+                morrow_mail_engine::transport::set_online(true);
+            }
+        }
+        let _env = EnvReset;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-r10-live-{unique}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fwd_bytes = b"r10-gmail-forward-attachment";
+        let draft_bytes = b"r10-gmail-draft-attachment";
+        let fwd_b64 = b64url_no_pad(fwd_bytes);
+        let draft_b64 = b64url_no_pad(draft_bytes);
+
+        let mut effects = TestEffects::new();
+        effects
+            .secrets
+            .set_raw(
+                "g-r10",
+                &json!({
+                    "provider": "google",
+                    "purpose": "imap",
+                    "googleClientId": "cid-test.apps.googleusercontent.com",
+                    "accessToken": "tok-r10",
+                    "refreshToken": "ref-r10",
+                    "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                    "expiresAtMs": 9_999_999_999i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        morrow_mail_engine::transport::set_online(false);
+        let core = LiveCore::new_with_settlement(dir.clone(), effects, true).unwrap();
+        core.with_state(|state| {
+            state
+                .bg_accounts
+                .entry("g-r10".to_owned())
+                .or_default()
+                .paused_until_ms = u64::MAX / 2;
+        });
+
+        let fwd_atts = json!([
+            { "id": "p-fwd", "attachmentId": "p-fwd", "providerAttachmentId": "G-FWD", "filename": "fwd.pdf", "mimeType": "application/pdf", "size": fwd_bytes.len() }
+        ])
+        .to_string();
+        let dft_atts = json!([
+            { "id": "p-dft", "attachmentId": "p-dft", "providerAttachmentId": "G-DFT", "filename": "dft.pdf", "mimeType": "application/pdf", "size": draft_bytes.len() }
+        ])
+        .to_string();
+
+        {
+            let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at, gmail_generation, display_name, send_as_json)
+                 VALUES ('g-r10', 'r10@gmail.com', 'r10@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', 'oauth2', 'gmail_api', 1000, 1, 'R10', '{\"email\":\"r10@gmail.com\",\"identities\":[{\"email\":\"r10@gmail.com\",\"name\":\"R10\",\"verified\":true}]}');
+                 INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES
+                   ('g-r10', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+                   ('g-r10', '[Gmail]/Drafts', 'Drafts', 'drafts', 'DRAFT'),
+                   ('g-r10', '[Gmail]/Sent Mail', 'Sent', 'sentitems', 'SENT');",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, gmail_id, has_body, body_complete, text_body, html_body, attachments_json, has_attachments)
+                 VALUES ('m-fwd', 'g-r10', 'INBOX', 1, 1, 't-fwd', 'Forward Remote', 'Snip', 'sender@example.com', '2026-12-14T01:00:00Z', 1000, 'gm-fwd', 1, 1, 'Body', '<p>Body</p>', ?1, 1)",
+                [&fwd_atts],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, snippet, from_addr, from_address, to_json, date_iso, list_sort_ts, gmail_id, is_draft, draft_pending, has_body, body_complete, text_body, html_body, attachments_json, has_attachments)
+                 VALUES ('m-dft', 'g-r10', '[Gmail]/Drafts', 2, 1, 't-dft', '<dft-r10@gmail.com>', 'Remote Draft', 'Draft body', 'r10@gmail.com', 'r10@gmail.com', '[\"to@example.com\"]', '2026-12-14T02:00:00Z', 2000, 'gm-dft', 1, 0, 1, 1, 'Draft body', '<p>Draft body</p>', ?1, 1)",
+                [&dft_atts],
+            )
+            .unwrap();
+        }
+
+        struct ServerGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for ServerGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let gm_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gm_listener.set_nonblocking(true).unwrap();
+        let gm_port = gm_listener.local_addr().unwrap().port();
+        let gm_srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = gm_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let (req_line, _) = read_http_request_raw(&mut s);
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = if target.contains("/attachments/G-FWD") {
+                    (
+                        "200 OK",
+                        json!({ "data": fwd_b64, "size": fwd_bytes.len() }).to_string(),
+                    )
+                } else if target.contains("/attachments/G-DFT") {
+                    (
+                        "200 OK",
+                        json!({ "data": draft_b64, "size": draft_bytes.len() }).to_string(),
+                    )
+                } else if target.contains("/messages/send") {
+                    (
+                        "400 Bad Request",
+                        json!({ "error": { "code": 400, "message": "Rejected by test server" } })
+                            .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let gm_guard = ServerGuard {
+            stop,
+            handle: Some(gm_srv),
+        };
+
+        morrow_mail_engine::transport::set_online(true);
+        std::env::set_var(
+            "MORROW_MAIL_TEST_LOOPBACK_JSON",
+            json!({ "gmailPort": gm_port, "nowMs": 60_000 }).to_string(),
+        );
+        std::env::set_var(
+            "MORROW_GOOGLE_OAUTH_JSON",
+            json!({ "installed": { "client_id": "cid-test.apps.googleusercontent.com", "client_secret": "csec-test" } }).to_string(),
+        );
+
+        // 1. P0-1: mail:prepareForward prefetches remote attachment and stages a local blob.
+        let prep_fwd = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:prepareForward",
+                "payload": { "accountId": "g-r10", "emailId": "m-fwd", "attachmentIds": ["p-fwd"] }
+            }),
+        );
+        assert_eq!(prep_fwd["value"]["success"], true, "{prep_fwd}");
+        let fwd_blob = prep_fwd["value"]["data"]["attachments"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            prep_fwd["value"]["data"]["attachments"][0]["storageUrl"],
+            format!("local:{fwd_blob}")
+        );
+
+        // 2. P1-1: mail:prepareDraft (without accountId in payload, matching renderer/app.js) prefetches remote attachment and stages a local blob.
+        let opened_dft = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:openEmail",
+                "payload": { "accountId": "g-r10", "emailId": "m-dft", "cacheOnly": true }
+            }),
+        );
+        assert_eq!(opened_dft["value"]["success"], true, "{opened_dft}");
+        let dft_rev = opened_dft["value"]["data"]["email"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let prep_dft = core.reply(
+            Window::Compose,
+            &json!({
+                "channel": "mail:prepareDraft",
+                "payload": { "emailId": "m-dft", "draftRevision": dft_rev }
+            }),
+        );
+        assert_eq!(prep_dft["value"]["success"], true, "{prep_dft}");
+        let dft_blob = prep_dft["value"]["data"]["email"]["attachments"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            prep_dft["value"]["data"]["email"]["attachments"][0]["storageUrl"],
+            format!("local:{dft_blob}")
+        );
+
+        // 3. P1-2: Outbox failure offline emits outboxRestore, increments reviewCount, and editScheduled reuses source draft.
+        let sub_acct = core.reply(
+            Window::Main,
+            &json!({ "operation": "subscribe", "channel": "mail:accountsUpdated" }),
+        );
+        assert!(sub_acct["value"]["subscriptionId"].is_u64(), "{sub_acct}");
+        morrow_mail_engine::transport::set_online(false);
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let sched = core.reply(
+            Window::Compose,
+            &json!({
+                "channel": "mail:scheduleSend",
+                "payload": {
+                    "accountId": "g-r10",
+                    "fromAddress": "r10@gmail.com",
+                    "to": ["rcpt@example.com"],
+                    "subject": "Offline Outbox",
+                    "body": "<p>Offline retry</p>",
+                    "draftId": "m-dft",
+                    "emailId": "m-dft",
+                    "draftRevision": dft_rev,
+                    "outbox": true,
+                    "sendAt": now_ms + 80
+                }
+            }),
+        );
+        assert_eq!(sched["value"]["success"], true, "{sched}");
+        let outbox_id = sched["value"]["data"]["id"].as_str().unwrap().to_owned();
+
+        let mut saw_outbox_restore = false;
+        let mut settled_failed = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            for (_, evs) in core.drain_all_events() {
+                for ev in evs {
+                    if ev["channel"] == "mail:accountsUpdated"
+                        && ev["payload"]["outboxRestore"]["message"]
+                            .as_str()
+                            .is_some_and(|m| !m.is_empty())
+                    {
+                        saw_outbox_restore = true;
+                    }
+                }
+            }
+            let list = core.reply(
+                Window::Main,
+                &json!({ "channel": "mail:listScheduled", "payload": { "summary": true, "outbox": false, "includeRows": true } }),
+            );
+            if list["events"].as_array().is_some_and(|evs| {
+                evs.iter().any(|ev| {
+                    ev["channel"] == "mail:accountsUpdated"
+                        && ev["payload"]["outboxRestore"]["message"]
+                            .as_str()
+                            .is_some_and(|m| !m.is_empty())
+                })
+            }) {
+                saw_outbox_restore = true;
+            }
+            let rows = list["value"]["data"]["rows"].as_array();
+            if rows.is_some_and(|r| {
+                r.iter()
+                    .any(|item| item["id"] == outbox_id && item["status"] == "failed")
+            }) && list["value"]["data"]["reviewCount"] == 1
+            {
+                settled_failed = true;
+                if saw_outbox_restore {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            settled_failed,
+            "failed outbox row must remain visible in Scheduled mail with reviewCount=1"
+        );
+        assert!(
+            saw_outbox_restore,
+            "failed outbox send must broadcast mail:accountsUpdated outboxRestore message"
+        );
+        drop(gm_guard);
+
+        let recovered = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:cancelScheduled", "payload": { "id": outbox_id, "recoverDraft": true } }),
+        );
+        assert_eq!(recovered["value"]["success"], true, "{recovered}");
+        assert_eq!(recovered["value"]["data"]["emailId"], "m-dft");
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let draft_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'g-r10' AND is_draft = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            draft_count, 1,
+            "recovering failed outbox item must reuse source draft m-dft instead of duplicating it"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
