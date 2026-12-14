@@ -1,7 +1,12 @@
-import { animate, hover, press, stagger } from "motion";
+import { animate, stagger, spring } from "motion";
 
 const media = window.matchMedia("(prefers-reduced-motion: reduce)");
 const boundChrome = new WeakSet();
+const pulseTimers = new WeakMap();
+const activePressed = new WeakMap();
+const pendingReleases = new WeakMap();
+const SKIP_BUTTON_PULSE = "button.message, button.folder, button.favorite-folder, button.account, button.thread-item, button.sender-history-row, button.calendar-search-result, button.calendar-event, button.agenda-item, button.mini-day, button.provider-row, button.move-node, .mail-list-columns button";
+const SUBTLE_MENU_PULSE = ".mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button, .compose-translate-context";
 let sequence = 0;
 
 function reduced() {
@@ -38,12 +43,15 @@ function run(el, keyframes, options) {
   reset(el);
   if (!el || reduced()) return Promise.resolve();
   const value = token(el);
-  try { return finish(el, value, animate(el, keyframes, options)); }
+  try { return finish(el, value, animate(el, keyframes, options), finishTimeoutMs(options)); }
   catch { reset(el); return Promise.resolve(); }
 }
 
 media.addEventListener("change", () => {
-  if (reduced()) document.querySelectorAll("[data-motion]").forEach(reset);
+  if (reduced()) {
+    document.querySelectorAll("[data-motion]").forEach(reset);
+    document.querySelectorAll(".is-btn-activated").forEach((el) => el.classList.remove("is-btn-activated"));
+  }
 });
 
 function whenDone(animation, ms) {
@@ -59,8 +67,15 @@ function whenDone(animation, ms) {
   });
 }
 
-function finish(el, value, animation) {
-  return whenDone(animation, 220).finally(() => {
+function finishTimeoutMs(options) {
+  const base = options && (options.duration || options.visualDuration);
+  const delay = options && options.delay;
+  const total = ((Number.isFinite(base) ? base : 0.25) + (Number.isFinite(delay) ? delay : 0)) * 1000;
+  return Math.max(600, Math.ceil(total) + 300);
+}
+
+function finish(el, value, animation, timeoutMs = 600) {
+  return whenDone(animation, timeoutMs).finally(() => {
     if (el.dataset.motion !== value) return;
     clearStyles(el);
     delete el.dataset.motion;
@@ -97,7 +112,11 @@ function dialogIn(dialog) {
     return;
   }
   const value = token(dialog);
-  finish(dialog, value, animate(dialog, { opacity: [0, 1], y: [8, 0] }, { duration: 0.16 }));
+  finish(
+    dialog,
+    value,
+    animate(dialog, { opacity: [0, 1], y: [8, 0], scale: [0.97, 1] }, { type: spring, visualDuration: 0.2, bounce: 0.08, opacity: { duration: 0.16 } }),
+  );
 }
 
 function dialogOut(dialog) {
@@ -105,10 +124,24 @@ function dialogOut(dialog) {
   // New token so the open animation does not clear styles before close.
   token(dialog);
   try {
-    return whenDone(animate(dialog, { opacity: 0, y: 6 }, { duration: 0.12 }), 240);
+    return whenDone(animate(dialog, { opacity: 0, y: 5, scale: 0.97 }, { duration: 0.12 }), 240);
   } catch {
     return Promise.resolve();
   }
+}
+
+function menuIn(el, origin = "top") {
+  if (!el) return Promise.resolve();
+  if (reduced() || document.hidden) {
+    reset(el);
+    return Promise.resolve();
+  }
+  const offset = origin === "bottom" ? 6 : -6;
+  return run(
+    el,
+    { y: [offset, 0], scale: [0.95, 1] },
+    { type: spring, visualDuration: 0.17, bounce: 0.16 },
+  );
 }
 
 function wantsCloseMotion() {
@@ -119,14 +152,15 @@ function fadePane(el, axis) {
   if (!el || reduced() || el.hidden) return;
   const value = token(el);
   const from = axis === "x" ? { opacity: [0, 1], x: [-10, 0] } : { opacity: [0, 1], y: [8, 0] };
-  finish(el, value, animate(el, from, { duration: 0.16 }));
+  finish(el, value, animate(el, from, { type: spring, visualDuration: 0.17, bounce: 0.05 }));
 }
 
 function sections(nodes) {
   const list = Array.prototype.slice.call(nodes || [], 0, 8).filter((el) => el && !el.hidden);
   if (!list.length || reduced()) return;
-  // A short shared transition avoids hiding later sections for half a second.
-  list.forEach((el) => run(el, { opacity: [0.65, 1], y: [4, 0] }, { duration: 0.12 }));
+  // A short stagger keeps section blocks lively without hiding later panels.
+  const delay = stagger(0.014);
+  list.forEach((el, i) => run(el, { opacity: [0.55, 1], y: [5, 0] }, { duration: 0.16, delay: delay(i, list.length) }));
 }
 
 function fold(body, open) {
@@ -138,33 +172,168 @@ function fold(body, open) {
   // measured pixel height clips content that arrives later over IPC.
   body.hidden = !open;
   if (!open || reduced()) return Promise.resolve();
-  return run(body, { opacity: [0.65, 1], y: [3, 0] }, { duration: 0.12 });
+  return run(body, { opacity: [0.65, 1], y: [3, 0] }, { type: spring, visualDuration: 0.16, bounce: 0.05 });
+}
+
+function isInteractiveButton(el) {
+  if (!el || el.nodeType !== 1 || el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+  return !(typeof el.matches === "function" && el.matches(SKIP_BUTTON_PULSE));
+}
+
+function isSubtleMenuButton(el) {
+  return !!(typeof el?.matches === "function" && el.matches(SUBTLE_MENU_PULSE));
+}
+
+function cancelPendingRelease(el) {
+  const cancel = el && pendingReleases.get(el);
+  if (cancel) {
+    cancel();
+    pendingReleases.delete(el);
+  }
+}
+
+function currentPressScale(el, fallback) {
+  if (typeof getComputedStyle === "function") {
+    const tf = getComputedStyle(el).transform;
+    const match = tf && tf.match(/^matrix\(([^,]+),\s*0,\s*0,\s*([^,]+),/);
+    if (match) {
+      const sx = Number(match[1]);
+      if (Number.isFinite(sx) && sx >= 0.8 && sx < 0.999) return sx;
+    }
+  }
+  return fallback;
+}
+
+function pressDownButton(el) {
+  if (!isInteractiveButton(el) || reduced()) return;
+  cancelPendingRelease(el);
+  const downScale = isSubtleMenuButton(el) ? 0.975 : 0.945;
+  reset(el);
+  token(el);
+  try {
+    animate(el, { scale: downScale }, { duration: 0.08 });
+  } catch {
+    reset(el);
+  }
+}
+
+function releasePressButton(el) {
+  if (!el || el.nodeType !== 1) return;
+  cancelPendingRelease(el);
+  if (reduced() || !el.isConnected) {
+    reset(el);
+    return;
+  }
+  const fromScale = currentPressScale(el, isSubtleMenuButton(el) ? 0.975 : 0.945);
+  run(el, { scale: [fromScale, 1] }, { type: spring, visualDuration: 0.16, bounce: 0.18 });
+}
+
+function pulseButton(el) {
+  if (!isInteractiveButton(el) || reduced()) return;
+  cancelPendingRelease(el);
+  const previousTimer = pulseTimers.get(el);
+  if (previousTimer) clearTimeout(previousTimer);
+  el.classList.remove("is-btn-activated");
+  const subtle = isSubtleMenuButton(el);
+  const fromScale = subtle ? 0.975 : 0.945;
+  run(
+    el,
+    { scale: [fromScale, 1] },
+    { type: spring, visualDuration: subtle ? 0.16 : 0.22, bounce: subtle ? 0.12 : 0.26 },
+  );
+  const start = () => {
+    if (!el.isConnected || reduced()) return;
+    el.classList.add("is-btn-activated");
+    const timer = setTimeout(() => {
+      el.classList.remove("is-btn-activated");
+      if (pulseTimers.get(el) === timer) pulseTimers.delete(el);
+    }, 260);
+    pulseTimers.set(el, timer);
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(start);
+  else start();
 }
 
 function bindChrome(root) {
-  const targets = root.querySelectorAll("header button.primary, .rail-btn, dialog button.primary, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle, .section-nav button");
-  targets.forEach((el) => {
-    if (boundChrome.has(el)) return;
-    boundChrome.add(el);
-    hover(el, () => {
-      if (reduced()) return;
-      run(el, { scale: 1.02 }, { duration: 0.1 });
-      return () => {
-        if (reduced()) {
-          clearStyles(el);
-          return;
-        }
-        run(el, { scale: 1 }, { duration: 0.08 });
-      };
-    });
-    press(el, () => {
-      if (reduced()) return;
-      run(el, { scale: 0.98 }, { duration: 0.06 });
-      return () => {
-        run(el, { scale: 1 }, { duration: 0.08 });
-      };
-    });
-  });
+  const host = root || document;
+  if (!host || boundChrome.has(host) || typeof host.addEventListener !== "function") return;
+  boundChrome.add(host);
+  const releaseActive = (except) => {
+    const current = activePressed.get(host);
+    if (!current || (except && current === except)) return;
+    activePressed.delete(host);
+    releasePressButton(current);
+  };
+  const scheduleSafeRelease = (el) => {
+    cancelPendingRelease(el);
+    let settled = false;
+    let rafId = 0;
+    let timerId = 0;
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+      if (timerId) clearTimeout(timerId);
+    };
+    const releaseIfUnclicked = () => {
+      if (settled) return;
+      cleanup();
+      if (pendingReleases.get(el) === cleanup) pendingReleases.delete(el);
+      if (activePressed.get(host) === el) {
+        activePressed.delete(host);
+        releasePressButton(el);
+      }
+    };
+    pendingReleases.set(el, cleanup);
+    if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(releaseIfUnclicked);
+    timerId = setTimeout(releaseIfUnclicked, 48);
+  };
+  host.addEventListener("pointerdown", (event) => {
+    if (event.button && event.button !== 0 && event.pointerType !== "touch") return;
+    const target = event.target && typeof event.target.closest === "function"
+      ? event.target.closest("button")
+      : null;
+    releaseActive(target);
+    if (!target || !isInteractiveButton(target)) return;
+    activePressed.set(host, target);
+    pressDownButton(target);
+  }, true);
+  const cancelTarget = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : host;
+  cancelTarget.addEventListener("pointerup", (event) => {
+    const current = activePressed.get(host);
+    if (!current) return;
+    const target = event.target && typeof event.target.closest === "function"
+      ? event.target.closest("button")
+      : null;
+    if (target !== current || !isInteractiveButton(current)) {
+      activePressed.delete(host);
+      releasePressButton(current);
+      return;
+    }
+    scheduleSafeRelease(current);
+  }, true);
+  cancelTarget.addEventListener("pointercancel", () => releaseActive(), true);
+  cancelTarget.addEventListener("blur", () => releaseActive());
+  host.addEventListener("click", (event) => {
+    const target = event.target && typeof event.target.closest === "function"
+      ? event.target.closest("button")
+      : null;
+    if (!target) return;
+    cancelPendingRelease(target);
+    const wasPressed = activePressed.get(host) === target;
+    if (wasPressed) activePressed.delete(host);
+    if (isInteractiveButton(target)) pulseButton(target);
+    else if (wasPressed) releasePressButton(target);
+  }, true);
+}
+
+if (typeof document !== "undefined") {
+  if (document.documentElement) document.documentElement.dataset.motionJs = "1";
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => bindChrome(document), { once: true });
+  } else {
+    bindChrome(document);
+  }
 }
 
 window.morrowMotion = {
@@ -174,8 +343,10 @@ window.morrowMotion = {
   enter,
   dialogIn,
   dialogOut,
+  menuIn,
   wantsCloseMotion,
   bindChrome,
+  pulse: pulseButton,
   fadePane,
   sections,
   fold,
