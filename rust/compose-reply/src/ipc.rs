@@ -2106,4 +2106,262 @@ mod tests {
         assert_eq!(r_ok["value"]["success"], true, "{r_ok}");
         assert_eq!(r_ok["value"]["data"]["status"], "pending");
     }
+
+    #[test]
+    fn r10_prepare_forward_and_draft_read_cached_attachment_bytes() {
+        let mut host = setup_fixture_profile("r10-att-bytes");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS attachment_bytes (
+                account_id TEXT NOT NULL,
+                email_id TEXT NOT NULL,
+                attachment_id TEXT NOT NULL,
+                filename TEXT,
+                mime TEXT,
+                data BLOB NOT NULL,
+                PRIMARY KEY (account_id, email_id, attachment_id)
+            );",
+        )
+        .unwrap();
+
+        let fwd_bytes = b"remote-forward-pdf-bytes";
+        let draft_bytes = b"remote-draft-xlsx-bytes";
+        let other_bytes = b"other-account-secret-bytes";
+
+        // Add another non-draft message with attachment id "1" so naive `blobs` ownership would fail.
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, date_iso, list_sort_ts, is_draft, has_attachments, attachments_json, body_complete)
+             VALUES ('m-inbox-collide', 'acct-1', 'INBOX', 10, 1, 't-col', 'Collision', 'a@example.test', '2026-12-14T01:00:00Z', 100, 0, 1, '[{\"id\":\"1\",\"filename\":\"col.txt\",\"mimeType\":\"text/plain\",\"size\":3}]', 1)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, from_addr, from_address, to_json, date_iso, list_sort_ts, is_draft, has_attachments, attachments_json, body_complete)
+             VALUES ('m-remote-fwd', 'acct-1', 'INBOX', 11, 1, 't-fwd', 'Remote Fwd', 'sender@example.test', 'sender@example.test', '[\"owner@example.test\"]', '2026-12-14T02:00:00Z', 200, 0, 1, ?1, 1)",
+            [json!([{ "id": "1", "partId": "1", "filename": "report.pdf", "mimeType": "application/pdf", "size": fwd_bytes.len() }]).to_string()],
+        )
+        .unwrap();
+
+        let draft_atts = json!([{ "id": "1", "partId": "1", "filename": "sheet.xlsx", "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "size": draft_bytes.len() }]).to_string();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, from_addr, from_address, to_json, date_iso, list_sort_ts, is_draft, has_attachments, attachments_json, body_complete)
+             VALUES ('m-remote-draft', 'acct-1', 'Drafts', 12, 1, 't-dft', '<dft@example.test>', 'Remote Draft', 'owner@example.test', 'owner@example.test', '[\"to@example.test\"]', '2026-12-14T03:00:00Z', 300, 1, 1, ?1, 1)",
+            [&draft_atts],
+        )
+        .unwrap();
+
+        // Cross-account cached attachment row must never satisfy acct-1's lookup.
+        conn.execute(
+            "INSERT INTO attachment_bytes (account_id, email_id, attachment_id, filename, mime, data)
+             VALUES ('acct-other', 'm-remote-fwd', '1', 'secret.txt', 'text/plain', ?1)",
+            [other_bytes.as_slice()],
+        )
+        .unwrap();
+
+        let missing_fwd = dispatch(
+            &mut host,
+            "mail:prepareForward",
+            &json!({ "accountId": "acct-1", "emailId": "m-remote-fwd", "attachmentIds": ["1"] }),
+        )
+        .unwrap();
+        assert_eq!(missing_fwd["value"]["success"], false);
+        assert_eq!(missing_fwd["value"]["error"]["code"], "forward_prepare");
+
+        let draft_row = crate::storage::get_message(&conn, "m-remote-draft").unwrap();
+        let draft_rev = crate::storage::draft_revision(&draft_row);
+        let missing_draft = dispatch(
+            &mut host,
+            "mail:prepareDraft",
+            &json!({ "emailId": "m-remote-draft", "draftRevision": draft_rev }),
+        )
+        .unwrap();
+        assert_eq!(missing_draft["value"]["success"], false);
+        assert_eq!(missing_draft["value"]["error"]["code"], "draft_prepare");
+
+        // Now populate attachment_bytes for both remote messages and verify hydration into local blobs.
+        conn.execute(
+            "INSERT INTO attachment_bytes (account_id, email_id, attachment_id, filename, mime, data)
+             VALUES ('acct-1', 'm-remote-fwd', '1', 'report.pdf', 'application/pdf', ?1),
+                    ('acct-1', 'm-remote-draft', '1', 'sheet.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', ?2)",
+            params![fwd_bytes.as_slice(), draft_bytes.as_slice()],
+        )
+        .unwrap();
+
+        let ok_fwd = dispatch(
+            &mut host,
+            "mail:prepareForward",
+            &json!({ "accountId": "acct-1", "emailId": "m-remote-fwd", "attachmentIds": ["1"] }),
+        )
+        .unwrap();
+        assert_eq!(ok_fwd["value"]["success"], true, "{ok_fwd}");
+        let fwd_att = &ok_fwd["value"]["data"]["attachments"][0];
+        let fwd_blob_id = fwd_att["id"].as_str().unwrap();
+        assert_eq!(fwd_att["storageUrl"], format!("local:{fwd_blob_id}"));
+        assert_eq!(fwd_att["size"], fwd_bytes.len());
+        let stored_fwd: Vec<u8> = conn
+            .query_row("SELECT data FROM blobs WHERE id = ?1", [fwd_blob_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored_fwd, fwd_bytes);
+
+        let ok_draft = dispatch(
+            &mut host,
+            "mail:prepareDraft",
+            &json!({ "emailId": "m-remote-draft", "draftRevision": draft_rev }),
+        )
+        .unwrap();
+        assert_eq!(ok_draft["value"]["success"], true, "{ok_draft}");
+        let dft_att = &ok_draft["value"]["data"]["email"]["attachments"][0];
+        let dft_blob_id = dft_att["id"].as_str().unwrap();
+        assert_eq!(dft_att["storageUrl"], format!("local:{dft_blob_id}"));
+        assert_eq!(dft_att["size"], draft_bytes.len());
+        let stored_dft: Vec<u8> = conn
+            .query_row("SELECT data FROM blobs WHERE id = ?1", [dft_blob_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored_dft, draft_bytes);
+    }
+
+    #[test]
+    fn r10_failed_outbox_review_count_and_cancel_recover_reuses_source_draft() {
+        let mut host = setup_fixture_profile("r10-outbox-dedup");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+
+        // 1. Save an ordinary draft D1, then queue an Outbox send referencing D1.
+        let saved = dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Initial Draft",
+                "body": "<p>V1</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved["value"]["success"], true, "{saved}");
+        let draft_id = saved["value"]["data"]["draftId"].as_str().unwrap().to_owned();
+        let draft_rev = saved["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let now = crate::storage::now_ms();
+        let queued = dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Edited Before Send",
+                "body": "<p>V2</p>",
+                "draftId": draft_id,
+                "emailId": draft_id,
+                "draftRevision": draft_rev,
+                "outbox": true,
+                "sendAt": now + 10_000
+            }),
+        )
+        .unwrap();
+        assert_eq!(queued["value"]["success"], true, "{queued}");
+        let sched_id = queued["value"]["data"]["id"].as_str().unwrap().to_owned();
+
+        // 2. Simulate failed Outbox settlement: listScheduled must keep outboxTotal=0, count reviewCount=1, and show the row.
+        conn.execute(
+            "UPDATE scheduled_sends SET status = 'failed', error = 'Connect to the internet to send email.' WHERE id = ?1",
+            [&sched_id],
+        )
+        .unwrap();
+        let summary = dispatch(
+            &mut host,
+            "mail:listScheduled",
+            &json!({ "summary": true, "outbox": false, "includeRows": true }),
+        )
+        .unwrap();
+        assert_eq!(summary["value"]["success"], true, "{summary}");
+        assert_eq!(summary["value"]["data"]["outboxTotal"], 0);
+        assert_eq!(summary["value"]["data"]["reviewCount"], 1);
+        let rows = summary["value"]["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], sched_id);
+        assert_eq!(rows[0]["status"], "failed");
+        assert_eq!(rows[0]["outbox"], true);
+
+        // 3. cancelScheduled { recoverDraft: true } must reuse D1 in place with zero duplicate drafts.
+        let recovered = dispatch(
+            &mut host,
+            "mail:cancelScheduled",
+            &json!({ "id": sched_id, "recoverDraft": true }),
+        )
+        .unwrap();
+        assert_eq!(recovered["value"]["success"], true, "{recovered}");
+        assert_eq!(recovered["value"]["data"]["emailId"], draft_id);
+        let draft_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'acct-1' AND is_draft = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(draft_count, 1, "recovering scheduled send must not duplicate D1");
+        let recovered_row = crate::storage::get_message(&conn, &draft_id).unwrap();
+        assert_eq!(recovered_row.subject, "Edited Before Send");
+        assert_eq!(recovered_row.html_body.as_deref(), Some("<p>V2</p>"));
+
+        // 4. If D1 was modified independently after scheduling (stale draftRevision), editScheduled must not clobber newer D1.
+        let new_rev = crate::storage::draft_revision(&recovered_row);
+        let queued2 = dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Queued Copy",
+                "body": "<p>Queued</p>",
+                "draftId": draft_id,
+                "emailId": draft_id,
+                "draftRevision": new_rev,
+                "sendAt": now + 120_000
+            }),
+        )
+        .unwrap();
+        let sched_id_2 = queued2["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let newer_save = dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": draft_id,
+                "draftRevision": new_rev,
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Newer Concurrent Draft",
+                "body": "<p>Keep me</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(newer_save["value"]["success"], true, "{newer_save}");
+
+        let recovered2 = dispatch(
+            &mut host,
+            "mail:editScheduled",
+            &json!({ "id": sched_id_2 }),
+        )
+        .unwrap();
+        assert_eq!(recovered2["value"]["success"], true, "{recovered2}");
+        let rec2_id = recovered2["value"]["data"]["emailId"].as_str().unwrap();
+        assert_ne!(rec2_id, draft_id);
+        let kept_d1 = crate::storage::get_message(&conn, &draft_id).unwrap();
+        assert_eq!(kept_d1.subject, "Newer Concurrent Draft");
+        let draft_count_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'acct-1' AND is_draft = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(draft_count_after, 2);
+    }
 }

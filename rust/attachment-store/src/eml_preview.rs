@@ -177,13 +177,21 @@ fn collect_part(
         .filter(|s| !s.is_empty());
 
     let is_inline_related = disp_raw == "inline" && has_content_id;
+    let is_nested_rfc822 = depth > 0 && ct == "message/rfc822";
     let is_attachment = disp_raw == "attachment"
+        || is_nested_rfc822
         || (filename.is_some() && !is_inline_related && !matches!(ct, "text/plain" | "text/html"));
 
     if is_attachment {
         out.total_attachments += 1;
         if out.files.len() < MAX_ATTACHMENTS {
-            let name = filename.unwrap_or_else(|| "Unnamed attachment".to_string());
+            let name = filename.unwrap_or_else(|| {
+                if ct == "message/rfc822" {
+                    "message.eml".to_string()
+                } else {
+                    "Unnamed attachment".to_string()
+                }
+            });
             out.files.push(clip_chars(&name, 512));
         }
         return Ok(());
@@ -235,6 +243,18 @@ fn has_closing_boundary(raw: &[u8], boundary: &str) -> bool {
         .any(|line| line.trim_end_matches(['\r', ' ', '\t']) == closing)
 }
 
+fn trim_boundary_line(line: &[u8]) -> &[u8] {
+    let mut trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+    while let Some((&last, rest)) = trimmed.split_last() {
+        if matches!(last, b'\r' | b' ' | b'\t') {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    trimmed
+}
+
 fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     let delim = format!("--{boundary}");
     let close = format!("--{boundary}--");
@@ -244,10 +264,9 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
 
     for raw_line in body.split_inclusive(|&b| b == b'\n') {
         let next_offset = offset + raw_line.len();
-        let trimmed = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
-        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        let trimmed = trim_boundary_line(raw_line);
         if trimmed == close.as_bytes() {
-            if let Some(start) = current_start {
+            if let Some(start) = current_start.take() {
                 parts.push(trim_trailing_crlf(&body[start..offset]));
             }
             break;
@@ -259,6 +278,12 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
             current_start = Some(next_offset);
         }
         offset = next_offset;
+    }
+    // Preserve unclosed nested multipart tail parts when outer entity closes first.
+    if let Some(start) = current_start {
+        if start < body.len() {
+            parts.push(trim_trailing_crlf(&body[start..]));
+        }
     }
     parts
 }
@@ -405,50 +430,75 @@ fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
     }
 }
 
+fn canonical_rfc2047_charset(charset: &str) -> String {
+    let base = charset.split('*').next().unwrap_or(charset);
+    match base.trim().to_ascii_lowercase().as_str() {
+        "" | "utf-8" | "utf8" => "utf-8".to_owned(),
+        "us-ascii" | "ascii" => "us-ascii".to_owned(),
+        "iso-8859-1" | "latin1" | "latin-1" | "iso_8859-1" => "iso-8859-1".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn parse_rfc2047_word(input: &str) -> Option<(&str, Vec<u8>, &str)> {
+    let after_start = input.strip_prefix("=?")?;
+    let (charset, rest) = after_start.split_once('?')?;
+    if charset.is_empty() || charset.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let (enc, rest) = rest.split_once('?')?;
+    let transfer = match enc.as_bytes() {
+        [b'B' | b'b'] => b'B',
+        [b'Q' | b'q'] => b'Q',
+        _ => return None,
+    };
+    let (payload, tail) = rest.split_once("?=")?;
+    if payload.contains('?') || payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let bytes = if transfer == b'B' {
+        B64_STD.decode(payload.as_bytes()).ok()?
+    } else {
+        let replaced: Vec<u8> = payload
+            .bytes()
+            .map(|b| if b == b'_' { b' ' } else { b })
+            .collect();
+        decode_quoted_printable(&replaced)
+    };
+    Some((charset, bytes, tail))
+}
+
 fn decode_rfc2047(input: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("=?") {
-        let before = &rest[..start];
-        // Collapse inter-encoded-word whitespace per RFC 2047.
-        if !before.trim().is_empty() || out.is_empty() {
-            out.push_str(before);
-        }
-        let after_prefix = &rest[start + 2..];
-        let Some(q1) = after_prefix.find('?') else {
-            out.push_str(&rest[start..]);
-            return out;
+        let Some((cur_charset, mut bytes, mut tail)) = parse_rfc2047_word(&rest[start..]) else {
+            out.push_str(&rest[..start + 2]);
+            rest = &rest[start + 2..];
+            continue;
         };
-        let charset = &after_prefix[..q1];
-        let after_cs = &after_prefix[q1 + 1..];
-        let Some(q2) = after_cs.find('?') else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let enc = &after_cs[..q2];
-        let after_enc = &after_cs[q2 + 1..];
-        let Some(end) = after_enc.find("?=") else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let encoded_payload = &after_enc[..end];
-        let decoded_bytes = match enc.to_ascii_uppercase().as_str() {
-            "B" => B64_STD.decode(encoded_payload.as_bytes()).ok(),
-            "Q" => {
-                let replaced: Vec<u8> = encoded_payload
-                    .bytes()
-                    .map(|b| if b == b'_' { b' ' } else { b })
-                    .collect();
-                Some(decode_quoted_printable(&replaced))
+        out.push_str(&rest[..start]);
+        let mut cur_key = canonical_rfc2047_charset(cur_charset);
+        loop {
+            let next = tail.trim_start_matches([' ', '\t', '\r', '\n']);
+            if !next.starts_with("=?") {
+                break;
             }
-            _ => None,
-        };
-        if let Some(bytes) = decoded_bytes {
-            out.push_str(&decode_charset(&bytes, Some(charset)));
-        } else {
-            out.push_str(&rest[start..start + 2 + q1 + 1 + q2 + 1 + end + 2]);
+            let Some((next_charset, next_bytes, next_tail)) = parse_rfc2047_word(next) else {
+                break;
+            };
+            let next_key = canonical_rfc2047_charset(next_charset);
+            if next_key == cur_key {
+                bytes.extend_from_slice(&next_bytes);
+            } else {
+                out.push_str(&decode_charset(&bytes, Some(&cur_key)));
+                cur_key = next_key;
+                bytes = next_bytes;
+            }
+            tail = next_tail;
         }
-        rest = &after_enc[end + 2..];
+        out.push_str(&decode_charset(&bytes, Some(&cur_key)));
+        rest = tail;
     }
     out.push_str(rest);
     out
@@ -536,10 +586,11 @@ pub fn parse_rfc2822_date_to_iso(raw: &str) -> Option<String> {
         0
     };
 
-    let days = days_from_civil(year, month, day);
-    let unix_secs =
-        days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(sec_clamped)
-            - tz_offset_secs;
+    let days = days_from_civil(year, month, day)?;
+    let unix_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(sec_clamped))?
+        .checked_sub(tz_offset_secs)?;
     Some(format_unix_iso(unix_secs))
 }
 
@@ -568,14 +619,19 @@ fn parse_tz_offset(tz: &str) -> Option<i64> {
     }
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
+fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y.checked_sub(i64::from(m <= 2))?;
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
     let m = i64::from(m);
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -618,5 +674,132 @@ mod tests {
         let eml = b"From: a@b.test\r\nDate: Tue, 08 Dec 2026 10:00:00 +1\xe90\r\n\r\nhi";
         let parsed = parse(eml).unwrap();
         assert!(parsed["date"].is_null());
+    }
+
+    #[test]
+    fn r10_days_from_civil_and_rfc2822_reject_overflow() {
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
+        assert_eq!(days_from_civil((i64::MAX / 400) * 400, 1, 1), None);
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Thu, 01 Jan 999999999999999 00:00:00 +0000"),
+            None
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Tue, 08 Dec 2026 10:00:00 +0000"),
+            Some("2026-12-08T10:00:00.000Z".to_owned())
+        );
+    }
+
+    #[test]
+    fn r11_split_multipart_handles_trailing_lwsp_and_unclosed_nested_multipart() {
+        let eml = concat!(
+            "From: a@b.test\r\n",
+            "Subject: Nested\r\n",
+            "Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n",
+            "--outer  \t\r\n",
+            "Content-Type: multipart/alternative; boundary=\"inner\"\r\n\r\n",
+            "--inner\t \r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Plain line\r\n",
+            "--inner  \r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>Tail HTML</p>\r\n",
+            "--outer\t \r\n",
+            "Content-Type: multipart/mixed; boundary=\"closed\"\r\n\r\n",
+            "--closed \r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename=\"once.pdf\"\r\n\r\n",
+            "PDF\r\n",
+            "--closed--\t\r\n",
+            "--outer--\t \r\n"
+        );
+        let parsed = parse(eml.as_bytes()).unwrap();
+        assert_eq!(parsed["textBody"], "Plain line");
+        assert_eq!(parsed["htmlBody"], "<p>Tail HTML</p>");
+        assert_eq!(parsed["files"], json!(["once.pdf"]));
+
+        let top_unclosed = concat!(
+            "From: a@b.test\r\n",
+            "Content-Type: multipart/mixed; boundary=\"open\"\r\n\r\n",
+            "--open  \r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "hi\r\n"
+        );
+        assert!(parse(top_unclosed.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn r11_collects_unnamed_nested_message_rfc822_with_default_eml_name() {
+        let eml = concat!(
+            "From: a@b.test\r\n",
+            "Subject: Forward\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n",
+            "--b1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "See attached\r\n",
+            "--b1\r\n",
+            "Content-Type: message/rfc822\r\n\r\n",
+            "From: inner@b.test\r\nSubject: Inner 1\r\n\r\nHello\r\n",
+            "--b1\r\n",
+            "Content-Type: message/rfc822\r\n",
+            "Content-Disposition: inline\r\n",
+            "Content-ID: <fwd-inline>\r\n\r\n",
+            "From: inner2@b.test\r\nSubject: Inner 2\r\n\r\nWorld\r\n",
+            "--b1\r\n",
+            "Content-Type: message/rfc822\r\n",
+            "Content-Disposition: attachment\r\n\r\n",
+            "From: inner3@b.test\r\nSubject: Inner 3\r\n\r\nBody3\r\n",
+            "--b1\r\n",
+            "Content-Type: message/rfc822; name=\"custom.eml\"\r\n\r\n",
+            "From: inner4@b.test\r\nSubject: Inner 4\r\n\r\nBody4\r\n",
+            "--b1\r\n",
+            "Content-Type: image/png\r\n",
+            "Content-Disposition: inline; filename=\"logo.png\"\r\n",
+            "Content-ID: <cid-logo>\r\n\r\n",
+            "PNG\r\n",
+            "--b1--\r\n"
+        );
+        let parsed = parse(eml.as_bytes()).unwrap();
+        assert_eq!(
+            parsed["files"],
+            json!(["message.eml", "message.eml", "message.eml", "custom.eml"])
+        );
+    }
+
+    #[test]
+    fn r11_decode_rfc2047_merges_split_utf8_and_preserves_literal_whitespace() {
+        // Split 3-byte UTF-8 character '中' (E4 B8 AD) across two encoded-words (Q, B, and mixed)
+        assert_eq!(decode_rfc2047("=?UTF-8?Q?=E4=B8?= =?UTF-8?Q?=AD?="), "中");
+        assert_eq!(decode_rfc2047("=?utf-8?B?5Lg=?= =?UTF-8?B?rQ==?="), "中");
+        assert_eq!(decode_rfc2047("=?utf8?B?5Lg=?=\r\n\t=?UTF-8?Q?=AD?="), "中");
+        // Adjacent different charsets collapse whitespace cleanly
+        assert_eq!(decode_rfc2047("=?UTF-8?Q?A?=   =?ISO-8859-1?Q?=E9?="), "Aé");
+        // Preserves whitespace before/around literal or invalid '=?' and plain text
+        assert_eq!(decode_rfc2047("   =?UTF-8?Q?Hi?="), "   Hi");
+        assert_eq!(
+            decode_rfc2047("=?UTF-8?Q?Hi?=   plain   =?UTF-8?Q?There?="),
+            "Hi   plain   There"
+        );
+        assert_eq!(
+            decode_rfc2047("=?UTF-8?Q?Hi?=   =?not valid?="),
+            "Hi   =?not valid?="
+        );
+        assert_eq!(
+            decode_rfc2047("=?UTF-8?Q?Hi?=   =?unclosed"),
+            "Hi   =?unclosed"
+        );
+        assert_eq!(
+            decode_rfc2047("=?UTF-8?Q?Hi?=   =?UTF-8?B?bad!?="),
+            "Hi   =?UTF-8?B?bad!?="
+        );
+        assert_eq!(
+            decode_rfc2047("prefix =?a b?Q?c?= =?UTF-8?Q?ok?="),
+            "prefix =?a b?Q?c?= ok"
+        );
+        assert_eq!(
+            decode_rfc2047("Check =?foo =?UTF-8?Q?ok?="),
+            "Check =?foo ok"
+        );
     }
 }

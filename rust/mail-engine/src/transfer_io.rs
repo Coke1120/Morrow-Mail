@@ -2029,14 +2029,17 @@ mod tests {
         }
     }
 
-    struct LoopbackGuard;
+    struct LoopbackGuard {
+        _guard: crate::test_support::GlobalTestGuard,
+    }
     impl LoopbackGuard {
         fn set(val: Value) -> Self {
+            let guard = crate::test_support::GlobalTestGuard::acquire();
             let parsed: TestLoopbackEndpoints = serde_json::from_value(val).unwrap();
             TEST_LOOPBACK_OVERRIDE.with(|cell| {
                 *cell.borrow_mut() = Some(parsed);
             });
-            Self
+            Self { _guard: guard }
         }
     }
     impl Drop for LoopbackGuard {
@@ -3139,6 +3142,8 @@ mod tests {
             }
         });
 
+        let mut _global_guard = crate::test_support::GlobalTestGuard::acquire();
+        _global_guard.set_env("MORROW_MAIL_TEST_LOOPBACK_JSON", None);
         let mut host = TestHost::new("cross-tls");
         host.secrets.insert("acc-tls".into(), "pw-tls-1".into());
         let _tls_guard = TlsOverrideGuard::set(port, cli_cfg);

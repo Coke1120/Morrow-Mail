@@ -127,6 +127,7 @@ const syntax = [
   "scripts/check-sync-and-reader-ux.js",
   "scripts/check-ui-motion-and-sync-overlap.js",
   "scripts/check-rules-context.js",
+  "scripts/check-r10-w1-s2-ui-fixes.js",
 ];
 for (const file of syntax) {
   const result = spawnSync(process.execPath, ["--check", path.join(root, file)], { stdio: "inherit" });
@@ -5205,6 +5206,7 @@ async function checkSecondaryWindowBootAllowlists() {
     "morrow:configGetConversationViewEnabled",
     "morrow:configGetSnoozeEffective",
     "mail:listAccounts",
+    "mail:listProviderFolders",
     "mail:openEmail",
     "mail:markRead",
   ]);
@@ -5226,7 +5228,6 @@ async function checkSecondaryWindowBootAllowlists() {
     "morrow:configGetMarkReadCompletesAgentTodos",
     "mail:localFolders",
     "mail:listSnoozed",
-    "mail:listProviderFolders",
   ]);
 
   // 1. Window::Reader live boot: parallel seed/look/prefs/accounts, immediate pending UI, zero Unsupported channel.

@@ -197,14 +197,20 @@ fn weekday_from_days(z: i64) -> u32 {
     (z + 4).rem_euclid(7) as u32
 }
 
-pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
     let m = i64::from(month);
-    let y = year - i64::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let d = i64::from(day);
+    let y = year.checked_sub(i64::from(m <= 2))?;
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 pub fn parse_iso_opt(s: Option<&str>) -> Option<u64> {
@@ -245,12 +251,14 @@ pub fn parse_iso_opt(s: Option<&str>) -> Option<u64> {
     {
         return None;
     }
-    let days = days_from_civil(year, month, day);
+    let days = days_from_civil(year, month, day)?;
     if days < 0 {
         return None;
     }
-    let secs = (days as u64) * 86_400 + hour * 3600 + minute * 60 + second;
-    Some(secs * 1000 + ms_val)
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?;
+    secs.checked_mul(1000)?.checked_add(ms_val)
 }
 
 pub fn clip_str(value: &str, max: usize) -> String {
@@ -992,16 +1000,26 @@ struct CronField {
     allowed: Vec<u32>,
 }
 
+fn parse_cron_digits(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    Some(text.bytes().fold(0u32, |n, ch| {
+        n.saturating_mul(10).saturating_add(u32::from(ch - b'0'))
+    }))
+}
+
 fn parse_cron_field(
     token: &str,
     min: u32,
     max: u32,
     allow_seven_sunday: bool,
 ) -> Option<CronField> {
+    let field_max = if allow_seven_sunday { max.max(7) } else { max };
     let mut allowed = vec![false; (max + 1) as usize];
     for part in token.split(',') {
         let (range_part, step) = if let Some((lhs, rhs)) = part.split_once('/') {
-            let s: u32 = rhs.parse().ok()?;
+            let s = parse_cron_digits(rhs)?;
             if s == 0 {
                 return None;
             }
@@ -1010,34 +1028,33 @@ fn parse_cron_field(
             (part, 1)
         };
         let (start, end) = if range_part == "*" {
-            (min, max)
+            (min, field_max)
         } else if let Some((a, b)) = range_part.split_once('-') {
-            let mut s: u32 = a.parse().ok()?;
-            let mut e: u32 = b.parse().ok()?;
-            if allow_seven_sunday && s == 7 {
-                s = 0;
-            }
-            if allow_seven_sunday && e == 7 {
-                e = 0;
-            }
-            if s > e || s < min || e > max {
+            let s = parse_cron_digits(a)?;
+            let e = parse_cron_digits(b)?;
+            if s > e || s < min || e > field_max {
                 return None;
             }
             (s, e)
         } else {
-            let mut v: u32 = range_part.parse().ok()?;
-            if allow_seven_sunday && v == 7 {
-                v = 0;
-            }
-            if v < min || v > max {
+            let v = parse_cron_digits(range_part)?;
+            if v < min || v > field_max {
                 return None;
             }
             (v, v)
         };
         let mut cur = start;
         while cur <= end {
-            allowed[cur as usize] = true;
-            cur += step;
+            let mapped = if allow_seven_sunday && cur == 7 {
+                0
+            } else {
+                cur
+            };
+            allowed[mapped as usize] = true;
+            match cur.checked_add(step) {
+                Some(next) => cur = next,
+                None => break,
+            }
         }
     }
     let vals: Vec<u32> = allowed
@@ -1060,11 +1077,11 @@ pub fn next_cron_ms(expr: &str, from_ms: u64) -> Option<u64> {
     let dow = parse_cron_field(fields[4], 0, 6, true)?;
 
     // Start from the next whole minute after from_ms, scan up to 366 days.
-    let start_min = (from_ms / 60_000) + 1;
-    let limit_min = start_min + 366 * 24 * 60;
+    let start_min = (from_ms / 60_000).checked_add(1)?;
+    let limit_min = start_min.saturating_add(366 * 24 * 60);
     let mut minute_ts = start_min;
     while minute_ts < limit_min {
-        let secs = (minute_ts * 60) as i64;
+        let secs = i64::try_from(minute_ts.checked_mul(60)?).ok()?;
         let days = secs.div_euclid(86_400);
         let sod = secs.rem_euclid(86_400) as u32;
         let (_year, month, day) = civil_from_days(days);
@@ -1077,9 +1094,9 @@ pub fn next_cron_ms(expr: &str, from_ms: u64) -> Option<u64> {
             && hours.allowed.contains(&hour)
             && minutes.allowed.contains(&minute)
         {
-            return Some(minute_ts * 60_000);
+            return minute_ts.checked_mul(60_000);
         }
-        minute_ts += 1;
+        minute_ts = minute_ts.checked_add(1)?;
     }
     None
 }
@@ -1132,5 +1149,57 @@ mod tests {
                 "must refuse symlinked destination file"
             );
         }
+    }
+
+    #[test]
+    fn r10_days_from_civil_and_parse_iso_reject_overflow() {
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
+        assert_eq!(days_from_civil((i64::MAX / 400) * 400, 1, 1), None);
+        assert_eq!(days_from_civil(1970, 1, 1), Some(0));
+        assert!(parse_iso_opt(Some("2026-12-08T10:00:00.123Z")).is_some());
+        assert_eq!(parse_iso_opt(Some("0000-01-01T00:00:00Z")), None);
+    }
+
+    #[test]
+    fn r11_cron_supports_0_to_7_sunday_without_wrap_and_rejects_overflow_panic() {
+        // 2026-12-14T00:00:00.000Z is a Monday.
+        let mon_midnight_ms = parse_iso_opt(Some("2026-12-14T00:00:00Z")).unwrap();
+        let mon_0900_ms = parse_iso_opt(Some("2026-12-14T09:00:00Z")).unwrap();
+        let sun_0900_ms = parse_iso_opt(Some("2026-12-20T09:00:00Z")).unwrap();
+        let fri_0900_ms = parse_iso_opt(Some("2026-12-18T09:00:00Z")).unwrap();
+
+        // 1-7 and 0-7 must both cover every day of the week (starting Monday 09:00, not skipping to Sunday).
+        assert_eq!(next_cron_ms("0 9 * * 1-7", mon_midnight_ms), Some(mon_0900_ms));
+        assert_eq!(next_cron_ms("0 9 * * 0-7", mon_midnight_ms), Some(mon_0900_ms));
+
+        // 7 and 7-7 mean Sunday only; 5-7/2 means Friday and Sunday.
+        assert_eq!(next_cron_ms("0 9 * * 7", mon_midnight_ms), Some(sun_0900_ms));
+        assert_eq!(next_cron_ms("0 9 * * 7-7", mon_midnight_ms), Some(sun_0900_ms));
+        assert_eq!(next_cron_ms("0 9 * * 5-7/2", mon_midnight_ms), Some(fri_0900_ms));
+        assert_eq!(
+            next_cron_ms("0 9 * * 5-7/2", fri_0900_ms),
+            Some(sun_0900_ms)
+        );
+
+        // Inverted/invalid weekday or step expressions return None cleanly.
+        assert_eq!(next_cron_ms("0 9 * * 7-1", mon_midnight_ms), None);
+        assert_eq!(next_cron_ms("0 9 * * 8", mon_midnight_ms), None);
+        assert_eq!(next_cron_ms("0 9 * * 1-5/0", mon_midnight_ms), None);
+        assert_eq!(next_cron_ms("0 9 * * 1-5/+2", mon_midnight_ms), None);
+
+        // Oversized stride never panics with u32 overflow and matches the start value (Monday).
+        assert_eq!(
+            next_cron_ms("0 9 * * 1-5/4294967295", mon_midnight_ms),
+            Some(mon_0900_ms)
+        );
+        assert_eq!(
+            next_cron_ms("0 9 * * 1-5/99999999999", mon_midnight_ms),
+            Some(mon_0900_ms)
+        );
+        assert_eq!(
+            next_cron_ms("0 9 * * 1-5/4294967295", mon_0900_ms),
+            Some(parse_iso_opt(Some("2026-12-21T09:00:00Z")).unwrap())
+        );
     }
 }

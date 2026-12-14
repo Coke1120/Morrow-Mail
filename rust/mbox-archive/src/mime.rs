@@ -223,8 +223,10 @@ pub(crate) fn parse_archive(raw: &[u8], source: &SourceHint) -> Result<ParsedArc
     let mut collector = PartCollector::default();
     collect_entity(head_bytes, body_bytes, &mut collector, 0);
 
-    let total_attachment_bytes: usize = collector.files.iter().map(|f| f.data.len()).sum();
-    if collector.files.len() > MAX_ATTACHMENTS || total_attachment_bytes > MESSAGE_LIMIT {
+    if collector.attachment_limit_exceeded
+        || collector.files.len() > MAX_ATTACHMENTS
+        || collector.total_attachment_bytes > MESSAGE_LIMIT
+    {
         return Err(MimeError::new(
             "mbox_mime",
             "Decoded attachments exceed the import limit (256 files / 32 MiB).",
@@ -496,6 +498,8 @@ struct PartCollector {
     text_parts: Vec<String>,
     html_parts: Vec<String>,
     files: Vec<ParsedAttachment>,
+    total_attachment_bytes: usize,
+    attachment_limit_exceeded: bool,
     lossy: bool,
     unsupported: bool,
     uncertain: bool,
@@ -509,7 +513,7 @@ fn collect_entity(
     collector: &mut PartCollector,
     depth: usize,
 ) {
-    if depth > 16 {
+    if depth > 16 || collector.attachment_limit_exceeded {
         return;
     }
     let headers = parse_header_list(head_bytes);
@@ -556,16 +560,23 @@ fn collect_entity(
             && !mime_type.starts_with("multipart/"));
 
     if is_attachment {
-        if collector.files.len() < MAX_ATTACHMENTS {
-            collector.files.push(ParsedAttachment {
-                id: format!("local-attachment:{}", new_uuid()),
-                filename: filename.unwrap_or_else(|| "attachment".to_owned()),
-                mime_type,
-                is_inline_from_api: content_id.is_some() && disp_kind == "inline",
-                content_id,
-                data: decoded,
-            });
+        let Some(next_total) = collector.total_attachment_bytes.checked_add(decoded.len()) else {
+            collector.attachment_limit_exceeded = true;
+            return;
+        };
+        if collector.files.len() >= MAX_ATTACHMENTS || next_total > MESSAGE_LIMIT {
+            collector.attachment_limit_exceeded = true;
+            return;
         }
+        collector.total_attachment_bytes = next_total;
+        collector.files.push(ParsedAttachment {
+            id: format!("local-attachment:{}", new_uuid()),
+            filename: filename.unwrap_or_else(|| "attachment".to_owned()),
+            mime_type,
+            is_inline_from_api: content_id.is_some() && disp_kind == "inline",
+            content_id,
+            data: decoded,
+        });
         return;
     }
 
@@ -1413,5 +1424,30 @@ mod tests {
         let parsed = parse_archive(raw.as_bytes(), &SourceHint::default()).unwrap();
         assert_eq!(parsed.body["textBody"], "Plain body");
         assert_eq!(parsed.body["htmlBody"], "<p>Tail HTML</p>");
+    }
+
+    fn build_many_attachments_eml(count: usize) -> Vec<u8> {
+        let mut raw = String::from(
+            "From: a@example.invalid\r\nSubject: Many\r\nContent-Type: multipart/mixed; boundary=\"b256\"\r\n\r\n",
+        );
+        for i in 0..count {
+            raw.push_str(&format!(
+                "--b256\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"f{i}.bin\"\r\n\r\nX\r\n"
+            ));
+        }
+        raw.push_str("--b256--\r\n");
+        raw.into_bytes()
+    }
+
+    #[test]
+    fn r11_rejects_over_256_attachments_instead_of_truncating() {
+        let ok_raw = build_many_attachments_eml(MAX_ATTACHMENTS);
+        let ok = parse_archive(&ok_raw, &SourceHint::default()).expect("256 attachments allowed");
+        assert_eq!(ok.files.len(), MAX_ATTACHMENTS);
+
+        let over_raw = build_many_attachments_eml(MAX_ATTACHMENTS + 1);
+        let err = parse_archive(&over_raw, &SourceHint::default())
+            .expect_err("257th attachment must fail instead of silent truncation");
+        assert_eq!(err.code, "mbox_mime");
     }
 }

@@ -33,8 +33,16 @@ fn is_windows_device(name: &str) -> bool {
     })
 }
 
-fn clip_utf16(text: &str, units: usize) -> String {
-    String::from_utf16_lossy(&text.encode_utf16().take(units).collect::<Vec<_>>())
+fn clip_utf16(text: &str, max_units: usize) -> &str {
+    let mut units = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = units + ch.len_utf16();
+        if next > max_units {
+            return &text[..idx];
+        }
+        units = next;
+    }
+    text
 }
 
 pub fn safe_zip_name(
@@ -93,9 +101,9 @@ pub fn safe_zip_name(
     loop {
         let suffix = format!("-{index}");
         *index += 1;
-        let remaining = NAME_LIMIT - suffix.len();
-        let ext = clip_utf16(ext, remaining - 1);
-        let stem = clip_utf16(stem, remaining - ext.encode_utf16().count());
+        let remaining = NAME_LIMIT.saturating_sub(suffix.len());
+        let ext = clip_utf16(ext, remaining.saturating_sub(1));
+        let stem = clip_utf16(stem, remaining.saturating_sub(ext.encode_utf16().count()));
         let mut candidate = format!("{stem}{suffix}{ext}");
         candidate.truncate(candidate.trim_end_matches([' ', '.']).len());
         if used.insert(candidate.to_lowercase()) {
@@ -193,4 +201,48 @@ pub fn pack_parts(
         ));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r11_safe_zip_name_never_splits_utf16_surrogate_pairs() {
+        let mut used = HashSet::new();
+        let mut next = HashMap::new();
+
+        let odd_emoji_stem = format!("{}\u{1F600}.pdf", "a".repeat(115));
+        let clipped = safe_zip_name(&odd_emoji_stem, &mut used, &mut next);
+        assert!(
+            !clipped.contains('\u{FFFD}'),
+            "got replacement char: {clipped}"
+        );
+        assert!(clipped.encode_utf16().count() <= NAME_LIMIT);
+        assert_eq!(clipped, format!("{}.pdf", "a".repeat(115)));
+
+        let long_emoji = format!("a{}.pdf", "\u{1F600}".repeat(60));
+        let name1 = safe_zip_name(&long_emoji, &mut used, &mut next);
+        let name2 = safe_zip_name(&long_emoji, &mut used, &mut next);
+        for candidate in [&name1, &name2] {
+            assert!(
+                !candidate.contains('\u{FFFD}'),
+                "got replacement char in {candidate}"
+            );
+            assert!(candidate.encode_utf16().count() <= NAME_LIMIT);
+        }
+        assert_ne!(name1, name2);
+
+        let long_emoji_ext = format!("n.{}", "\u{1F600}".repeat(60));
+        let ext1 = safe_zip_name(&long_emoji_ext, &mut used, &mut next);
+        let ext2 = safe_zip_name(&long_emoji_ext, &mut used, &mut next);
+        for candidate in [&ext1, &ext2] {
+            assert!(
+                !candidate.contains('\u{FFFD}'),
+                "got replacement char in {candidate}"
+            );
+            assert!(candidate.encode_utf16().count() <= NAME_LIMIT);
+        }
+        assert_ne!(ext1, ext2);
+    }
 }

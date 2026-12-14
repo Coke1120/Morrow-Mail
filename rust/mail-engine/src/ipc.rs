@@ -66,11 +66,9 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::{Path, PathBuf};
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::Mutex;
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     type OpenUrlCb = Box<dyn FnMut(&str) -> Result<(), String>>;
 
@@ -221,7 +219,7 @@ mod tests {
 
     #[test]
     fn discovery_google_oauth_config_and_account_lifecycle() {
-        let _env_guard = ENV_LOCK.lock().unwrap();
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
         let mut host = TestHost::new("lifecycle");
         assert!(dispatch(&mut host, "mail:unknown", &json!({})).is_none());
 
@@ -271,7 +269,7 @@ mod tests {
 
     #[test]
     fn imap_smtp_connect_sync_send_unknown_quarantine_and_remove() {
-        let _env_guard = ENV_LOCK.lock().unwrap();
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
         let mut host = TestHost::new("imap-smtp");
 
         let imap_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -471,7 +469,7 @@ mod tests {
 
     #[test]
     fn oauth_google_migration_microsoft_isolation_and_grants() {
-        let _env_guard = ENV_LOCK.lock().unwrap();
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
         let mut host = TestHost::new("oauth-flow");
 
         let cid = "oauth-test.apps.googleusercontent.com";
@@ -816,7 +814,7 @@ mod tests {
 
     #[test]
     fn non_main_windows_reject_account_channels_and_reader_rejects_send() {
-        let _env_guard = ENV_LOCK.lock().unwrap();
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
         const ACCOUNT_CHANNELS: [&str; 16] = [
             "mail:discoverMail",
             "mail:connectImapSmtp",
@@ -899,7 +897,7 @@ mod tests {
 
     #[test]
     fn non_simulated_oauth_calls_open_external_url_before_wait() {
-        let _env_guard = ENV_LOCK.lock().unwrap();
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
         struct EnvGuard;
         impl Drop for EnvGuard {
             fn drop(&mut self) {
@@ -1045,7 +1043,7 @@ mod tests {
 
     #[test]
     fn gmail_batch_sync_25_messages_loopback_commits_all_rows() {
-        let _env_guard = ENV_LOCK.lock().unwrap();
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
         struct EnvGuard;
         impl Drop for EnvGuard {
             fn drop(&mut self) {
@@ -1168,7 +1166,7 @@ mod tests {
             atomic::{AtomicBool, Ordering},
             Arc,
         };
-        let _env_guard = ENV_LOCK.lock().unwrap();
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
         struct EnvGuard;
         impl Drop for EnvGuard {
             fn drop(&mut self) {
@@ -1411,7 +1409,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        let _env_guard = ENV_LOCK.lock().unwrap();
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
         struct EnvReset;
         impl Drop for EnvReset {
             fn drop(&mut self) {
@@ -1673,7 +1671,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex as StdMutex};
 
-        let _env_guard = ENV_LOCK.lock().unwrap();
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
         struct EnvReset;
         impl Drop for EnvReset {
             fn drop(&mut self) {
