@@ -16,6 +16,11 @@
     }
     const noAccount = !accountId;
     for (const id of ["brain-compose-aliases", "brain-compose-from", "brain-compose-default-domain", "brain-compose-refresh"]) get(id).disabled = value || noAccount;
+    const refreshBtn = get("brain-compose-refresh");
+    if (refreshBtn) {
+      refreshBtn.classList.toggle("is-fetching", !!value);
+      refreshBtn.setAttribute("aria-busy", value ? "true" : "false");
+    }
   }
   function lines(id) {
     return get(id).value.split(/\r?\n/).map((text) => text.trim()).filter(Boolean);

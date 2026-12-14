@@ -29,6 +29,10 @@
   --folders: 260px;
   --list: 360px;
   --rail-w: 52px;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --motion-fast: 140ms;
+  --motion-med: 180ms;
 }
 
 html[data-nav="expanded"] {
@@ -345,7 +349,17 @@ header {
 
 button, input, select, textarea { font: inherit; color: inherit; }
 
-button { cursor: pointer; }
+button {
+  cursor: pointer;
+  transition:
+    transform var(--motion-fast) var(--ease-out),
+    scale var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out),
+    opacity var(--motion-fast) var(--ease-out);
+}
 
 button.primary {
   border: 0;
@@ -704,7 +718,7 @@ button.icon-label svg { display: block; flex: none; }
 /* Bodies status rides on Sync. Clipped until hover or keyboard focus so aria-describedby still works. */
 .body-sync {
   position: absolute;
-  z-index: 6;
+  z-index: 15;
   top: 0;
   right: 0;
   width: 1px;
@@ -723,12 +737,12 @@ button.icon-label svg { display: block; flex: none; }
   text-align: left;
 }
 .body-sync[hidden] { display: none !important; }
-.sync-slot:hover > .body-sync:not([hidden]),
-#refresh:focus-visible ~ .body-sync:not([hidden]),
-.body-sync:not([hidden]):focus-within {
+.sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]),
+.sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]),
+.sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within {
   top: 100%;
   right: 0;
-  width: min(340px, calc(var(--list, 360px) - 28px));
+  width: min(340px, calc(100cqw - 16px), calc(var(--list, 360px) - 28px));
   height: auto;
   margin: 0;
   /* The gap belongs to the hover surface, outside the inner scrollport. */
@@ -738,6 +752,17 @@ button.icon-label svg { display: block; flex: none; }
   clip-path: none;
   white-space: normal;
   pointer-events: auto;
+}
+.list-tools:has(.mail-view-menu:not([hidden])) .sync-slot > .body-sync {
+  top: 0 !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  clip-path: inset(50%) !important;
+  pointer-events: none !important;
 }
 .body-sync-scroll {
   max-height: min(220px, calc(100dvh - 180px));
@@ -750,8 +775,15 @@ button.icon-label svg { display: block; flex: none; }
   background: var(--paper);
   box-shadow: var(--shadow-card);
 }
+.sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]) .body-sync-scroll,
+.sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]) .body-sync-scroll,
+.sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within .body-sync-scroll {
+  transform-origin: top right;
+  animation: morrow-dropdown-in 160ms var(--ease-out);
+}
 .body-sync-scroll:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: -2px; }
 #list-refresh-slot .sync-slot { z-index: 5; }
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):is(:hover, :focus-within):has(> .body-sync:not([hidden])) { z-index: 15; }
 .body-sync p { margin: 4px 0; }
 .body-sync .sync-tip-line { margin: 0 0 6px; padding-bottom: 6px; border-bottom: 1px solid var(--line); color: var(--ink-mid); }
 .body-sync .sync-tip-line:empty { display: none; margin: 0; padding: 0; border: 0; }
@@ -6659,17 +6691,41 @@ textarea { min-height: 140px; resize: vertical; }
 #list-refresh-slot #refresh { width: 28px; height: 28px; padding: 0; justify-content: center; gap: 0; font-size: 11px; color: var(--ink-mid); }
 #list-refresh-slot #sync-label,
 #list-refresh-slot .sync-detail { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-#list-refresh-slot .sync-slot:hover > .body-sync:not([hidden]),
-#list-refresh-slot #refresh:focus-visible ~ .body-sync:not([hidden]),
-#list-refresh-slot .body-sync:not([hidden]):focus-within {
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]),
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]),
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within {
   left: 0;
   right: auto;
 }
-.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:hover > .body-sync:not([hidden]),
-.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot #refresh:focus-visible ~ .body-sync:not([hidden]),
-.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .body-sync:not([hidden]):focus-within {
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]) .body-sync-scroll,
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]) .body-sync-scroll,
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within .body-sync-scroll {
+  transform-origin: top left;
+}
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]),
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]),
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within {
   left: auto;
   right: 0;
+}
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]) .body-sync-scroll,
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]) .body-sync-scroll,
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within .body-sync-scroll {
+  transform-origin: top right;
+}
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-left:not([hidden]) {
+  left: 0;
+  right: auto;
+}
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-left:not([hidden]) .body-sync-scroll {
+  transform-origin: top left;
+}
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-right:not([hidden]) {
+  left: auto;
+  right: 0;
+}
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-right:not([hidden]) .body-sync-scroll {
+  transform-origin: top right;
 }
 .list-filter { display: flex; align-items: center; gap: 4px; flex: 1 1 120px; min-width: 0; }
 .list-filter > input { min-width: 52px; flex: 1 1 60px; }
@@ -7060,16 +7116,21 @@ html[data-window="translate"] #reader .translate-column h2 {
 #messages #message-list .outbox-row { padding-left: 28px; }
 
 /* The menu belongs to Mail's toolbar and stays above both preview panes. */
-.workspace:has(.mail-view-menu:not([hidden])) { z-index: 8; }
-.mail-view-control { position: relative; flex: 0 0 auto; z-index: 10; }
+.workspace:has(.mail-view-menu:not([hidden])),
+.workspace:has(#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):is(:hover, :focus-within) > .body-sync:not([hidden])) { z-index: 8; }
+.mail-view-control { position: relative; flex: 0 0 auto; z-index: 2; }
+.mail-view-control:has(.mail-view-menu:not([hidden])),
+.mail-view-control.is-open { z-index: 16; }
 #mail-view-open { height: 28px; padding: 0 7px; font-size: 12px; gap: 4px; }
 .workspace[data-view]:not([data-view="mail"]) #mail-view-control { display: none; }
 .mail-view-menu {
-  position: absolute; top: calc(100% + 6px); right: 0; width: 208px;
+  position: absolute; z-index: 16; top: calc(100% + 6px); right: 0; width: 208px;
   padding: 6px; border: 1px solid var(--line); border-radius: 12px;
   background: var(--paper); color: var(--ink); box-shadow: var(--shadow-card);
+  transform-origin: top right;
 }
-.mail-view-menu.mail-view-menu--align-left { left: 0; right: auto; }
+.mail-view-menu.mail-view-menu--align-left { left: 0; right: auto; transform-origin: top left; }
+.mail-view-menu:not([hidden]) { animation: morrow-dropdown-in 160ms var(--ease-out); }
 .mail-view-menu[hidden] { display: none; }
 .mail-view-menu button {
   display: block; width: 100%; min-height: 36px; padding: 6px 10px 6px 30px;
@@ -7444,6 +7505,321 @@ dialog[data-wk-modal="1"] {
 .stage-main:has(dialog[data-wk-modal="1"]) {
   z-index: auto;
   isolation: auto;
+}
+
+/* Motion: tactile button feedback, fetching/busy indicators & popover transitions. */
+@keyframes morrow-btn-tap {
+  0% { scale: 1; }
+  35% { scale: 0.94; }
+  72% { scale: 1.02; }
+  100% { scale: 1; }
+}
+
+@keyframes morrow-menu-tap {
+  0% { scale: 1; }
+  40% { scale: 0.975; }
+  100% { scale: 1; }
+}
+
+@keyframes morrow-busy-shimmer {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(110%); }
+}
+
+@keyframes morrow-busy-glow {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-ink) 20%, transparent); }
+  50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-ink) 16%, transparent); }
+}
+
+@keyframes morrow-pulse-soft {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.62; }
+}
+
+@keyframes morrow-dropdown-in {
+  from {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes morrow-popover-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes morrow-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+button svg {
+  transition: transform var(--motion-fast) var(--ease-spring), scale var(--motion-fast) var(--ease-spring), translate var(--motion-fast) var(--ease-spring);
+}
+
+button.primary:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 88%, #fff);
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(16, 40, 34, 0.22);
+}
+
+:root[data-theme="dark"] button.primary:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 82%, #b9d5ad);
+}
+
+button.primary:active:not(:disabled),
+#side-mail #compose-open:active:not(:disabled) {
+  transform: translateY(0);
+  scale: 0.96;
+  box-shadow: 0 1px 3px rgba(16, 40, 34, 0.16);
+  transition-duration: 70ms;
+}
+
+#side-mail #compose-open:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16), 0 8px 18px rgba(0, 0, 0, 0.16);
+}
+
+#side-mail #compose-open:hover:not(:disabled) svg {
+  translate: 1px -1px;
+  scale: 1.06;
+}
+
+button.ghost:hover:not(:disabled) {
+  background-color: var(--hover);
+  border-color: color-mix(in srgb, var(--accent-ink) 28%, var(--line));
+}
+
+:is(button.ghost, button.chip, .compact-trigger, .folder-collapse-all, .local-folder-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .attachment-zip):hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+:is(button.ghost, .compact-trigger, button.chip, #agent-skill-chips button, .section-nav button, .attachment-zip):hover:not(:disabled) {
+  box-shadow: 0 1px 4px rgba(16, 40, 34, 0.08);
+}
+
+.sidebar-mail-actions > button.ghost:hover:not(:disabled),
+header button.ghost:hover:not(:disabled),
+#notice button.ghost:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
+.rail-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.rail-btn:hover:not(:disabled) svg,
+#mail-view-open:hover:not(:disabled) svg,
+#compact-filters-open:hover:not(:disabled) svg,
+#compact-search-open:hover:not(:disabled) svg,
+#scheduled-open:hover:not(:disabled) svg,
+#mail-ooo-open:hover:not(:disabled) svg,
+.folder-collapse-all:hover:not(:disabled) svg,
+.local-folder-action:hover:not(:disabled) svg {
+  scale: 1.08;
+}
+
+#refresh:not(:disabled):not(.is-syncing):not(.is-fetching):hover svg,
+#mail-ooo-refresh:not(:disabled):not(.is-fetching):hover svg,
+#brain-compose-refresh:not(:disabled):not(.is-fetching):hover svg {
+  rotate: 35deg;
+  scale: 1.06;
+}
+
+#reader .reader-history-btn[data-action="reader-back"]:not(:disabled):hover svg {
+  translate: -1.5px 0;
+}
+
+#reader .reader-history-btn[data-action="reader-forward"]:not(:disabled):hover svg {
+  translate: 1.5px 0;
+}
+
+:is(button.ghost, button.chip, .rail-btn, .compact-trigger, .folder-collapse-all, .local-folder-action, .select-visible, .selection-action, .agent-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-ai-modes button, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .reader-actions .icon-btn, #reader .reader-history-btn, .attachment-zip, .attachment-toggle, #status-chip, #compose button.field-toggle, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle):active:not(:disabled) {
+  transform: translateY(0);
+  scale: 0.95;
+  transition-duration: 70ms;
+}
+
+:is(.row-action, .folder-filter-clear, button.folder-twist, button.favorite-unpin, .recipient-chip-remove):hover:not(:disabled) {
+  scale: 1.08;
+}
+
+:is(.row-action, .folder-filter-clear, button.folder-twist, button.favorite-unpin, .recipient-chip-remove):active:not(:disabled) {
+  scale: 0.9;
+  transition-duration: 70ms;
+}
+
+:is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button, .compose-translate-context):active:not(:disabled) {
+  scale: 0.98;
+  transition-duration: 70ms;
+}
+
+button.is-btn-activated:not(:disabled) {
+  animation: morrow-btn-tap 220ms var(--ease-out);
+}
+
+:is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button).is-btn-activated:not(:disabled) {
+  animation: morrow-menu-tap 180ms var(--ease-out);
+}
+
+button:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"]) {
+  position: relative;
+  overflow: hidden;
+}
+
+button:disabled:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"]) {
+  opacity: 0.92;
+  cursor: progress;
+}
+
+button:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"])::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    105deg,
+    transparent 24%,
+    color-mix(in srgb, var(--accent-ink) 18%, transparent) 50%,
+    transparent 76%
+  );
+  transform: translateX(-110%);
+  animation: morrow-busy-shimmer 1.35s var(--ease-out) infinite;
+}
+
+button.primary:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"])::after,
+header button.ghost:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"])::after {
+  background: linear-gradient(
+    105deg,
+    transparent 24%,
+    rgba(255, 255, 255, 0.24) 50%,
+    transparent 76%
+  );
+}
+
+button.ghost:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"]),
+#list-refresh-slot #refresh:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"]) {
+  border-color: color-mix(in srgb, var(--accent-ink) 45%, var(--line));
+  background-color: color-mix(in srgb, var(--selected) 74%, var(--paper));
+  color: var(--accent-ink);
+  animation: morrow-busy-glow 1.5s ease-in-out infinite;
+}
+
+header button.ghost:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"]) {
+  background-color: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.4);
+  color: #fff;
+}
+
+button:is(.is-syncing, .is-fetching) svg {
+  animation: sync-spin 0.85s linear infinite;
+}
+
+.body-sync[data-state="running"] #body-sync-label {
+  animation: morrow-pulse-soft 1.8s ease-in-out infinite;
+}
+
+.row-actions {
+  opacity: 0;
+  transform: translateY(calc(-50% + 2px)) scale(0.97);
+  transition: opacity var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out), visibility var(--motion-fast);
+}
+
+.message-row:hover .row-actions,
+.message-row:focus-within .row-actions {
+  opacity: 1;
+  transform: translateY(-50%) scale(1);
+}
+
+.mail-column-menu:not([hidden]),
+.organize-menu:not([hidden]),
+.recipient-suggest:not([hidden]),
+.compose-color-palette:not([hidden]),
+.compose-ai-popover:not([hidden]),
+.compact-menu:popover-open,
+.message-summary:not([hidden]),
+.agent-card-detail:not([hidden]) {
+  animation: morrow-dropdown-in 150ms var(--ease-out);
+}
+
+#undo-details-popover:not([hidden]) {
+  transform-origin: bottom right;
+  animation: morrow-popover-up 160ms var(--ease-out);
+}
+
+#notice:not(.collapsed),
+.folder-operation-activity:not([hidden]),
+#attachment-transfer-activity:not([hidden]) {
+  animation: morrow-toast-in 180ms var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button,
+  button svg,
+  .row-actions,
+  .mail-view-menu,
+  .mail-column-menu,
+  .organize-menu,
+  .compact-menu,
+  .body-sync-scroll,
+  .recipient-suggest,
+  .compose-color-palette,
+  .compose-ai-popover,
+  #undo-details-popover,
+  #notice,
+  .folder-operation-activity,
+  #attachment-transfer-activity,
+  .message-summary,
+  .agent-card-detail,
+  .body-sync[data-state="running"] #body-sync-label {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  button:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"])::after {
+    animation: none !important;
+    display: none;
+  }
+
+  button.is-syncing svg,
+  button.is-fetching svg {
+    animation: none !important;
+  }
+
+  button,
+  button:hover,
+  button:active {
+    transform: none !important;
+    scale: none !important;
+  }
+
+  button svg {
+    scale: none !important;
+    translate: none !important;
+    rotate: none !important;
+  }
+
+  .row-actions {
+    opacity: 1;
+    transform: translateY(-50%);
+  }
 }
 
 @media print {

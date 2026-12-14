@@ -1,7 +1,9 @@
-import { animate, hover, press, stagger } from "motion";
+import { animate, stagger } from "motion";
 
 const media = window.matchMedia("(prefers-reduced-motion: reduce)");
 const boundChrome = new WeakSet();
+const pulseTimers = new WeakMap();
+const SKIP_BUTTON_PULSE = "button.message, button.folder, button.favorite-folder, button.account, button.thread-item, button.sender-history-row, button.calendar-search-result, button.calendar-event, button.agenda-item, button.mini-day, button.provider-row, button.move-node, .mail-list-columns button";
 let sequence = 0;
 
 function reduced() {
@@ -43,7 +45,10 @@ function run(el, keyframes, options) {
 }
 
 media.addEventListener("change", () => {
-  if (reduced()) document.querySelectorAll("[data-motion]").forEach(reset);
+  if (reduced()) {
+    document.querySelectorAll("[data-motion]").forEach(reset);
+    document.querySelectorAll(".is-btn-activated").forEach((el) => el.classList.remove("is-btn-activated"));
+  }
 });
 
 function whenDone(animation, ms) {
@@ -141,30 +146,43 @@ function fold(body, open) {
   return run(body, { opacity: [0.65, 1], y: [3, 0] }, { duration: 0.12 });
 }
 
+function pulseButton(el) {
+  if (!el || el.nodeType !== 1 || reduced() || el.disabled || el.getAttribute("aria-disabled") === "true") return;
+  if (typeof el.matches === "function" && el.matches(SKIP_BUTTON_PULSE)) return;
+  const previousTimer = pulseTimers.get(el);
+  if (previousTimer) clearTimeout(previousTimer);
+  el.classList.remove("is-btn-activated");
+  const start = () => {
+    if (!el.isConnected || reduced()) return;
+    el.classList.add("is-btn-activated");
+    const timer = setTimeout(() => {
+      el.classList.remove("is-btn-activated");
+      if (pulseTimers.get(el) === timer) pulseTimers.delete(el);
+    }, 260);
+    pulseTimers.set(el, timer);
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(start);
+  else start();
+}
+
 function bindChrome(root) {
-  const targets = root.querySelectorAll("header button.primary, .rail-btn, dialog button.primary, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle, .section-nav button");
-  targets.forEach((el) => {
-    if (boundChrome.has(el)) return;
-    boundChrome.add(el);
-    hover(el, () => {
-      if (reduced()) return;
-      run(el, { scale: 1.02 }, { duration: 0.1 });
-      return () => {
-        if (reduced()) {
-          clearStyles(el);
-          return;
-        }
-        run(el, { scale: 1 }, { duration: 0.08 });
-      };
-    });
-    press(el, () => {
-      if (reduced()) return;
-      run(el, { scale: 0.98 }, { duration: 0.06 });
-      return () => {
-        run(el, { scale: 1 }, { duration: 0.08 });
-      };
-    });
-  });
+  const host = root || document;
+  if (!host || boundChrome.has(host) || typeof host.addEventListener !== "function") return;
+  boundChrome.add(host);
+  host.addEventListener("click", (event) => {
+    const target = event.target && typeof event.target.closest === "function"
+      ? event.target.closest("button")
+      : null;
+    if (target) pulseButton(target);
+  }, true);
+}
+
+if (typeof document !== "undefined") {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => bindChrome(document), { once: true });
+  } else {
+    bindChrome(document);
+  }
 }
 
 window.morrowMotion = {
@@ -176,6 +194,7 @@ window.morrowMotion = {
   dialogOut,
   wantsCloseMotion,
   bindChrome,
+  pulse: pulseButton,
   fadePane,
   sections,
   fold,

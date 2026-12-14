@@ -4895,11 +4895,97 @@ function saveMailView(pref) {
   return mailViewSave;
 }
 
+const buttonBusyCounts = new WeakMap();
+function setButtonBusy(target, busy, className = "is-fetching") {
+  const btn = typeof target === "string" ? $(target) : target;
+  if (!btn || !btn.classList || typeof btn.setAttribute !== "function") return;
+  const next = Math.max(0, (buttonBusyCounts.get(btn) || 0) + (busy ? 1 : -1));
+  if (next > 0) buttonBusyCounts.set(btn, next);
+  else buttonBusyCounts.delete(btn);
+  const active = next > 0;
+  btn.classList.toggle(className, active);
+  btn.setAttribute("aria-busy", active ? "true" : "false");
+}
+
+function suppressBodySync(suppressed) {
+  const control = $("sync-control");
+  if (!control || !control.classList) return;
+  control.classList.toggle("is-body-sync-suppressed", !!suppressed);
+}
+
+function positionBodySync() {
+  const control = $("sync-control"), button = $("refresh"), panel = $("body-sync"), listHead = $("list-head");
+  if (!panel || !panel.classList) return;
+  panel.classList.remove("body-sync--align-left", "body-sync--align-right");
+  if (state.view !== "mail" || panel.hidden || !control || !button || !listHead) return;
+  if (typeof button.getBoundingClientRect !== "function" || typeof listHead.getBoundingClientRect !== "function") return;
+  const headRect = listHead.getBoundingClientRect();
+  const btnRect = button.getBoundingClientRect();
+  if (!headRect.width || !btnRect.width) return;
+  const chipsOpen = !!($("list-chips") && !$("list-chips").hidden);
+  const panelWidth = Math.min(340, Math.max(120, headRect.width - 16));
+  const overflowRight = (btnRect.left + panelWidth) - (headRect.right - 8);
+  const overflowLeft = (headRect.left + 8) - (btnRect.right - panelWidth);
+  if (chipsOpen) {
+    if (overflowLeft > 0 && overflowRight <= overflowLeft) {
+      panel.classList.add("body-sync--align-left");
+    }
+  } else if (overflowRight > 0 && overflowLeft <= overflowRight) {
+    panel.classList.add("body-sync--align-right");
+  }
+}
+
+function wireSyncDropdown() {
+  const control = $("sync-control"), button = $("refresh");
+  if (!control || !control.dataset || control.dataset.dropdownWired || typeof control.addEventListener !== "function") return;
+  control.dataset.dropdownWired = "1";
+  const onActivate = () => {
+    suppressBodySync(false);
+    closeMailViewMenu(false);
+    if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+    positionBodySync();
+  };
+  control.addEventListener("pointerenter", onActivate);
+  control.addEventListener("focusin", onActivate);
+  control.addEventListener("pointerleave", () => {
+    const menu = $("mail-view-menu");
+    if (!menu || menu.hidden) suppressBodySync(false);
+  });
+  control.addEventListener("focusout", (event) => {
+    if (control.contains && control.contains(event?.relatedTarget)) return;
+    const menu = $("mail-view-menu");
+    if (!menu || menu.hidden) suppressBodySync(false);
+  });
+  control.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const bodies = $("body-sync");
+    if (!bodies || bodies.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    suppressBodySync(true);
+    if (button && document.activeElement && control.contains && control.contains(document.activeElement)) {
+      if (document.activeElement !== button) button.focus?.({ preventScroll: true });
+      else button.blur?.();
+    }
+  });
+  if (button && typeof button.addEventListener === "function") {
+    button.addEventListener("click", () => {
+      closeMailViewMenu(false);
+      if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+    });
+  }
+}
+
 function closeMailViewMenu(restoreFocus = false) {
-  const menu = $("mail-view-menu"), opener = $("mail-view-open");
+  const menu = $("mail-view-menu"), opener = $("mail-view-open"), control = $("mail-view-control");
+  if (control && control.classList) control.classList.remove("is-open");
   if (!menu || !opener || menu.hidden) return;
   menu.hidden = true;
   opener.setAttribute("aria-expanded", "false");
+  const syncControl = $("sync-control");
+  if (syncControl && !(typeof syncControl.matches === "function" && syncControl.matches(":hover, :focus-within"))) {
+    suppressBodySync(false);
+  }
   if (restoreFocus) opener.focus({ preventScroll: true });
 }
 
@@ -4907,8 +4993,12 @@ function wireMailView() {
   const control = $("mail-view-control"), menu = $("mail-view-menu"), opener = $("mail-view-open");
   if (!control || control.dataset.wired) return;
   control.dataset.wired = "1";
+  wireSyncDropdown();
   const items = [...menu.querySelectorAll("[data-mail-view]")];
   const open = (last = false) => {
+    suppressBodySync(true);
+    if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+    control.classList?.add("is-open");
     menu.classList.remove("mail-view-menu--align-left");
     menu.hidden = false;
     opener.setAttribute("aria-expanded", "true");
@@ -4922,6 +5012,14 @@ function wireMailView() {
     }
     (last ? items[items.length - 1] : items.find(item => item.getAttribute("aria-checked") === "true") || items[0]).focus();
   };
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("toggle", (event) => {
+      if (event.target?.classList?.contains?.("compact-menu") && event.target.matches?.(":popover-open")) {
+        closeMailViewMenu(false);
+        suppressBodySync(true);
+      }
+    }, true);
+  }
   opener.addEventListener("click", () => { if (menu.hidden) open(); else closeMailViewMenu(); });
   opener.addEventListener("keydown", event => {
     if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
@@ -9305,8 +9403,10 @@ async function refreshBodySyncStatus() {
 }
 
 let syncDetailTimer = null;
+let refreshButtonActive = 0;
 function paintSyncControl() {
   clearTimeout(syncDetailTimer);
+  wireSyncDropdown();
   const button = $("refresh");
   const label = $("sync-label");
   const detail = $("sync-detail");
@@ -9326,10 +9426,12 @@ function paintSyncControl() {
   if (label) label.textContent = word;
   if (button) {
     const busy = mail && !state.outbox && !!(sync && sync.state === "syncing");
+    const fetching = !busy && refreshButtonActive > 0;
     const nativeTip = !state.accounts.length && mail && !local ? "Connect an account to sync mail." : text;
     button.disabled = mail && !local && (!state.accounts.length || busy);
-    button.classList.toggle("is-syncing", busy);
-    button.setAttribute("aria-busy", busy ? "true" : "false");
+    button.classList?.toggle("is-syncing", busy);
+    button.classList?.toggle("is-fetching", fetching);
+    button.setAttribute("aria-busy", (busy || fetching) ? "true" : "false");
     button.setAttribute("aria-label", `${word}. ${text}`);
     const line = $("sync-tip-line");
     if (line) line.textContent = nativeTip;
@@ -9444,6 +9546,7 @@ function refreshLog() {
 }
 async function readSupportLog() {
   const status = $("log-status");
+  setButtonBusy("log-refresh", true, "is-fetching");
   try {
     const data = await call("host:getDebugLog", { limit: 200 });
     const lines = data && Array.isArray(data.lines) ? data.lines : [];
@@ -9452,6 +9555,8 @@ async function readSupportLog() {
   } catch (error) {
     paintLog(debugLines);
     status.textContent = "Host log unavailable; only recent renderer lines are shown. " + redactDebugText(error.message);
+  } finally {
+    setButtonBusy("log-refresh", false, "is-fetching");
   }
 }
 function previewSupportLog() {
@@ -14928,8 +15033,12 @@ function paintListPaging() {
   }
   $("list-prev").disabled = state.listLoading || state.listFilterError || state.outbox || state.listOffset === 0;
   $("list-next").disabled = state.listLoading || state.listFilterError || end >= state.listTotal;
-  $("list-sync-more").hidden = !!state.outbox || state.allInbox || state.listSyncDone || selectedFolderNode()?.syncs === false;
-  $("list-sync-more").disabled = state.listLoading || currentFolderSync()?.state === "syncing";
+  const syncMore = $("list-sync-more");
+  const syncMoreBusy = !!(state.listLoading || currentFolderSync()?.state === "syncing");
+  syncMore.hidden = !!state.outbox || state.allInbox || state.listSyncDone || selectedFolderNode()?.syncs === false;
+  syncMore.disabled = syncMoreBusy;
+  syncMore.classList?.toggle("is-loading", syncMoreBusy);
+  syncMore.setAttribute?.("aria-busy", syncMoreBusy ? "true" : "false");
   $("list-page-status").textContent = state.listFilterError ? "Filter results unavailable"
     : state.listLoading ? "Loading messages…"
     : (state.emails.length ? `${(state.listOffset + 1).toLocaleString()}–${end.toLocaleString()} / ${state.listTotal.toLocaleString()} downloaded`
@@ -22489,6 +22598,7 @@ function loadScheduled(options = {}) {
 
 async function readScheduled(request) {
   const gen = scheduledGen += 1;
+  setButtonBusy("scheduled-refresh", true, "is-fetching");
   try {
     const data = await call("mail:listScheduled", { summary: true, ...request, limit: 200 });
     if (gen !== scheduledGen) return;
@@ -22565,6 +22675,8 @@ async function readScheduled(request) {
     retry.onclick = () => loadScheduled();
     item.appendChild(retry);
     $("scheduled").appendChild(item);
+  } finally {
+    setButtonBusy("scheduled-refresh", false, "is-fetching");
   }
 }
 
@@ -23627,97 +23739,103 @@ async function removeAccount() {
 }
 
 async function refresh() {
-  if (state.view === "templates") return window.morrowMailTemplates?.reload();
-  const pages = { calendar: [loadCalendar, "Calendar refreshed."], agent: [() => loadAgent({ overlay: true }), "Agent refreshed."],
-    brain: [loadBrain, "Profile reloaded."], log: [refreshLog, "Log refreshed."],
-    features: [() => { paintFeatureCatalog(); paintShortcuts(); paintCli(); }, "Features refreshed."],
-    folders: [() => loadProviderFolders(accountGen), "Folders and labels refreshed."] };
-  if (pages[state.view]) {
-    const [load, receipt] = pages[state.view];
-    await load();
-    showStatus(receipt);
-    return;
-  }
-  if (state.outbox) {
-    await loadScheduled();
-    showStatus("Outbox is on this computer. It is not a mailbox folder.");
-    return;
-  }
-  if (state.allInbox) {
-    await loadList();
-    showStatus(allAccountMailSyncCopy());
-    return;
-  }
-  const account = selectedAccount();
-  if (!account || !state.folderId) return;
-  if (account.isLocal) { await loadLocalFolders(); renderAccounts(); await loadList(); showStatus("Local Folders refreshed from this computer."); return; }
-  const targetScope = {
-    accountId: account.id,
-    accountLabel: account.email || accountLabel(account),
-    folderId: state.folderId,
-    folderLabel: folderTitle(foldersOf(account), state.folderId),
-  };
-  const syncScopeKey = JSON.stringify([targetScope.accountId, targetScope.folderId || ""]);
-  const priorLastSuccessAt = state.syncScopes.get(syncScopeKey)?.lastSuccessAt;
-  beginSync({ phase: "fetching", ...targetScope });
+  refreshButtonActive += 1;
+  paintSyncControl();
   try {
-    const data = await call("mail:listFromNetwork", {
-      accountId: targetScope.accountId,
-      folderId: targetScope.folderId,
-      limit: LIST_PAGE_SIZE,
-      offset: state.listOffset,
-    });
-    let landedStatus = false;
-    if (data && data.sync) {
-      const now = Date.now();
-      const incoming = { ...targetScope, ...data.sync };
-      if (!incoming.state || incoming.state === "syncing") {
-        incoming.state = "done";
-        incoming.phase = "";
-        incoming.message = "";
-        incoming.lastSuccessAt = incoming.lastSuccessAt || now;
-        incoming.updatedAt = now;
-      } else if (incoming.state === "done" && !incoming.lastSuccessAt) {
-        incoming.lastSuccessAt = now;
+    if (state.view === "templates") return await window.morrowMailTemplates?.reload();
+    const pages = { calendar: [loadCalendar, "Calendar refreshed."], agent: [() => loadAgent({ overlay: true }), "Agent refreshed."],
+      brain: [loadBrain, "Profile reloaded."], log: [refreshLog, "Log refreshed."],
+      features: [() => { paintFeatureCatalog(); paintShortcuts(); paintCli(); }, "Features refreshed."],
+      folders: [() => loadProviderFolders(accountGen), "Folders and labels refreshed."] };
+    if (pages[state.view]) {
+      const [load, receipt] = pages[state.view];
+      await load();
+      showStatus(receipt);
+      return;
+    }
+    if (state.outbox) {
+      await loadScheduled();
+      showStatus("Outbox is on this computer. It is not a mailbox folder.");
+      return;
+    }
+    if (state.allInbox) {
+      await loadList();
+      showStatus(allAccountMailSyncCopy());
+      return;
+    }
+    const account = selectedAccount();
+    if (!account || !state.folderId) return;
+    if (account.isLocal) { await loadLocalFolders(); renderAccounts(); await loadList(); showStatus("Local Folders refreshed from this computer."); return; }
+    const targetScope = {
+      accountId: account.id,
+      accountLabel: account.email || accountLabel(account),
+      folderId: state.folderId,
+      folderLabel: folderTitle(foldersOf(account), state.folderId),
+    };
+    const syncScopeKey = JSON.stringify([targetScope.accountId, targetScope.folderId || ""]);
+    const priorLastSuccessAt = state.syncScopes.get(syncScopeKey)?.lastSuccessAt;
+    beginSync({ phase: "fetching", ...targetScope });
+    try {
+      const data = await call("mail:listFromNetwork", {
+        accountId: targetScope.accountId,
+        folderId: targetScope.folderId,
+        limit: LIST_PAGE_SIZE,
+        offset: state.listOffset,
+      });
+      let landedStatus = false;
+      if (data && data.sync) {
+        const now = Date.now();
+        const incoming = { ...targetScope, ...data.sync };
+        if (!incoming.state || incoming.state === "syncing") {
+          incoming.state = "done";
+          incoming.phase = "";
+          incoming.message = "";
+          incoming.lastSuccessAt = incoming.lastSuccessAt || now;
+          incoming.updatedAt = now;
+        } else if (incoming.state === "done" && !incoming.lastSuccessAt) {
+          incoming.lastSuccessAt = now;
+        }
+        if (!incoming.lastSuccessAt && priorLastSuccessAt) incoming.lastSuccessAt = priorLastSuccessAt;
+        if (!incoming.updatedAt) incoming.updatedAt = now;
+        rememberSyncStatus(incoming);
+        landedStatus = true;
+      } else {
+        const scoped = state.syncScopes.get(syncScopeKey);
+        if (!scoped || scoped.state === "syncing") {
+          const now = Date.now();
+          rememberSyncStatus({
+            ...targetScope,
+            state: "done",
+            lastSuccessAt: now,
+            updatedAt: now,
+          });
+          landedStatus = true;
+        }
       }
-      if (!incoming.lastSuccessAt && priorLastSuccessAt) incoming.lastSuccessAt = priorLastSuccessAt;
-      if (!incoming.updatedAt) incoming.updatedAt = now;
-      rememberSyncStatus(incoming);
-      landedStatus = true;
-    } else {
+      await loadAccounts();
+      paintSyncControl();
+      const settled = state.syncScopes.get(syncScopeKey);
+      if (landedStatus && settled && settled.state !== "syncing") {
+        const line = syncDetail(settled) || syncStatusLabel(settled);
+        if (line) pushDebug("sync", line);
+      }
+    } catch (error) {
+      finishLocalSync("error", error, targetScope);
+      throw error;
+    } finally {
       const scoped = state.syncScopes.get(syncScopeKey);
-      if (!scoped || scoped.state === "syncing") {
+      if (scoped && scoped.state === "syncing") {
         const now = Date.now();
         rememberSyncStatus({
           ...targetScope,
+          ...(priorLastSuccessAt ? { lastSuccessAt: priorLastSuccessAt } : {}),
           state: "done",
-          lastSuccessAt: now,
           updatedAt: now,
         });
-        landedStatus = true;
       }
     }
-    await loadAccounts();
-    paintSyncControl();
-    const settled = state.syncScopes.get(syncScopeKey);
-    if (landedStatus && settled && settled.state !== "syncing") {
-      const line = syncDetail(settled) || syncStatusLabel(settled);
-      if (line) pushDebug("sync", line);
-    }
-  } catch (error) {
-    finishLocalSync("error", error, targetScope);
-    throw error;
   } finally {
-    const scoped = state.syncScopes.get(syncScopeKey);
-    if (scoped && scoped.state === "syncing") {
-      const now = Date.now();
-      rememberSyncStatus({
-        ...targetScope,
-        ...(priorLastSuccessAt ? { lastSuccessAt: priorLastSuccessAt } : {}),
-        state: "done",
-        updatedAt: now,
-      });
-    }
+    refreshButtonActive = Math.max(0, refreshButtonActive - 1);
     paintSyncControl();
   }
 }
@@ -25923,6 +26041,7 @@ async function fetchAiModels() {
   const input = aiSettingsDraft();
   const context = chatgptSettings?.context?.();
   const choicesRevision = aiModelChoicesRevision;
+  setButtonBusy("ai-fetch", true, "is-fetching");
   setAiStatus(aiDirty() ? "Fetching models with the unsaved values in this form…" : "Fetching models…", false);
   try {
     if (aiAuthDraft().authMode === "chatgpt") {
@@ -25948,6 +26067,8 @@ async function fetchAiModels() {
   } catch (error) {
     if (input.authMode !== "chatgpt" && choicesRevision !== aiModelChoicesRevision) return;
     if (aiRequestCurrent(operation, view, input, context)) setAiStatus(error instanceof Error ? error.message : String(error), true);
+  } finally {
+    setButtonBusy("ai-fetch", false, "is-fetching");
   }
 }
 
@@ -25956,6 +26077,7 @@ async function testAiConnection() {
   const view = aiViewRevision;
   const input = aiSettingsDraft();
   const context = chatgptSettings?.context?.();
+  setButtonBusy("ai-test", true, "is-loading");
   setAiStatus("Checking the saved connection…", false);
   try {
     const result = await api.invoke("host:aiTest", { ...input, ...(input.authMode === "chatgpt" ? { accountId: chatgptSettings.accountId() } : {}) });
@@ -25968,6 +26090,8 @@ async function testAiConnection() {
   } catch (error) {
     if (aiRequestCurrent(operation, view, input, context)) setAiStatus(error instanceof Error ? error.message : String(error), true);
     else if (operation === aiOperation && view === aiViewRevision) setAiStatus("Settings changed. Test the current settings again.", false);
+  } finally {
+    setButtonBusy("ai-test", false, "is-loading");
   }
 }
 
@@ -26320,9 +26444,12 @@ function paintMailVacation() {
   $("mail-ooo-status").setAttribute("aria-label", detail);
   $("mail-ooo-status").setAttribute("aria-busy", pending || entry?.retrying ? "true" : "false");
   $("mail-ooo-manage").setAttribute("aria-label", "Manage Out of Office for " + account.email);
-  $("mail-ooo-refresh").setAttribute("aria-label", "Refresh Out of Office status for " + account.email);
-  $("mail-ooo-refresh").disabled = pending;
-  $("mail-ooo-refresh").hidden = !!compact;
+  const oooRefresh = $("mail-ooo-refresh");
+  oooRefresh.setAttribute("aria-label", "Refresh Out of Office status for " + account.email);
+  oooRefresh.disabled = pending;
+  oooRefresh.hidden = !!compact;
+  oooRefresh.classList?.toggle("is-fetching", !!pending);
+  oooRefresh.setAttribute?.("aria-busy", pending ? "true" : "false");
 }
 function releaseVacationRetry(accountId) {
   if (!accountId) return;
@@ -31451,8 +31578,16 @@ function setAgentBusy(busy) {
   const send = $("agent-send");
   const triage = $("agent-triage");
   const input = $("agent-input");
-  if (send) send.disabled = busy;
-  if (triage) triage.disabled = busy;
+  if (send) {
+    send.disabled = busy;
+    send.classList?.toggle("is-loading", !!busy);
+    send.setAttribute?.("aria-busy", busy ? "true" : "false");
+  }
+  if (triage) {
+    triage.disabled = busy;
+    triage.classList?.toggle("is-loading", !!busy);
+    triage.setAttribute?.("aria-busy", busy ? "true" : "false");
+  }
   if (input) input.disabled = busy;
   syncAgentPageBusy();
 }
