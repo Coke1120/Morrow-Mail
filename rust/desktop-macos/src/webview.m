@@ -2335,7 +2335,8 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             BOOL readerBlockedWithSheet = ![self windowShouldClose:testReader] && testReader.attachedSheet == sheet1;
             [testPdf beginSheet:sheet2 completionHandler:nil];
             BOOL pdfBlockedWithSheet = ![self windowShouldClose:testPdf] && testPdf.attachedSheet == sheet2;
-            BOOL readerBlockedByPdfSheet = ![self windowShouldClose:testReader];
+            self.readerWindow = testReaderClean;
+            BOOL readerBlockedByPdfSheet = testReaderClean.attachedSheet == nil && ![self windowShouldClose:testReaderClean];
             [testReader endSheet:sheet1 returnCode:NSModalResponseCancel];
             [testPdf endSheet:sheet2 returnCode:NSModalResponseCancel];
             self.readerWindow = testReaderClean;

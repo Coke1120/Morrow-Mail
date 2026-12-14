@@ -1488,8 +1488,11 @@ fn finalize_bridge_reply(
         if !matches!(source, Source::ReceiptPdf(_)) {
             close_receipt(receipt, receipts, backend);
         }
-        let closed_existing = matches!(source, Source::Reader(_))
-            || close_reader_window(reader, backend, active_dialogs);
+        let closed_existing = if matches!(source, Source::Reader(_)) {
+            !active_dialogs.is_slot_occupied(DialogSlot::Reader)
+        } else {
+            close_reader_window(reader, backend, active_dialogs)
+        };
         if !closed_existing {
             reply = serde_json::json!({ "error": "Close the open Reader dialog before opening another message." });
         } else {
@@ -2651,7 +2654,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .map_err(|e| e.to_string())
                         .and_then(|script| view.evaluate_script(&script).map_err(|e| e.to_string()))
                     {
-                        *result = Err(error);
+                        result = Err(error);
                         *control = ControlFlow::Exit;
                     }
                 }
@@ -2839,8 +2842,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let request: Value = serde_json::from_str(&body).unwrap_or_default();
                 let channel = request["channel"].as_str().unwrap_or_default();
-                if matches!(source, Source::Main | Source::ReceiptPdf(_))
-                    && request["operation"] == "invoke"
+                if matches!(
+                    source,
+                    Source::Main | Source::ReceiptPdf(_) | Source::Reader(_)
+                ) && request["operation"] == "invoke"
                     && channel == "reader:open"
                     && active_dialogs.cancel_slot(
                         DialogSlot::Reader,
