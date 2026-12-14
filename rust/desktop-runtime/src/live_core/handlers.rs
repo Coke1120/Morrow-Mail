@@ -430,6 +430,12 @@ pub fn reply_with_key_with_shell_save_auth<E: PlatformEffects>(
     shell_save_authorized: bool,
 ) -> Value {
     core.with_session(|session| session.ensure_window(window_key));
+    if window_key.window() != Window::Translate
+        && body.get("operation").and_then(Value::as_str) == Some("subscribe")
+        && body.get("channel").and_then(Value::as_str) == Some("translate:update")
+    {
+        return json!({ "error": "Unsupported channel" });
+    }
     if let Some(mut control_reply) =
         core.with_session(|session| session.handle_subscription_control(window_key, body))
     {
@@ -658,11 +664,17 @@ fn reply_reader<E: PlatformEffects>(
         "mail:cancelSummary" => {
             ai_summary_translate::handle_cancel_summary(core, window_key, payload, true)
         }
-        "mail:translateStart" => {
-            ai_summary_translate::handle_translate_start(core, window_key, payload, true)
-        }
-        "mail:translateCancel" => {
-            ai_summary_translate::handle_translate_cancel(core, window_key, payload)
+        "mail:translateStart" | "mail:translateCancel" => {
+            if let Err(err) =
+                ai_summary_translate::validate_reader_translate_scope(Some(&seed), payload)
+            {
+                return err;
+            }
+            if channel == "mail:translateStart" {
+                ai_summary_translate::handle_translate_start(core, window_key, payload, true)
+            } else {
+                ai_summary_translate::handle_translate_cancel(core, window_key, payload)
+            }
         }
         "reader:copyLocalMessageLink" => {
             if payload.get("link").is_some() || !matches_reader_email(&seed, payload, "messageId") {

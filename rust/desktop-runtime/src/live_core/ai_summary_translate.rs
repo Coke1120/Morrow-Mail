@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -78,12 +78,16 @@ pub(crate) struct ActiveSummaryHandle {
 pub(crate) struct ActiveTranslateHandle {
     pub(crate) origin_window_key: WindowKey,
     pub(crate) from_reader: bool,
+    pub(crate) reader_email: Option<(String, String)>,
     pub(crate) cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
 pub(crate) struct TranslateSnapState {
     pub(crate) req_id: String,
+    pub(crate) owner_window: WindowKey,
+    pub(crate) from_reader: bool,
+    pub(crate) reader_email: Option<(String, String)>,
     pub(crate) updated_at_ms: u64,
     pub(crate) snapshot: Value,
 }
@@ -124,16 +128,40 @@ pub(crate) struct PromiseReview {
     phase: PromisePhase,
 }
 
+fn finalize_cancelled_snapshot_in_state(
+    state: &mut super::LiveState,
+    cancel_msg: &str,
+) -> Option<Value> {
+    let mut snap_state = state.latest_translate_snapshot.take()?;
+    state.next_translate_seq = state.next_translate_seq.saturating_add(1).max(2);
+    snap_state.snapshot["seq"] = json!(state.next_translate_seq);
+    snap_state.snapshot["pending"] = json!(false);
+    snap_state.snapshot["error"] = json!(cancel_msg);
+    snap_state.updated_at_ms = now_epoch_ms();
+    let snap = snap_state.snapshot.clone();
+    state.latest_translate_snapshot = Some(snap_state);
+    Some(snap)
+}
+
+fn broadcast_translate_snapshot<E: PlatformEffects>(core: &LiveCore<E>, snap: Value) {
+    let outcome = core.with_session(|session| session.broadcast("translate:update", snap));
+    if outcome.is_ok_and(|o| o.queued > 0) {
+        core.notify_event_wake();
+    }
+}
+
 pub(crate) fn cancel_window_tasks<E: PlatformEffects>(core: &LiveCore<E>, window_key: WindowKey) {
     // Opening a new Translate window closes the previous Translate window asynchronously;
     // do not cancel an active translation solely because a Translate window closed.
     if window_key.window() == Window::Translate {
         return;
     }
-    core.with_state(|state| {
-        state.active_translations.retain(|_, handle| {
+    let cancel_snap = core.with_state(|state| {
+        let mut cancelled_reqs = Vec::new();
+        state.active_translations.retain(|req_id, handle| {
             if handle.origin_window_key == window_key {
                 handle.cancelled.store(true, Ordering::Release);
+                cancelled_reqs.push(req_id.clone());
                 false
             } else {
                 true
@@ -156,14 +184,30 @@ pub(crate) fn cancel_window_tasks<E: PlatformEffects>(core: &LiveCore<E>, window
         if let Some(review) = state.compose_promise_reviews.remove(&window_key) {
             review.cancelled.store(true, Ordering::Release);
         }
+        let should_finalize_snap = state.latest_translate_snapshot.as_ref().is_some_and(|s| {
+            s.snapshot["pending"].as_bool() == Some(true)
+                && (cancelled_reqs.iter().any(|id| id == &s.req_id)
+                    || (s.owner_window == window_key
+                        && !state.active_translations.contains_key(&s.req_id)))
+        });
+        if should_finalize_snap {
+            finalize_cancelled_snapshot_in_state(state, "Translation cancelled.")
+        } else {
+            None
+        }
     });
+    if let Some(snap) = cancel_snap {
+        broadcast_translate_snapshot(core, snap);
+    }
 }
 
 pub(crate) fn cancel_reader_tasks<E: PlatformEffects>(core: &LiveCore<E>) {
-    core.with_state(|state| {
-        state.active_translations.retain(|_, handle| {
+    let cancel_snap = core.with_state(|state| {
+        let mut cancelled_reqs = Vec::new();
+        state.active_translations.retain(|req_id, handle| {
             if handle.from_reader {
                 handle.cancelled.store(true, Ordering::Release);
+                cancelled_reqs.push(req_id.clone());
                 false
             } else {
                 true
@@ -178,7 +222,20 @@ pub(crate) fn cancel_reader_tasks<E: PlatformEffects>(core: &LiveCore<E>) {
             }
         });
         state.summary_plans.retain(|_, plan| !plan.from_reader);
+        let should_finalize_snap = state.latest_translate_snapshot.as_ref().is_some_and(|s| {
+            s.snapshot["pending"].as_bool() == Some(true)
+                && (cancelled_reqs.iter().any(|id| id == &s.req_id)
+                    || (s.from_reader && !state.active_translations.contains_key(&s.req_id)))
+        });
+        if should_finalize_snap {
+            finalize_cancelled_snapshot_in_state(state, "Translation cancelled.")
+        } else {
+            None
+        }
     });
+    if let Some(snap) = cancel_snap {
+        broadcast_translate_snapshot(core, snap);
+    }
 }
 
 pub(crate) fn maybe_attach_translate_replay_events<E: PlatformEffects>(
@@ -913,59 +970,152 @@ pub(crate) struct OwnedNode {
 }
 
 #[derive(Clone)]
-struct TranslateSourceState {
+pub(crate) struct TranslateSourceState {
     subject: String,
     nodes: Vec<OwnedNode>,
-    origin_window_key: WindowKey,
+    owner_window: WindowKey,
     from_reader: bool,
+    reader_email: Option<(String, String)>,
 }
 
-static TRANSLATE_SOURCES: OnceLock<Mutex<HashMap<(usize, String), TranslateSourceState>>> =
-    OnceLock::new();
+const MAX_TRANSLATE_SOURCES: usize = 16;
 
-fn translate_sources_map() -> &'static Mutex<HashMap<(usize, String), TranslateSourceState>> {
-    TRANSLATE_SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+fn reader_seed_email(seed: Option<&Value>) -> Option<(String, String)> {
+    let seed = seed?;
+    let acc = seed
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let msg = seed
+        .get("messageId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    Some((acc.to_owned(), msg.to_owned()))
 }
 
-fn core_scope_id<E: PlatformEffects>(core: &LiveCore<E>) -> usize {
-    Arc::as_ptr(&core.state) as usize
-}
-
-fn take_or_clone_translate_source<E: PlatformEffects>(
-    core: &LiveCore<E>,
-    req_id: &str,
-) -> Option<TranslateSourceState> {
-    let key = (core_scope_id(core), req_id.to_owned());
-    let guard = match translate_sources_map().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
+pub(crate) fn validate_reader_translate_scope(
+    seed: Option<&Value>,
+    payload: &Value,
+) -> Result<(String, String), Value> {
+    let Some(seed_email) = reader_seed_email(seed) else {
+        return Err(json!({ "error": "Reader is closed" }));
     };
-    guard.get(&key).cloned()
+    for key in ["accountId", "emailId", "messageId"] {
+        let expected = if key == "accountId" {
+            seed_email.0.as_str()
+        } else {
+            seed_email.1.as_str()
+        };
+        if payload
+            .get(key)
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| v.as_str() != Some(expected))
+        {
+            return Err(json!({ "error": "Unknown message" }));
+        }
+    }
+    Ok(seed_email)
 }
 
-fn store_translate_source<E: PlatformEffects>(
-    core: &LiveCore<E>,
+fn translate_owner_matches(
+    owner_window: WindowKey,
+    owner_from_reader: bool,
+    owner_reader_email: Option<&(String, String)>,
+    caller_window_key: WindowKey,
+    caller_from_reader: bool,
+    caller_reader_email: Option<&(String, String)>,
+    allow_translate_window_switch: bool,
+) -> bool {
+    if allow_translate_window_switch && caller_window_key.window() == Window::Translate {
+        return true;
+    }
+    owner_window == caller_window_key
+        && owner_from_reader == caller_from_reader
+        && (!caller_from_reader || owner_reader_email == caller_reader_email)
+}
+
+fn verify_translate_req_ownership(
+    state: &super::LiveState,
+    req_id: &str,
+    caller_window_key: WindowKey,
+    caller_from_reader: bool,
+    caller_reader_email: Option<&(String, String)>,
+    allow_translate_window_switch: bool,
+) -> bool {
+    if let Some(src) = state.translate_sources.get(req_id) {
+        if !translate_owner_matches(
+            src.owner_window,
+            src.from_reader,
+            src.reader_email.as_ref(),
+            caller_window_key,
+            caller_from_reader,
+            caller_reader_email,
+            allow_translate_window_switch,
+        ) {
+            return false;
+        }
+    }
+    if let Some(handle) = state.active_translations.get(req_id) {
+        if !translate_owner_matches(
+            handle.origin_window_key,
+            handle.from_reader,
+            handle.reader_email.as_ref(),
+            caller_window_key,
+            caller_from_reader,
+            caller_reader_email,
+            allow_translate_window_switch,
+        ) {
+            return false;
+        }
+    }
+    if let Some(snap) = state
+        .latest_translate_snapshot
+        .as_ref()
+        .filter(|s| s.req_id == req_id)
+    {
+        if !translate_owner_matches(
+            snap.owner_window,
+            snap.from_reader,
+            snap.reader_email.as_ref(),
+            caller_window_key,
+            caller_from_reader,
+            caller_reader_email,
+            allow_translate_window_switch,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn store_translate_source_in_state(
+    state: &mut super::LiveState,
     req_id: &str,
     src: TranslateSourceState,
 ) {
-    let scope = core_scope_id(core);
-    let key = (scope, req_id.to_owned());
-    let mut guard = match translate_sources_map().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    let scoped_count = guard.keys().filter(|(s, _)| *s == scope).count();
-    if scoped_count >= 16 && !guard.contains_key(&key) {
-        if let Some(evict) = guard.keys().find(|(s, _)| *s == scope).cloned() {
-            guard.remove(&evict);
+    if !state.translate_sources.contains_key(req_id)
+        && state.translate_sources.len() >= MAX_TRANSLATE_SOURCES
+    {
+        let evict_pos = state
+            .translate_source_order
+            .iter()
+            .position(|id| !state.active_translations.contains_key(id))
+            .unwrap_or(0);
+        if let Some(evict_id) = state.translate_source_order.remove(evict_pos) {
+            state.translate_sources.remove(&evict_id);
+        } else if let Some(evict_id) = state.translate_sources.keys().next().cloned() {
+            state.translate_sources.remove(&evict_id);
         }
     }
-    if guard.len() >= 128 && !guard.contains_key(&key) {
-        if let Some(evict) = guard.keys().next().cloned() {
-            guard.remove(&evict);
-        }
+    if let Some(pos) = state
+        .translate_source_order
+        .iter()
+        .position(|id| id == req_id)
+    {
+        state.translate_source_order.remove(pos);
     }
-    guard.insert(key, src);
+    state.translate_source_order.push_back(req_id.to_owned());
+    state.translate_sources.insert(req_id.to_owned(), src);
 }
 
 #[derive(Clone)]
@@ -978,6 +1128,8 @@ struct OwnedPiece {
 struct TranslateFinalizeGuard<'a, E: PlatformEffects> {
     core: &'a LiveCore<E>,
     origin_window_key: WindowKey,
+    from_reader: bool,
+    reader_email: Option<(String, String)>,
     req_id: String,
     subject: String,
     target_lang: Language,
@@ -1009,6 +1161,10 @@ impl<E: PlatformEffects> Drop for TranslateFinalizeGuard<'_, E> {
             );
             publish_translate_snapshot(
                 self.core,
+                self.origin_window_key,
+                self.from_reader,
+                self.reader_email.clone(),
+                Some(&self.cancelled),
                 &self.req_id,
                 &self.subject,
                 self.target_lang,
@@ -1041,44 +1197,101 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
         Err(msg) => return json!({ "value": super::error_envelope("translate-language", msg) }),
     };
 
-    let stored_source = if payload.get("nodes").is_none() {
-        take_or_clone_translate_source(core, req_id)
+    let caller_is_reader = from_reader || origin_window_key.window() == Window::Reader;
+    let has_nodes = payload.get("nodes").is_some();
+    let allow_translate_switch =
+        !has_nodes && origin_window_key.window() == Window::Translate;
+
+    let caller_reader_email = if caller_is_reader {
+        match core.with_state(|state| {
+            validate_reader_translate_scope(state.reader_seed.as_ref(), payload)
+        }) {
+            Ok(seed_email) => Some(seed_email),
+            Err(err) => return err,
+        }
     } else {
         None
     };
-    let (owned_nodes, stored_subject, effective_origin_key, effective_from_reader) =
-        if payload.get("nodes").is_some() {
-            let raw_nodes = payload["nodes"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let parsed: Vec<OwnedNode> = raw_nodes
-                .iter()
-                .filter_map(|item| {
-                    let id = item["node_id"].as_str()?;
-                    let text = item["text"].as_str().unwrap_or_default();
-                    (!id.is_empty() && !text.is_empty()).then(|| OwnedNode {
-                        node_id: id.to_owned(),
-                        text: text.to_owned(),
-                    })
-                })
-                .collect();
-            (parsed, None, origin_window_key, from_reader)
-        } else if let Some(stored) = stored_source {
-            (
-                stored.nodes,
-                Some(stored.subject),
-                stored.origin_window_key,
-                stored.from_reader,
-            )
+
+    let source_check = core.with_state(|state| {
+        if !verify_translate_req_ownership(
+            state,
+            req_id,
+            origin_window_key,
+            caller_is_reader,
+            caller_reader_email.as_ref(),
+            allow_translate_switch,
+        ) {
+            return Err(super::error_envelope(
+                "translate-forbidden",
+                "Translation does not belong to this window.",
+            ));
+        }
+        if has_nodes {
+            Ok(None)
+        } else if let Some(stored) = state.translate_sources.get(req_id).cloned() {
+            Ok(Some(stored))
         } else {
-            (Vec::new(), None, origin_window_key, from_reader)
-        };
+            Err(super::error_envelope(
+                "translate-invalid",
+                "Translation source is unavailable.",
+            ))
+        }
+    });
+    let stored_source = match source_check {
+        Ok(src) => src,
+        Err(envelope) => return json!({ "value": envelope }),
+    };
+
+    let (
+        owned_nodes,
+        stored_subject,
+        effective_origin_key,
+        effective_from_reader,
+        effective_reader_email,
+    ) = if has_nodes {
+        let raw_nodes = payload["nodes"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let parsed: Vec<OwnedNode> = raw_nodes
+            .iter()
+            .filter_map(|item| {
+                let id = item["node_id"].as_str()?;
+                let text = item["text"].as_str().unwrap_or_default();
+                (!id.is_empty() && !text.is_empty()).then(|| OwnedNode {
+                    node_id: id.to_owned(),
+                    text: text.to_owned(),
+                })
+            })
+            .collect();
+        (
+            parsed,
+            None,
+            origin_window_key,
+            caller_is_reader,
+            caller_reader_email.clone(),
+        )
+    } else if let Some(stored) = stored_source {
+        (
+            stored.nodes,
+            Some(stored.subject),
+            stored.owner_window,
+            stored.from_reader,
+            stored.reader_email,
+        )
+    } else {
+        unreachable!("missing stored_source rejected above")
+    };
 
     if owned_nodes.is_empty() {
         if core.live_draft_worker_enabled() {
             publish_translate_snapshot(
                 core,
+                effective_origin_key,
+                effective_from_reader,
+                effective_reader_email,
+                None,
                 req_id,
                 stored_subject.as_deref().unwrap_or(""),
                 target_lang,
@@ -1124,6 +1337,7 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
     let handle = ActiveTranslateHandle {
         origin_window_key: effective_origin_key,
         from_reader: effective_from_reader,
+        reader_email: effective_reader_email.clone(),
         cancelled: Arc::clone(&cancelled),
     };
     let reader_subject = if effective_from_reader {
@@ -1146,21 +1360,39 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
         .or(stored_subject)
         .unwrap_or(reader_subject);
 
-    store_translate_source(
-        core,
-        req_id,
-        TranslateSourceState {
-            subject: subject.clone(),
-            nodes: owned_nodes.clone(),
-            origin_window_key: effective_origin_key,
-            from_reader: effective_from_reader,
-        },
-    );
-    core.with_state(|state| {
+    let insert_res = core.with_state(|state| {
+        if !verify_translate_req_ownership(
+            state,
+            req_id,
+            origin_window_key,
+            caller_is_reader,
+            caller_reader_email.as_ref(),
+            allow_translate_switch,
+        ) {
+            return Err(super::error_envelope(
+                "translate-forbidden",
+                "Translation does not belong to this window.",
+            ));
+        }
+        store_translate_source_in_state(
+            state,
+            req_id,
+            TranslateSourceState {
+                subject: subject.clone(),
+                nodes: owned_nodes.clone(),
+                owner_window: effective_origin_key,
+                from_reader: effective_from_reader,
+                reader_email: effective_reader_email.clone(),
+            },
+        );
         if let Some(prev) = state.active_translations.insert(req_id.to_owned(), handle) {
             prev.cancelled.store(true, Ordering::Release);
         }
+        Ok(())
     });
+    if let Err(envelope) = insert_res {
+        return json!({ "value": envelope });
+    }
 
     if !core.live_draft_worker_enabled() {
         return json!({
@@ -1194,6 +1426,10 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
     );
     publish_translate_snapshot(
         core,
+        effective_origin_key,
+        effective_from_reader,
+        effective_reader_email.clone(),
+        Some(&cancelled),
         req_id,
         &subject,
         target_lang,
@@ -1208,6 +1444,7 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
     let worker_core = core.clone_without_scheduler();
     let req_id_owned = req_id.to_owned();
     let cancel_flag = Arc::clone(&cancelled);
+    let worker_reader_email = effective_reader_email.clone();
     let spawn_res = thread::Builder::new()
         .name("morrow-ai-translate".to_owned())
         .spawn(move || {
@@ -1215,6 +1452,8 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
                 run_live_translate(
                     &worker_core,
                     effective_origin_key,
+                    effective_from_reader,
+                    worker_reader_email,
                     &req_id_owned,
                     target_lang,
                     subject,
@@ -1227,8 +1466,24 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
             }));
         });
     if spawn_res.is_err() {
-        let _ = remove_if_same_translate_handle(core, req_id, &cancelled);
+        let still_active = remove_if_same_translate_handle(core, req_id, &cancelled);
         cancelled.store(true, Ordering::Release);
+        if still_active {
+            let err_snap = core.with_state(|state| {
+                if state
+                    .latest_translate_snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.req_id == req_id && s.snapshot["pending"] == true)
+                {
+                    finalize_cancelled_snapshot_in_state(state, "Could not start translation.")
+                } else {
+                    None
+                }
+            });
+            if let Some(snap) = err_snap {
+                broadcast_translate_snapshot(core, snap);
+            }
+        }
         return json!({
             "value": super::error_envelope("translate-worker-unavailable", "Could not start translation.")
         });
@@ -1266,18 +1521,43 @@ pub(crate) fn handle_translate_cancel<E: PlatformEffects>(
         return json!({ "value": { "success": true, "data": true, "cancelled": false } });
     }
 
-    let removed_origin = core.with_state(|state| {
+    let caller_is_reader = caller_window_key.window() == Window::Reader;
+    let caller_reader_email = if caller_is_reader {
+        match core.with_state(|state| {
+            validate_reader_translate_scope(state.reader_seed.as_ref(), payload)
+        }) {
+            Ok(seed_email) => Some(seed_email),
+            Err(err) => return err,
+        }
+    } else {
+        None
+    };
+
+    let cancel_msg = "Translation cancelled.";
+    let (removed_origin, cancel_snap) = core.with_state(|state| {
         let allow = state.active_translations.get(req_id).is_some_and(|handle| {
             caller_window_key.window() == Window::Translate
-                || handle.origin_window_key == caller_window_key
+                || (handle.origin_window_key == caller_window_key
+                    && handle.from_reader == caller_is_reader
+                    && (!caller_is_reader || handle.reader_email == caller_reader_email))
         });
         if allow {
-            state.active_translations.remove(req_id).map(|handle| {
+            let removed_origin = state.active_translations.remove(req_id).map(|handle| {
                 handle.cancelled.store(true, Ordering::Release);
                 handle.origin_window_key
-            })
+            });
+            let snap = if state
+                .latest_translate_snapshot
+                .as_ref()
+                .is_some_and(|s| s.req_id == req_id)
+            {
+                finalize_cancelled_snapshot_in_state(state, cancel_msg)
+            } else {
+                None
+            };
+            (removed_origin, snap)
         } else {
-            None
+            (None, None)
         }
     });
 
@@ -1285,37 +1565,14 @@ pub(crate) fn handle_translate_cancel<E: PlatformEffects>(
         return json!({ "value": { "success": true, "data": true, "cancelled": false } });
     };
 
-    let cancel_msg = "Translation cancelled.";
     let cancel_ev = json!({
         "reqId": req_id,
         "type": "error",
         "message": cancel_msg,
     });
 
-    let cancel_snap = core.with_state(|state| {
-        let existing = state
-            .latest_translate_snapshot
-            .as_ref()
-            .filter(|s| s.req_id == req_id)
-            .map(|s| s.snapshot.clone());
-        existing.map(|mut snap| {
-            state.next_translate_seq = state.next_translate_seq.saturating_add(1);
-            snap["seq"] = json!(state.next_translate_seq);
-            snap["pending"] = json!(false);
-            snap["error"] = json!(cancel_msg);
-            state.latest_translate_snapshot = Some(TranslateSnapState {
-                req_id: req_id.to_owned(),
-                updated_at_ms: now_epoch_ms(),
-                snapshot: snap.clone(),
-            });
-            snap
-        })
-    });
     if let Some(snap) = cancel_snap {
-        core.with_session(|session| {
-            let _ = session.broadcast("translate:update", snap);
-        });
-        core.notify_event_wake();
+        broadcast_translate_snapshot(core, snap);
     }
 
     if caller_window_key == origin_window_key {
@@ -1333,6 +1590,8 @@ pub(crate) fn handle_translate_cancel<E: PlatformEffects>(
 fn run_live_translate<E: PlatformEffects>(
     core: &LiveCore<E>,
     origin_window_key: WindowKey,
+    from_reader: bool,
+    reader_email: Option<(String, String)>,
     req_id: &str,
     target_lang: Language,
     subject: String,
@@ -1345,6 +1604,8 @@ fn run_live_translate<E: PlatformEffects>(
     let mut guard = TranslateFinalizeGuard {
         core,
         origin_window_key,
+        from_reader,
+        reader_email,
         req_id: req_id.to_owned(),
         subject,
         target_lang,
@@ -1468,6 +1729,10 @@ fn run_live_translate<E: PlatformEffects>(
                         );
                         publish_translate_snapshot(
                             core,
+                            guard.origin_window_key,
+                            guard.from_reader,
+                            guard.reader_email.clone(),
+                            Some(&cancelled),
                             req_id,
                             &guard.subject,
                             guard.target_lang,
@@ -1505,6 +1770,10 @@ fn run_live_translate<E: PlatformEffects>(
         );
         publish_translate_snapshot(
             core,
+            guard.origin_window_key,
+            guard.from_reader,
+            guard.reader_email.clone(),
+            Some(&cancelled),
             req_id,
             &guard.subject,
             guard.target_lang,
@@ -1654,6 +1923,10 @@ fn translate_batch_recursive<E: PlatformEffects>(
                     );
                     publish_translate_snapshot(
                         guard.core,
+                        guard.origin_window_key,
+                        guard.from_reader,
+                        guard.reader_email.clone(),
+                        Some(cancelled),
                         &guard.req_id,
                         &guard.subject,
                         guard.target_lang,
@@ -1788,6 +2061,10 @@ fn recover_translate_batch<E: PlatformEffects>(
                         );
                         publish_translate_snapshot(
                             guard.core,
+                            guard.origin_window_key,
+                            guard.from_reader,
+                            guard.reader_email.clone(),
+                            Some(cancelled),
                             &guard.req_id,
                             &guard.subject,
                             guard.target_lang,
@@ -1862,6 +2139,10 @@ fn fail_translate_with_guard<E: PlatformEffects>(
         );
         publish_translate_snapshot(
             guard.core,
+            guard.origin_window_key,
+            guard.from_reader,
+            guard.reader_email.clone(),
+            Some(&guard.cancelled),
             &guard.req_id,
             &guard.subject,
             guard.target_lang,
@@ -1896,6 +2177,10 @@ fn emit_translate_to_origin<E: PlatformEffects>(
 #[allow(clippy::too_many_arguments)]
 fn publish_translate_snapshot<E: PlatformEffects>(
     core: &LiveCore<E>,
+    owner_window: WindowKey,
+    from_reader: bool,
+    reader_email: Option<(String, String)>,
+    cancelled: Option<&AtomicBool>,
     req_id: &str,
     subject: &str,
     target_lang: Language,
@@ -1907,6 +2192,9 @@ fn publish_translate_snapshot<E: PlatformEffects>(
     total: usize,
 ) {
     let snap = core.with_state(|state| {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return None;
+        }
         state.next_translate_seq = state.next_translate_seq.saturating_add(1).max(2);
         let snap = json!({
             "seq": state.next_translate_seq,
@@ -1923,14 +2211,16 @@ fn publish_translate_snapshot<E: PlatformEffects>(
         });
         state.latest_translate_snapshot = Some(TranslateSnapState {
             req_id: req_id.to_owned(),
+            owner_window,
+            from_reader,
+            reader_email,
             updated_at_ms: now_epoch_ms(),
             snapshot: snap.clone(),
         });
-        snap
+        Some(snap)
     });
-    let outcome = core.with_session(|session| session.broadcast("translate:update", snap));
-    if outcome.is_ok_and(|o| o.queued > 0) {
-        core.notify_event_wake();
+    if let Some(snap) = snap {
+        broadcast_translate_snapshot(core, snap);
     }
 }
 
@@ -3670,5 +3960,436 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn reader_cannot_hijack_main_or_other_reader_translate_req_id_or_subscribe_updates() {
+        let dir = temp_profile();
+        let (addr, _srv) = spawn_http_script_server(|mut stream, _| {
+            let (_hdr, body) = read_http_request(&mut stream);
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            let req_nodes: Vec<Value> =
+                serde_json::from_str(parsed["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let rows: Vec<Value> = req_nodes
+                .iter()
+                .map(|n| {
+                    json!({
+                        "node_id": n["node_id"],
+                        "text": format!("譯:{}", n["text"].as_str().unwrap())
+                    })
+                })
+                .collect();
+            let payload = json!({
+                "choices": [{
+                    "message": { "content": json!({ "translations": rows }).to_string() },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let core = LiveCore::new(dir.path().to_owned(), AiTestEffects::default()).unwrap();
+        core.enable_live_draft_worker();
+        write_api_key_config(&core, &format!("http://{addr}/v1"), "test-model");
+
+        let reader_one = WindowKey::Reader(10);
+        let reader_two = WindowKey::Reader(20);
+        let translate_key = WindowKey::Translate(30);
+        core.with_state(|s| {
+            s.reader_seed = Some(json!({
+                "accountId": "acc-r",
+                "messageId": "msg-r1",
+                "subject": "Reader Subject"
+            }));
+        });
+
+        // Reader cannot subscribe to translate:update broadcasts.
+        let sub_reader = core.reply_for_key(
+            reader_one,
+            &json!({ "operation": "subscribe", "channel": "translate:update" }),
+        );
+        assert_eq!(sub_reader["error"], "Unsupported channel", "{sub_reader}");
+
+        let _ = core.reply_for_key(
+            translate_key,
+            &json!({ "operation": "subscribe", "channel": "translate:update" }),
+        );
+
+        // Window::Main starts tr-main-secret.
+        let main_start = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-main-secret",
+                    "subject": "Main Confidential",
+                    "targetLanguage": "en",
+                    "nodes": [{ "node_id": "n1", "text": "Confidential Main Body" }]
+                }
+            }),
+        );
+        assert_eq!(main_start["value"]["success"], true, "{main_start}");
+        let main_evs = collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+            evs.iter().any(|e| {
+                e["payload"]["reqId"] == "tr-main-secret" && e["payload"]["pending"] == false
+            })
+        });
+        assert_eq!(
+            main_evs.last().unwrap()["payload"]["original"],
+            "Confidential Main Body"
+        );
+
+        // 1. Reader omitting nodes with Main's reqId must fail closed without leaking/publishing.
+        let hijack_no_nodes = core.reply_for_key(
+            reader_one,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-main-secret",
+                    "targetLanguage": "ja"
+                }
+            }),
+        );
+        assert_eq!(hijack_no_nodes["value"]["success"], false, "{hijack_no_nodes}");
+        assert_eq!(
+            hijack_no_nodes["value"]["error"]["code"],
+            "translate-forbidden"
+        );
+        assert!(core.with_session(|s| s.drain_window(translate_key)).is_empty());
+
+        // 2. Reader providing nodes with Main's reqId must fail closed without overwriting Main's cache/task.
+        let hijack_with_nodes = core.reply_for_key(
+            reader_one,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-main-secret",
+                    "targetLanguage": "ja",
+                    "nodes": [{ "node_id": "n1", "text": "Attacker Overwrite" }]
+                }
+            }),
+        );
+        assert_eq!(
+            hijack_with_nodes["value"]["success"], false,
+            "{hijack_with_nodes}"
+        );
+        assert_eq!(
+            hijack_with_nodes["value"]["error"]["code"],
+            "translate-forbidden"
+        );
+        assert!(core.with_session(|s| s.drain_window(translate_key)).is_empty());
+
+        // 3. Reader with mismatched accountId/emailId in payload fails closed on translateStart.
+        let bad_scope = core.reply_for_key(
+            reader_one,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-r1-bad",
+                    "accountId": "acc-other",
+                    "emailId": "msg-r1",
+                    "targetLanguage": "ja",
+                    "nodes": [{ "node_id": "n1", "text": "Hi" }]
+                }
+            }),
+        );
+        assert_eq!(bad_scope["error"], "Unknown message", "{bad_scope}");
+
+        // 4. Window::Translate can still switch targetLanguage on Main's untouched cached source.
+        let tr_switch = core.reply_for_key(
+            translate_key,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "tr-main-secret", "targetLanguage": "ja" }
+            }),
+        );
+        assert_eq!(tr_switch["value"]["success"], true, "{tr_switch}");
+        let switch_evs = collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+            evs.iter().any(|e| {
+                e["payload"]["reqId"] == "tr-main-secret"
+                    && e["payload"]["targetLanguage"] == "ja"
+                    && e["payload"]["pending"] == false
+            })
+        });
+        assert_eq!(
+            switch_evs.last().unwrap()["payload"]["translated"],
+            "譯:Confidential Main Body"
+        );
+
+        // 5. Reader-owned translation is isolated from other Reader windows, switched Reader messages, and Main.
+        let r1_start = core.reply_for_key(
+            reader_one,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-r1-own",
+                    "targetLanguage": "en",
+                    "nodes": [{ "node_id": "n1", "text": "Reader Secret" }]
+                }
+            }),
+        );
+        assert_eq!(r1_start["value"]["success"], true, "{r1_start}");
+        let _ = collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+            evs.iter()
+                .any(|e| e["payload"]["reqId"] == "tr-r1-own" && e["payload"]["pending"] == false)
+        });
+
+        let r2_hijack = core.reply_for_key(
+            reader_two,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "tr-r1-own", "targetLanguage": "fr" }
+            }),
+        );
+        assert_eq!(
+            r2_hijack["value"]["error"]["code"],
+            "translate-forbidden",
+            "{r2_hijack}"
+        );
+
+        let main_hijack = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "tr-r1-own", "targetLanguage": "fr" }
+            }),
+        );
+        assert_eq!(
+            main_hijack["value"]["error"]["code"],
+            "translate-forbidden",
+            "{main_hijack}"
+        );
+
+        // Switching Reader to a different message blocks reusing the previous message's reqId.
+        core.with_state(|s| {
+            s.reader_seed = Some(json!({
+                "accountId": "acc-r",
+                "messageId": "msg-r2",
+                "subject": "Other Message"
+            }));
+        });
+        let switched_msg_hijack = core.reply_for_key(
+            reader_one,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "tr-r1-own", "targetLanguage": "fr" }
+            }),
+        );
+        assert_eq!(
+            switched_msg_hijack["value"]["error"]["code"],
+            "translate-forbidden",
+            "{switched_msg_hijack}"
+        );
+
+        // Reader omitting nodes on an unknown reqId fails closed without publishing a snapshot.
+        let unknown_no_nodes = core.reply_for_key(
+            reader_one,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "tr-unknown", "targetLanguage": "fr" }
+            }),
+        );
+        assert_eq!(unknown_no_nodes["value"]["success"], false);
+        assert_eq!(unknown_no_nodes["value"]["error"]["code"], "translate-invalid");
+    }
+
+    #[test]
+    fn cancel_reader_and_window_tasks_clear_pending_translate_snapshot_without_duplicate_events() {
+        let spawn_stalled_server = || {
+            let aborted = Arc::new(AtomicBool::new(false));
+            let aborted_srv = Arc::clone(&aborted);
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_http_request(&mut stream);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                stream.flush().unwrap();
+                entered_tx.send(()).unwrap();
+                let mut probe = [0u8; 32];
+                let deadline = Instant::now() + Duration::from_secs(5);
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .ok();
+                while Instant::now() < deadline {
+                    if stream.write_all(b": wait\n\n").is_err()
+                        || matches!(stream.read(&mut probe), Ok(0))
+                    {
+                        aborted_srv.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            });
+            (addr, aborted, entered_rx, srv)
+        };
+
+        // 1. Closing Reader cancels its active translation, transitions latest_translate_snapshot to pending=false,
+        //    emits exactly one translate:update (even when close_window follows close_reader), and unblocks new Translate windows.
+        let dir = temp_profile();
+        let (addr1, aborted1, entered_rx1, srv1) = spawn_stalled_server();
+        let core = LiveCore::new(dir.path().to_owned(), AiTestEffects::default()).unwrap();
+        core.enable_live_draft_worker();
+        write_api_key_config(&core, &format!("http://{addr1}/v1"), "test-model");
+
+        let reader_key = WindowKey::Reader(10);
+        let translate_open = WindowKey::Translate(20);
+        core.with_state(|s| {
+            s.reader_seed = Some(json!({
+                "accountId": "acc-1",
+                "messageId": "m-1",
+                "subject": "Reader Close Test"
+            }));
+        });
+        let _ = core.reply_for_key(
+            translate_open,
+            &json!({ "operation": "subscribe", "channel": "translate:update" }),
+        );
+
+        let started = core.reply_for_key(
+            reader_key,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-reader-close",
+                    "targetLanguage": "ja",
+                    "nodes": [{ "node_id": "n1", "text": "Reader text" }]
+                }
+            }),
+        );
+        assert_eq!(started["value"]["success"], true, "{started}");
+        entered_rx1.recv_timeout(Duration::from_secs(3)).unwrap();
+        let initial_evs = core.with_session(|s| s.drain_window(translate_open));
+        assert_eq!(initial_evs.len(), 1, "{initial_evs:?}");
+        assert_eq!(initial_evs[0]["payload"]["pending"], true);
+
+        let t0 = Instant::now();
+        core.close_reader();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        srv1.join().unwrap();
+        assert!(aborted1.load(Ordering::SeqCst));
+
+        assert!(core.with_state(|s| {
+            s.active_translations.is_empty()
+                && s.latest_translate_snapshot
+                    .as_ref()
+                    .is_none_or(|snap| snap.snapshot["pending"] == false)
+        }));
+        let cancel_evs = core.with_session(|s| s.drain_window(translate_open));
+        assert_eq!(cancel_evs.len(), 1, "expected single terminal update: {cancel_evs:?}");
+        assert_eq!(cancel_evs[0]["payload"]["reqId"], "tr-reader-close");
+        assert_eq!(cancel_evs[0]["payload"]["pending"], false);
+        assert_eq!(
+            cancel_evs[0]["payload"]["error"],
+            "Translation cancelled."
+        );
+
+        // Subsequent close_window(Reader) must not emit a duplicate translate:update event.
+        core.close_window(reader_key);
+        assert!(core
+            .with_session(|s| s.drain_window(translate_open))
+            .is_empty());
+
+        // Newly opened Translate window must not receive a stuck pending=true replay snapshot.
+        let translate_late = WindowKey::Translate(21);
+        let late_sub = core.reply_for_key(
+            translate_late,
+            &json!({ "operation": "subscribe", "channel": "translate:update" }),
+        );
+        if let Some(evs) = late_sub.get("events").and_then(Value::as_array) {
+            assert!(
+                evs.iter().all(|e| e["payload"]["pending"] == false),
+                "new Translate window must never replay pending=true: {late_sub}"
+            );
+        }
+
+        // 2. close_window(Main) also clears/finalizes pending snapshot & aborts active Main translation.
+        let (addr2, aborted2, entered_rx2, srv2) = spawn_stalled_server();
+        write_api_key_config(&core, &format!("http://{addr2}/v1"), "test-model");
+        let main_start = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-main-close",
+                    "targetLanguage": "en",
+                    "nodes": [{ "node_id": "n1", "text": "Main text" }]
+                }
+            }),
+        );
+        assert_eq!(main_start["value"]["success"], true, "{main_start}");
+        entered_rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+        let _ = core.with_session(|s| s.drain_window(translate_open));
+
+        let t1 = Instant::now();
+        core.close_window(WindowKey::Main);
+        assert!(t1.elapsed() < Duration::from_secs(1));
+        srv2.join().unwrap();
+        assert!(aborted2.load(Ordering::SeqCst));
+
+        let main_cancel_evs = core.with_session(|s| s.drain_window(translate_open));
+        assert_eq!(main_cancel_evs.len(), 1, "{main_cancel_evs:?}");
+        assert_eq!(main_cancel_evs[0]["payload"]["reqId"], "tr-main-close");
+        assert_eq!(main_cancel_evs[0]["payload"]["pending"], false);
+
+        let translate_late2 = WindowKey::Translate(22);
+        let late_sub2 = core.reply_for_key(
+            translate_late2,
+            &json!({ "operation": "subscribe", "channel": "translate:update" }),
+        );
+        if let Some(evs) = late_sub2.get("events").and_then(Value::as_array) {
+            assert!(
+                evs.iter().all(|e| e["payload"]["pending"] == false),
+                "new Translate window must never replay pending=true after Main close: {late_sub2}"
+            );
+        }
+
+        // 3. Closing Reader does not clobber an active Main translation snapshot.
+        let (addr3, aborted3, entered_rx3, srv3) = spawn_stalled_server();
+        write_api_key_config(&core, &format!("http://{addr3}/v1"), "test-model");
+        let main_live = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-main-keep",
+                    "targetLanguage": "en",
+                    "nodes": [{ "node_id": "n1", "text": "Keep me alive" }]
+                }
+            }),
+        );
+        assert_eq!(main_live["value"]["success"], true, "{main_live}");
+        entered_rx3.recv_timeout(Duration::from_secs(3)).unwrap();
+        let _ = core.with_session(|s| s.drain_window(translate_open));
+
+        core.close_reader();
+        core.close_window(WindowKey::Reader(55));
+        assert!(core.with_state(|s| {
+            s.active_translations.contains_key("tr-main-keep")
+                && s.latest_translate_snapshot
+                    .as_ref()
+                    .is_some_and(|snap| snap.req_id == "tr-main-keep" && snap.snapshot["pending"] == true)
+        }));
+        assert!(core
+            .with_session(|s| s.drain_window(translate_open))
+            .is_empty());
+
+        let cancel_keep = core.reply_for_key(
+            WindowKey::Main,
+            &json!({ "channel": "mail:translateCancel", "payload": { "reqId": "tr-main-keep" } }),
+        );
+        assert_eq!(cancel_keep["value"]["cancelled"], true);
+        srv3.join().unwrap();
+        assert!(aborted3.load(Ordering::SeqCst));
     }
 }
