@@ -240,17 +240,18 @@ async function runW23Checks() {
       assert.ok(localMenuLabels.includes('Move to folder…'));
       assert.ok(!localMenuLabels.includes('Move / Copy to other mailbox…'));
 
-      // Sender History click when Reader is already open loads in-place & closing clears synchronously
+      // Standalone Reader keeps the sender visible without offering Sender History.
       invoked.length = 0;
-      readerFixture.run(`senderHistoryView = { address: 'alice@example.test', rows: [], accounts: [], loading: false }; $("sender-history").showModal();`);
-      await readerFixture.run(`openSenderReader({ id: 'm3', accountId: 'a1' })`);
+      readerFixture.run(`state.email = { id: 'm1', accountId: 'a1', from: 'Alice <alice@example.test>', subject: 'Subj m1', textBody: 'Body m1', unread: false }; renderReader(false);`);
+      assert.equal(readerFixture.document.querySelector('#reader .sender-address'), null, 'standalone Reader must not render .sender-address trigger');
+      assert.equal(readerFixture.document.querySelector('#reader .reader-from .meta')?.textContent, 'Alice <alice@example.test>');
+      readerFixture.run(`openSenderHistory('alice@example.test')`);
+      readerFixture.run(`openSenderAddressMenu('alice@example.test', 10, 10)`);
       assert.equal(readerFixture.document.getElementById('sender-history').open, false);
       assert.equal(readerFixture.run('senderHistoryView'), null);
-      assert.ok(invoked.some((c) => c.channel === 'mail:openEmail' && c.payload.emailId === 'm3' && c.payload.accountId === 'a1'));
-      invoked.length = 0;
-      readerFixture.run(`senderHistoryView = { address: 'bob@example.test', rows: [] }; $("sender-history").showModal(); closeDialog('sender-history');`);
-      assert.equal(readerFixture.run('senderHistoryView'), null);
-      assert.equal(invoked.length, 0, 'closing #sender-history triggers zero IPC calls');
+      const readerMenuLabels = [...readerFixture.document.querySelectorAll('#organize-menu button')].map((button) => button.textContent);
+      assert.deepEqual(readerMenuLabels, localMenuLabels, 'Sender History must leave the existing Reader menu alone');
+      assert.ok(!invoked.some((c) => c.channel === 'mail:searchSender'), 'standalone Reader must never invoke mail:searchSender');
 
       // Draft in Reader hides Reply / Reply All / Forward / Summary / Suggest; prepareDraftCompose passes accountId
       readerFixture.run(`state.email = { id: 'd1', accountId: 'a2', isDraft: true, textBody: 'Draft body', unread: false }; renderReader(false);`);
@@ -310,6 +311,17 @@ async function runW23Checks() {
         if (channel === 'mail:cancelScheduled') {
           pendingOutbox = false;
           return { success: true, data: { emailId: 'draft-ob1', accountId: 'a1' } };
+        }
+        if (channel === 'mail:searchSender') {
+          return {
+            success: true,
+            data: {
+              rows: [{ id: 'hist-1', accountId: 'a1', subject: 'Earlier note', date: '2026-12-08T08:00:00Z', unread: false }],
+              accounts: [{ accountId: 'a1', email: 'a@example.test', status: 'ok' }],
+              exhausted: true,
+              resume: null,
+            },
+          };
         }
         return { success: true, data: null };
       },
@@ -380,6 +392,32 @@ async function runW23Checks() {
       }));
       assert.equal(mainFixture.document.documentElement.dataset.theme, 'dark');
       assert.equal(mainFixture.document.documentElement.style.getPropertyValue('--accent'), '#2867BD');
+      // Main window keeps Sender History button, right-click menu, mail:searchSender, and synchronous close cleanup
+      const senderHistoryOpens = [];
+      mainFixture.window.morrow.openReaderWindow = async (seed) => { senderHistoryOpens.push(seed); };
+      calls.length = 0;
+      mainFixture.run(`state.email = { id: 'm1', accountId: 'a1', from: 'Alice <alice@example.test>', subject: 'Subj', textBody: 'Body', unread: false }; renderReader(false);`);
+      const mainSenderBtn = mainFixture.document.querySelector('#reader .sender-address');
+      assert.ok(mainSenderBtn, 'Main window must render .sender-address button');
+      assert.equal(mainSenderBtn.textContent, 'alice@example.test');
+      mainSenderBtn.dispatchEvent(new mainFixture.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
+      const senderMenuItems = [...mainFixture.document.querySelectorAll('#organize-menu button')].map((b) => b.textContent);
+      assert.ok(senderMenuItems.includes('Previous emails…'));
+      mainSenderBtn.click();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(calls.some((c) => c.channel === 'mail:searchSender' && c.payload.address === 'alice@example.test'));
+      assert.equal(mainFixture.document.getElementById('sender-history').open, true);
+      const senderHistoryRow = mainFixture.document.querySelector('#sender-history-body .sender-history-row');
+      assert.match(senderHistoryRow.textContent, /Earlier note/);
+      senderHistoryRow.click();
+      assert.equal(senderHistoryOpens.length, 1);
+      assert.equal(senderHistoryOpens[0].accountId, 'a1');
+      assert.equal(senderHistoryOpens[0].messageId, 'hist-1');
+      calls.length = 0;
+      mainFixture.run(`closeDialog('sender-history')`);
+      assert.equal(mainFixture.document.getElementById('sender-history').open, false);
+      assert.equal(mainFixture.run('senderHistoryView'), null);
+      assert.equal(calls.length, 0, 'closing #sender-history in Main triggers zero IPC calls');
     } finally {
       mainFixture.dom.window.close();
     }

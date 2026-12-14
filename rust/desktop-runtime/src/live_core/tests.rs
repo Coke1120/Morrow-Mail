@@ -5870,7 +5870,7 @@ fn w2_2_read_full_email_projects_headers_dsn_unsub_and_secondary_windows() {
     assert_eq!(c_csv["value"]["data"]["type"], "csv", "{c_csv}");
 
     // 4. Window::Reader isolates omitted includeThread (live-smoke invariant), expands when includeThread=true,
-    // supports searchSender, and admits reader:open only without link!
+    // rejects mail:searchSender, and admits reader:open only without link!
     core.with_state(|s| {
         s.reader_seed = Some(json!({ "accountId": "sec-1", "messageId": "m-1" }));
     });
@@ -5904,8 +5904,7 @@ fn w2_2_read_full_email_projects_headers_dsn_unsub_and_secondary_windows() {
         Window::Reader,
         &json!({ "channel": "mail:searchSender", "payload": { "address": "a@example.com" } }),
     );
-    assert_eq!(r_sender["value"]["success"], true);
-    assert_eq!(r_sender["value"]["data"]["rows"][0]["id"], "m-2");
+    assert_eq!(r_sender["error"], "Unsupported channel", "{r_sender}");
 
     let r_link_rejected = core.reply(
         Window::Reader,
@@ -11643,4 +11642,422 @@ fn r5_a1_timeline_progress_pushes_to_origin_window_in_causal_order_without_polli
     assert!(auth_export.exists());
     assert!(core.with_session(|s| s.drain_window(other_reader_key)).is_empty());
     assert!(core.with_session(|s| s.drain_window(main_key)).is_empty());
+}
+
+#[test]
+fn r8_w1_reader_open_and_search_sender_isolate_account_and_message() {
+    let dir = temp_profile();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES
+               ('acct-a', 'a@example.invalid', 'Account A', 'custom', 'Alpha'),
+               ('acct-b', 'b@example.invalid', 'Account B', 'custom', 'Beta');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-a', 'INBOX', 'Inbox', 'inbox'), ('acct-b', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL, date_source TEXT DEFAULT 'header',
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0, text_body TEXT, html_body TEXT,
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT DEFAULT '',
+               thread_id TEXT DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]',
+               cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               attachments_json TEXT NOT NULL DEFAULT '[]', rfc_message_id TEXT,
+               in_reply_to TEXT, has_body INTEGER DEFAULT 1
+             );
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             INSERT INTO messages (
+               id, account_id, folder_path, subject, from_addr, from_address, date_iso, list_sort_ts, thread_id
+             ) VALUES
+               ('m-a1', 'acct-a', 'INBOX', 'Seed A1', 'Alice <alice@example.invalid>', 'alice@example.invalid', '2026-12-10T01:00:00Z', 100, 'thr-1'),
+               ('m-a2', 'acct-a', 'INBOX', 'Thread Sibling A2', 'Bob <bob@example.invalid>', 'bob@example.invalid', '2026-12-10T02:00:00Z', 200, 'thr-1'),
+               ('m-a3', 'acct-a', 'INBOX', 'Unrelated Thread A3', 'Alice <alice@example.invalid>', 'alice@example.invalid', '2026-12-10T03:00:00Z', 300, 'thr-2'),
+               ('m-a4', 'acct-a', 'INBOX', 'Unthreaded A4', 'Carol <carol@example.invalid>', 'carol@example.invalid', '2026-12-10T04:00:00Z', 400, ''),
+               ('m-b1', 'acct-b', 'INBOX', 'Secret B1', 'Alice <alice@example.invalid>', 'alice@example.invalid', '2026-12-10T05:00:00Z', 500, 'thr-1'),
+               ('m-b2', 'acct-b', 'INBOX', 'Secret B2', 'Bob <bob@example.invalid>', 'bob@example.invalid', '2026-12-10T06:00:00Z', 600, '');
+             INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES
+               ('m-a1', 'Seed A1', 'alice@example.invalid', 'body'),
+               ('m-a2', 'Thread Sibling A2', 'bob@example.invalid', 'body'),
+               ('m-a3', 'Unrelated Thread A3', 'alice@example.invalid', 'body'),
+               ('m-a4', 'Unthreaded A4', 'carol@example.invalid', 'body'),
+               ('m-b1', 'Secret B1', 'alice@example.invalid', 'body'),
+               ('m-b2', 'Secret B2', 'bob@example.invalid', 'body');
+             INSERT INTO message_fts (term, message_id, field) VALUES
+               ('alice', 'm-a1', 'sender'), ('example', 'm-a1', 'sender'), ('invalid', 'm-a1', 'sender'),
+               ('bob', 'm-a2', 'sender'), ('example', 'm-a2', 'sender'), ('invalid', 'm-a2', 'sender'),
+               ('alice', 'm-a3', 'sender'), ('example', 'm-a3', 'sender'), ('invalid', 'm-a3', 'sender'),
+               ('carol', 'm-a4', 'sender'), ('example', 'm-a4', 'sender'), ('invalid', 'm-a4', 'sender'),
+               ('alice', 'm-b1', 'sender'), ('example', 'm-b1', 'sender'), ('invalid', 'm-b1', 'sender'),
+               ('bob', 'm-b2', 'sender'), ('example', 'm-b2', 'sender'), ('invalid', 'm-b2', 'sender');",
+        )
+        .unwrap();
+    }
+
+    // Bind Reader to acct-a / m-a1.
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "acct-a", "messageId": "m-a1" }));
+    });
+
+    // 1. Cross-account reader:open must fail closed without overwriting reader_seed.
+    let cross_acct = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "acct-b", "messageId": "m-b1" } }),
+    );
+    assert_eq!(cross_acct["error"], "Unknown message", "{cross_acct}");
+    assert_eq!(
+        core.with_state(|s| s.reader_seed.clone()),
+        Some(json!({ "accountId": "acct-a", "messageId": "m-a1" }))
+    );
+
+    let cross_local = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "__morrow_local__", "messageId": "local-message:m1" } }),
+    );
+    assert_eq!(cross_local["error"], "Unknown message", "{cross_local}");
+    assert_eq!(
+        core.with_state(|s| s.reader_seed.clone()),
+        Some(json!({ "accountId": "acct-a", "messageId": "m-a1" }))
+    );
+
+    // 2. Arbitrary cross-message reader:open within same account (different thread or unthreaded) must fail closed.
+    let cross_thread = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "acct-a", "messageId": "m-a3" } }),
+    );
+    assert_eq!(cross_thread["error"], "Unknown message", "{cross_thread}");
+    assert_eq!(
+        core.with_state(|s| s.reader_seed.clone()),
+        Some(json!({ "accountId": "acct-a", "messageId": "m-a1" }))
+    );
+
+    let unthreaded = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "acct-a", "messageId": "m-a4" } }),
+    );
+    assert_eq!(unthreaded["error"], "Unknown message", "{unthreaded}");
+
+    // 3. Same message and same-thread sibling remain authorized.
+    let same_msg = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "acct-a", "messageId": "m-a1", "keepUnread": true } }),
+    );
+    assert_eq!(same_msg["openReader"], true, "{same_msg}");
+    assert_eq!(same_msg["readerTarget"]["keepUnread"], true);
+
+    let same_thread = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "acct-a", "messageId": "m-a2" } }),
+    );
+    assert_eq!(same_thread["openReader"], true, "{same_thread}");
+    assert_eq!(same_thread["readerTarget"]["messageId"], "m-a2");
+
+    // Re-bind back to m-a1 and verify unthreaded seed cannot open another unthreaded message.
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "acct-a", "messageId": "m-a4" }));
+    });
+    let unthreaded_to_other = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "acct-a", "messageId": "m-a1" } }),
+    );
+    assert_eq!(
+        unthreaded_to_other["error"], "Unknown message",
+        "{unthreaded_to_other}"
+    );
+
+    // 4. Option A strict isolation: Window::Reader rejects mail:searchSender (both FTS and fallback states).
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "acct-a", "messageId": "m-a1" }));
+    });
+    let r_fts = core.reply(
+        Window::Reader,
+        &json!({ "channel": "mail:searchSender", "payload": { "address": "alice@example.invalid" } }),
+    );
+    assert_eq!(r_fts["error"], "Unsupported channel", "{r_fts}");
+
+    // Fallback path (pending FTS resync) also rejects mail:searchSender in Window::Reader.
+    core.fts_resync_needed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r_fallback = core.reply(
+        Window::Reader,
+        &json!({ "channel": "mail:searchSender", "payload": { "address": "alice@example.invalid" } }),
+    );
+    assert_eq!(r_fallback["error"], "Unsupported channel", "{r_fallback}");
+
+    // Window::Main still searches across all accounts.
+    let main_search = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:searchSender", "payload": { "address": "alice@example.invalid" } }),
+    );
+    assert_eq!(main_search["value"]["success"], true, "{main_search}");
+    assert_eq!(
+        main_search["value"]["data"]["rows"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(
+        main_search["value"]["data"]["accounts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Invalid/unbound reader_seed fails closed on mail:searchSender and reader:open; closed reader returns Reader is closed.
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "", "messageId": "m-a1" }));
+    });
+    let invalid_sender = core.reply(
+        Window::Reader,
+        &json!({ "channel": "mail:searchSender", "payload": { "address": "alice@example.invalid" } }),
+    );
+    assert_eq!(invalid_sender["error"], "Unsupported channel", "{invalid_sender}");
+    let invalid_open = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "acct-a", "messageId": "m-a1" } }),
+    );
+    assert_eq!(invalid_open["error"], "Reader is closed", "{invalid_open}");
+
+    core.with_state(|s| {
+        s.reader_seed = None;
+    });
+    let closed_sender = core.reply(
+        Window::Reader,
+        &json!({ "channel": "mail:searchSender", "payload": { "address": "alice@example.invalid" } }),
+    );
+    assert_eq!(closed_sender["error"], "Reader is closed", "{closed_sender}");
+}
+
+#[test]
+fn r8_w1_settings_checklists_rmw_concurrency_and_nofollow() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = temp_profile();
+    let effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, profile, imap_host, smtp_host, mail_transport)
+             VALUES ('acct-1', 'a1@example.invalid', 'custom', 'imap.1.invalid', 'smtp.1.invalid', 'imap');
+             INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, list_sort_ts, is_draft, draft_pending, body_complete)
+             VALUES ('m-1', 'acct-1', 'INBOX', 'S1', 'x@example.invalid', '2026-12-10T00:00:00Z', 100, 0, 0, 1);",
+        )
+        .unwrap();
+    }
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+
+    // 1. Concurrent settings updates across distinct keys + brainCompose must have zero lost updates.
+    let updates: Vec<(&'static str, Value)> = vec![
+        ("config:setTheme", json!("dark")),
+        ("morrow:configSetAccent", json!("#336699")),
+        ("morrow:configSetTimeFormat", json!("24h")),
+        ("morrow:configSetDateFormat", json!("yyyy-mm-dd")),
+        ("morrow:configSetUndoSendDelaySeconds", json!(15)),
+        ("morrow:configSetSyncHorizonDays", json!(180)),
+        ("morrow:configSetComposeQuoteWidth", json!(420)),
+        (
+            "emailBrain:saveComposeSettings",
+            json!({
+                "ccByDomain": { "example.com": ["team@example.com"] },
+                "bccByDomain": {},
+                "accounts": {}
+            }),
+        ),
+    ];
+    let barrier = Arc::new(Barrier::new(updates.len()));
+    let handles: Vec<_> = updates
+        .into_iter()
+        .map(|(ch, payload)| {
+            let core_cloned = core.clone();
+            let b = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                core_cloned.reply(
+                    Window::Main,
+                    &json!({ "channel": ch, "payload": payload }),
+                )
+            })
+        })
+        .collect();
+    for handle in handles {
+        let reply = handle.join().unwrap();
+        assert!(reply.get("error").is_none(), "unexpected error: {reply}");
+    }
+    let store = core.read_settings_store().unwrap();
+    assert_eq!(store["theme"], "dark");
+    assert_eq!(store["accent"], "#336699");
+    assert_eq!(store["timeFormat"], "24h");
+    assert_eq!(store["dateFormat"], "yyyy-mm-dd");
+    assert_eq!(store["undoSendDelaySeconds"], 15);
+    assert_eq!(store["syncHorizonDays"], 180);
+    assert_eq!(store["composeQuoteWidth"], 420);
+    assert_eq!(
+        store["brainCompose"]["ccByDomain"]["example.com"],
+        json!(["team@example.com"])
+    );
+
+    // 2. Concurrent private checklist additions must have zero lost updates.
+    let cl_barrier = Arc::new(Barrier::new(8));
+    let cl_handles: Vec<_> = (0..8)
+        .map(|idx| {
+            let core_cloned = core.clone();
+            let b = Arc::clone(&cl_barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                core_cloned.reply(
+                    Window::Main,
+                    &json!({
+                        "channel": "reader:privateChecklist",
+                        "payload": {
+                            "accountId": "acct-1",
+                            "messageId": "m-1",
+                            "bodyEpoch": 0,
+                            "action": "add",
+                            "text": format!("Task {idx}")
+                        }
+                    }),
+                )
+            })
+        })
+        .collect();
+    for handle in cl_handles {
+        let reply = handle.join().unwrap();
+        assert_eq!(reply["value"]["ok"], true, "{reply}");
+    }
+    let checklists = core.read_checklists_store().unwrap();
+    let items = checklists.get("acct-1\0m-1").unwrap();
+    assert_eq!(items.len(), 8, "lost checklist updates: {items:?}");
+    for idx in 0..8 {
+        let expected = format!("Task {idx}");
+        assert!(items.iter().any(|item| item.text == expected));
+    }
+
+    // 3. write_json_atomic rejects symlinks and extra hard links at destination, and enforces 0o600.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let settings_path = dir.path().join(super::SETTINGS_FILE);
+        let mode = std::fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let external_dir = temp_profile();
+        let external_target = external_dir.path().join("outside.json");
+        std::fs::write(&external_target, "{\"keep\":true}").unwrap();
+        std::fs::remove_file(&settings_path).unwrap();
+        std::os::unix::fs::symlink(&external_target, &settings_path).unwrap();
+        let sym_err = core.write_json_atomic(super::SETTINGS_FILE, &json!({ "theme": "light" }));
+        assert!(sym_err.is_err(), "symlink destination must be rejected");
+        assert_eq!(
+            std::fs::read_to_string(&external_target).unwrap(),
+            "{\"keep\":true}"
+        );
+        std::fs::remove_file(&settings_path).unwrap();
+
+        let checklist_path = dir.path().join(super::CHECKLISTS_FILE);
+        let extra_link = dir.path().join("hardlink-checklists.json");
+        std::fs::hard_link(&checklist_path, &extra_link).unwrap();
+        let hl_err = core.write_json_atomic(super::CHECKLISTS_FILE, &json!({}));
+        assert!(hl_err.is_err(), "hardlinked destination must be rejected");
+        std::fs::remove_file(&extra_link).unwrap();
+    }
+}
+
+#[test]
+fn r8_w1_debug_redaction_covers_auth_userinfo_jwt_prefixes_and_export() {
+    let sample = concat!(
+        "Authorization: Basic dXNlcjpzZWNyZXRwYXNz\n",
+        "Basic YWJjZGVmZ2g=\n",
+        "Authorization: Digest username=\"alice\", realm=\"mail\", nonce=\"n1\", response=\"deadbeef\"\n",
+        "Digest username=\"bob\", response=\"cafebabe\"\n",
+        "Connect https://alice:s3cr3t@mail.example.com/v1\n",
+        "Imap imaps://bob:p@ss@imap.example.com:993\n",
+        "Query https://example.com/?email=alice@example.com\n",
+        "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.signaturepart123\n",
+        "gh=ghp_1234567890abcdef1234567890abcdef gho=gho_abcdef123456\n",
+        "google=AIzaSyDummyApiKey1234567890 slack=xoxb-12345-67890-abcdef"
+    );
+    let redacted = super::redact_debug_credentials(sample);
+    for leaked in [
+        "dXNlcjpzZWNyZXRwYXNz",
+        "YWJjZGVmZ2g=",
+        "deadbeef",
+        "cafebabe",
+        "alice:s3cr3t",
+        "s3cr3t",
+        "bob:p@ss",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "signaturepart123",
+        "ghp_1234567890abcdef1234567890abcdef",
+        "gho_abcdef123456",
+        "AIzaSyDummyApiKey1234567890",
+        "xoxb-12345-67890-abcdef",
+    ] {
+        assert!(!redacted.contains(leaked), "leaked {leaked} in:\n{redacted}");
+    }
+    assert!(redacted.contains("https://[redacted]@mail.example.com/v1"));
+    assert!(redacted.contains("imaps://[redacted]@imap.example.com:993"));
+    assert!(redacted.contains("https://example.com/?email=alice@example.com"));
+
+    let live_dir = temp_profile();
+    let live_core =
+        LiveCore::new_with_settlement(live_dir.path().to_owned(), TestEffects::default(), true)
+            .unwrap();
+    live_core.push_debug_line(
+        "auth",
+        "Authorization: Basic dXNlcjpwYXNz jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig456",
+    );
+    let log = live_core.reply(
+        Window::Main,
+        &json!({ "channel": "host:getDebugLog", "payload": { "limit": 20 } }),
+    );
+    let log_text = log["value"]["data"]["lines"][0]["text"].as_str().unwrap();
+    assert!(!log_text.contains("dXNlcjpwYXNz"));
+    assert!(!log_text.contains("eyJhbGciOiJIUzI1NiJ9"));
+
+    let export_dir = temp_profile();
+    let export_path = export_dir.path().join("r8-debug-export.txt");
+    let export_content = concat!(
+        "Header\n",
+        "Authorization: Basic dXNlcjpwYXNz\n",
+        "Authorization: Digest username=\"u\", response=\"secretresp\"\n",
+        "https://alice:hunter2@mail.example.com/path\n",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig789\n",
+        "ghp_secret123456 AIzaSyTestKey12345 xoxb-111-222-333\n",
+        "opaque_long_secret_token_12345678901234567890\n",
+        "Done"
+    );
+    let exported = live_core.reply(
+        Window::Main,
+        &json!({
+            "channel": "host:getDebugLog",
+            "payload": {
+                "action": "export",
+                "targetPath": export_path,
+                "content": export_content,
+            }
+        }),
+    );
+    assert_eq!(exported["value"]["success"], true, "{exported}");
+    let written = std::fs::read_to_string(&export_path).unwrap();
+    assert!(written.starts_with("Header\n"), "{written}");
+    assert!(written.ends_with("\nDone"), "{written}");
+    for leaked in [
+        "dXNlcjpwYXNz",
+        "secretresp",
+        "hunter2",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "ghp_secret123456",
+        "AIzaSyTestKey12345",
+        "xoxb-111-222-333",
+        "opaque_long_secret_token_12345678901234567890",
+    ] {
+        assert!(!written.contains(leaked), "export leaked {leaked}:\n{written}");
+    }
 }
