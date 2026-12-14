@@ -390,6 +390,19 @@ assert(
   `Unsafe host:getDebugLog path was not rejected: ${JSON.stringify(debugExportRejected)}`,
 );
 
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", path: "relative/unsafe-timeline.md" });
+const timelineBypassRejected = await morrow.invoke("timeline:export", {
+  id: "00000000-0000-4000-8000-000000000001",
+  revision: 1,
+  format: "markdown",
+  confirmed: true,
+  targetPath: "relative/should-be-ignored-by-shell.md",
+});
+assert(
+  timelineBypassRejected?.success === false && timelineBypassRejected.error?.code === "invalid",
+  `Windows timeline:export with pre-filled targetPath bypassed Save panel queue: ${JSON.stringify(timelineBypassRejected)}`,
+);
+
 await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", scratchFilename: "saved-notes.txt" });
 const downloaded = await morrow.invoke("mail:downloadAttachment", {
   accountId: "syn-live",

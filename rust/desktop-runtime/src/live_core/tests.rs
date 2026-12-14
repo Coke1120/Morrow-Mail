@@ -11604,6 +11604,43 @@ fn r5_a1_timeline_progress_pushes_to_origin_window_in_causal_order_without_polli
     assert_eq!(last["jobId"], job_id);
     assert_eq!(last["phase"], "completed");
     assert!(last["timelineId"].as_str().is_some_and(|s| !s.is_empty()));
+    let tid = last["timelineId"].as_str().unwrap();
+    let unauth_export = dir.path().join("reader-unauth-export.md");
+    let unauth_res = core.reply_for_key(
+        origin_key,
+        &json!({
+            "channel": "timeline:export",
+            "payload": {
+                "id": tid,
+                "revision": 1,
+                "format": "markdown",
+                "confirmed": true,
+                "targetPath": &unauth_export,
+            }
+        }),
+    );
+    assert_eq!(unauth_res["value"]["success"], false, "{unauth_res}");
+    assert_eq!(unauth_res["value"]["error"]["code"], "invalid");
+    assert!(!unauth_export.exists());
+
+    let auth_export = dir.path().join("reader-auth-export.md");
+    let auth_res = core.reply_for_key_with_shell_save_auth(
+        origin_key,
+        &json!({
+            "channel": "timeline:export",
+            "payload": {
+                "id": tid,
+                "revision": 1,
+                "format": "markdown",
+                "confirmed": true,
+                "targetPath": &auth_export,
+            }
+        }),
+        true,
+    );
+    assert_eq!(auth_res["value"]["success"], true, "{auth_res}");
+    assert_eq!(auth_res["value"]["data"]["saved"], true);
+    assert!(auth_export.exists());
     assert!(core.with_session(|s| s.drain_window(other_reader_key)).is_empty());
     assert!(core.with_session(|s| s.drain_window(main_key)).is_empty());
 }

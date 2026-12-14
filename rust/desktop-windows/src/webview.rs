@@ -13,8 +13,8 @@ use crate::{
     native_shell::{
         apply_dialog_outcome, dialog_error_envelope, native_dialog_spec, normalize_clean_path,
         parse_smoke_native_panel, plan_external_open_action, resolve_reveal_saved_reply,
-        ActiveDialogEntry, ActiveDialogTracker, DialogSlot, NativeDialogKind, NativeDialogOutcome,
-        SavedLocationLru, ShellActionKind,
+        sanitize_unhandled_timeline_export_request, ActiveDialogEntry, ActiveDialogTracker,
+        DialogSlot, NativeDialogKind, NativeDialogOutcome, SavedLocationLru, ShellActionKind,
     },
     receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
@@ -1728,6 +1728,7 @@ fn spawn_live_slow_bridge(
     channel: &str,
     reveal_token: Option<String>,
     request: &Value,
+    shell_save_authorized: bool,
 ) -> Option<Value> {
     if !LiveProfile::is_slow_request(source.window(), request) {
         return None;
@@ -1735,22 +1736,28 @@ fn spawn_live_slow_bridge(
     let reply_proxy = proxy.clone();
     let channel_owned = channel.to_owned();
     let profile_dir = live.directory().to_path_buf();
-    if let Err(err) = live.spawn_slow_reply(pool, source.key(), request.clone(), move |reply| {
-        if use_persistent_udf
-            && webview_profile::is_account_cache_clear_channel(&channel_owned, &reply)
-        {
-            if let Err(err) = webview_profile::mark_udf_clear_pending(&profile_dir) {
-                eprintln!("Failed to mark persistent WebView2 profile for clear: {err}");
+    if let Err(err) = live.spawn_slow_reply_with_shell_save_auth(
+        pool,
+        source.key(),
+        request.clone(),
+        shell_save_authorized,
+        move |reply| {
+            if use_persistent_udf
+                && webview_profile::is_account_cache_clear_channel(&channel_owned, &reply)
+            {
+                if let Err(err) = webview_profile::mark_udf_clear_pending(&profile_dir) {
+                    eprintln!("Failed to mark persistent WebView2 profile for clear: {err}");
+                }
             }
-        }
-        let _ = reply_proxy.send_event(HostEvent::BridgeAsyncReply {
-            source,
-            id,
-            channel: channel_owned,
-            reveal_token,
-            reply,
-        });
-    }) {
+            let _ = reply_proxy.send_event(HostEvent::BridgeAsyncReply {
+                source,
+                id,
+                channel: channel_owned,
+                reveal_token,
+                reply,
+            });
+        },
+    ) {
         Some(json!({ "error": err }))
     } else {
         Some(Value::Null)
@@ -1771,6 +1778,7 @@ fn dispatch_standard_backend(
     proxy: &EventLoopProxy<HostEvent>,
     use_persistent_udf: bool,
     deferred: &mut bool,
+    shell_save_authorized: bool,
 ) -> Value {
     match backend {
         Backend::Fixture(desktop) => {
@@ -1800,13 +1808,18 @@ fn dispatch_standard_backend(
                 channel,
                 reveal_token,
                 request,
+                shell_save_authorized,
             ) {
                 if status.is_null() {
                     *deferred = true;
                 }
                 status
             } else {
-                live.reply_for_key(source.key(), request)
+                live.reply_for_key_with_shell_save_auth(
+                    source.key(),
+                    request,
+                    shell_save_authorized,
+                )
             }
         }
     }
@@ -2685,6 +2698,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         _ => None,
                     };
                     let mut deferred = false;
+                    let shell_save_authorized = matches!(spec, NativeDialogKind::SaveFile { .. })
+                        && channel == "timeline:export"
+                        && matches!(outcome, NativeDialogOutcome::SinglePath(_));
                     let reply = match apply_dialog_outcome(&spec, &request, outcome) {
                         Ok(next_request) => dispatch_standard_backend(
                             &mut backend,
@@ -2699,6 +2715,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             &proxy,
                             use_persistent_udf,
                             &mut deferred,
+                            shell_save_authorized,
                         ),
                         Err(message) => dialog_error_envelope(&message),
                     };
@@ -2911,6 +2928,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         channel,
                                         None,
                                         &request,
+                                        false,
                                     ) {
                                         if status.is_null() {
                                             deferred = true;
@@ -2940,6 +2958,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         channel,
                                         None,
                                         &request,
+                                        false,
                                     ) {
                                         if status.is_null() {
                                             deferred = true;
@@ -3035,6 +3054,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 &proxy,
                                                 use_persistent_udf,
                                                 &mut deferred,
+                                                false,
                                             ),
                                             Err(message) => dialog_error_envelope(&message),
                                         }
@@ -3043,6 +3063,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             .pop_front()
                                             .unwrap_or_default();
                                         let outcome = parse_smoke_native_panel(&spec, &sim);
+                                        let shell_save_authorized =
+                                            matches!(spec, NativeDialogKind::SaveFile { .. })
+                                                && channel == "timeline:export"
+                                                && matches!(
+                                                    outcome,
+                                                    NativeDialogOutcome::SinglePath(_)
+                                                );
                                         match apply_dialog_outcome(&spec, &request, outcome) {
                                             Ok(next_request) => dispatch_standard_backend(
                                                 &mut backend,
@@ -3057,23 +3084,29 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 &proxy,
                                                 use_persistent_udf,
                                                 &mut deferred,
+                                                shell_save_authorized,
                                             ),
                                             Err(message) => dialog_error_envelope(&message),
                                         }
                                     } else {
+                                        let sanitized = sanitize_unhandled_timeline_export_request(
+                                            channel,
+                                            &request,
+                                        );
                                         dispatch_standard_backend(
                                             &mut backend,
                                             origin,
                                             source,
                                             id,
                                             channel,
-                                            &request,
-                                            Some(&body),
+                                            &sanitized,
+                                            None,
                                             None,
                                             &spoke_pool,
                                             &proxy,
                                             use_persistent_udf,
                                             &mut deferred,
+                                            false,
                                         )
                                     }
                                 } else {
@@ -3151,6 +3184,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     &proxy,
                                     use_persistent_udf,
                                     &mut deferred,
+                                    false,
                                 )
                             }
                         }
