@@ -266,7 +266,7 @@ fn resolve_attachments(
     conn: &Connection,
     account_id: &str,
     attachments: Option<&Value>,
-    hydrate_missing: bool,
+    hydrate_email_id: Option<&str>,
 ) -> Result<(Vec<Value>, u64), Value> {
     let Some(items) = attachments.and_then(Value::as_array) else {
         return Ok((Vec::new(), 0));
@@ -323,23 +323,49 @@ fn resolve_attachments(
                     ));
                 }
             }
-        } else if hydrate_missing {
+        } else if let Some(source_email_id) = hydrate_email_id {
             let raw_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
-            if !valid_blob_id(raw_id) || !can_use_local_blob(conn, account_id, raw_id)? {
+            if raw_id.is_empty() || raw_id.chars().any(char::is_control) {
                 return Err(fail(
                     "draft_prepare",
                     "A draft attachment is unavailable locally. Reload the draft to retry.",
                 ));
             }
-            let data_bytes: Option<Vec<u8>> = conn
-                .query_row(
+            let cached_bytes: Option<Vec<u8>> = if has_table(conn, "attachment_bytes") {
+                conn.query_row(
+                    "SELECT data FROM main.attachment_bytes
+                     WHERE account_id COLLATE BINARY = ?1
+                       AND email_id COLLATE BINARY = ?2
+                       AND attachment_id COLLATE BINARY = ?3
+                     LIMIT 1",
+                    params![account_id, source_email_id, raw_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            let data_bytes: Option<Vec<u8>> = if cached_bytes.as_ref().is_some_and(|b| !b.is_empty())
+            {
+                cached_bytes
+            } else {
+                if !valid_blob_id(raw_id) || !can_use_local_blob(conn, account_id, raw_id)? {
+                    return Err(fail(
+                        "draft_prepare",
+                        "A draft attachment is unavailable locally. Reload the draft to retry.",
+                    ));
+                }
+                conn.query_row(
                     "SELECT data FROM blobs WHERE id COLLATE BINARY = ?1",
                     [raw_id],
                     |row| row.get(0),
                 )
                 .optional()
                 .ok()
-                .flatten();
+                .flatten()
+            };
             let Some(bytes) = data_bytes.filter(|b| !b.is_empty()) else {
                 return Err(fail(
                     "draft_prepare",
@@ -355,6 +381,15 @@ fn resolve_attachments(
                 .get("mimeType")
                 .and_then(Value::as_str)
                 .unwrap_or("application/octet-stream");
+            if !has_table(conn, "blobs")
+                && conn
+                    .execute_batch(
+                        "CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+                    )
+                    .is_err()
+            {
+                return Err(fail("mail_db", "Could not stage attachment blob."));
+            }
             conn.execute(
                 "INSERT INTO blobs (id, filename, mime, data) VALUES (?1, ?2, ?3, ?4)",
                 params![new_id, filename, mime, bytes],
@@ -584,8 +619,12 @@ pub fn handle_prepare_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         );
     }
     let raw_attachments = Value::Array(json_string_array(&row.attachments_json));
-    let attachments = match resolve_attachments(&tx, &row.account_id, Some(&raw_attachments), true)
-    {
+    let attachments = match resolve_attachments(
+        &tx,
+        &row.account_id,
+        Some(&raw_attachments),
+        Some(&row.id),
+    ) {
         Ok((list, _)) => list,
         Err(err) => return err,
     };
@@ -646,7 +685,7 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     }
 
     let (attachments, _) =
-        match resolve_attachments(&conn, &account.id, payload.get("attachments"), false) {
+        match resolve_attachments(&conn, &account.id, payload.get("attachments"), None) {
             Ok(v) => v,
             Err(err) => return err,
         };
@@ -845,10 +884,7 @@ struct DraftSaveParams<'a> {
     detached_gmail: bool,
 }
 
-fn update_existing_draft(conn: &mut Connection, p: &DraftSaveParams<'_>) -> Result<(), Value> {
-    let tx = conn
-        .transaction()
-        .map_err(|_| fail("mail_db", "Could not start draft transaction."))?;
+fn update_draft_row_in_tx(tx: &Connection, p: &DraftSaveParams<'_>) -> Result<(), Value> {
     tx.execute(
         "UPDATE messages SET
            folder_path = ?1, thread_id = ?2, subject = ?3, snippet = ?4,
@@ -878,13 +914,19 @@ fn update_existing_draft(conn: &mut Connection, p: &DraftSaveParams<'_>) -> Resu
         ],
     )
     .map_err(|_| fail("mail_db", "Failed updating local draft."))?;
-    if table_has_column(&tx, "messages", "from_address") {
+    if table_has_column(tx, "messages", "from_address") {
         let _ = tx.execute(
             "UPDATE messages SET from_address = ?1, from_display_name = ?2 WHERE id = ?3",
             params![p.from_address, p.from_display_name, p.email_id],
         );
     }
-    if table_has_column(&tx, "messages", "draft_pending") {
+    if table_has_column(tx, "messages", "body_warning") {
+        let _ = tx.execute(
+            "UPDATE messages SET body_warning = NULL WHERE id = ?1",
+            [p.email_id],
+        );
+    }
+    if table_has_column(tx, "messages", "draft_pending") {
         let _ = tx.execute(
             "UPDATE messages SET draft_pending = 1 WHERE id = ?1",
             [p.email_id],
@@ -896,6 +938,14 @@ fn update_existing_draft(conn: &mut Connection, p: &DraftSaveParams<'_>) -> Resu
             [p.email_id],
         );
     }
+    Ok(())
+}
+
+fn update_existing_draft(conn: &mut Connection, p: &DraftSaveParams<'_>) -> Result<(), Value> {
+    let tx = conn
+        .transaction()
+        .map_err(|_| fail("mail_db", "Could not start draft transaction."))?;
+    update_draft_row_in_tx(&tx, p)?;
     tx.commit()
         .map_err(|_| fail("mail_db", "Could not commit draft update."))?;
     Ok(())
@@ -1269,7 +1319,10 @@ pub fn handle_list_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
         let active_outbox = is_active_outbox_row(row);
         if active_outbox {
             outbox_total += 1;
-        } else if matches!(row.status.as_str(), "unknown" | "sent" | "partial") {
+        } else if matches!(
+            row.status.as_str(),
+            "unknown" | "sent" | "partial" | "failed"
+        ) {
             review_count += 1;
         }
         if include_rows && ((outbox_only && active_outbox) || (!outbox_only && !active_outbox)) {
@@ -1370,7 +1423,7 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
     }
 
     let (attachments, _) =
-        match resolve_attachments(&conn, &account.id, payload.get("attachments"), false) {
+        match resolve_attachments(&conn, &account.id, payload.get("attachments"), None) {
             Ok(v) => v,
             Err(err) => return err,
         };
@@ -1614,7 +1667,7 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
         }
     }
     let (attachments, _) =
-        match resolve_attachments(&conn, &account.id, parsed_payload.get("attachments"), false) {
+        match resolve_attachments(&conn, &account.id, parsed_payload.get("attachments"), None) {
             Ok(v) => v,
             Err(err) => return err,
         };
@@ -1779,7 +1832,7 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
         }
     }
     let (attachments, _) =
-        match resolve_attachments(&conn, &account.id, parsed_payload.get("attachments"), false) {
+        match resolve_attachments(&conn, &account.id, parsed_payload.get("attachments"), None) {
             Ok(v) => v,
             Err(err) => return err,
         };
@@ -1793,7 +1846,6 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
         .unwrap_or("");
     let text = strip_html_plain(html);
     let snippet: String = text.chars().take(180).collect();
-    let email_id = format!("m-sched-draft-{}", random_hex(8));
     let from = parsed_payload
         .get("fromAddress")
         .and_then(Value::as_str)
@@ -1818,41 +1870,116 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
         Err(err) => return err,
     };
     let attachments_json = serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".to_owned());
+    let has_attachments = outgoing_has_file_attachments(&attachments);
+    let to_json = serde_json::to_string(&to_list).unwrap_or_else(|_| "[]".to_owned());
+    let cc_json = serde_json::to_string(&cc_list).unwrap_or_else(|_| "[]".to_owned());
+    let bcc_json = serde_json::to_string(&bcc_list).unwrap_or_else(|_| "[]".to_owned());
+    let in_reply_to = parsed_payload
+        .get("inReplyTo")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let source_draft_id = ["draftId", "sourceDraftId", "source_draft_id", "emailId"]
+        .into_iter()
+        .find_map(|key| {
+            parsed_payload
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let expected_draft_rev = parsed_payload
+        .get("draftRevision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let tx = match conn.transaction() {
         Ok(t) => t,
         Err(_) => return fail("mail_db", "Could not recover scheduled draft."),
     };
-    let rec = json!({
-        "id": email_id,
-        "accountId": account.id,
-        "folderPath": drafts_path,
-        "uid": 0,
-        "uidValidity": 0,
-        "threadId": parsed_payload.get("threadId").and_then(Value::as_str).unwrap_or(&email_id),
-        "rfcMessageId": rfc_message_id(&account.email),
-        "inReplyTo": parsed_payload.get("inReplyTo").cloned().unwrap_or(Value::Null),
-        "subject": subject,
-        "snippet": snippet,
-        "from": from,
-        "fromDisplayName": from_name,
-        "toJson": serde_json::to_string(&to_list).unwrap_or_else(|_| "[]".to_owned()),
-        "ccJson": serde_json::to_string(&cc_list).unwrap_or_else(|_| "[]".to_owned()),
-        "bccJson": serde_json::to_string(&bcc_list).unwrap_or_else(|_| "[]".to_owned()),
-        "date": date_iso,
-        "listSortTs": sort_ts,
-        "unread": false,
-        "starred": false,
-        "isDraft": true,
-        "hasAttachments": outgoing_has_file_attachments(&attachments),
-        "htmlBody": html,
-        "textBody": text,
-        "attachmentsJson": attachments_json,
-        "bodyComplete": true,
-    });
-    if let Err(err) = insert_message_row(&tx, &rec) {
-        return err;
-    }
+    let existing_draft = source_draft_id
+        .and_then(|did| get_message(&tx, did))
+        .filter(|msg| {
+            msg.account_id == account.id
+                && msg.is_draft != 0
+                && msg.folder_path == drafts_path
+                && expected_draft_rev.is_none_or(|rev| rev == draft_revision(msg))
+        });
+    let email_id = if let Some(ref existing) = existing_draft {
+        let message_id = rfc_message_id(&account.email);
+        let thread_id = parsed_payload
+            .get("threadId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if existing.thread_id.is_empty() {
+                    &existing.id
+                } else {
+                    &existing.thread_id
+                }
+            });
+        let detached_gmail = account.mail_transport == "gmail_api" && existing.uid > 0;
+        if let Err(err) = update_draft_row_in_tx(
+            &tx,
+            &DraftSaveParams {
+                email_id: &existing.id,
+                drafts_path: &drafts_path,
+                thread_id,
+                subject,
+                snippet: &snippet,
+                from_address: from,
+                from_display_name: from_name,
+                message_id: &message_id,
+                to_json: &to_json,
+                cc_json: &cc_json,
+                bcc_json: &bcc_json,
+                date_iso: &date_iso,
+                sort_ts,
+                has_attachments,
+                attachments_json: &attachments_json,
+                html,
+                text: &text,
+                in_reply_to,
+                detached_gmail,
+            },
+        ) {
+            return err;
+        }
+        existing.id.clone()
+    } else {
+        let new_id = format!("m-sched-draft-{}", random_hex(8));
+        let rec = json!({
+            "id": new_id,
+            "accountId": account.id,
+            "folderPath": drafts_path,
+            "uid": 0,
+            "uidValidity": 0,
+            "threadId": parsed_payload.get("threadId").and_then(Value::as_str).unwrap_or(&new_id),
+            "rfcMessageId": rfc_message_id(&account.email),
+            "inReplyTo": parsed_payload.get("inReplyTo").cloned().unwrap_or(Value::Null),
+            "subject": subject,
+            "snippet": snippet,
+            "from": from,
+            "fromDisplayName": from_name,
+            "toJson": to_json,
+            "ccJson": cc_json,
+            "bccJson": bcc_json,
+            "date": date_iso,
+            "listSortTs": sort_ts,
+            "unread": false,
+            "starred": false,
+            "isDraft": true,
+            "hasAttachments": has_attachments,
+            "htmlBody": html,
+            "textBody": text,
+            "attachmentsJson": attachments_json,
+            "bodyComplete": true,
+        });
+        if let Err(err) = insert_message_row(&tx, &rec) {
+            return err;
+        }
+        new_id
+    };
     if tx
         .execute(
             "DELETE FROM scheduled_sends WHERE id = ?1 AND status <> 'sending'",
