@@ -60,6 +60,9 @@ CREATE TABLE messages (
   is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT
 );
 CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);
+CREATE TABLE zip_attachments (account_id TEXT, email_id TEXT, attachment_id TEXT, filename TEXT, data BLOB);
+INSERT INTO zip_attachments VALUES ('syn-live', 'msg-2', 'att-txt', 'notes.txt', CAST('hello notes' AS BLOB));
+INSERT INTO zip_attachments VALUES ('syn-live', 'msg-2', 'att-sh', 'script.sh', CAST('#!/bin/sh\necho hi' AS BLOB));
 INSERT INTO messages VALUES (
   'msg-1', 'syn-live', 'INBOX', 'Quarterly Invoice — 東京 🌱',
   'alice@example.invalid', 'alice@example.invalid', 'Alice',
@@ -72,7 +75,9 @@ INSERT INTO messages VALUES (
   'bob@example.invalid', 'bob@example.invalid', 'Bob',
   '2026-08-05T12:00:00Z', 'header', 1785931200000, 0, 1, 1, '',
   'thr-live', 'Archived body', 'Archived item body.', NULL,
-  '["someone-else@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m2@example.invalid>', NULL
+  '["someone-else@example.invalid"]', '[]', '[]',
+  '[{"id":"att-txt","filename":"notes.txt","size":11,"contentType":"text/plain"},{"id":"att-sh","filename":"script.sh","size":17,"contentType":"text/x-shellscript"}]',
+  0, 0, '<m2@example.invalid>', NULL
 );
 INSERT INTO messages VALUES (
   'msg-3', 'syn-live', 'INBOX', 'Incomplete Message',

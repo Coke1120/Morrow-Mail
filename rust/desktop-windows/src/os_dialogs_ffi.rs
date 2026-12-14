@@ -20,14 +20,6 @@ impl Drop for ComGuard {
     }
 }
 
-fn init_sta_com() -> Result<ComGuard> {
-    // SAFETY: Short-lived dialog thread initializes STA COM with OLE1 DDE disabled.
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    (hr == S_OK || hr == S_FALSE)
-        .then_some(ComGuard)
-        .ok_or_else(|| Error::from_hresult(hr))
-}
-
 struct CoTaskMemStr(PWSTR);
 impl Drop for CoTaskMemStr {
     fn drop(&mut self) {
@@ -45,101 +37,106 @@ fn shell_item_path(item: &IShellItem) -> Result<PathBuf> {
     let text = (!guard.0.is_null())
         .then(|| unsafe { guard.0.to_string() })
         .transpose()
-        .map_err(|_| Error::new(E_FAIL, "Dialog returned an invalid UTF-16 path."))?
+        .map_err(|_| Error::new(E_FAIL, "Invalid UTF-16 path."))?
         .unwrap_or_default();
     (!text.is_empty())
         .then(|| PathBuf::from(text))
-        .ok_or_else(|| Error::new(E_FAIL, "Dialog returned an empty filesystem path."))
-}
-
-fn show_dialog(dialog: &IFileDialog, owner: Option<HWND>) -> Result<bool> {
-    // SAFETY: `dialog` is initialized on this STA thread; `owner` is valid or None.
-    match unsafe { dialog.Show(owner) } {
-        Ok(()) => Ok(true),
-        Err(err) if err.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
-fn single_result(dialog: &IFileDialog, owner: Option<HWND>) -> Result<NativeDialogOutcome> {
-    if !show_dialog(dialog, owner)? {
-        return Ok(NativeDialogOutcome::Cancelled);
-    }
-    // SAFETY: `Show` succeeded so `GetResult` returns the chosen `IShellItem`.
-    let item = unsafe { dialog.GetResult() }?;
-    Ok(NativeDialogOutcome::SinglePath(shell_item_path(&item)?))
+        .ok_or_else(|| Error::new(E_FAIL, "Empty dialog path."))
 }
 
 fn run_file_dialog(owner: Option<HWND>, kind: &NativeDialogKind) -> Result<NativeDialogOutcome> {
-    let _com = init_sta_com()?;
-    if let NativeDialogKind::SaveFile { default_name, .. } = kind {
+    // SAFETY: Short-lived dialog thread initializes STA COM with OLE1 DDE disabled.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let _com = (hr == S_OK || hr == S_FALSE)
+        .then_some(ComGuard)
+        .ok_or_else(|| Error::from_hresult(hr))?;
+    let dlg: IFileDialog = if let NativeDialogKind::SaveFile { default_name, .. } = kind {
         // SAFETY: STA COM is active; `FileSaveDialog` is an in-proc system CLSID.
-        let dlg: IFileSaveDialog =
+        let save: IFileSaveDialog =
             unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) }?;
         let initial = HSTRING::from(default_name.as_str());
         let opts = FILEOPENDIALOGOPTIONS(BASE_FOS | FOS_OVERWRITEPROMPT.0 | FOS_NOREADONLYRETURN.0);
-        // SAFETY: `dlg` is valid on this STA thread and `initial` outlives `SetFileName`.
+        // SAFETY: `save` is valid on this STA thread and `initial` outlives `SetFileName`.
         unsafe {
-            dlg.SetOptions(opts)
-                .and_then(|()| dlg.SetFileName(&initial))
+            save.SetOptions(opts)
+                .and_then(|()| save.SetFileName(&initial))
         }?;
-        return single_result(&dlg, owner);
-    }
-    // SAFETY: STA COM is active; `FileOpenDialog` is an in-proc system CLSID.
-    let dlg: IFileOpenDialog =
-        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }?;
-    let extra = match kind {
-        NativeDialogKind::OpenMultiFiles { .. } => FOS_FILEMUSTEXIST.0 | FOS_ALLOWMULTISELECT.0,
-        NativeDialogKind::OpenJsonFile => FOS_FILEMUSTEXIST.0,
-        NativeDialogKind::PickFolder => FOS_PICKFOLDERS.0,
-        _ => return Err(Error::new(E_FAIL, "Unexpected dialog kind.")),
+        save.into()
+    } else {
+        // SAFETY: STA COM is active; `FileOpenDialog` is an in-proc system CLSID.
+        let open: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }?;
+        let extra = match kind {
+            NativeDialogKind::OpenMultiFiles { .. } => FOS_FILEMUSTEXIST.0 | FOS_ALLOWMULTISELECT.0,
+            NativeDialogKind::OpenJsonFile => FOS_FILEMUSTEXIST.0,
+            NativeDialogKind::PickFolder => FOS_PICKFOLDERS.0,
+            _ => return Err(Error::new(E_FAIL, "Unexpected dialog kind.")),
+        };
+        // SAFETY: `open` is valid on this STA thread.
+        unsafe { open.SetOptions(FILEOPENDIALOGOPTIONS(BASE_FOS | extra)) }?;
+        if matches!(kind, NativeDialogKind::OpenJsonFile) {
+            let filter = [COMDLG_FILTERSPEC {
+                pszName: w!("JSON files (*.json)"),
+                pszSpec: w!("*.json"),
+            }];
+            // SAFETY: `filter` contains static NUL-terminated UTF-16 literals valid across the call.
+            unsafe {
+                open.SetFileTypes(&filter)
+                    .and_then(|()| open.SetFileTypeIndex(1))
+            }?;
+        }
+        open.into()
     };
-    // SAFETY: `dlg` is valid on this STA thread.
-    unsafe { dlg.SetOptions(FILEOPENDIALOGOPTIONS(BASE_FOS | extra)) }?;
-    if matches!(kind, NativeDialogKind::OpenJsonFile) {
-        let filter = [COMDLG_FILTERSPEC {
-            pszName: w!("JSON files (*.json)"),
-            pszSpec: w!("*.json"),
-        }];
-        // SAFETY: `filter` contains static NUL-terminated UTF-16 literals valid across the call.
-        unsafe {
-            dlg.SetFileTypes(&filter)
-                .and_then(|()| dlg.SetFileTypeIndex(1))
-        }?;
+    // SAFETY: `dlg` is initialized on this STA thread; `owner` is valid or None.
+    if let Err(err) = unsafe { dlg.Show(owner) } {
+        return if err.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+            Ok(NativeDialogOutcome::Cancelled)
+        } else {
+            Err(err)
+        };
     }
-    let NativeDialogKind::OpenMultiFiles { max_count } = kind else {
-        return single_result(&dlg, owner);
-    };
-    if !show_dialog(&dlg, owner)? {
-        return Ok(NativeDialogOutcome::Cancelled);
+    if let NativeDialogKind::OpenMultiFiles { max_count } = kind {
+        let open: IFileOpenDialog = windows::core::Interface::cast(&dlg)?;
+        // SAFETY: `Show` succeeded so `GetResults` and `GetCount`/`GetItemAt` are valid.
+        let (items, mut paths) = (unsafe { open.GetResults() }?, Vec::new());
+        let limit = unsafe { items.GetCount() }?.min(u32::try_from(*max_count).unwrap_or(u32::MAX));
+        for idx in 0..limit {
+            paths.push(shell_item_path(&unsafe { items.GetItemAt(idx) }?)?);
+        }
+        return Ok(NativeDialogOutcome::MultiPaths(paths));
     }
-    // SAFETY: `Show` succeeded so `GetResults` returns selected shell items.
-    let items = unsafe { dlg.GetResults() }?;
-    // SAFETY: `items` is a valid `IShellItemArray`.
-    let limit = unsafe { items.GetCount() }?.min(u32::try_from(*max_count).unwrap_or(u32::MAX));
-    let mut paths = Vec::with_capacity(limit as usize);
-    for idx in 0..limit {
-        // SAFETY: `idx < count`.
-        let item = unsafe { items.GetItemAt(idx) }?;
-        paths.push(shell_item_path(&item)?);
-    }
-    Ok(NativeDialogOutcome::MultiPaths(paths))
+    // SAFETY: `Show` succeeded so `GetResult` returns the chosen `IShellItem`.
+    shell_item_path(&unsafe { dlg.GetResult() }?).map(NativeDialogOutcome::SinglePath)
 }
 
 pub fn run_native_dialog(owner_hwnd: isize, kind: &NativeDialogKind) -> NativeDialogOutcome {
     let owner = (owner_hwnd != 0).then_some(HWND(owner_hwnd as *mut core::ffi::c_void));
     if matches!(kind, NativeDialogKind::ConfirmUnsubscribe) {
+        let msg = w!("Confirm to send or open the sender's unsubscribe request. Cancel leaves this message untouched.");
+        let title = w!("Unsubscribe from this mailing list?");
+        let flags = MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND;
         // SAFETY: Static UTF-16 literals with `MB_DEFBUTTON2` (Cancel default); only `IDOK` confirms.
-        let choice = unsafe {
-            MessageBoxW(
-                owner,
-                w!("Confirm to send or open the sender's unsubscribe request. Cancel leaves this message untouched."),
-                w!("Unsubscribe from this mailing list?"),
-                MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
-            )
-        };
+        let choice = unsafe { MessageBoxW(owner, msg, title, flags) };
         return NativeDialogOutcome::Confirmed(choice == IDOK);
     }
     run_file_dialog(owner, kind)
         .unwrap_or_else(|err| NativeDialogOutcome::ValidationError(err.to_string()))
+}
+
+pub fn cancel_owned_dialog(owner_hwnd: isize) -> bool {
+    let owner = HWND(owner_hwnd as *mut core::ffi::c_void);
+    // SAFETY: `IsWindow` validates `owner` and `popup` before posting `WM_CLOSE`.
+    unsafe {
+        if owner_hwnd == 0 || !IsWindow(Some(owner)).as_bool() {
+            return false;
+        }
+        let popup = GetLastActivePopup(owner);
+        let ok_popup = popup != owner && !popup.0.is_null() && IsWindow(Some(popup)).as_bool();
+        ok_popup && PostMessageW(Some(popup), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
+
+pub fn pump_sent_messages() {
+    // SAFETY: `PM_NOREMOVE` delivers incoming cross-thread `SendMessage`s without dispatching queued loop messages.
+    let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
 }
