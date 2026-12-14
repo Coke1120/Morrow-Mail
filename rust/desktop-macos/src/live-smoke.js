@@ -701,6 +701,10 @@ for (const [submenuTitle, itemTitle, action, keyEquivalent, mods, hasTarget] of 
 
 const editor = document.createElement("textarea");
 editor.id = "smoke-shortcut-editor";
+editor.spellcheck = false;
+editor.setAttribute("autocorrect", "off");
+editor.setAttribute("autocapitalize", "off");
+editor.setAttribute("autocomplete", "off");
 (document.querySelector("dialog[open]") ?? document.body).appendChild(editor);
 editor.focus();
 await wait(() => document.activeElement === editor,

@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.5": [
+      "Enable full ChatGPT OAuth sign-in with PKCE, JWKS token verification, single-flight token refresh, sign-out revocation, model catalog listing, and live Responses streaming, while keeping saved AI settings prioritized over MORROW_AI_* environment overrides.",
+      "Scope Timeline AI progress events directly to the originating window and upgrade Timeline PDF export to multi-page UTF-8 output with system font subsetting for CJK text and emoji.",
+      "Keep Gmail and IMAP draft saves updated in place with draft Bcc preservation and strict attachment validation, emit standard RFC 2231 non-ASCII attachment filenames, verify complete IMAP body downloads before caching, and recover cleanly from outgoing OAuth 401 refreshes, SMTP AUTH continuations, and permanent 5xx send rejections.",
+      "Improve bot draft proposal pruning, AI mailbox folder filtering, and float JSON-RPC cancellation, quote RFC 5322 special characters in recipient suggestions, harden Spam & Block dialog state and error reporting, sanitize Windows external attachment open names while failing closed on invalid paths, and stabilize macOS automated smoke tests under CI contention.",
+    ],
     "2.3.4": [
       "Enable full ChatGPT OAuth sign-in with PKCE, JWKS token verification, single-flight token refresh, sign-out revocation, model catalog listing, and live Responses streaming, while keeping saved AI settings prioritized over MORROW_AI_* environment overrides.",
       "Scope Timeline AI progress events directly to the originating window and upgrade Timeline PDF export to multi-page UTF-8 output with system font subsetting for CJK text and emoji.",
