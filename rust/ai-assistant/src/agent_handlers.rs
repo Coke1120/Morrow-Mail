@@ -1060,6 +1060,9 @@ fn collect_draft_candidates(
 
     let mut upsert =
         |msg: mailbox::MailboxMessage, is_open: bool, matches_contact: bool, inbox_rank: usize| {
+            if preferred_account.is_some_and(|acc| msg.account_id != acc) {
+                return;
+            }
             if let Some(&idx) = by_id.get(&msg.id) {
                 let entry = &mut candidates[idx];
                 entry.is_open |= is_open;
@@ -1094,7 +1097,7 @@ fn collect_draft_candidates(
     }
 
     if !contact_email.is_empty() {
-        for msg in mailbox::person_messages(profile_dir, contact_email, 8) {
+        for msg in mailbox::person_messages_for_account(profile_dir, preferred_account, contact_email, 8) {
             let from_addr = address_in(&msg.from);
             let disp_addr = address_in(&msg.from_display);
             let incoming_match =
@@ -1104,18 +1107,18 @@ fn collect_draft_candidates(
     }
 
     if !text_email.is_empty() && text_email != contact_email {
-        for msg in mailbox::person_messages(profile_dir, text_email, 8) {
+        for msg in mailbox::person_messages_for_account(profile_dir, preferred_account, text_email, 8) {
             upsert(msg, false, false, usize::MAX - 1);
         }
     }
 
     if !query_terms.is_empty() {
-        for msg in mailbox::search_inbox_messages(profile_dir, query_terms, 12) {
+        for msg in mailbox::search_inbox_messages_for_account(profile_dir, preferred_account, query_terms, 12) {
             upsert(msg, false, false, usize::MAX - 1);
         }
     }
 
-    for (rank, msg) in mailbox::inbox_messages(profile_dir, 24)
+    for (rank, msg) in mailbox::inbox_messages_for_account(profile_dir, preferred_account, 24)
         .into_iter()
         .enumerate()
     {
@@ -1266,6 +1269,11 @@ pub fn chat(
                     json!({ "intent": "draft", "turn": turn, "turns": turns, "result": { "accepted": false, "error": err, "drafts": [] } }),
                 );
             }
+            let preferred_account = params
+                .get("accountId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let contact_email = address_in(
                 params
                     .get("contactEmail")
@@ -1383,7 +1391,7 @@ pub fn chat(
                             "summary": clip_str(parsed["summary"].as_str().unwrap_or("Draft ready for review in compose."), 400),
                             "drafts": [{
                                 "messageId": chosen.map_or("", |m| m.id.as_str()),
-                                "accountId": chosen.map_or("", |m| m.account_id.as_str()),
+                                "accountId": chosen.map_or(preferred_account.unwrap_or(""), |m| m.account_id.as_str()),
                                 "to": to,
                                 "subject": subject,
                                 "body": body,
@@ -1421,7 +1429,12 @@ pub fn chat(
                 };
                 return ok(json!({ "intent": "chat", "turn": turn, "turns": turns }));
             }
-            let mail: Vec<Value> = mailbox::inbox_messages(profile_dir, 8)
+            let preferred_account = params
+                .get("accountId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mail: Vec<Value> = mailbox::inbox_messages_for_account(profile_dir, preferred_account, 8)
                 .into_iter()
                 .map(|m| {
                     json!({

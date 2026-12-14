@@ -478,10 +478,13 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
     };
     let ai_status = load_ai_status(Some(&profile_dir), &secret_reader, &session_nonce)?;
 
-    let prev_entry = if let Some(tok_val) = obj.get("manifestToken") {
-        let tok = validate_token_str(Some(tok_val))?;
+    let prev_tok = obj
+        .get("manifestToken")
+        .map(|tok_val| validate_token_str(Some(tok_val)))
+        .transpose()?;
+    let prev_entry = if let Some(tok) = prev_tok.as_deref() {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
-        Some(get_live_manifest(&conn, &lock.manifests, &tok)?.clone())
+        Some(get_live_manifest(&conn, &lock.manifests, tok)?.clone())
     } else {
         None
     };
@@ -972,11 +975,22 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
         let now_inst = Instant::now();
         lock.manifests.retain(|_, v| v.expires_at > now_inst);
-        if lock.manifests.len() >= MAX_MANIFESTS {
+        let replacing_live = prev_tok
+            .as_deref()
+            .is_some_and(|old_tok| lock.manifests.contains_key(old_tok));
+        let post_replace_len = if replacing_live {
+            lock.manifests.len().saturating_sub(1)
+        } else {
+            lock.manifests.len()
+        };
+        if post_replace_len >= MAX_MANIFESTS {
             return Err(TimelineError::new(
                 "timeline-busy",
                 "Too many prepared timelines open.",
             ));
+        }
+        if let Some(old_tok) = prev_tok.as_deref() {
+            lock.manifests.remove(old_tok);
         }
         lock.manifests.insert(manifest_token.clone(), entry);
     }
@@ -1148,15 +1162,34 @@ pub fn handle_source(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
         }
         let tok = validate_token_str(Some(tok_val))?;
         let mid = validate_token_str(obj.get("messageId"))?;
-        let root_acct = {
+        let (root_acct, allowed_accounts, recorded_msgs) = {
             let lock = st.lock().unwrap_or_else(|e| e.into_inner());
             let entry = get_live_manifest(&conn, &lock.manifests, &tok)?;
-            entry.root_account_id.clone()
+            (
+                entry.root_account_id.clone(),
+                entry
+                    .account_stamps
+                    .iter()
+                    .map(|(acct_id, _, _)| acct_id.clone())
+                    .collect::<HashSet<String>>(),
+                entry
+                    .records
+                    .iter()
+                    .map(|r| (r.id.clone(), r.account_id.clone()))
+                    .collect::<HashSet<(String, String)>>(),
+            )
         };
         let row = message_by_id(&conn, &mid)?.ok_or_else(|| {
             TimelineError::new("timeline-source-changed", "Source message unavailable.")
         })?;
-        if Some(row.account_id.as_str()) != root_acct.as_deref() {
+        let authorized = match root_acct.as_deref() {
+            Some(root) if allowed_accounts.len() <= 1 => row.account_id == root,
+            _ => {
+                allowed_accounts.contains(&row.account_id)
+                    && recorded_msgs.contains(&(row.id.clone(), row.account_id.clone()))
+            }
+        };
+        if !authorized {
             return Err(TimelineError::new(
                 "timeline-source-changed",
                 "Message does not belong to context account.",
@@ -1556,8 +1589,12 @@ impl ActiveJobGuard {
         }
         let mut lock = self.st.lock().unwrap_or_else(|e| e.into_inner());
         lock.jobs.remove(&self.job_id);
-        if let Some(m) = lock.manifests.get_mut(&self.manifest_token) {
-            m.expires_at = Instant::now() + MANIFEST_TTL;
+        if lock
+            .manifests
+            .get(&self.manifest_token)
+            .is_some_and(|m| m.consumed)
+        {
+            lock.manifests.remove(&self.manifest_token);
         }
     }
 }
@@ -3482,5 +3519,307 @@ mod tests {
                 && ev.get("code").and_then(Value::as_str) == Some("timeline-failed")
                 && ev.get("calls").and_then(Value::as_u64) == Some(2)
         }));
+    }
+
+    #[test]
+    fn r11_replaced_and_finished_manifests_do_not_exhaust_max_manifests_or_block_multi_account_source() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut raw = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let n = stream.read(&mut chunk).unwrap_or(0);
+                            if n == 0 {
+                                break None;
+                            }
+                            raw.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        };
+                        let body_slice = if let Some(h_end) = header_end {
+                            let hdr = String::from_utf8_lossy(&raw[..h_end]).to_string();
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            while raw.len() < h_end + cl {
+                                let n = stream.read(&mut chunk).unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&chunk[..n]);
+                            }
+                            &raw[h_end..raw.len().min(h_end + cl)]
+                        } else {
+                            &[]
+                        };
+                        let req_json: Value =
+                            serde_json::from_slice(body_slice).unwrap_or(json!({}));
+                        let user_str = req_json["messages"]
+                            .as_array()
+                            .and_then(|arr| arr.last())
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("{}");
+                        let user_val: Value = serde_json::from_str(user_str).unwrap_or(json!({}));
+                        let tokens: Vec<String> = user_val["emails"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|e| e.get("source_token").and_then(Value::as_str).map(ToOwned::to_owned))
+                            .collect();
+                        let items: Vec<Value> = tokens
+                            .into_iter()
+                            .map(|tok| {
+                                json!({
+                                    "source_token": tok,
+                                    "summary": "Confirmed milestone update.",
+                                    "open_actions": [],
+                                    "unclear": []
+                                })
+                            })
+                            .collect();
+                        let body = json!({
+                            "choices": [{ "finish_reason": "stop", "message": { "content": json!({ "items": items }).to_string() } }],
+                            "usage": { "prompt_tokens": 20u64, "completion_tokens": 10u64 }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let profile = TestProfile::new();
+        std::fs::write(
+            profile.0.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "api_key",
+                "baseUrl": format!("http://{addr}/v1"),
+                "model": "synthetic-model",
+                "apiKey": "sk-synthetic"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let conn = Connection::open(profile.0.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, created_at INTEGER);
+             INSERT INTO accounts VALUES
+               ('acct-1', 'a1@example.com', 1000),
+               ('acct-2', 'a2@example.com', 1000),
+               ('acct-3', 'a3@example.com', 1000);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 body_complete INTEGER NOT NULL DEFAULT 1, date_source TEXT,
+                 body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT, gmail_id TEXT
+             );
+             INSERT INTO messages (
+                 id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+                 from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete,
+                 date_source, from_display_name, from_address
+             ) VALUES
+               ('m1', 'acct-1', 'INBOX', 1, 1, 'th-1', 'Acct 1', 'S1', 'Alice <a1@example.com>', '[]', '[]', '2026-06-01T10:00:00Z', 1000, 'Body from account 1.', 1, 'header', 'Alice', 'a1@example.com'),
+               ('m1-other', 'acct-1', 'INBOX', 2, 1, 'th-1b', 'Acct 1 Unselected', 'S1b', 'Alice <a1@example.com>', '[]', '[]', '2026-06-01T11:00:00Z', 1100, 'Unselected body.', 1, 'header', 'Alice', 'a1@example.com'),
+               ('m2', 'acct-2', 'INBOX', 1, 1, 'th-2', 'Acct 2', 'S2', 'Bob <a2@example.com>', '[]', '[]', '2026-06-02T10:00:00Z', 2000, 'Body from account 2.', 1, 'header', 'Bob', 'a2@example.com'),
+               ('m3', 'acct-3', 'INBOX', 1, 1, 'th-3', 'Acct 3', 'S3', 'Carol <a3@example.com>', '[]', '[]', '2026-06-03T10:00:00Z', 3000, 'Secret from account 3.', 1, 'header', 'Carol', 'a3@example.com');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+
+        // Bug 5: Multi-account prepare followed by timeline:source succeeds for selected accounts/messages and rejects outside scope.
+        let multi_prep = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": {
+                    "messages": [
+                        { "accountId": "acct-1", "messageId": "m1" },
+                        { "accountId": "acct-2", "messageId": "m2" }
+                    ],
+                    "expandThreads": false
+                },
+                "options": { "title": "Multi Account", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let mut prev_tok = multi_prep["manifestToken"].as_str().unwrap().to_string();
+
+        let src_m1 = handle_source(
+            &mut host,
+            &json!({ "manifestToken": &prev_tok, "messageId": "m1" }),
+        )
+        .unwrap();
+        assert_eq!(src_m1["text"], "Body from account 1.");
+
+        let src_m2 = handle_source(
+            &mut host,
+            &json!({ "manifestToken": &prev_tok, "messageId": "m2" }),
+        )
+        .unwrap();
+        assert_eq!(src_m2["text"], "Body from account 2.");
+
+        let err_m3 = handle_source(
+            &mut host,
+            &json!({ "manifestToken": &prev_tok, "messageId": "m3" }),
+        )
+        .unwrap_err();
+        assert_eq!(err_m3.code, "timeline-source-changed");
+
+        let err_unselected = handle_source(
+            &mut host,
+            &json!({ "manifestToken": &prev_tok, "messageId": "m1-other" }),
+        )
+        .unwrap_err();
+        assert_eq!(err_unselected.code, "timeline-source-changed");
+
+        // Bug 4a: Passing previous manifestToken across > MAX_MANIFESTS (12) prepares replaces old entry cleanly.
+        for idx in 0..12 {
+            let next_prep = handle_prepare(
+                &mut host,
+                &json!({
+                    "manifestToken": &prev_tok,
+                    "selection": {
+                        "messages": [
+                            { "accountId": "acct-1", "messageId": "m1" },
+                            { "accountId": "acct-2", "messageId": "m2" }
+                        ],
+                        "expandThreads": false
+                    },
+                    "options": {
+                        "title": "Multi Account",
+                        "language": "en",
+                        "displayTimezone": "UTC",
+                        "keywords": format!("kw-{idx}")
+                    }
+                }),
+            )
+            .unwrap();
+            let old_tok = std::mem::replace(
+                &mut prev_tok,
+                next_prep["manifestToken"].as_str().unwrap().to_string(),
+            );
+            assert!(
+                handle_check(&mut host, &json!({ "manifestToken": old_tok })).is_err(),
+                "replaced manifest token must be evicted"
+            );
+        }
+
+        // Bug 4b: Running 10 consecutive prepare+generate cycles (past MAX_MANIFESTS=8) releases consumed manifests upon job finish.
+        for round in 0..10 {
+            let mut req = json!({
+                "selection": {
+                    "messages": [
+                        { "accountId": "acct-1", "messageId": "m1" },
+                        { "accountId": "acct-2", "messageId": "m2" }
+                    ],
+                    "expandThreads": false
+                },
+                "options": {
+                    "title": format!("Round {round}"),
+                    "language": "en",
+                    "displayTimezone": "UTC"
+                }
+            });
+            if round == 0 {
+                req["manifestToken"] = json!(prev_tok);
+            }
+            let prep = handle_prepare(&mut host, &req).unwrap();
+            let tok = prep["manifestToken"].as_str().unwrap().to_string();
+            let dig = prep["optionsDigest"].as_str().unwrap().to_string();
+            let gen = handle_generate(
+                &mut host,
+                &json!({
+                    "manifestToken": &tok,
+                    "optionsDigest": &dig,
+                    "acceptPartial": false,
+                    "reviewed": true
+                }),
+            )
+            .unwrap();
+            let job_id = gen["jobId"].as_str().unwrap().to_string();
+            if round == 9 {
+                let _ = handle_cancel(&mut host, &json!({ "jobId": &job_id }));
+            }
+            let mut done = false;
+            for _ in 0..200 {
+                let _ = handle_list(&mut host, &json!({})).unwrap();
+                if host.events.iter().any(|(ch, ev)| {
+                    ch == "timeline:progress"
+                        && ev.get("jobId").and_then(Value::as_str) == Some(job_id.as_str())
+                        && matches!(
+                            ev.get("phase").and_then(Value::as_str),
+                            Some("completed" | "failed" | "cancelled")
+                        )
+                }) {
+                    done = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(done, "timeline job did not finish on round {round}");
+            assert!(
+                handle_check(&mut host, &json!({ "manifestToken": &tok })).is_err(),
+                "finished job must release consumed manifest on round {round}"
+            );
+        }
+
+        // Verify a final prepare after 10 rounds succeeds cleanly with zero active manifests left.
+        let post = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": {
+                    "messages": [{ "accountId": "acct-1", "messageId": "m1" }],
+                    "expandThreads": false
+                },
+                "options": { "title": "Post 10", "language": "en", "displayTimezone": "UTC" }
+            }),
+        );
+        assert!(post.is_ok(), "unexpected timeline-busy after finished jobs: {post:?}");
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
     }
 }

@@ -395,9 +395,27 @@ pub fn message_by_id(profile_dir: &Path, message_id: &str) -> Option<MailboxMess
 }
 
 pub fn inbox_messages(profile_dir: &Path, limit: usize) -> Vec<MailboxMessage> {
+    inbox_messages_for_account(profile_dir, None, limit)
+}
+
+pub fn inbox_messages_for_account(
+    profile_dir: &Path,
+    account_id: Option<&str>,
+    limit: usize,
+) -> Vec<MailboxMessage> {
     if limit == 0 {
         return Vec::new();
     }
+    let account_filter = match account_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Vec::new();
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     let Some(db) = open_readonly_mail_db(profile_dir) else {
         return Vec::new();
     };
@@ -409,36 +427,67 @@ pub fn inbox_messages(profile_dir: &Path, limit: usize) -> Vec<MailboxMessage> {
     } else {
         "m.date_iso DESC, m.id COLLATE BINARY DESC"
     };
+    let mut bindings: Vec<SqlValue> = Vec::new();
+    let acct_clause = if let Some(acc) = account_filter {
+        bindings.push(acc.to_owned().into());
+        " AND m.account_id COLLATE BINARY = ?"
+    } else {
+        ""
+    };
+    let max_rows = i64::try_from(limit.saturating_mul(2).max(24)).unwrap_or(64);
+    bindings.push(max_rows.into());
     let sql = format!(
         "SELECT {select_cols}
          FROM main.messages m
-         WHERE {where_sql}
+         WHERE {where_sql}{acct_clause}
          ORDER BY {order_by}
-         LIMIT ?1"
+         LIMIT ?"
     );
     let Ok(mut stmt) = db.prepare(&sql) else {
         return Vec::new();
     };
-    let max_rows = i64::try_from(limit.saturating_mul(2).max(24)).unwrap_or(64);
-    stmt.query_map(params![max_rows], map_mailbox_row)
+    stmt.query_map(params_from_iter(bindings.iter()), map_mailbox_row)
         .ok()
         .map(|rows| {
             rows.filter_map(Result::ok)
-                .filter(|m| !is_excluded_non_inbox(&m.folder_path))
+                .filter(|m| {
+                    !is_excluded_non_inbox(&m.folder_path)
+                        && account_filter.is_none_or(|acc| m.account_id == acc)
+                })
                 .take(limit)
                 .collect()
         })
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 pub fn search_inbox_messages(
     profile_dir: &Path,
+    terms: &[String],
+    limit: usize,
+) -> Vec<MailboxMessage> {
+    search_inbox_messages_for_account(profile_dir, None, terms, limit)
+}
+
+pub fn search_inbox_messages_for_account(
+    profile_dir: &Path,
+    account_id: Option<&str>,
     terms: &[String],
     limit: usize,
 ) -> Vec<MailboxMessage> {
     if limit == 0 || terms.is_empty() {
         return Vec::new();
     }
+    let account_filter = match account_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Vec::new();
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     let Some(db) = open_readonly_mail_db(profile_dir) else {
         return Vec::new();
     };
@@ -469,6 +518,12 @@ pub fn search_inbox_messages(
     }
 
     let mut bindings: Vec<SqlValue> = Vec::new();
+    let acct_clause = if let Some(acc) = account_filter {
+        bindings.push(acc.to_owned().into());
+        " AND m.account_id COLLATE BINARY = ?"
+    } else {
+        ""
+    };
     let mut term_preds = Vec::new();
     for tok in &cleaned {
         let mut col_preds = Vec::new();
@@ -491,7 +546,7 @@ pub fn search_inbox_messages(
     let sql = format!(
         "SELECT {select_cols}
          FROM main.messages m
-         WHERE {where_sql}
+         WHERE {where_sql}{acct_clause}
            AND ({})
          ORDER BY {order_by}
          LIMIT ?",
@@ -504,7 +559,10 @@ pub fn search_inbox_messages(
         .ok()
         .map(|rows| {
             rows.filter_map(Result::ok)
-                .filter(|m| !is_excluded_non_inbox(&m.folder_path))
+                .filter(|m| {
+                    !is_excluded_non_inbox(&m.folder_path)
+                        && account_filter.is_none_or(|acc| m.account_id == acc)
+                })
                 .take(limit)
                 .collect()
         })
@@ -703,9 +761,28 @@ pub fn person_messages(
     person_email: &str,
     limit: usize,
 ) -> Vec<MailboxMessage> {
+    person_messages_for_account(profile_dir, None, person_email, limit)
+}
+
+pub fn person_messages_for_account(
+    profile_dir: &Path,
+    account_id: Option<&str>,
+    person_email: &str,
+    limit: usize,
+) -> Vec<MailboxMessage> {
     if limit == 0 {
         return Vec::new();
     }
+    let account_filter = match account_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Vec::new();
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     let normalized = address_in(person_email);
     let needle = if normalized.is_empty() {
         person_email.trim().to_ascii_lowercase()
@@ -783,6 +860,18 @@ pub fn person_messages(
         } else {
             "COALESCE(m.from_addr, '')"
         };
+        let (acct_clause, bindings): (&str, Vec<SqlValue>) = if let Some(acc) = account_filter {
+            (
+                " AND m.account_id COLLATE BINARY = ?3",
+                vec![
+                    needle.clone().into(),
+                    candidate_limit.into(),
+                    acc.to_owned().into(),
+                ],
+            )
+        } else {
+            ("", vec![needle.clone().into(), candidate_limit.into()])
+        };
         let sql = format!(
             "SELECT m.id, m.account_id, COALESCE(m.folder_path, ''), COALESCE(m.thread_id, ''),
                     {from_proj}, COALESCE(m.subject, ''), COALESCE(m.snippet, ''),
@@ -790,7 +879,7 @@ pub fn person_messages(
                     {to_expr}, {cc_expr}, {sort_expr}, {disp_expr}, {bare_expr}
              FROM main.messages m
              WHERE COALESCE(m.is_draft, 0) = 0
-               AND {folder_filter}
+               AND {folder_filter}{acct_clause}
                AND ({from_match} OR instr(lower({to_expr}), ?1) > 0 OR instr(lower({cc_expr}), ?1) > 0)
              ORDER BY {order_by}
              LIMIT ?2"
@@ -799,12 +888,13 @@ pub fn person_messages(
             return Vec::new();
         };
         return stmt
-            .query_map(params![&needle, candidate_limit], map_person_row)
+            .query_map(params_from_iter(bindings.iter()), map_person_row)
             .ok()
             .map(|rows| {
                 rows.filter_map(Result::ok)
                     .filter(|c| {
                         !is_excluded_person_folder(&c.msg.folder_path)
+                            && account_filter.is_none_or(|acc| c.msg.account_id == acc)
                             && (contains_exact_address(&c.msg.from, &needle)
                                 || contains_exact_address(&c.to_json, &needle)
                                 || contains_exact_address(&c.cc_json, &needle))
@@ -881,13 +971,19 @@ pub fn person_messages(
                         " CROSS JOIN sender_term_{n} t{n} ON t{n}.message_id = t0.message_id"
                     ));
                 }
+                let acct_clause = if let Some(acc) = account_filter {
+                    bindings.push(acc.to_owned().into());
+                    " AND m.account_id COLLATE BINARY = ?"
+                } else {
+                    ""
+                };
                 bindings.push(candidate_limit.into());
                 sql.push_str(&format!(
                     " SELECT {select_head}
                       FROM sender_seed t0{joins}
                       CROSS JOIN main.messages m ON m.id = t0.message_id
                       WHERE COALESCE(m.is_draft, 0) = 0
-                        AND {folder_filter}
+                        AND {folder_filter}{acct_clause}
                       ORDER BY {order_by}
                       LIMIT ?"
                 ));
@@ -897,6 +993,7 @@ pub fn person_messages(
                     {
                         for c in rows.flatten() {
                             if !is_excluded_person_folder(&c.msg.folder_path)
+                                && account_filter.is_none_or(|acc| c.msg.account_id == acc)
                                 && contains_exact_address(&c.msg.from, &needle)
                             {
                                 sender_candidates.push(c);
@@ -950,6 +1047,12 @@ pub fn person_messages(
         } else {
             ("", order_by)
         };
+        let acct_clause = if let Some(acc) = account_filter {
+            bindings.push(acc.to_owned().into());
+            " AND m.account_id COLLATE BINARY = ?"
+        } else {
+            ""
+        };
         let recip_limit = i64::try_from(limit.saturating_mul(8).max(128)).unwrap_or(256);
         bindings.push(recip_limit.into());
         let sql = format!(
@@ -957,7 +1060,7 @@ pub fn person_messages(
              FROM main.messages m
              WHERE COALESCE(m.is_draft, 0) = 0
                AND {folder_filter}
-               AND ({match_expr}){cutoff_clause}
+               AND ({match_expr}){cutoff_clause}{acct_clause}
              ORDER BY {scan_order_by}
              LIMIT ?"
         );
@@ -965,6 +1068,7 @@ pub fn person_messages(
             if let Ok(rows) = stmt.query_map(params_from_iter(bindings.iter()), map_person_row) {
                 for c in rows.flatten() {
                     if !is_excluded_person_folder(&c.msg.folder_path)
+                        && account_filter.is_none_or(|acc| c.msg.account_id == acc)
                         && (contains_exact_address(&c.to_json, &needle)
                             || contains_exact_address(&c.cc_json, &needle))
                     {
@@ -1370,5 +1474,80 @@ mod tests {
         let hits = person_messages(dir.path(), "alice@example.invalid", 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "m-inbox-older");
+    }
+
+    #[test]
+    fn account_scoped_mailbox_queries_do_not_leak_cross_account_mail() {
+        let dir = TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             INSERT INTO accounts VALUES ('acc-1', 'work@company.example'), ('acc-2', 'private@personal.example');
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                 from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]',
+                 cc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT
+             );
+             CREATE TABLE message_fts (
+                 term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL,
+                 PRIMARY KEY (term, message_id, field)
+             );",
+        )
+        .unwrap();
+        // Put 25 newer messages in acc-2 and 1 older message in acc-1 sharing contact/keywords.
+        for i in 0..25_i64 {
+            let id = format!("m-priv-{i:02}");
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, from_address)
+                 VALUES (?1, 'acc-2', 'INBOX', ?2, 1, ?3, 'Medical Lab Results', 'Confidential test results.', 'doctor@clinic.example', '[\"private@personal.example\"]', '2026-12-14T10:00:00Z', ?4, 'doctor@clinic.example')",
+                params![id, i + 1, format!("th-priv-{i}"), 20_000 + i],
+            )
+            .unwrap();
+            for term in ["doctor", "clinic", "example"] {
+                conn.execute(
+                    "INSERT INTO message_fts (term, message_id, field) VALUES (?1, ?2, 'sender')",
+                    params![term, id],
+                )
+                .unwrap();
+            }
+        }
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, from_address)
+             VALUES ('m-work-1', 'acc-1', 'INBOX', 1, 1, 'th-work-1', 'Clinic invoice', 'Work receipt.', 'doctor@clinic.example', '[\"work@company.example\"]', '2026-12-01T09:00:00Z', 1_000, 'doctor@clinic.example')",
+            [],
+        )
+        .unwrap();
+        for term in ["doctor", "clinic", "example"] {
+            conn.execute(
+                "INSERT INTO message_fts (term, message_id, field) VALUES (?1, 'm-work-1', 'sender')",
+                params![term],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let inbox_acc1 = inbox_messages_for_account(dir.path(), Some("acc-1"), 24);
+        assert_eq!(inbox_acc1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["m-work-1"]);
+
+        let search_acc1 = search_inbox_messages_for_account(
+            dir.path(),
+            Some("acc-1"),
+            &["doctor".to_string(), "clinic".to_string()],
+            12,
+        );
+        assert_eq!(search_acc1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["m-work-1"]);
+
+        let person_acc1 = person_messages_for_account(dir.path(), Some("acc-1"), "doctor@clinic.example", 8);
+        assert_eq!(person_acc1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["m-work-1"]);
+
+        // Empty account filter fails closed rather than scanning all accounts.
+        assert!(inbox_messages_for_account(dir.path(), Some("   "), 24).is_empty());
+        assert!(search_inbox_messages_for_account(dir.path(), Some(""), &["doctor".to_string()], 8).is_empty());
+        assert!(person_messages_for_account(dir.path(), Some(""), "doctor@clinic.example", 8).is_empty());
     }
 }

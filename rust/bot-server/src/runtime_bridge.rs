@@ -2960,6 +2960,114 @@ fn cache_meta(
     })
 }
 
+fn mark_response_truncated(reply: &mut Reply) {
+    reply.meta["truncated"] = json!(true);
+    if let Some(warnings) = reply.meta.get_mut("warnings").and_then(Value::as_array_mut) {
+        if !warnings.iter().any(|w| w == "RESULT_TRUNCATED") {
+            warnings.push(json!("RESULT_TRUNCATED"));
+        }
+    }
+}
+
+fn mark_message_field_truncated(msg: &mut serde_json::Map<String, Value>, flag_key: &str) {
+    msg.insert("fieldTruncation".to_owned(), json!(true));
+    msg.insert(flag_key.to_owned(), json!(true));
+}
+
+fn clamp_message_array_elements(
+    arr: &mut [Value],
+    field: &str,
+) -> bool {
+    let mut changed = false;
+    match field {
+        "to" | "cc" => {
+            for item in arr.iter_mut() {
+                if let Some(raw) = item.as_str() {
+                    let (trimmed, cut) = trim_utf8(raw, SENDER_BYTES);
+                    if cut {
+                        *item = Value::String(trimmed);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        "attachments" => {
+            for item in arr.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    if let Some(name) = obj.get("filename").and_then(Value::as_str) {
+                        let (trimmed, cut) = trim_utf8(name, SENDER_BYTES);
+                        if cut {
+                            obj.insert("filename".to_owned(), Value::String(trimmed));
+                            changed = true;
+                        }
+                    }
+                    if let Some(mime) = obj.get("mimeType").and_then(Value::as_str) {
+                        let (trimmed, cut) = trim_utf8(mime, 120);
+                        if cut {
+                            obj.insert("mimeType".to_owned(), Value::String(trimmed));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+fn trim_message_array(
+    msg: &mut serde_json::Map<String, Value>,
+    field: &str,
+    flag_key: &str,
+) -> bool {
+    let Some(arr) = msg.get_mut(field).and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    let trimmed = if arr.len() > 1 {
+        let next_len = (arr.len() / 2).max(1);
+        arr.truncate(next_len);
+        true
+    } else if clamp_message_array_elements(arr, field) {
+        true
+    } else {
+        arr.clear();
+        true
+    };
+    if trimmed {
+        mark_message_field_truncated(msg, flag_key);
+    }
+    trimmed
+}
+
+fn shrink_body_text(data: &mut Value) -> bool {
+    let Some(text) = data
+        .get("body")
+        .and_then(|b| b.get("text"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    if text.is_empty() {
+        return false;
+    }
+    let next_cap = text.len() / 2;
+    let (cut, _) = trim_utf8(text, next_cap);
+    let len = cut.len();
+    data["body"]["text"] = json!(cut);
+    data["body"]["truncated"] = json!(true);
+    data["body"]["returnedBytes"] = json!(len);
+    true
+}
+
+fn json_encoded_bytes(val: Option<&Value>) -> usize {
+    val.and_then(|v| serde_json::to_vec(v).ok().map(|b| b.len()))
+        .unwrap_or(0)
+}
+
 fn fit_reply(reply: &mut Reply, request_id: Option<&str>, installation_id: &str) {
     let encoded_len = |data: &Value, meta: &Value| -> usize {
         serde_json::to_vec(&json!({
@@ -2975,12 +3083,7 @@ fn fit_reply(reply: &mut Reply, request_id: Option<&str>, installation_id: &str)
     if encoded_len(&reply.data, &reply.meta) <= MAX_RESPONSE {
         return;
     }
-    reply.meta["truncated"] = json!(true);
-    if let Some(warnings) = reply.meta.get_mut("warnings").and_then(Value::as_array_mut) {
-        if !warnings.iter().any(|w| w == "RESULT_TRUNCATED") {
-            warnings.push(json!("RESULT_TRUNCATED"));
-        }
-    }
+    mark_response_truncated(reply);
     while reply
         .data
         .get("items")
@@ -2993,32 +3096,91 @@ fn fit_reply(reply: &mut Reply, request_id: Option<&str>, installation_id: &str)
         }
         reply.data["moreAvailable"] = json!(true);
     }
-    for _ in 0..16 {
+
+    for _ in 0..48 {
         if encoded_len(&reply.data, &reply.meta) <= MAX_RESPONSE {
             break;
         }
-        let Some(text) = reply
+        let to_bytes = reply
+            .data
+            .get("message")
+            .and_then(|m| m.get("to"))
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            .map(|v| json_encoded_bytes(Some(v)))
+            .unwrap_or(0);
+        let cc_bytes = reply
+            .data
+            .get("message")
+            .and_then(|m| m.get("cc"))
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            .map(|v| json_encoded_bytes(Some(v)))
+            .unwrap_or(0);
+        let att_bytes = reply
+            .data
+            .get("message")
+            .and_then(|m| m.get("attachments"))
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            .map(|v| json_encoded_bytes(Some(v)))
+            .unwrap_or(0);
+        let body_bytes = reply
             .data
             .get("body")
             .and_then(|b| b.get("text"))
             .and_then(Value::as_str)
-        else {
-            break;
-        };
-        if text.is_empty() {
+            .filter(|s| !s.is_empty())
+            .map(str::len)
+            .unwrap_or(0);
+
+        let largest = to_bytes.max(cc_bytes).max(att_bytes).max(body_bytes);
+        if largest == 0 {
             break;
         }
-        let next_cap = text.len() / 2;
-        let (cut, _) = trim_utf8(text, next_cap);
-        let len = cut.len();
-        reply.data["body"]["text"] = json!(cut);
-        reply.data["body"]["truncated"] = json!(true);
-        reply.data["body"]["returnedBytes"] = json!(len);
+        let changed = if to_bytes == largest {
+            reply
+                .data
+                .get_mut("message")
+                .and_then(Value::as_object_mut)
+                .is_some_and(|msg| trim_message_array(msg, "to", "toTruncated"))
+        } else if cc_bytes == largest {
+            reply
+                .data
+                .get_mut("message")
+                .and_then(Value::as_object_mut)
+                .is_some_and(|msg| trim_message_array(msg, "cc", "ccTruncated"))
+        } else if att_bytes == largest {
+            reply
+                .data
+                .get_mut("message")
+                .and_then(Value::as_object_mut)
+                .is_some_and(|msg| trim_message_array(msg, "attachments", "attachmentsTruncated"))
+        } else {
+            shrink_body_text(&mut reply.data)
+        };
+        if !changed {
+            break;
+        }
     }
+
     if encoded_len(&reply.data, &reply.meta) > MAX_RESPONSE {
         if let Some(items) = reply.data.get_mut("items").and_then(Value::as_array_mut) {
             items.clear();
             reply.data["moreAvailable"] = json!(true);
+        }
+    }
+    if encoded_len(&reply.data, &reply.meta) > MAX_RESPONSE {
+        if let Some(msg) = reply.data.get_mut("message").and_then(Value::as_object_mut) {
+            for (field, flag) in [
+                ("to", "toTruncated"),
+                ("cc", "ccTruncated"),
+                ("attachments", "attachmentsTruncated"),
+            ] {
+                if let Some(arr) = msg.get_mut(field).and_then(Value::as_array_mut) {
+                    if !arr.is_empty() {
+                        arr.clear();
+                        mark_message_field_truncated(msg, flag);
+                    }
+                }
+            }
         }
     }
     if encoded_len(&reply.data, &reply.meta) > MAX_RESPONSE
@@ -4677,5 +4839,214 @@ mod tests {
             )
             .await;
         assert!(third.is_ok(), "search after blocking release failed: {:?}", third.err().map(|e| e.code));
+    }
+
+    #[tokio::test]
+    async fn r11_mail_get_cached_trims_huge_recipients_cc_and_attachments_within_max_response() {
+        struct BloatedMailOps;
+        impl HostMailOps for BloatedMailOps {
+            fn list_accounts(&self) -> Result<Vec<BotAccountInfo>, BotOpError> {
+                Ok(vec![BotAccountInfo {
+                    account_id: "acct-1".to_owned(),
+                    email: "owner@example.invalid".to_owned(),
+                    display_name: "Owner".to_owned(),
+                    provider: "imap".to_owned(),
+                    auth_kind: "password".to_owned(),
+                    reauthentication: "none".to_owned(),
+                }])
+            }
+            fn list_cached_messages(&self, _: &str, _: &str, _: usize) -> Result<CachedMessageList, BotOpError> {
+                unreachable!()
+            }
+            fn search_cached_messages(&self, _: &str, _: &str, _: usize) -> Result<CachedMessageList, BotOpError> {
+                unreachable!()
+            }
+            fn get_cached_message(
+                &self,
+                account_id: &str,
+                message_id: &str,
+                _max_body_bytes: usize,
+                include_attachment_names: bool,
+            ) -> Result<CachedMessageDetail, BotOpError> {
+                let to = (0..2500)
+                    .map(|i| format!("recipient-{i:04}-very-long-address@corp.example.invalid"))
+                    .collect::<Vec<_>>();
+                let attachments = include_attachment_names.then(|| {
+                    (0..1200)
+                        .map(|i| CachedAttachmentInfo {
+                            index: i,
+                            filename: format!("quarterly-report-bundle-{i:04}-metadata-doc.pdf"),
+                            mime_type: "application/pdf".to_owned(),
+                            size: 4096,
+                            inline: false,
+                        })
+                        .collect()
+                });
+                Ok(CachedMessageDetail {
+                    summary: CachedMessageSummary {
+                        message_id: message_id.to_owned(),
+                        account_id: account_id.to_owned(),
+                        folder_id: "INBOX".to_owned(),
+                        subject: "Huge metadata".to_owned(),
+                        from: "sender@example.invalid".to_owned(),
+                        date: Some("2026-12-14T00:00:00.000Z".to_owned()),
+                        snippet: "Short body".to_owned(),
+                        unread: true,
+                        body_cached: true,
+                        has_attachments: true,
+                        attachment_count: 1200,
+                        snoozed: false,
+                        field_truncation: false,
+                    },
+                    to,
+                    attachments,
+                    body: CachedBody {
+                        kind: "text".to_owned(),
+                        text: "Short body".to_owned(),
+                        complete: true,
+                        truncated: false,
+                        returned_bytes: 10,
+                    },
+                    warnings: Vec::new(),
+                    folders: vec![],
+                    cache_stats: AccountCacheStats::default(),
+                })
+            }
+            fn get_cached_attachment_meta(&self, _: &str, _: &str, _: usize) -> Result<CachedAttachmentInfo, BotOpError> {
+                unreachable!()
+            }
+            fn get_account_health(&self, _: &str) -> Result<AccountHealthSnapshot, BotOpError> {
+                unreachable!()
+            }
+            fn list_agent_proposals(&self, _: &str, _: usize) -> Result<AgentProposalList, BotOpError> {
+                unreachable!()
+            }
+            fn send_mail(&self, _: &str, _: SendMailReq) -> Result<SendMailOutcome, BotOpError> {
+                unreachable!()
+            }
+            fn apply_mail_action(&self, _: &str, _: MailActionKind, _: &str) -> Result<MailActionOutcome, BotOpError> {
+                unreachable!()
+            }
+        }
+
+        let dir = TempDir::new("bloated-get-cached");
+        let token = format!("mmb_v1_fixture2.{}", "y".repeat(43));
+        let verifier = crate::bearer(&format!("Bearer {token}")).unwrap().1;
+        let install_id = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let grant = Grant {
+            client_id: "client-bloated".to_owned(),
+            installation_id: install_id.to_owned(),
+            verifier,
+            revision: 1,
+            expires_at: None,
+            account_ids: vec!["acct-1".to_owned()],
+            capabilities: vec![
+                "mail.headers.read".to_owned(),
+                "mail.bodies.read".to_owned(),
+                "mail.attachments.read".to_owned(),
+            ],
+        };
+
+        struct SingleGrantBackend {
+            inner: LiveBackend,
+            grant: Grant,
+        }
+        impl Backend for SingleGrantBackend {
+            fn grant(&self, key_id: &str) -> Option<Grant> {
+                (key_id == "fixture2").then(|| self.grant.clone())
+            }
+            fn execute(
+                &self,
+                grant: Grant,
+                call: Call,
+            ) -> impl std::future::Future<Output = Result<Reply, Failure>> + Send {
+                self.inner.execute(grant, call)
+            }
+        }
+
+        let backend = SingleGrantBackend {
+            inner: LiveBackend::new(dir.0.clone(), Arc::new(BloatedMailOps)),
+            grant,
+        };
+        let listener = crate::bind(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let _ = crate::serve(listener, backend, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+
+        let req_body = json!({
+            "apiVersion": "1.0",
+            "requestId": "66666666-6666-4666-8666-666666666666",
+            "installationId": install_id,
+            "operation": "mail.get_cached",
+            "params": { "accountId": "acct-1", "messageId": "msg-big", "maxBodyBytes": 1024 }
+        });
+        let (status, parsed) = tokio::task::spawn_blocking(move || http_post_raw(port, &token, &req_body))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = stop_tx.send(());
+        let _ = server_task.await;
+
+        assert_eq!(status, 200, "expected 200 instead of 500 INTERNAL: {parsed}");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["meta"]["truncated"], true);
+        assert!(
+            parsed["meta"]["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w == "RESULT_TRUNCATED")
+        );
+        assert_eq!(parsed["data"]["body"]["text"], "Short body");
+        assert_eq!(parsed["data"]["message"]["fieldTruncation"], true);
+        assert_eq!(parsed["data"]["message"]["toTruncated"], true);
+        assert_eq!(parsed["data"]["message"]["attachmentsTruncated"], true);
+        assert_eq!(parsed["data"]["message"]["attachmentCount"], 1200);
+        assert!(parsed["data"]["message"]["to"].as_array().unwrap().len() < 2500);
+        assert!(parsed["data"]["message"]["attachments"].as_array().unwrap().len() < 1200);
+
+        // Also cover cc and oversized single recipient/filename inside fit_reply directly.
+        let mut cc_reply = Reply {
+            data: json!({
+                "accountId": "acct-1",
+                "message": {
+                    "messageId": "m-cc",
+                    "fieldTruncation": false,
+                    "to": ["x".repeat(MAX_RESPONSE)],
+                    "cc": (0..5000).map(|i| format!("cc-{i:04}-long@example.invalid")).collect::<Vec<_>>(),
+                    "attachments": [{
+                        "index": 0,
+                        "filename": "f".repeat(MAX_RESPONSE),
+                        "mimeType": "application/octet-stream",
+                        "size": 1,
+                        "inline": false
+                    }]
+                },
+                "body": { "kind": "text", "text": "Hello", "complete": true, "truncated": false, "returnedBytes": 5 }
+            }),
+            meta: cache_meta(&[], &AccountCacheStats::default(), &[]),
+        };
+        fit_reply(&mut cc_reply, Some("req-cc"), install_id);
+        let bytes = serde_json::to_vec(&json!({
+            "apiVersion": API_VERSION,
+            "requestId": "req-cc",
+            "installationId": install_id,
+            "ok": true,
+            "data": cc_reply.data,
+            "meta": cc_reply.meta,
+        }))
+        .unwrap();
+        assert!(bytes.len() <= MAX_RESPONSE, "len={}", bytes.len());
+        assert_eq!(cc_reply.meta["truncated"], true);
+        assert_eq!(cc_reply.data["message"]["fieldTruncation"], true);
+        assert_eq!(cc_reply.data["message"]["ccTruncated"], true);
+        assert_eq!(cc_reply.data["message"]["toTruncated"], true);
+        assert_eq!(cc_reply.data["message"]["attachmentsTruncated"], true);
+        assert_eq!(cc_reply.data["body"]["text"], "Hello");
     }
 }
