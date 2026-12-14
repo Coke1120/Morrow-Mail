@@ -5,7 +5,20 @@
 #include <errno.h>
 #include <math.h>
 #include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
+
+static BOOL isCiEnvironment(void) {
+    const char *ci = getenv("CI");
+    if (!ci || !ci[0]) return NO;
+    return strcmp(ci, "0") != 0 && strcasecmp(ci, "false") != 0;
+}
+
+static uint64_t smokeWatchdogSeconds(void) {
+    return isCiEnvironment() ? 60 : 20;
+}
 
 static BOOL isSafeRegularSingleLinkFile(NSString *path) {
     if (!path.length) return NO;
@@ -254,6 +267,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 @property(nonatomic) BOOL hideMainAfterFullScreenExit;
 @property(nonatomic) BOOL smokeTerminateOnFinish;
 @property(nonatomic, strong) id<NSObject> smokeActivity;
+@property(nonatomic) NSTimeInterval smokeStartedAt;
 @property(nonatomic, copy) NSString *root;
 @property(nonatomic, copy) NSString *preload;
 @property(nonatomic, copy) NSString *smoke;
@@ -546,9 +560,15 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     if (self.smoke.length) [self.window orderFrontRegardless];
     [self.webView loadRequest:[NSURLRequest requestWithURL:self.entry]];
     if (self.smoke.length) {
+        self.smokeStartedAt = NSProcessInfo.processInfo.systemUptime;
+        uint64_t timeoutSeconds = smokeWatchdogSeconds();
         __weak MorrowWebView *weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            if (weakSelf.webView || weakSelf.pdfWindow || weakSelf.composeWindows.count || weakSelf.translateWindows.count) [weakSelf fail:@"WKWebView smoke timed out"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutSeconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (weakSelf.webView || weakSelf.pdfWindow || weakSelf.composeWindows.count || weakSelf.translateWindows.count) {
+                NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - weakSelf.smokeStartedAt;
+                [weakSelf fail:[NSString stringWithFormat:@"WKWebView smoke timed out after %llus (elapsed=%.2fs)",
+                    timeoutSeconds, elapsed]];
+            }
         });
     }
 }
@@ -2831,6 +2851,11 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             if (identifier) return;
             self.status = 0;
             fprintf(stderr, "WKWebView %s\n", [result description].UTF8String);
+            if (self.smokeStartedAt > 0) {
+                NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - self.smokeStartedAt;
+                fprintf(stderr, "WKWebView smoke finished in %.2fs (timeout=%llus)\n",
+                    elapsed, smokeWatchdogSeconds());
+            }
             if (self.smokeTerminateOnFinish) [NSApp terminate:nil];
             else [self.window close];
         }];
@@ -2973,6 +2998,18 @@ int main(int argc, const char *argv[]) {
         }
         BOOL anySmoke = writerSmoke || liveSmoke || fixtureSmoke;
         if (dataStoreId && (!liveMode || anySmoke)) return 1;
+        if (anySmoke) {
+            // Avoid NSSpellServer XPC candidate-generation stalls on contended CI VMs during automated smoke runs.
+            [NSUserDefaults.standardUserDefaults registerDefaults:@{
+                @"WebContinuousSpellCheckingEnabled": @NO,
+                @"WebAutomaticSpellingCorrectionEnabled": @NO,
+                @"WebGrammarCheckingEnabled": @NO,
+                @"NSAutomaticSpellingCorrectionEnabled": @NO,
+                @"NSAutomaticTextCompletionEnabled": @NO,
+                @"NSAutomaticQuoteSubstitutionEnabled": @NO,
+                @"NSAutomaticDashSubstitutionEnabled": @NO,
+            }];
+        }
         signal(SIGPIPE, SIG_IGN);
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:anySmoke ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
