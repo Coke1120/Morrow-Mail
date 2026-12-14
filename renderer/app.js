@@ -638,6 +638,8 @@ function statusDismissKey(event) {
   if (typeof document.querySelector === "function" && document.querySelector("dialog[open]")) return false;
   const menu = typeof document.getElementById === "function" ? document.getElementById("organize-menu") : null;
   if (menu && !menu.hidden) return false;
+  const columnMenu = typeof document.getElementById === "function" ? document.getElementById("mail-column-menu") : null;
+  if (columnMenu && !columnMenu.hidden) return false;
   const readerFind = typeof document.querySelector === "function" ? document.querySelector("form.reader-find:not([hidden])") : null;
   if (readerFind) return false;
   if (undoPopoverOpen()) {
@@ -15982,8 +15984,7 @@ const providerFolderPending = new Map();
 function isProviderOrganizeAccount(account) {
   if (!account || !account.id || !isLive(account)) return false;
   const provider = folderProvider(account);
-  if (provider !== "gmail" && provider !== "outlook") return false;
-  return String(account.mailTransport || "").toLowerCase() !== "imap";
+  return provider === "gmail" || provider === "outlook";
 }
 function preloadProviderFoldersForEmails(rows) {
   const seen = new Set();
@@ -16052,9 +16053,9 @@ async function loadProviderFolders(gen) {
   const generation = gen ?? accountGen;
   if (generation !== accountGen) return;
   const account = selectedAccount();
-  if (!isLive(account)) {
+  if (!isProviderOrganizeAccount(account)) {
     state.providerFolders = null;
-    paintProviderPage();
+    if (state.view === "folders" || !isLive(account)) paintProviderPage();
     return;
   }
   await ensureProviderFolders(account, { force: true, generation });
@@ -16122,9 +16123,14 @@ async function renameProviderFolder(folderId, name, owner = folderActionOwner())
   requireFolderActionOwner(owner);
   requireFolderManagementRecovery(state.accounts.find(account => account.id === owner.accountId));
   await call("mail:renameProviderFolder", { accountId: owner.accountId, folderId, name });
-  if (!folderActionOwnerCurrent(owner)) return;
-  showStatus("Saved on the provider.");
-  await loadProviderFolders(accountGen);
+  const targetId = owner.accountId;
+  const sameOwner = folderActionOwnerCurrent(owner);
+  if (sameOwner) showStatus("Saved on the provider.");
+  if (targetId && targetId !== state.accountId) {
+    await ensureProviderFolders(targetId, { force: true, generation: accountGen });
+  } else if (sameOwner) {
+    await loadProviderFolders(accountGen);
+  }
 }
 
 async function deleteProviderFolder(folderId, owner = folderActionOwner()) {
@@ -16988,7 +16994,9 @@ async function commitFolderMove(session, target) {
     await call("mail:moveProviderFolder", request);
     showStatus(session.kind === "outlook" ? "Folder moved." : "Label moved.");
   } finally {
-    if (state.accountId === session.accountId) await loadProviderFolders(accountGen);
+    const targetId = session.accountId;
+    if (state.accountId === targetId) await loadProviderFolders(accountGen);
+    else if (targetId) await ensureProviderFolders(targetId, { force: true, generation: accountGen });
   }
 }
 
@@ -17056,11 +17064,18 @@ function openFolderMenu(folder, provider, x, y, targetAccount = selectedAccount(
     });
   }
   if (sidebar) appendSidebarFolderManagement(menu, account, folder);
+  const isProtectedFolder = (entry) => !!(entry && (
+    entry.wellKnownName || entry.wellKnown || entry.type === "system"
+    || String(entry.id || "").toUpperCase() === "INBOX"
+    || isVirtualMailbox(entry)
+    || entry.editable === false
+  ));
+  const systemFolder = isProtectedFolder(resolved) || isProtectedFolder(folder);
   for (const item of model.items) {
     if (sidebar && (item.id === "create" || item.id === "delete")) continue;
     const blocked = folderManagementRecoveryBlocked(account);
-    const loadingSidebarMove = sidebar && item.id === "move" && view.reason === "loading" && isProviderOrganizeAccount(account);
-    const unavailableMove = item.id === "move" && view.mode !== "live" && !loadingSidebarMove;
+    const loadingSidebarMove = sidebar && item.id === "move" && view.reason === "loading" && isProviderOrganizeAccount(account) && !systemFolder;
+    const unavailableMove = item.id === "move" && view.mode !== "live" && !loadingSidebarMove && !systemFolder;
     const effectiveItem = loadingSidebarMove ? { ...item, disabled: false, reason: "" } : item;
     const safeItem = blocked
       ? { ...effectiveItem, disabled: true, reason: blocked }

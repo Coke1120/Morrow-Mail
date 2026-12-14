@@ -75,6 +75,7 @@ function bootJsdomHarness({ url = "https://fixture.invalid/", withHighlightShim 
   const ctx = dom.getInternalVMContext();
   window.morrowComposePolicy = require(path.join(root, "shared", "compose-policy"));
   window.morrowMailContextOwner = require(path.join(root, "shared", "mail-context-owner"));
+  window.morrowMailColumns = require(path.join(root, "shared", "mail-columns"));
   if (typeof configureWindow === "function") configureWindow(window);
   for (const script of ["mail-html-sanitizer", "compose-format", "reader-find"]) {
     vm.runInContext(fs.readFileSync(path.join(root, "renderer", `${script}.js`), "utf8"), ctx);
@@ -379,11 +380,11 @@ async function testBug4ComposeAndDialogShortcuts() {
 }
 
 async function testBug5ReaderWindowAndAggregateProviderFolders() {
-  // Reader window Gmail & Outlook providerFolders boot
-  for (const kind of ["gmail", "outlook"]) {
+  // Reader window Gmail & Outlook (both graph and real mailTransport: "imap") providerFolders boot
+  for (const kind of ["gmail", "outlook", "outlook-imap"]) {
     const account = kind === "gmail"
-      ? { id: "g1", email: "g@gmail.test", platform: "imap", profile: "gmail", imapSmtpProfile: "gmail", mailTransport: "gmail_api", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }], more: [] } }
-      : { id: "o1", email: "o@outlook.test", platform: "imap", profile: "outlook", imapSmtpProfile: "outlook", mailTransport: "graph", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }], more: [] } };
+      ? { id: "g1", email: "g@gmail.test", platform: "imap", profile: "gmail", imapSmtpProfile: "gmail", authKind: "oauth2", mailTransport: "gmail_api", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }], more: [] } }
+      : { id: "o1", email: "o@outlook.test", platform: "imap", profile: "outlook", imapSmtpProfile: "outlook", authKind: "oauth2", mailTransport: kind === "outlook-imap" ? "imap" : "graph", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }], more: [] } };
     const providerPayload = kind === "gmail"
       ? { api: true, source: "gmail", provider: "google", accountId: "g1", folders: [{ id: "Label_Work", name: "Work", label: "Work", editable: true }] }
       : { api: true, source: "graph", provider: "microsoft", accountId: "o1", folders: [{ id: "OutFolder_1", name: "Finance", editable: true, isSystem: false }] };
@@ -424,7 +425,7 @@ async function testBug5ReaderWindowAndAggregateProviderFolders() {
     });
     try {
       await h.run("bootReaderWindow()");
-      assert.ok(readerCalls.some(([ch]) => ch === "mail:listProviderFolders"), "Reader boot must call mail:listProviderFolders");
+      assert.ok(readerCalls.some(([ch]) => ch === "mail:listProviderFolders"), `Reader boot (${kind}) must call mail:listProviderFolders`);
       const readerText = h.document.getElementById("reader").textContent;
       assert.ok(h.run("providerPayloadFor(state.accounts[0]).api === true"));
       h.run("openOrganizeMenu(state.email, 20, 20, undefined, { reader: true })");
@@ -437,16 +438,16 @@ async function testBug5ReaderWindowAndAggregateProviderFolders() {
         const labelsItem = menuLabels.find((x) => x.text === "Labels…");
         assert.ok(labelsItem && !labelsItem.disabled, "Reader Gmail Labels… must be enabled");
       } else {
-        assert.ok(h.document.querySelector('#reader [data-action="move-outlook"]'), "Reader Outlook must render Move in Outlook button");
+        assert.ok(h.document.querySelector('#reader [data-action="move-outlook"]'), `Reader ${kind} must render Move in Outlook button`);
         const outlookMove = menuLabels.find((x) => x.text === "Move in Outlook…");
-        assert.ok(outlookMove && !outlookMove.disabled, "Reader Outlook Move in Outlook… must be enabled");
+        assert.ok(outlookMove && !outlookMove.disabled, `Reader ${kind} Move in Outlook… must be enabled`);
       }
     } finally {
       h.dom.window.close();
     }
   }
 
-  // Main shell All Accounts & Search multi-account providerFolders caching
+  // Main shell All Accounts, Search, Folders page (incl. mailTransport: "imap" Outlook & legacy Gmail), and generic IMAP reset
   const hMain = bootJsdomHarness();
   try {
     await hMain.run(`(async () => {
@@ -454,29 +455,39 @@ async function testBug5ReaderWindowAndAggregateProviderFolders() {
       state.allInbox = true;
       state.allInboxFolder = "inbox";
       state.accounts = [
-        { id: "imap1", email: "i@imap.test", platform: "imap", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", wellKnownName: "inbox", name: "Inbox" }], more: [] } },
-        { id: "g1", email: "g@gmail.test", platform: "imap", profile: "gmail", imapSmtpProfile: "gmail", mailTransport: "gmail_api", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", wellKnownName: "inbox", name: "Inbox" }], more: [] } },
-        { id: "o1", email: "o@outlook.test", platform: "imap", profile: "outlook", imapSmtpProfile: "outlook", mailTransport: "graph", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", wellKnownName: "inbox", name: "Inbox" }], more: [] } },
+        { id: "imap1", email: "i@imap.test", platform: "imap", mailTransport: "imap", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", wellKnownName: "inbox", name: "Inbox" }], more: [] } },
+        { id: "g1", email: "g@gmail.test", platform: "imap", profile: "gmail", imapSmtpProfile: "gmail", authKind: "oauth2", mailTransport: "gmail_api", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", wellKnownName: "inbox", name: "Inbox" }], more: [] } },
+        { id: "gImap", email: "gi@gmail.test", platform: "imap", profile: "gmail", imapSmtpProfile: "gmail", authKind: "oauth2", mailTransport: "imap", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", wellKnownName: "inbox", name: "Inbox" }], more: [] } },
+        { id: "o1", email: "o@outlook.test", platform: "imap", profile: "outlook", imapSmtpProfile: "outlook", authKind: "oauth2", mailTransport: "graph", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", wellKnownName: "inbox", name: "Inbox" }], more: [] } },
+        { id: "oImap", email: "oi@outlook.test", platform: "imap", profile: "outlook", imapSmtpProfile: "outlook", authKind: "oauth2", mailTransport: "imap", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", wellKnownName: "inbox", name: "Inbox" }], more: [] } },
       ];
       state.accountId = "imap1";
       state.folderId = "INBOX";
       state.providerFolders = null;
       wireSelection();
+      globalThis.__providerCalls = [];
       call = async (ch, p) => {
         if (ch === "mail:listFromCache") {
           return {
             emails: [
               { id: "mg", accountId: "g1", folderId: "INBOX", subject: "G Mail", textBody: "G", hasBody: true, bodyComplete: true, bodyEpoch: 1 },
               { id: "mo", accountId: "o1", folderId: "INBOX", subject: "O Mail", textBody: "O", hasBody: true, bodyComplete: true, bodyEpoch: 1 },
+              { id: "moImap", accountId: "oImap", folderId: "INBOX", subject: "O IMAP Mail", textBody: "OI", hasBody: true, bodyComplete: true, bodyEpoch: 1 },
             ],
-            total: 2,
+            total: 3,
             initialSyncDone: true,
           };
         }
         if (ch === "mail:listProviderFolders") {
+          __providerCalls.push(p.accountId);
           if (p.accountId === "g1") return { api: true, source: "gmail", provider: "google", folders: [{ id: "L1", name: "Urgent", editable: true }] };
+          if (p.accountId === "gImap") return { api: true, source: "gmail", provider: "google", folders: [{ id: "LI1", name: "LegacyLabel", editable: true }] };
           if (p.accountId === "o1") return { api: true, source: "graph", provider: "microsoft", folders: [{ id: "OF1", name: "ArchiveBox", editable: true }] };
+          if (p.accountId === "oImap") return { api: true, source: "graph", provider: "microsoft", folders: [{ id: "OI1", name: "OutlookOAuthImapFolder", editable: true }] };
         }
+        if (ch === "mail:folderManagement") return { accountId: p.accountId, backend: "imap", delimiter: "/", canCreate: true, folders: [], operations: [] };
+        if (ch === "mail:listSnoozed") return { records: [] };
+        if (ch === "mail:getVacation") return { api: false };
         if (ch === "mail:openEmail") {
           const email = state.emails.find(x => x.id === p.emailId);
           return { email };
@@ -491,12 +502,42 @@ async function testBug5ReaderWindowAndAggregateProviderFolders() {
     assert.ok([...hMain.document.querySelectorAll("#organize-menu button")].some((b) => b.textContent === "Labels…" && !b.disabled));
     hMain.run("openOrganizeMenu(state.emails[1], 10, 10)");
     assert.ok([...hMain.document.querySelectorAll("#organize-menu button")].some((b) => b.textContent === "Move in Outlook…" && !b.disabled));
+    hMain.run("openOrganizeMenu(state.emails[2], 10, 10)");
+    assert.ok([...hMain.document.querySelectorAll("#organize-menu button")].some((b) => b.textContent === "Move in Outlook…" && !b.disabled), "All Accounts mailTransport:imap Outlook must enable Move in Outlook…");
 
-    // Also Search mode switches selection to Gmail row & Selection Bar unhides #selection-labels
+    // Also Search mode switches selection to Gmail / Outlook (incl. mailTransport:imap) & Selection Bar unhides controls
     hMain.run("commitSelection({ ids: ['mg'], anchor: 'mg' })");
     assert.equal(hMain.document.getElementById("selection-labels").hidden, false);
     hMain.run("commitSelection({ ids: ['mo'], anchor: 'mo' })");
     assert.equal(hMain.document.getElementById("selection-outlook").hidden, false);
+    hMain.run("commitSelection({ ids: ['moImap'], anchor: 'moImap' })");
+    assert.equal(hMain.document.getElementById("selection-outlook").hidden, false, "Selection Bar must unhide #selection-outlook for mailTransport:imap Outlook");
+
+    // Folders page on real mailTransport:imap Outlook & legacy Gmail IMAP accounts resolves instead of hanging on Checking…
+    await hMain.run(`(async () => {
+      state.allInbox = false;
+      state.accountId = "oImap";
+      state.folderId = "INBOX";
+      showProviderPage();
+      await new Promise(r => setTimeout(r, 25));
+    })()`);
+    const outlookFoldersText = hMain.document.getElementById("provider-folders")?.textContent || "";
+    assert.doesNotMatch(outlookFoldersText, /Checking Outlook folders/);
+    assert.match(outlookFoldersText, /OutlookOAuthImapFolder/);
+
+    await hMain.run(`(async () => {
+      state.accountId = "gImap";
+      showProviderPage();
+      await new Promise(r => setTimeout(r, 25));
+    })()`);
+    const gmailImapText = hMain.document.getElementById("provider-folders")?.textContent || "";
+    assert.doesNotMatch(gmailImapText, /Checking Gmail labels/);
+    assert.match(gmailImapText, /LegacyLabel/);
+
+    // Switching from provider account to generic IMAP account must clear stale state.providerFolders
+    assert.ok(hMain.run("state.providerFolders && state.providerFolders.accountId === 'gImap'"));
+    await hMain.run(`selectFolder("imap1", "INBOX")`);
+    assert.equal(hMain.run("state.providerFolders"), null, "switching to generic IMAP must clear stale state.providerFolders");
   } finally {
     hMain.dom.window.close();
   }
@@ -630,6 +671,128 @@ async function testBug7SidebarFolderProtocol() {
     })()`);
     assert.equal(h.run("moveSession.kind"), "imap");
     h.run("closeMovePicker()");
+
+    // (2a) When providerFolders are still loading (view.reason === "loading"), system folders MUST keep Move… disabled
+    h.run(`
+      state.accounts[0].folders.primary = [
+        { id: "INBOX", name: "Inbox", wellKnownName: "inbox", type: "system" },
+        { id: "Sent", name: "Sent", wellKnownName: "sentitems", type: "system" },
+        { id: "Drafts", name: "Drafts", wellKnownName: "drafts", type: "system" },
+        { id: "Trash", name: "Trash", wellKnownName: "deleteditems", type: "system" },
+      ];
+      state.accounts[0].folders.more = [
+        { id: "Label_Proj", providerId: "Label_Proj", name: "Projects", type: "user" },
+      ];
+      state.accounts[1].folders.primary = [
+        { id: "INBOX", name: "Inbox", wellKnownName: "inbox", type: "system" },
+        { id: "Sent", name: "Sent", wellKnownName: "sentitems", type: "system" },
+        { id: "Drafts", name: "Drafts", wellKnownName: "drafts", type: "system" },
+        { id: "Trash", name: "Trash", wellKnownName: "deleteditems", type: "system" },
+      ];
+      state.accounts[1].folders.more = [
+        { id: "OF_Cust", providerId: "OF_Cust", name: "Clients", type: "user" },
+      ];
+      state.providerFolders = null;
+      providerFoldersByAccount.clear();
+      renderAccounts();
+    `);
+    for (const [accId, sysId] of [
+      ["gm1", "INBOX"], ["gm1", "Sent"], ["gm1", "Drafts"], ["gm1", "Trash"],
+      ["o1", "INBOX"], ["o1", "Sent"], ["o1", "Drafts"], ["o1", "Trash"],
+    ]) {
+      const moveDisabled = h.run(`(() => {
+        const btn = document.querySelector('button.folder[data-account-id="${accId}"][data-folder-id="${sysId}"]');
+        btn.closest('.folder-line').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 25, clientY: 25 }));
+        const moveItem = [...document.querySelectorAll('#organize-menu button')].find(b => (b.firstElementChild?.textContent || b.textContent) === 'Move…');
+        const disabled = Boolean(moveItem && moveItem.disabled);
+        closeOrganizeMenu();
+        return disabled;
+      })()`);
+      assert.equal(moveDisabled, true, `loadingSidebarMove must NOT enable Move… for system folder ${accId}/${sysId}`);
+    }
+    const customUserMoveEnabledDuringLoading = h.run(`(() => {
+      const btn = document.querySelector('button.folder[data-account-id="o1"][data-folder-id="OF_Cust"]');
+      btn.closest('.folder-line').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 25, clientY: 25 }));
+      const moveItem = [...document.querySelectorAll('#organize-menu button')].find(b => b.textContent === 'Move…');
+      const enabled = !!(moveItem && !moveItem.disabled);
+      closeOrganizeMenu();
+      return enabled;
+    })()`);
+    assert.equal(customUserMoveEnabledDuringLoading, true, "loadingSidebarMove still enables Move… on non-system user folder");
+
+    // (2b) Renaming or moving a sidebar folder on a NON-selected account (account.id !== state.accountId) refreshes providerFoldersByAccount for that target account
+    await h.run(`(async () => {
+      state.accountId = "gm1";
+      state.providerFolders = { accountId: "gm1", api: true, folders: [{ id: "Label_Proj", name: "Projects", label: "Projects", editable: true }] };
+      globalThis.__o1ServerFolders = [
+        { id: "OF_Cust", name: "Clients", parentId: "", editable: true },
+        { id: "OF_Parent", name: "Accounts", parentId: "", editable: true },
+      ];
+      providerFoldersByAccount.set("gm1", { key: accountFolderKey(state.accounts[0]), payload: state.providerFolders });
+      providerFoldersByAccount.set("o1", { key: accountFolderKey(state.accounts[1]), payload: { accountId: "o1", api: true, folders: JSON.parse(JSON.stringify(__o1ServerFolders)) } });
+      globalThis.__o1Mutations = [];
+      globalThis.__o1ListCalls = [];
+      confirmsBefore = () => true;
+      askConfirm = async (opts) => ({ ok: true, name: "ClientsRenamed" });
+      call = async (ch, p) => {
+        if (ch === "mail:renameProviderFolder") {
+          __o1Mutations.push(["rename", p]);
+          const row = __o1ServerFolders.find(f => f.id === p.folderId);
+          if (row) row.name = p.name;
+          return { ok: true };
+        }
+        if (ch === "mail:moveProviderFolder") {
+          __o1Mutations.push(["move", p]);
+          const row = __o1ServerFolders.find(f => f.id === p.folderId);
+          if (row) row.parentId = p.destinationId || "";
+          return { ok: true };
+        }
+        if (ch === "mail:listProviderFolders") {
+          __o1ListCalls.push(p.accountId);
+          if (p.accountId === "o1") return { api: true, source: "graph", provider: "microsoft", folders: JSON.parse(JSON.stringify(__o1ServerFolders)) };
+          return state.providerFolders;
+        }
+        return {};
+      };
+      // Trigger Rename on non-selected account o1 from sidebar
+      const btn = document.querySelector('button.folder[data-account-id="o1"][data-folder-id="OF_Cust"]');
+      btn.closest('.folder-line').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 25, clientY: 25 }));
+      const renameItem = [...document.querySelectorAll('#organize-menu button')].find(b => b.textContent === 'Rename');
+      renameItem.click();
+      await new Promise(r => setTimeout(r, 30));
+    })()`);
+    assert.equal(h.run("state.accountId"), "gm1", "selected account must remain gm1");
+    assert.equal(h.run("state.providerFolders.accountId"), "gm1", "state.providerFolders must remain gm1");
+    assert.equal(h.run("__o1Mutations[0][1].accountId"), "o1");
+    assert.ok(h.run("__o1ListCalls.includes('o1')"), "renameProviderFolder on non-selected account must refresh o1 cache");
+    assert.equal(
+      h.run("providerFoldersByAccount.get('o1').payload.folders.find(f => f.id === 'OF_Cust').name"),
+      "ClientsRenamed",
+      "providerFoldersByAccount for o1 must reflect renamed folder",
+    );
+
+    // Trigger Move on non-selected account o1 from sidebar
+    await h.run(`(async () => {
+      __o1ListCalls = [];
+      const btn = document.querySelector('button.folder[data-account-id="o1"][data-folder-id="OF_Cust"]');
+      btn.closest('.folder-line').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 25, clientY: 25 }));
+      const moveItem = [...document.querySelectorAll('#organize-menu button')].find(b => b.textContent === 'Move…');
+      moveItem.click();
+      moveSession.activeKey = moveRowKey("OF_Parent");
+      paintMoveTree();
+      finishMovePick();
+      await new Promise(r => setTimeout(r, 30));
+    })()`);
+    assert.equal(h.run("state.accountId"), "gm1");
+    assert.equal(h.run("state.providerFolders.accountId"), "gm1");
+    assert.equal(h.run("__o1Mutations[1][0]"), "move");
+    assert.equal(h.run("__o1Mutations[1][1].accountId"), "o1");
+    assert.ok(h.run("__o1ListCalls.includes('o1')"), "commitFolderMove on non-selected account must refresh o1 cache");
+    assert.equal(
+      h.run("providerFoldersByAccount.get('o1').payload.folders.find(f => f.id === 'OF_Cust').parentId"),
+      "OF_Parent",
+      "providerFoldersByAccount for o1 must reflect moved parentId",
+    );
   } finally {
     h.dom.window.close();
   }
@@ -813,6 +976,22 @@ async function testBug11SelectVisibleAndBlurredReaderFind() {
     // Second Escape clears selection now that .reader-find is closed
     h.run(`document.getElementById("message-list").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
     assert.deepEqual(JSON.parse(h.run("JSON.stringify(state.selectedIds)")), []);
+
+    // When both .reader-find AND #mail-column-menu are open, Escape closes #mail-column-menu FIRST without closing .reader-find
+    h.run(`(() => {
+      wireMailColumns();
+      const pane = document.getElementById("reader");
+      const findBtn = [...pane.querySelectorAll("button")].find(b => /Find in this email/.test(b.textContent));
+      findBtn.click();
+      openMailColumnMenu(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }), document.getElementById("message-list"));
+    })()`);
+    assert.ok(h.document.querySelector("form.reader-find:not([hidden])"), ".reader-find must be open");
+    assert.equal(h.document.getElementById("mail-column-menu")?.hidden, false, "#mail-column-menu must be open");
+    h.run(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+    assert.equal(h.document.getElementById("mail-column-menu")?.hidden, true, "first Escape must close #mail-column-menu");
+    assert.ok(h.document.querySelector("form.reader-find:not([hidden])"), "first Escape must keep .reader-find open");
+    h.run(`document.getElementById("message-list").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+    assert.equal(h.document.querySelector("form.reader-find:not([hidden])"), null, "second Escape closes .reader-find");
   } finally {
     h.dom.window.close();
   }
@@ -1035,20 +1214,31 @@ async function runCdpTests() {
             id: "gm1", email: "gm@gmail.test", platform: "imap", profile: "gmail", imapSmtpProfile: "gmail", mailTransport: "gmail_api", authKind: "oauth2", bodyEpoch: 1,
             folders: {
               primary: [
-                { id: "INBOX", name: "Inbox", wellKnownName: "inbox", total: 1 },
-                { id: "Drafts", name: "Drafts", wellKnownName: "drafts", total: 1 },
-                { id: "Trash", name: "Trash", wellKnownName: "deleteditems", total: 1 },
+                { id: "INBOX", name: "Inbox", wellKnownName: "inbox", type: "system", total: 1 },
+                { id: "Drafts", name: "Drafts", wellKnownName: "drafts", type: "system", total: 1 },
+                { id: "Trash", name: "Trash", wellKnownName: "deleteditems", type: "system", total: 1 },
               ],
               more: [{ id: "Label_Work", providerId: "Label_Work", name: "Work", editable: true }],
             },
           },
           {
-            id: "imap1", email: "im@imap.test", platform: "imap", bodyEpoch: 1,
+            id: "oImap", email: "o@outlook.test", platform: "imap", profile: "outlook", imapSmtpProfile: "outlook", mailTransport: "imap", authKind: "oauth2", bodyEpoch: 1,
             folders: {
               primary: [
-                { id: "INBOX", name: "Inbox", wellKnownName: "inbox", total: 2 },
-                { id: "Drafts", name: "Drafts", wellKnownName: "drafts", total: 1 },
-                { id: "Trash", name: "Trash", wellKnownName: "deleteditems", total: 1 },
+                { id: "INBOX", name: "Inbox", wellKnownName: "inbox", type: "system", total: 1 },
+                { id: "Drafts", name: "Drafts", wellKnownName: "drafts", type: "system", total: 0 },
+                { id: "Trash", name: "Trash", wellKnownName: "deleteditems", type: "system", total: 0 },
+              ],
+              more: [{ id: "OF_Cust", providerId: "OF_Cust", name: "Clients", type: "user" }],
+            },
+          },
+          {
+            id: "imap1", email: "im@imap.test", platform: "imap", mailTransport: "imap", bodyEpoch: 1,
+            folders: {
+              primary: [
+                { id: "INBOX", name: "Inbox", wellKnownName: "inbox", type: "system", total: 2 },
+                { id: "Drafts", name: "Drafts", wellKnownName: "drafts", type: "system", total: 1 },
+                { id: "Trash", name: "Trash", wellKnownName: "deleteditems", type: "system", total: 1 },
               ],
               more: [{ id: "Orders", name: "Orders", total: 0 }],
             },
@@ -1067,8 +1257,10 @@ async function runCdpTests() {
             if (ch === "mail:listAccounts") return { success: true, data: JSON.parse(JSON.stringify(window.__accountsDb)) };
             if (ch === "mail:listProviderFolders") {
               if (p.accountId === "gm1") return { success: true, data: { api: true, source: "gmail", provider: "google", accountId: "gm1", folders: [{ id: "Label_Work", name: "Work", label: "Work", editable: true }] } };
+              if (p.accountId === "oImap") return { success: true, data: { api: true, source: "graph", provider: "microsoft", accountId: "oImap", folders: [{ id: "OF_Cust", name: "Clients", editable: true }] } };
               return { success: true, data: { api: false, reason: "unsupported", folders: [] } };
             }
+            if (ch === "mail:folderManagement") return { success: true, data: { accountId: p.accountId, backend: "imap", delimiter: "/", canCreate: true, folders: [], operations: [] } };
             if (ch === "mail:listFromCache") {
               if (p.folderId === "Drafts") return { success: true, data: { emails: [...window.__draftMap.values()], total: window.__draftMap.size, initialSyncDone: true } };
               if (p.folderId === "Trash") return { success: true, data: { emails: [{ id: "tr1", accountId: p.accountId, folderId: "Trash", subject: "Old", bodyEpoch: 1, textBody: "Trash body" }], total: 1, initialSyncDone: true } };
@@ -1076,6 +1268,7 @@ async function runCdpTests() {
               const rows = [
                 { id: "m1", accountId: "gm1", folderId: "INBOX", subject: "Alpha Need", htmlBody: '<p>FindMe <a href="https://example.test/go" target="_blank" rel="noopener noreferrer">OpenLink</a></p><!-- <img src="https://comment.invalid/px.png"> -->', textBody: "FindMe", bodyEpoch: 1, bodyComplete: true },
                 { id: "m2", accountId: "imap1", folderId: "INBOX", subject: "Beta Line", htmlBody: '<img alt="Line" src="https://cdn.example/line/\\npic.png"><p>Second</p>', textBody: "Second", bodyEpoch: 1, bodyComplete: true },
+                { id: "m3", accountId: "oImap", folderId: "INBOX", subject: "Gamma Outlook IMAP", textBody: "Outlook IMAP body", bodyEpoch: 1, bodyComplete: true },
               ];
               const q = String(p.filterQuery || "").toLowerCase();
               const out = q ? rows.filter(r => r.subject.toLowerCase().includes(q)) : rows;
@@ -1090,6 +1283,8 @@ async function runCdpTests() {
                 ? { id: "m1", accountId: "gm1", folderId: "INBOX", subject: "Alpha Need", from: "gm-sender@example.test", htmlBody: '<p>FindMe <a href="https://example.test/go" target="_blank" rel="noopener noreferrer">OpenLink</a></p><!-- <img src="https://comment.invalid/px.png"> -->', textBody: "FindMe", bodyEpoch: 1, bodyComplete: true }
                 : p.emailId === "m2"
                 ? { id: "m2", accountId: "imap1", folderId: "INBOX", subject: "Beta Line", htmlBody: '<img alt="Line" src="https://cdn.example/line/\\npic.png"><p>Second</p>', textBody: "Second", bodyEpoch: 1, bodyComplete: true }
+                : p.emailId === "m3"
+                ? { id: "m3", accountId: "oImap", folderId: "INBOX", subject: "Gamma Outlook IMAP", from: "o-sender@example.test", textBody: "Outlook IMAP body", bodyEpoch: 1, bodyComplete: true }
                 : { id: "tr1", accountId: p.accountId || "imap1", folderId: "Trash", subject: "Old", textBody: "Trash body", bodyEpoch: 1, bodyComplete: true };
               return { success: true, data: { email: fixed, threadMessages: [fixed] } };
             }
@@ -1147,6 +1342,22 @@ async function runCdpTests() {
     await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     assert.deepEqual(await evalPage(`state.selectedIds.slice()`), []);
 
+    // Open both .reader-find and #mail-column-menu in live Chromium -> real Escape closes #mail-column-menu first, keeping .reader-find open
+    await evalPage(`(() => {
+      const btn = [...document.querySelectorAll('#reader button')].find(b => /Find in this email/.test(b.textContent));
+      btn.click();
+      openMailColumnMenu(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 50 }), document.querySelector('.mail-list-columns button') || document.getElementById('message-list'));
+    })()`);
+    assert.equal(await evalPage(`!!document.querySelector('form.reader-find:not([hidden])') && !document.getElementById('mail-column-menu').hidden`), true);
+    await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    const afterColMenuEsc = await evalPage(`({ colHidden: document.getElementById('mail-column-menu').hidden, findOpen: !!document.querySelector('form.reader-find:not([hidden])') })`);
+    assert.equal(afterColMenuEsc.colHidden, true, "CDP Escape must close #mail-column-menu first");
+    assert.equal(afterColMenuEsc.findOpen, true, "CDP Escape must keep .reader-find open while closing #mail-column-menu");
+    await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    assert.equal(await evalPage(`!!document.querySelector('form.reader-find:not([hidden])')`), false, "second CDP Escape closes .reader-find");
+
     // Focus inner link in #reader .body & send real Shift+F10 -> #organize-menu opens -> openDialog closes it
     await evalPage(`document.querySelector('#reader .body a[href]').focus()`);
     await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F10", code: "F10", shiftKey: true, modifiers: 8, windowsVirtualKeyCode: 121 });
@@ -1178,13 +1389,39 @@ async function runCdpTests() {
       const afterSendOpen = state.email;
       const afterSendListLen = state.emails.length;
 
-      // Bug #7 Gmail custom sidebar label context menu -> never imap move
+      // Bug #7 Gmail custom sidebar label context menu -> never imap move, and loading system folder keeps Move disabled
+      providerFoldersByAccount.delete('gm1');
+      state.providerFolders = null;
+      document.querySelector('button.folder[data-account-id="gm1"][data-folder-id="INBOX"]').closest('.folder-line')
+        .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 25, clientY: 25 }));
+      const loadingInboxMoveItem = [...document.querySelectorAll('#organize-menu button')].find(b => (b.firstElementChild?.textContent || b.textContent) === 'Move…');
+      const loadingInboxMoveDisabled = Boolean(loadingInboxMoveItem && loadingInboxMoveItem.disabled === true);
+      closeOrganizeMenu();
+      await ensureProviderFolders('gm1', { force: true });
       document.querySelector('button.folder[data-account-id="gm1"][data-folder-id="Label_Work"]').closest('.folder-line')
         .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 25, clientY: 25 }));
       const moveBtn = [...document.querySelectorAll('#organize-menu button')].find(b => b.textContent === 'Move…');
       moveBtn.click();
       const sidebarMoveKind = moveSession?.kind || '';
       closeMovePicker();
+
+      // Bug #5b All Accounts + Folders page for real mailTransport:imap Outlook + generic IMAP reset
+      await selectAllInbox(false);
+      await new Promise(r => setTimeout(r, 40));
+      openOrganizeMenu(state.emails.find(e => e.id === 'm3'), 10, 10);
+      const oImapMenuMove = [...document.querySelectorAll('#organize-menu button')].some(b => b.textContent === 'Move in Outlook…' && !b.disabled);
+      closeOrganizeMenu();
+      providerFoldersByAccount.delete('oImap');
+      state.providerFolders = null;
+      state.allInbox = false;
+      state.accountId = 'oImap';
+      state.folderId = 'INBOX';
+      showProviderPage();
+      await new Promise(r => setTimeout(r, 40));
+      const oImapFoldersHtml = document.getElementById('provider-folders')?.textContent || '';
+      await selectFolder('imap1', 'INBOX');
+      const clearedProviderFolders = state.providerFolders;
+      showMail();
 
       // Bug #8 Notification click closes #settings and reports Orders is open
       document.getElementById('settings').showModal();
@@ -1201,6 +1438,7 @@ async function runCdpTests() {
       return {
         m1HasCommentBanner, m2HasLoadBtn, beforeEdit, afterEdit,
         afterSendOpen, afterSendListLen, sidebarMoveKind,
+        loadingInboxMoveDisabled, oImapMenuMove, oImapFoldersHtml, clearedProviderFolders,
         settingsClosed, notifStatus, trashDisabled, deleteInTrash,
       };
     })()`);
@@ -1211,6 +1449,11 @@ async function runCdpTests() {
     assert.equal(cdpMainRes.afterSendOpen, null);
     assert.equal(cdpMainRes.afterSendListLen, 0);
     assert.equal(cdpMainRes.sidebarMoveKind, "gmail");
+    assert.equal(cdpMainRes.loadingInboxMoveDisabled, true);
+    assert.equal(cdpMainRes.oImapMenuMove, true);
+    assert.doesNotMatch(cdpMainRes.oImapFoldersHtml, /Checking Outlook folders/);
+    assert.match(cdpMainRes.oImapFoldersHtml, /Clients/);
+    assert.equal(cdpMainRes.clearedProviderFolders, null);
     assert.equal(cdpMainRes.settingsClosed, true);
     assert.equal(cdpMainRes.notifStatus, "That message is no longer available. Orders is open.");
     assert.equal(cdpMainRes.trashDisabled, true);
@@ -1281,9 +1524,9 @@ async function runCdpTests() {
     assert.equal(composeCdp.settingsOpen, false);
     assert.ok(!composeCdp.composeCalls.includes("compose:open"));
 
-    // Part 3: Standalone Reader window (?role=reader) via CDP
+    // Part 3: Standalone Reader window (?role=reader) via CDP (incl. real mailTransport:imap Outlook)
     await cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: s2.identifier });
-    await cdp("Page.addScriptToEvaluateOnNewDocument", {
+    const s3 = await cdp("Page.addScriptToEvaluateOnNewDocument", {
       source: `(() => {
         window.__readerWindowCalls = [];
         window.morrow = {
@@ -1335,6 +1578,61 @@ async function runCdpTests() {
     assert.equal(readerCdp.calledProviderFolders, true);
     assert.equal(readerCdp.labelsActionPresent, true);
     assert.equal(readerCdp.labelsEnabled, true);
+
+    // Part 4: Standalone Reader window (?role=reader) for real mailTransport:"imap" Outlook OAuth account
+    await cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: s3.identifier });
+    await cdp("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        window.__outlookReaderCalls = [];
+        window.morrow = {
+          on() {},
+          removeListener() {},
+          pullReaderSeed: async () => ({ accountId: "oImap", messageId: "m-o-read", keepUnread: true }),
+          invoke: async (ch, p) => {
+            window.__outlookReaderCalls.push({ ch, p });
+            if (ch === "mail:listAccounts") {
+              return { success: true, data: [{ id: "oImap", email: "o@outlook.test", platform: "imap", profile: "outlook", imapSmtpProfile: "outlook", authKind: "oauth2", mailTransport: "imap", bodyEpoch: 1, folders: { primary: [{ id: "INBOX", name: "Inbox" }], more: [] } }] };
+            }
+            if (ch === "mail:openEmail") {
+              return {
+                success: true,
+                data: {
+                  email: {
+                    id: "m-o-read", accountId: "oImap", folderId: "INBOX", subject: "Outlook IMAP Window",
+                    from: "boss@example.com", to: ["o@outlook.test"],
+                    textBody: "Outlook standalone reader body", bodyEpoch: 1, bodyComplete: true, unread: false,
+                  },
+                },
+              };
+            }
+            if (ch === "mail:listProviderFolders") {
+              return { success: true, data: { api: true, source: "graph", provider: "microsoft", accountId: "oImap", folders: [{ id: "OF_Cust", name: "Clients", editable: true }] } };
+            }
+            if (ch === "config:getTheme") return "light";
+            if (ch === "morrow:configGetAccent") return "#193C34";
+            if (ch === "morrow:configGetAutoLoadRemoteImages") return false;
+            if (ch === "morrow:configGetTimeFormat" || ch === "morrow:configGetDateFormat") return "system";
+            if (ch === "morrow:configGetConversationViewEnabled" || ch === "morrow:configGetSnoozeEffective") return true;
+            if (ch === "morrow:configGetTranslateTargetLanguage") return "en";
+            return { success: true, data: {} };
+          },
+        };
+      })();`,
+    });
+    await cdp("Page.navigate", { url: `${baseUrl}/renderer/index.html?role=reader` });
+    await new Promise((r) => setTimeout(r, 600));
+    const outlookReaderCdp = await evalPage(`(() => {
+      openOrganizeMenu(state.email, 20, 20, undefined, { reader: true });
+      const moveBtn = [...document.querySelectorAll('#organize-menu button')].find(b => b.textContent === 'Move in Outlook…');
+      return {
+        calledProviderFolders: window.__outlookReaderCalls.some(x => x.ch === 'mail:listProviderFolders'),
+        outlookActionPresent: !!document.querySelector('#reader [data-action="move-outlook"]'),
+        outlookMoveEnabled: !!(moveBtn && !moveBtn.disabled),
+      };
+    })()`);
+    assert.equal(outlookReaderCdp.calledProviderFolders, true);
+    assert.equal(outlookReaderCdp.outlookActionPresent, true);
+    assert.equal(outlookReaderCdp.outlookMoveEnabled, true);
 
     assert.deepEqual(errors, [], `Unexpected Chromium console/runtime errors: ${errors.join("; ")}`);
     console.log("cdp-r11-w2-ok");
