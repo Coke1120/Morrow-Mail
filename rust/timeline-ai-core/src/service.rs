@@ -68,6 +68,7 @@ struct ManifestEntry {
 }
 
 struct ActiveJob {
+    manifest_token: String,
     cancelled: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
 }
@@ -978,11 +979,43 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         let replacing_live = prev_tok
             .as_deref()
             .is_some_and(|old_tok| lock.manifests.contains_key(old_tok));
-        let post_replace_len = if replacing_live {
+        let mut post_replace_len = if replacing_live {
             lock.manifests.len().saturating_sub(1)
         } else {
             lock.manifests.len()
         };
+        if post_replace_len >= MAX_MANIFESTS {
+            let active_tokens: HashSet<String> = lock
+                .jobs
+                .values()
+                .map(|job| job.manifest_token.clone())
+                .collect();
+            let mut evictable: Vec<(Instant, String)> = lock
+                .manifests
+                .iter()
+                .filter(|(tok, m)| {
+                    prev_tok.as_deref() != Some(tok.as_str())
+                        && m.consumed
+                        && !active_tokens.contains(tok.as_str())
+                })
+                .map(|(tok, m)| (m.expires_at, tok.clone()))
+                .collect();
+            evictable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let need_evict = post_replace_len
+                .saturating_add(1)
+                .saturating_sub(MAX_MANIFESTS);
+            if evictable.len() < need_evict {
+                return Err(TimelineError::new(
+                    "timeline-busy",
+                    "Too many prepared timelines open.",
+                ));
+            }
+            for (_, evict_tok) in evictable.into_iter().take(need_evict) {
+                if lock.manifests.remove(&evict_tok).is_some() {
+                    post_replace_len = post_replace_len.saturating_sub(1);
+                }
+            }
+        }
         if post_replace_len >= MAX_MANIFESTS {
             return Err(TimelineError::new(
                 "timeline-busy",
@@ -1484,6 +1517,7 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         lock.jobs.insert(
             job_id.clone(),
             ActiveJob {
+                manifest_token: tok.clone(),
                 cancelled: Arc::clone(&cancelled),
                 notify: Arc::clone(&notify),
             },
@@ -1589,12 +1623,8 @@ impl ActiveJobGuard {
         }
         let mut lock = self.st.lock().unwrap_or_else(|e| e.into_inner());
         lock.jobs.remove(&self.job_id);
-        if lock
-            .manifests
-            .get(&self.manifest_token)
-            .is_some_and(|m| m.consumed)
-        {
-            lock.manifests.remove(&self.manifest_token);
+        if let Some(m) = lock.manifests.get_mut(&self.manifest_token) {
+            m.expires_at = Instant::now() + MANIFEST_TTL;
         }
     }
 }
@@ -3467,6 +3497,7 @@ mod tests {
             lock.jobs.insert(
                 job_id.clone(),
                 ActiveJob {
+                    manifest_token: manifest_token.clone(),
                     cancelled: Arc::new(AtomicBool::new(false)),
                     notify: Arc::new(tokio::sync::Notify::new()),
                 },
@@ -3747,9 +3778,12 @@ mod tests {
             );
         }
 
-        // Bug 4b: Running 10 consecutive prepare+generate cycles (past MAX_MANIFESTS=8) releases consumed manifests upon job finish.
+        // Bug 4b: Running 10 consecutive prepare+generate cycles without prev_tok keeps finished consumed
+        // manifests valid for timeline:check / retry prepare, rejects generate replay, and evicts idle
+        // consumed manifests oldest-first when hitting MAX_MANIFESTS (without evicting unconsumed/active ones).
+        let mut round_tokens: Vec<String> = Vec::with_capacity(10);
         for round in 0..10 {
-            let mut req = json!({
+            let req = json!({
                 "selection": {
                     "messages": [
                         { "accountId": "acct-1", "messageId": "m1" },
@@ -3763,9 +3797,6 @@ mod tests {
                     "displayTimezone": "UTC"
                 }
             });
-            if round == 0 {
-                req["manifestToken"] = json!(prev_tok);
-            }
             let prep = handle_prepare(&mut host, &req).unwrap();
             let tok = prep["manifestToken"].as_str().unwrap().to_string();
             let dig = prep["optionsDigest"].as_str().unwrap().to_string();
@@ -3800,13 +3831,107 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(done, "timeline job did not finish on round {round}");
-            assert!(
-                handle_check(&mut host, &json!({ "manifestToken": &tok })).is_err(),
-                "finished job must release consumed manifest on round {round}"
+            assert_eq!(
+                handle_check(&mut host, &json!({ "manifestToken": &tok })).unwrap(),
+                json!({ "valid": true }),
+                "finished job must retain consumed manifest for timeline:check on round {round}"
+            );
+            let replay_err = handle_generate(
+                &mut host,
+                &json!({
+                    "manifestToken": &tok,
+                    "optionsDigest": &dig,
+                    "acceptPartial": false,
+                    "reviewed": true
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(
+                replay_err.code, "timeline-manifest",
+                "replaying consumed manifest token on timeline:generate must fail on round {round}"
+            );
+            round_tokens.push(tok);
+        }
+
+        // Unconsumed prev_tok from Bug 4a must remain live; newest 7 consumed manifests remain live
+        // while the oldest 3 consumed idle manifests were evicted to stay within MAX_MANIFESTS=8.
+        assert_eq!(
+            handle_check(&mut host, &json!({ "manifestToken": &prev_tok })).unwrap(),
+            json!({ "valid": true }),
+            "unconsumed manifest must not be evicted by consumed-manifest LRU"
+        );
+        let surviving_consumed: Vec<&String> = round_tokens
+            .iter()
+            .filter(|tok| handle_check(&mut host, &json!({ "manifestToken": tok })).is_ok())
+            .collect();
+        assert_eq!(
+            surviving_consumed.len(),
+            MAX_MANIFESTS - 1,
+            "expected MAX_MANIFESTS-1 surviving consumed manifests alongside unconsumed prev_tok"
+        );
+        let cancelled_tok = round_tokens.last().unwrap().clone();
+        assert_eq!(
+            handle_check(&mut host, &json!({ "manifestToken": &cancelled_tok })).unwrap(),
+            json!({ "valid": true })
+        );
+
+        // Retrying timeline:prepare with the consumed token after cancel/finish succeeds and replaces it.
+        let retry_prep = handle_prepare(
+            &mut host,
+            &json!({
+                "manifestToken": &cancelled_tok,
+                "selection": {
+                    "messages": [
+                        { "accountId": "acct-1", "messageId": "m1" },
+                        { "accountId": "acct-2", "messageId": "m2" }
+                    ],
+                    "expandThreads": false
+                },
+                "options": {
+                    "title": "Retry Cancelled",
+                    "language": "en",
+                    "displayTimezone": "UTC"
+                }
+            }),
+        )
+        .unwrap();
+        let retry_tok = retry_prep["manifestToken"].as_str().unwrap().to_string();
+        assert_eq!(
+            handle_check(&mut host, &json!({ "manifestToken": &retry_tok })).unwrap(),
+            json!({ "valid": true })
+        );
+        assert!(
+            handle_check(&mut host, &json!({ "manifestToken": &cancelled_tok })).is_err(),
+            "retried consumed manifest token must be replaced"
+        );
+
+        // Active-job protection & oldest-idle eviction order: even with the earliest expires_at,
+        // a consumed manifest bound to an ActiveJob must NOT be evicted; oldest idle consumed wins.
+        let active_protected_tok = surviving_consumed[0].clone();
+        let oldest_idle_tok = surviving_consumed[1].clone();
+        let newer_idle_tok = surviving_consumed[2].clone();
+        let st = state_for_profile(Some(&profile.0)).unwrap();
+        {
+            let mut lock = st.lock().unwrap();
+            let base_now = Instant::now();
+            lock.manifests
+                .get_mut(&active_protected_tok)
+                .unwrap()
+                .expires_at = base_now + Duration::from_secs(10);
+            lock.manifests.get_mut(&oldest_idle_tok).unwrap().expires_at =
+                base_now + Duration::from_secs(20);
+            lock.manifests.get_mut(&newer_idle_tok).unwrap().expires_at =
+                base_now + Duration::from_secs(30);
+            lock.jobs.insert(
+                "job-active-protect-test".to_owned(),
+                ActiveJob {
+                    manifest_token: active_protected_tok.clone(),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    notify: Arc::new(tokio::sync::Notify::new()),
+                },
             );
         }
 
-        // Verify a final prepare after 10 rounds succeeds cleanly with zero active manifests left.
         let post = handle_prepare(
             &mut host,
             &json!({
@@ -3818,6 +3943,47 @@ mod tests {
             }),
         );
         assert!(post.is_ok(), "unexpected timeline-busy after finished jobs: {post:?}");
+        assert_eq!(
+            handle_check(&mut host, &json!({ "manifestToken": &active_protected_tok })).unwrap(),
+            json!({ "valid": true }),
+            "active job's consumed manifest must not be evicted"
+        );
+        assert!(
+            handle_check(&mut host, &json!({ "manifestToken": &oldest_idle_tok })).is_err(),
+            "oldest idle consumed manifest must be evicted first"
+        );
+        assert_eq!(
+            handle_check(&mut host, &json!({ "manifestToken": &newer_idle_tok })).unwrap(),
+            json!({ "valid": true }),
+            "newer idle consumed manifest must remain live"
+        );
+        {
+            let mut lock = st.lock().unwrap();
+            lock.jobs.remove("job-active-protect-test");
+        }
+
+        // Filling remaining idle consumed slots with unconsumed prepares eventually hits timeline-busy.
+        let mut hit_busy = false;
+        for extra in 0..MAX_MANIFESTS {
+            match handle_prepare(
+                &mut host,
+                &json!({
+                    "selection": {
+                        "messages": [{ "accountId": "acct-1", "messageId": "m1" }],
+                        "expandThreads": false
+                    },
+                    "options": { "title": format!("Fill {extra}"), "language": "en", "displayTimezone": "UTC" }
+                }),
+            ) {
+                Ok(_) => {}
+                Err(err) => {
+                    assert_eq!(err.code, "timeline-busy");
+                    hit_busy = true;
+                    break;
+                }
+            }
+        }
+        assert!(hit_busy, "8 unconsumed live manifests must still trigger timeline-busy");
 
         stop.store(true, Ordering::SeqCst);
         let _ = server.join();
