@@ -10508,6 +10508,19 @@ mod transfer_to_local_tests {
             .unwrap();
         }
 
+        struct ServerGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for ServerGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
         let gm_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -10532,6 +10545,12 @@ mod transfer_to_local_tests {
                         "200 OK",
                         json!({ "data": draft_b64, "size": draft_bytes.len() }).to_string(),
                     )
+                } else if target.contains("/messages/send") {
+                    (
+                        "400 Bad Request",
+                        json!({ "error": { "code": 400, "message": "Rejected by test server" } })
+                            .to_string(),
+                    )
                 } else {
                     ("404 Not Found", "{}".to_owned())
                 };
@@ -10544,6 +10563,10 @@ mod transfer_to_local_tests {
                 );
             }
         });
+        let gm_guard = ServerGuard {
+            stop,
+            handle: Some(gm_srv),
+        };
 
         morrow_mail_engine::transport::set_online(true);
         std::env::set_var(
@@ -10603,9 +10626,6 @@ mod transfer_to_local_tests {
             format!("local:{dft_blob}")
         );
 
-        stop.store(true, Ordering::SeqCst);
-        gm_srv.join().unwrap();
-
         // 3. P1-2: Outbox failure offline emits outboxRestore, increments reviewCount, and editScheduled reuses source draft.
         let sub_acct = core.reply(
             Window::Main,
@@ -10641,7 +10661,8 @@ mod transfer_to_local_tests {
 
         let mut saw_outbox_restore = false;
         let mut settled_failed = false;
-        for _ in 0..60 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             for (_, evs) in core.drain_all_events() {
                 for ev in evs {
                     if ev["channel"] == "mail:accountsUpdated"
@@ -10688,6 +10709,7 @@ mod transfer_to_local_tests {
             saw_outbox_restore,
             "failed outbox send must broadcast mail:accountsUpdated outboxRestore message"
         );
+        drop(gm_guard);
 
         let recovered = core.reply(
             Window::Main,
