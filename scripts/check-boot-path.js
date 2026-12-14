@@ -5206,6 +5206,7 @@ async function checkSecondaryWindowBootAllowlists() {
     "morrow:configGetConversationViewEnabled",
     "morrow:configGetSnoozeEffective",
     "mail:listAccounts",
+    "mail:listProviderFolders",
     "mail:openEmail",
     "mail:markRead",
   ]);
@@ -5227,7 +5228,6 @@ async function checkSecondaryWindowBootAllowlists() {
     "morrow:configGetMarkReadCompletesAgentTodos",
     "mail:localFolders",
     "mail:listSnoozed",
-    "mail:listProviderFolders",
   ]);
 
   // 1. Window::Reader live boot: parallel seed/look/prefs/accounts, immediate pending UI, zero Unsupported channel.
