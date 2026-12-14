@@ -319,6 +319,8 @@
         return true;
       },
       close,
+      isOpen: () => !!(panel.isConnected && !panel.hidden),
+      containsTarget: target => !!(target && panel.contains(target)),
     };
   }
 
@@ -348,8 +350,29 @@
     }
     trigger.addEventListener("click", () => open(trigger));
     controls.appendChild(trigger);
+    function hasPopoverOpen() {
+      try { return !!doc.querySelector(".compact-menu:popover-open"); } catch { return false; }
+    }
     function shortcut(event) {
-      if (event.defaultPrevented || event.isComposing || event.key.toLowerCase() !== "f" ||
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.key === "Escape" && !event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && search?.isOpen?.()) {
+        const organizeMenu = doc.getElementById("organize-menu");
+        const viewMenu = doc.getElementById("mail-view-menu");
+        const columnMenu = doc.getElementById("mail-column-menu");
+        const undoPopover = doc.getElementById("undo-details-popover");
+        if (doc.querySelector("dialog[open]")
+            || (organizeMenu && organizeMenu.hidden === false)
+            || (viewMenu && viewMenu.hidden === false)
+            || (columnMenu && columnMenu.hidden === false)
+            || (undoPopover && !undoPopover.hidden)
+            || hasPopoverOpen()
+            || event.target?.closest?.("[role='dialog']")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        search.close(search.containsTarget(event.target));
+        return;
+      }
+      if (event.key.toLowerCase() !== "f" ||
           !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey ||
           doc.querySelector("dialog[open]") || !available()) return;
       if (!pane.contains(event.target) && event.target.closest?.("input, textarea, select, [contenteditable=true]")) return;
