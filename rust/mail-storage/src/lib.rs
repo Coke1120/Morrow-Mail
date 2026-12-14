@@ -989,6 +989,22 @@ mod tests {
             assert!(Storage::open(&file).is_err());
             assert_eq!(fs::read(&journal)?, bytes);
         }
+
+        // Trailing < 80-byte non-MORROWJ1 corruption must fail closed without truncating.
+        let valid = encode_frame_bytes("test", 1, &commands)?;
+        let mut with_corrupt_tail = valid.clone();
+        with_corrupt_tail.extend_from_slice(b"CORRUPT_SHORT");
+        fs::write(&journal, &with_corrupt_tail)?;
+        assert!(Storage::open(&file).is_err());
+        assert_eq!(fs::read(&journal)?, with_corrupt_tail);
+
+        // Trailing < 80-byte valid MORROWJ1 prefix IS a torn frame tail and is repaired.
+        let mut with_torn_prefix = valid.clone();
+        with_torn_prefix.extend_from_slice(&journal::MAGIC[..5]);
+        fs::write(&journal, &with_torn_prefix)?;
+        let reopened = Storage::open(&file)?;
+        assert_eq!(reopened.sequence(), 1);
+        assert_eq!(fs::read(&journal)?, valid);
         Ok(())
     }
 
