@@ -19,10 +19,13 @@ use crate::storage::{
     validate_outgoing_from, AccountRecord, FolderSpec, OutboxJournal, OutboxState,
     SentMessageLocal, SyncedMessage, UpsertAccountInput,
 };
-use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::alphabet::IMAP_MUTF7;
+use base64::engine::general_purpose::{
+    GeneralPurpose, NO_PAD, STANDARD as BASE64_STD, URL_SAFE, URL_SAFE_NO_PAD,
+};
 use base64::Engine as _;
 use morrow_ipc_dispatcher::recipients::{
-    parse_outgoing_recipients, OutgoingRecipient, MAX_OUTGOING_RECIPIENTS,
+    parse_outgoing_recipients, validate_bare_email, OutgoingRecipient, MAX_OUTGOING_RECIPIENTS,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_client::gmail_sync::{
@@ -1111,7 +1114,10 @@ fn unquote_imap_mailbox(raw: &str) -> String {
     }
 }
 
-fn parse_imap_list_line(line: &str) -> Option<(String, String, Option<String>)> {
+fn parse_imap_list_line_with_utf8(
+    line: &str,
+    utf8_accept: bool,
+) -> Option<(String, String, Option<String>)> {
     // Format: * LIST (\HasNoChildren) "/" "INBOX"  or  * LIST () "/" INBOX
     let rest = if line
         .get(..7)
@@ -1159,19 +1165,29 @@ fn parse_imap_list_line(line: &str) -> Option<(String, String, Option<String>)> 
     } else {
         return None;
     };
-    let mailbox = unquote_imap_mailbox(after_delim);
-    if mailbox.is_empty() {
+    let raw_mailbox = unquote_imap_mailbox(after_delim);
+    if raw_mailbox.is_empty() {
         return None;
     }
+    let mailbox = decode_imap_wire_mailbox(&raw_mailbox, utf8_accept);
     let well_known = infer_well_known_folder(&mailbox, &attrs);
     Some((mailbox, delim, well_known))
 }
 
-fn build_folder_specs_from_list(list_lines: &[String]) -> (String, Vec<FolderSpec>) {
+#[allow(dead_code)]
+fn parse_imap_list_line(line: &str) -> Option<(String, String, Option<String>)> {
+    parse_imap_list_line_with_utf8(line, false)
+}
+
+fn build_folder_specs_from_list_with_utf8(
+    list_lines: &[String],
+    utf8_accept: bool,
+) -> (String, Vec<FolderSpec>) {
     let mut delimiter = "/".to_owned();
     let mut folders = Vec::new();
     for line in list_lines {
-        if let Some((path, delim, well_known)) = parse_imap_list_line(line) {
+        if let Some((path, delim, well_known)) = parse_imap_list_line_with_utf8(line, utf8_accept)
+        {
             if !delim.is_empty() {
                 delimiter = delim;
             }
@@ -1257,24 +1273,41 @@ async fn imap_list_with_auth(
     auth_cmd: &str,
     auth_err_msg: &str,
 ) -> Result<(String, Vec<FolderSpec>), String> {
-    let (mut reader, mut wr, _caps) =
+    let (mut reader, mut wr, mut caps) =
         connect_imap_stream(host, effective_port, configured_port, tls, is_loopback).await?;
-    authenticate_imap_session(&mut reader, &mut wr, auth_cmd)
-        .await
-        .map_err(|_| auth_err_msg.to_owned())?;
+    let (auth_ok_line, auth_lines) =
+        authenticate_imap_session_with_caps(&mut reader, &mut wr, auth_cmd)
+            .await
+            .map_err(|(kind, msg)| {
+                if kind == "auth" {
+                    auth_err_msg.to_owned()
+                } else {
+                    msg
+                }
+            })?;
+    caps.extend(extract_imap_capabilities(&[auth_ok_line]));
+    caps.extend(extract_imap_capabilities(&auth_lines));
 
-    wr.write_all(b"A002 LIST \"\" \"*\"\r\n")
+    let mut tag_num = 2usize;
+    let utf8_accept = maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut tag_num).await;
+    let list_tag = format!("A{tag_num:03}");
+    tag_num += 1;
+    let list_cmd = format!("{list_tag} LIST \"\" \"*\"\r\n");
+    wr.write_all(list_cmd.as_bytes())
         .await
         .map_err(|_| "IMAP LIST failed.".to_owned())?;
     wr.flush()
         .await
         .map_err(|_| "IMAP LIST flush failed.".to_owned())?;
-    let list_lines = read_imap_tagged(&mut reader, "A002").await?;
+    let list_lines = read_imap_tagged(&mut reader, &list_tag).await?;
 
-    let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
+    let logout_tag = format!("A{tag_num:03}");
+    let _ = wr
+        .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+        .await;
     let _ = wr.flush().await;
 
-    let (delimiter, mut folders) = build_folder_specs_from_list(&list_lines);
+    let (delimiter, mut folders) = build_folder_specs_from_list_with_utf8(&list_lines, utf8_accept);
     if folders.is_empty() {
         folders.push(("INBOX".into(), "Inbox".into(), Some("inbox".into()), None));
     }
@@ -1434,10 +1467,18 @@ pub fn connect_imap_smtp(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         Ok(c) => c,
         Err(err) => return err,
     };
-    let email = payload["email"].as_str().unwrap_or("").trim().to_owned();
-    if !email.contains('@') {
+    let raw_email = payload["email"].as_str().unwrap_or("");
+    if raw_email.chars().any(char::is_control) {
+        return fail(
+            "invalid",
+            "Enter a valid email address without control characters.",
+        );
+    }
+    let trimmed_email = raw_email.trim();
+    if validate_bare_email(trimmed_email).is_none() {
         return fail("invalid", "Enter the email address for this account.");
     }
+    let email = trimmed_email.to_owned();
     let password = payload["password"].as_str().unwrap_or("").to_owned();
     if password.is_empty() {
         return fail("invalid", "Enter the password or app password.");
@@ -2170,111 +2211,11 @@ fn connect_oauth_account(
             );
         }
     }
-    if let Some(ref exp) = expected {
-        if host.read_secret(&id).ok().flatten() != expected_secret {
-            return fail(
-                "conflict",
-                "The mailbox credentials changed during sign-in. Retry for the current connection.",
-            );
-        }
-        if account_by_id(&db, &exp.id).is_none_or(|c| c.created_at != exp.created_at) {
-            return fail(
-                "account_removed",
-                "This mailbox was removed while signing in.",
-            );
-        }
-    }
 
-    let mut grant_to_save = signed.grant.clone();
-    if grant_to_save.access_token.trim().is_empty() {
+    if signed.grant.access_token.trim().is_empty() {
         return fail(
             "oauth",
             "Provider did not return an access token. Existing credentials are unchanged.",
-        );
-    }
-    if grant_to_save.refresh_token.trim().is_empty() {
-        let preserved = existing.as_ref().and_then(|_| {
-            crate::oauth_google::read_grant_blob(host, &id).filter(|prev| {
-                prev.provider == provider_str(provider)
-                    && !prev.refresh_token.trim().is_empty()
-                    && (provider != Provider::Google
-                        || validate_google_client_id(
-                            prev.google_client_id.as_deref(),
-                            signed.grant.google_client_id.as_deref(),
-                        )
-                        .is_ok())
-            })
-        });
-        if let Some(prev) = preserved {
-            grant_to_save.refresh_token = prev.refresh_token;
-        } else {
-            return fail(
-                "oauth",
-                "Provider did not return offline access. Existing credentials are unchanged.",
-            );
-        }
-    }
-
-    let serialized_main = serde_json::to_string(&StoredGrantBlob::from_oauth_grant(
-        provider_str(provider),
-        "imap",
-        &signed.requested_scopes,
-        &grant_to_save,
-    ))
-    .unwrap_or_default();
-
-    let mut writes: Vec<(String, Option<String>)> = vec![(id.clone(), Some(serialized_main))];
-    if provider == Provider::Google {
-        if let Some(ref ex) = existing {
-            for purpose in ["calendar", "organize", "rules", "vacation"] {
-                let key = format!("{id}:{purpose}");
-                if has_purpose_scopes(&signed.grant.granted_scopes, "google", purpose) {
-                    if host.read_secret(&key).ok().flatten().is_some() {
-                        writes.push((key, None));
-                    }
-                    continue;
-                }
-                if let Some(legacy) = grant_for_preservation(host, ex, purpose) {
-                    writes.push((key, Some(legacy)));
-                }
-            }
-            if host
-                .read_secret(&format!("{id}:bundle"))
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                writes.push((format!("{id}:bundle"), None));
-            }
-        }
-    }
-
-    let mut previous_secrets: Vec<(String, Option<String>)> = Vec::with_capacity(writes.len());
-    for (k, _) in &writes {
-        previous_secrets.push((k.clone(), host.read_secret(k).ok().flatten()));
-    }
-    let mut written_keys = Vec::new();
-    let mut write_failed = false;
-    for (k, v) in &writes {
-        written_keys.push(k.clone());
-        let res = match v {
-            Some(val) => host.write_secret(k, val),
-            None => host.delete_secret(k).map(|_| ()),
-        };
-        if res.is_err() {
-            write_failed = true;
-            break;
-        }
-    }
-    if write_failed {
-        let restored = restore_secrets(host, &previous_secrets, &written_keys);
-        return fail(
-            "keychain",
-            if restored {
-                "Could not save credentials. Previous credentials were restored."
-            } else {
-                "Could not restore all credentials after a storage failure. Reconnect the mailbox."
-            },
         );
     }
 
@@ -2309,7 +2250,7 @@ fn connect_oauth_account(
                     ep.imap_tls,
                     is_loopback_imap,
                     &signed.email,
-                    &grant_to_save.access_token,
+                    &signed.grant.access_token,
                 )) {
                     if !listed.is_empty() {
                         effective_delimiter = delim;
@@ -2320,95 +2261,221 @@ fn connect_oauth_account(
             }
         }
     }
-    let input = UpsertAccountInput {
-        id: &id,
-        email: &signed.email,
-        username: &signed.email,
-        profile: profile_name,
-        imap_host: ep.imap_host,
-        imap_port: ep.imap_port,
-        imap_tls: ep.imap_tls,
-        smtp_host: ep.smtp_host,
-        smtp_port: ep.smtp_port,
-        smtp_tls: ep.smtp_tls,
-        delimiter: &effective_delimiter,
-        auth_kind: "oauth2",
-        mail_transport: if provider == Provider::Google {
-            "gmail_api"
-        } else {
-            "imap"
-        },
-        display_name: signed.display_name.as_deref(),
-        created_at: now_connect,
-    };
-    let default_folders = if existing.is_none() && listed_imap_folders.is_none() {
-        Some(vec![
-            (
-                "INBOX".into(),
-                "Inbox".into(),
-                Some("inbox".into()),
-                Some("INBOX".into()),
-            ),
-            (
-                "Sent".into(),
-                "Sent".into(),
-                Some("sentitems".into()),
-                Some("SENT".into()),
-            ),
-            (
-                "Drafts".into(),
-                "Drafts".into(),
-                Some("drafts".into()),
-                Some("DRAFT".into()),
-            ),
-            (
-                "Trash".into(),
-                "Trash".into(),
-                Some("deleteditems".into()),
-                Some("TRASH".into()),
-            ),
-        ])
-    } else {
-        None
-    };
-    let folders_for_upsert = if existing.is_none() {
-        listed_imap_folders
-            .as_deref()
-            .or(default_folders.as_deref())
-    } else {
-        None
-    };
 
-    let enable_gmail_api = provider == Provider::Google
-        && existing
-            .as_ref()
-            .is_none_or(|ex| ex.mail_transport != "gmail_api");
-    let detached_drafts = match upsert_account_and_folders(
-        &mut db,
-        existing.is_some(),
-        &input,
-        folders_for_upsert,
-        enable_gmail_api,
-    ) {
-        Ok(d) => d,
-        Err(_) => {
+    let lock_keys = [
+        id.clone(),
+        format!("{id}:bundle"),
+        format!("{id}:calendar"),
+        format!("{id}:organize"),
+        format!("{id}:rules"),
+        format!("{id}:vacation"),
+    ];
+    let commit_res: Result<usize, Value> = with_oauth_refresh_locks(&id, &lock_keys, || {
+        if let Some(ref exp) = expected {
+            if host.read_secret(&id).ok().flatten() != expected_secret {
+                return Err(fail(
+                    "conflict",
+                    "The mailbox credentials changed during sign-in. Retry for the current connection.",
+                ));
+            }
+            if account_by_id(&db, &exp.id).is_none_or(|c| c.created_at != exp.created_at) {
+                return Err(fail(
+                    "account_removed",
+                    "This mailbox was removed while signing in.",
+                ));
+            }
+        } else if let Some(ref ex) = existing {
+            if account_by_id(&db, &ex.id).is_none_or(|c| c.created_at != ex.created_at) {
+                return Err(fail(
+                    "account_removed",
+                    "This mailbox was removed while signing in.",
+                ));
+            }
+        }
+
+        let mut grant_to_save = signed.grant.clone();
+        if grant_to_save.refresh_token.trim().is_empty() {
+            let preserved = existing.as_ref().and_then(|_| {
+                crate::oauth_google::read_grant_blob(host, &id).filter(|prev| {
+                    prev.provider == provider_str(provider)
+                        && !prev.refresh_token.trim().is_empty()
+                        && (provider != Provider::Google
+                            || validate_google_client_id(
+                                prev.google_client_id.as_deref(),
+                                signed.grant.google_client_id.as_deref(),
+                            )
+                            .is_ok())
+                })
+            });
+            if let Some(prev) = preserved {
+                grant_to_save.refresh_token = prev.refresh_token;
+            } else {
+                return Err(fail(
+                    "oauth",
+                    "Provider did not return offline access. Existing credentials are unchanged.",
+                ));
+            }
+        }
+
+        let serialized_main = serde_json::to_string(&StoredGrantBlob::from_oauth_grant(
+            provider_str(provider),
+            "imap",
+            &signed.requested_scopes,
+            &grant_to_save,
+        ))
+        .unwrap_or_default();
+
+        let mut writes: Vec<(String, Option<String>)> = vec![(id.clone(), Some(serialized_main))];
+        if provider == Provider::Google {
+            if let Some(ref ex) = existing {
+                for purpose in ["calendar", "organize", "rules", "vacation"] {
+                    let key = format!("{id}:{purpose}");
+                    if has_purpose_scopes(&signed.grant.granted_scopes, "google", purpose) {
+                        if host.read_secret(&key).ok().flatten().is_some() {
+                            writes.push((key, None));
+                        }
+                        continue;
+                    }
+                    if let Some(legacy) = grant_for_preservation(host, ex, purpose) {
+                        writes.push((key, Some(legacy)));
+                    }
+                }
+                if host
+                    .read_secret(&format!("{id}:bundle"))
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    writes.push((format!("{id}:bundle"), None));
+                }
+            }
+        }
+
+        let mut previous_secrets: Vec<(String, Option<String>)> =
+            Vec::with_capacity(writes.len());
+        for (k, _) in &writes {
+            previous_secrets.push((k.clone(), host.read_secret(k).ok().flatten()));
+        }
+        let mut written_keys = Vec::new();
+        let mut write_failed = false;
+        for (k, v) in &writes {
+            written_keys.push(k.clone());
+            let res = match v {
+                Some(val) => host.write_secret(k, val),
+                None => host.delete_secret(k).map(|_| ()),
+            };
+            if res.is_err() {
+                write_failed = true;
+                break;
+            }
+        }
+        if write_failed {
             let restored = restore_secrets(host, &previous_secrets, &written_keys);
-            return fail(
-                "storage",
+            return Err(fail(
+                "keychain",
                 if restored {
-                    "Could not save this account. Previous credentials were restored."
+                    "Could not save credentials. Previous credentials were restored."
                 } else {
                     "Could not restore all credentials after a storage failure. Reconnect the mailbox."
                 },
-            );
+            ));
         }
+
+        let input = UpsertAccountInput {
+            id: &id,
+            email: &signed.email,
+            username: &signed.email,
+            profile: profile_name,
+            imap_host: ep.imap_host,
+            imap_port: ep.imap_port,
+            imap_tls: ep.imap_tls,
+            smtp_host: ep.smtp_host,
+            smtp_port: ep.smtp_port,
+            smtp_tls: ep.smtp_tls,
+            delimiter: &effective_delimiter,
+            auth_kind: "oauth2",
+            mail_transport: if provider == Provider::Google {
+                "gmail_api"
+            } else {
+                "imap"
+            },
+            display_name: signed.display_name.as_deref(),
+            created_at: now_connect,
+        };
+        let default_folders = if existing.is_none() && listed_imap_folders.is_none() {
+            Some(vec![
+                (
+                    "INBOX".into(),
+                    "Inbox".into(),
+                    Some("inbox".into()),
+                    Some("INBOX".into()),
+                ),
+                (
+                    "Sent".into(),
+                    "Sent".into(),
+                    Some("sentitems".into()),
+                    Some("SENT".into()),
+                ),
+                (
+                    "Drafts".into(),
+                    "Drafts".into(),
+                    Some("drafts".into()),
+                    Some("DRAFT".into()),
+                ),
+                (
+                    "Trash".into(),
+                    "Trash".into(),
+                    Some("deleteditems".into()),
+                    Some("TRASH".into()),
+                ),
+            ])
+        } else {
+            None
+        };
+        let folders_for_upsert = if existing.is_none() {
+            listed_imap_folders
+                .as_deref()
+                .or(default_folders.as_deref())
+        } else {
+            None
+        };
+
+        let enable_gmail_api = provider == Provider::Google
+            && existing
+                .as_ref()
+                .is_none_or(|ex| ex.mail_transport != "gmail_api");
+        let detached_drafts = match upsert_account_and_folders(
+            &mut db,
+            existing.is_some(),
+            &input,
+            folders_for_upsert,
+            enable_gmail_api,
+        ) {
+            Ok(d) => d,
+            Err(_) => {
+                let restored = restore_secrets(host, &previous_secrets, &written_keys);
+                return Err(fail(
+                    "storage",
+                    if restored {
+                        "Could not save this account. Previous credentials were restored."
+                    } else {
+                        "Could not restore all credentials after a storage failure. Reconnect the mailbox."
+                    },
+                ));
+            }
+        };
+        if existing.is_some() {
+            if let Some(ref listed) = listed_imap_folders {
+                let _ = reconcile_imap_folder_list(&mut db, &id, &effective_delimiter, listed);
+            }
+        }
+        mark_oauth_committed(&id);
+        Ok(detached_drafts)
+    });
+    let detached_drafts = match commit_res {
+        Ok(d) => d,
+        Err(err) => return err,
     };
-    if existing.is_some() {
-        if let Some(ref listed) = listed_imap_folders {
-            let _ = reconcile_imap_folder_list(&mut db, &id, &effective_delimiter, listed);
-        }
-    }
-    mark_oauth_committed(&id);
 
     let mut grant_warning = String::new();
     if provider == Provider::Microsoft {
@@ -2634,28 +2701,6 @@ fn grant_purpose_inner(
         Err(e) => return e,
     };
 
-    let current = account_by_id(db, &account.id);
-    if current
-        .as_ref()
-        .is_none_or(|c| !c.email.eq_ignore_ascii_case(&account.email))
-        || host.read_secret(&account.id).ok().flatten() != identity_secret
-        || host
-            .read_secret(&format!("{}:bundle", account.id))
-            .ok()
-            .flatten()
-            != bundle_secret
-        || host
-            .read_secret(&format!("{}:{p_str}", account.id))
-            .ok()
-            .flatten()
-            != feature_secret
-    {
-        return fail(
-            "conflict",
-            "This mailbox connection changed. Try again for the selected account.",
-        );
-    }
-
     if verify_profile_email(&account.email, &signed.email).is_err() {
         return fail(
             "account_mismatch",
@@ -2713,62 +2758,99 @@ fn grant_purpose_inner(
             "bundle"
         }
     );
-    let prev_bundle_blob = crate::oauth_google::read_grant_blob(host, &key);
-    let mut writes: Vec<(String, Option<String>)> = Vec::new();
-    if !separate_calendar {
-        if let Some(ref prev_b) = prev_bundle_blob {
-            for p in api_purposes {
-                if has_purpose_scopes(&prev_b.granted_scopes, provider_name, p)
-                    && !has_purpose_scopes(granted_scopes, provider_name, p)
-                {
-                    if let Some(preserved) = grant_for_preservation(host, &account, p) {
-                        let pkey = format!("{}:{p}", account.id);
-                        if host.read_secret(&pkey).ok().flatten().as_deref() != Some(&preserved) {
-                            writes.push((pkey, Some(preserved)));
+    let lock_keys = [
+        account.id.clone(),
+        format!("{}:bundle", account.id),
+        format!("{}:calendar", account.id),
+        format!("{}:organize", account.id),
+        format!("{}:rules", account.id),
+        format!("{}:vacation", account.id),
+    ];
+    let write_res: Result<(), Value> = with_oauth_refresh_locks(&account.id, &lock_keys, || {
+        let current = account_by_id(db, &account.id);
+        if current
+            .as_ref()
+            .is_none_or(|c| !c.email.eq_ignore_ascii_case(&account.email))
+            || host.read_secret(&account.id).ok().flatten() != identity_secret
+            || host
+                .read_secret(&format!("{}:bundle", account.id))
+                .ok()
+                .flatten()
+                != bundle_secret
+            || host
+                .read_secret(&format!("{}:{p_str}", account.id))
+                .ok()
+                .flatten()
+                != feature_secret
+        {
+            return Err(fail(
+                "conflict",
+                "This mailbox connection changed. Try again for the selected account.",
+            ));
+        }
+
+        let prev_bundle_blob = crate::oauth_google::read_grant_blob(host, &key);
+        let mut writes: Vec<(String, Option<String>)> = Vec::new();
+        if !separate_calendar {
+            if let Some(ref prev_b) = prev_bundle_blob {
+                for p in api_purposes {
+                    if has_purpose_scopes(&prev_b.granted_scopes, provider_name, p)
+                        && !has_purpose_scopes(granted_scopes, provider_name, p)
+                    {
+                        if let Some(preserved) = grant_for_preservation(host, &account, p) {
+                            let pkey = format!("{}:{p}", account.id);
+                            if host.read_secret(&pkey).ok().flatten().as_deref() != Some(&preserved)
+                            {
+                                writes.push((pkey, Some(preserved)));
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    let blob_str = serde_json::to_string(&StoredGrantBlob::from_oauth_grant(
-        provider_name,
-        if separate_calendar {
-            "calendar"
-        } else {
-            "bundle"
-        },
-        &signed.requested_scopes,
-        &signed.grant,
-    ))
-    .unwrap_or_default();
-    writes.push((key, Some(blob_str)));
+        let blob_str = serde_json::to_string(&StoredGrantBlob::from_oauth_grant(
+            provider_name,
+            if separate_calendar {
+                "calendar"
+            } else {
+                "bundle"
+            },
+            &signed.requested_scopes,
+            &signed.grant,
+        ))
+        .unwrap_or_default();
+        writes.push((key.clone(), Some(blob_str)));
 
-    let mut previous_vals = Vec::with_capacity(writes.len());
-    for (k, _) in &writes {
-        previous_vals.push((k.clone(), host.read_secret(k).ok().flatten()));
-    }
-    let mut written_keys = Vec::new();
-    let mut write_failed = false;
-    for (k, v) in &writes {
-        written_keys.push(k.clone());
-        if let Some(val) = v {
-            if host.write_secret(k, val).is_err() {
-                write_failed = true;
-                break;
+        let mut previous_vals = Vec::with_capacity(writes.len());
+        for (k, _) in &writes {
+            previous_vals.push((k.clone(), host.read_secret(k).ok().flatten()));
+        }
+        let mut written_keys = Vec::new();
+        let mut write_failed = false;
+        for (k, v) in &writes {
+            written_keys.push(k.clone());
+            if let Some(val) = v {
+                if host.write_secret(k, val).is_err() {
+                    write_failed = true;
+                    break;
+                }
             }
         }
-    }
-    if write_failed {
-        let restored = restore_secrets(host, &previous_vals, &written_keys);
-        return fail(
-            "keychain",
-            if restored {
-                "Could not save permissions. Previous credentials were restored."
-            } else {
-                "Could not restore all credentials after a storage failure. Reconnect the affected features."
-            },
-        );
+        if write_failed {
+            let restored = restore_secrets(host, &previous_vals, &written_keys);
+            return Err(fail(
+                "keychain",
+                if restored {
+                    "Could not save permissions. Previous credentials were restored."
+                } else {
+                    "Could not restore all credentials after a storage failure. Reconnect the affected features."
+                },
+            ));
+        }
+        Ok(())
+    });
+    if let Err(err) = write_res {
+        return err;
     }
 
     let res = grant_result(host, &account, purpose);
@@ -2975,6 +3057,27 @@ fn refresh_oauth_token_locked(
     )
 }
 
+fn with_oauth_refresh_locks<R>(
+    account_id: &str,
+    keys: &[String],
+    f: impl FnOnce() -> R,
+) -> R {
+    let mut unique: Vec<String> = keys.to_vec();
+    unique.sort();
+    unique.dedup();
+    let arcs: Vec<Arc<Mutex<()>>> = unique
+        .iter()
+        .map(|k| acquire_oauth_refresh_lock(account_id, k))
+        .collect();
+    let mut guards = Vec::with_capacity(arcs.len());
+    for arc in &arcs {
+        guards.push(arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    }
+    let out = f();
+    drop(guards);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn refresh_oauth_token_locked_inner(
     host: &mut dyn SpokeHost,
@@ -3055,8 +3158,34 @@ fn refresh_oauth_token_locked_inner(
     let _refresh_guard = slot_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let latest_blob =
-        crate::oauth_google::read_grant_blob(host, key).unwrap_or_else(|| blob.clone());
+    let Some(latest_raw) = host.read_secret(key).ok().flatten() else {
+        let account_gone = if let Some(conn) = db {
+            account_by_id(conn, &account.id).is_none()
+        } else if let Ok(conn) = open_mail_db(host.profile_dir()) {
+            account_by_id(&conn, &account.id).is_none()
+        } else {
+            false
+        };
+        if account_gone {
+            return Err(fail("account_removed", "This mailbox was removed."));
+        }
+        mark_auth_error(db);
+        return Err(fail("needs_auth", REAUTH_PROMPT));
+    };
+    let Ok(latest_blob) = serde_json::from_str::<StoredGrantBlob>(&latest_raw) else {
+        mark_auth_error(db);
+        return Err(fail("needs_auth", REAUTH_PROMPT));
+    };
+    if let Some(ref cfg) = configured_google {
+        if let Err(err) =
+            validate_google_client_id(latest_blob.google_client_id.as_deref(), Some(&cfg.client_id))
+        {
+            return Err(fail_redacted(
+                &err,
+                "Google Desktop client changed. Sign in again.",
+            ));
+        }
+    }
     let now = effective_now_ms(overrides);
     if let Some(failed_tok) = failed_access_token {
         if !latest_blob.access_token.is_empty() && latest_blob.access_token != failed_tok {
@@ -3184,6 +3313,13 @@ fn refresh_oauth_token_locked_inner(
             "Mailbox connection changed during token refresh.",
         ));
     }
+    let current_raw = host.read_secret(key).ok().flatten();
+    if current_raw.as_deref() != Some(latest_raw.as_str()) {
+        return Err(fail(
+            "conflict",
+            "Mailbox credentials changed during token refresh.",
+        ));
+    }
 
     let updated = StoredGrantBlob::from_oauth_grant(
         account.provider(),
@@ -3192,12 +3328,10 @@ fn refresh_oauth_token_locked_inner(
         &renewed,
     );
     let mut out_val = serde_json::to_value(&updated).unwrap_or(Value::Null);
-    if let Ok(Some(prev_raw)) = host.read_secret(key) {
-        if let Ok(prev_val) = serde_json::from_str::<Value>(&prev_raw) {
-            if let Some(api_base) = prev_val.get("apiBaseUrl").and_then(Value::as_str) {
-                if let Some(obj) = out_val.as_object_mut() {
-                    obj.insert("apiBaseUrl".to_owned(), json!(api_base));
-                }
+    if let Ok(prev_val) = serde_json::from_str::<Value>(&latest_raw) {
+        if let Some(api_base) = prev_val.get("apiBaseUrl").and_then(Value::as_str) {
+            if let Some(obj) = out_val.as_object_mut() {
+                obj.insert("apiBaseUrl".to_owned(), json!(api_base));
             }
         }
     }
@@ -5798,6 +5932,132 @@ static IMAP_FOLDER_REVIEWS: LazyLock<
     Mutex<HashMap<(std::path::PathBuf, String), ImapFolderReview>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static BASE64_IMAP_MUTF7: LazyLock<GeneralPurpose> =
+    LazyLock::new(|| GeneralPurpose::new(&IMAP_MUTF7, NO_PAD));
+
+pub(crate) fn encode_imap_mutf7(utf8: &str) -> String {
+    let mut out = String::with_capacity(utf8.len());
+    let mut non_ascii_u16: Vec<u8> = Vec::new();
+    let flush_non_ascii = |buf: &mut Vec<u8>, dst: &mut String| {
+        if buf.is_empty() {
+            return;
+        }
+        dst.push('&');
+        dst.push_str(&BASE64_IMAP_MUTF7.encode(buf.as_slice()));
+        dst.push('-');
+        buf.clear();
+    };
+    for ch in utf8.chars() {
+        if matches!(ch, '\x20'..='\x7e') {
+            flush_non_ascii(&mut non_ascii_u16, &mut out);
+            if ch == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                non_ascii_u16.extend_from_slice(&unit.to_be_bytes());
+            }
+        }
+    }
+    flush_non_ascii(&mut non_ascii_u16, &mut out);
+    out
+}
+
+pub(crate) fn decode_imap_mutf7(wire: &str) -> String {
+    let mut out = String::with_capacity(wire.len());
+    let mut rest = wire;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(after_dash) = after_amp.strip_prefix('-') {
+            out.push('&');
+            rest = after_dash;
+            continue;
+        }
+        if let Some(dash) = after_amp.find('-') {
+            let b64_part = &after_amp[..dash];
+            if !b64_part.is_empty()
+                && b64_part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b','))
+            {
+                if let Ok(raw_bytes) = BASE64_IMAP_MUTF7.decode(b64_part) {
+                    if raw_bytes.len() >= 2 && raw_bytes.len() % 2 == 0 {
+                        let (chunks, _) = raw_bytes.as_chunks::<2>();
+                        let units: Vec<u16> = chunks
+                            .iter()
+                            .map(|&c| u16::from_be_bytes(c))
+                            .collect();
+                        if let Ok(decoded) = String::from_utf16(&units) {
+                            out.push_str(&decoded);
+                            rest = &after_amp[dash + 1..];
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn encode_imap_wire_mailbox(utf8: &str, utf8_accept: bool) -> String {
+    if utf8_accept {
+        utf8.to_owned()
+    } else {
+        encode_imap_mutf7(utf8)
+    }
+}
+
+pub(crate) fn decode_imap_wire_mailbox(wire: &str, utf8_accept: bool) -> String {
+    if utf8_accept {
+        wire.to_owned()
+    } else {
+        decode_imap_mutf7(wire)
+    }
+}
+
+pub(crate) async fn maybe_enable_imap_utf8<
+    R: AsyncBufReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+>(
+    reader: &mut R,
+    wr: &mut W,
+    caps: &[String],
+    tag_num: &mut usize,
+) -> bool {
+    let has_cap = |name: &str| caps.iter().any(|c| c.eq_ignore_ascii_case(name));
+    if !has_cap("ENABLE") || !has_cap("UTF8=ACCEPT") {
+        return false;
+    }
+    let tag = format!("A{:03}", *tag_num);
+    *tag_num += 1;
+    let cmd = format!("{tag} ENABLE UTF8=ACCEPT\r\n");
+    if wr.write_all(cmd.as_bytes()).await.is_err() || wr.flush().await.is_err() {
+        return false;
+    }
+    let Ok((ok, _, lines)) = read_imap_tagged_bounded(reader, &tag).await else {
+        return false;
+    };
+    if !ok {
+        return false;
+    }
+    lines.iter().any(|line| {
+        let mut parts = line.split_ascii_whitespace();
+        parts.next() == Some("*")
+            && parts
+                .next()
+                .is_some_and(|kw| kw.eq_ignore_ascii_case("ENABLED"))
+            && parts.any(|cap| cap.eq_ignore_ascii_case("UTF8=ACCEPT"))
+    })
+}
+
 fn has_imap_control_chars(value: &str) -> bool {
     value.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
@@ -5973,10 +6233,10 @@ async fn authenticate_imap_session_with_caps<
 ) -> Result<(String, Vec<String>), (&'static str, String)> {
     wr.write_all(auth_cmd.as_bytes())
         .await
-        .map_err(|_| ("auth", "IMAP login failed.".to_owned()))?;
+        .map_err(|_| ("transient", "IMAP login failed.".to_owned()))?;
     wr.flush()
         .await
-        .map_err(|_| ("auth", "IMAP login failed.".to_owned()))?;
+        .map_err(|_| ("transient", "IMAP login failed.".to_owned()))?;
     let mut continuations = 0usize;
     let mut untagged = Vec::new();
     for _ in 0..512 {
@@ -5989,9 +6249,9 @@ async fn authenticate_imap_session_with_caps<
             "IMAP authentication line exceeded size limit.",
         )
         .await
-        .map_err(|msg| ("auth", msg))?
+        .map_err(|msg| ("transient", msg))?
         else {
-            return Err(("auth", "IMAP server closed the connection.".to_owned()));
+            return Err(("transient", "IMAP server closed the connection.".to_owned()));
         };
         let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
         if let Some(ok) = parse_imap_tagged_status(&trimmed, "A001") {
@@ -6003,32 +6263,25 @@ async fn authenticate_imap_session_with_caps<
         if trimmed == "+" || trimmed.starts_with("+ ") {
             continuations += 1;
             if continuations > 4 {
-                return Err(("auth", "IMAP authentication rejected.".to_owned()));
+                return Err((
+                    "transient",
+                    "IMAP authentication continuation limit exceeded.".to_owned(),
+                ));
             }
             wr.write_all(b"\r\n")
                 .await
-                .map_err(|_| ("auth", "IMAP login failed.".to_owned()))?;
+                .map_err(|_| ("transient", "IMAP login failed.".to_owned()))?;
             wr.flush()
                 .await
-                .map_err(|_| ("auth", "IMAP login failed.".to_owned()))?;
+                .map_err(|_| ("transient", "IMAP login failed.".to_owned()))?;
         } else {
             untagged.push(trimmed);
         }
     }
     Err((
-        "auth",
+        "transient",
         "IMAP authentication exceeded line limit.".to_owned(),
     ))
-}
-
-async fn authenticate_imap_session<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
-    reader: &mut R,
-    wr: &mut W,
-    auth_cmd: &str,
-) -> Result<(), (&'static str, String)> {
-    authenticate_imap_session_with_caps(reader, wr, auth_cmd)
-        .await
-        .map(|_| ())
 }
 
 async fn read_imap_tagged_bounded_timeout<R: AsyncBufReadExt + Unpin>(
@@ -6069,7 +6322,7 @@ async fn read_imap_tagged_bounded_timeout<R: AsyncBufReadExt + Unpin>(
     Err("IMAP response exceeded line limit.".to_owned())
 }
 
-async fn read_imap_tagged_bounded<R: AsyncBufReadExt + Unpin>(
+pub(crate) async fn read_imap_tagged_bounded<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     tag: &str,
 ) -> Result<(bool, String, Vec<String>), String> {
@@ -6165,40 +6418,306 @@ enum FetchLiteralKind {
     Other,
 }
 
-fn parse_fetch_uid(line: &str) -> Option<i64> {
-    let upper = line.to_ascii_uppercase();
-    let idx = upper.find("UID ")?;
-    let rest = upper[idx + 4..].trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse::<i64>().ok().filter(|&v| v > 0)
+#[derive(Debug, Default)]
+struct FetchSegmentAttrs {
+    uid: Option<i64>,
+    flags: Option<Vec<String>>,
+    internal_date_ms: Option<i64>,
+    rfc822_size: Option<usize>,
 }
 
+fn strip_imap_fetch_prefix(seg: &str) -> &str {
+    let trimmed = seg.trim_start();
+    let Some(after_star) = trimmed.strip_prefix('*') else {
+        return seg;
+    };
+    let after_ws1 = after_star.trim_start();
+    let digits_len = after_ws1
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
+        return seg;
+    }
+    let after_seq = after_ws1[digits_len..].trim_start();
+    if after_seq.len() == after_ws1.len() - digits_len {
+        return seg;
+    }
+    let Some(kw) = after_seq.get(..5) else {
+        return seg;
+    };
+    if !kw.eq_ignore_ascii_case("FETCH") {
+        return seg;
+    }
+    let after_kw = &after_seq[5..];
+    if !after_kw.is_empty() && !after_kw.as_bytes()[0].is_ascii_whitespace() {
+        return seg;
+    }
+    let after_ws2 = after_kw.trim_start();
+    if let Some(after_paren) = after_ws2.strip_prefix('(') {
+        after_paren
+    } else {
+        seg
+    }
+}
+
+fn is_imap_fetch_untagged_start(trimmed: &str) -> bool {
+    let s = trimmed.trim_start();
+    let Some(after_star) = s.strip_prefix('*') else {
+        return false;
+    };
+    let after_ws1 = after_star.trim_start();
+    if after_ws1.len() == after_star.len() {
+        return false;
+    }
+    let digits_len = after_ws1
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
+        return false;
+    }
+    let after_seq = &after_ws1[digits_len..];
+    let after_ws2 = after_seq.trim_start();
+    if after_ws2.len() == after_seq.len() {
+        return false;
+    }
+    let Some(kw) = after_ws2.get(..5) else {
+        return false;
+    };
+    if !kw.eq_ignore_ascii_case("FETCH") {
+        return false;
+    }
+    let after_kw = &after_ws2[5..];
+    !after_kw.is_empty()
+        && after_kw.as_bytes()[0].is_ascii_whitespace()
+        && after_kw.trim_start().starts_with('(')
+}
+
+fn scan_imap_quoted(s: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    let mut escape = false;
+    while i < bytes.len() {
+        let ch = s[i..].chars().next()?;
+        let clen = ch.len_utf8();
+        if escape {
+            out.push(ch);
+            escape = false;
+        } else if ch == '\\' {
+            escape = true;
+        } else if ch == '"' {
+            return Some((out, i + clen));
+        } else {
+            out.push(ch);
+        }
+        i += clen;
+    }
+    None
+}
+
+fn scan_imap_paren_list(s: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut escape = false;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_quote = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((&s[start + 1..i], i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_imap_atom(s: &str, start: usize) -> (&str, usize) {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    let mut bracket_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if bracket_depth > 0 {
+            if b == b'[' {
+                bracket_depth += 1;
+            } else if b == b']' {
+                bracket_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            bracket_depth = 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'"' | b'{') {
+            break;
+        }
+        i += 1;
+    }
+    (&s[start..i], i)
+}
+
+fn scan_fetch_top_level_attrs(seg: &str) -> FetchSegmentAttrs {
+    let s = strip_imap_fetch_prefix(seg);
+    let bytes = s.as_bytes();
+    let mut attrs = FetchSegmentAttrs::default();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b')' => break,
+            b'(' => {
+                if let Some((_, next)) = scan_imap_paren_list(s, i) {
+                    i = next;
+                } else {
+                    break;
+                }
+            }
+            b'"' => {
+                if let Some((_, next)) = scan_imap_quoted(s, i) {
+                    i = next;
+                } else {
+                    break;
+                }
+            }
+            b'{' => {
+                if let Some(rel_close) = s[i..].find('}') {
+                    i += rel_close + 1;
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                let (key, next_i) = scan_imap_atom(s, i);
+                i = next_i;
+                if key.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("UID") {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < bytes.len()
+                        && !bytes[i].is_ascii_whitespace()
+                        && !matches!(bytes[i], b'(' | b')' | b'"' | b'{')
+                    {
+                        let (val_tok, after_val) = scan_imap_atom(s, i);
+                        i = after_val;
+                        if attrs.uid.is_none() && val_tok.bytes().all(|b| b.is_ascii_digit()) {
+                            if let Ok(uid) = val_tok.parse::<i64>() {
+                                if uid > 0 {
+                                    attrs.uid = Some(uid);
+                                }
+                            }
+                        }
+                    }
+                } else if key.eq_ignore_ascii_case("RFC822.SIZE") {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < bytes.len()
+                        && !bytes[i].is_ascii_whitespace()
+                        && !matches!(bytes[i], b'(' | b')' | b'"' | b'{')
+                    {
+                        let (val_tok, after_val) = scan_imap_atom(s, i);
+                        i = after_val;
+                        if attrs.rfc822_size.is_none()
+                            && val_tok.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            if let Ok(sz) = val_tok.parse::<usize>() {
+                                attrs.rfc822_size = Some(sz);
+                            }
+                        }
+                    }
+                } else if key.eq_ignore_ascii_case("FLAGS") {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b'(') {
+                        if let Some((inner, after_val)) = scan_imap_paren_list(s, i) {
+                            i = after_val;
+                            if attrs.flags.is_none() {
+                                attrs.flags = Some(
+                                    inner.split_whitespace().map(str::to_owned).collect(),
+                                );
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                } else if key.eq_ignore_ascii_case("INTERNALDATE") {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b'"') {
+                        if let Some((date_str, after_val)) = scan_imap_quoted(s, i) {
+                            i = after_val;
+                            if attrs.internal_date_ms.is_none() {
+                                attrs.internal_date_ms = parse_rfc2822_or_imap_date_ms(&date_str);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    attrs
+}
+
+pub(crate) fn parse_fetch_uid(line: &str) -> Option<i64> {
+    scan_fetch_top_level_attrs(line).uid
+}
+
+#[cfg(test)]
 fn parse_fetch_flags(line: &str) -> Option<Vec<String>> {
-    let upper = line.to_ascii_uppercase();
-    let idx = upper.find("FLAGS (")?;
-    let rest = &line[idx + "FLAGS (".len()..];
-    let end = rest.find(')')?;
-    Some(rest[..end].split_whitespace().map(str::to_owned).collect())
+    scan_fetch_top_level_attrs(line).flags
 }
 
+#[cfg(test)]
 fn parse_fetch_internaldate(line: &str) -> Option<i64> {
-    let upper = line.to_ascii_uppercase();
-    let idx = upper.find("INTERNALDATE \"")?;
-    let rest = &line[idx + "INTERNALDATE \"".len()..];
-    let end = rest.find('"')?;
-    parse_rfc2822_or_imap_date_ms(&rest[..end])
+    scan_fetch_top_level_attrs(line).internal_date_ms
 }
 
-fn parse_fetch_rfc822_size(line: &str) -> Option<usize> {
-    let upper = line.to_ascii_uppercase();
-    let idx = upper.find("RFC822.SIZE ")?;
-    let rest = upper[idx + "RFC822.SIZE ".len()..].trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse::<usize>().ok()
+pub(crate) fn parse_fetch_rfc822_size(line: &str) -> Option<usize> {
+    scan_fetch_top_level_attrs(line).rfc822_size
 }
 
 struct BodyStructureAccum {
@@ -6373,21 +6892,22 @@ fn parse_fetch_literal_header(line: &str) -> Option<(usize, FetchLiteralKind)> {
 }
 
 fn parse_fetch_segment_attrs(msg: &mut ImapFetchedRaw, seg: &str) {
+    let parsed = scan_fetch_top_level_attrs(seg);
     if msg.uid == 0 {
-        if let Some(uid) = parse_fetch_uid(seg) {
+        if let Some(uid) = parsed.uid {
             msg.uid = uid;
         }
     }
     if msg.flags.is_empty() {
-        if let Some(flags) = parse_fetch_flags(seg) {
+        if let Some(flags) = parsed.flags {
             msg.flags = flags;
         }
     }
     if msg.internal_date_ms.is_none() {
-        msg.internal_date_ms = parse_fetch_internaldate(seg);
+        msg.internal_date_ms = parsed.internal_date_ms;
     }
     if msg.rfc822_size == 0 {
-        if let Some(sz) = parse_fetch_rfc822_size(seg) {
+        if let Some(sz) = parsed.rfc822_size {
             msg.rfc822_size = sz;
         }
     }
@@ -6452,8 +6972,7 @@ async fn read_imap_fetch_items_bounded<R: AsyncBufReadExt + Unpin>(
             }
             return Ok((ok, items));
         }
-        let upper = trimmed.to_ascii_uppercase();
-        if trimmed.starts_with("* ") && upper.contains(" FETCH ") {
+        if bs_accum.is_none() && is_imap_fetch_untagged_start(trimmed) {
             if let Some(prev) = current.take() {
                 if prev.uid > 0 {
                     items.push(prev);
@@ -8579,7 +9098,7 @@ fn sync_imap_folder(
         let sync_deadline =
             effective_sync_deadline_for_payload(&overrides, is_loopback, Some(payload));
         let res = rt.block_on(async {
-            let (mut reader, mut wr, _caps) = connect_imap_stream(
+            let (mut reader, mut wr, mut caps) = connect_imap_stream(
                 &account.imap_host,
                 port,
                 account.imap_port,
@@ -8588,13 +9107,29 @@ fn sync_imap_folder(
             )
             .await
             .map_err(ImapSyncAttemptError::Other)?;
-            authenticate_imap_session(&mut reader, &mut wr, &auth_cmd)
-                .await
-                .map_err(|(_, msg)| ImapSyncAttemptError::Auth(msg))?;
+            let (auth_ok_line, auth_untagged) =
+                authenticate_imap_session_with_caps(&mut reader, &mut wr, &auth_cmd)
+                    .await
+                    .map_err(|(kind, msg)| {
+                        if kind == "auth" {
+                            ImapSyncAttemptError::Auth(msg)
+                        } else {
+                            ImapSyncAttemptError::Other(msg)
+                        }
+                    })?;
+            caps.extend(extract_imap_capabilities(&[auth_ok_line]));
+            caps.extend(extract_imap_capabilities(&auth_untagged));
 
+            let mut next_tag_num: usize = 2;
+            let utf8_accept =
+                maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut next_tag_num).await;
+
+            let select_tag = format!("A{next_tag_num:03}");
+            next_tag_num += 1;
+            let wire_folder = encode_imap_wire_mailbox(folder_id, utf8_accept);
             let select_cmd = format!(
-                "A002 SELECT \"{}\"\r\n",
-                escape_imap_quoted(folder_id)
+                "{select_tag} SELECT \"{}\"\r\n",
+                escape_imap_quoted(&wire_folder)
             );
             wr.write_all(select_cmd.as_bytes())
                 .await
@@ -8602,24 +9137,34 @@ fn sync_imap_folder(
             wr.flush()
                 .await
                 .map_err(|_| ImapSyncAttemptError::Other("IMAP SELECT failed.".to_owned()))?;
-            let (select_ok, _, select_lines) = read_imap_tagged_bounded(&mut reader, "A002")
+            let (select_ok, _, select_lines) = read_imap_tagged_bounded(&mut reader, &select_tag)
                 .await
                 .map_err(ImapSyncAttemptError::Other)?;
             if !select_ok {
                 let mut reconciled_list = None;
-                if wr.write_all(b"A003 LIST \"\" \"*\"\r\n").await.is_ok()
+                let list_tag = format!("A{next_tag_num:03}");
+                next_tag_num += 1;
+                if wr
+                    .write_all(format!("{list_tag} LIST \"\" \"*\"\r\n").as_bytes())
+                    .await
+                    .is_ok()
                     && wr.flush().await.is_ok()
                 {
                     if let Ok((true, _, list_lines)) =
-                        read_imap_tagged_bounded_timeout(&mut reader, "A003", list_timeout).await
+                        read_imap_tagged_bounded_timeout(&mut reader, &list_tag, list_timeout)
+                            .await
                     {
-                        let (delim, parsed) = build_folder_specs_from_list(&list_lines);
+                        let (delim, parsed) =
+                            build_folder_specs_from_list_with_utf8(&list_lines, utf8_accept);
                         if !parsed.is_empty() {
                             reconciled_list = Some((delim, parsed));
                         }
                     }
                 }
-                let _ = wr.write_all(b"A004 LOGOUT\r\n").await;
+                let logout_tag = format!("A{next_tag_num:03}");
+                let _ = wr
+                    .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                    .await;
                 let _ = wr.flush().await;
                 return Err(ImapSyncAttemptError::SelectRejected(
                     "IMAP SELECT rejected the folder.".to_owned(),
@@ -8628,7 +9173,10 @@ fn sync_imap_folder(
             }
 
             let Some(exists_count) = parse_imap_select_exists(&select_lines) else {
-                let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
+                let logout_tag = format!("A{next_tag_num:03}");
+                let _ = wr
+                    .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                    .await;
                 let _ = wr.flush().await;
                 return Err(ImapSyncAttemptError::Other(
                     "IMAP SELECT response omitted EXISTS count.".to_owned(),
@@ -8649,46 +9197,44 @@ fn sync_imap_folder(
             let mut deleted_window_uids: Vec<i64> = Vec::new();
             let mut window_reconciled = false;
             let mut initial_sync_done = true;
-            let mut next_tag_num: usize = 3;
 
             if exists_count > 0 {
                 let mut fetch_chunks: Vec<Vec<i64>> = Vec::new();
                 let mut has_older_backfill = false;
                 if is_warm_incremental {
-                    let range = u32::try_from(prev_cursor)
-                        .ok()
-                        .and_then(uid_after)
-                        .unwrap_or_else(|| format!("{}:*", prev_cursor.saturating_add(1)));
-                    let tag = format!("A{next_tag_num:03}");
-                    next_tag_num += 1;
-                    let search_cmd = format!("{tag} UID SEARCH UID {range}\r\n");
-                    wr.write_all(search_cmd.as_bytes())
-                        .await
-                        .map_err(|_| ImapSyncAttemptError::Other("IMAP UID SEARCH failed.".to_owned()))?;
-                    wr.flush()
-                        .await
-                        .map_err(|_| ImapSyncAttemptError::Other("IMAP UID SEARCH failed.".to_owned()))?;
-                    let (s_ok, s_line, search_lines) =
-                        read_imap_tagged_bounded(&mut reader, &tag)
+                    if let Some(range) = u32::try_from(prev_cursor).ok().and_then(uid_after) {
+                        let tag = format!("A{next_tag_num:03}");
+                        next_tag_num += 1;
+                        let search_cmd = format!("{tag} UID SEARCH UID {range}\r\n");
+                        wr.write_all(search_cmd.as_bytes())
                             .await
-                            .map_err(ImapSyncAttemptError::Other)?;
-                    if !s_ok {
-                        return Err(ImapSyncAttemptError::Other(imap_search_rejection_message(
-                            &search_lines,
-                            &s_line,
-                        )));
-                    }
-                    let mut new_uids: Vec<i64> = parse_imap_search_uids(&search_lines)
-                        .into_iter()
-                        .filter(|&u| u > prev_cursor)
-                        .collect();
-                    new_uids.sort_unstable();
-                    new_uids.dedup();
-                    new_warm_uids.extend(new_uids.iter().copied());
-                    // Warm new UIDs MUST be fetched in ascending order so a deadline
-                    // cut-off advances uid_cursor monotonically with zero skipped UIDs.
-                    for chunk in new_uids.chunks(IMAP_FETCH_CHUNK_SIZE) {
-                        fetch_chunks.push(chunk.to_vec());
+                            .map_err(|_| {
+                                ImapSyncAttemptError::Other("IMAP UID SEARCH failed.".to_owned())
+                            })?;
+                        wr.flush().await.map_err(|_| {
+                            ImapSyncAttemptError::Other("IMAP UID SEARCH failed.".to_owned())
+                        })?;
+                        let (s_ok, s_line, search_lines) =
+                            read_imap_tagged_bounded(&mut reader, &tag)
+                                .await
+                                .map_err(ImapSyncAttemptError::Other)?;
+                        if !s_ok {
+                            return Err(ImapSyncAttemptError::Other(
+                                imap_search_rejection_message(&search_lines, &s_line),
+                            ));
+                        }
+                        let mut new_uids: Vec<i64> = parse_imap_search_uids(&search_lines)
+                            .into_iter()
+                            .filter(|&u| u > prev_cursor)
+                            .collect();
+                        new_uids.sort_unstable();
+                        new_uids.dedup();
+                        new_warm_uids.extend(new_uids.iter().copied());
+                        // Warm new UIDs MUST be fetched in ascending order so a deadline
+                        // cut-off advances uid_cursor monotonically with zero skipped UIDs.
+                        for chunk in new_uids.chunks(IMAP_FETCH_CHUNK_SIZE) {
+                            fetch_chunks.push(chunk.to_vec());
+                        }
                     }
 
                     if !prev_initial_done && min_cached_uid > 1 {
@@ -8889,7 +9435,8 @@ fn sync_imap_folder(
                     if let Ok((true, _, list_lines)) =
                         read_imap_tagged_bounded_timeout(&mut reader, &list_tag, list_timeout).await
                     {
-                        let (delim, parsed) = build_folder_specs_from_list(&list_lines);
+                        let (delim, parsed) =
+                            build_folder_specs_from_list_with_utf8(&list_lines, utf8_accept);
                         if !parsed.is_empty() {
                             listed_folders = Some((delim, parsed));
                         }
@@ -9365,7 +9912,7 @@ pub fn fetch_full_email_body(
             }
             let max_resp = cap.saturating_add(65_536);
             let res = rt.block_on(async {
-                let (mut reader, mut wr, _caps) = connect_imap_stream(
+                let (mut reader, mut wr, mut caps) = connect_imap_stream(
                     &account.imap_host,
                     port,
                     account.imap_port,
@@ -9374,23 +9921,43 @@ pub fn fetch_full_email_body(
                 )
                 .await
                 .map_err(|m| FullBodyImapErr::Code("provider_unavailable", m))?;
-                authenticate_imap_session(&mut reader, &mut wr, &auth_cmd)
-                    .await
-                    .map_err(|(_, m)| FullBodyImapErr::Auth(m))?;
+                let (auth_ok_line, auth_untagged) =
+                    authenticate_imap_session_with_caps(&mut reader, &mut wr, &auth_cmd)
+                        .await
+                        .map_err(|(kind, m)| {
+                            if kind == "auth" {
+                                FullBodyImapErr::Auth(m)
+                            } else {
+                                FullBodyImapErr::Code("provider_unavailable", m)
+                            }
+                        })?;
+                caps.extend(extract_imap_capabilities(&[auth_ok_line]));
+                caps.extend(extract_imap_capabilities(&auth_untagged));
 
-                let select_cmd =
-                    format!("A002 SELECT \"{}\"\r\n", escape_imap_quoted(&folder_path));
+                let mut tag_num = 2usize;
+                let utf8_accept =
+                    maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut tag_num).await;
+                let select_tag = format!("A{tag_num:03}");
+                tag_num += 1;
+                let wire_folder = encode_imap_wire_mailbox(&folder_path, utf8_accept);
+                let select_cmd = format!(
+                    "{select_tag} SELECT \"{}\"\r\n",
+                    escape_imap_quoted(&wire_folder)
+                );
                 wr.write_all(select_cmd.as_bytes()).await.map_err(|_| {
                     FullBodyImapErr::Code("provider_unavailable", "IMAP SELECT failed.".into())
                 })?;
                 wr.flush().await.map_err(|_| {
                     FullBodyImapErr::Code("provider_unavailable", "IMAP SELECT failed.".into())
                 })?;
-                let (select_ok, _, select_lines) = read_imap_tagged_bounded(&mut reader, "A002")
+                let (select_ok, _, select_lines) = read_imap_tagged_bounded(&mut reader, &select_tag)
                     .await
                     .map_err(|m| FullBodyImapErr::Code("provider_unavailable", m))?;
                 if !select_ok {
-                    let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
+                    let logout_tag = format!("A{tag_num:03}");
+                    let _ = wr
+                        .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                        .await;
                     let _ = wr.flush().await;
                     return Err(FullBodyImapErr::Code(
                         "email-gone",
@@ -9400,7 +9967,10 @@ pub fn fetch_full_email_body(
                 if uid_validity > 0 {
                     if let Some(srv_uv) = extract_imap_uidvalidity(&select_lines) {
                         if srv_uv != uid_validity {
-                            let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
+                            let logout_tag = format!("A{tag_num:03}");
+                            let _ = wr
+                                .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                                .await;
                             let _ = wr.flush().await;
                             return Err(FullBodyImapErr::Code(
                                 "message_changed",
@@ -9410,27 +9980,33 @@ pub fn fetch_full_email_body(
                     }
                 }
 
+                let fetch_tag = format!("A{tag_num:03}");
+                tag_num += 1;
                 let fetch_cmd =
-                    format!("A003 UID FETCH {uid} (UID FLAGS RFC822.SIZE BODY.PEEK[])\r\n");
+                    format!("{fetch_tag} UID FETCH {uid} (UID FLAGS RFC822.SIZE BODY.PEEK[])\r\n");
                 wr.write_all(fetch_cmd.as_bytes()).await.map_err(|_| {
                     FullBodyImapErr::Code("provider_unavailable", "IMAP UID FETCH failed.".into())
                 })?;
                 wr.flush().await.map_err(|_| {
                     FullBodyImapErr::Code("provider_unavailable", "IMAP UID FETCH failed.".into())
                 })?;
-                let (f_ok, items) = read_imap_fetch_items_bounded(&mut reader, "A003", max_resp)
-                    .await
-                    .map_err(|m| {
-                        if m.contains("exceeded size limit") {
-                            FullBodyImapErr::Code(
-                                "source-limit",
-                                "Message exceeded the 3 MiB download limit.".into(),
-                            )
-                        } else {
-                            FullBodyImapErr::Code("provider_unavailable", m)
-                        }
-                    })?;
-                let _ = wr.write_all(b"A004 LOGOUT\r\n").await;
+                let (f_ok, items) =
+                    read_imap_fetch_items_bounded(&mut reader, &fetch_tag, max_resp)
+                        .await
+                        .map_err(|m| {
+                            if m.contains("exceeded size limit") {
+                                FullBodyImapErr::Code(
+                                    "source-limit",
+                                    "Message exceeded the 3 MiB download limit.".into(),
+                                )
+                            } else {
+                                FullBodyImapErr::Code("provider_unavailable", m)
+                            }
+                        })?;
+                let logout_tag = format!("A{tag_num:03}");
+                let _ = wr
+                    .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                    .await;
                 let _ = wr.flush().await;
                 if !f_ok {
                     return Err(FullBodyImapErr::Code(
@@ -9942,7 +10518,7 @@ pub fn ensure_attachment_bytes_cached(
                 Code(&'static str, String),
             }
             let res = rt.block_on(async {
-                let (mut reader, mut wr, _caps) = connect_imap_stream(
+                let (mut reader, mut wr, mut caps) = connect_imap_stream(
                     &account.imap_host,
                     port,
                     account.imap_port,
@@ -9951,23 +10527,43 @@ pub fn ensure_attachment_bytes_cached(
                 )
                 .await
                 .map_err(|m| AttImapErr::Code("provider_unavailable", m))?;
-                authenticate_imap_session(&mut reader, &mut wr, &auth_cmd)
-                    .await
-                    .map_err(|(_, m)| AttImapErr::Auth(m))?;
+                let (auth_ok_line, auth_untagged) =
+                    authenticate_imap_session_with_caps(&mut reader, &mut wr, &auth_cmd)
+                        .await
+                        .map_err(|(kind, m)| {
+                            if kind == "auth" {
+                                AttImapErr::Auth(m)
+                            } else {
+                                AttImapErr::Code("provider_unavailable", m)
+                            }
+                        })?;
+                caps.extend(extract_imap_capabilities(&[auth_ok_line]));
+                caps.extend(extract_imap_capabilities(&auth_untagged));
 
-                let select_cmd =
-                    format!("A002 SELECT \"{}\"\r\n", escape_imap_quoted(&folder_path));
+                let mut next_tag = 2usize;
+                let utf8_accept =
+                    maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut next_tag).await;
+                let select_tag = format!("A{next_tag:03}");
+                next_tag += 1;
+                let wire_folder = encode_imap_wire_mailbox(&folder_path, utf8_accept);
+                let select_cmd = format!(
+                    "{select_tag} SELECT \"{}\"\r\n",
+                    escape_imap_quoted(&wire_folder)
+                );
                 wr.write_all(select_cmd.as_bytes()).await.map_err(|_| {
                     AttImapErr::Code("provider_unavailable", "IMAP SELECT failed.".into())
                 })?;
                 wr.flush().await.map_err(|_| {
                     AttImapErr::Code("provider_unavailable", "IMAP SELECT failed.".into())
                 })?;
-                let (select_ok, _, select_lines) = read_imap_tagged_bounded(&mut reader, "A002")
+                let (select_ok, _, select_lines) = read_imap_tagged_bounded(&mut reader, &select_tag)
                     .await
                     .map_err(|m| AttImapErr::Code("provider_unavailable", m))?;
                 if !select_ok {
-                    let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
+                    let logout_tag = format!("A{next_tag:03}");
+                    let _ = wr
+                        .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                        .await;
                     let _ = wr.flush().await;
                     return Err(AttImapErr::Code(
                         "email-gone",
@@ -9977,7 +10573,10 @@ pub fn ensure_attachment_bytes_cached(
                 if uid_validity > 0 {
                     if let Some(srv_uv) = extract_imap_uidvalidity(&select_lines) {
                         if srv_uv != uid_validity {
-                            let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
+                            let logout_tag = format!("A{next_tag:03}");
+                            let _ = wr
+                                .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                                .await;
                             let _ = wr.flush().await;
                             return Err(AttImapErr::Code(
                                 "message_changed",
@@ -9989,7 +10588,6 @@ pub fn ensure_attachment_bytes_cached(
 
                 let mut out_items = Vec::new();
                 let mut need_full_fallback = false;
-                let mut next_tag = 3usize;
 
                 for target in &missing {
                     let sec = target.part_id.trim();
@@ -10327,7 +10925,7 @@ pub fn fetch_raw_message_for_unsubscribe(
         }
         let max_resp = MAX_UNSUB_RAW_MIME_BYTES + 65_536;
         let res = rt.block_on(async {
-            let (mut reader, mut wr, _caps) = connect_imap_stream(
+            let (mut reader, mut wr, mut caps) = connect_imap_stream(
                 &account.imap_host,
                 port,
                 account.imap_port,
@@ -10336,28 +10934,53 @@ pub fn fetch_raw_message_for_unsubscribe(
             )
             .await
             .map_err(|m| RawImapErr::Code("provider_unavailable", m))?;
-            authenticate_imap_session(&mut reader, &mut wr, &auth_cmd)
-                .await
-                .map_err(|(_, m)| RawImapErr::Auth(m))?;
-            let select_cmd = format!("A002 SELECT \"{}\"\r\n", escape_imap_quoted(&folder_path));
+            let (auth_ok_line, auth_untagged) =
+                authenticate_imap_session_with_caps(&mut reader, &mut wr, &auth_cmd)
+                    .await
+                    .map_err(|(kind, m)| {
+                        if kind == "auth" {
+                            RawImapErr::Auth(m)
+                        } else {
+                            RawImapErr::Code("provider_unavailable", m)
+                        }
+                    })?;
+            caps.extend(extract_imap_capabilities(&[auth_ok_line]));
+            caps.extend(extract_imap_capabilities(&auth_untagged));
+
+            let mut tag_num = 2usize;
+            let utf8_accept =
+                maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut tag_num).await;
+            let select_tag = format!("A{tag_num:03}");
+            tag_num += 1;
+            let wire_folder = encode_imap_wire_mailbox(&folder_path, utf8_accept);
+            let select_cmd = format!(
+                "{select_tag} SELECT \"{}\"\r\n",
+                escape_imap_quoted(&wire_folder)
+            );
             wr.write_all(select_cmd.as_bytes()).await.map_err(|_| {
                 RawImapErr::Code("provider_unavailable", "IMAP SELECT failed.".into())
             })?;
             wr.flush().await.map_err(|_| {
                 RawImapErr::Code("provider_unavailable", "IMAP SELECT failed.".into())
             })?;
-            let (select_ok, _, select_lines) = read_imap_tagged_bounded(&mut reader, "A002")
+            let (select_ok, _, select_lines) = read_imap_tagged_bounded(&mut reader, &select_tag)
                 .await
                 .map_err(|m| RawImapErr::Code("provider_unavailable", m))?;
             if !select_ok {
-                let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
+                let logout_tag = format!("A{tag_num:03}");
+                let _ = wr
+                    .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                    .await;
                 let _ = wr.flush().await;
                 return Err(RawImapErr::Code("email-gone", "Folder missing.".into()));
             }
             if uid_validity > 0 {
                 if let Some(srv_uv) = extract_imap_uidvalidity(&select_lines) {
                     if srv_uv != uid_validity {
-                        let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
+                        let logout_tag = format!("A{tag_num:03}");
+                        let _ = wr
+                            .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                            .await;
                         let _ = wr.flush().await;
                         return Err(RawImapErr::Code(
                             "message_changed",
@@ -10366,17 +10989,22 @@ pub fn fetch_raw_message_for_unsubscribe(
                     }
                 }
             }
-            let fetch_cmd = format!("A003 UID FETCH {uid} (UID RFC822.SIZE BODY.PEEK[])\r\n");
+            let fetch_tag = format!("A{tag_num:03}");
+            tag_num += 1;
+            let fetch_cmd = format!("{fetch_tag} UID FETCH {uid} (UID RFC822.SIZE BODY.PEEK[])\r\n");
             wr.write_all(fetch_cmd.as_bytes()).await.map_err(|_| {
                 RawImapErr::Code("provider_unavailable", "IMAP UID FETCH failed.".into())
             })?;
             wr.flush().await.map_err(|_| {
                 RawImapErr::Code("provider_unavailable", "IMAP UID FETCH failed.".into())
             })?;
-            let (f_ok, items) = read_imap_fetch_items_bounded(&mut reader, "A003", max_resp)
+            let (f_ok, items) = read_imap_fetch_items_bounded(&mut reader, &fetch_tag, max_resp)
                 .await
                 .map_err(|m| RawImapErr::Code("provider_unavailable", m))?;
-            let _ = wr.write_all(b"A004 LOGOUT\r\n").await;
+            let logout_tag = format!("A{tag_num:03}");
+            let _ = wr
+                .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                .await;
             let _ = wr.flush().await;
             if !f_ok {
                 return Err(RawImapErr::Code(
@@ -10662,12 +11290,14 @@ fn lookup_gmail_draft_id_by_message_id(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cleanup_previous_imap_draft_uid<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     reader: &mut R,
     wr: &mut W,
     caps: &mut Vec<String>,
     tag_num: &mut usize,
     delete_folder: &str,
+    utf8_accept: bool,
     old_uid: i64,
     old_uid_validity: i64,
 ) -> bool {
@@ -10679,9 +11309,10 @@ async fn cleanup_previous_imap_draft_uid<R: AsyncBufReadExt + Unpin, W: AsyncWri
         .unwrap_or((false, false));
     let select_tag = format!("A{:03}", *tag_num);
     *tag_num += 1;
+    let wire_folder = encode_imap_wire_mailbox(delete_folder, utf8_accept);
     let select_cmd = format!(
         "{select_tag} SELECT \"{}\"\r\n",
-        escape_imap_quoted(delete_folder)
+        escape_imap_quoted(&wire_folder)
     );
     if wr.write_all(select_cmd.as_bytes()).await.is_err() || wr.flush().await.is_err() {
         return false;
@@ -11093,7 +11724,6 @@ pub fn sync_saved_draft_remote(
             Other(String),
         }
         let raw_bytes = raw_rfc5322.as_bytes();
-        let escaped_folder = escape_imap_quoted(target_folder);
         let delete_folder = if row.folder_path.trim().is_empty() {
             target_folder
         } else {
@@ -11112,11 +11742,24 @@ pub fn sync_saved_draft_remote(
             let (auth_ok_line, auth_lines) =
                 authenticate_imap_session_with_caps(&mut reader, &mut wr, &auth_cmd)
                     .await
-                    .map_err(|(_, m)| AppendErr::Auth(m))?;
+                    .map_err(|(kind, m)| {
+                        if kind == "auth" {
+                            AppendErr::Auth(m)
+                        } else {
+                            AppendErr::Other(m)
+                        }
+                    })?;
             caps.extend(extract_imap_capabilities(&[auth_ok_line]));
             caps.extend(extract_imap_capabilities(&auth_lines));
+            let mut tag_num = 2usize;
+            let utf8_accept =
+                maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut tag_num).await;
+            let escaped_folder =
+                escape_imap_quoted(&encode_imap_wire_mailbox(target_folder, utf8_accept));
+            let append_tag = format!("A{tag_num:03}");
+            tag_num += 1;
             let header = format!(
-                "A002 APPEND \"{}\" (\\Draft \\Seen) {{{}}}\r\n",
+                "{append_tag} APPEND \"{}\" (\\Draft \\Seen) {{{}}}\r\n",
                 escaped_folder,
                 raw_bytes.len()
             );
@@ -11139,7 +11782,10 @@ pub fn sync_saved_draft_remote(
             .await
             .map_err(AppendErr::Other)?;
             if !got || !cont_buf.starts_with(b"+") {
-                let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
+                let logout_tag = format!("A{tag_num:03}");
+                let _ = wr
+                    .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                    .await;
                 let _ = wr.flush().await;
                 return Err(AppendErr::Other(
                     "IMAP server rejected APPEND continuation".into(),
@@ -11154,16 +11800,18 @@ pub fn sync_saved_draft_remote(
             wr.flush()
                 .await
                 .map_err(|_| AppendErr::Other("IMAP APPEND body flush failed".into()))?;
-            let (ok, tagged, lines) = read_imap_tagged_bounded(&mut reader, "A002")
+            let (ok, tagged, lines) = read_imap_tagged_bounded(&mut reader, &append_tag)
                 .await
                 .map_err(AppendErr::Other)?;
             if !ok {
-                let _ = wr.write_all(b"A003 LOGOUT\r\n").await;
+                let logout_tag = format!("A{tag_num:03}");
+                let _ = wr
+                    .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                    .await;
                 let _ = wr.flush().await;
                 return Err(AppendErr::Other(format!("IMAP APPEND failed: {tagged}")));
             }
             let append_uid = parse_draft_appenduid(&tagged, &lines);
-            let mut tag_num = 3usize;
             let mut deleted_old = false;
             if row.uid > 0 && append_uid.is_none_or(|(_, new_uid)| new_uid != row.uid) {
                 deleted_old = cleanup_previous_imap_draft_uid(
@@ -11172,6 +11820,7 @@ pub fn sync_saved_draft_remote(
                     &mut caps,
                     &mut tag_num,
                     delete_folder,
+                    utf8_accept,
                     row.uid,
                     row.uid_validity,
                 )
@@ -11372,7 +12021,7 @@ fn imap_create_and_verify(
         let can_renew = used_oauth_token.is_some();
         let rt = tokio_rt().map_err(|_| "Runtime error.".to_owned())?;
         let res = rt.block_on(async {
-            let (mut reader, mut wr, _caps) = connect_imap_stream(
+            let (mut reader, mut wr, mut caps) = connect_imap_stream(
                 &account.imap_host,
                 port,
                 account.imap_port,
@@ -11381,34 +12030,48 @@ fn imap_create_and_verify(
             )
             .await
             .map_err(|e| ("connect", e))?;
-            authenticate_imap_session(&mut reader, &mut wr, &auth_cmd).await?;
+            let (auth_ok_line, auth_lines) =
+                authenticate_imap_session_with_caps(&mut reader, &mut wr, &auth_cmd).await?;
+            caps.extend(extract_imap_capabilities(&[auth_ok_line]));
+            caps.extend(extract_imap_capabilities(&auth_lines));
 
-            let escaped_target = escape_imap_quoted(target_path);
-            let create_cmd = format!("A002 CREATE \"{escaped_target}\"\r\n");
+            let mut tag_num = 2usize;
+            let utf8_accept =
+                maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut tag_num).await;
+            let escaped_target =
+                escape_imap_quoted(&encode_imap_wire_mailbox(target_path, utf8_accept));
+            let create_tag = format!("A{tag_num:03}");
+            tag_num += 1;
+            let create_cmd = format!("{create_tag} CREATE \"{escaped_target}\"\r\n");
             wr.write_all(create_cmd.as_bytes())
                 .await
                 .map_err(|_| ("create", "IMAP CREATE failed.".to_owned()))?;
             wr.flush()
                 .await
                 .map_err(|_| ("create", "IMAP CREATE failed.".to_owned()))?;
-            let (create_ok, _, _) = read_imap_tagged_bounded(&mut reader, "A002")
+            let (create_ok, _, _) = read_imap_tagged_bounded(&mut reader, &create_tag)
                 .await
                 .map_err(|e| ("create", e))?;
             if !create_ok {
                 return Err(("create", "Mail server rejected folder creation.".to_owned()));
             }
 
-            let list_cmd = format!("A003 LIST \"\" \"{escaped_target}\"\r\n");
+            let list_tag = format!("A{tag_num:03}");
+            tag_num += 1;
+            let list_cmd = format!("{list_tag} LIST \"\" \"{escaped_target}\"\r\n");
             wr.write_all(list_cmd.as_bytes())
                 .await
                 .map_err(|_| ("list", "IMAP LIST failed.".to_owned()))?;
             wr.flush()
                 .await
                 .map_err(|_| ("list", "IMAP LIST failed.".to_owned()))?;
-            let (list_ok, _, list_lines) = read_imap_tagged_bounded(&mut reader, "A003")
+            let (list_ok, _, list_lines) = read_imap_tagged_bounded(&mut reader, &list_tag)
                 .await
                 .map_err(|e| ("list", e))?;
-            let _ = wr.write_all(b"A004 LOGOUT\r\n").await;
+            let logout_tag = format!("A{tag_num:03}");
+            let _ = wr
+                .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+                .await;
             let _ = wr.flush().await;
             if !list_ok {
                 return Err((
@@ -11418,7 +12081,7 @@ fn imap_create_and_verify(
             }
             let confirmed = list_lines
                 .iter()
-                .filter_map(|line| parse_imap_list_line(line))
+                .filter_map(|line| parse_imap_list_line_with_utf8(line, utf8_accept))
                 .any(|(path, _, _)| path == target_path);
             if !confirmed {
                 return Err((
@@ -11461,7 +12124,7 @@ fn imap_rename_and_verify(
         let can_renew = used_oauth_token.is_some();
         let rt = tokio_rt().map_err(|_| "Runtime error.".to_owned())?;
         let res = rt.block_on(async {
-            let (mut reader, mut wr, _caps) = connect_imap_stream(
+            let (mut reader, mut wr, mut caps) = connect_imap_stream(
                 &account.imap_host,
                 port,
                 account.imap_port,
@@ -11470,13 +12133,18 @@ fn imap_rename_and_verify(
             )
             .await
             .map_err(|e| ("connect", e))?;
-            authenticate_imap_session(&mut reader, &mut wr, &auth_cmd).await?;
+            let (auth_ok_line, auth_lines) =
+                authenticate_imap_session_with_caps(&mut reader, &mut wr, &auth_cmd).await?;
+            caps.extend(extract_imap_capabilities(&[auth_ok_line]));
+            caps.extend(extract_imap_capabilities(&auth_lines));
 
             let mut tag_num = 2usize;
+            let utf8_accept =
+                maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut tag_num).await;
             let rename_cmd = format!(
                 "A{tag_num:03} RENAME \"{}\" \"{}\"\r\n",
-                escape_imap_quoted(&plan.source),
-                escape_imap_quoted(&plan.next)
+                escape_imap_quoted(&encode_imap_wire_mailbox(&plan.source, utf8_accept)),
+                escape_imap_quoted(&encode_imap_wire_mailbox(&plan.next, utf8_accept))
             );
             let rename_tag = format!("A{tag_num:03}");
             tag_num += 1;
@@ -11517,7 +12185,9 @@ fn imap_rename_and_verify(
             }
             let mut server_paths: HashSet<String> = list_lines
                 .iter()
-                .filter_map(|line| parse_imap_list_line(line).map(|(p, _, _)| p))
+                .filter_map(|line| {
+                    parse_imap_list_line_with_utf8(line, utf8_accept).map(|(p, _, _)| p)
+                })
                 .collect();
 
             // Some IMAP servers do not auto-rename inferior folders; rename remaining ones explicitly.
@@ -11528,8 +12198,8 @@ fn imap_rename_and_verify(
                     tag_num += 1;
                     let ccmd = format!(
                         "{ctag} RENAME \"{}\" \"{}\"\r\n",
-                        escape_imap_quoted(&step.from),
-                        escape_imap_quoted(&step.to)
+                        escape_imap_quoted(&encode_imap_wire_mailbox(&step.from, utf8_accept)),
+                        escape_imap_quoted(&encode_imap_wire_mailbox(&step.to, utf8_accept))
                     );
                     wr.write_all(ccmd.as_bytes())
                         .await
@@ -11557,7 +12227,9 @@ fn imap_rename_and_verify(
                 if let Ok((true, _, lines2)) = read_imap_tagged_bounded(&mut reader, &ltag).await {
                     server_paths = lines2
                         .iter()
-                        .filter_map(|line| parse_imap_list_line(line).map(|(p, _, _)| p))
+                        .filter_map(|line| {
+                            parse_imap_list_line_with_utf8(line, utf8_accept).map(|(p, _, _)| p)
+                        })
                         .collect();
                 }
             }
@@ -12784,6 +13456,11 @@ fn send_via_smtp(
             message: "Add a recipient.".to_owned(),
         };
     }
+    if from_addr.chars().any(char::is_control) || validate_bare_email(from_addr).is_none() {
+        return SendOutcome::FailedPreSend {
+            message: "Invalid sender email address.".to_owned(),
+        };
+    }
 
     let is_loopback = overrides.smtp_port.is_some() || account.smtp_host == "127.0.0.1";
     let port = overrides.smtp_port.unwrap_or(account.smtp_port);
@@ -12833,25 +13510,50 @@ fn send_via_smtp(
                 });
             }
             if wr.write_all(auth_cmd.as_bytes()).await.is_err() || wr.flush().await.is_err() {
-                return SmtpAttempt::AuthRejected;
+                return SmtpAttempt::Done(SendOutcome::FailedPreSend {
+                    message: "SMTP connection closed during authentication.".to_owned(),
+                });
             }
             let mut continuations = 0usize;
-            let auth_ok = loop {
+            enum SmtpAuthStep {
+                Ok,
+                Rejected,
+                Transient(String),
+            }
+            let auth_step = loop {
                 match read_smtp_reply_async(&mut reader).await {
-                    Some((235, _)) => break true,
+                    Some((235, _)) => break SmtpAuthStep::Ok,
                     Some((334, _)) if continuations < 4 => {
                         continuations += 1;
                         if wr.write_all(b"\r\n").await.is_err() || wr.flush().await.is_err() {
-                            break false;
+                            break SmtpAuthStep::Transient(
+                                "SMTP connection closed during authentication.".to_owned(),
+                            );
                         }
                     }
-                    _ => break false,
+                    Some((535 | 534, _)) => break SmtpAuthStep::Rejected,
+                    Some((code, _)) => {
+                        break SmtpAuthStep::Transient(format!(
+                            "SMTP authentication temporarily unavailable (SMTP {code})."
+                        ));
+                    }
+                    None => {
+                        break SmtpAuthStep::Transient(
+                            "SMTP connection closed during authentication.".to_owned(),
+                        );
+                    }
                 }
             };
-            if !auth_ok {
-                let _ = wr.write_all(b"QUIT\r\n").await;
-                let _ = wr.flush().await;
-                return SmtpAttempt::AuthRejected;
+            match auth_step {
+                SmtpAuthStep::Ok => {}
+                SmtpAuthStep::Rejected => {
+                    let _ = wr.write_all(b"QUIT\r\n").await;
+                    let _ = wr.flush().await;
+                    return SmtpAttempt::AuthRejected;
+                }
+                SmtpAuthStep::Transient(message) => {
+                    return SmtpAttempt::Done(SendOutcome::FailedPreSend { message });
+                }
             }
             if wr
                 .write_all(format!("MAIL FROM:<{from_addr}>\r\n").as_bytes())
@@ -12963,6 +13665,7 @@ pub fn remove_account_cmd(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     }
     for suffix in [
         "",
+        ":imap",
         ":organize",
         ":calendar",
         ":rules",
@@ -13322,6 +14025,7 @@ async fn ensure_imap_move_or_uidplus_caps<R: AsyncBufReadExt + Unpin, W: AsyncWr
     Ok((has_cap(caps, "MOVE"), has_cap(caps, "UIDPLUS")))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn imap_uid_move_or_copy_expunge_async<
     R: AsyncBufReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
@@ -13331,6 +14035,7 @@ async fn imap_uid_move_or_copy_expunge_async<
     tag_num: &mut usize,
     uid: i64,
     dest_folder: &str,
+    utf8_accept: bool,
     has_move: bool,
     has_uidplus: bool,
 ) -> ImapMoveOutcome {
@@ -13340,7 +14045,7 @@ async fn imap_uid_move_or_copy_expunge_async<
             message: "Destination folder path contains unsupported control characters.".to_owned(),
         };
     }
-    let dest_escaped = escape_imap_quoted(dest_folder);
+    let dest_escaped = escape_imap_quoted(&encode_imap_wire_mailbox(dest_folder, utf8_accept));
     if has_move {
         let tag = format!("A{:03}", *tag_num);
         *tag_num += 1;
@@ -13560,6 +14265,8 @@ pub fn move_imap_message(
             caps.extend(extract_imap_capabilities(&auth_lines));
 
             let mut tag_num = 2usize;
+            let utf8_accept =
+                maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut tag_num).await;
             let (has_move, has_uidplus) =
                 match ensure_imap_move_or_uidplus_caps(&mut reader, &mut wr, &mut caps, &mut tag_num)
                     .await
@@ -13585,9 +14292,10 @@ pub fn move_imap_message(
 
             let select_tag = format!("A{tag_num:03}");
             tag_num += 1;
+            let wire_src = encode_imap_wire_mailbox(src_folder, utf8_accept);
             let select_cmd = format!(
                 "{select_tag} SELECT \"{}\"\r\n",
-                escape_imap_quoted(src_folder)
+                escape_imap_quoted(&wire_src)
             );
             if wr.write_all(select_cmd.as_bytes()).await.is_err() || wr.flush().await.is_err() {
                 return StepOutcome::Done(ImapMoveOutcome::NotMoved {
@@ -13635,6 +14343,7 @@ pub fn move_imap_message(
                 &mut tag_num,
                 uid,
                 dest_folder,
+                utf8_accept,
                 has_move,
                 has_uidplus,
             )
@@ -14315,8 +15024,8 @@ fn publish_imap_mail_actions(
                             .map(|a| {
                                 (
                                     a.action_id.clone(),
-                                    RemoteActionOutcome::Failed {
-                                        code: "auth",
+                                    RemoteActionOutcome::Deferred {
+                                        code: "provider_unavailable",
                                         message: msg.clone(),
                                     },
                                 )
@@ -14329,6 +15038,8 @@ fn publish_imap_mail_actions(
             caps.extend(extract_imap_capabilities(&auth_lines));
 
             let mut tag_num = 2usize;
+            let utf8_accept =
+                maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut tag_num).await;
             let (has_move, has_uidplus) = if needs_move_or_uidplus {
                 match ensure_imap_move_or_uidplus_caps(
                     &mut reader,
@@ -14382,9 +15093,10 @@ fn publish_imap_mail_actions(
                 if need_select {
                     let select_tag = format!("A{tag_num:03}");
                     tag_num += 1;
+                    let wire_src = encode_imap_wire_mailbox(&action.src_folder, utf8_accept);
                     let select_cmd = format!(
                         "{select_tag} SELECT \"{}\"\r\n",
-                        escape_imap_quoted(&action.src_folder)
+                        escape_imap_quoted(&wire_src)
                     );
                     if wr.write_all(select_cmd.as_bytes()).await.is_err()
                         || wr.flush().await.is_err()
@@ -14563,6 +15275,7 @@ fn publish_imap_mail_actions(
                             &mut tag_num,
                             action.uid,
                             &action.dest_folder,
+                            utf8_accept,
                             has_move,
                             has_uidplus,
                         )
@@ -15115,6 +15828,8 @@ fn execute_imap_on_sync_rules_with_prev_uv(
             caps.extend(extract_imap_capabilities(&auth_lines));
 
             let mut tag_num = 2usize;
+            let utf8_accept =
+                maybe_enable_imap_utf8(&mut reader, &mut wr, &caps, &mut tag_num).await;
             let (has_move, has_uidplus) = if needs_move {
                 match ensure_imap_move_or_uidplus_caps(
                     &mut reader,
@@ -15133,9 +15848,10 @@ fn execute_imap_on_sync_rules_with_prev_uv(
 
             let select_tag = format!("A{tag_num:03}");
             tag_num += 1;
+            let wire_folder = encode_imap_wire_mailbox(folder_id, utf8_accept);
             let select_cmd = format!(
                 "{select_tag} SELECT \"{}\"\r\n",
-                escape_imap_quoted(folder_id)
+                escape_imap_quoted(&wire_folder)
             );
             if wr.write_all(select_cmd.as_bytes()).await.is_err() || wr.flush().await.is_err() {
                 return BatchOutcome::Abort("IMAP SELECT failed.".to_owned());
@@ -15219,6 +15935,7 @@ fn execute_imap_on_sync_rules_with_prev_uv(
                         &mut tag_num,
                         step.uid,
                         dest,
+                        utf8_accept,
                         has_move,
                         has_uidplus,
                     )
@@ -15621,7 +16338,8 @@ async fn run_imap_inbox_idle_once_with_line_timeout(
     };
     let (auth_ok_line, auth_untagged) = match auth_res {
         Ok(parts) => parts,
-        Err((_, msg)) => return ImapIdleStopReason::AuthFailed(msg),
+        Err(("auth", msg)) => return ImapIdleStopReason::AuthFailed(msg),
+        Err((_, msg)) => return ImapIdleStopReason::TransientError(msg),
     };
     caps.extend(extract_imap_capabilities(&[auth_ok_line]));
     caps.extend(extract_imap_capabilities(&auth_untagged));
@@ -15714,6 +16432,7 @@ async fn run_imap_inbox_idle_once_with_line_timeout(
     }
 
     // Wait for `+ idling` continuation (or immediate tagged NO/BAD).
+    let mut got_continuation = false;
     for _ in 0..64 {
         if cancel.is_cancelled() {
             finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
@@ -15746,6 +16465,7 @@ async fn run_imap_inbox_idle_once_with_line_timeout(
         let line = String::from_utf8_lossy(&handshake_buf);
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed == "+" || trimmed.starts_with("+ ") {
+            got_continuation = true;
             break;
         }
         if trimmed.starts_with(&format!("{idle_tag} ")) {
@@ -15759,6 +16479,15 @@ async fn run_imap_inbox_idle_once_with_line_timeout(
             finish_imap_idle_session(&mut reader, &mut wr, &idle_tag, &logout_tag).await;
             return ImapIdleStopReason::MailArrived;
         }
+    }
+    if !got_continuation {
+        let _ = wr
+            .write_all(format!("{logout_tag} LOGOUT\r\n").as_bytes())
+            .await;
+        let _ = wr.flush().await;
+        return ImapIdleStopReason::TransientError(
+            "IMAP IDLE handshake exceeded untagged line limit.".to_owned(),
+        );
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(renew_ms.max(100));
@@ -25249,6 +25978,865 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         http_srv.join().unwrap();
         smtp_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_connect_imap_smtp_and_send_reject_crlf_nul_angle_email() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r7-smtp-email-inj-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = init_test_mail_db(&dir);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+             VALUES ('acct-inj','sender@example.test\r\nRCPT TO:<evil@attacker.test>','sender@example.test','custom','127.0.0.1',1,0,'127.0.0.1',1,0,'/',NULL,1000,'Evil',NULL,'password','imap',0)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([("acct-inj".to_owned(), "pw".to_owned())]),
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        for bad in [
+            "a@example.test\r\nRCPT TO:<evil@attacker.test>",
+            "a@example.test\0",
+            "<a@example.test>",
+            "User <a@example.test>",
+            "a@example.test>",
+            "bad-email",
+        ] {
+            let res = connect_imap_smtp(
+                &mut host,
+                &json!({
+                    "email": bad,
+                    "password": "pw",
+                    "profile": "custom",
+                    "custom": {
+                        "imap": { "host": "127.0.0.1", "port": 1, "tls": false },
+                        "smtp": { "host": "127.0.0.1", "port": 1, "tls": false }
+                    }
+                }),
+            );
+            assert_eq!(res["value"]["success"], false, "must reject {bad:?}");
+            assert_eq!(res["value"]["error"]["code"], "invalid", "must reject {bad:?}");
+        }
+
+        let send_res = send_mail(
+            &mut host,
+            &json!({
+                "requestId": "req-bad-acct-email",
+                "accountId": "acct-inj",
+                "to": ["dest@example.test"],
+                "subject": "Test",
+                "text": "Hello"
+            }),
+        );
+        assert_eq!(send_res["value"]["success"], false);
+        assert_eq!(send_res["value"]["error"]["code"], "invalid_from");
+
+        let db = open_mail_db(Some(&dir)).unwrap();
+        let acc = account_by_id(&db, "acct-inj").unwrap();
+        let overrides = TestLoopbackEndpoints::default();
+        let smtp_res = send_via_smtp(
+            &mut host,
+            &db,
+            &acc,
+            "sender@example.test\r\nRCPT TO:<evil@attacker.test>",
+            &["dest@example.test".to_owned()],
+            "From: a@example.test\r\nSubject: Hi\r\n\r\nBody",
+            &overrides,
+        );
+        assert!(matches!(smtp_res, SendOutcome::FailedPreSend { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_oauth_refresh_guards_missing_client_id_and_concurrent_reconnect_cas() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r7-oauth-toctou-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"cid-1.apps.googleusercontent.com","client_secret":"sec"}}"#,
+        )
+        .unwrap();
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+                 VALUES ('acct-r7-oa','r7oa@gmail.com','r7oa@gmail.com','gmail','imap.gmail.com',993,1,'smtp.gmail.com',465,1,'/',NULL,1000,'OA',NULL,'oauth2','gmail_api',7)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let secret_store = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let mutate_on_token = Arc::new(AtomicBool::new(false));
+        let mutate_flag = Arc::clone(&mutate_on_token);
+        let secrets_srv = Arc::clone(&secret_store);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let (head, _) = read_http_req_raw(&mut tcp);
+                if head.starts_with("POST /token") {
+                    if mutate_flag.load(Ordering::SeqCst) {
+                        secrets_srv.lock().unwrap().insert(
+                            "acct-r7-oa".to_owned(),
+                            serde_json::to_string(&StoredGrantBlob {
+                                provider: "google".to_owned(),
+                                purpose: "imap".to_owned(),
+                                refresh_token: "rt-reconnected".to_owned(),
+                                access_token: "at-reconnected".to_owned(),
+                                expires_at: 9_999_999,
+                                expires_at_ms: 9_999_999_000,
+                                granted_scopes: "openid email https://mail.google.com/".to_owned(),
+                                requested_scopes: "openid email https://mail.google.com/".to_owned(),
+                                google_client_id: Some("cid-1.apps.googleusercontent.com".to_owned()),
+                            })
+                            .unwrap(),
+                        );
+                    }
+                    write_http_json_raw(
+                        &mut tcp,
+                        200,
+                        r#"{"access_token":"at-stale-refresh","refresh_token":"rt-stale-refresh","expires_in":3600,"scope":"openid email https://mail.google.com/"}"#,
+                    );
+                } else {
+                    write_http_json_raw(&mut tcp, 200, "{}");
+                }
+            }
+        });
+
+        struct SharedHost {
+            dir: std::path::PathBuf,
+            secrets: Arc<Mutex<HashMap<String, String>>>,
+        }
+        impl morrow_ipc_dispatcher::spoke::SpokeHost for SharedHost {
+            fn profile_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _ch: &str, _payload: Value) {}
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                Ok(self.secrets.lock().unwrap().get(account).cloned())
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.secrets
+                    .lock()
+                    .unwrap()
+                    .insert(account.to_owned(), secret_json.to_owned());
+                Ok(())
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                Ok(self.secrets.lock().unwrap().remove(account).is_some())
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+            fn list_accounts(&self) -> Result<Value, String> {
+                Ok(Value::Array(Vec::new()))
+            }
+            fn open_external_url(&mut self, _url: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let overrides = TestLoopbackEndpoints {
+            token_port: Some(port),
+            now_ms: Some(1_000_000),
+            ..Default::default()
+        };
+        let stale_blob = StoredGrantBlob {
+            provider: "google".to_owned(),
+            purpose: "imap".to_owned(),
+            refresh_token: "rt-old".to_owned(),
+            access_token: "at-old".to_owned(),
+            expires_at: 1,
+            expires_at_ms: 1,
+            granted_scopes: "openid email".to_owned(),
+            requested_scopes: "openid email".to_owned(),
+            google_client_id: Some("cid-1.apps.googleusercontent.com".to_owned()),
+        };
+
+        let db = open_mail_db(Some(&dir)).unwrap();
+        let account = account_by_id(&db, "acct-r7-oa").unwrap();
+        let mut host = SharedHost {
+            dir: dir.clone(),
+            secrets: Arc::clone(&secret_store),
+        };
+
+        // 1. Deleted secret inside lock must NOT fall back to stale blob.clone() and resurrect it.
+        let missing_err = ensure_fresh_oauth_token_with_session(
+            &mut host,
+            &db,
+            &account,
+            "acct-r7-oa:bundle",
+            &stale_blob,
+            &overrides,
+            None,
+        )
+        .err()
+        .expect("missing secret must error");
+        assert_eq!(missing_err["value"]["error"]["code"], "needs_auth");
+        assert!(!secret_store.lock().unwrap().contains_key("acct-r7-oa:bundle"));
+
+        // 2. Changed google_client_id inside lock must fail closed even if caller passed old client_id.
+        let wrong_cid_blob = StoredGrantBlob {
+            google_client_id: Some("cid-other.apps.googleusercontent.com".to_owned()),
+            ..stale_blob.clone()
+        };
+        secret_store
+            .lock()
+            .unwrap()
+            .insert("acct-r7-oa".to_owned(), serde_json::to_string(&wrong_cid_blob).unwrap());
+        let cid_err = ensure_fresh_oauth_token_with_session(
+            &mut host,
+            &db,
+            &account,
+            "acct-r7-oa",
+            &stale_blob,
+            &overrides,
+            None,
+        )
+        .err()
+        .expect("mismatched google_client_id inside lock must fail");
+        assert_eq!(cid_err["value"]["error"]["code"], "google_client_changed");
+
+        // 3. Concurrent secret mutation during HTTP refresh must abort via CAS without overwriting newer reconnect secret.
+        secret_store
+            .lock()
+            .unwrap()
+            .insert("acct-r7-oa".to_owned(), serde_json::to_string(&stale_blob).unwrap());
+        mutate_on_token.store(true, Ordering::SeqCst);
+        let cas_err = ensure_fresh_oauth_token_with_session(
+            &mut host,
+            &db,
+            &account,
+            "acct-r7-oa",
+            &stale_blob,
+            &overrides,
+            None,
+        )
+        .err()
+        .expect("CAS must reject overwriting newer secret");
+        assert_eq!(cas_err["value"]["error"]["code"], "conflict");
+        let kept: StoredGrantBlob =
+            serde_json::from_str(secret_store.lock().unwrap().get("acct-r7-oa").unwrap()).unwrap();
+        assert_eq!(kept.access_token, "at-reconnected");
+        assert_eq!(kept.refresh_token, "rt-reconnected");
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_imap_and_smtp_transient_auth_eof_does_not_refresh_or_set_needs_auth() {
+        use std::io::{BufRead as _, Write as _};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r7-transient-auth-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let token_hits = Arc::new(AtomicU64::new(0));
+        let token_hits_srv = Arc::clone(&token_hits);
+        let token_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        token_listener.set_nonblocking(true).unwrap();
+
+        let imap_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        imap_listener.set_nonblocking(true).unwrap();
+
+        let smtp_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let smtp_port = smtp_listener.local_addr().unwrap().port();
+        smtp_listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_tok = Arc::clone(&stop);
+        let tok_srv = std::thread::spawn(move || {
+            while !stop_tok.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = token_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                token_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_req_raw(&mut tcp);
+                write_http_json_raw(
+                    &mut tcp,
+                    200,
+                    r#"{"access_token":"at-refreshed","expires_in":3600}"#,
+                );
+            }
+        });
+
+        let imap_eof_mode = Arc::new(AtomicBool::new(true));
+        let imap_eof_srv = Arc::clone(&imap_eof_mode);
+        let stop_imap = Arc::clone(&stop);
+        let imap_srv = std::thread::spawn(move || {
+            while !stop_imap.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK ready\r\n");
+                let _ = s.flush();
+                let mut line = String::new();
+                if rdr.read_line(&mut line).unwrap_or(0) > 0 {
+                    if imap_eof_srv.load(Ordering::SeqCst) {
+                        // Drop socket abruptly during AUTHENTICATE (EOF).
+                        drop(rdr);
+                        drop(s);
+                    } else {
+                        let _ = s.write_all(b"A001 NO [AUTHENTICATIONFAILED] invalid\r\n");
+                        let _ = s.flush();
+                    }
+                }
+            }
+        });
+
+        let stop_smtp = Arc::clone(&stop);
+        let smtp_srv = std::thread::spawn(move || {
+            while !stop_smtp.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = smtp_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"220 smtp.example ESMTP\r\n");
+                let _ = s.flush();
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.starts_with("EHLO") {
+                        let _ = s.write_all(b"250 AUTH XOAUTH2\r\n");
+                        let _ = s.flush();
+                    } else if line.starts_with("AUTH ") {
+                        // Transient EOF during SMTP AUTH.
+                        break;
+                    }
+                }
+            }
+        });
+
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+                 VALUES ('oa-tr','oa@contoso.test','oa@contoso.test','outlook','127.0.0.1',?1,0,'127.0.0.1',?2,0,'/',NULL,1000,'OA',NULL,'oauth2','imap',0)",
+                params![i64::from(imap_port), i64::from(smtp_port)],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO folders (account_id, path, name, well_known) VALUES ('oa-tr','INBOX','Inbox','inbox'),('oa-tr','Sent','Sent','sentitems')",
+                [],
+            )
+            .unwrap();
+            drop(db);
+        }
+
+        let now_ms_val = 1_765_500_000_000i64;
+        let future_exp = now_ms_val + 3_600_000;
+        let cfg = json!({
+            "tokenPort": token_port,
+            "imapPort": imap_port,
+            "smtpPort": smtp_port,
+            "nowMs": now_ms_val
+        })
+        .to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let blob = StoredGrantBlob {
+            provider: "microsoft".to_owned(),
+            purpose: "imap".to_owned(),
+            refresh_token: "rt-valid".to_owned(),
+            access_token: "at-valid".to_owned(),
+            expires_at: future_exp / 1000,
+            expires_at_ms: future_exp,
+            granted_scopes: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access".to_owned(),
+            requested_scopes: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access".to_owned(),
+            google_client_id: None,
+        };
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([("oa-tr".to_owned(), serde_json::to_string(&blob).unwrap())]),
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        let sync_eof = list_from_network(
+            &mut host,
+            &json!({ "accountId": "oa-tr", "folderId": "INBOX" }),
+        );
+        assert_eq!(sync_eof["value"]["success"], false, "{sync_eof}");
+        assert_eq!(sync_eof["value"]["error"]["code"], "sync", "{sync_eof}");
+
+        let smtp_eof = send_mail(
+            &mut host,
+            &json!({
+                "requestId": "req-smtp-eof",
+                "accountId": "oa-tr",
+                "to": ["rcpt@example.test"],
+                "subject": "EOF during auth",
+                "body": "<p>Hi</p>"
+            }),
+        );
+        assert_eq!(smtp_eof["value"]["success"], false);
+        assert_eq!(
+            token_hits.load(Ordering::SeqCst),
+            0,
+            "transient EOF during IMAP/SMTP auth must not trigger OAuth refresh"
+        );
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let ae: Option<String> = db
+                .query_row("SELECT auth_error FROM accounts WHERE id = 'oa-tr'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(ae, None, "transient auth EOF must not lock account in needs_auth");
+        }
+
+        // Now verify protocol rejection (A001 NO) DOES trigger OAuth refresh + auth_error.
+        imap_eof_mode.store(false, Ordering::SeqCst);
+        let _ = list_from_network(
+            &mut host,
+            &json!({ "accountId": "oa-tr", "folderId": "INBOX" }),
+        );
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let ae: Option<String> = db
+                .query_row("SELECT auth_error FROM accounts WHERE id = 'oa-tr'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(ae.is_some(), "tagged A001 NO rejection must set auth_error");
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        tok_srv.join().unwrap();
+        imap_srv.join().unwrap();
+        smtp_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_imap_mutf7_codec_and_wire_folder_commands() {
+        assert_eq!(encode_imap_mutf7("INBOX"), "INBOX");
+        assert_eq!(encode_imap_mutf7("R&D"), "R&-D");
+        assert_eq!(decode_imap_mutf7("R&-D"), "R&D");
+        assert_eq!(
+            encode_imap_mutf7("~peter/mail/台北/日本語"),
+            "~peter/mail/&U,BTFw-/&ZeVnLIqe-"
+        );
+        assert_eq!(
+            decode_imap_mutf7("~peter/mail/&U,BTFw-/&ZeVnLIqe-"),
+            "~peter/mail/台北/日本語"
+        );
+        let emoji = "📁 Work & 報告";
+        let wire_emoji = encode_imap_mutf7(emoji);
+        assert!(wire_emoji.is_ascii());
+        assert_eq!(decode_imap_mutf7(&wire_emoji), emoji);
+        assert_eq!(decode_imap_mutf7("R&D"), "R&D");
+
+        assert_eq!(
+            parse_imap_list_line("* LIST (\\HasNoChildren) \"/\" \"&U,BTFw-/R&-D\""),
+            Some(("台北/R&D".to_owned(), "/".to_owned(), None))
+        );
+        assert_eq!(
+            parse_imap_list_line_with_utf8("* LIST (\\HasNoChildren) \"/\" \"台北/R&D\"", true),
+            Some(("台北/R&D".to_owned(), "/".to_owned(), None))
+        );
+
+        use std::io::{BufRead as _, Write as _};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r7-mutf7-srv-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = init_test_mail_db(&dir);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+             VALUES ('im-m7','m7@example.test','m7@example.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1000,'M7',NULL,'password','imap',1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known) VALUES ('im-m7','INBOX','Inbox','inbox'),('im-m7','R&D','R&D',NULL)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let wire_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let wire_cmds_srv = Arc::clone(&wire_cmds);
+        let mailboxes = Arc::new(Mutex::new(vec!["INBOX".to_owned(), "R&-D".to_owned()]));
+        let mb_srv = Arc::clone(&mailboxes);
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK ready\r\n");
+                let _ = s.flush();
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    wire_cmds_srv.lock().unwrap().push(cmd.clone());
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    if cmd.starts_with("A001 LOGIN ") {
+                        let _ = s.write_all(b"A001 OK login ok\r\n");
+                    } else if let Some(rest) = cmd.strip_prefix(&format!("{tag} CREATE ")) {
+                        let name = rest.trim().trim_matches('"').to_owned();
+                        mb_srv.lock().unwrap().push(name);
+                        let _ = s.write_all(format!("{tag} OK CREATE\r\n").as_bytes());
+                    } else if let Some(rest) = cmd.strip_prefix(&format!("{tag} LIST \"\" ")) {
+                        let pat = rest.trim().trim_matches('"');
+                        for item in mb_srv.lock().unwrap().iter() {
+                            if pat == "*" || item == pat {
+                                let _ = s.write_all(
+                                    format!("* LIST (\\HasNoChildren) \"/\" \"{item}\"\r\n")
+                                        .as_bytes(),
+                                );
+                            }
+                        }
+                        let _ = s.write_all(format!("{tag} OK LIST\r\n").as_bytes());
+                    } else if cmd.contains(" SELECT ") {
+                        let _ = s.write_all(
+                            format!("* 0 EXISTS\r\n* OK [UIDVALIDITY 11]\r\n{tag} OK SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if cmd.ends_with(" LOGOUT") {
+                        let _ = s.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let cfg = json!({ "imapPort": port }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([("im-m7".to_owned(), "pw".to_owned())]),
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        let created = folder_management_imap(
+            &mut host,
+            &json!({
+                "action": "create",
+                "accountId": "im-m7",
+                "name": "台北",
+                "expectedEpoch": 1
+            }),
+        );
+        assert_eq!(created["value"]["success"], true, "{created}");
+        assert_eq!(created["value"]["data"]["path"], "台北");
+
+        let sync_rd = list_from_network(
+            &mut host,
+            &json!({ "accountId": "im-m7", "folderId": "R&D", "refreshFolders": true }),
+        );
+        assert_eq!(sync_rd["value"]["data"]["sync"]["state"], "done", "{sync_rd}");
+
+        let cmds = wire_cmds.lock().unwrap();
+        assert!(cmds.iter().any(|c| c.contains("CREATE \"&U,BTFw-\"")), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c.contains("SELECT \"R&-D\"")), "{cmds:?}");
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_parse_fetch_attrs_respects_boundaries_and_paren_depth() {
+        let tricky = "* 1 FETCH (FLAGS (\\Seen $UUID 999) X-UID 888 ENVELOPE (\"UID 777\" \"FLAGS (Fake)\") INTERNALDATE \"09-Dec-2026 08:00:00 +0000\" RFC822.SIZE 4096 BODY[HEADER.FIELDS (UID)] {10} UID 42)";
+        assert_eq!(parse_fetch_uid(tricky), Some(42));
+        assert_eq!(
+            parse_fetch_flags(tricky),
+            Some(vec!["\\Seen".to_owned(), "$UUID".to_owned(), "999".to_owned()])
+        );
+        assert_eq!(parse_fetch_rfc822_size(tricky), Some(4096));
+        assert!(parse_fetch_internaldate(tricky).is_some());
+
+        let cont = " FLAGS (\\Flagged $UUID 123) UID 55)";
+        assert_eq!(parse_fetch_uid(cont), Some(55));
+        assert_eq!(
+            parse_fetch_flags(cont),
+            Some(vec!["\\Flagged".to_owned(), "$UUID".to_owned(), "123".to_owned()])
+        );
+
+        assert_eq!(
+            parse_fetch_uid("* 1 FETCH (FLAGS ($UUID 999) X-UID 777)"),
+            None
+        );
+    }
+
+    #[test]
+    fn r7_sync_imap_folder_skips_uid_search_at_u32_max() {
+        use std::io::{BufRead as _, Write as _};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r7-u32max-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = init_test_mail_db(&dir);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+             VALUES ('im-max','max@example.test','max@example.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1000,'Max',NULL,'password','imap',0)",
+            [],
+        )
+        .unwrap();
+        ensure_folder_sync_columns(&db);
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, uid_validity, uid_cursor, synced_at, initial_sync_done)
+             VALUES ('im-max','INBOX','Inbox','inbox',10,?1,1000,1)",
+            [i64::from(u32::MAX)],
+        )
+        .unwrap();
+        drop(db);
+
+        let cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cmds_srv = Arc::clone(&cmds);
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK ready\r\n");
+                let _ = s.flush();
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    cmds_srv.lock().unwrap().push(cmd.clone());
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    if cmd.starts_with("A001 LOGIN ") {
+                        let _ = s.write_all(b"A001 OK login ok\r\n");
+                    } else if cmd.contains(" SELECT ") {
+                        let _ = s.write_all(
+                            format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 10]\r\n{tag} OK SELECT\r\n")
+                                .as_bytes(),
+                        );
+                    } else if cmd.contains(" UID SEARCH ") {
+                        let _ = s.write_all(format!("{tag} BAD invalid uid range\r\n").as_bytes());
+                    } else if cmd.ends_with(" LOGOUT") {
+                        let _ = s.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let cfg = json!({ "imapPort": port }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([("im-max".to_owned(), "pw".to_owned())]),
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        let res = list_from_network(&mut host, &json!({ "accountId": "im-max", "folderId": "INBOX" }));
+        assert_eq!(res["value"]["data"]["sync"]["state"], "done", "{res}");
+        let recorded = cmds.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|c| c.contains("UID SEARCH UID 4294967296")),
+            "must never emit 4294967296:* search: {recorded:?}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_imap_idle_64_untagged_without_plus_logs_out_and_returns_transient() {
+        use std::io::{BufRead as _, Write as _};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let saw_logout = Arc::new(AtomicBool::new(false));
+        let saw_logout_srv = Arc::clone(&saw_logout);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n");
+                let _ = s.flush();
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    if cmd.starts_with("A001 LOGIN ") {
+                        let _ = s.write_all(b"A001 OK login ok\r\n");
+                    } else if cmd.contains(" SELECT ") {
+                        let _ = s.write_all(
+                            format!("* 0 EXISTS\r\n{tag} OK [READ-WRITE] SELECT\r\n").as_bytes(),
+                        );
+                    } else if cmd.ends_with(" IDLE") {
+                        for _ in 0..64 {
+                            let _ = s.write_all(b"* OK still working\r\n");
+                        }
+                    } else if cmd.ends_with(" LOGOUT") {
+                        saw_logout_srv.store(true, Ordering::SeqCst);
+                        let _ = s.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let target = ImapIdleTarget {
+            account_id: "idle-r7".into(),
+            imap_host: "127.0.0.1".into(),
+            configured_port: 993,
+            effective_port: port,
+            imap_tls: false,
+            is_loopback: true,
+            is_oauth2: false,
+            used_oauth_token: None,
+            auth_cmd: "A001 LOGIN \"u\" \"p\"\r\n".into(),
+        };
+        let cancel = ImapIdleCancelHandle::default();
+        let rt = tokio_rt().unwrap();
+        let started = std::time::Instant::now();
+        let reason = rt.block_on(run_imap_inbox_idle_once_with_line_timeout(
+            &target,
+            10_000,
+            &cancel,
+            Duration::from_secs(2),
+        ));
+        assert!(
+            matches!(reason, ImapIdleStopReason::TransientError(_)),
+            "expected TransientError after 64 untagged lines without +, got {reason:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "must not fall through to 10s IDLE wait"
+        );
+        for _ in 0..50 {
+            if saw_logout.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_logout.load(Ordering::SeqCst), "must send LOGOUT on handshake overflow");
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn r7_remove_account_cmd_deletes_legacy_imap_secret() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r7-rm-imap-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = init_test_mail_db(&dir);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+             VALUES ('acct-rm','rm@example.test','rm@example.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1000,'RM',NULL,'password','imap',0)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([
+                ("acct-rm".to_owned(), "pw".to_owned()),
+                ("acct-rm:imap".to_owned(), "legacy-imap-secret".to_owned()),
+                ("acct-rm:bundle".to_owned(), "bundle-secret".to_owned()),
+                ("other:imap".to_owned(), "keep-me".to_owned()),
+            ]),
+            events: Vec::new(),
+        };
+
+        let res = remove_account_cmd(&mut host, &json!({ "accountId": "acct-rm" }));
+        assert_eq!(res["value"]["success"], true, "{res}");
+        assert!(!host.secrets.contains_key("acct-rm"));
+        assert!(!host.secrets.contains_key("acct-rm:imap"));
+        assert!(!host.secrets.contains_key("acct-rm:bundle"));
+        assert_eq!(host.secrets.get("other:imap").map(String::as_str), Some("keep-me"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
