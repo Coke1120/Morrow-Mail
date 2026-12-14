@@ -99,7 +99,6 @@
   }
 
   function unwrapSpreadsheetCell(trimmed) {
-    if (!trimmed.includes('""')) return trimmed;
     const match = /^"((?:[^"]|"")+)"$/.exec(trimmed);
     return match ? match[1].replace(/""/g, '"').trim() : trimmed;
   }

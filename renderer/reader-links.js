@@ -17,8 +17,10 @@
       const style = styleOf(node);
       return node.hidden || style.display === "none" || style.opacity === "0"
         || style.contentVisibility === "hidden"
-        || (clipped.test(style.overflowX) && node.clientWidth === 0)
-        || (clipped.test(style.overflowY) && node.clientHeight === 0);
+        || (style.display !== "" && style.display !== "inline" && (
+          (clipped.test(style.overflowX) && node.clientWidth === 0)
+          || (clipped.test(style.overflowY) && node.clientHeight === 0)
+        ));
     }
 
     function labelOf(node) {

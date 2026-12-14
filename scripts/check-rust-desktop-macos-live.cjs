@@ -60,6 +60,9 @@ CREATE TABLE messages (
   is_draft INTEGER, draft_pending INTEGER, rfc_message_id TEXT, in_reply_to TEXT
 );
 CREATE TABLE message_fts (term TEXT, message_id TEXT, field TEXT);
+CREATE TABLE zip_attachments (account_id TEXT, email_id TEXT, attachment_id TEXT, filename TEXT, data BLOB);
+INSERT INTO zip_attachments VALUES ('syn-live', 'msg-2', 'att-txt', 'notes.txt', CAST('hello notes' AS BLOB));
+INSERT INTO zip_attachments VALUES ('syn-live', 'msg-2', 'att-sh', 'script.sh', CAST('#!/bin/sh\necho hi' AS BLOB));
 INSERT INTO messages VALUES (
   'msg-1', 'syn-live', 'INBOX', 'Quarterly Invoice — 東京 🌱',
   'alice@example.invalid', 'alice@example.invalid', 'Alice',
@@ -72,7 +75,9 @@ INSERT INTO messages VALUES (
   'bob@example.invalid', 'bob@example.invalid', 'Bob',
   '2026-08-05T12:00:00Z', 'header', 1785931200000, 0, 1, 1, '',
   'thr-live', 'Archived body', 'Archived item body.', NULL,
-  '["someone-else@example.invalid"]', '[]', '[]', '[]', 0, 0, '<m2@example.invalid>', NULL
+  '["someone-else@example.invalid"]', '[]', '[]',
+  '[{"id":"att-txt","filename":"notes.txt","size":11,"contentType":"text/plain"},{"id":"att-sh","filename":"script.sh","size":17,"contentType":"text/x-shellscript"}]',
+  0, 0, '<m2@example.invalid>', NULL
 );
 INSERT INTO messages VALUES (
   'msg-3', 'syn-live', 'INBOX', 'Incomplete Message',
@@ -204,6 +209,38 @@ async function checkMacOsPreload() {
   const composeDoc = loadMacOsPreload("morrow://local/renderer/index.html?role=compose");
   assert.equal(composeDoc.window.close, undefined, "?role=compose must not install secondary window.close override");
   assert.equal(window.close, undefined, "Main window must not install secondary window.close override");
+
+  // Verify Uint8Array / ArrayBuffer / DataView -> chunked base64 serialization without mutating caller inputs
+  const sampleBytes = new Uint8Array([72, 101, 108, 108, 111]);
+  const samplePayload = { filename: "hello.txt", mimeType: "text/plain", fileBytes: sampleBytes };
+  await composeDoc.window.morrow.invoke("mail:uploadAttachment", samplePayload);
+  assert.ok(samplePayload.fileBytes instanceof Uint8Array, "macOS preload must not mutate caller Uint8Array");
+  assert.equal(composeDoc.calls.at(-1).payload.fileBytes, "SGVsbG8=");
+
+  const sliceSource = new Uint8Array([10, 20, 30, 40, 50]);
+  await composeDoc.window.morrow.invoke("mail:uploadAttachment", {
+    filename: "slice.bin", mimeType: "application/octet-stream", fileBytes: sliceSource.subarray(1, 4),
+  });
+  assert.equal(composeDoc.calls.at(-1).payload.fileBytes, "FB4o");
+
+  const ab = new Uint8Array([1, 2, 3, 4]).buffer;
+  await composeDoc.window.morrow.invoke("mail:uploadAttachment", {
+    filename: "ab.bin", mimeType: "application/octet-stream", fileBytes: ab,
+  });
+  assert.equal(composeDoc.calls.at(-1).payload.fileBytes, "AQIDBA==");
+
+  await composeDoc.window.morrow.invoke("mail:uploadAttachment", {
+    filename: "dv.bin", mimeType: "application/octet-stream", fileBytes: new DataView(ab, 1, 2),
+  });
+  assert.equal(composeDoc.calls.at(-1).payload.fileBytes, "AgM=");
+
+  const bigLen = 131077;
+  const bigBytes = new Uint8Array(bigLen);
+  for (let i = 0; i < bigLen; i += 1) bigBytes[i] = (i * 19 + 5) & 255;
+  await composeDoc.window.morrow.invoke("mail:uploadAttachment", {
+    filename: "big.bin", mimeType: "application/octet-stream", fileBytes: bigBytes,
+  });
+  assert.ok(Buffer.from(composeDoc.calls.at(-1).payload.fileBytes, "base64").equals(Buffer.from(bigBytes)));
 }
 
 async function main() {
@@ -673,6 +710,57 @@ db.close()`,
     );
   } finally {
     fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+
+  // Exercise standalone Compose window #compose-attach -> NSOpenPanel -> Uint8Array -> SQLite blobs (incl. 25 MiB).
+  const composeUploadProfile = fs.mkdtempSync(path.join(tempRoot, "morrow-dev-profile-attach-"));
+  try {
+    fs.writeFileSync(
+      path.join(composeUploadProfile, "settings.json"),
+      JSON.stringify({ theme: "light", accent: "#193C34", timeFormat: "24h" }),
+      "utf8",
+    );
+    const composeUploadDb = path.join(composeUploadProfile, "mail.sqlite");
+    seedSyntheticMailbox(composeUploadDb);
+    execFileSync(
+      "python3",
+      [
+        "-c",
+        "import sqlite3, sys\ndb = sqlite3.connect(sys.argv[1])\ndb.execute(\"UPDATE accounts SET label = 'Synthetic Compose Attach' WHERE id = 'syn-live'\")\ndb.commit()\ndb.close()",
+        composeUploadDb,
+      ],
+      { stdio: "inherit" },
+    );
+    run(binary, [root, "--live-profile", composeUploadProfile, "--smoke"]);
+    const readmeBytes = fs.readFileSync(path.join(root, "README.md"));
+    const readmeSha = createHash("sha256").update(readmeBytes).digest("hex");
+    const blobsJson = execFileSync(
+      "python3",
+      [
+        "-c",
+        "import hashlib, json, sqlite3, sys\ndb = sqlite3.connect(sys.argv[1])\nrows = [{'filename': r[0], 'mime': r[1], 'len': len(r[2]), 'sha256': hashlib.sha256(r[2]).hexdigest(), 'head': list(r[2][:2]), 'tail': list(r[2][-2:])} for r in db.execute('SELECT filename, mime, data FROM blobs ORDER BY rowid')]\ndb.close()\nprint(json.dumps(rows))",
+        composeUploadDb,
+      ],
+      { encoding: "utf8" },
+    );
+    const blobs = JSON.parse(blobsJson);
+    assert.equal(blobs.length, 3, `Expected 3 persisted blobs in composeUploadProfile, got ${blobsJson}`);
+    const readmeBlob = blobs.find(b => b.filename === "README.md");
+    assert.ok(readmeBlob && readmeBlob.len === readmeBytes.length && readmeBlob.sha256 === readmeSha,
+      `README.md persisted blob mismatch: ${JSON.stringify(readmeBlob)}`);
+    const chunkedBlob = blobs.find(b => b.filename === "chunked-compose.bin");
+    assert.ok(chunkedBlob && chunkedBlob.len === 131077,
+      `chunked-compose.bin persisted blob mismatch: ${JSON.stringify(chunkedBlob)}`);
+    const exact25Blob = blobs.find(b => b.filename === "exact-25mib.bin");
+    assert.ok(
+      exact25Blob
+        && exact25Blob.len === 25 * 1024 * 1024
+        && exact25Blob.head[0] === 0xde && exact25Blob.head[1] === 0xad
+        && exact25Blob.tail[0] === 0xbe && exact25Blob.tail[1] === 0xef,
+      `exact-25mib.bin persisted blob mismatch: ${JSON.stringify(exact25Blob)}`,
+    );
+  } finally {
+    fs.rmSync(composeUploadProfile, { recursive: true, force: true });
   }
 
   await verifyIsolatedMacosAppSwapAndRollback(tempRoot);

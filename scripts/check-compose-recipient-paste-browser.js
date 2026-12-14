@@ -173,6 +173,14 @@ async function run() {
     assert.equal(await page.locator("#compose-to-chips .recipient-chip").count(), 4);
     assert.equal(await composeStatus.innerText(), "Already in To.");
 
+    // Tier 2 spreadsheet-quoted multi-recipient cell without doubled inner quotes unwraps cleanly
+    await pasteInto("#compose-to-entry", '"sheet1@example.com, sheet2@example.com"');
+    assert.equal(await dialog.isVisible(), false);
+    assert.equal(await page.locator("#compose-to-chips .recipient-chip").count(), 6);
+    await page.locator("#compose-to-chips .recipient-chip").nth(5).locator(".recipient-chip-remove").click();
+    await page.locator("#compose-to-chips .recipient-chip").nth(4).locator(".recipient-chip-remove").click();
+    assert.equal(await page.locator("#compose-to-chips .recipient-chip").count(), 4);
+
     // Tier 3: Invalid row opens preview modal pre-targeted to To; Cancel & Escape restore focus to #compose-to-entry
     await pasteInto("#compose-to-entry", 'existing@example.com\nnot-a-valid-email\n"Doe, Jane" <jane@example.com>');
     await dialog.waitFor({ state: "visible" });

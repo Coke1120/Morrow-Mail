@@ -48,32 +48,94 @@ fn is_cjk_char(ch: char) -> bool {
     )
 }
 
+fn fold_text(text: &str) -> String {
+    let normalized: String = text.nfkc().collect();
+    CaseMapper::new()
+        .lowercase_to_string(&normalized, &langid!("und"))
+        .nfd()
+        .filter(|&ch| !unicode_normalization::char::is_combining_mark(ch))
+        .collect()
+}
+
+fn word_runs(folded: &str) -> impl Iterator<Item = &str> {
+    let categories = maps::general_category();
+    const WORD: GeneralCategoryGroup =
+        GeneralCategoryGroup::Letter.union(GeneralCategoryGroup::Number);
+    folded
+        .split(move |ch| !WORD.contains(categories.get(ch)))
+        .filter(|term| !term.is_empty())
+}
+
+fn clip_utf16(s: &str, max_units: usize) -> &str {
+    let mut units = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = units + ch.len_utf16();
+        if next > max_units {
+            return &s[..idx];
+        }
+        units = next;
+    }
+    s
+}
+
+fn is_cjk_suffix_start(prev: char, ch: char) -> bool {
+    is_cjk_char(ch) || is_cjk_char(prev) || prev.is_numeric() != ch.is_numeric()
+}
+
 /// Terms to insert into `message_fts` when indexing live mail, preserving all
-/// primary `index_terms` tokens and adding CJK suffix tokens (within `INDEX_CAP`)
-/// so non-prefix CJK substrings match `term >= q AND term < prefix_upper(q)`.
+/// primary `index_terms` tokens (splitting overlong CJK runs into bounded chunks)
+/// and adding CJK / mixed-token suffix tokens within `INDEX_CAP` and `TERM_LENGTH`.
 pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
-    let primary = inspect(text, INDEX_CAP).tokens;
-    let mut tokens = Vec::with_capacity(primary.len());
-    let mut seen = HashSet::with_capacity(primary.len());
-    for tok in &primary {
-        if seen.insert(tok.clone()) {
-            tokens.push(tok.clone());
+    let folded = fold_text(text);
+    let mut tokens = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut cjk_words: Vec<&str> = Vec::new();
+
+    for word in word_runs(&folded) {
+        if tokens.len() >= INDEX_CAP {
+            break;
+        }
+        let has_cjk = word.chars().any(is_cjk_char);
+        if word.encode_utf16().count() <= TERM_LENGTH {
+            if seen.insert(word) {
+                tokens.push(word.to_owned());
+                if has_cjk {
+                    cjk_words.push(word);
+                }
+            }
+        } else if has_cjk {
+            let mut rest = word;
+            while !rest.is_empty() && tokens.len() < INDEX_CAP {
+                let chunk = clip_utf16(rest, TERM_LENGTH);
+                if chunk.is_empty() {
+                    break;
+                }
+                if seen.insert(chunk) {
+                    tokens.push(chunk.to_owned());
+                }
+                rest = &rest[chunk.len()..];
+            }
+            cjk_words.push(word);
         }
     }
+
     if tokens.len() >= INDEX_CAP {
         return tokens;
     }
-    'outer: for tok in &primary {
-        if !tok.chars().any(is_cjk_char) {
+
+    'outer: for word in cjk_words {
+        let mut iter = word.char_indices();
+        let Some((_, mut prev)) = iter.next() else {
             continue;
-        }
-        for (byte_idx, ch) in tok.char_indices().skip(1) {
-            if !is_cjk_char(ch) {
+        };
+        for (byte_idx, ch) in iter {
+            let is_start = is_cjk_suffix_start(prev, ch);
+            prev = ch;
+            if !is_start {
                 continue;
             }
-            let suffix = &tok[byte_idx..];
-            if !seen.contains(suffix) {
-                seen.insert(suffix.to_owned());
+            let suffix = clip_utf16(&word[byte_idx..], TERM_LENGTH);
+            if !suffix.is_empty() && seen.insert(suffix) {
                 tokens.push(suffix.to_owned());
                 if tokens.len() >= INDEX_CAP {
                     break 'outer;
@@ -85,21 +147,10 @@ pub fn index_terms_with_cjk_substrings(text: &str) -> Vec<String> {
 }
 
 fn inspect(text: &str, cap: usize) -> InspectedTerms {
-    let categories = maps::general_category();
-    const WORD: GeneralCategoryGroup =
-        GeneralCategoryGroup::Letter.union(GeneralCategoryGroup::Number);
-    let normalized: String = text.nfkc().collect();
-    let folded: String = CaseMapper::new()
-        .lowercase_to_string(&normalized, &langid!("und"))
-        .nfd()
-        .filter(|&ch| !unicode_normalization::char::is_combining_mark(ch))
-        .collect();
+    let folded = fold_text(text);
     let mut inspected = InspectedTerms::default();
     let mut seen = HashSet::new();
-    for term in folded
-        .split(|ch| !WORD.contains(categories.get(ch)))
-        .filter(|term| !term.is_empty())
-    {
+    for term in word_runs(&folded) {
         if term.encode_utf16().count() > TERM_LENGTH {
             inspected.overlong += 1;
         } else if seen.insert(term) {
@@ -436,5 +487,24 @@ mod tests {
             .join(" ");
         let capped = index_terms_with_cjk_substrings(&huge_cjk);
         assert!(capped.len() <= INDEX_CAP);
+    }
+
+    #[test]
+    fn cjk_substrings_split_overlong_runs_and_keep_mixed_alnum_starts() {
+        let overlong_cjk = format!("{}季度報告", "甲".repeat(79));
+        let overlong_tokens = index_terms_with_cjk_substrings(&overlong_cjk);
+        assert!(!overlong_tokens.is_empty());
+        assert!(overlong_tokens.iter().any(|t| t == "季度報告"));
+        assert!(overlong_tokens
+            .iter()
+            .all(|t| t.encode_utf16().count() <= TERM_LENGTH));
+        assert!(index_terms_with_cjk_substrings(&"x".repeat(81)).is_empty());
+
+        let mixed = index_terms_with_cjk_substrings("第2季度報告 2026年Q1財報 longenglish中文");
+        assert!(mixed.iter().any(|t| t == "第2季度報告"));
+        assert!(mixed.iter().any(|t| t == "2季度報告"));
+        assert!(mixed.iter().any(|t| t == "q1財報"));
+        assert!(mixed.iter().any(|t| t == "1財報"));
+        assert!(!mixed.iter().any(|t| t == "ongenglish中文"));
     }
 }

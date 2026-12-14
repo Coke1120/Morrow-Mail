@@ -103,9 +103,10 @@ const root=path.join(__dirname,'..'),output=process.env.MORROW_UI_OUTPUT||path.j
   assert.equal(await page.locator('#reader').isVisible(),false);
   const dateStarChips = await verifyDateStarChips(page);
   const compactHeader = await verifyCompactShellHeader(page, initialize);
+  const fetchDropdownAndMotion = await verifyFetchDropdownAndMotion(page, initialize);
   await page.evaluate(()=>showFeatures());assert.match(await page.locator('#features-catalog').textContent(),/Drag headers to reorder columns independently of sorting/);
   assert.match(await page.locator('#features-catalog').textContent(),/View, beside Search mail in the message list toolbar/);
-  assert.deepEqual(errors,[]);console.log(JSON.stringify({result:'passed',url,title:await page.title(),checks:'drag, sort, reload persistence, keyboard/dialog/reset, aligned cells, aggregate flags and live counts, shared mailbox chips, whole All Mail card top corners with negative control, right/bottom/window layouts, splitter keyboard and pointer, selection/search/scroll retention, double-click and keyboard popout, narrow/mobile/light/dark/reduced-motion, rendered Features, status flags, visibility menu/restart, Sync stacking with negative control, hidden-column keyboard order, visible notification popout, compact shell header & alignment, axe',outerCorners,columns,dateStarChips,compactHeader,output}));
+  assert.deepEqual(errors,[]);console.log(JSON.stringify({result:'passed',url,title:await page.title(),checks:'drag, sort, reload persistence, keyboard/dialog/reset, aligned cells, aggregate flags and live counts, shared mailbox chips, whole All Mail card top corners with negative control, right/bottom/window layouts, splitter keyboard and pointer, selection/search/scroll retention, double-click and keyboard popout, narrow/mobile/light/dark/reduced-motion, rendered Features, status flags, visibility menu/restart, Sync stacking with negative control, hidden-column keyboard order, visible notification popout, compact shell header & alignment, fetch dropdown vs view button stacking & mutual exclusion, button/fetching/reduced-motion animation, axe',outerCorners,columns,dateStarChips,compactHeader,fetchDropdownAndMotion,output}));
  }finally{await browser.close();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
 
@@ -597,4 +598,346 @@ async function verifyCompactShellHeader(page, initialize) {
  }, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa'] } })).violations.map(v => ({ id: v.id, nodes: v.nodes.map(n => n.target) })));
  assert.deepEqual(violations, []);
  return { aligned: true, singleRowWidths: [520, 360], narrowChecked: [760, 390], axeViolations: 0 };
+}
+
+async function verifyFetchDropdownAndMotion(page, initialize) {
+ await page.reload();
+ await initialize();
+ await page.evaluate(async () => {
+  await saveMailView({ layout: 'right', listHeight: 320 });
+  state.prefs.chips = true;
+  state.outbox = false;
+  state.accounts[0].folders.primary.forEach(folder => { folder.chip = true; });
+  state.accounts[0].folders.primary.push(
+    { id: 'Sent', name: 'Sent', wellKnownName: 'sentitems', chip: true },
+    { id: 'Drafts', name: 'Drafts', wellKnownName: 'drafts', chip: true }
+  );
+  window.morrowCompactMail?.mountInbox();
+  renderAccounts();
+  renderList();
+  paintSyncControl();
+  paintBodySyncStatus();
+  document.documentElement.style.setProperty('--folders', '220px');
+  document.documentElement.style.setProperty('--list', '360px');
+ });
+
+ const checkedCases = [];
+ for (const [width, height, theme] of [[1440, 960, 'light'], [1440, 960, 'dark'], [390, 844, 'light']]) {
+  await page.setViewportSize({ width, height });
+  await page.evaluate(t => applyShellTheme(document.documentElement, t, '#193C34'), theme);
+  await page.mouse.move(10, 10);
+  await page.locator('#refresh').hover();
+  await page.waitForTimeout(220);
+  const probe = await page.evaluate(() => {
+   const card = document.getElementById('messages').getBoundingClientRect();
+   const tip = document.querySelector('.body-sync-scroll').getBoundingClientRect();
+   const viewBtn = document.getElementById('mail-view-open').getBoundingClientRect();
+   const viewCenterHit = document.elementFromPoint(viewBtn.left + viewBtn.width / 2, viewBtn.top + viewBtn.height / 2);
+   const tipTopHit = document.elementFromPoint(tip.left + 12, tip.top + 12);
+   return {
+    tipWidth: tip.width,
+    opacity: getComputedStyle(document.querySelector('.body-sync-scroll')).opacity,
+    insideCard: tip.left >= card.left - 1 && tip.right <= card.right + 1,
+    viewOverlap: Math.min(tip.bottom, viewBtn.bottom) > Math.max(tip.top, viewBtn.top) && Math.min(tip.right, viewBtn.right) > Math.max(tip.left, viewBtn.left),
+    viewCenterHitBodySync: !!viewCenterHit?.closest('#body-sync'),
+    tipTopHitBodySync: !!tipTopHit?.closest('#body-sync'),
+   };
+  });
+  assert.equal(probe.opacity, '1', JSON.stringify({ width, theme, probe }));
+  assert.equal(probe.insideCard, true, JSON.stringify({ width, theme, probe }));
+  assert.equal(probe.tipTopHitBodySync, true, JSON.stringify({ width, theme, probe }));
+  if (probe.viewOverlap) assert.equal(probe.viewCenterHitBodySync, true, JSON.stringify({ width, theme, probe }));
+  checkedCases.push({ width, theme, ...probe });
+ }
+
+ // Mutual exclusion: opening #mail-view-menu closes #body-sync, and hovering #refresh closes #mail-view-menu.
+ await page.setViewportSize({ width: 1440, height: 960 });
+ await page.mouse.move(10, 10);
+ await page.locator('#mail-view-open').click();
+ await page.waitForTimeout(220);
+ assert.equal(await page.evaluate(() => document.getElementById('mail-view-menu').hidden), false);
+ assert.equal(await page.evaluate(() => document.getElementById('body-sync').getBoundingClientRect().width), 1);
+ await page.locator('#refresh').hover();
+ await page.waitForTimeout(220);
+ assert.equal(await page.evaluate(() => document.getElementById('mail-view-menu').hidden), true);
+ assert.ok(await page.evaluate(() => document.getElementById('body-sync').getBoundingClientRect().width > 100));
+ await page.mouse.move(10, 10);
+
+ // Keyboard Escape on #refresh while hovered+focused collapses #body-sync, and alignment modifiers override high-specificity defaults.
+ await page.locator('#refresh').focus();
+ await page.locator('#refresh').hover();
+ await page.waitForTimeout(220);
+ assert.ok(await page.evaluate(() => document.getElementById('body-sync').getBoundingClientRect().width > 100));
+ const alignCheck = await page.evaluate(() => {
+  const panel = document.getElementById('body-sync');
+  const scroll = document.getElementById('body-sync-scroll');
+  panel.classList.add('body-sync--align-left');
+  const leftStyle = getComputedStyle(panel);
+  const leftPos = leftStyle.left;
+  const rightPos = leftStyle.right;
+  const leftOrigin = getComputedStyle(scroll).transformOrigin;
+  panel.classList.remove('body-sync--align-left');
+  panel.classList.add('body-sync--align-right');
+  const rightStyle = getComputedStyle(panel);
+  const rightLeft = rightStyle.left;
+  const rightRight = rightStyle.right;
+  const rightOrigin = getComputedStyle(scroll).transformOrigin;
+  panel.classList.remove('body-sync--align-right');
+  return { leftPos, rightPos, leftOrigin, rightLeft, rightRight, rightOrigin };
+ });
+ assert.equal(alignCheck.leftPos, '0px', JSON.stringify(alignCheck));
+ assert.equal(alignCheck.leftOrigin, '0px 0px', JSON.stringify(alignCheck));
+ assert.equal(alignCheck.rightRight, '0px', JSON.stringify(alignCheck));
+ assert.notEqual(alignCheck.rightOrigin, '0px 0px', JSON.stringify(alignCheck));
+ await page.keyboard.press('Escape');
+ await page.waitForTimeout(60);
+ assert.equal(await page.evaluate(() => document.getElementById('sync-control').classList.contains('is-body-sync-suppressed')), true);
+ assert.equal(await page.evaluate(() => document.getElementById('body-sync').getBoundingClientRect().width), 1);
+ await page.mouse.move(10, 10);
+
+ // Motion & animation verification: click pulse, fetching spin/shimmer, and reduced-motion off switch.
+ await page.emulateMedia({ reducedMotion: 'no-preference' });
+ await page.evaluate(() => {
+  const btn = document.getElementById('mail-view-open');
+  window.__btnMotion = {
+   transition: getComputedStyle(btn).transitionDuration,
+  };
+  beginSync({ phase: 'fetching', accountId: 'a', folderId: 'INBOX' });
+  paintSyncControl();
+ });
+ const syncingStyle = await page.evaluate(() => {
+  const btn = document.getElementById('refresh');
+  const svg = btn.querySelector('svg');
+  return {
+   hasClass: btn.classList.contains('is-syncing'),
+   ariaBusy: btn.getAttribute('aria-busy'),
+   svgAnimation: getComputedStyle(svg).animationName,
+   afterAnimation: getComputedStyle(btn, '::after').animationName,
+   opacity: Number(getComputedStyle(btn).opacity),
+  };
+ });
+ assert.equal(syncingStyle.hasClass, true);
+ assert.equal(syncingStyle.ariaBusy, 'true');
+ assert.equal(syncingStyle.svgAnimation, 'sync-spin');
+ assert.equal(syncingStyle.afterAnimation, 'morrow-busy-shimmer');
+ assert.ok(syncingStyle.opacity >= 0.9, JSON.stringify(syncingStyle));
+
+ // Keyboard activation pulse on a visible toolbar button.
+ await page.locator('#compact-filters-open').focus();
+ await page.keyboard.press('Enter');
+ await page.waitForFunction(() => document.getElementById('compact-filters-open').classList.contains('is-btn-activated'));
+ const pulsed = true;
+ await page.keyboard.press('Escape');
+
+ // Motion JS marker suppresses CSS keyframe replay (morrow-dropdown-in / morrow-popover-up / morrow-btn-tap / morrow-menu-tap) over 350ms.
+ assert.equal(await page.evaluate(() => document.documentElement.dataset.motionJs), '1');
+ await page.evaluate(() => {
+  window.__motionReplayStarts = [];
+  window.__onMotionReplay = (event) => {
+   window.__motionReplayStarts.push({ name: event.animationName, id: event.target?.id || '', cls: event.target?.className || '' });
+  };
+  document.addEventListener('animationstart', window.__onMotionReplay, true);
+ });
+ await page.mouse.move(10, 10);
+ await page.locator('#mail-view-open').click();
+ await page.waitForTimeout(350);
+ const menuClickReplays = await page.evaluate(() => {
+  const replayed = window.__motionReplayStarts.filter((e) =>
+   ['morrow-dropdown-in', 'morrow-popover-up', 'morrow-btn-tap', 'morrow-menu-tap'].includes(e.name)
+  );
+  const menu = document.getElementById('mail-view-menu');
+  const opener = document.getElementById('mail-view-open');
+  return {
+   replayed,
+   menuHidden: menu.hidden,
+   menuOpacity: getComputedStyle(menu).opacity,
+   menuMotion: menu.dataset.motion || null,
+   openerTransform: getComputedStyle(opener).transform,
+   openerMotion: opener.dataset.motion || null,
+  };
+ });
+ assert.deepEqual(menuClickReplays.replayed, [], JSON.stringify(menuClickReplays));
+ assert.equal(menuClickReplays.menuHidden, false);
+ assert.equal(menuClickReplays.menuOpacity, '1');
+ assert.equal(menuClickReplays.menuMotion, null);
+ assert.equal(menuClickReplays.openerTransform, 'none');
+ assert.equal(menuClickReplays.openerMotion, null);
+ await page.keyboard.press('Escape');
+
+ await page.evaluate(() => { window.__motionReplayStarts.length = 0; });
+ await page.locator('#refresh').hover();
+ await page.waitForTimeout(350);
+ const syncReplays = await page.evaluate(() => {
+  document.removeEventListener('animationstart', window.__onMotionReplay, true);
+  delete window.__onMotionReplay;
+  const replayed = window.__motionReplayStarts.filter((e) =>
+   ['morrow-dropdown-in', 'morrow-popover-up', 'morrow-btn-tap', 'morrow-menu-tap'].includes(e.name)
+  );
+  delete window.__motionReplayStarts;
+  const scroll = document.getElementById('body-sync-scroll');
+  return {
+   replayed,
+   opacity: getComputedStyle(scroll).opacity,
+   motion: scroll.dataset.motion || null,
+  };
+ });
+ assert.deepEqual(syncReplays.replayed, [], JSON.stringify(syncReplays));
+ assert.equal(syncReplays.opacity, '1');
+ assert.equal(syncReplays.motion, null);
+ await page.mouse.move(10, 10);
+
+ // dialogIn runs its full spring (>240ms) without premature 220ms truncation.
+ const dialogSpring = await page.evaluate(() => new Promise((resolve) => {
+  const dlg = document.getElementById('settings');
+  dlg.showModal();
+  const t0 = performance.now();
+  window.morrowMotion.dialogIn(dlg);
+  const obs = new MutationObserver(() => {
+   if (!dlg.dataset.motion) {
+    obs.disconnect();
+    const elapsed = performance.now() - t0;
+    const opacity = getComputedStyle(dlg).opacity;
+    dlg.close();
+    resolve({ elapsed, opacity });
+   }
+  });
+  obs.observe(dlg, { attributes: true, attributeFilter: ['data-motion'] });
+  setTimeout(() => {
+   obs.disconnect();
+   dlg.close();
+   resolve({ elapsed: performance.now() - t0, timedOut: true });
+  }, 750);
+ }));
+ assert.ok(!dialogSpring.timedOut && dialogSpring.elapsed >= 230 && dialogSpring.opacity === '1', JSON.stringify(dialogSpring));
+
+ // pointerdown -> pointerup without click (same target, disabled mid-press, and superseded press) restores scale=1 and clears data-motion.
+ await page.evaluate(() => {
+  const btn = document.getElementById('compact-filters-open');
+  btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, button: 0 }));
+  btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, button: 0 }));
+ });
+ await page.waitForTimeout(350);
+ const pointerNoClick = await page.evaluate(() => {
+  const btn = document.getElementById('compact-filters-open');
+  return { transform: getComputedStyle(btn).transform, scale: getComputedStyle(btn).scale, motion: btn.dataset.motion || null };
+ });
+ assert.deepEqual(pointerNoClick, { transform: 'none', scale: 'none', motion: null });
+
+ await page.evaluate(() => {
+  const btn = document.getElementById('compact-filters-open');
+  btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, button: 0 }));
+  btn.disabled = true;
+  btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, button: 0 }));
+ });
+ await page.waitForTimeout(350);
+ const disabledMidPress = await page.evaluate(() => {
+  const btn = document.getElementById('compact-filters-open');
+  btn.disabled = false;
+  return { transform: getComputedStyle(btn).transform, scale: getComputedStyle(btn).scale, motion: btn.dataset.motion || null };
+ });
+ assert.deepEqual(disabledMidPress, { transform: 'none', scale: 'none', motion: null });
+
+ await page.evaluate(() => {
+  const first = document.getElementById('compact-filters-open');
+  const second = document.getElementById('mail-view-open');
+  first.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, button: 0 }));
+  second.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, button: 0 }));
+  second.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, button: 0 }));
+ });
+ await page.waitForTimeout(350);
+ const supersededPress = await page.evaluate(() => {
+  const first = document.getElementById('compact-filters-open');
+  const second = document.getElementById('mail-view-open');
+  return {
+   first: { transform: getComputedStyle(first).transform, scale: getComputedStyle(first).scale, motion: first.dataset.motion || null },
+   second: { transform: getComputedStyle(second).transform, scale: getComputedStyle(second).scale, motion: second.dataset.motion || null },
+  };
+ });
+ assert.deepEqual(supersededPress.first, { transform: 'none', scale: 'none', motion: null });
+ assert.deepEqual(supersededPress.second, { transform: 'none', scale: 'none', motion: null });
+
+ // Slow/new email click shows row opening spinner & reader loading spinner immediately, then clears on resolve.
+ const openSpinnerState = await page.evaluate(async () => {
+  const realCall = call;
+  let releaseOpen;
+  state.allInbox = false;
+  state.folderId = 'INBOX';
+  state.emails = [{
+   id: 'new-msg-1',
+   accountId: 'a',
+   folderId: 'INBOX',
+   from: 'Sender <sender@fixture.test>',
+   subject: 'Fresh arrival',
+   snippet: 'Waiting for body',
+   date: '2026-12-14T08:00:00Z',
+   unread: true,
+   hasBody: false,
+  }];
+  state.listTotal = 1;
+  renderList();
+  call = (ch, payload) => {
+   if (ch === 'mail:openEmail' && payload?.emailId === 'new-msg-1') {
+    return new Promise((resolve) => { releaseOpen = resolve; });
+   }
+   return realCall(ch, payload);
+  };
+  const job = openMessage('new-msg-1', false, false, true);
+  await Promise.resolve();
+  const row = document.querySelector('.message-row[data-email-id="new-msg-1"]');
+  const whilePending = {
+   readerBusy: document.getElementById('reader').getAttribute('aria-busy'),
+   hasReaderSpinner: !!document.querySelector('#reader .body-pending .page-busy-spin'),
+   rowOpening: row?.classList.contains('is-opening'),
+   hasRowSpinner: !!row?.querySelector('.row-opening-spin'),
+  };
+  releaseOpen({
+   email: {
+    id: 'new-msg-1',
+    accountId: 'a',
+    folderId: 'INBOX',
+    from: 'Sender <sender@fixture.test>',
+    subject: 'Fresh arrival',
+    textBody: 'Delivered body',
+    bodyComplete: true,
+   },
+   threadMessages: [],
+  });
+  await job;
+  call = realCall;
+  const afterDone = {
+   readerBusy: document.getElementById('reader').getAttribute('aria-busy'),
+   hasReaderSpinner: !!document.querySelector('#reader .body-pending'),
+   rowOpening: document.querySelector('.message-row[data-email-id="new-msg-1"]')?.classList.contains('is-opening'),
+   hasRowSpinner: !!document.querySelector('.message-row[data-email-id="new-msg-1"] .row-opening-spin'),
+  };
+  return { whilePending, afterDone };
+ });
+ assert.equal(openSpinnerState.whilePending.readerBusy, 'true');
+ assert.equal(openSpinnerState.whilePending.hasReaderSpinner, true);
+ assert.equal(openSpinnerState.whilePending.rowOpening, true);
+ assert.equal(openSpinnerState.whilePending.hasRowSpinner, true);
+ assert.equal(openSpinnerState.afterDone.readerBusy, null);
+ assert.equal(openSpinnerState.afterDone.hasReaderSpinner, false);
+ assert.equal(openSpinnerState.afterDone.rowOpening, false);
+ assert.equal(openSpinnerState.afterDone.hasRowSpinner, false);
+
+ // Reduced motion disables animations cleanly.
+ await page.emulateMedia({ reducedMotion: 'reduce' });
+ const reducedSync = await page.evaluate(() => {
+  const btn = document.getElementById('refresh');
+  return {
+   reduced: window.morrowMotion.reduced(),
+   svgAnimation: getComputedStyle(btn.querySelector('svg')).animationName,
+   afterAnimation: getComputedStyle(btn, '::after').animationName,
+   btnTransition: getComputedStyle(document.getElementById('mail-view-open')).transitionDuration,
+  };
+ });
+ assert.equal(reducedSync.reduced, true);
+ assert.equal(reducedSync.svgAnimation, 'none');
+ assert.equal(reducedSync.afterAnimation, 'none');
+ assert.equal(reducedSync.btnTransition, '0s');
+ await page.emulateMedia({ reducedMotion: 'no-preference' });
+ await page.evaluate(() => finishLocalSync('done', null, { accountId: 'a', folderId: 'INBOX' }));
+
+ return { checkedCases, mutualExclusion: true, syncingStyle, pulsed, reducedMotionRespected: true };
 }

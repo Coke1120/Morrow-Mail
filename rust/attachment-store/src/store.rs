@@ -2422,12 +2422,7 @@ fn resolve_save_target(payload: &Value, default_filename: &str) -> Result<PathBu
     if let Some(dir_str) = payload.get("directory").and_then(Value::as_str) {
         let dir = PathBuf::from(dir_str);
         let (real_dir, _) = fs_nofollow::inspect_regular_dir(&dir)?;
-        let leaf = PathStyle::native().basename(default_filename);
-        let leaf = if leaf.is_empty() || leaf == "." || leaf == ".." {
-            "attachment"
-        } else {
-            leaf
-        };
+        let leaf = filename::sanitize_leaf(default_filename, 240);
         return Ok(real_dir.join(leaf));
     }
     Err(err("cancelled", "cancelled"))
@@ -2713,5 +2708,108 @@ mod tests {
             );
             assert_eq!(fs::read(&written).unwrap(), b"hello");
         }
+    }
+
+    #[test]
+    fn resolve_save_target_directory_sanitizes_controls_trailing_dots_and_device_names() {
+        let dir = TempDirGuard::new("resolve-save-dir");
+        let real_dir = fs::canonicalize(&dir.0).unwrap();
+        let payload = json!({ "directory": &dir.0 });
+
+        assert_eq!(
+            resolve_save_target(&payload, "dir/CON.txt. ").unwrap(),
+            real_dir.join("_CON.txt")
+        );
+        assert_eq!(
+            resolve_save_target(&payload, "bad\x07\u{202e}name.pdf . ").unwrap(),
+            real_dir.join("badname.pdf")
+        );
+        assert_eq!(
+            resolve_save_target(&payload, "..txt").unwrap(),
+            real_dir.join("attachment.txt")
+        );
+        assert_eq!(
+            resolve_save_target(&payload, "aux. ").unwrap(),
+            real_dir.join("_aux")
+        );
+        assert_eq!(
+            resolve_save_target(&payload, "a/..\\COM1.zip").unwrap(),
+            real_dir.join("_COM1.zip")
+        );
+        assert_eq!(
+            resolve_save_target(&payload, "...   ").unwrap(),
+            real_dir.join("attachment")
+        );
+    }
+
+    #[test]
+    fn upload_attachment_accepts_25_mib_base64_and_rejects_oversize_or_mangled_typed_array() {
+        struct ComposeTestHost(PathBuf);
+        impl SpokeHost for ComposeTestHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.0)
+            }
+            fn window(&self) -> Window {
+                Window::Compose
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let dir = TempDirGuard::new("upload-cap-25mib");
+        let mut compose_host = ComposeTestHost(dir.0.clone());
+
+        let mangled = handle_upload_attachment(
+            &mut compose_host,
+            &json!({
+                "filename": "notes.txt",
+                "mimeType": "text/plain",
+                "fileBytes": { "0": 72, "1": 101, "2": 108, "3": 108, "4": 111 }
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(mangled.code, "invalid");
+        assert_eq!(mangled.message, "That file is empty.");
+
+        let exact_cap = vec![0x5au8; ATTACHMENT_CAP];
+        let ok = handle_upload_attachment(
+            &mut compose_host,
+            &json!({
+                "filename": "exact-25mib.bin",
+                "mimeType": "application/octet-stream",
+                "fileBytes": STANDARD.encode(&exact_cap)
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["size"], ATTACHMENT_CAP);
+        let storage_url = ok["storageUrl"].as_str().unwrap();
+        let fetched =
+            handle_fetch_attachment_bytes(&mut compose_host, &json!({ "storageUrl": storage_url }))
+                .unwrap();
+        assert_eq!(fetched["data"].as_array().unwrap().len(), ATTACHMENT_CAP);
+
+        let over_cap = vec![0x5au8; ATTACHMENT_CAP + 1];
+        let err = handle_upload_attachment(
+            &mut compose_host,
+            &json!({
+                "filename": "over-25mib.bin",
+                "mimeType": "application/octet-stream",
+                "fileBytes": STANDARD.encode(&over_cap)
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "too-large");
     }
 }

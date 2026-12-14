@@ -687,7 +687,13 @@ pub fn parse_sieve_script(script: &str) -> Option<ParsedSieveVacation> {
         }
         after_text[..end_idx]
             .split('\n')
-            .map(|line| line.strip_prefix("..").unwrap_or(line))
+            .map(|line| {
+                if line.starts_with("..") {
+                    &line[1..]
+                } else {
+                    line
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n")
     } else if rest.starts_with('"') {
@@ -734,5 +740,29 @@ mod tests {
             })),
             ""
         );
+    }
+
+    #[test]
+    fn sieve_text_block_dot_unstuffing_roundtrips_leading_dots() {
+        let msg = "日本語\n.注意\n...\n.";
+        let built = build_sieve(
+            &json!({
+                "confirmed": true,
+                "action": "save",
+                "mode": "always",
+                "subject": "Out of Office",
+                "message": msg,
+                "audience": "all",
+                "restrictToDomain": false,
+            }),
+            &[],
+            0,
+        )
+        .unwrap();
+        let SieveChange::Put { script } = built else {
+            panic!("expected Put");
+        };
+        let parsed = parse_sieve_script(&script).expect("roundtrip parse");
+        assert_eq!(parsed.message, msg);
     }
 }

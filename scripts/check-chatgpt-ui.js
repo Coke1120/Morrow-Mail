@@ -193,6 +193,50 @@ async function run() {
   await setupDoc.getElementById("test").onclick();
   assert.equal(calls.at(-1).input.authMode, "chatgpt");
   assert.equal(calls.at(-1).input.chatgptModel, "synthetic-sol");
+
+  // Regression: slow initial load() must not overwrite user edits or newly saved settings in ai-setup.js.
+  for (const scenario of ["edit-only", "edit-and-save", "auth-mode-switch", "late-reject-after-save"]) {
+    let releaseGet;
+    const getGate = new Promise((resolve, reject) => { releaseGet = { resolve, reject }; });
+    let savedRecord = null;
+    const raceDoc = documentFor(setup);
+    const raceBridge = {
+      get: () => getGate,
+      save: async (input) => { savedRecord = { authMode: input.authMode || "api_key", baseUrl: input.baseUrl, model: input.model, hasKey: !!input.apiKey, keyHint: input.apiKey ? "••••new" : "", chatgptModel: input.chatgptModel || "" }; return { ...savedRecord }; },
+      test: async () => ({ ok: true, preview: "ok" }),
+      listModels: async () => ({ ok: true, models: [] }),
+    };
+    for (const name of ["Status", "Grant", "Revoke"]) raceBridge[`consent${name}`] = async () => ({ ready: !!savedRecord, manual: false, background: false, token: "t" });
+    for (const name of ["Status", "Start", "Callback", "Cancel", "SignOut", "Select", "Preferences", "ResumeUsage"]) raceBridge[`chatgpt${name}`] = async () => ({ available: true, connected: false, pending: false, accounts: [], activeId: "" });
+    const raceCtx = vm.createContext({ document: raceDoc, window: { aiSetup: raceBridge, addEventListener() {} }, setTimeout: () => 1, clearTimeout() {} });
+    vm.runInContext(component, raceCtx);
+    vm.runInContext(fs.readFileSync(require.resolve("../renderer/ai-setup.js"), "utf8"), raceCtx);
+    if (scenario === "auth-mode-switch") {
+      raceDoc.getElementById("ai-auth-mode").value = "chatgpt";
+      await raceDoc.getElementById("ai-auth-mode").fire("change");
+      releaseGet.resolve({ authMode: "api_key", baseUrl: "https://stale.invalid/v1", model: "stale-model", hasKey: false, chatgptModel: "" });
+      await new Promise(done => setImmediate(done));
+      assert.equal(raceDoc.getElementById("ai-auth-mode").value, "chatgpt");
+      assert.equal(raceDoc.getElementById("api-fields").hidden, true);
+      assert.match(raceDoc.getElementById("status").textContent, /Unsaved changes/);
+    } else {
+      raceDoc.getElementById("baseUrl").value = "https://user-new.invalid/v1";
+      await raceDoc.getElementById("baseUrl").fire("input");
+      raceDoc.getElementById("model").value = "user-new-model";
+      await raceDoc.getElementById("model").fire("input");
+      if (scenario !== "edit-only") {
+        await raceDoc.getElementById("save").onclick();
+        assert.equal(raceDoc.getElementById("status").textContent, "Saved.");
+      }
+      if (scenario === "late-reject-after-save") releaseGet.reject(new Error("Stale load failed"));
+      else releaseGet.resolve({ authMode: "api_key", baseUrl: "https://stale.invalid/v1", model: "stale-model", hasKey: true, keyHint: "••••old", chatgptModel: "" });
+      await new Promise(done => setImmediate(done));
+      assert.equal(raceDoc.getElementById("baseUrl").value, "https://user-new.invalid/v1");
+      assert.equal(raceDoc.getElementById("model").value, "user-new-model");
+      assert.equal(raceDoc.getElementById("status").textContent, scenario === "edit-only" ? "Unsaved changes. Save to apply them." : "Saved.");
+    }
+  }
+
   ui.context.window.addEventListener = () => {};
   document.addEventListener = () => {};
   ui.run(fs.readFileSync(require.resolve("../renderer/ai-provider-indicator.js"), "utf8"));

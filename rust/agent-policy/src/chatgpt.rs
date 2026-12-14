@@ -731,21 +731,34 @@ fn verify_jwt(
     })
 }
 
+fn parse_ascii_digits(bytes: &[u8], range: std::ops::Range<usize>) -> Option<i64> {
+    let slice = bytes.get(range)?;
+    if !slice.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(slice).ok()?.parse().ok()
+}
+
 fn parse_iso_timestamp_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.len() < 20 || !s.ends_with('Z') {
         return None;
     }
     let bytes = s.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':' {
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let min: i64 = s[14..16].parse().ok()?;
-    let sec: i64 = s[17..19].parse().ok()?;
+    let year = parse_ascii_digits(bytes, 0..4)?;
+    let month = parse_ascii_digits(bytes, 5..7)?;
+    let day = parse_ascii_digits(bytes, 8..10)?;
+    let hour = parse_ascii_digits(bytes, 11..13)?;
+    let min = parse_ascii_digits(bytes, 14..16)?;
+    let sec = parse_ascii_digits(bytes, 17..19)?;
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || !(0..=23).contains(&hour)
@@ -1723,4 +1736,24 @@ pub(crate) fn revoke_refresh_token(
         Ok(false)
     })
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_iso_timestamp_ms;
+
+    #[test]
+    fn parse_iso_timestamp_ms_rejects_non_ascii_utf8_boundaries_without_panic() {
+        assert_eq!(parse_iso_timestamp_ms("2026-12-14T12:00:你Z"), None);
+        assert_eq!(parse_iso_timestamp_ms("2026-12-14T12:你:00Z"), None);
+        assert_eq!(parse_iso_timestamp_ms("2026-12-14T你:00:00Z"), None);
+        assert_eq!(parse_iso_timestamp_ms("2026-12-你T12:00:00Z"), None);
+        assert_eq!(parse_iso_timestamp_ms("2026-你-14T12:00:00Z"), None);
+        assert_eq!(parse_iso_timestamp_ms("你1-12-14T12:00:00Z"), None);
+        assert!(parse_iso_timestamp_ms("2026-12-14T12:00:00Z").is_some());
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-12-14T12:00:00.123Z"),
+            parse_iso_timestamp_ms("2026-12-14T12:00:00Z")
+        );
+    }
 }

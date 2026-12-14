@@ -9,6 +9,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static BOOL isCiEnvironment(void) {
     const char *ci = getenv("CI");
@@ -21,10 +22,22 @@ static uint64_t smokeWatchdogSeconds(void) {
 }
 
 static BOOL isSafeRegularSingleLinkFile(NSString *path) {
-    if (!path.length) return NO;
+    if (!path.length || ![path hasPrefix:@"/"]) return NO;
     struct stat st;
     if (lstat(path.fileSystemRepresentation, &st) != 0) return NO;
     return !S_ISLNK(st.st_mode) && S_ISREG(st.st_mode) && st.st_nlink == 1;
+}
+
+static NSDictionary *invalidEnvelopeReply(NSString *message) {
+    return @{
+        @"success": @NO,
+        @"error": @{
+            @"code": @"invalid",
+            @"message": message ?: @"Invalid request.",
+            @"status": @0,
+            @"retryable": @NO
+        }
+    };
 }
 
 static BOOL isSafeRegularDir(NSString *path) {
@@ -297,6 +310,9 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 @property(nonatomic) NSUInteger smokePrintCount;
 @property(nonatomic) BOOL smokeReaderClosedViaScript;
 @property(nonatomic) BOOL receiptPreparing;
+@property(nonatomic, strong) NSDictionary *smokeLastShellAction;
+@property(nonatomic) BOOL smokeFailNextShellAction;
+@property(nonatomic, copy) NSString *smokeScratchDir;
 - (void)startStdinReaderThread;
 - (void)fail:(NSString *)message;
 - (NSDictionary *)rustReply:(NSDictionary *)request;
@@ -1115,6 +1131,12 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
         [self requestComposeClose:self.composeWindows[identifier]];
         return NO;
     }
+    if (!self.terminating && (window == self.readerWindow || window == self.pdfWindow)) {
+        if (window.attachedSheet || (window == self.readerWindow && self.pdfWindow.attachedSheet)) {
+            NSBeep();
+            return NO;
+        }
+    }
     if (window == self.window && !self.terminating) {
         if (window.attachedSheet) {
             NSBeep();
@@ -1317,6 +1339,10 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 
 - (void)stop {
     [self cancelPendingRepliesForWebView:nil reason:@"Bridge closed"];
+    if (self.smokeScratchDir.length) {
+        [NSFileManager.defaultManager removeItemAtPath:self.smokeScratchDir error:nil];
+        self.smokeScratchDir = nil;
+    }
     if (self.smokeActivity) {
         [NSProcessInfo.processInfo endActivity:self.smokeActivity];
         self.smokeActivity = nil;
@@ -1752,6 +1778,102 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     if (completionHandler) completionHandler();
 }
 
+- (NSString *)ensureSmokeScratchDir {
+    if (self.smokeScratchDir.length && isSafeRegularDir(self.smokeScratchDir)) {
+        return self.smokeScratchDir;
+    }
+    NSString *tmpl = [NSTemporaryDirectory() stringByAppendingPathComponent:@"morrow-mac-smoke-XXXXXX"];
+    char buf[PATH_MAX];
+    if (![tmpl getFileSystemRepresentation:buf maxLength:sizeof(buf)]) return nil;
+    if (!mkdtemp(buf)) return nil;
+    self.smokeScratchDir = [NSFileManager.defaultManager stringWithFileSystemRepresentation:buf length:strlen(buf)];
+    return self.smokeScratchDir;
+}
+
+- (id)resolveAttachmentShellReply:(id)rawValue channel:(NSString *)channel revealToken:(NSString *)revealToken {
+    if (![rawValue isKindOfClass:NSDictionary.class] || ![rawValue[@"success"] isEqual:@YES]) {
+        return rawValue;
+    }
+    NSDictionary *dataDict = [rawValue[@"data"] isKindOfClass:NSDictionary.class] ? rawValue[@"data"] : nil;
+    if ([channel isEqualToString:@"mail:downloadAttachment"]) {
+        if (dataDict) {
+            NSDictionary *savedLoc = [dataDict[@"savedLocation"] isKindOfClass:NSDictionary.class] ? dataDict[@"savedLocation"] : nil;
+            NSString *token = [savedLoc[@"token"] isKindOfClass:NSString.class] ? savedLoc[@"token"] : nil;
+            NSString *savedPath = [dataDict[@"path"] isKindOfClass:NSString.class] ? dataDict[@"path"] : nil;
+            if (token.length && savedPath.length) {
+                if (self.savedLocationPaths[token]) {
+                    [self.savedLocationOrder removeObject:token];
+                } else if (self.savedLocationOrder.count >= 32) {
+                    NSString *oldest = self.savedLocationOrder.firstObject;
+                    if (oldest) {
+                        [self.savedLocationOrder removeObjectAtIndex:0];
+                        [self.savedLocationPaths removeObjectForKey:oldest];
+                    }
+                }
+                [self.savedLocationOrder addObject:token];
+                self.savedLocationPaths[token] = savedPath;
+            }
+        }
+        return rawValue;
+    }
+    if ([channel isEqualToString:@"mail:revealSavedAttachment"]) {
+        BOOL revealed = NO;
+        NSString *savedPath = (dataDict && [dataDict[@"revealed"] isEqual:@YES] && revealToken.length)
+            ? self.savedLocationPaths[revealToken]
+            : nil;
+        if (isSafeRegularSingleLinkFile(savedPath)) {
+            if (self.smoke.length) {
+                if (self.smokeFailNextShellAction) {
+                    self.smokeFailNextShellAction = NO;
+                } else {
+                    self.smokeLastShellAction = @{
+                        @"channel": @"mail:revealSavedAttachment",
+                        @"kind": @"selectInFolder",
+                        @"path": savedPath,
+                        @"downgradedToSelect": @YES,
+                    };
+                    revealed = YES;
+                }
+            } else {
+                revealed = [NSWorkspace.sharedWorkspace selectFile:savedPath inFileViewerRootedAtPath:@""];
+            }
+        }
+        if (!revealed) {
+            return invalidEnvelopeReply(@"This save location is no longer available. The file may have moved or changed.");
+        }
+        return rawValue;
+    }
+    if ([channel isEqualToString:@"mail:openAttachmentExternally"]) {
+        BOOL opened = NO;
+        NSString *openPath = (dataDict && [dataDict[@"path"] isKindOfClass:NSString.class]) ? dataDict[@"path"] : nil;
+        if (isSafeRegularSingleLinkFile(openPath)) {
+            BOOL downgraded = isDangerousExternalExtension(openPath);
+            if (self.smoke.length) {
+                if (self.smokeFailNextShellAction) {
+                    self.smokeFailNextShellAction = NO;
+                } else {
+                    self.smokeLastShellAction = @{
+                        @"channel": @"mail:openAttachmentExternally",
+                        @"kind": downgraded ? @"selectInFolder" : @"launchFile",
+                        @"path": openPath,
+                        @"downgradedToSelect": @(downgraded),
+                    };
+                    opened = YES;
+                }
+            } else if (downgraded) {
+                opened = [NSWorkspace.sharedWorkspace selectFile:openPath inFileViewerRootedAtPath:@""];
+            } else {
+                opened = [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:openPath]];
+            }
+        }
+        if (!opened) {
+            return invalidEnvelopeReply(@"That attachment could not be opened.");
+        }
+        return rawValue;
+    }
+    return rawValue;
+}
+
 - (void)completeAsyncReplyForRequestId:(NSNumber *)reqId result:(NSDictionary *)result {
     [self.pendingLock lock];
     PendingWebReply *pending = self.pendingAsync[reqId];
@@ -1812,47 +1934,10 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         [pasteboard clearContents];
         [pasteboard setString:clipboardText forType:NSPasteboardTypeString];
     }
-    if ([result[@"value"] isKindOfClass:NSDictionary.class]
-        && [result[@"value"][@"success"] isEqual:@YES]
-        && [result[@"value"][@"data"] isKindOfClass:NSDictionary.class]) {
-        NSDictionary *dataDict = result[@"value"][@"data"];
-        if ([pending.channel isEqualToString:@"mail:downloadAttachment"]) {
-            NSDictionary *savedLoc = [dataDict[@"savedLocation"] isKindOfClass:NSDictionary.class] ? dataDict[@"savedLocation"] : nil;
-            NSString *token = [savedLoc[@"token"] isKindOfClass:NSString.class] ? savedLoc[@"token"] : nil;
-            NSString *savedPath = [dataDict[@"path"] isKindOfClass:NSString.class] ? dataDict[@"path"] : nil;
-            if (token.length && savedPath.length) {
-                if (self.savedLocationPaths[token]) {
-                    [self.savedLocationOrder removeObject:token];
-                } else if (self.savedLocationOrder.count >= 32) {
-                    NSString *oldest = self.savedLocationOrder.firstObject;
-                    if (oldest) {
-                        [self.savedLocationOrder removeObjectAtIndex:0];
-                        [self.savedLocationPaths removeObjectForKey:oldest];
-                    }
-                }
-                [self.savedLocationOrder addObject:token];
-                self.savedLocationPaths[token] = savedPath;
-            }
-        } else if (!self.smoke.length && [pending.channel isEqualToString:@"mail:revealSavedAttachment"]) {
-            if ([dataDict[@"revealed"] isEqual:@YES] && pending.revealToken.length) {
-                NSString *savedPath = self.savedLocationPaths[pending.revealToken];
-                if (isSafeRegularSingleLinkFile(savedPath)) {
-                    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:savedPath]]];
-                }
-            }
-        } else if (!self.smoke.length && [pending.channel isEqualToString:@"mail:openAttachmentExternally"]) {
-            NSString *openPath = [dataDict[@"path"] isKindOfClass:NSString.class] ? dataDict[@"path"] : nil;
-            if (isSafeRegularSingleLinkFile(openPath)) {
-                NSURL *fileUrl = [NSURL fileURLWithPath:openPath];
-                if (isDangerousExternalExtension(openPath)) {
-                    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[fileUrl]];
-                } else {
-                    [NSWorkspace.sharedWorkspace openURL:fileUrl];
-                }
-            }
-        }
-    }
-    reply(result[@"value"], result[@"error"]);
+    id replyValue = [self resolveAttachmentShellReply:result[@"value"]
+                                              channel:pending.channel
+                                          revealToken:pending.revealToken];
+    reply(replyValue, result[@"error"]);
     BOOL deliveredViaBus = [result[@"events"] isKindOfClass:NSArray.class];
     if (deliveredViaBus) {
         [view callAsyncJavaScript:@"window.__morrowDeliverEvents(data)"
@@ -2040,7 +2125,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:message.body options:0 error:nil];
     id channel = message.body[@"channel"];
-    if (!data || data.length > 32000000) {
+    if (!data || data.length > 38000000) {
         reply(nil, @"Invalid bridge request");
         return;
     }
@@ -2191,9 +2276,175 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         }
         if (main && [action isEqual:@"queueNativePanel"]) {
             if ([payload isKindOfClass:NSDictionary.class]) {
-                [self.smokeNativePanelQueue addObject:payload];
+                NSMutableDictionary *entry = [payload mutableCopy];
+                NSString *scratchName = [payload[@"scratchFilename"] isKindOfClass:NSString.class] ? payload[@"scratchFilename"] : nil;
+                if (scratchName.length) {
+                    NSString *scratchDir = [self ensureSmokeScratchDir];
+                    NSString *safeName = sanitizePanelFilename(scratchName, @"smoke-file.bin");
+                    if (scratchDir.length) {
+                        entry[@"path"] = [scratchDir stringByAppendingPathComponent:safeName];
+                    }
+                }
+                [self.smokeNativePanelQueue addObject:entry];
             }
             reply(@YES, nil);
+            return;
+        }
+        if (main && [action isEqual:@"lastShellAction"]) {
+            id lastAction = self.smokeLastShellAction;
+            self.smokeLastShellAction = nil;
+            reply(lastAction ?: NSNull.null, nil);
+            return;
+        }
+        if (main && [action isEqual:@"failNextShellAction"]) {
+            self.smokeFailNextShellAction = YES;
+            reply(@YES, nil);
+            return;
+        }
+        if (main && [action isEqual:@"testSheetCloseGuard"]) {
+            if (self.readerWindow || self.pdfWindow) {
+                reply(@{@"ok": @NO, @"error": @"Unexpected open Reader or PDF window"}, nil);
+                return;
+            }
+            NSWindow *testReader = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 300, 200)
+                                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                                 backing:NSBackingStoreBuffered defer:NO];
+            testReader.releasedWhenClosed = NO;
+            testReader.delegate = self;
+            NSWindow *testPdf = [[NSWindow alloc] initWithContentRect:NSMakeRect(80, 80, 300, 200)
+                                                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                              backing:NSBackingStoreBuffered defer:NO];
+            testPdf.releasedWhenClosed = NO;
+            testPdf.delegate = self;
+            NSWindow *testReaderClean = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 300, 200)
+                                                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                                      backing:NSBackingStoreBuffered defer:NO];
+            testReaderClean.releasedWhenClosed = NO;
+            testReaderClean.delegate = self;
+            NSWindow *sheet1 = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 200, 120)
+                                                           styleMask:NSWindowStyleMaskTitled
+                                                             backing:NSBackingStoreBuffered defer:NO];
+            sheet1.releasedWhenClosed = NO;
+            NSWindow *sheet2 = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 200, 120)
+                                                           styleMask:NSWindowStyleMaskTitled
+                                                             backing:NSBackingStoreBuffered defer:NO];
+            sheet2.releasedWhenClosed = NO;
+            self.readerWindow = testReader;
+            self.pdfWindow = testPdf;
+            [testReader beginSheet:sheet1 completionHandler:nil];
+            BOOL readerBlockedWithSheet = ![self windowShouldClose:testReader] && testReader.attachedSheet == sheet1;
+            [testPdf beginSheet:sheet2 completionHandler:nil];
+            BOOL pdfBlockedWithSheet = ![self windowShouldClose:testPdf] && testPdf.attachedSheet == sheet2;
+            self.readerWindow = testReaderClean;
+            BOOL readerBlockedByPdfSheet = testReaderClean.attachedSheet == nil && ![self windowShouldClose:testReaderClean];
+            [testReader endSheet:sheet1 returnCode:NSModalResponseCancel];
+            [testPdf endSheet:sheet2 returnCode:NSModalResponseCancel];
+            self.readerWindow = testReaderClean;
+            self.pdfWindow = nil;
+            BOOL readerAllowedWithoutSheet = [self windowShouldClose:testReaderClean];
+            self.readerWindow = testPdf;
+            self.pdfWindow = testReaderClean;
+            BOOL pdfAllowedWithoutSheet = [self windowShouldClose:testReaderClean];
+            testReader.delegate = nil;
+            testPdf.delegate = nil;
+            testReaderClean.delegate = nil;
+            self.pdfWindow = nil;
+            self.readerWindow = nil;
+            [sheet1 orderOut:nil];
+            [sheet2 orderOut:nil];
+            [testPdf close];
+            [testReader close];
+            [testReaderClean close];
+            reply(@{
+                @"ok": (readerBlockedWithSheet && readerAllowedWithoutSheet && pdfBlockedWithSheet && readerBlockedByPdfSheet && pdfAllowedWithoutSheet) ? @YES : @NO,
+                @"readerBlockedWithSheet": readerBlockedWithSheet ? @YES : @NO,
+                @"readerAllowedWithoutSheet": readerAllowedWithoutSheet ? @YES : @NO,
+                @"pdfBlockedWithSheet": pdfBlockedWithSheet ? @YES : @NO,
+                @"readerBlockedByPdfSheet": readerBlockedByPdfSheet ? @YES : @NO,
+                @"pdfAllowedWithoutSheet": pdfAllowedWithoutSheet ? @YES : @NO,
+            }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"verifyAttachmentShellGuards"]) {
+            NSString *scratchDir = [self ensureSmokeScratchDir];
+            if (!scratchDir.length) {
+                reply(@{@"ok": @NO, @"error": @"Missing scratch dir"}, nil);
+                return;
+            }
+            NSString *safeTxt = [scratchDir stringByAppendingPathComponent:@"guard-notes.txt"];
+            [@"hello" writeToFile:safeTxt atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            NSString *symFile = [scratchDir stringByAppendingPathComponent:@"guard-sym.txt"];
+            [NSFileManager.defaultManager removeItemAtPath:symFile error:nil];
+            symlink(safeTxt.fileSystemRepresentation, symFile.fileSystemRepresentation);
+            NSString *hardSrc = [scratchDir stringByAppendingPathComponent:@"guard-hard-src.txt"];
+            NSString *hardDst = [scratchDir stringByAppendingPathComponent:@"guard-hard-dst.txt"];
+            [@"hard" writeToFile:hardSrc atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [NSFileManager.defaultManager removeItemAtPath:hardDst error:nil];
+            link(hardSrc.fileSystemRepresentation, hardDst.fileSystemRepresentation);
+            NSString *missingPath = [scratchDir stringByAppendingPathComponent:@"guard-missing.txt"];
+            [NSFileManager.defaultManager removeItemAtPath:missingPath error:nil];
+
+            BOOL isInvalidErr = YES;
+            for (id badOpen in @[
+                @{@"success": @YES},
+                @{@"success": @YES, @"data": @{}},
+                @{@"success": @YES, @"data": @{@"path": missingPath}},
+                @{@"success": @YES, @"data": @{@"path": symFile}},
+                @{@"success": @YES, @"data": @{@"path": hardDst}},
+            ]) {
+                id res = [self resolveAttachmentShellReply:badOpen channel:@"mail:openAttachmentExternally" revealToken:nil];
+                if (![res isKindOfClass:NSDictionary.class] || ![res[@"success"] isEqual:@NO] || ![res[@"error"][@"code"] isEqual:@"invalid"]) {
+                    isInvalidErr = NO;
+                }
+            }
+            id backendErr = @{@"success": @NO, @"error": @{@"code": @"not-found", @"message": @"Missing"}};
+            id passthrough = [self resolveAttachmentShellReply:backendErr channel:@"mail:openAttachmentExternally" revealToken:nil];
+            if (![passthrough[@"error"][@"code"] isEqual:@"not-found"]) isInvalidErr = NO;
+
+            NSMutableArray *savedOrderBackup = [self.savedLocationOrder mutableCopy];
+            NSMutableDictionary *savedPathsBackup = [self.savedLocationPaths mutableCopy];
+            [self.savedLocationOrder removeAllObjects];
+            [self.savedLocationPaths removeAllObjects];
+            for (NSUInteger i = 0; i < 35; i++) {
+                NSString *tok = [NSString stringWithFormat:@"guard-tok-%lu", (unsigned long)i];
+                NSString *fp = [scratchDir stringByAppendingPathComponent:[NSString stringWithFormat:@"lru-%lu.txt", (unsigned long)i]];
+                if (i >= 32 || i == 3) {
+                    [@"ok" writeToFile:fp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                }
+                [self resolveAttachmentShellReply:@{@"success": @YES, @"data": @{@"savedLocation": @{@"token": tok}, @"path": fp}}
+                                          channel:@"mail:downloadAttachment" revealToken:nil];
+            }
+            id evictedRes = [self resolveAttachmentShellReply:@{@"success": @YES, @"data": @{@"revealed": @YES}}
+                                                      channel:@"mail:revealSavedAttachment" revealToken:@"guard-tok-0"];
+            id noDataReveal = [self resolveAttachmentShellReply:@{@"success": @YES}
+                                                        channel:@"mail:revealSavedAttachment" revealToken:@"guard-tok-34"];
+            NSString *deletedFp = self.savedLocationPaths[@"guard-tok-3"];
+            [NSFileManager.defaultManager removeItemAtPath:deletedFp error:nil];
+            id missingReveal = [self resolveAttachmentShellReply:@{@"success": @YES, @"data": @{@"revealed": @YES}}
+                                                         channel:@"mail:revealSavedAttachment" revealToken:@"guard-tok-3"];
+            self.savedLocationPaths[@"guard-tok-32"] = symFile;
+            id symReveal = [self resolveAttachmentShellReply:@{@"success": @YES, @"data": @{@"revealed": @YES}}
+                                                     channel:@"mail:revealSavedAttachment" revealToken:@"guard-tok-32"];
+            self.savedLocationPaths[@"guard-tok-33"] = hardDst;
+            id hardReveal = [self resolveAttachmentShellReply:@{@"success": @YES, @"data": @{@"revealed": @YES}}
+                                                      channel:@"mail:revealSavedAttachment" revealToken:@"guard-tok-33"];
+            id okReveal = [self resolveAttachmentShellReply:@{@"success": @YES, @"data": @{@"revealed": @YES}}
+                                                    channel:@"mail:revealSavedAttachment" revealToken:@"guard-tok-34"];
+            self.smokeLastShellAction = nil;
+            self.savedLocationOrder = savedOrderBackup;
+            self.savedLocationPaths = savedPathsBackup;
+
+            for (id badRev in @[evictedRes, noDataReveal, missingReveal, symReveal, hardReveal]) {
+                if (![badRev isKindOfClass:NSDictionary.class] || ![badRev[@"success"] isEqual:@NO] || ![badRev[@"error"][@"code"] isEqual:@"invalid"]) {
+                    isInvalidErr = NO;
+                }
+            }
+            BOOL okRevealPassed = [okReveal isKindOfClass:NSDictionary.class] && [okReveal[@"success"] isEqual:@YES];
+            reply(@{
+                @"ok": (isInvalidErr && okRevealPassed) ? @YES : @NO,
+                @"isInvalidErr": isInvalidErr ? @YES : @NO,
+                @"okRevealPassed": okRevealPassed ? @YES : @NO,
+            }, nil);
             return;
         }
         if (main && [action isEqual:@"pageZoom"]) {
@@ -2209,24 +2460,61 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             reply(@([self validateMenuItem:dummy]), nil);
             return;
         }
+        if (main && [action isEqual:@"composeAttachRect"]) {
+            NSNumber *cid = [payload[@"composeId"] isKindOfClass:NSNumber.class] ? payload[@"composeId"] : nil;
+            ComposeWindow *compose = cid ? self.composeWindows[cid] : nil;
+            WKWebView *targetView = compose.view;
+            if (!targetView || ![self entryForView:targetView]) {
+                reply(@{@"ok": @NO, @"error": @"Missing compose window"}, nil);
+                return;
+            }
+            NSString *script =
+                @"(() => {"
+                "const btn = document.getElementById('compose-attach');"
+                "if (!btn || btn.disabled) return null;"
+                "btn.scrollIntoView({ block: 'center', inline: 'center' });"
+                "const r = btn.getBoundingClientRect();"
+                "return { x: r.left + r.width / 2, y: r.top + r.height / 2 };"
+                "})()";
+            [targetView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
+                if (error || ![result isKindOfClass:NSDictionary.class]) {
+                    reply(@{@"ok": @NO, @"error": error.localizedDescription ?: @"Missing attach button"}, nil);
+                    return;
+                }
+                reply(@{@"ok": @YES, @"x": result[@"x"], @"y": result[@"y"]}, nil);
+            }];
+            return;
+        }
         if (main && [action isEqual:@"smokeClickPoint"]) {
             if (![payload[@"x"] isKindOfClass:NSNumber.class] || ![payload[@"y"] isKindOfClass:NSNumber.class]) {
                 reply(@NO, nil);
                 return;
             }
+            NSString *targetKind = [payload[@"target"] isKindOfClass:NSString.class] ? payload[@"target"] : @"main";
+            NSWindow *targetWin = self.window;
+            WKWebView *targetView = self.webView;
+            if ([targetKind isEqual:@"compose"] && [payload[@"composeId"] isKindOfClass:NSNumber.class]) {
+                ComposeWindow *compose = self.composeWindows[payload[@"composeId"]];
+                targetWin = compose.window;
+                targetView = compose.view;
+            }
+            if (!targetWin || !targetView) {
+                reply(@NO, nil);
+                return;
+            }
             CGFloat cx = [payload[@"x"] doubleValue];
             CGFloat cy = [payload[@"y"] doubleValue];
-            CGFloat viewY = self.webView.isFlipped ? cy : (self.webView.bounds.size.height - cy);
+            CGFloat viewY = targetView.isFlipped ? cy : (targetView.bounds.size.height - cy);
             NSPoint viewPt = NSMakePoint(cx, viewY);
-            NSPoint winPt = [self.webView convertPoint:viewPt toView:nil];
-            NSView *superview = self.webView.superview ?: self.webView;
-            NSPoint superPt = [self.webView convertPoint:viewPt toView:superview];
-            NSView *hitView = [self.webView hitTest:superPt] ?: self.webView;
+            NSPoint winPt = [targetView convertPoint:viewPt toView:nil];
+            NSView *superview = targetView.superview ?: targetView;
+            NSPoint superPt = [targetView convertPoint:viewPt toView:superview];
+            NSView *hitView = [targetView hitTest:superPt] ?: targetView;
             NSString *hitName = NSStringFromClass(hitView.class) ?: @"";
-            NSInteger winNum = self.window.windowNumber;
+            NSInteger winNum = targetWin.windowNumber;
             NSTimeInterval t0 = NSProcessInfo.processInfo.systemUptime;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self.window makeFirstResponder:hitView];
+                [targetWin makeFirstResponder:hitView];
                 NSEvent *moved = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
                                                     location:winPt
                                                modifierFlags:0
@@ -2263,10 +2551,10 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             reply(@{
                 @"ok": @YES,
                 @"hitView": hitName,
-                @"flipped": @(self.webView.isFlipped),
+                @"flipped": @(targetView.isFlipped),
                 @"winX": @(winPt.x),
                 @"winY": @(winPt.y),
-                @"isKey": @(self.window.isKeyWindow),
+                @"isKey": @(targetWin.isKeyWindow),
             }, nil);
             return;
         }
@@ -2558,8 +2846,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
         BOOL isSaveMbox = main && [channel isEqual:@"mail:exportLocalMbox"]
             && [p[@"action"] isEqual:@"save"] && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
-        BOOL isSaveTimeline = (main || reader) && [channel isEqual:@"timeline:export"]
-            && !p[@"targetPath"] && !p[@"path"] && !isCancelled;
+        BOOL isSaveTimeline = (main || reader) && [channel isEqual:@"timeline:export"];
         BOOL isSaveDebugLog = main && [channel isEqual:@"host:getDebugLog"]
             && [p[@"action"] isEqual:@"export"]
             && !p[@"targetPath"] && !p[@"path"] && !isCancelled;
@@ -2569,6 +2856,12 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             WKWebView *originView = message.webView;
             NSMutableDictionary *nextBody = [message.body mutableCopy];
             NSMutableDictionary *nextPayload = [p mutableCopy];
+            if (isSaveTimeline) {
+                [nextPayload removeObjectForKey:@"targetPath"];
+                [nextPayload removeObjectForKey:@"path"];
+                [nextPayload removeObjectForKey:@"cancelled"];
+                [nextPayload removeObjectForKey:@"canceled"];
+            }
 
             void (^dispatchWithPayload)(NSDictionary *, NSString *) = ^(NSDictionary *injectedPayload, NSString *validationError) {
                 if (![self entryForView:originView]) {
@@ -2590,7 +2883,10 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 if (injectedPayload) {
                     nextBody[@"payload"] = injectedPayload;
                 }
-                NSDictionary *req = @{ @"source": sourceName, @"request": nextBody };
+                NSMutableDictionary *req = [@{ @"source": sourceName, @"request": nextBody } mutableCopy];
+                if (isSaveTimeline && injectedPayload[@"targetPath"]) {
+                    req[@"shellSaveAuthorized"] = @YES;
+                }
                 [self sendAsyncRequest:req pending:pending];
             };
 
@@ -2787,9 +3083,21 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         }
     }
 
+    id bodyToSend = message.body;
+    if ((main || reader) && invoke && [channel isEqual:@"timeline:export"] && [bodyToSend isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary *sanitizedBody = [bodyToSend mutableCopy];
+        if (payloadDict) {
+            NSMutableDictionary *sanitizedPayload = [payloadDict mutableCopy];
+            [sanitizedPayload removeObjectForKey:@"targetPath"];
+            [sanitizedPayload removeObjectForKey:@"path"];
+            sanitizedBody[@"payload"] = sanitizedPayload;
+        }
+        bodyToSend = sanitizedBody;
+    }
+
     NSDictionary *request = @{
         @"source": pdf ? @"receiptPdf" : (translateID ? @"translate" : (identifier ? @"compose" : (reader ? @"reader" : @"main"))),
-        @"request": childID ? @{@"id": childID, @"body": message.body} : message.body
+        @"request": childID ? @{@"id": childID, @"body": bodyToSend} : bodyToSend
     };
     [self sendAsyncRequest:request pending:pending];
 }

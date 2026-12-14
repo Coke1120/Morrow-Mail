@@ -5,9 +5,11 @@ const apiKey = document.getElementById("apiKey");
 const bridge = window.aiSetup;
 let operation = 0;
 let viewRevision = 0;
+let editRevision = 0;
 let saveBusy = false;
 let savedBaseline = null;
 const changed = () => {
+  editRevision++;
   statusNode.textContent = "Unsaved changes. Save to apply them.";
   syncConnectionState();
 };
@@ -38,19 +40,22 @@ const current = (owner, view, input, context) => owner === operation && view ===
 function keyHint(config) { apiKey.placeholder = config.hasKey ? `Saved ${config.keyHint}. Leave blank to keep it.` : "sk-…"; }
 async function load() {
   const view = ++viewRevision;
+  const owner = ++operation;
+  const edit = editRevision;
+  const currentLoad = () => owner === operation && view === viewRevision && edit === editRevision;
   try {
     const config = await bridge.get();
-    if (view !== viewRevision) return;
+    if (!currentLoad()) return;
     baseUrl.value = config.baseUrl || "";
     model.value = config.model || "";
     keyHint(config);
     // Establish the saved snapshot before reads that can outlive a newer Save.
     savedBaseline = config;
     await accountSettings.load(config);
-    if (view !== viewRevision) return;
+    if (view !== viewRevision || edit !== editRevision) return;
     syncConnectionState();
   } catch (error) {
-    if (view === viewRevision) statusNode.textContent = error.message || "AI setup failed.";
+    if (currentLoad()) statusNode.textContent = error.message || "AI setup failed.";
   }
 }
 load();

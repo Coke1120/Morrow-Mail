@@ -79,8 +79,10 @@
       const style = win.getComputedStyle(node);
       if (style.display === "none" || style.contentVisibility === "hidden" || style.opacity === "0") return;
       // HTML mail often hides preheader text in a zero-height clipping box.
-      if ((CLIPPED.test(style.overflowY) && node.clientHeight === 0)
-          || (CLIPPED.test(style.overflowX) && node.clientWidth === 0)) return;
+      // Inline boxes report 0 for clientWidth/clientHeight even when visible.
+      if (style.display !== "" && style.display !== "inline"
+          && ((CLIPPED.test(style.overflowY) && node.clientHeight === 0)
+              || (CLIPPED.test(style.overflowX) && node.clientWidth === 0))) return;
       const boundary = node.tagName === "BR" || BLOCK_DISPLAY.test(style.display);
       if (boundary) space({ node, offset: 0 });
       if (node.tagName === "DETAILS" && !node.open) {

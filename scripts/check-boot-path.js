@@ -125,6 +125,7 @@ const syntax = [
   "scripts/check-dialog-feedback.js",
   "scripts/check-search-scope.js",
   "scripts/check-sync-and-reader-ux.js",
+  "scripts/check-ui-motion-and-sync-overlap.js",
   "scripts/check-rules-context.js",
 ];
 for (const file of syntax) {
@@ -5452,6 +5453,7 @@ checkFetchedModelChooser()
   .then(() => require("./check-dialog-feedback").run())
   .then(() => require("./check-search-scope").run())
   .then(() => require("./check-sync-and-reader-ux").run())
+  .then(() => require("./check-ui-motion-and-sync-overlap").run())
   .then(() => require("./check-rules-context").run())
   .then(() => require("./check-ux-remainder").run())
   .catch((error) => {

@@ -15,6 +15,7 @@
     ["ordinary", "Ordinary mail"],
     ["cleanup", "Possible cleanup"],
   ];
+  const tierWeight = { review: 3, ordinary: 2, cleanup: 1 };
 
   function str(value) {
     return typeof value === "string" ? value.trim() : "";
@@ -29,40 +30,44 @@
   }
 
   function snapshotRows(sections) {
-    const keys = new Set();
-    const rows = [];
+    const byKey = new Map();
     for (const section of Array.isArray(sections) ? sections : []) {
       if (!section || !Array.isArray(section.items)) continue;
+      const sectionId = str(section.id);
+      const sectionName = str(section.name);
       for (const item of section.items) {
         if (!item) continue;
         const accountId = str(item.accountId);
         const messageId = str(item.messageId);
         if (!accountId || !messageId) continue;
         const key = JSON.stringify([accountId, messageId]);
-        if (keys.has(key)) continue;
-        keys.add(key);
-        rows.push({
+        const tier = tierFor(item, sectionId, sectionName);
+        const existing = byKey.get(key);
+        if (existing) {
+          if (tierWeight[tier] > tierWeight[existing.tier]) existing.tier = tier;
+          continue;
+        }
+        byKey.set(key, {
           accountId,
           messageId,
           threadId: str(item.threadId),
           sender: str(item.from),
           subject: str(item.subject),
           date: str(item.date),
-          tier: tierFor(item, str(section.id), str(section.name)),
+          tier,
         });
       }
     }
-    return rows;
+    return [...byKey.values()];
   }
 
   function groupedThreads(rows) {
     const byThread = new Map();
-    const weight = { review: 3, ordinary: 2, cleanup: 1 };
     for (const row of rows) {
       // Never combine similarly named threads across mailboxes, or a thread ID
       // with an unrelated message whose ID happens to be the same string.
       const key = JSON.stringify([row.accountId, row.threadId ? "thread" : "message", row.threadId || row.messageId]);
-      if (!byThread.has(key) || weight[row.tier] > weight[byThread.get(key).tier]) byThread.set(key, row);
+      if (!byThread.has(key) || tierWeight[row.tier] > tierWeight[byThread.get(key).tier]) byThread.set(key, row);
     }
     return [...byThread.values()];
   }

@@ -751,12 +751,23 @@ async function receivingDraftInboxPicker() {
   ui.run('removeComposeAttachment("local:blob")');
   olderFile.size = olderLocal.size;
   await choose();
+  const prevCheckbox = checkbox();
+  assert.equal(prevCheckbox.checked, true);
   const failedList = gate();
   pendingList = failedList;
   await addOlder.listeners.click();
+  assert.equal(list.childNodes.length, 0, "addOlder handoff clears previous picker DOM while loading");
   pendingList = null;
   failedList.reject(new Error("Synthetic list failure"));
   await until(() => !older.disabled);
+  assert.equal(list.childNodes.length, 0, "failed addOlder list must not leave previous picker DOM");
+  assert.equal(list.contains(prevCheckbox), false);
+  assert.equal(confirm.disabled, true);
+  assert.equal(addOlder.hidden, true);
+  const callsBeforeStaleChange = calls.length;
+  await prevCheckbox.listeners.change();
+  assert.equal(calls.length, callsBeforeStaleChange, "detached previous picker listener cannot pin");
+  assert.equal(confirm.disabled, true);
   assert.match(status.textContent, /Synthetic list failure.*Choose Older to try again/);
   assert.deepEqual(attachmentRows(), [local]);
   older.click();
@@ -776,6 +787,61 @@ async function receivingDraftInboxPicker() {
   await confirm.listeners.click();
   assert.deepEqual(attachmentRows(), [local, olderLocal]);
   assert.ok(calls.every(({ channel }) => ["mail:openEmail", "mail:listFromCache", "mail:prepareDraft", "mail:cancelAttachmentRequest", "mail:uploadAttachment"].includes(channel)));
+
+  // Paging failure on an open picker preserves current page DOM and selection, and unowned reject skips reportError.
+  ui.run('removeComposeAttachment("local:blob"); removeComposeAttachment("local:older-blob")');
+  await choose();
+  const page0Item = checkbox();
+  assert.equal(page0Item.checked, true);
+  assert.equal(addOlder.hidden, false);
+  const pageFail = gate();
+  pendingList = pageFail;
+  older.click();
+  assert.equal(list.inert, true);
+  assert.ok(list.contains(page0Item), "current page stays rendered while paging");
+  pendingList = null;
+  pageFail.reject(new Error("Synthetic page failure"));
+  await until(() => !older.disabled);
+  assert.equal(list.inert, false);
+  assert.ok(list.contains(page0Item), "failed page keeps existing list items");
+  assert.equal(page0Item.checked, true, "failed page keeps checked checkbox");
+  assert.equal(confirm.disabled, false, "failed page keeps picker selection active");
+  assert.equal(addOlder.hidden, false);
+  assert.match(status.textContent, /Synthetic page failure.*Choose Older to try again/);
+  const unownedFail = gate();
+  pendingList = unownedFail;
+  older.click();
+  dialog.listeners.cancel({ preventDefault() {} });
+  pendingList = null;
+  unownedFail.reject(new Error("Late unowned error"));
+  await tick();
+  assert.equal(dialog.open, false);
+  assert.equal(status.textContent, "", "late unowned reject must not update closed picker status");
+  assert.equal(f.node("compose-attach-error").textContent, "", "late unowned reject must not surface attach error");
+  const reported = [];
+  const isolatedList = f.document.createElement("div");
+  const isolatedController = f.window.morrowCreateComposeInboxPicker({
+    list: isolatedList,
+    heading: f.document.createElement("h3"),
+    newer: f.document.createElement("button"),
+    older: f.document.createElement("button"),
+    confirm: f.document.createElement("button"),
+    addOlder: f.document.createElement("button"),
+    status: f.document.createElement("p"),
+    cancel: f.document.createElement("button"),
+    shownWhen: () => "now",
+    fileSize: n => `${n} B`,
+    owns: p => p.owned,
+    reportError: (_p, err, retry) => reported.push({ message: err.message, retry }),
+    listPage: () => new Promise((_res, rej) => { pendingList = { reject: rej }; }),
+    pinPart: async () => ({}),
+  });
+  const isolatedPicker = { owned: true, busy: false, page: 0, cursors: [null, "c1"], selected: new Map(), review: {} };
+  const pLoad = isolatedController.loadPage(isolatedPicker, 1);
+  isolatedPicker.owned = false;
+  pendingList.reject(new Error("Unowned list reject"));
+  await pLoad;
+  assert.equal(reported.length, 0, "direct controller catch guards !owns(picker) before reportError");
 }
 
 async function shippedBundle() {

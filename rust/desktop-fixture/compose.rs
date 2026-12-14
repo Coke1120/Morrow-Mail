@@ -1,8 +1,8 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-// An 8M UTF-16 JSON seed fits in 32 MB even inside the native IPC envelope.
-pub const MAX_COMPOSE_BYTES: usize = 32_000_000;
+// Accommodates 25 MiB base64 uploads (~34.95 MB) and 8M UTF-16 JSON seeds inside the native IPC envelope.
+pub const MAX_COMPOSE_BYTES: usize = 38_000_000;
 const MAX_SEED_CHARS: usize = 8_000_000;
 
 #[derive(Clone, Copy)]

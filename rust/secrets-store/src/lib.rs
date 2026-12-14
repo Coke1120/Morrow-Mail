@@ -30,6 +30,7 @@ pub const SERVICE: &str = "morrow-mail";
 pub const MEMORY_SERVICE: &str = "memory";
 pub const MAX_SECRET_BYTES: usize = 1024 * 1024;
 pub const MAX_CIPHERTEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LEGACY_FILENAME_BYTES: usize = 255;
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -64,6 +65,15 @@ impl SecretKey {
     /// Compatibility lookup for a specific service prefix. Strictly read-only.
     pub fn legacy_dpapi_filename_for(&self, service: &str) -> Option<String> {
         if !self.0.is_ascii() || !service.is_ascii() {
+            return None;
+        }
+        let extra_quotes = self.0.bytes().filter(|&b| b == b'\'').count();
+        let filename_len = service
+            .len()
+            .saturating_add(1)
+            .saturating_add(self.0.len())
+            .saturating_add(extra_quotes);
+        if filename_len > MAX_LEGACY_FILENAME_BYTES {
             return None;
         }
         // PowerShell receives two apostrophes for each apostrophe in the ID.
@@ -1235,6 +1245,41 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(parent_err.kind(), StoreErrorKind::UnsafePath);
+    }
+
+    #[test]
+    fn file_store_long_account_legacy_lookup_returns_ok_none_without_enametoolong() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
+
+        let boundary_243 = SecretKey::new("a".repeat(243)).unwrap();
+        assert_eq!(
+            boundary_243
+                .legacy_dpapi_filename_for(SERVICE)
+                .map(|s| s.len()),
+            Some(255)
+        );
+        assert!(store.get(&boundary_243).unwrap().is_none());
+
+        let long_244 = SecretKey::new("a".repeat(244)).unwrap();
+        assert!(long_244.legacy_dpapi_filename_for(SERVICE).is_none());
+        assert!(store.get(&long_244).unwrap().is_none());
+        assert!(!store.migrate_legacy(&long_244).unwrap());
+
+        let quoted_243 = SecretKey::new(format!("{}'", "a".repeat(242))).unwrap();
+        assert!(quoted_243.legacy_dpapi_filename_for(SERVICE).is_none());
+        assert!(store.get(&quoted_243).unwrap().is_none());
+
+        store
+            .set(&long_244, &VaultRecord::from_storage("long-secret".into()))
+            .unwrap();
+        assert_eq!(
+            store.get(&long_244).unwrap().unwrap().as_storage(),
+            "long-secret"
+        );
+        assert!(store.delete(&long_244).unwrap());
+        assert!(store.get(&long_244).unwrap().is_none());
     }
 
     #[cfg(unix)]

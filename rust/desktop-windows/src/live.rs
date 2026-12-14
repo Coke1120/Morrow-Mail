@@ -1015,9 +1015,22 @@ impl LiveProfile {
         body: Value,
         on_complete: impl FnOnce(Value) + Send + 'static,
     ) -> Result<(), &'static str> {
+        self.spawn_slow_reply_with_shell_save_auth(pool, key, body, false, on_complete)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn spawn_slow_reply_with_shell_save_auth(
+        &self,
+        pool: &SpokePool,
+        key: WindowKey,
+        body: Value,
+        shell_save_authorized: bool,
+        on_complete: impl FnOnce(Value) + Send + 'static,
+    ) -> Result<(), &'static str> {
         let live_bg = self.clone();
         pool.spawn(move || {
-            let reply = live_bg.reply_for_key(key, &body);
+            let reply =
+                live_bg.reply_for_key_with_shell_save_auth(key, &body, shell_save_authorized);
             on_complete(reply);
         })
     }
@@ -1025,6 +1038,17 @@ impl LiveProfile {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn reply_for_key(&self, key: WindowKey, body: &Value) -> Value {
         self.core.reply_for_key(key, body)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn reply_for_key_with_shell_save_auth(
+        &self,
+        key: WindowKey,
+        body: &Value,
+        shell_save_authorized: bool,
+    ) -> Value {
+        self.core
+            .reply_for_key_with_shell_save_auth(key, body, shell_save_authorized)
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
