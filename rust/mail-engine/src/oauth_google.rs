@@ -896,6 +896,7 @@ mod tests {
 
     #[test]
     fn bundled_google_oauth_fallback_validates_bounds_and_symlinks() {
+        let _global_guard = crate::test_support::GlobalTestGuard::acquire();
         let unique = format!(
             "morrow-mail-engine-bundled-{}",
             SystemTime::now()

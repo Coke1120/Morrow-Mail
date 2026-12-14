@@ -1202,6 +1202,8 @@ pub fn remove_account(db: &mut Connection, account_id: &str) -> Result<(), Value
         "mail_folder_counts",
         "mail_summary_revision",
         "mail_changes",
+        "attachment_bytes",
+        "zip_attachments",
     ] {
         if table_exists(&tx, table) {
             let _ = tx.execute(
@@ -4415,5 +4417,74 @@ mod tests {
         let nul_req = validate_outgoing_from(&base, Some("sender@example.test\0"), None)
             .unwrap_err();
         assert_eq!(nul_req["value"]["error"]["code"], "invalid_from");
+    }
+
+    #[test]
+    fn r10_remove_account_cleans_attachment_bytes_and_zip_attachments() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r10-rm-att-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        let mut db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL);
+             CREATE TABLE attachment_bytes (
+                 account_id TEXT NOT NULL,
+                 email_id TEXT NOT NULL,
+                 attachment_id TEXT NOT NULL,
+                 filename TEXT,
+                 mime TEXT,
+                 data BLOB NOT NULL,
+                 PRIMARY KEY (account_id, email_id, attachment_id)
+             );
+             CREATE TABLE zip_attachments (
+                 account_id TEXT NOT NULL,
+                 email_id TEXT NOT NULL,
+                 attachment_id TEXT NOT NULL,
+                 filename TEXT,
+                 data BLOB NOT NULL,
+                 PRIMARY KEY (account_id, email_id, attachment_id)
+             );
+             INSERT INTO accounts (id, email) VALUES ('acct-1', 'a1@ex.test'), ('acct-2', 'a2@ex.test');
+             INSERT INTO messages (id, account_id) VALUES ('m-1', 'acct-1'), ('m-2', 'acct-2');
+             INSERT INTO attachment_bytes VALUES ('acct-1', 'm-1', 'att-1', 'a.txt', 'text/plain', X'61'),
+                                                 ('acct-2', 'm-2', 'att-2', 'b.txt', 'text/plain', X'62');
+             INSERT INTO zip_attachments VALUES ('acct-1', 'm-1', 'z-1', 'a.zip', X'504b'),
+                                                ('acct-2', 'm-2', 'z-2', 'b.zip', X'504b');",
+        )
+        .unwrap();
+
+        remove_account(&mut db, "acct-1").unwrap();
+
+        let count = |conn: &Connection, table: &str, acct: &str| -> i64 {
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1"),
+                [acct],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count(&db, "attachment_bytes", "acct-1"), 0);
+        assert_eq!(count(&db, "zip_attachments", "acct-1"), 0);
+        assert_eq!(count(&db, "attachment_bytes", "acct-2"), 1);
+        assert_eq!(count(&db, "zip_attachments", "acct-2"), 1);
+
+        // Removing an account when attachment_bytes / zip_attachments tables are absent must still succeed.
+        db.execute_batch("DROP TABLE attachment_bytes; DROP TABLE zip_attachments;")
+            .unwrap();
+        remove_account(&mut db, "acct-2").unwrap();
+        let remaining_accts: i64 = db
+            .query_row("SELECT COUNT(*) FROM accounts WHERE id = 'acct-2'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining_accts, 0);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

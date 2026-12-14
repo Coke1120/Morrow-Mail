@@ -536,10 +536,11 @@ pub fn parse_rfc2822_date_to_iso(raw: &str) -> Option<String> {
         0
     };
 
-    let days = days_from_civil(year, month, day);
-    let unix_secs =
-        days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(sec_clamped)
-            - tz_offset_secs;
+    let days = days_from_civil(year, month, day)?;
+    let unix_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(sec_clamped))?
+        .checked_sub(tz_offset_secs)?;
     Some(format_unix_iso(unix_secs))
 }
 
@@ -568,14 +569,19 @@ fn parse_tz_offset(tz: &str) -> Option<i64> {
     }
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
+fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y.checked_sub(i64::from(m <= 2))?;
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
     let m = i64::from(m);
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -618,5 +624,20 @@ mod tests {
         let eml = b"From: a@b.test\r\nDate: Tue, 08 Dec 2026 10:00:00 +1\xe90\r\n\r\nhi";
         let parsed = parse(eml).unwrap();
         assert!(parsed["date"].is_null());
+    }
+
+    #[test]
+    fn r10_days_from_civil_and_rfc2822_reject_overflow() {
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
+        assert_eq!(days_from_civil((i64::MAX / 400) * 400, 1, 1), None);
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Thu, 01 Jan 999999999999999 00:00:00 +0000"),
+            None
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Tue, 08 Dec 2026 10:00:00 +0000"),
+            Some("2026-12-08T10:00:00.000Z".to_owned())
+        );
     }
 }
