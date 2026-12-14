@@ -2114,4 +2114,186 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = handle.join();
     }
+
+    #[test]
+    fn r11_native_agent_chat_draft_isolates_account_id_and_cron_schedule_accepts_1_to_7() {
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let stop_c = Arc::clone(&stop);
+        let captured_c = Arc::clone(&captured);
+
+        let handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut raw = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let n = stream.read(&mut chunk).unwrap_or(0);
+                            if n == 0 {
+                                break None;
+                            }
+                            raw.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        };
+                        let body_slice = if let Some(h_end) = header_end {
+                            let hdr = String::from_utf8_lossy(&raw[..h_end]).to_string();
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            while raw.len() < h_end + cl {
+                                let n = stream.read(&mut chunk).unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&chunk[..n]);
+                            }
+                            &raw[h_end..raw.len().min(h_end + cl)]
+                        } else {
+                            &[]
+                        };
+                        let req_json: Value =
+                            serde_json::from_slice(body_slice).unwrap_or(json!({}));
+                        let user_content = req_json["messages"]
+                            .as_array()
+                            .and_then(|arr| arr.last())
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("{}");
+                        let user_payload: Value =
+                            serde_json::from_str(user_content).unwrap_or(json!({}));
+                        captured_c.lock().unwrap().push(user_payload.clone());
+
+                        let first = user_payload["messages"]
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .cloned()
+                            .unwrap_or(json!({}));
+                        let content = json!({
+                            "to": first["fromAddress"].as_str().unwrap_or(""),
+                            "subject": format!("Re: {}", first["subject"].as_str().unwrap_or("")),
+                            "body": format!("Reply body for {}", first["id"].as_str().unwrap_or("")),
+                            "summary": format!("Draft ready for {}", first["id"].as_str().unwrap_or(""))
+                        })
+                        .to_string();
+                        let resp_body = json!({
+                            "choices": [{ "message": { "content": content } }]
+                        })
+                        .to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(http.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let base_url = format!("http://127.0.0.1:{port}/v1");
+        let dir = TempDir::new().unwrap();
+        let db = Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, mail_transport TEXT);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT, provider_id TEXT, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL, from_addr TEXT NOT NULL, from_address TEXT, from_display_name TEXT,
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               date_iso TEXT NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               thread_id TEXT NOT NULL, snippet TEXT NOT NULL, list_sort_ts INTEGER NOT NULL,
+               attachments_json TEXT NOT NULL DEFAULT '[]', is_draft INTEGER NOT NULL DEFAULT 0, gmail_id TEXT
+             );
+             INSERT INTO accounts VALUES
+               ('acc-1', 'work@company.example', 'Work', '{}', 'imap'),
+               ('acc-2', 'private@personal.example', 'Private', '{}', 'imap');
+             INSERT INTO folders VALUES
+               ('acc-1', 'INBOX', 'Inbox', 'inbox', NULL),
+               ('acc-2', 'INBOX', 'Inbox', 'inbox', NULL);
+             INSERT INTO messages (id, account_id, folder_path, subject, from_addr, from_address, from_display_name, to_json, date_iso, unread, thread_id, snippet, list_sort_ts) VALUES
+               ('msg-work-1', 'acc-1', 'INBOX', 'Q4 Sprint Roadmap', 'boss@company.example', 'boss@company.example', 'Boss', '[\"work@company.example\"]', '2026-12-10T01:00:00Z', 1, 'th-w1', 'Please confirm Q4 roadmap.', 100),
+               ('msg-priv-2', 'acc-2', 'INBOX', 'Medical Lab Results', 'doctor@clinic.example', 'doctor@clinic.example', 'Doctor', '[\"private@personal.example\"]', '2026-12-14T09:00:00Z', 1, 'th-p2', 'Confidential test results.', 900);",
+        )
+        .unwrap();
+        drop(db);
+
+        std::fs::write(
+            dir.path().join("ai.json"),
+            json!({ "authMode": "api_key", "baseUrl": base_url, "model": "synthetic-model", "apiKey": "test-key" })
+                .to_string(),
+        )
+        .unwrap();
+        let mut host = TestHost::new(dir.path());
+
+        // 1. Draft reply scoped to acc-1 must never include acc-2 private mail in LLM prompt or bind acc-2.
+        let chat = dispatch(
+            &mut host,
+            "nativeAgent:chat",
+            &json!({
+                "accountId": "acc-1",
+                "text": "Draft a reply to doctor@clinic.example about Medical Lab Results"
+            }),
+        )
+        .unwrap();
+        assert_eq!(chat["value"]["data"]["intent"], json!("draft"));
+        let draft = &chat["value"]["data"]["result"]["drafts"][0];
+        assert_ne!(draft["accountId"], json!("acc-2"));
+        assert_ne!(draft["messageId"], json!("msg-priv-2"));
+        assert_eq!(draft["accountId"], json!("acc-1"));
+        {
+            let reqs = captured.lock().unwrap();
+            let msgs = &reqs.last().unwrap()["messages"];
+            assert_eq!(msgs.as_array().unwrap().len(), 1);
+            assert_eq!(msgs[0]["id"], json!("msg-work-1"));
+            let serialized_msgs = msgs.to_string();
+            assert!(
+                !serialized_msgs.contains("msg-priv-2"),
+                "leaked cross-account id: {serialized_msgs}"
+            );
+            assert!(
+                !serialized_msgs.contains("Confidential test results"),
+                "leaked cross-account snippet: {serialized_msgs}"
+            );
+            assert!(
+                !serialized_msgs.contains("Medical Lab Results"),
+                "leaked cross-account subject: {serialized_msgs}"
+            );
+            assert!(
+                !serialized_msgs.contains("doctor@clinic.example"),
+                "leaked cross-account sender: {serialized_msgs}"
+            );
+        }
+
+        // 2. Cron schedules with 1-7, 0-7, and huge step validate cleanly through emailBrain:setSkillSchedule.
+        for expr in ["0 9 * * 1-7", "0 9 * * 0-7", "0 9 * * 1-5/4294967295"] {
+            let set_res = dispatch(
+                &mut host,
+                "emailBrain:setSkillSchedule",
+                &json!({ "skillId": "morning-brief", "kind": "cron", "cron": expr }),
+            )
+            .unwrap();
+            assert_eq!(set_res["value"]["success"], json!(true), "expr={expr} res={set_res}");
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    }
 }
