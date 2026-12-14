@@ -318,11 +318,20 @@ let localFilterSearchOrigin = null;
 const filterSelection = new Map();
 let mailboxNavigationGen = 0;
 const LIST_PAGE_SIZE = 200;
+const OPEN_SPINNER_DELAY_MS = 95;
 let openGen = 0;
 let pendingOpenId = "";
 const readerHistory = window.morrowReaderNavigation?.history();
 let readerAttachmentReturn = null;
 let pendingOpenBody = false;
+let pendingOpenTimer = null;
+
+function clearPendingOpenTimer() {
+  if (pendingOpenTimer !== null) {
+    clearTimeout(pendingOpenTimer);
+    pendingOpenTimer = null;
+  }
+}
 let shellLocalLinkBound = false;
 const latestBodies = new Map();
 const BODY_CACHE_LIMITS = Object.freeze({ entries: 32, bytes: 8 * 1024 * 1024, entryBytes: 2 * 1024 * 1024 });
@@ -2457,6 +2466,7 @@ function openMailColumnMenu(event, anchor) {
   const bounds = menu.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(keyboard ? rect.left : event.clientX, window.innerWidth - bounds.width - 8)) + "px";
   menu.style.top = Math.max(8, Math.min(keyboard ? rect.bottom : event.clientY, window.innerHeight - bounds.height - 8)) + "px";
+  motionApi()?.menuIn?.(menu, "top");
   menu.querySelector("button:not(:disabled)")?.focus();
 }
 function moveMailColumn(key, direction, includeHidden = false) {
@@ -4895,11 +4905,125 @@ function saveMailView(pref) {
   return mailViewSave;
 }
 
+const buttonBusyCounts = new WeakMap();
+function setButtonBusy(target, busy, className = "is-fetching") {
+  const btn = typeof target === "string" ? $(target) : target;
+  if (!btn || !btn.classList || typeof btn.setAttribute !== "function") return;
+  const next = Math.max(0, (buttonBusyCounts.get(btn) || 0) + (busy ? 1 : -1));
+  if (next > 0) buttonBusyCounts.set(btn, next);
+  else buttonBusyCounts.delete(btn);
+  const active = next > 0;
+  btn.classList.toggle(className, active);
+  btn.setAttribute("aria-busy", active ? "true" : "false");
+}
+
+function suppressBodySync(suppressed) {
+  const control = $("sync-control");
+  if (!control || !control.classList) return;
+  control.classList.toggle("is-body-sync-suppressed", !!suppressed);
+  if (suppressed && control.dataset) delete control.dataset.bodySyncActive;
+}
+
+function positionBodySync() {
+  const control = $("sync-control"), button = $("refresh"), panel = $("body-sync"), listHead = $("list-head");
+  if (!panel || !panel.classList) return;
+  panel.classList.remove("body-sync--align-left", "body-sync--align-right");
+  if (state.view !== "mail" || panel.hidden || !control || !button || !listHead) return;
+  if (typeof button.getBoundingClientRect !== "function" || typeof listHead.getBoundingClientRect !== "function") return;
+  const headRect = listHead.getBoundingClientRect();
+  const btnRect = button.getBoundingClientRect();
+  if (!headRect.width || !btnRect.width) return;
+  const chipsOpen = !!($("list-chips") && !$("list-chips").hidden);
+  const panelWidth = Math.min(340, Math.max(120, headRect.width - 16));
+  const overflowRight = (btnRect.left + panelWidth) - (headRect.right - 8);
+  const overflowLeft = (headRect.left + 8) - (btnRect.right - panelWidth);
+  if (chipsOpen) {
+    if (overflowLeft > 0 && overflowRight <= overflowLeft) {
+      panel.classList.add("body-sync--align-left");
+    }
+  } else if (overflowRight > 0 && overflowLeft <= overflowRight) {
+    panel.classList.add("body-sync--align-right");
+  }
+}
+
+function wireSyncDropdown() {
+  const control = $("sync-control"), button = $("refresh");
+  if (!control || !control.dataset || control.dataset.dropdownWired || typeof control.addEventListener !== "function") return;
+  control.dataset.dropdownWired = "1";
+  let suppressingEscape = false;
+  const isHovered = () => !!(typeof control.matches === "function" && control.matches(":hover"));
+  const isFocusedWithin = () => !!(typeof control.matches === "function" && control.matches(":focus-within"));
+  const onActivate = () => {
+    if (suppressingEscape) return;
+    const wasActive = control.dataset.bodySyncActive === "1" && !control.classList?.contains?.("is-body-sync-suppressed");
+    suppressBodySync(false);
+    closeMailViewMenu(false);
+    if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+    positionBodySync();
+    const panel = $("body-sync");
+    if (!wasActive && panel && !panel.hidden) {
+      control.dataset.bodySyncActive = "1";
+      motionApi()?.menuIn?.($("body-sync-scroll"), "top");
+    }
+  };
+  control.addEventListener("pointerenter", () => {
+    suppressingEscape = false;
+    onActivate();
+  });
+  control.addEventListener("focusin", () => {
+    if (suppressingEscape) return;
+    onActivate();
+  });
+  control.addEventListener("pointerleave", () => {
+    const stillFocused = isFocusedWithin();
+    if (!stillFocused && control.dataset) delete control.dataset.bodySyncActive;
+    const menu = $("mail-view-menu");
+    if (!stillFocused && (!menu || menu.hidden)) suppressBodySync(false);
+  });
+  control.addEventListener("focusout", (event) => {
+    if (control.contains && control.contains(event?.relatedTarget)) return;
+    const hovering = isHovered();
+    if (!hovering && control.dataset) delete control.dataset.bodySyncActive;
+    if (suppressingEscape || hovering) return;
+    const menu = $("mail-view-menu");
+    if (!menu || menu.hidden) suppressBodySync(false);
+  });
+  control.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const bodies = $("body-sync");
+    const suppressed = control.classList?.contains?.("is-body-sync-suppressed");
+    if (!bodies || bodies.hidden || suppressed) return;
+    event.preventDefault();
+    event.stopPropagation();
+    suppressingEscape = true;
+    suppressBodySync(true);
+    try {
+      if (button && document.activeElement && control.contains && control.contains(document.activeElement)) {
+        if (document.activeElement !== button) button.focus?.({ preventScroll: true });
+        else button.blur?.();
+      }
+    } finally {
+      suppressingEscape = false;
+    }
+  });
+  if (button && typeof button.addEventListener === "function") {
+    button.addEventListener("click", () => {
+      closeMailViewMenu(false);
+      if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+    });
+  }
+}
+
 function closeMailViewMenu(restoreFocus = false) {
-  const menu = $("mail-view-menu"), opener = $("mail-view-open");
+  const menu = $("mail-view-menu"), opener = $("mail-view-open"), control = $("mail-view-control");
+  if (control && control.classList) control.classList.remove("is-open");
   if (!menu || !opener || menu.hidden) return;
   menu.hidden = true;
   opener.setAttribute("aria-expanded", "false");
+  const syncControl = $("sync-control");
+  if (syncControl && !(typeof syncControl.matches === "function" && syncControl.matches(":hover, :focus-within"))) {
+    suppressBodySync(false);
+  }
   if (restoreFocus) opener.focus({ preventScroll: true });
 }
 
@@ -4907,8 +5031,12 @@ function wireMailView() {
   const control = $("mail-view-control"), menu = $("mail-view-menu"), opener = $("mail-view-open");
   if (!control || control.dataset.wired) return;
   control.dataset.wired = "1";
+  wireSyncDropdown();
   const items = [...menu.querySelectorAll("[data-mail-view]")];
   const open = (last = false) => {
+    suppressBodySync(true);
+    if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+    control.classList?.add("is-open");
     menu.classList.remove("mail-view-menu--align-left");
     menu.hidden = false;
     opener.setAttribute("aria-expanded", "true");
@@ -4920,8 +5048,17 @@ function wireMailView() {
         menu.classList.add("mail-view-menu--align-left");
       }
     }
+    motionApi()?.menuIn?.(menu, "top");
     (last ? items[items.length - 1] : items.find(item => item.getAttribute("aria-checked") === "true") || items[0]).focus();
   };
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("toggle", (event) => {
+      if (event.target?.classList?.contains?.("compact-menu") && event.target.matches?.(":popover-open")) {
+        closeMailViewMenu(false);
+        suppressBodySync(true);
+      }
+    }, true);
+  }
   opener.addEventListener("click", () => { if (menu.hidden) open(); else closeMailViewMenu(); });
   opener.addEventListener("keydown", event => {
     if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
@@ -9305,8 +9442,10 @@ async function refreshBodySyncStatus() {
 }
 
 let syncDetailTimer = null;
+let refreshButtonActive = 0;
 function paintSyncControl() {
   clearTimeout(syncDetailTimer);
+  wireSyncDropdown();
   const button = $("refresh");
   const label = $("sync-label");
   const detail = $("sync-detail");
@@ -9326,10 +9465,12 @@ function paintSyncControl() {
   if (label) label.textContent = word;
   if (button) {
     const busy = mail && !state.outbox && !!(sync && sync.state === "syncing");
+    const fetching = !busy && refreshButtonActive > 0;
     const nativeTip = !state.accounts.length && mail && !local ? "Connect an account to sync mail." : text;
     button.disabled = mail && !local && (!state.accounts.length || busy);
-    button.classList.toggle("is-syncing", busy);
-    button.setAttribute("aria-busy", busy ? "true" : "false");
+    button.classList?.toggle("is-syncing", busy);
+    button.classList?.toggle("is-fetching", fetching);
+    button.setAttribute("aria-busy", (busy || fetching) ? "true" : "false");
     button.setAttribute("aria-label", `${word}. ${text}`);
     const line = $("sync-tip-line");
     if (line) line.textContent = nativeTip;
@@ -9444,6 +9585,7 @@ function refreshLog() {
 }
 async function readSupportLog() {
   const status = $("log-status");
+  setButtonBusy("log-refresh", true, "is-fetching");
   try {
     const data = await call("host:getDebugLog", { limit: 200 });
     const lines = data && Array.isArray(data.lines) ? data.lines : [];
@@ -9452,6 +9594,8 @@ async function readSupportLog() {
   } catch (error) {
     paintLog(debugLines);
     status.textContent = "Host log unavailable; only recent renderer lines are shown. " + redactDebugText(error.message);
+  } finally {
+    setButtonBusy("log-refresh", false, "is-fetching");
   }
 }
 function previewSupportLog() {
@@ -9823,6 +9967,31 @@ function searchPreviewLine(email) {
   return label + (fullBodyAvailable ? "" : " (full body unavailable)") + ": " + preview.text;
 }
 
+function syncRowOpeningState(row, emailId) {
+  if (!row || !row.classList) return false;
+  const opening = !!pendingOpenId && String(pendingOpenId) === String(emailId);
+  row.classList.toggle("is-opening", opening);
+  const button = typeof row.querySelector === "function" ? row.querySelector("button.message") : null;
+  if (button) {
+    if (opening) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
+  }
+  const gutter = button?.querySelector?.(".gutter") || row.querySelector?.(".gutter");
+  if (!gutter) return opening;
+  let spin = gutter.querySelector?.(".row-opening-spin");
+  if (opening) {
+    if (!spin && typeof document.createElement === "function") {
+      spin = document.createElement("span");
+      spin.className = "row-opening-spin";
+      spin.setAttribute("aria-hidden", "true");
+      gutter.appendChild(spin);
+    }
+  } else if (spin) {
+    spin.remove();
+  }
+  return opening;
+}
+
 function messageRow(email, mailbox = null, columns = visibleMailColumns(), location = "") {
   ensureMailListDelegation($("message-list"));
   const row = document.createElement("div");
@@ -9944,6 +10113,7 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     if (email.outboxStatus === "sending") undo.disabled = true;
     actions.replaceChildren(undo);
     row.append(button, actions);
+    syncRowOpeningState(row, email.id);
     return row;
   }
   if (state.query) {
@@ -9953,6 +10123,7 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     actions.prepend(reveal);
   }
   paintRowStar(row, !!email.isStarred);
+  syncRowOpeningState(row, email.id);
   return row;
 }
 
@@ -10634,7 +10805,7 @@ function renderList() {
           }
         }
         cached = { row, stamp, starred: !!email.isStarred, replied: email.replied, forwarded: email.forwarded, hasAttachments: email.hasAttachments === true,
-          selected: selected.has(email.id), current: readerCurrentId() === email.id };
+          selected: selected.has(email.id), current: readerCurrentId() === email.id, opening: !!pendingOpenId && String(pendingOpenId) === String(email.id) };
         messageRows.set(key, cached);
       }
       const row = cached.row;
@@ -10663,6 +10834,10 @@ function renderList() {
         const button = row.querySelector("button.message");
         if (current) button.setAttribute("aria-current", "true");
         else button.removeAttribute("aria-current");
+      }
+      const opening = !!pendingOpenId && String(pendingOpenId) === String(email.id);
+      if (cached.opening !== opening) {
+        cached.opening = syncRowOpeningState(row, email.id);
       }
       const next = previous ? previous.nextElementSibling : list.firstElementChild;
       if (next !== row) list.insertBefore(row, next);
@@ -13852,6 +14027,7 @@ function openUndoDetails() {
   }
   paintUndoDetails();
   pop.hidden = false;
+  motionApi()?.menuIn?.(pop, "bottom");
   clearStatusTimer();
   const button = $("undo-details");
   if (button && typeof button.setAttribute === "function") button.setAttribute("aria-expanded", "true");
@@ -14928,8 +15104,12 @@ function paintListPaging() {
   }
   $("list-prev").disabled = state.listLoading || state.listFilterError || state.outbox || state.listOffset === 0;
   $("list-next").disabled = state.listLoading || state.listFilterError || end >= state.listTotal;
-  $("list-sync-more").hidden = !!state.outbox || state.allInbox || state.listSyncDone || selectedFolderNode()?.syncs === false;
-  $("list-sync-more").disabled = state.listLoading || currentFolderSync()?.state === "syncing";
+  const syncMore = $("list-sync-more");
+  const syncMoreBusy = !!(state.listLoading || currentFolderSync()?.state === "syncing");
+  syncMore.hidden = !!state.outbox || state.allInbox || state.listSyncDone || selectedFolderNode()?.syncs === false;
+  syncMore.disabled = syncMoreBusy;
+  syncMore.classList?.toggle("is-loading", syncMoreBusy);
+  syncMore.setAttribute?.("aria-busy", syncMoreBusy ? "true" : "false");
   $("list-page-status").textContent = state.listFilterError ? "Filter results unavailable"
     : state.listLoading ? "Loading messages…"
     : (state.emails.length ? `${(state.listOffset + 1).toLocaleString()}–${end.toLocaleString()} / ${state.listTotal.toLocaleString()} downloaded`
@@ -15540,6 +15720,7 @@ function placeMenu(menu, x, y, origin = document.activeElement) {
   const maxY = Math.max(8, window.innerHeight - rect.height - 8);
   menu.style.left = Math.min(Math.max(8, x), maxX) + "px";
   menu.style.top = Math.min(Math.max(8, y), maxY) + "px";
+  motionApi()?.menuIn?.(menu, "top");
   setTimeout(() => {
     if (menu.hidden || serial !== organizeMenuSerial) return;
     menu.dataset.open = "1";
@@ -17894,6 +18075,7 @@ function clearShellReaderLocalLink() {
 }
 
 function invalidateReaderOpen() {
+  clearPendingOpenTimer();
   readerAttachmentReturn = null;
   clearMessageSummary();
   clearShellReaderLocalLink();
@@ -17905,6 +18087,7 @@ function invalidateReaderOpen() {
 }
 
 function abandonOpen(emailId, message) {
+  clearPendingOpenTimer();
   pendingOpenId = "";
   pendingOpenBody = false;
   const known = listedMessage(emailId) || {};
@@ -18120,12 +18303,16 @@ function paintReaderPending(email) {
   const pane = $("reader");
   window.morrowReaderFind?.clear();
   window.morrowReaderLinks?.clear();
+  if (!pane) return;
+  pane.morrowReaderSignature = null;
+  if (typeof pane.replaceChildren !== "function") return;
   pane.replaceChildren();
   if (isReaderWindow()) pane.appendChild(readerCloseBar());
-  pane.setAttribute("aria-busy", "true");
+  pane.setAttribute?.("aria-busy", "true");
+  const pending = document.createElement("div");
+  if (!pending || typeof pending.setAttribute !== "function" || typeof pending.append !== "function") return;
   const heading = document.createElement("h2");
   heading.textContent = (email && email.subject) || "(no subject)";
-  const pending = document.createElement("div");
   pending.className = "body-pending";
   pending.setAttribute("role", "status");
   const spin = document.createElement("div");
@@ -18163,25 +18350,37 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     renderList();
     return;
   }
+  clearPendingOpenTimer();
   const gen = ++openGen;
   const currentOpen = () => {
     if (gen !== openGen) return false;
     if (!navigation?.isCurrent || navigation.isCurrent()) return true;
+    clearPendingOpenTimer();
     pendingOpenId = "";
+    pendingOpenBody = false;
     renderReader(false);
     renderList();
     return false;
   };
-  const showing = state.email && String(state.email.id) === String(emailId)
-    && (state.email.htmlBody || state.email.textBody);
-  const waitForBody = !cacheOnly && !showing && !listedHasBody(known) && !!(known && known.bodyComplete === false);
+  const showing = !!(state.email && String(state.email.id) === String(emailId)
+    && (state.email.htmlBody || state.email.textBody));
+  const waitForBody = !cacheOnly && !showing && ((known && known.bodyComplete === false) || !listedHasBody(known));
   if (state.email?.id !== emailId) {
     window.morrowReaderFind?.clear();
     window.morrowReaderLinks?.clear();
   }
   pendingOpenId = emailId;
   pendingOpenBody = waitForBody;
-  if (waitForBody) paintReaderPending(known);
+  if (waitForBody) {
+    paintReaderPending(known);
+  } else if (!cacheOnly && !showing) {
+    pendingOpenTimer = setTimeout(() => {
+      pendingOpenTimer = null;
+      if (!currentOpen() || String(pendingOpenId) !== String(emailId)) return;
+      pendingOpenBody = true;
+      paintReaderPending(known);
+    }, OPEN_SPINNER_DELAY_MS);
+  }
   renderList();
   let data;
   try {
@@ -18193,7 +18392,8 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
       ...(cacheOnly ? { cacheOnly: true } : {}), ...(full ? { full: true, retry: true } : {}) }, openForReader);
   } catch (error) {
     if (!currentOpen()) return;
-    if (cacheOnly) pendingOpenId = "";
+    clearPendingOpenTimer();
+    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, error instanceof Error ? error.message : String(error));
     throw error;
   }
@@ -18201,7 +18401,8 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   const email = data && data.email;
   if (!email || String(email.id) !== String(emailId) || (expectedAccountId && email.accountId !== expectedAccountId)) {
     const message = email ? "That message could not be loaded." : "That message is no longer in the mailbox.";
-    if (cacheOnly) pendingOpenId = "";
+    clearPendingOpenTimer();
+    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, message);
     throw Object.assign(new Error(message), { code: "email-gone" });
   }
@@ -18222,10 +18423,12 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   }
   if (email.bodyEpoch != null && !bodyIdentity(email)) {
     const message = "The mailbox connection changed. Reopen the message.";
-    if (cacheOnly) pendingOpenId = "";
+    clearPendingOpenTimer();
+    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, message);
     throw new Error(message);
   }
+  clearPendingOpenTimer();
   pendingOpenId = "";
   pendingOpenBody = false;
   noteBody(email);
@@ -19082,6 +19285,7 @@ function bindComposeTextColor(editor, applyColor, onBeforeOpen) {
     }
     palette.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
+    motionApi()?.menuIn?.(palette, "top");
     (active || colors[0]).focus();
   });
   for (const button of colors) button.addEventListener("click", () => {
@@ -21007,6 +21211,7 @@ function openComposeAi(options) {
   pop.hidden = false;
   if (pop.classList && typeof pop.classList.add === "function") pop.classList.add("open");
   if (btn && typeof btn.setAttribute === "function") btn.setAttribute("aria-expanded", "true");
+  motionApi()?.menuIn?.(pop, "top");
   paintComposeAi();
   if (options && options.focus === false) return;
   const prompt = $("ai-prompt");
@@ -22489,6 +22694,7 @@ function loadScheduled(options = {}) {
 
 async function readScheduled(request) {
   const gen = scheduledGen += 1;
+  setButtonBusy("scheduled-refresh", true, "is-fetching");
   try {
     const data = await call("mail:listScheduled", { summary: true, ...request, limit: 200 });
     if (gen !== scheduledGen) return;
@@ -22565,6 +22771,8 @@ async function readScheduled(request) {
     retry.onclick = () => loadScheduled();
     item.appendChild(retry);
     $("scheduled").appendChild(item);
+  } finally {
+    setButtonBusy("scheduled-refresh", false, "is-fetching");
   }
 }
 
@@ -23627,97 +23835,103 @@ async function removeAccount() {
 }
 
 async function refresh() {
-  if (state.view === "templates") return window.morrowMailTemplates?.reload();
-  const pages = { calendar: [loadCalendar, "Calendar refreshed."], agent: [() => loadAgent({ overlay: true }), "Agent refreshed."],
-    brain: [loadBrain, "Profile reloaded."], log: [refreshLog, "Log refreshed."],
-    features: [() => { paintFeatureCatalog(); paintShortcuts(); paintCli(); }, "Features refreshed."],
-    folders: [() => loadProviderFolders(accountGen), "Folders and labels refreshed."] };
-  if (pages[state.view]) {
-    const [load, receipt] = pages[state.view];
-    await load();
-    showStatus(receipt);
-    return;
-  }
-  if (state.outbox) {
-    await loadScheduled();
-    showStatus("Outbox is on this computer. It is not a mailbox folder.");
-    return;
-  }
-  if (state.allInbox) {
-    await loadList();
-    showStatus(allAccountMailSyncCopy());
-    return;
-  }
-  const account = selectedAccount();
-  if (!account || !state.folderId) return;
-  if (account.isLocal) { await loadLocalFolders(); renderAccounts(); await loadList(); showStatus("Local Folders refreshed from this computer."); return; }
-  const targetScope = {
-    accountId: account.id,
-    accountLabel: account.email || accountLabel(account),
-    folderId: state.folderId,
-    folderLabel: folderTitle(foldersOf(account), state.folderId),
-  };
-  const syncScopeKey = JSON.stringify([targetScope.accountId, targetScope.folderId || ""]);
-  const priorLastSuccessAt = state.syncScopes.get(syncScopeKey)?.lastSuccessAt;
-  beginSync({ phase: "fetching", ...targetScope });
+  refreshButtonActive += 1;
+  paintSyncControl();
   try {
-    const data = await call("mail:listFromNetwork", {
-      accountId: targetScope.accountId,
-      folderId: targetScope.folderId,
-      limit: LIST_PAGE_SIZE,
-      offset: state.listOffset,
-    });
-    let landedStatus = false;
-    if (data && data.sync) {
-      const now = Date.now();
-      const incoming = { ...targetScope, ...data.sync };
-      if (!incoming.state || incoming.state === "syncing") {
-        incoming.state = "done";
-        incoming.phase = "";
-        incoming.message = "";
-        incoming.lastSuccessAt = incoming.lastSuccessAt || now;
-        incoming.updatedAt = now;
-      } else if (incoming.state === "done" && !incoming.lastSuccessAt) {
-        incoming.lastSuccessAt = now;
+    if (state.view === "templates") return await window.morrowMailTemplates?.reload();
+    const pages = { calendar: [loadCalendar, "Calendar refreshed."], agent: [() => loadAgent({ overlay: true }), "Agent refreshed."],
+      brain: [loadBrain, "Profile reloaded."], log: [refreshLog, "Log refreshed."],
+      features: [() => { paintFeatureCatalog(); paintShortcuts(); paintCli(); }, "Features refreshed."],
+      folders: [() => loadProviderFolders(accountGen), "Folders and labels refreshed."] };
+    if (pages[state.view]) {
+      const [load, receipt] = pages[state.view];
+      await load();
+      showStatus(receipt);
+      return;
+    }
+    if (state.outbox) {
+      await loadScheduled();
+      showStatus("Outbox is on this computer. It is not a mailbox folder.");
+      return;
+    }
+    if (state.allInbox) {
+      await loadList();
+      showStatus(allAccountMailSyncCopy());
+      return;
+    }
+    const account = selectedAccount();
+    if (!account || !state.folderId) return;
+    if (account.isLocal) { await loadLocalFolders(); renderAccounts(); await loadList(); showStatus("Local Folders refreshed from this computer."); return; }
+    const targetScope = {
+      accountId: account.id,
+      accountLabel: account.email || accountLabel(account),
+      folderId: state.folderId,
+      folderLabel: folderTitle(foldersOf(account), state.folderId),
+    };
+    const syncScopeKey = JSON.stringify([targetScope.accountId, targetScope.folderId || ""]);
+    const priorLastSuccessAt = state.syncScopes.get(syncScopeKey)?.lastSuccessAt;
+    beginSync({ phase: "fetching", ...targetScope });
+    try {
+      const data = await call("mail:listFromNetwork", {
+        accountId: targetScope.accountId,
+        folderId: targetScope.folderId,
+        limit: LIST_PAGE_SIZE,
+        offset: state.listOffset,
+      });
+      let landedStatus = false;
+      if (data && data.sync) {
+        const now = Date.now();
+        const incoming = { ...targetScope, ...data.sync };
+        if (!incoming.state || incoming.state === "syncing") {
+          incoming.state = "done";
+          incoming.phase = "";
+          incoming.message = "";
+          incoming.lastSuccessAt = incoming.lastSuccessAt || now;
+          incoming.updatedAt = now;
+        } else if (incoming.state === "done" && !incoming.lastSuccessAt) {
+          incoming.lastSuccessAt = now;
+        }
+        if (!incoming.lastSuccessAt && priorLastSuccessAt) incoming.lastSuccessAt = priorLastSuccessAt;
+        if (!incoming.updatedAt) incoming.updatedAt = now;
+        rememberSyncStatus(incoming);
+        landedStatus = true;
+      } else {
+        const scoped = state.syncScopes.get(syncScopeKey);
+        if (!scoped || scoped.state === "syncing") {
+          const now = Date.now();
+          rememberSyncStatus({
+            ...targetScope,
+            state: "done",
+            lastSuccessAt: now,
+            updatedAt: now,
+          });
+          landedStatus = true;
+        }
       }
-      if (!incoming.lastSuccessAt && priorLastSuccessAt) incoming.lastSuccessAt = priorLastSuccessAt;
-      if (!incoming.updatedAt) incoming.updatedAt = now;
-      rememberSyncStatus(incoming);
-      landedStatus = true;
-    } else {
+      await loadAccounts();
+      paintSyncControl();
+      const settled = state.syncScopes.get(syncScopeKey);
+      if (landedStatus && settled && settled.state !== "syncing") {
+        const line = syncDetail(settled) || syncStatusLabel(settled);
+        if (line) pushDebug("sync", line);
+      }
+    } catch (error) {
+      finishLocalSync("error", error, targetScope);
+      throw error;
+    } finally {
       const scoped = state.syncScopes.get(syncScopeKey);
-      if (!scoped || scoped.state === "syncing") {
+      if (scoped && scoped.state === "syncing") {
         const now = Date.now();
         rememberSyncStatus({
           ...targetScope,
+          ...(priorLastSuccessAt ? { lastSuccessAt: priorLastSuccessAt } : {}),
           state: "done",
-          lastSuccessAt: now,
           updatedAt: now,
         });
-        landedStatus = true;
       }
     }
-    await loadAccounts();
-    paintSyncControl();
-    const settled = state.syncScopes.get(syncScopeKey);
-    if (landedStatus && settled && settled.state !== "syncing") {
-      const line = syncDetail(settled) || syncStatusLabel(settled);
-      if (line) pushDebug("sync", line);
-    }
-  } catch (error) {
-    finishLocalSync("error", error, targetScope);
-    throw error;
   } finally {
-    const scoped = state.syncScopes.get(syncScopeKey);
-    if (scoped && scoped.state === "syncing") {
-      const now = Date.now();
-      rememberSyncStatus({
-        ...targetScope,
-        ...(priorLastSuccessAt ? { lastSuccessAt: priorLastSuccessAt } : {}),
-        state: "done",
-        updatedAt: now,
-      });
-    }
+    refreshButtonActive = Math.max(0, refreshButtonActive - 1);
     paintSyncControl();
   }
 }
@@ -25923,6 +26137,7 @@ async function fetchAiModels() {
   const input = aiSettingsDraft();
   const context = chatgptSettings?.context?.();
   const choicesRevision = aiModelChoicesRevision;
+  setButtonBusy("ai-fetch", true, "is-fetching");
   setAiStatus(aiDirty() ? "Fetching models with the unsaved values in this form…" : "Fetching models…", false);
   try {
     if (aiAuthDraft().authMode === "chatgpt") {
@@ -25948,6 +26163,8 @@ async function fetchAiModels() {
   } catch (error) {
     if (input.authMode !== "chatgpt" && choicesRevision !== aiModelChoicesRevision) return;
     if (aiRequestCurrent(operation, view, input, context)) setAiStatus(error instanceof Error ? error.message : String(error), true);
+  } finally {
+    setButtonBusy("ai-fetch", false, "is-fetching");
   }
 }
 
@@ -25956,6 +26173,7 @@ async function testAiConnection() {
   const view = aiViewRevision;
   const input = aiSettingsDraft();
   const context = chatgptSettings?.context?.();
+  setButtonBusy("ai-test", true, "is-loading");
   setAiStatus("Checking the saved connection…", false);
   try {
     const result = await api.invoke("host:aiTest", { ...input, ...(input.authMode === "chatgpt" ? { accountId: chatgptSettings.accountId() } : {}) });
@@ -25968,6 +26186,8 @@ async function testAiConnection() {
   } catch (error) {
     if (aiRequestCurrent(operation, view, input, context)) setAiStatus(error instanceof Error ? error.message : String(error), true);
     else if (operation === aiOperation && view === aiViewRevision) setAiStatus("Settings changed. Test the current settings again.", false);
+  } finally {
+    setButtonBusy("ai-test", false, "is-loading");
   }
 }
 
@@ -26320,9 +26540,12 @@ function paintMailVacation() {
   $("mail-ooo-status").setAttribute("aria-label", detail);
   $("mail-ooo-status").setAttribute("aria-busy", pending || entry?.retrying ? "true" : "false");
   $("mail-ooo-manage").setAttribute("aria-label", "Manage Out of Office for " + account.email);
-  $("mail-ooo-refresh").setAttribute("aria-label", "Refresh Out of Office status for " + account.email);
-  $("mail-ooo-refresh").disabled = pending;
-  $("mail-ooo-refresh").hidden = !!compact;
+  const oooRefresh = $("mail-ooo-refresh");
+  oooRefresh.setAttribute("aria-label", "Refresh Out of Office status for " + account.email);
+  oooRefresh.disabled = pending;
+  oooRefresh.hidden = !!compact;
+  oooRefresh.classList?.toggle("is-fetching", !!pending);
+  oooRefresh.setAttribute?.("aria-busy", pending ? "true" : "false");
 }
 function releaseVacationRetry(accountId) {
   if (!accountId) return;
@@ -31451,8 +31674,16 @@ function setAgentBusy(busy) {
   const send = $("agent-send");
   const triage = $("agent-triage");
   const input = $("agent-input");
-  if (send) send.disabled = busy;
-  if (triage) triage.disabled = busy;
+  if (send) {
+    send.disabled = busy;
+    send.classList?.toggle("is-loading", !!busy);
+    send.setAttribute?.("aria-busy", busy ? "true" : "false");
+  }
+  if (triage) {
+    triage.disabled = busy;
+    triage.classList?.toggle("is-loading", !!busy);
+    triage.setAttribute?.("aria-busy", busy ? "true" : "false");
+  }
   if (input) input.disabled = busy;
   syncAgentPageBusy();
 }
