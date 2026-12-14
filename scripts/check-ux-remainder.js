@@ -1040,6 +1040,122 @@ async function runW23Checks() {
         dtDom.window.close();
       }
     }
+
+    // R8-W2 regression: mail-templates catches sanitizer style-budget throws without stale previews or uncaught exceptions
+    {
+      const oversizedHtml = '<style>p{font-family:"' + 'x'.repeat(10000) + '"}</style>'
+        + '<p>Oversized body</p>'.repeat(30);
+      const templates = [
+        { id: 'tpl-a', name: 'Alpha', subject: 'Sub Alpha', htmlBody: '<p>Valid A</p>' },
+        { id: 'tpl-bad', name: 'Beta', subject: 'Sub Beta', htmlBody: oversizedHtml },
+        { id: 'tpl-c', name: 'Gamma', subject: 'Sub Gamma', htmlBody: '<p>Valid C</p>' },
+      ];
+      let presentCalls = 0;
+      const tplFixture = bootDom({
+        role: 'main',
+        url: 'https://fixture.invalid/?role=compose',
+        invoke: async (channel) => {
+          if (channel === 'mail:listTemplates') return { success: true, data: templates };
+          return { success: true, data: null };
+        },
+      });
+      try {
+        const win = tplFixture.window;
+        const doc = tplFixture.document;
+        if (!win.CSS || !win.CSS.highlights) {
+          const hl = new Map();
+          win.CSS = { highlights: { set: (k, v) => hl.set(k, v), get: k => hl.get(k), delete: k => hl.delete(k), has: k => hl.has(k), clear: () => hl.clear() } };
+        }
+        if (typeof win.matchMedia !== 'function') {
+          win.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
+        }
+        const tplComposeEditor = doc.getElementById('compose-editor');
+        if (tplComposeEditor && tplComposeEditor.isContentEditable === undefined) {
+          Object.defineProperty(tplComposeEditor, 'isContentEditable', {
+            configurable: true,
+            get() { return this.getAttribute('contenteditable') === 'true'; },
+          });
+        }
+        tplFixture.run(`
+          state.accounts = [{ id: 'box-1', email: 'me@example.test', platform: 'imap', bodyEpoch: 0, folders: { primary: [], more: [] } }];
+          state.accountId = 'box-1';
+          state.composeInputVersions = { to: 0, cc: 0, bcc: 0, subject: 0, body: 0 };
+          wire();
+          presentCompose = async () => { globalThis.__presentCalls = (globalThis.__presentCalls || 0) + 1; };
+        `);
+        doc.getElementById('rail-templates').click();
+        await new Promise(r => setImmediate(r));
+        const buttons = [...doc.querySelectorAll('#templates-list button')];
+        assert.equal(buttons.length, 3);
+
+        // 1. selectTemplate clears old preview and catches oversized style throw
+        buttons[0].click();
+        assert.equal(doc.getElementById('template-title').textContent, 'Alpha');
+        assert.equal(doc.getElementById('template-preview').textContent, 'Valid A');
+        buttons[1].click();
+        assert.equal(doc.getElementById('template-title').textContent, 'Beta');
+        assert.equal(doc.getElementById('template-subject').textContent, 'Sub Beta');
+        assert.doesNotMatch(doc.getElementById('template-preview').textContent, /Valid A/);
+        assert.equal(doc.getElementById('templates-status').classList.contains('error'), true);
+        assert.match(doc.getElementById('templates-status').textContent, /Quoted HTML style limit exceeded/);
+
+        // 2. openEditor and writeEmail catch oversized style throw cleanly
+        doc.getElementById('template-edit-open').click();
+        assert.equal(doc.getElementById('template-edit').open, false);
+        assert.equal(doc.getElementById('template-body').innerHTML, '');
+        assert.match(doc.getElementById('templates-status').textContent, /Quoted HTML style limit exceeded/);
+
+        await doc.getElementById('template-write').onclick();
+        presentCalls = tplFixture.run('globalThis.__presentCalls || 0');
+        assert.equal(presentCalls, 0);
+        assert.match(doc.getElementById('templates-status').textContent, /Quoted HTML style limit exceeded/);
+
+        // Switching to valid template C clears error status and renders preview
+        buttons[2].click();
+        assert.equal(doc.getElementById('template-title').textContent, 'Gamma');
+        assert.equal(doc.getElementById('template-preview').textContent, 'Valid C');
+        assert.equal(doc.getElementById('templates-status').classList.contains('error'), false);
+
+        // 3. applyPicker catches oversized style throw without wiping compose editor or closing picker
+        tplFixture.run(`
+          state.composeMeta = { kind: 'new', accountId: 'box-1', fromAddress: 'me@example.test', ordinaryDraftResume: false };
+          state.composeSession = 1;
+          state.composeIdentity = { accountId: 'box-1', fromAddress: 'me@example.test' };
+          state.composeInitializing = false;
+          state.composePending = false;
+          state.composeQueued = false;
+          state.composeIdentityError = null;
+          state.draftWrite = null;
+          state.signatures = [];
+          $('compose-subject').value = 'Keep subject';
+          $('compose-editor').innerHTML = '<p>Keep existing</p>';
+          openDialog('compose');
+          morrowMailTemplates.syncComposeButton();
+        `);
+        doc.getElementById('compose-template-open').click();
+        await new Promise(r => setImmediate(r));
+        assert.equal(doc.getElementById('compose-template-picker').open, true);
+        const tplSelect = doc.getElementById('compose-template-select');
+        tplSelect.value = 'tpl-bad';
+        tplSelect.onchange();
+        doc.getElementById('compose-template-apply').click();
+        assert.equal(doc.getElementById('compose-template-picker').open, true);
+        assert.equal(doc.getElementById('compose-subject').value, 'Keep subject');
+        assert.match(doc.getElementById('compose-editor').textContent, /Keep existing/);
+        assert.equal(doc.getElementById('compose-template-status').classList.contains('error'), true);
+        assert.match(doc.getElementById('compose-template-status').textContent, /Quoted HTML style limit exceeded/);
+
+        tplSelect.value = 'tpl-a';
+        tplSelect.onchange();
+        assert.equal(doc.getElementById('compose-template-status').classList.contains('error'), false);
+        doc.getElementById('compose-template-apply').click();
+        assert.equal(doc.getElementById('compose-template-picker').open, false);
+        assert.equal(doc.getElementById('compose-subject').value, 'Sub Alpha');
+        assert.match(doc.getElementById('compose-editor').textContent, /Valid A/);
+      } finally {
+        tplFixture.dom.window.close();
+      }
+    }
   }
 }
 module.exports={run};

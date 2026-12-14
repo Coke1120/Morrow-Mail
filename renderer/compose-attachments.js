@@ -78,8 +78,6 @@ window.morrowCreateComposeInboxPicker = function ({ list, heading, newer, older,
   async function loadPage(picker, page) {
     if (!picker || picker.busy || !owns(picker) || page < 0 || page >= picker.cursors.length) return;
     picker.busy = true;
-    picker.selected.clear();
-    list.replaceChildren();
     sync(picker);
     status.textContent = "Checking stored Inbox files…";
     if (page !== picker.page) cancel.focus();
@@ -87,6 +85,7 @@ window.morrowCreateComposeInboxPicker = function ({ list, heading, newer, older,
       const result = await listPage(picker.review, picker.cursors[page]);
       if (!owns(picker)) return;
       if (!Array.isArray(result?.sources)) throw new Error("Could not list stored Inbox files.");
+      picker.selected.clear();
       picker.page = page;
       picker.cursors.length = page + 1;
       if (result.nextCursor) picker.cursors.push(result.nextCursor);
@@ -95,6 +94,7 @@ window.morrowCreateComposeInboxPicker = function ({ list, heading, newer, older,
         : result.nextCursor ? "No stored Inbox files on this page. Choose Older to keep looking." : "No stored Inbox files on this page.";
       if (document.activeElement === cancel) heading.focus();
     } catch (error) {
+      if (!owns(picker)) return;
       const retry = page > picker.page ? "Choose Older to try again."
         : page < picker.page ? "Choose Newer to try again." : "Reopen the picker to try again.";
       reportError(picker, error, retry);

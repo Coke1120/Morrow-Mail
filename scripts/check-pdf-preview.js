@@ -776,6 +776,62 @@ async function receivingDraftInboxPicker() {
   await confirm.listeners.click();
   assert.deepEqual(attachmentRows(), [local, olderLocal]);
   assert.ok(calls.every(({ channel }) => ["mail:openEmail", "mail:listFromCache", "mail:prepareDraft", "mail:cancelAttachmentRequest", "mail:uploadAttachment"].includes(channel)));
+
+  // Paging failure on an open picker preserves current page DOM and selection, and unowned reject skips reportError.
+  ui.run('removeComposeAttachment("local:blob"); removeComposeAttachment("local:older-blob")');
+  await choose();
+  const page0Item = checkbox();
+  assert.equal(page0Item.checked, true);
+  assert.equal(addOlder.hidden, false);
+  const pageFail = gate();
+  pendingList = pageFail;
+  older.click();
+  assert.equal(list.inert, true);
+  assert.ok(list.contains(page0Item), "current page stays rendered while paging");
+  pendingList = null;
+  pageFail.reject(new Error("Synthetic page failure"));
+  await until(() => !older.disabled);
+  assert.equal(list.inert, false);
+  assert.ok(list.contains(page0Item), "failed page keeps existing list items");
+  assert.equal(page0Item.checked, true, "failed page keeps checked checkbox");
+  assert.equal(confirm.disabled, false, "failed page keeps picker selection active");
+  assert.equal(addOlder.hidden, false);
+  assert.match(status.textContent, /Synthetic page failure.*Choose Older to try again/);
+  const unownedFail = gate();
+  pendingList = unownedFail;
+  older.click();
+  dialog.listeners.cancel({ preventDefault() {} });
+  let unownedReportCalls = 0;
+  const origShowError = ui.context.showComposeInboxError;
+  ui.context.showComposeInboxError = (...args) => { unownedReportCalls += 1; return origShowError(...args); };
+  pendingList = null;
+  unownedFail.reject(new Error("Late unowned error"));
+  await tick();
+  assert.equal(unownedReportCalls, 0, "unowned reject must not invoke reportError");
+  const reported = [];
+  const isolatedList = f.document.createElement("div");
+  const isolatedController = f.window.morrowCreateComposeInboxPicker({
+    list: isolatedList,
+    heading: f.document.createElement("h3"),
+    newer: f.document.createElement("button"),
+    older: f.document.createElement("button"),
+    confirm: f.document.createElement("button"),
+    addOlder: f.document.createElement("button"),
+    status: f.document.createElement("p"),
+    cancel: f.document.createElement("button"),
+    shownWhen: () => "now",
+    fileSize: n => `${n} B`,
+    owns: p => p.owned,
+    reportError: (_p, err, retry) => reported.push({ message: err.message, retry }),
+    listPage: () => new Promise((_res, rej) => { pendingList = { reject: rej }; }),
+    pinPart: async () => ({}),
+  });
+  const isolatedPicker = { owned: true, busy: false, page: 0, cursors: [null, "c1"], selected: new Map(), review: {} };
+  const pLoad = isolatedController.loadPage(isolatedPicker, 1);
+  isolatedPicker.owned = false;
+  pendingList.reject(new Error("Unowned list reject"));
+  await pLoad;
+  assert.equal(reported.length, 0, "direct controller catch guards !owns(picker) before reportError");
 }
 
 async function shippedBundle() {
