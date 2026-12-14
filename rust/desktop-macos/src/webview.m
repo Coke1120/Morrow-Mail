@@ -2809,8 +2809,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
         BOOL isSaveMbox = main && [channel isEqual:@"mail:exportLocalMbox"]
             && [p[@"action"] isEqual:@"save"] && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
-        BOOL isSaveTimeline = (main || reader) && [channel isEqual:@"timeline:export"]
-            && !p[@"targetPath"] && !p[@"path"] && !isCancelled;
+        BOOL isSaveTimeline = (main || reader) && [channel isEqual:@"timeline:export"];
         BOOL isSaveDebugLog = main && [channel isEqual:@"host:getDebugLog"]
             && [p[@"action"] isEqual:@"export"]
             && !p[@"targetPath"] && !p[@"path"] && !isCancelled;
@@ -2820,6 +2819,12 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             WKWebView *originView = message.webView;
             NSMutableDictionary *nextBody = [message.body mutableCopy];
             NSMutableDictionary *nextPayload = [p mutableCopy];
+            if (isSaveTimeline) {
+                [nextPayload removeObjectForKey:@"targetPath"];
+                [nextPayload removeObjectForKey:@"path"];
+                [nextPayload removeObjectForKey:@"cancelled"];
+                [nextPayload removeObjectForKey:@"canceled"];
+            }
 
             void (^dispatchWithPayload)(NSDictionary *, NSString *) = ^(NSDictionary *injectedPayload, NSString *validationError) {
                 if (![self entryForView:originView]) {
@@ -2841,7 +2846,10 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 if (injectedPayload) {
                     nextBody[@"payload"] = injectedPayload;
                 }
-                NSDictionary *req = @{ @"source": sourceName, @"request": nextBody };
+                NSMutableDictionary *req = [@{ @"source": sourceName, @"request": nextBody } mutableCopy];
+                if (isSaveTimeline && injectedPayload[@"targetPath"]) {
+                    req[@"shellSaveAuthorized"] = @YES;
+                }
                 [self sendAsyncRequest:req pending:pending];
             };
 
@@ -3038,9 +3046,21 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         }
     }
 
+    id bodyToSend = message.body;
+    if ((main || reader) && invoke && [channel isEqual:@"timeline:export"] && [bodyToSend isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary *sanitizedBody = [bodyToSend mutableCopy];
+        if (payloadDict) {
+            NSMutableDictionary *sanitizedPayload = [payloadDict mutableCopy];
+            [sanitizedPayload removeObjectForKey:@"targetPath"];
+            [sanitizedPayload removeObjectForKey:@"path"];
+            sanitizedBody[@"payload"] = sanitizedPayload;
+        }
+        bodyToSend = sanitizedBody;
+    }
+
     NSDictionary *request = @{
         @"source": pdf ? @"receiptPdf" : (translateID ? @"translate" : (identifier ? @"compose" : (reader ? @"reader" : @"main"))),
-        @"request": childID ? @{@"id": childID, @"body": message.body} : message.body
+        @"request": childID ? @{@"id": childID, @"body": bodyToSend} : bodyToSend
     };
     [self sendAsyncRequest:request pending:pending];
 }

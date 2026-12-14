@@ -274,18 +274,19 @@ fn spawn_live_slow_if_needed(
     output: &Arc<Mutex<Box<dyn Write + Send>>>,
     request_id: Option<u64>,
     live: &LiveProfile,
-    window: Window,
     key: WindowKey,
     body: &Value,
+    shell_save_authorized: bool,
 ) -> Option<Value> {
-    if !is_slow_spoke_channel(window, body) {
+    if !is_slow_spoke_channel(key.window(), body) {
         return None;
     }
     let live_bg = live.clone();
     let out_bg = Arc::clone(output);
     let body_bg = body.clone();
     if let Err(err) = spoke_pool.spawn(move || {
-        let mut reply = live_bg.reply_for_key(key, &body_bg);
+        let mut reply =
+            live_bg.reply_for_key_with_shell_save_auth(key, &body_bg, shell_save_authorized);
         if reply["value"]["success"] == false && reply["value"]["error"].is_object() {
             reply["value"] = json!(normalize_error(&reply["value"]["error"]));
         }
@@ -1316,6 +1317,7 @@ struct DispatchCtx<'a, 'b> {
     spoke_pool: &'a SpokePool,
     output: &'a Arc<Mutex<Box<dyn Write + Send>>>,
     smoke: bool,
+    shell_save_authorized: bool,
 }
 
 fn try_dispatch_window(
@@ -1426,16 +1428,20 @@ fn try_dispatch_window(
                     ctx.output,
                     request_id,
                     live,
-                    window,
                     key,
                     body,
+                    ctx.shell_save_authorized,
                 ) {
                     if status.is_null() {
                         deferred = true;
                     }
                     return status;
                 }
-                let mut reply = live.reply_for_key(key, body);
+                let mut reply = live.reply_for_key_with_shell_save_auth(
+                    key,
+                    body,
+                    ctx.shell_save_authorized,
+                );
                 if window == Window::Main && channel == "host:updateStartupReady" {
                     if let Some(receipt) = ctx.pending_startup_receipt.take() {
                         if let Err(err) = write_startup_receipt(&receipt) {
@@ -1489,6 +1495,11 @@ fn serve_loop(
             .as_ref()
             .and_then(|val| val.get("requestId"))
             .and_then(Value::as_u64);
+        let shell_save_authorized = raw_value
+            .as_ref()
+            .and_then(|val| val.get("shellSaveAuthorized"))
+            .and_then(Value::as_bool)
+            == Some(true);
         let parsed = raw_value.and_then(|val| serde_json::from_value::<HostRequest>(val).ok());
         let response = match parsed {
             Some(HostRequest::Main(body)) if request.len() <= MAX_COMPOSE_BYTES => {
@@ -1501,6 +1512,7 @@ fn serve_loop(
                     spoke_pool: &spoke_pool,
                     output: &output,
                     smoke,
+                    shell_save_authorized,
                 };
                 let Some(reply) =
                     try_dispatch_window(Window::Main, WindowKey::Main, &body, request_id, &mut ctx)
@@ -1519,6 +1531,7 @@ fn serve_loop(
                     spoke_pool: &spoke_pool,
                     output: &output,
                     smoke,
+                    shell_save_authorized,
                 };
                 let Some(reply) = try_dispatch_window(
                     Window::Reader,
@@ -1541,6 +1554,7 @@ fn serve_loop(
                     spoke_pool: &spoke_pool,
                     output: &output,
                     smoke,
+                    shell_save_authorized: false,
                 };
                 let Some(reply) = try_dispatch_window(
                     Window::AiSetup,
@@ -1563,6 +1577,7 @@ fn serve_loop(
                     spoke_pool: &spoke_pool,
                     output: &output,
                     smoke,
+                    shell_save_authorized: false,
                 };
                 let Some(reply) = try_dispatch_window(
                     Window::Compose,
@@ -1585,6 +1600,7 @@ fn serve_loop(
                     spoke_pool: &spoke_pool,
                     output: &output,
                     smoke,
+                    shell_save_authorized: false,
                 };
                 let Some(reply) = try_dispatch_window(
                     Window::Translate,
@@ -2641,6 +2657,7 @@ mod tests {
                 spoke_pool: &pool,
                 output: &shared_out,
                 smoke: true,
+                shell_save_authorized: false,
             };
             let _ =
                 try_dispatch_window(Window::Main, WindowKey::Main, &r_shown, Some(20), &mut ctx);
@@ -2682,6 +2699,7 @@ mod tests {
                 output: &shared_out,
                 smoke: smoke_flag,
                 pending_startup_receipt: &mut None,
+                shell_save_authorized: false,
             };
             let opened =
                 try_dispatch_window(origin_win, origin_key, &resume_open, Some(30), &mut ctx)
@@ -2813,6 +2831,7 @@ mod tests {
                 spoke_pool: &pool,
                 output: &shared_out,
                 smoke: false,
+                shell_save_authorized: false,
             };
             let prep_req = json!({
                 "operation": "send",
@@ -2849,6 +2868,7 @@ mod tests {
                 spoke_pool: &pool,
                 output: &shared_out,
                 smoke: false,
+                shell_save_authorized: false,
             };
             let stay = json!({
                 "operation": "send",
@@ -3195,5 +3215,132 @@ mod tests {
         // Restored old app now acquires Primary lock instead of SecondaryForwarded!
         let restored = acquire_or_handoff(&profile_dir, &[], |_| {}).unwrap();
         assert!(matches!(restored, AcquireOutcome::Primary(_)));
+    }
+
+    #[test]
+    fn serve_loop_enforces_shell_save_authorized_for_reader_timeline_export() {
+        use std::sync::mpsc;
+
+        struct ChannelWriter {
+            tx: mpsc::Sender<String>,
+            pending: Vec<u8>,
+        }
+        impl Write for ChannelWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(buf);
+                while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                    self.tx
+                        .send(String::from_utf8_lossy(&line).into_owned())
+                        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, label TEXT, profile TEXT);
+             INSERT INTO accounts VALUES ('syn-1', 'a@example.invalid', 'A', 'custom');
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, thread_id TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, list_sort_ts INTEGER, unread INTEGER DEFAULT 0, body_complete INTEGER DEFAULT 1, text_body TEXT, html_body TEXT, attachments_json TEXT DEFAULT '[]', to_json TEXT DEFAULT '[]', cc_json TEXT DEFAULT '[]', is_draft INTEGER DEFAULT 0, draft_pending INTEGER DEFAULT 0, date_source TEXT, from_display_name TEXT, from_address TEXT, rfc_message_id TEXT, in_reply_to TEXT);
+             INSERT INTO messages (id, account_id, folder_path, thread_id, subject, from_addr, date_iso, list_sort_ts, text_body)
+             VALUES ('m-1', 'syn-1', 'INBOX', 't-1', 'Hello', 'a@example.invalid', '2026-12-10T00:00:00Z', 1765324800000, 'Body');",
+        )
+        .unwrap();
+        drop(db);
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let shared_out: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(ChannelWriter {
+                tx,
+                pending: Vec::new(),
+            })));
+        let mut live = LiveProfile::new_with_mode(dir.path().to_path_buf(), true).unwrap();
+        let mut compose = ComposeWindows::default();
+        let mut translate = TranslateWindows::default();
+        let mut backend = BackendRef::Live(&mut live);
+
+        let unauth_path = dir.path().join("unauth-reader-export.md");
+        let auth_path = dir.path().join("auth-reader-export.md");
+        let open_reader = json!({
+            "requestId": 201,
+            "source": "main",
+            "request": { "operation": "invoke", "channel": "reader:open", "payload": { "accountId": "syn-1", "messageId": "m-1" } }
+        });
+        let reader_unauth = json!({
+            "requestId": 202,
+            "source": "reader",
+            "request": {
+                "operation": "invoke",
+                "channel": "timeline:export",
+                "payload": {
+                    "id": "00000000-0000-4000-8000-000000000001",
+                    "revision": 1,
+                    "format": "markdown",
+                    "confirmed": true,
+                    "targetPath": &unauth_path,
+                }
+            }
+        });
+        let reader_auth = json!({
+            "requestId": 203,
+            "source": "reader",
+            "shellSaveAuthorized": true,
+            "request": {
+                "operation": "invoke",
+                "channel": "timeline:export",
+                "payload": {
+                    "id": "00000000-0000-4000-8000-000000000001",
+                    "revision": 1,
+                    "format": "markdown",
+                    "confirmed": true,
+                    "targetPath": &auth_path,
+                }
+            }
+        });
+
+        let input_data = format!("{open_reader}\n{reader_unauth}\n{reader_auth}\n");
+        let cursor = io::Cursor::new(input_data.into_bytes());
+        serve_loop(
+            &mut backend,
+            &mut compose,
+            &mut translate,
+            true,
+            None,
+            cursor,
+            shared_out,
+        )
+        .unwrap();
+
+        let lines: Vec<Value> = rx
+            .try_iter()
+            .map(|s| serde_json::from_str::<Value>(s.trim()).unwrap())
+            .collect();
+        let r201 = lines.iter().find(|v| v["requestId"] == 201).unwrap();
+        let r202 = lines.iter().find(|v| v["requestId"] == 202).unwrap();
+        let r203 = lines.iter().find(|v| v["requestId"] == 203).unwrap();
+        assert_eq!(r201["value"]["ok"], true, "r201={r201}");
+        assert_eq!(
+            r202["value"]["error"]["code"], "invalid",
+            "r202={r202}"
+        );
+        assert_eq!(
+            r202["value"]["error"]["message"],
+            "Timeline export path requires a shell save dialog.",
+            "r202={r202}"
+        );
+        assert_eq!(
+            r203["value"]["error"]["message"],
+            "Action does not belong to this reader.",
+            "r203={r203}"
+        );
+        assert!(!unauth_path.exists());
     }
 }

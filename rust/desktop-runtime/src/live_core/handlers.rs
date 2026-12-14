@@ -54,6 +54,7 @@ pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
     pub(super) core: &'a LiveCore<E>,
     pub(super) window_key: WindowKey,
     pub(super) reader_seed: Option<Value>,
+    pub(super) timeline_export_shell_authorized: bool,
 }
 
 impl<'a, E: PlatformEffects> CoreSpokeHost<'a, E> {
@@ -63,6 +64,7 @@ impl<'a, E: PlatformEffects> CoreSpokeHost<'a, E> {
             core,
             window_key,
             reader_seed,
+            timeline_export_shell_authorized: false,
         }
     }
 }
@@ -107,6 +109,10 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
 
     fn reader_seed(&self) -> Option<&Value> {
         self.reader_seed.as_ref()
+    }
+
+    fn timeline_export_shell_authorized(&self) -> bool {
+        self.timeline_export_shell_authorized
     }
 
     fn emit_event(&mut self, channel: &str, payload: Value) {
@@ -414,6 +420,15 @@ pub fn reply_with_key<E: PlatformEffects>(
     window_key: WindowKey,
     body: &Value,
 ) -> Value {
+    reply_with_key_with_shell_save_auth(core, window_key, body, false)
+}
+
+pub fn reply_with_key_with_shell_save_auth<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    body: &Value,
+    shell_save_authorized: bool,
+) -> Value {
     core.with_session(|session| session.ensure_window(window_key));
     if let Some(mut control_reply) =
         core.with_session(|session| session.handle_subscription_control(window_key, body))
@@ -433,7 +448,7 @@ pub fn reply_with_key<E: PlatformEffects>(
     let payload = body.get("payload").unwrap_or(&Value::Null);
     let mut reply = match window {
         Window::Main => reply_main(core, channel, payload),
-        Window::Reader => reply_reader(core, window_key, channel, payload),
+        Window::Reader => reply_reader(core, window_key, channel, payload, shell_save_authorized),
         Window::Compose => reply_compose(core, window_key, channel, payload),
         Window::Translate => reply_translate_boot(core, window_key, channel, payload),
         Window::AiSetup => reply_ai_setup(core, channel, payload),
@@ -579,6 +594,7 @@ fn reply_reader<E: PlatformEffects>(
     window_key: WindowKey,
     channel: &str,
     payload: &Value,
+    shell_save_authorized: bool,
 ) -> Value {
     let Some(seed) = core.with_state(|state| state.reader_seed.clone()) else {
         return json!({ "error": "Reader is closed" });
@@ -658,8 +674,14 @@ fn reply_reader<E: PlatformEffects>(
             core.with_state(|state| state.live_reads += 1);
             json!({ "value": null })
         }
-        _ => dispatch_spoke(core, window_key, channel, payload)
-            .unwrap_or_else(|| json!({ "error": "Unsupported channel" })),
+        _ => dispatch_spoke_with_shell_save_auth(
+            core,
+            window_key,
+            channel,
+            payload,
+            shell_save_authorized,
+        )
+        .unwrap_or_else(|| json!({ "error": "Unsupported channel" })),
     }
 }
 
@@ -1910,6 +1932,16 @@ fn dispatch_spoke<E: PlatformEffects>(
     channel: &str,
     payload: &Value,
 ) -> Option<Value> {
+    dispatch_spoke_with_shell_save_auth(core, window_key, channel, payload, false)
+}
+
+fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    channel: &str,
+    payload: &Value,
+    shell_save_authorized: bool,
+) -> Option<Value> {
     let window = window_key.window();
     let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
     if core.live_sqlite && !core.directory.join(super::MAIL_DB).exists() {
@@ -1934,6 +1966,8 @@ fn dispatch_spoke<E: PlatformEffects>(
         core.close_cached_db();
     }
     let mut host = CoreSpokeHost::new(core, window_key);
+    host.timeline_export_shell_authorized =
+        shell_save_authorized && window == Window::Reader && channel == "timeline:export";
     let reply = if window == Window::Main && channel == "mail:transferToLocal" {
         let mut transport = LiveCoreTransferTransport { core, window_key };
         let res = morrow_mbox_archive::ipc::dispatch_transfer_to_local_with_transport(

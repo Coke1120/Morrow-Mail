@@ -241,6 +241,18 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
                 seed_acc,
             ),
             "timeline:get" | "timeline:export" => {
+                if channel == "timeline:export"
+                    && (payload.get("targetPath").is_some() || payload.get("path").is_some())
+                    && !host.timeline_export_shell_authorized()
+                {
+                    return Some(timeline_error_reply(
+                        channel,
+                        TimelineError::new(
+                            "invalid",
+                            "Timeline export path requires a shell save dialog.",
+                        ),
+                    ));
+                }
                 let tid = payload.get("id").and_then(Value::as_str).unwrap_or("");
                 match timeline_belongs_to_account(&profile_dir, tid, seed_acc) {
                     Ok(belongs) => belongs,
@@ -956,6 +968,7 @@ mod tests {
             profile: PathBuf,
             seed: Option<Value>,
             events: Vec<(String, Value)>,
+            shell_save_authorized: bool,
         }
         impl SpokeHost for ScopedTimelineReader {
             fn profile_dir(&self) -> Option<&Path> {
@@ -966,6 +979,9 @@ mod tests {
             }
             fn reader_seed(&self) -> Option<&Value> {
                 self.seed.as_ref()
+            }
+            fn timeline_export_shell_authorized(&self) -> bool {
+                self.shell_save_authorized
             }
             fn emit_event(&mut self, channel: &str, payload: Value) {
                 self.events.push((channel.to_string(), payload));
@@ -987,6 +1003,7 @@ mod tests {
             profile: profile.path().to_path_buf(),
             seed: None,
             events: Vec::new(),
+            shell_save_authorized: false,
         };
         assert!(dispatch(&mut unbound, "timeline:download", &json!({})).is_none());
         assert!(dispatch(&mut unbound, "timeline:delete", &json!({})).is_none());
@@ -1032,6 +1049,7 @@ mod tests {
             profile: profile.path().to_path_buf(),
             seed: Some(json!({ "accountId": "acct-2", "messageId": "m-other" })),
             events: Vec::new(),
+            shell_save_authorized: false,
         };
         assert_eq!(
             dispatch(
@@ -1076,6 +1094,7 @@ mod tests {
             profile: profile.path().to_path_buf(),
             seed: Some(json!({ "accountId": "acct-1", "messageId": "m-1" })),
             events: Vec::new(),
+            shell_save_authorized: false,
         };
         assert_eq!(
             dispatch(&mut reader_acct1, "timeline:list", &json!({})).unwrap()["value"]["data"]
@@ -1110,6 +1129,93 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r_exp["value"]["success"], true, "{r_exp}");
+
+        // Direct Window::Reader export with targetPath or path without shell authorization MUST fail closed.
+        let reader_unauth_target = profile.path().join("reader-unauth-target.md");
+        let r_exp_target = dispatch(
+            &mut reader_acct1,
+            "timeline:export",
+            &json!({
+                "id": &acct1_tid,
+                "revision": 1,
+                "format": "markdown",
+                "confirmed": true,
+                "targetPath": &reader_unauth_target,
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_exp_target["value"]["success"], false, "{r_exp_target}");
+        assert_eq!(r_exp_target["value"]["error"]["code"], "invalid");
+        assert!(
+            !reader_unauth_target.exists(),
+            "Reader export without shell authorization must not write targetPath"
+        );
+        let reader_unauth_path = profile.path().join("reader-unauth-path.md");
+        let r_exp_path = dispatch(
+            &mut reader_acct1,
+            "timeline:export",
+            &json!({
+                "id": &acct1_tid,
+                "revision": 1,
+                "format": "markdown",
+                "confirmed": true,
+                "path": &reader_unauth_path,
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_exp_path["value"]["success"], false, "{r_exp_path}");
+        assert_eq!(r_exp_path["value"]["error"]["code"], "invalid");
+        assert!(
+            !reader_unauth_path.exists(),
+            "Reader export without shell authorization must not write path"
+        );
+        // Shell-authorized Window::Reader export (after OS Save dialog) succeeds for matching account.
+        let mut reader_acct1_auth = ScopedTimelineReader {
+            profile: profile.path().to_path_buf(),
+            seed: Some(json!({ "accountId": "acct-1", "messageId": "m-1" })),
+            events: Vec::new(),
+            shell_save_authorized: true,
+        };
+        let reader_auth_target = profile.path().join("reader-auth-target.md");
+        let r_exp_auth = dispatch(
+            &mut reader_acct1_auth,
+            "timeline:export",
+            &json!({
+                "id": &acct1_tid,
+                "revision": 1,
+                "format": "markdown",
+                "confirmed": true,
+                "targetPath": &reader_auth_target,
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_exp_auth["value"]["success"], true, "{r_exp_auth}");
+        assert_eq!(r_exp_auth["value"]["data"]["saved"], true);
+        assert!(fs::read_to_string(&reader_auth_target)
+            .unwrap()
+            .starts_with("# Main TL"));
+        // Even with shell authorization, cross-account Reader export still fails closed.
+        let mut reader_acct2_auth = ScopedTimelineReader {
+            profile: profile.path().to_path_buf(),
+            seed: Some(json!({ "accountId": "acct-2", "messageId": "m-other" })),
+            events: Vec::new(),
+            shell_save_authorized: true,
+        };
+        let reader_cross_target = profile.path().join("reader-cross-target.md");
+        let r_exp_cross = dispatch(
+            &mut reader_acct2_auth,
+            "timeline:export",
+            &json!({
+                "id": &acct1_tid,
+                "revision": 1,
+                "format": "markdown",
+                "confirmed": true,
+                "targetPath": &reader_cross_target,
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_exp_cross["value"]["error"]["code"], "invalid");
+        assert!(!reader_cross_target.exists());
         assert_eq!(
             dispatch(
                 &mut reader_acct2,
@@ -1133,6 +1239,7 @@ mod tests {
             profile: empty_tl_profile.path().to_path_buf(),
             seed: Some(json!({ "accountId": "acct-1", "messageId": "m-1" })),
             events: Vec::new(),
+            shell_save_authorized: false,
         };
         assert_eq!(
             dispatch(

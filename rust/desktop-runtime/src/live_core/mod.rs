@@ -1754,6 +1754,15 @@ impl<E: PlatformEffects> LiveCore<E> {
         handlers::reply_with_key(self, key, body)
     }
 
+    pub fn reply_for_key_with_shell_save_auth(
+        &self,
+        key: WindowKey,
+        body: &Value,
+        shell_save_authorized: bool,
+    ) -> Value {
+        handlers::reply_with_key_with_shell_save_auth(self, key, body, shell_save_authorized)
+    }
+
     pub fn wrap_result(&self, result: Result<Value, Value>) -> Value {
         self.with_state(|state| state.live_reads += 1);
         match result {
