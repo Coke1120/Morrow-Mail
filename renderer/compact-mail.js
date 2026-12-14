@@ -132,6 +132,7 @@
       closePopovers(popup);
       ensureSummaryFocus();
       position();
+      window.morrowMotion?.menuIn?.(popup, "top");
       focusFirst();
     });
     popup.addEventListener("toggle", event => {

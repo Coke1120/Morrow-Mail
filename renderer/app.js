@@ -318,11 +318,20 @@ let localFilterSearchOrigin = null;
 const filterSelection = new Map();
 let mailboxNavigationGen = 0;
 const LIST_PAGE_SIZE = 200;
+const OPEN_SPINNER_DELAY_MS = 95;
 let openGen = 0;
 let pendingOpenId = "";
 const readerHistory = window.morrowReaderNavigation?.history();
 let readerAttachmentReturn = null;
 let pendingOpenBody = false;
+let pendingOpenTimer = null;
+
+function clearPendingOpenTimer() {
+  if (pendingOpenTimer !== null) {
+    clearTimeout(pendingOpenTimer);
+    pendingOpenTimer = null;
+  }
+}
 let shellLocalLinkBound = false;
 const latestBodies = new Map();
 const BODY_CACHE_LIMITS = Object.freeze({ entries: 32, bytes: 8 * 1024 * 1024, entryBytes: 2 * 1024 * 1024 });
@@ -2457,6 +2466,7 @@ function openMailColumnMenu(event, anchor) {
   const bounds = menu.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(keyboard ? rect.left : event.clientX, window.innerWidth - bounds.width - 8)) + "px";
   menu.style.top = Math.max(8, Math.min(keyboard ? rect.bottom : event.clientY, window.innerHeight - bounds.height - 8)) + "px";
+  motionApi()?.menuIn?.(menu, "top");
   menu.querySelector("button:not(:disabled)")?.focus();
 }
 function moveMailColumn(key, direction, includeHidden = false) {
@@ -4911,6 +4921,7 @@ function suppressBodySync(suppressed) {
   const control = $("sync-control");
   if (!control || !control.classList) return;
   control.classList.toggle("is-body-sync-suppressed", !!suppressed);
+  if (suppressed && control.dataset) delete control.dataset.bodySyncActive;
 }
 
 function positionBodySync() {
@@ -4939,33 +4950,60 @@ function wireSyncDropdown() {
   const control = $("sync-control"), button = $("refresh");
   if (!control || !control.dataset || control.dataset.dropdownWired || typeof control.addEventListener !== "function") return;
   control.dataset.dropdownWired = "1";
+  let suppressingEscape = false;
+  const isHovered = () => !!(typeof control.matches === "function" && control.matches(":hover"));
+  const isFocusedWithin = () => !!(typeof control.matches === "function" && control.matches(":focus-within"));
   const onActivate = () => {
+    if (suppressingEscape) return;
+    const wasActive = control.dataset.bodySyncActive === "1" && !control.classList?.contains?.("is-body-sync-suppressed");
     suppressBodySync(false);
     closeMailViewMenu(false);
     if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
     positionBodySync();
+    const panel = $("body-sync");
+    if (!wasActive && panel && !panel.hidden) {
+      control.dataset.bodySyncActive = "1";
+      motionApi()?.menuIn?.($("body-sync-scroll"), "top");
+    }
   };
-  control.addEventListener("pointerenter", onActivate);
-  control.addEventListener("focusin", onActivate);
+  control.addEventListener("pointerenter", () => {
+    suppressingEscape = false;
+    onActivate();
+  });
+  control.addEventListener("focusin", () => {
+    if (suppressingEscape) return;
+    onActivate();
+  });
   control.addEventListener("pointerleave", () => {
+    const stillFocused = isFocusedWithin();
+    if (!stillFocused && control.dataset) delete control.dataset.bodySyncActive;
     const menu = $("mail-view-menu");
-    if (!menu || menu.hidden) suppressBodySync(false);
+    if (!stillFocused && (!menu || menu.hidden)) suppressBodySync(false);
   });
   control.addEventListener("focusout", (event) => {
     if (control.contains && control.contains(event?.relatedTarget)) return;
+    const hovering = isHovered();
+    if (!hovering && control.dataset) delete control.dataset.bodySyncActive;
+    if (suppressingEscape || hovering) return;
     const menu = $("mail-view-menu");
     if (!menu || menu.hidden) suppressBodySync(false);
   });
   control.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     const bodies = $("body-sync");
-    if (!bodies || bodies.hidden) return;
+    const suppressed = control.classList?.contains?.("is-body-sync-suppressed");
+    if (!bodies || bodies.hidden || suppressed) return;
     event.preventDefault();
     event.stopPropagation();
+    suppressingEscape = true;
     suppressBodySync(true);
-    if (button && document.activeElement && control.contains && control.contains(document.activeElement)) {
-      if (document.activeElement !== button) button.focus?.({ preventScroll: true });
-      else button.blur?.();
+    try {
+      if (button && document.activeElement && control.contains && control.contains(document.activeElement)) {
+        if (document.activeElement !== button) button.focus?.({ preventScroll: true });
+        else button.blur?.();
+      }
+    } finally {
+      suppressingEscape = false;
     }
   });
   if (button && typeof button.addEventListener === "function") {
@@ -5010,6 +5048,7 @@ function wireMailView() {
         menu.classList.add("mail-view-menu--align-left");
       }
     }
+    motionApi()?.menuIn?.(menu, "top");
     (last ? items[items.length - 1] : items.find(item => item.getAttribute("aria-checked") === "true") || items[0]).focus();
   };
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
@@ -9928,6 +9967,31 @@ function searchPreviewLine(email) {
   return label + (fullBodyAvailable ? "" : " (full body unavailable)") + ": " + preview.text;
 }
 
+function syncRowOpeningState(row, emailId) {
+  if (!row || !row.classList) return false;
+  const opening = !!pendingOpenId && String(pendingOpenId) === String(emailId);
+  row.classList.toggle("is-opening", opening);
+  const button = typeof row.querySelector === "function" ? row.querySelector("button.message") : null;
+  if (button) {
+    if (opening) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
+  }
+  const gutter = button?.querySelector?.(".gutter") || row.querySelector?.(".gutter");
+  if (!gutter) return opening;
+  let spin = gutter.querySelector?.(".row-opening-spin");
+  if (opening) {
+    if (!spin && typeof document.createElement === "function") {
+      spin = document.createElement("span");
+      spin.className = "row-opening-spin";
+      spin.setAttribute("aria-hidden", "true");
+      gutter.appendChild(spin);
+    }
+  } else if (spin) {
+    spin.remove();
+  }
+  return opening;
+}
+
 function messageRow(email, mailbox = null, columns = visibleMailColumns(), location = "") {
   ensureMailListDelegation($("message-list"));
   const row = document.createElement("div");
@@ -10049,6 +10113,7 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     if (email.outboxStatus === "sending") undo.disabled = true;
     actions.replaceChildren(undo);
     row.append(button, actions);
+    syncRowOpeningState(row, email.id);
     return row;
   }
   if (state.query) {
@@ -10058,6 +10123,7 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     actions.prepend(reveal);
   }
   paintRowStar(row, !!email.isStarred);
+  syncRowOpeningState(row, email.id);
   return row;
 }
 
@@ -10739,7 +10805,7 @@ function renderList() {
           }
         }
         cached = { row, stamp, starred: !!email.isStarred, replied: email.replied, forwarded: email.forwarded, hasAttachments: email.hasAttachments === true,
-          selected: selected.has(email.id), current: readerCurrentId() === email.id };
+          selected: selected.has(email.id), current: readerCurrentId() === email.id, opening: !!pendingOpenId && String(pendingOpenId) === String(email.id) };
         messageRows.set(key, cached);
       }
       const row = cached.row;
@@ -10768,6 +10834,10 @@ function renderList() {
         const button = row.querySelector("button.message");
         if (current) button.setAttribute("aria-current", "true");
         else button.removeAttribute("aria-current");
+      }
+      const opening = !!pendingOpenId && String(pendingOpenId) === String(email.id);
+      if (cached.opening !== opening) {
+        cached.opening = syncRowOpeningState(row, email.id);
       }
       const next = previous ? previous.nextElementSibling : list.firstElementChild;
       if (next !== row) list.insertBefore(row, next);
@@ -13957,6 +14027,7 @@ function openUndoDetails() {
   }
   paintUndoDetails();
   pop.hidden = false;
+  motionApi()?.menuIn?.(pop, "bottom");
   clearStatusTimer();
   const button = $("undo-details");
   if (button && typeof button.setAttribute === "function") button.setAttribute("aria-expanded", "true");
@@ -15649,6 +15720,7 @@ function placeMenu(menu, x, y, origin = document.activeElement) {
   const maxY = Math.max(8, window.innerHeight - rect.height - 8);
   menu.style.left = Math.min(Math.max(8, x), maxX) + "px";
   menu.style.top = Math.min(Math.max(8, y), maxY) + "px";
+  motionApi()?.menuIn?.(menu, "top");
   setTimeout(() => {
     if (menu.hidden || serial !== organizeMenuSerial) return;
     menu.dataset.open = "1";
@@ -18003,6 +18075,7 @@ function clearShellReaderLocalLink() {
 }
 
 function invalidateReaderOpen() {
+  clearPendingOpenTimer();
   readerAttachmentReturn = null;
   clearMessageSummary();
   clearShellReaderLocalLink();
@@ -18014,6 +18087,7 @@ function invalidateReaderOpen() {
 }
 
 function abandonOpen(emailId, message) {
+  clearPendingOpenTimer();
   pendingOpenId = "";
   pendingOpenBody = false;
   const known = listedMessage(emailId) || {};
@@ -18229,12 +18303,16 @@ function paintReaderPending(email) {
   const pane = $("reader");
   window.morrowReaderFind?.clear();
   window.morrowReaderLinks?.clear();
+  if (!pane) return;
+  pane.morrowReaderSignature = null;
+  if (typeof pane.replaceChildren !== "function") return;
   pane.replaceChildren();
   if (isReaderWindow()) pane.appendChild(readerCloseBar());
-  pane.setAttribute("aria-busy", "true");
+  pane.setAttribute?.("aria-busy", "true");
+  const pending = document.createElement("div");
+  if (!pending || typeof pending.setAttribute !== "function" || typeof pending.append !== "function") return;
   const heading = document.createElement("h2");
   heading.textContent = (email && email.subject) || "(no subject)";
-  const pending = document.createElement("div");
   pending.className = "body-pending";
   pending.setAttribute("role", "status");
   const spin = document.createElement("div");
@@ -18272,25 +18350,37 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     renderList();
     return;
   }
+  clearPendingOpenTimer();
   const gen = ++openGen;
   const currentOpen = () => {
     if (gen !== openGen) return false;
     if (!navigation?.isCurrent || navigation.isCurrent()) return true;
+    clearPendingOpenTimer();
     pendingOpenId = "";
+    pendingOpenBody = false;
     renderReader(false);
     renderList();
     return false;
   };
-  const showing = state.email && String(state.email.id) === String(emailId)
-    && (state.email.htmlBody || state.email.textBody);
-  const waitForBody = !cacheOnly && !showing && !listedHasBody(known) && !!(known && known.bodyComplete === false);
+  const showing = !!(state.email && String(state.email.id) === String(emailId)
+    && (state.email.htmlBody || state.email.textBody));
+  const waitForBody = !cacheOnly && !showing && ((known && known.bodyComplete === false) || !listedHasBody(known));
   if (state.email?.id !== emailId) {
     window.morrowReaderFind?.clear();
     window.morrowReaderLinks?.clear();
   }
   pendingOpenId = emailId;
   pendingOpenBody = waitForBody;
-  if (waitForBody) paintReaderPending(known);
+  if (waitForBody) {
+    paintReaderPending(known);
+  } else if (!cacheOnly && !showing) {
+    pendingOpenTimer = setTimeout(() => {
+      pendingOpenTimer = null;
+      if (!currentOpen() || String(pendingOpenId) !== String(emailId)) return;
+      pendingOpenBody = true;
+      paintReaderPending(known);
+    }, OPEN_SPINNER_DELAY_MS);
+  }
   renderList();
   let data;
   try {
@@ -18302,7 +18392,8 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
       ...(cacheOnly ? { cacheOnly: true } : {}), ...(full ? { full: true, retry: true } : {}) }, openForReader);
   } catch (error) {
     if (!currentOpen()) return;
-    if (cacheOnly) pendingOpenId = "";
+    clearPendingOpenTimer();
+    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, error instanceof Error ? error.message : String(error));
     throw error;
   }
@@ -18310,7 +18401,8 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   const email = data && data.email;
   if (!email || String(email.id) !== String(emailId) || (expectedAccountId && email.accountId !== expectedAccountId)) {
     const message = email ? "That message could not be loaded." : "That message is no longer in the mailbox.";
-    if (cacheOnly) pendingOpenId = "";
+    clearPendingOpenTimer();
+    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, message);
     throw Object.assign(new Error(message), { code: "email-gone" });
   }
@@ -18331,10 +18423,12 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   }
   if (email.bodyEpoch != null && !bodyIdentity(email)) {
     const message = "The mailbox connection changed. Reopen the message.";
-    if (cacheOnly) pendingOpenId = "";
+    clearPendingOpenTimer();
+    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, message);
     throw new Error(message);
   }
+  clearPendingOpenTimer();
   pendingOpenId = "";
   pendingOpenBody = false;
   noteBody(email);
@@ -19191,6 +19285,7 @@ function bindComposeTextColor(editor, applyColor, onBeforeOpen) {
     }
     palette.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
+    motionApi()?.menuIn?.(palette, "top");
     (active || colors[0]).focus();
   });
   for (const button of colors) button.addEventListener("click", () => {
@@ -21116,6 +21211,7 @@ function openComposeAi(options) {
   pop.hidden = false;
   if (pop.classList && typeof pop.classList.add === "function") pop.classList.add("open");
   if (btn && typeof btn.setAttribute === "function") btn.setAttribute("aria-expanded", "true");
+  motionApi()?.menuIn?.(pop, "top");
   paintComposeAi();
   if (options && options.focus === false) return;
   const prompt = $("ai-prompt");

@@ -775,9 +775,9 @@ button.icon-label svg { display: block; flex: none; }
   background: var(--paper);
   box-shadow: var(--shadow-card);
 }
-.sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]) .body-sync-scroll,
-.sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]) .body-sync-scroll,
-.sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within .body-sync-scroll {
+.sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]) .body-sync-scroll:not([data-motion]),
+.sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]) .body-sync-scroll:not([data-motion]),
+.sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within .body-sync-scroll:not([data-motion]) {
   transform-origin: top right;
   animation: morrow-dropdown-in 160ms var(--ease-out);
 }
@@ -4850,6 +4850,7 @@ button.attachment-name:hover { text-decoration: underline; }
   gap: 10px;
   min-height: 180px;
   padding: 28px 20px 36px;
+  animation: morrow-fade-in 120ms var(--ease-out);
 }
 
 .body-pending-label {
@@ -6691,40 +6692,40 @@ textarea { min-height: 140px; resize: vertical; }
 #list-refresh-slot #refresh { width: 28px; height: 28px; padding: 0; justify-content: center; gap: 0; font-size: 11px; color: var(--ink-mid); }
 #list-refresh-slot #sync-label,
 #list-refresh-slot .sync-detail { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]),
-#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]),
-#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within {
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]),
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]),
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]):focus-within {
   left: 0;
   right: auto;
 }
-#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]) .body-sync-scroll,
-#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]) .body-sync-scroll,
-#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within .body-sync-scroll {
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]) .body-sync-scroll,
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]) .body-sync-scroll,
+#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]):focus-within .body-sync-scroll {
   transform-origin: top left;
 }
-.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]),
-.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]),
-.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within {
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]),
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]),
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]):focus-within {
   left: auto;
   right: 0;
 }
-.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not([hidden]) .body-sync-scroll,
-.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not([hidden]) .body-sync-scroll,
-.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not([hidden]):focus-within .body-sync-scroll {
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed):hover > .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]) .body-sync-scroll,
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > #refresh:focus-visible ~ .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]) .body-sync-scroll,
+.list-tools:has(#list-chips:not([hidden])) #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync:not(.body-sync--align-left):not(.body-sync--align-right):not([hidden]):focus-within .body-sync-scroll {
   transform-origin: top right;
 }
-#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-left:not([hidden]) {
+#list-head #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-left:not([hidden]) {
   left: 0;
   right: auto;
 }
-#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-left:not([hidden]) .body-sync-scroll {
+#list-head #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-left:not([hidden]) .body-sync-scroll {
   transform-origin: top left;
 }
-#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-right:not([hidden]) {
+#list-head #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-right:not([hidden]) {
   left: auto;
   right: 0;
 }
-#list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-right:not([hidden]) .body-sync-scroll {
+#list-head #list-refresh-slot .sync-slot:not(.is-body-sync-suppressed) > .body-sync.body-sync--align-right:not([hidden]) .body-sync-scroll {
   transform-origin: top right;
 }
 .list-filter { display: flex; align-items: center; gap: 4px; flex: 1 1 120px; min-width: 0; }
@@ -7130,7 +7131,7 @@ html[data-window="translate"] #reader .translate-column h2 {
   transform-origin: top right;
 }
 .mail-view-menu.mail-view-menu--align-left { left: 0; right: auto; transform-origin: top left; }
-.mail-view-menu:not([hidden]) { animation: morrow-dropdown-in 160ms var(--ease-out); }
+.mail-view-menu:not([hidden]):not([data-motion]) { animation: morrow-dropdown-in 160ms var(--ease-out); }
 .mail-view-menu[hidden] { display: none; }
 .mail-view-menu button {
   display: block; width: 100%; min-height: 36px; padding: 6px 10px 6px 30px;
@@ -7558,6 +7559,11 @@ dialog[data-wk-modal="1"] {
   }
 }
 
+@keyframes morrow-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 @keyframes morrow-toast-in {
   from {
     opacity: 0;
@@ -7575,7 +7581,7 @@ button svg {
 
 button.primary:hover:not(:disabled) {
   background-color: color-mix(in srgb, var(--accent) 88%, #fff);
-  transform: translateY(-1px);
+  translate: 0 -1px;
   box-shadow: 0 3px 10px rgba(16, 40, 34, 0.22);
 }
 
@@ -7585,14 +7591,18 @@ button.primary:hover:not(:disabled) {
 
 button.primary:active:not(:disabled),
 #side-mail #compose-open:active:not(:disabled) {
-  transform: translateY(0);
-  scale: 0.96;
+  translate: 0 0;
   box-shadow: 0 1px 3px rgba(16, 40, 34, 0.16);
   transition-duration: 70ms;
 }
 
+button.primary:active:not(:disabled):not([data-motion]),
+#side-mail #compose-open:active:not(:disabled):not([data-motion]) {
+  scale: 0.96;
+}
+
 #side-mail #compose-open:hover:not(:disabled) {
-  transform: translateY(-1px);
+  translate: 0 -1px;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16), 0 8px 18px rgba(0, 0, 0, 0.16);
 }
 
@@ -7607,7 +7617,7 @@ button.ghost:hover:not(:disabled) {
 }
 
 :is(button.ghost, button.chip, .compact-trigger, .folder-collapse-all, .local-folder-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .attachment-zip):hover:not(:disabled) {
-  transform: translateY(-1px);
+  translate: 0 -1px;
 }
 
 :is(button.ghost, .compact-trigger, button.chip, #agent-skill-chips button, .section-nav button, .attachment-zip):hover:not(:disabled) {
@@ -7622,7 +7632,7 @@ header button.ghost:hover:not(:disabled),
 }
 
 .rail-btn:hover:not(:disabled) {
-  transform: translateY(-1px);
+  translate: 0 -1px;
 }
 
 .rail-btn:hover:not(:disabled) svg,
@@ -7652,30 +7662,33 @@ header button.ghost:hover:not(:disabled),
 }
 
 :is(button.ghost, button.chip, .rail-btn, .compact-trigger, .folder-collapse-all, .local-folder-action, .select-visible, .selection-action, .agent-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-ai-modes button, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .reader-actions .icon-btn, #reader .reader-history-btn, .attachment-zip, .attachment-toggle, #status-chip, #compose button.field-toggle, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle):active:not(:disabled) {
-  transform: translateY(0);
-  scale: 0.95;
+  translate: 0 0;
   transition-duration: 70ms;
+}
+
+:is(button.ghost, button.chip, .rail-btn, .compact-trigger, .folder-collapse-all, .local-folder-action, .select-visible, .selection-action, .agent-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-ai-modes button, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .reader-actions .icon-btn, #reader .reader-history-btn, .attachment-zip, .attachment-toggle, #status-chip, #compose button.field-toggle, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle):active:not(:disabled):not([data-motion]) {
+  scale: 0.95;
 }
 
 :is(.row-action, .folder-filter-clear, button.folder-twist, button.favorite-unpin, .recipient-chip-remove):hover:not(:disabled) {
   scale: 1.08;
 }
 
-:is(.row-action, .folder-filter-clear, button.folder-twist, button.favorite-unpin, .recipient-chip-remove):active:not(:disabled) {
+:is(.row-action, .folder-filter-clear, button.folder-twist, button.favorite-unpin, .recipient-chip-remove):active:not(:disabled):not([data-motion]) {
   scale: 0.9;
   transition-duration: 70ms;
 }
 
-:is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button, .compose-translate-context):active:not(:disabled) {
+:is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button, .compose-translate-context):active:not(:disabled):not([data-motion]) {
   scale: 0.98;
   transition-duration: 70ms;
 }
 
-button.is-btn-activated:not(:disabled) {
+button.is-btn-activated:not(:disabled):not([data-motion]) {
   animation: morrow-btn-tap 220ms var(--ease-out);
 }
 
-:is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button).is-btn-activated:not(:disabled) {
+:is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button).is-btn-activated:not(:disabled):not([data-motion]) {
   animation: morrow-menu-tap 180ms var(--ease-out);
 }
 
@@ -7702,6 +7715,47 @@ button:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"])::after {
   );
   transform: translateX(-110%);
   animation: morrow-busy-shimmer 1.35s var(--ease-out) infinite;
+}
+
+button.message[aria-busy="true"]::after {
+  background: linear-gradient(
+    105deg,
+    transparent 24%,
+    color-mix(in srgb, var(--accent-ink) 10%, transparent) 50%,
+    transparent 76%
+  );
+}
+
+.message-row.is-opening button.message {
+  background-color: color-mix(in srgb, var(--selected) 72%, var(--paper));
+}
+
+.message-row.is-opening .unread-dot {
+  display: none;
+}
+
+.message-row.is-opening .gutter {
+  align-items: center;
+  align-self: center;
+  padding-top: 0;
+}
+
+#messages #message-list .message-row.is-opening .gutter {
+  top: 50%;
+  transform: translateY(-50%);
+  padding-top: 0;
+}
+
+.row-opening-spin {
+  display: block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  box-sizing: border-box;
+  border: 1.75px solid color-mix(in srgb, var(--accent-ink) 26%, transparent);
+  border-top-color: var(--accent-ink);
+  border-radius: 50%;
+  animation: sync-spin 0.72s linear infinite;
 }
 
 button.primary:is(.is-syncing, .is-fetching, .is-loading, [aria-busy="true"])::after,
@@ -7748,18 +7802,18 @@ button:is(.is-syncing, .is-fetching) svg {
   transform: translateY(-50%) scale(1);
 }
 
-.mail-column-menu:not([hidden]),
-.organize-menu:not([hidden]),
-.recipient-suggest:not([hidden]),
-.compose-color-palette:not([hidden]),
-.compose-ai-popover:not([hidden]),
-.compact-menu:popover-open,
-.message-summary:not([hidden]),
-.agent-card-detail:not([hidden]) {
+.mail-column-menu:not([hidden]):not([data-motion]),
+.organize-menu:not([hidden]):not([data-motion]),
+.recipient-suggest:not([hidden]):not([data-motion]),
+.compose-color-palette:not([hidden]):not([data-motion]),
+.compose-ai-popover:not([hidden]):not([data-motion]),
+.compact-menu:popover-open:not([data-motion]),
+.message-summary:not([hidden]):not([data-motion]),
+.agent-card-detail:not([hidden]):not([data-motion]) {
   animation: morrow-dropdown-in 150ms var(--ease-out);
 }
 
-#undo-details-popover:not([hidden]) {
+#undo-details-popover:not([hidden]):not([data-motion]) {
   transform-origin: bottom right;
   animation: morrow-popover-up 160ms var(--ease-out);
 }
@@ -7774,6 +7828,8 @@ button:is(.is-syncing, .is-fetching) svg {
   button,
   button svg,
   .row-actions,
+  .row-opening-spin,
+  .body-pending,
   .mail-view-menu,
   .mail-column-menu,
   .organize-menu,
@@ -7807,6 +7863,7 @@ button:is(.is-syncing, .is-fetching) svg {
   button:hover,
   button:active {
     transform: none !important;
+    translate: none !important;
     scale: none !important;
   }
 

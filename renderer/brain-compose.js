@@ -9,6 +9,12 @@
     get("brain-compose-status").textContent = text;
     get("brain-compose-status").classList.toggle("error", !!error);
   }
+  function setRefreshBusy(active) {
+    const refreshBtn = get("brain-compose-refresh");
+    if (!refreshBtn) return;
+    refreshBtn.classList.toggle("is-fetching", !!active);
+    refreshBtn.setAttribute("aria-busy", active ? "true" : "false");
+  }
   function lock(value) {
     busy = value;
     for (const node of get("brain-compose-form").querySelectorAll("input, textarea, select, button")) {
@@ -16,11 +22,6 @@
     }
     const noAccount = !accountId;
     for (const id of ["brain-compose-aliases", "brain-compose-from", "brain-compose-default-domain", "brain-compose-refresh"]) get(id).disabled = value || noAccount;
-    const refreshBtn = get("brain-compose-refresh");
-    if (refreshBtn) {
-      refreshBtn.classList.toggle("is-fetching", !!value);
-      refreshBtn.setAttribute("aria-busy", value ? "true" : "false");
-    }
   }
   function lines(id) {
     return get(id).value.split(/\r?\n/).map((text) => text.trim()).filter(Boolean);
@@ -175,6 +176,7 @@
       return;
     }
     lock(true);
+    setRefreshBusy(true);
     try {
       settings = await api.call("emailBrain:getComposeSettings");
       syncAccounts();
@@ -185,7 +187,7 @@
       ready = true;
       status("Saved on this computer. No AI key is required.");
     } catch (error) { status(error.message, true); }
-    finally { lock(!ready); busy = false; }
+    finally { setRefreshBusy(false); lock(!ready); busy = false; }
   }
   async function save(event) {
     event.preventDefault();
@@ -206,7 +208,7 @@
     if (!ready || busy || !accountId) return;
     const target = api.accounts().find(row => row.id === accountId);
     if (!target) { syncAccounts(); return; }
-    lock(true); status("Checking From addresses…");
+    lock(true); setRefreshBusy(true); status("Checking From addresses…");
     try {
       keepAccount();
       const result = await api.call("mail:getComposeContext", { accountId, refresh: true });
@@ -216,7 +218,7 @@
       paintIdentities();
       status(result.warning || "From addresses refreshed. Morrow name overrides and manually configured aliases were kept.");
     } catch (error) { status(error.message, true); }
-    finally { lock(false); syncAccounts(); }
+    finally { setRefreshBusy(false); lock(false); syncAccounts(); }
   }
   function wire() {
     get("brain-compose-form").addEventListener("submit", save);

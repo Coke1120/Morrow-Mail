@@ -663,6 +663,38 @@ async function verifyFetchDropdownAndMotion(page, initialize) {
  assert.ok(await page.evaluate(() => document.getElementById('body-sync').getBoundingClientRect().width > 100));
  await page.mouse.move(10, 10);
 
+ // Keyboard Escape on #refresh while hovered+focused collapses #body-sync, and alignment modifiers override high-specificity defaults.
+ await page.locator('#refresh').focus();
+ await page.locator('#refresh').hover();
+ await page.waitForTimeout(220);
+ assert.ok(await page.evaluate(() => document.getElementById('body-sync').getBoundingClientRect().width > 100));
+ const alignCheck = await page.evaluate(() => {
+  const panel = document.getElementById('body-sync');
+  const scroll = document.getElementById('body-sync-scroll');
+  panel.classList.add('body-sync--align-left');
+  const leftStyle = getComputedStyle(panel);
+  const leftPos = leftStyle.left;
+  const rightPos = leftStyle.right;
+  const leftOrigin = getComputedStyle(scroll).transformOrigin;
+  panel.classList.remove('body-sync--align-left');
+  panel.classList.add('body-sync--align-right');
+  const rightStyle = getComputedStyle(panel);
+  const rightLeft = rightStyle.left;
+  const rightRight = rightStyle.right;
+  const rightOrigin = getComputedStyle(scroll).transformOrigin;
+  panel.classList.remove('body-sync--align-right');
+  return { leftPos, rightPos, leftOrigin, rightLeft, rightRight, rightOrigin };
+ });
+ assert.equal(alignCheck.leftPos, '0px', JSON.stringify(alignCheck));
+ assert.equal(alignCheck.leftOrigin, '0px 0px', JSON.stringify(alignCheck));
+ assert.equal(alignCheck.rightRight, '0px', JSON.stringify(alignCheck));
+ assert.notEqual(alignCheck.rightOrigin, '0px 0px', JSON.stringify(alignCheck));
+ await page.keyboard.press('Escape');
+ await page.waitForTimeout(60);
+ assert.equal(await page.evaluate(() => document.getElementById('sync-control').classList.contains('is-body-sync-suppressed')), true);
+ assert.equal(await page.evaluate(() => document.getElementById('body-sync').getBoundingClientRect().width), 1);
+ await page.mouse.move(10, 10);
+
  // Motion & animation verification: click pulse, fetching spin/shimmer, and reduced-motion off switch.
  await page.emulateMedia({ reducedMotion: 'no-preference' });
  await page.evaluate(() => {
@@ -696,6 +728,71 @@ async function verifyFetchDropdownAndMotion(page, initialize) {
  await page.waitForFunction(() => document.getElementById('compact-filters-open').classList.contains('is-btn-activated'));
  const pulsed = true;
  await page.keyboard.press('Escape');
+
+ // Slow/new email click shows row opening spinner & reader loading spinner immediately, then clears on resolve.
+ const openSpinnerState = await page.evaluate(async () => {
+  const realCall = call;
+  let releaseOpen;
+  state.allInbox = false;
+  state.folderId = 'INBOX';
+  state.emails = [{
+   id: 'new-msg-1',
+   accountId: 'a',
+   folderId: 'INBOX',
+   from: 'Sender <sender@fixture.test>',
+   subject: 'Fresh arrival',
+   snippet: 'Waiting for body',
+   date: '2026-12-14T08:00:00Z',
+   unread: true,
+   hasBody: false,
+  }];
+  state.listTotal = 1;
+  renderList();
+  call = (ch, payload) => {
+   if (ch === 'mail:openEmail' && payload?.emailId === 'new-msg-1') {
+    return new Promise((resolve) => { releaseOpen = resolve; });
+   }
+   return realCall(ch, payload);
+  };
+  const job = openMessage('new-msg-1', false, false, true);
+  await Promise.resolve();
+  const row = document.querySelector('.message-row[data-email-id="new-msg-1"]');
+  const whilePending = {
+   readerBusy: document.getElementById('reader').getAttribute('aria-busy'),
+   hasReaderSpinner: !!document.querySelector('#reader .body-pending .page-busy-spin'),
+   rowOpening: row?.classList.contains('is-opening'),
+   hasRowSpinner: !!row?.querySelector('.row-opening-spin'),
+  };
+  releaseOpen({
+   email: {
+    id: 'new-msg-1',
+    accountId: 'a',
+    folderId: 'INBOX',
+    from: 'Sender <sender@fixture.test>',
+    subject: 'Fresh arrival',
+    textBody: 'Delivered body',
+    bodyComplete: true,
+   },
+   threadMessages: [],
+  });
+  await job;
+  call = realCall;
+  const afterDone = {
+   readerBusy: document.getElementById('reader').getAttribute('aria-busy'),
+   hasReaderSpinner: !!document.querySelector('#reader .body-pending'),
+   rowOpening: document.querySelector('.message-row[data-email-id="new-msg-1"]')?.classList.contains('is-opening'),
+   hasRowSpinner: !!document.querySelector('.message-row[data-email-id="new-msg-1"] .row-opening-spin'),
+  };
+  return { whilePending, afterDone };
+ });
+ assert.equal(openSpinnerState.whilePending.readerBusy, 'true');
+ assert.equal(openSpinnerState.whilePending.hasReaderSpinner, true);
+ assert.equal(openSpinnerState.whilePending.rowOpening, true);
+ assert.equal(openSpinnerState.whilePending.hasRowSpinner, true);
+ assert.equal(openSpinnerState.afterDone.readerBusy, null);
+ assert.equal(openSpinnerState.afterDone.hasReaderSpinner, false);
+ assert.equal(openSpinnerState.afterDone.rowOpening, false);
+ assert.equal(openSpinnerState.afterDone.hasRowSpinner, false);
 
  // Reduced motion disables animations cleanly.
  await page.emulateMedia({ reducedMotion: 'reduce' });
