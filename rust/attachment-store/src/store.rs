@@ -211,6 +211,9 @@ impl ProfileRuntime {
                         session.entry_index.insert(item.id.clone(), idx);
                     }
                     session.review = None;
+                    if session.entries.is_empty() {
+                        win.save_session = None;
+                    }
                 }
             }
         }
@@ -1866,12 +1869,17 @@ pub fn handle_attachment_save_list(
         "remove" => {
             let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
             let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-            let session =
-                lock.window_mut(role).save_session.as_mut().ok_or_else(|| {
-                    err("invalid-review", "Add attachments to the save list first.")
-                })?;
+            let win = lock.window_mut(role);
+            let session = win
+                .save_session
+                .as_mut()
+                .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
             session.remove_by_id(id);
-            Ok(json!({ "items": session.display_list() }))
+            let items = session.display_list();
+            if session.entries.is_empty() && session.retry_stage.is_some() {
+                win.save_session = None;
+            }
+            Ok(json!({ "items": items }))
         }
         "revise" => {
             let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
@@ -2045,6 +2053,11 @@ fn save_list_retry(
     for (idx, item) in session.entries.iter().enumerate() {
         session.entry_index.insert(item.id.clone(), idx);
     }
+    if session.entries.is_empty() {
+        // Reset session once all retry candidates are unavailable so add/prepare/retry do not deadlock in Review.
+        lock.window_mut(role).save_session = None;
+        return Ok(json!({ "items": [], "unavailable": unavailable }));
+    }
     Ok(json!({ "items": session.display_list(), "unavailable": unavailable }))
 }
 
@@ -2201,19 +2214,22 @@ fn save_list_save(
             .get("reviewId")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let taken = session.review.take();
-        let Some(plan) = taken else {
-            return Err(err(
-                "invalid-review",
-                "Review the selected attachments and folder again.",
-            ));
-        };
-        if plan.review_id != req_review_id {
+        if session
+            .review
+            .as_ref()
+            .is_none_or(|plan| plan.review_id != req_review_id)
+        {
             return Err(err(
                 "invalid-review",
                 "Review the selected attachments and folder again.",
             ));
         }
+        let plan = session.review.take().ok_or_else(|| {
+            err(
+                "invalid-review",
+                "Review the selected attachments and folder again.",
+            )
+        })?;
         session.busy = true;
         plan
     };
@@ -2811,5 +2827,184 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "too-large");
+    }
+
+    #[test]
+    fn r11_save_list_wrong_review_id_preserves_plan_and_empty_retry_resets_session() {
+        let dir = TempDirGuard::new("save-list-retry-review");
+        let db = Connection::open(dir.0.join("mail.sqlite")).unwrap();
+        let attachments_m1 = json!([
+            { "id": "att-1", "filename": "report.txt", "mimeType": "text/plain", "size": 5, "storageUrl": "local:b1" }
+        ])
+        .to_string();
+        let attachments_m2 = json!([
+            { "id": "att-2", "filename": "next.txt", "mimeType": "text/plain", "size": 4, "storageUrl": "local:b2" }
+        ])
+        .to_string();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 1000, 'password', 'imap', 0, 'ada', 'imap.invalid', 993, 1);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, attachments_json TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-1', 'acct-1', 'INBOX', 'S1', 'Ada <ada@example.invalid>', '2026-07-10T10:00:00Z', ?1)",
+            [attachments_m1],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-2', 'acct-1', 'INBOX', 'S2', 'Ada <ada@example.invalid>', '2026-07-10T11:00:00Z', ?1)",
+            [attachments_m2],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b1', 'report.txt', 'text/plain', ?1)",
+            [b"hello".as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b2', 'next.txt', 'text/plain', ?1)",
+            [b"next".as_slice()],
+        )
+        .unwrap();
+
+        let dest = dir.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let mut host = OpenTestHost {
+            profile: dir.0.clone(),
+        };
+
+        // 1. Wrong reviewId must not wipe a valid prepared save plan.
+        handle_attachment_save_list(
+            &mut host,
+            &json!({
+                "action": "add",
+                "accountId": "acct-1",
+                "emailId": "msg-1",
+                "attachmentId": "att-1",
+                "folderId": "INBOX",
+                "filename": "report.txt",
+            }),
+        )
+        .unwrap();
+        let prep = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "prepare", "directory": &dest }),
+        )
+        .unwrap();
+        let review_id = prep["reviewId"].as_str().unwrap().to_string();
+
+        let wrong = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "save", "reviewId": "wrong-review-id" }),
+        )
+        .unwrap_err();
+        assert_eq!(wrong.code, "invalid-review");
+
+        // Force a collision so save enters RetryStage::Results using the preserved valid plan.
+        fs::write(dest.join("report.txt"), b"existing").unwrap();
+        let saved_retryable = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "save", "reviewId": review_id }),
+        )
+        .unwrap();
+        assert_eq!(saved_retryable["files"][0]["status"], "collision");
+
+        // 2. If retry drops all entries via verify_entry_current, session must reset cleanly.
+        db.execute(
+            "UPDATE messages SET folder_path = 'Trash' WHERE id = 'msg-1'",
+            [],
+        )
+        .unwrap();
+        let retried =
+            handle_attachment_save_list(&mut host, &json!({ "action": "retry" })).unwrap();
+        assert_eq!(retried["items"], json!([]));
+        assert_eq!(retried["unavailable"], 1);
+
+        let prep_empty = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "prepare", "directory": &dest }),
+        )
+        .unwrap_err();
+        assert_eq!(prep_empty.code, "invalid-review");
+        let retry_empty =
+            handle_attachment_save_list(&mut host, &json!({ "action": "retry" })).unwrap_err();
+        assert_eq!(retry_empty.code, "invalid-review");
+
+        let readded = handle_attachment_save_list(
+            &mut host,
+            &json!({
+                "action": "add",
+                "accountId": "acct-1",
+                "emailId": "msg-2",
+                "attachmentId": "att-2",
+                "folderId": "INBOX",
+                "filename": "next.txt",
+            }),
+        )
+        .unwrap();
+        assert_eq!(readded["items"].as_array().unwrap().len(), 1);
+        let prep2 = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "prepare", "directory": &dest }),
+        )
+        .unwrap();
+        let save2 = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "save", "reviewId": prep2["reviewId"].as_str().unwrap() }),
+        )
+        .unwrap();
+        assert_eq!(save2["files"][0]["status"], "saved");
+        assert_eq!(fs::read(dest.join("next.txt")).unwrap(), b"next");
+
+        // 3. Removing the last remaining retry entry during RetryStage::Review also resets session cleanly.
+        let m2_id = json!(["acct-1", "msg-2", "att-2"]).to_string();
+        handle_attachment_save_list(
+            &mut host,
+            &json!({
+                "action": "add",
+                "accountId": "acct-1",
+                "emailId": "msg-2",
+                "attachmentId": "att-2",
+                "folderId": "INBOX",
+                "filename": "next.txt",
+            }),
+        )
+        .unwrap();
+        let missing_dest = dir.0.join("missing-dest");
+        fs::create_dir_all(&missing_dest).unwrap();
+        let prep_missing = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "prepare", "directory": &missing_dest }),
+        )
+        .unwrap();
+        fs::remove_dir_all(&missing_dest).unwrap();
+        let failed_save = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "save", "reviewId": prep_missing["reviewId"].as_str().unwrap() }),
+        )
+        .unwrap();
+        assert_eq!(failed_save["files"][0]["status"], "destination-changed");
+        let retry_keep =
+            handle_attachment_save_list(&mut host, &json!({ "action": "retry" })).unwrap();
+        assert_eq!(retry_keep["items"].as_array().unwrap().len(), 1);
+        let removed =
+            handle_attachment_save_list(&mut host, &json!({ "action": "remove", "id": m2_id }))
+                .unwrap();
+        assert_eq!(removed["items"], json!([]));
+        let add_after_remove = handle_attachment_save_list(
+            &mut host,
+            &json!({
+                "action": "add",
+                "accountId": "acct-1",
+                "emailId": "msg-2",
+                "attachmentId": "att-2",
+                "folderId": "INBOX",
+                "filename": "next.txt",
+            }),
+        )
+        .unwrap();
+        assert_eq!(add_after_remove["items"].as_array().unwrap().len(), 1);
     }
 }
