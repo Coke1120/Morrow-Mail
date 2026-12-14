@@ -197,14 +197,20 @@ fn weekday_from_days(z: i64) -> u32 {
     (z + 4).rem_euclid(7) as u32
 }
 
-pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
     let m = i64::from(month);
-    let y = year - i64::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let d = i64::from(day);
+    let y = year.checked_sub(i64::from(m <= 2))?;
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 pub fn parse_iso_opt(s: Option<&str>) -> Option<u64> {
@@ -245,12 +251,14 @@ pub fn parse_iso_opt(s: Option<&str>) -> Option<u64> {
     {
         return None;
     }
-    let days = days_from_civil(year, month, day);
+    let days = days_from_civil(year, month, day)?;
     if days < 0 {
         return None;
     }
-    let secs = (days as u64) * 86_400 + hour * 3600 + minute * 60 + second;
-    Some(secs * 1000 + ms_val)
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?;
+    secs.checked_mul(1000)?.checked_add(ms_val)
 }
 
 pub fn clip_str(value: &str, max: usize) -> String {
@@ -1132,5 +1140,15 @@ mod tests {
                 "must refuse symlinked destination file"
             );
         }
+    }
+
+    #[test]
+    fn r10_days_from_civil_and_parse_iso_reject_overflow() {
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
+        assert_eq!(days_from_civil((i64::MAX / 400) * 400, 1, 1), None);
+        assert_eq!(days_from_civil(1970, 1, 1), Some(0));
+        assert!(parse_iso_opt(Some("2026-12-08T10:00:00.123Z")).is_some());
+        assert_eq!(parse_iso_opt(Some("0000-01-01T00:00:00Z")), None);
     }
 }

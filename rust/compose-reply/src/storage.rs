@@ -168,19 +168,24 @@ fn parse_iso_utc_ms(s: &str) -> Option<i64> {
     }
     let ms: i64 = ms_str.parse().ok()?;
     let days = days_from_civil(year, month, day)?;
-    Some(days * 86_400_000 + hour * 3_600_000 + min * 60_000 + sec * 1000 + ms)
+    let time_ms = hour * 3_600_000 + min * 60_000 + sec * 1000 + ms;
+    days.checked_mul(86_400_000)?.checked_add(time_ms)
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
     let m = i64::from(month);
     let d = i64::from(day);
-    let y = year - i64::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = (m + if m > 2 { -3 } else { 9 }) as u64;
-    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let y = year.checked_sub(i64::from(m <= 2))?;
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + (doe as i64) - 719_468)
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 pub fn format_iso_utc(ms: i64) -> String {
@@ -911,5 +916,16 @@ mod tests {
         assert!(open_mail_rw(&dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_days_from_civil_and_parse_iso_reject_overflow() {
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
+        assert_eq!(days_from_civil((i64::MAX / 400) * 400, 1, 1), None);
+        assert_eq!(parse_iso_utc_ms("999999999999999-01-01T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("999999999-01-01T00:00:00Z"), None);
+        assert_eq!(parse_iso_utc_ms("-999999999-01-01T00:00:00Z"), None);
+        assert!(parse_iso_utc_ms("2026-12-08T10:00:00.123Z").is_some());
     }
 }

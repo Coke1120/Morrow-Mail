@@ -5352,6 +5352,7 @@ fn sync_gmail_folder(
     let background_single_batch = payload["background"].as_bool() == Some(true);
     let is_inbox_folder = folder_id.eq_ignore_ascii_case("INBOX");
     let mut new_inbox_arrivals: Vec<InboxArrival> = Vec::new();
+    let mut made_valid_gmail_response = false;
 
     if gmail_needs_rebootstrap(sync_state.stored_horizon(), horizon_days, None) {
         sync_state.page_token.clear();
@@ -5365,6 +5366,7 @@ fn sync_gmail_folder(
     if sync_state.initial_sync_done && !sync_state.history_id.is_empty() {
         let mut hist_page_token = sync_state.page_token.clone();
         let mut hist_expired = false;
+        let mut hist_pages_completed = 0usize;
         let max_hist_pages = if background_single_batch {
             1
         } else {
@@ -5416,6 +5418,7 @@ fn sync_gmail_folder(
             }
             let hist_json =
                 hist_opt.ok_or_else(|| SyncError::sync("Gmail history response missing."))?;
+            made_valid_gmail_response = true;
             let page_history_id = parse_gmail_history_id(&hist_json["historyId"]);
             let next_page_token = hist_json["nextPageToken"]
                 .as_str()
@@ -5644,6 +5647,7 @@ fn sync_gmail_folder(
                     sync_state.page_token = next_tok.clone();
                     sync_state.initial_sync_done = true;
                     save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts);
+                    hist_pages_completed += 1;
                     if next_tok.is_empty() {
                         break;
                     }
@@ -5660,6 +5664,9 @@ fn sync_gmail_folder(
             }
         }
         if !hist_expired {
+            if hist_pages_completed == 0 || !made_valid_gmail_response {
+                return Err(SyncError::sync("Gmail sync exceeded time budget."));
+            }
             if account.auth_error.is_some() {
                 set_auth_error(db, &account.id, None);
             }
@@ -5674,6 +5681,7 @@ fn sync_gmail_folder(
     let started_from_empty_token = sync_state.page_token.is_empty();
     let mut profile_history_id = String::new();
     let mut all_bootstrap_gids: HashSet<String> = HashSet::new();
+    let mut boot_pages_completed = 0usize;
     let max_boot_pages = if background_single_batch {
         1
     } else {
@@ -5717,6 +5725,7 @@ fn sync_gmail_folder(
             "Gmail sync",
         )?;
         let list_json = list_opt.ok_or_else(|| SyncError::sync("Gmail message list missing."))?;
+        made_valid_gmail_response = true;
         let next_page_token = list_json["nextPageToken"]
             .as_str()
             .unwrap_or("")
@@ -5886,6 +5895,7 @@ fn sync_gmail_folder(
                 sync_state.horizon_days = horizon_days;
                 sync_state.has_stored_horizon = true;
                 save_gmail_folder_sync_state(db, &account.id, folder_id, &sync_state, now_ts);
+                boot_pages_completed += 1;
                 if complete {
                     break;
                 }
@@ -5905,6 +5915,9 @@ fn sync_gmail_folder(
         }
     }
 
+    if boot_pages_completed == 0 || !made_valid_gmail_response {
+        return Err(SyncError::sync("Gmail sync exceeded time budget."));
+    }
     if account.auth_error.is_some() {
         set_auth_error(db, &account.id, None);
     }
@@ -7079,13 +7092,15 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
+    let y = year.checked_sub(i64::from(month <= 2))?;
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
     let m = month + if month > 2 { -3 } else { 9 };
     let doy = (153 * m + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 fn month_num(tok: &str) -> Option<i64> {
@@ -7173,8 +7188,8 @@ fn parse_rfc2822_or_imap_date_ms(raw: &str) -> Option<i64> {
     let day = parts_owned[0].parse::<i64>().ok()?;
     let month = month_num(&parts_owned[1])?;
     let mut year = parts_owned[2].parse::<i64>().ok()?;
-    if parts_owned[2].len() == 2 {
-        year += if year >= 70 { 1900 } else { 2000 };
+    if parts_owned[2].len() == 2 && parts_owned[2].bytes().all(|b| b.is_ascii_digit()) {
+        year = year.checked_add(if year >= 70 { 1900 } else { 2000 })?;
     }
     let hms_tok = parts_owned[3].trim_end_matches('Z');
     let hms: Vec<&str> = hms_tok.split(':').collect();
@@ -7195,8 +7210,11 @@ fn parse_rfc2822_or_imap_date_ms(raw: &str) -> Option<i64> {
             .get(4)
             .map_or(0, |tok| parse_tz_offset_secs(tok))
     };
-    let secs = days * 86_400 + hour * 3600 + min * 60 + sec - tz_secs;
-    Some(secs * 1000)
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?
+        .checked_sub(tz_secs)?;
+    secs.checked_mul(1000)
 }
 
 fn split_raw_rfc822(raw: &[u8]) -> (&[u8], &[u8]) {
@@ -9187,7 +9205,8 @@ fn sync_imap_folder(
             let is_warm_incremental = !uv_changed
                 && prev_cursor > 0
                 && prev_synced_at.is_some_and(|t| t > 0)
-                && exists_count > 0;
+                && exists_count > 0
+                && (prev_initial_done || min_cached_uid > 0);
 
             let mut search_all_ok = false;
             let mut all_uids = Vec::new();
@@ -16635,38 +16654,15 @@ mod tests {
         }
     }
 
-    static TEST_ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
     struct EnvVarGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        key: &'static str,
-        prev: Option<String>,
+        _guard: crate::test_support::GlobalTestGuard,
     }
 
     impl EnvVarGuard {
         fn set(key: &'static str, val: Option<&str>) -> Self {
-            let lock = TEST_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let prev = std::env::var(key).ok();
-            match val {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-            Self {
-                _lock: lock,
-                key,
-                prev,
-            }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
+            let mut guard = crate::test_support::GlobalTestGuard::acquire();
+            guard.set_env(key, val);
+            Self { _guard: guard }
         }
     }
 
@@ -20902,12 +20898,12 @@ mod tests {
             secrets,
             events: Vec::new(),
         };
-        set_online(true);
 
         // Verify Gmail >10-page history.list does NOT fall through to bootstrap and keeps history_id="500"
         {
             let cfg = json!({ "gmailPort": g_port, "nowMs": 1_765_200_000_000_i64 }).to_string();
             let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+            set_online(true);
             let res = list_from_network(
                 &mut host,
                 &json!({ "accountId": "g-hist", "folderId": "INBOX", "syncHorizonDays": 30, "limit": 50 }),
@@ -21503,9 +21499,9 @@ mod tests {
             secrets,
             events: Vec::new(),
         };
-        set_online(true);
         let cfg = json!({ "gmailPort": port, "nowMs": 1_765_200_010_000_i64 }).to_string();
         let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        set_online(true);
 
         // Tick 1 (background: true): processes page 1, persists nextPageToken = "hp-page2", keeps history_id = "500".
         let r1 = list_from_network(
@@ -21770,9 +21766,9 @@ mod tests {
             secrets,
             events: Vec::new(),
         };
-        set_online(true);
         let cfg = json!({ "gmailPort": port, "nowMs": 1_765_200_020_000_i64 }).to_string();
         let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        set_online(true);
 
         let r_inbox = list_from_network(
             &mut host,
@@ -22082,9 +22078,9 @@ mod tests {
             secrets,
             events: Vec::new(),
         };
-        set_online(true);
         let cfg = json!({ "imapPort": port, "nowMs": 1_765_200_030_000_i64 }).to_string();
         let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        set_online(true);
 
         // 1. Sync INBOX: v2.1.4 poisoned row resets body_complete=0 (while sync updates headers too)
         // First verify ensure_messages_sync_columns via sync resets body_complete=0 before full fetch
@@ -22531,9 +22527,9 @@ mod tests {
             secrets,
             events: Vec::new(),
         };
-        set_online(true);
         let cfg = json!({ "imapPort": imap_port, "gmailPort": gmail_port, "tokenPort": tok_port, "nowMs": 1_765_200_050_000_i64 }).to_string();
         let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        set_online(true);
 
         let r_im = list_from_network(
             &mut host,
@@ -26003,6 +25999,7 @@ mod tests {
             secrets: HashMap::from([("acct-inj".to_owned(), "pw".to_owned())]),
             events: Vec::new(),
         };
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", None);
         set_online(true);
 
         for bad in [
@@ -26838,5 +26835,345 @@ mod tests {
         assert_eq!(host.secrets.get("other:imap").map(String::as_str), Some("keep-me"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_imap_incomplete_initial_sync_recovers_after_empty_cache_window() {
+        use std::io::{BufRead as _, Write as _};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r10-imap-backfill-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = init_test_mail_db(&dir);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+             VALUES ('im-bf','bf@example.test','bf@example.test','custom','127.0.0.1',993,0,'127.0.0.1',465,0,'/',NULL,1000,'BF',NULL,'password','imap',0)",
+            [],
+        )
+        .unwrap();
+        ensure_folder_sync_columns(&db);
+        db.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, uid_validity, uid_cursor, synced_at, initial_sync_done)
+             VALUES ('im-bf','INBOX','Inbox','inbox',88,5,1000,0)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cmds_srv = Arc::clone(&cmds);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut rdr = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                let _ = s.flush();
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    cmds_srv.lock().unwrap().push(cmd.clone());
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = s.write_all(
+                            format!("* 5 EXISTS\r\n* OK [UIDVALIDITY 88] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n").as_bytes(),
+                        );
+                    } else if upper == "UID SEARCH ALL" {
+                        let _ = s.write_all(format!("* SEARCH 1 2 3 4 5\r\n{tag} OK UID SEARCH\r\n").as_bytes());
+                    } else if upper.starts_with("UID SEARCH UID ") {
+                        let _ = s.write_all(format!("* SEARCH\r\n{tag} OK UID SEARCH\r\n").as_bytes());
+                    } else if let Some(after) = upper.strip_prefix("UID FETCH ") {
+                        let uid_list_str = after.split_whitespace().next().unwrap_or("");
+                        let req_uids: Vec<i64> = uid_list_str
+                            .split(',')
+                            .filter_map(|p| p.parse::<i64>().ok())
+                            .collect();
+                        for (idx, &uid) in req_uids.iter().enumerate() {
+                            let hdr = format!("From: A <a@example.test>\r\nSubject: Older {uid}\r\nMessage-ID: <bf{uid}@ex.test>\r\nDate: Tue, 08 Dec 2026 10:00:00 +0000\r\n\r\n");
+                            let _ = s.write_all(
+                                format!(
+                                    "* {} FETCH (UID {uid} FLAGS () RFC822.SIZE 100 BODYSTRUCTURE (\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 7 1) BODY[HEADER] {{{}}}\r\n{hdr} BODY[TEXT]<0> {{7}}\r\nPreview)\r\n",
+                                    idx + 1,
+                                    hdr.len()
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                        let _ = s.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes());
+                    } else if upper.starts_with("LIST ") {
+                        let _ = s.write_all(
+                            format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n").as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let cfg = json!({ "imapPort": port, "nowMs": 1_765_200_000_000_i64 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([("im-bf".to_owned(), "pw".to_owned())]),
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        let res = list_from_network(
+            &mut host,
+            &json!({ "accountId": "im-bf", "folderId": "INBOX", "limit": 50 }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        assert_eq!(res["value"]["data"]["sync"]["state"], "done", "{res}");
+        assert_eq!(
+            res["value"]["data"]["initialSyncDone"], true,
+            "emptied cache window must trigger backfill and finish initial sync"
+        );
+        let db = open_mail_db(Some(&dir)).unwrap();
+        let cnt: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'im-bf' AND folder_path = 'INBOX'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 5, "all 5 older UIDs must be backfilled");
+        let done_flag: i64 = db
+            .query_row(
+                "SELECT initial_sync_done FROM folders WHERE account_id = 'im-bf' AND path = 'INBOX'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(done_flag, 1);
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_gmail_sync_deadline_and_404_never_fake_done_or_clear_auth_error() {
+        use std::io::Write as _;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r10-gmail-dl-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"test-cid.apps.googleusercontent.com","client_secret":"test-sec","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token"}}"#,
+        )
+        .unwrap();
+        {
+            let db = init_test_mail_db(&dir);
+            ensure_gmail_sync_table(&db);
+            ensure_folder_sync_columns(&db);
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, auth_error, auth_kind, mail_transport, created_at, gmail_generation)
+                 VALUES ('g-dl', 'owner@ex.test', 'owner@ex.test', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 'Sign in again to reconnect this mailbox.', 'oauth2', 'gmail_api', 100, 1);
+                 INSERT INTO folders (account_id, path, name, well_known, provider_id)
+                 VALUES ('g-dl', 'INBOX', 'Inbox', 'inbox', 'INBOX');
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, unread, gmail_id)
+                 VALUES ('g-dl:gmail:1', 'g-dl', 'INBOX', 0, 1, 't1', 'Cached', 'c', 'a@ex.test', '2026-12-08T10:00:00Z', 1000, 0, 'gm-cached');",
+            )
+            .unwrap();
+            save_gmail_folder_sync_state(
+                &db,
+                "g-dl",
+                "INBOX",
+                &crate::storage::GmailFolderSyncState {
+                    history_id: "100".to_owned(),
+                    page_token: String::new(),
+                    initial_sync_done: true,
+                    horizon_days: Some(30),
+                    has_stored_horizon: true,
+                },
+                1000,
+            );
+        }
+
+        let history_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let history_delay_srv = Arc::clone(&history_delay_ms);
+        let req_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_paths_srv = Arc::clone(&req_paths);
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let (req_line, _) = read_http_req_raw(&mut s);
+                let target = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                req_paths_srv.lock().unwrap().push(target.clone());
+                let (status, body) = if target.contains("/history") {
+                    let delay = history_delay_srv.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        std::thread::sleep(Duration::from_millis(delay));
+                    }
+                    ("HTTP/1.1 404 Not Found", r#"{"error":{"code":404}}"#.to_owned())
+                } else if target.contains("/messages?") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({ "messages": [{ "id": "gm-cached" }], "historyId": "200" }).to_string(),
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "id": "gm-cached",
+                            "threadId": "t1",
+                            "historyId": "200",
+                            "labelIds": ["INBOX"],
+                            "snippet": "c",
+                            "internalDate": "1765188000000",
+                            "payload": {
+                                "headers": [
+                                    { "name": "Subject", "value": "Cached" },
+                                    { "name": "From", "value": "a@ex.test" },
+                                    { "name": "Date", "value": "Tue, 08 Dec 2026 10:00:00 +0000" }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )
+                };
+                let _ = s.write_all(
+                    format!(
+                        "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([(
+                "g-dl".to_owned(),
+                json!({
+                    "provider": "google",
+                    "purpose": "imap",
+                    "accessToken": "at-dl",
+                    "refreshToken": "rt-dl",
+                    "expiresAtMs": 9_999_999_999_999_i64,
+                    "googleClientId": "test-cid.apps.googleusercontent.com",
+                    "grantedScopes": "https://www.googleapis.com/auth/gmail.modify"
+                })
+                .to_string(),
+            )]),
+            events: Vec::new(),
+        };
+
+        // 1. Deadline hits before iteration 0 of history sync -> must return error, NOT done, and keep auth_error.
+        {
+            let cfg = json!({ "gmailPort": port, "nowMs": 1_765_200_000_000_i64, "syncDeadlineMs": 0 }).to_string();
+            let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+            set_online(true);
+            let r1 = list_from_network(
+                &mut host,
+                &json!({ "accountId": "g-dl", "folderId": "INBOX", "syncHorizonDays": 30, "limit": 50 }),
+            );
+            assert_eq!(r1["value"]["data"]["sync"]["state"], "error", "{r1}");
+            assert!(req_paths.lock().unwrap().is_empty());
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let err: Option<String> = db
+                .query_row("SELECT auth_error FROM accounts WHERE id = 'g-dl'", [], |r| r.get(0))
+                .unwrap();
+            assert!(err.is_some(), "0-page deadline must not clear auth_error");
+        }
+
+        // 2. 404 history_expired uses up deadline so 0 bootstrap pages run -> must return error, NOT done, and keep auth_error.
+        history_delay_ms.store(35, Ordering::SeqCst);
+        req_paths.lock().unwrap().clear();
+        {
+            let cfg = json!({ "gmailPort": port, "nowMs": 1_765_200_001_000_i64, "syncDeadlineMs": 15 }).to_string();
+            let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+            set_online(true);
+            let r2 = list_from_network(
+                &mut host,
+                &json!({ "accountId": "g-dl", "folderId": "INBOX", "syncHorizonDays": 30, "limit": 50 }),
+            );
+            assert_eq!(r2["value"]["data"]["sync"]["state"], "error", "{r2}");
+            let paths = req_paths.lock().unwrap();
+            assert!(paths.iter().any(|p| p.contains("/history")));
+            assert!(!paths.iter().any(|p| p.contains("/messages?")));
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let err: Option<String> = db
+                .query_row("SELECT auth_error FROM accounts WHERE id = 'g-dl'", [], |r| r.get(0))
+                .unwrap();
+            assert!(err.is_some(), "404+0-bootstrap-page deadline must not clear auth_error");
+        }
+
+        // 3. Normal bootstrap succeeds after 404 history_expired -> clears auth_error and reports done.
+        history_delay_ms.store(0, Ordering::SeqCst);
+        {
+            let cfg = json!({ "gmailPort": port, "nowMs": 1_765_200_002_000_i64 }).to_string();
+            let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+            set_online(true);
+            let r3 = list_from_network(
+                &mut host,
+                &json!({ "accountId": "g-dl", "folderId": "INBOX", "syncHorizonDays": 30, "limit": 50 }),
+            );
+            assert_eq!(r3["value"]["data"]["sync"]["state"], "done", "{r3}");
+            assert_eq!(r3["value"]["data"]["initialSyncDone"], true);
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let err: Option<String> = db
+                .query_row("SELECT auth_error FROM accounts WHERE id = 'g-dl'", [], |r| r.get(0))
+                .unwrap();
+            assert!(err.is_none(), "valid Gmail API sync must clear auth_error");
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_parse_rfc2822_or_imap_date_ms_rejects_overflow_years() {
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
+        assert_eq!(days_from_civil((i64::MAX / 400) * 400, 1, 1), None);
+        assert_eq!(
+            parse_rfc2822_or_imap_date_ms("Thu, 01 Jan 999999999 00:00:00 +0000"),
+            None
+        );
+        assert_eq!(
+            parse_rfc2822_or_imap_date_ms("01-Jan-999999999999999 00:00:00 +0000"),
+            None
+        );
+        assert!(parse_rfc2822_or_imap_date_ms("08-Dec-2026 10:00:00 +0000").is_some());
     }
 }

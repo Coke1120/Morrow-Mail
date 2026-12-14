@@ -13,13 +13,15 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
     if d > days_in_month(y, m) {
         return None;
     }
-    let y = y - i64::from(m <= 2);
+    let y = y.checked_sub(i64::from(m <= 2))?;
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let m_i64 = i64::from(m);
     let doy = (153 * (m_i64 + if m_i64 > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 fn is_leap_year(y: i64) -> bool {
@@ -444,6 +446,10 @@ mod tests {
         );
         assert_eq!(parse_ecmascript_date("+275760-09-13T00:00:00.001Z"), None);
         assert_eq!(parse_ecmascript_date("-000000-01-01"), None);
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
+        assert_eq!(days_from_civil((i64::MAX / 400) * 400, 1, 1), None);
+        assert_eq!(parse_ecmascript_date("+999999-01-01T00:00:00Z"), None);
         assert_eq!(format_iso_ms(ECMA_MAX_MS + 1), None);
         assert_eq!(
             format_iso_ms(ECMA_MAX_MS),

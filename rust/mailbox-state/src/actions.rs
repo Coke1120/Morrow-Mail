@@ -2014,13 +2014,18 @@ fn handle_unsnooze(
     Ok(Value::Bool(true))
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = y - if m <= 2 { 1 } else { 0 };
+fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y.checked_sub(i64::from(m <= 2))?;
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -2087,7 +2092,7 @@ fn parse_iso8601_millis(raw: &str) -> Option<i64> {
     let ms_padded = format!("{:0<3}", ms_str.get(..ms_str.len().min(3))?);
     let ms: i64 = ms_padded.parse().ok()?;
 
-    let days = days_from_civil(year, month, day);
+    let days = days_from_civil(year, month, day)?;
     let secs = days
         .checked_mul(86_400)?
         .checked_add(hour * 3600 + min * 60 + sec)?;
@@ -3078,6 +3083,9 @@ mod tests {
 
     #[test]
     fn r7_parse_iso8601_millis_rejects_extreme_years_without_overflow_panic() {
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
+        assert_eq!(days_from_civil((i64::MAX / 400) * 400, 1, 1), None);
         for bad in [
             "10000-01-01T00:00:00Z",
             "292278994-08-17T07:12:56Z",
