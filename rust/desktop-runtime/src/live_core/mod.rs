@@ -706,6 +706,9 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) fts_dirty_ids: Arc<Mutex<Vec<String>>>,
     pub(crate) scheduled_wake: Arc<ScheduledWake>,
     pub(crate) scheduled_send_gate: Arc<Mutex<()>>,
+    pub(crate) settings_lock: Arc<Mutex<()>>,
+    pub(crate) checklists_lock: Arc<Mutex<()>>,
+    pub(crate) window_state_lock: Arc<Mutex<()>>,
     scheduled_thread: Arc<Option<ScheduledThreadGuard>>,
     pub(crate) sync_coordinator: Arc<SyncCoordinator>,
     pub(crate) action_publish: Arc<ActionPublishCoordinator>,
@@ -744,6 +747,9 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             fts_dirty_ids: Arc::clone(&self.fts_dirty_ids),
             scheduled_wake: Arc::clone(&self.scheduled_wake),
             scheduled_send_gate: Arc::clone(&self.scheduled_send_gate),
+            settings_lock: Arc::clone(&self.settings_lock),
+            checklists_lock: Arc::clone(&self.checklists_lock),
+            window_state_lock: Arc::clone(&self.window_state_lock),
             scheduled_thread: Arc::clone(&self.scheduled_thread),
             sync_coordinator: Arc::clone(&self.sync_coordinator),
             action_publish: Arc::clone(&self.action_publish),
@@ -880,6 +886,9 @@ impl<E: PlatformEffects> LiveCore<E> {
             fts_dirty_ids: Arc::new(Mutex::new(Vec::new())),
             scheduled_wake: Arc::new(ScheduledWake::default()),
             scheduled_send_gate: Arc::new(Mutex::new(())),
+            settings_lock: Arc::new(Mutex::new(())),
+            checklists_lock: Arc::new(Mutex::new(())),
+            window_state_lock: Arc::new(Mutex::new(())),
             scheduled_thread: Arc::new(None),
             sync_coordinator: Arc::new(SyncCoordinator::default()),
             action_publish: Arc::new(ActionPublishCoordinator::default()),
@@ -1019,6 +1028,9 @@ impl<E: PlatformEffects> LiveCore<E> {
             fts_dirty_ids: Arc::clone(&self.fts_dirty_ids),
             scheduled_wake: Arc::clone(&self.scheduled_wake),
             scheduled_send_gate: Arc::clone(&self.scheduled_send_gate),
+            settings_lock: Arc::clone(&self.settings_lock),
+            checklists_lock: Arc::clone(&self.checklists_lock),
+            window_state_lock: Arc::clone(&self.window_state_lock),
             scheduled_thread: Arc::new(None),
             sync_coordinator: Arc::clone(&self.sync_coordinator),
             action_publish: Arc::clone(&self.action_publish),
@@ -1392,16 +1404,8 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn push_debug_line(&self, stage: &str, message: &str) {
-        let cleaned = redact_debug_credentials(message);
-        let redacted = cleaned
+        let redacted = redact_debug_log_text(message)
             .split_whitespace()
-            .map(|tok| {
-                if tok.starts_with("sk-") || tok.starts_with("mmb_") || tok.len() > 36 {
-                    "[redacted]"
-                } else {
-                    tok
-                }
-            })
             .collect::<Vec<_>>()
             .join(" ");
         let text = redacted.trim();
@@ -1650,6 +1654,7 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn save_window_state(&self, kind: WindowKind, patch: &Value) -> Value {
+        let _guard = lock_mutex(&self.window_state_lock);
         let result = match kind {
             WindowKind::Main => {
                 let raw = self
@@ -1854,11 +1859,40 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn read_settings_store(&self) -> io::Result<Value> {
+        let _guard = lock_mutex(&self.settings_lock);
+        self.read_settings_store_unlocked()
+    }
+
+    fn read_settings_store_unlocked(&self) -> io::Result<Value> {
         let contents = self.read_optional_text(SETTINGS_FILE, MAX_SETTINGS_BYTES)?;
         Ok(settings::recover(contents.as_deref()))
     }
 
+    pub(crate) fn update_settings_store<F, T, ErrT>(
+        &self,
+        mutate: F,
+    ) -> Result<T, StoreUpdateError<ErrT>>
+    where
+        F: FnOnce(&mut Value) -> Result<(Value, T), ErrT>,
+    {
+        let _guard = lock_mutex(&self.settings_lock);
+        let mut store = self
+            .read_settings_store_unlocked()
+            .map_err(StoreUpdateError::Io)?;
+        let (normalized, output) = mutate(&mut store).map_err(StoreUpdateError::Rejected)?;
+        self.write_json_atomic(SETTINGS_FILE, &normalized)
+            .map_err(StoreUpdateError::Io)?;
+        Ok(output)
+    }
+
     pub fn read_checklists_store(
+        &self,
+    ) -> io::Result<HashMap<String, Vec<private_checklist::ChecklistItem>>> {
+        let _guard = lock_mutex(&self.checklists_lock);
+        self.read_checklists_store_unlocked()
+    }
+
+    fn read_checklists_store_unlocked(
         &self,
     ) -> io::Result<HashMap<String, Vec<private_checklist::ChecklistItem>>> {
         let Some(contents) = self.read_optional_text(CHECKLISTS_FILE, MAX_CHECKLISTS_BYTES)?
@@ -1867,6 +1901,27 @@ impl<E: PlatformEffects> LiveCore<E> {
         };
         serde_json::from_str(&contents)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    pub(crate) fn update_checklists_store<F, T, ErrT>(
+        &self,
+        mutate: F,
+    ) -> Result<T, StoreUpdateError<ErrT>>
+    where
+        F: FnOnce(
+            &mut HashMap<String, Vec<private_checklist::ChecklistItem>>,
+        ) -> Result<(bool, T), ErrT>,
+    {
+        let _guard = lock_mutex(&self.checklists_lock);
+        let mut all = self
+            .read_checklists_store_unlocked()
+            .map_err(StoreUpdateError::Io)?;
+        let (changed, output) = mutate(&mut all).map_err(StoreUpdateError::Rejected)?;
+        if changed {
+            self.write_json_atomic(CHECKLISTS_FILE, &json!(all))
+                .map_err(StoreUpdateError::Io)?;
+        }
+        Ok(output)
     }
 
     pub fn read_optional_text(&self, filename: &str, max_bytes: u64) -> io::Result<Option<String>> {
@@ -1900,31 +1955,98 @@ impl<E: PlatformEffects> LiveCore<E> {
                 "Disallowed file",
             ));
         }
+        let dir = self.with_effects(|effects| effects.validate_profile_dir(&self.directory))?;
+        let dir_meta = fs::symlink_metadata(&dir)?;
+        if !dir_meta.is_dir() || updater::is_reparse_or_symlink_meta(&dir_meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Profile directory must be a regular directory",
+            ));
+        }
+        let dest = dir.join(filename);
+        check_regular_dest_nofollow(&dest)?;
         let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!("{filename}.{}.{seq}.tmp", std::process::id());
-        let dest = self.directory.join(filename);
-        let tmp = self.directory.join(tmp_name);
+        let tmp = dir.join(tmp_name);
         let bytes = serde_json::to_vec_pretty(value)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
+        handlers::apply_nofollow_flags(&mut opts);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
-        if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-            drop(file);
+        let write_res = (|| -> io::Result<()> {
+            let tmp_meta = file.metadata()?;
+            check_regular_file_single_link(&tmp_meta)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_res {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
-        drop(file);
+        if let Err(err) = check_regular_dest_nofollow(&dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
         if let Err(err) = fs::rename(&tmp, &dest) {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
         Ok(())
+    }
+}
+
+pub(crate) enum StoreUpdateError<E> {
+    Io(io::Error),
+    Rejected(E),
+}
+
+fn lock_mutex(mutex: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn check_regular_file_single_link(meta: &fs::Metadata) -> io::Result<()> {
+    if updater::is_reparse_or_symlink_meta(meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to write to a symlink or non-regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing to write to a file with extra hard links",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_regular_dest_nofollow(dest: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dest) {
+        Ok(_) => morrow_attachment_store::fs_nofollow::stat_regular_nofollow(dest)
+            .map(|_| ())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
@@ -1942,14 +2064,69 @@ pub(crate) fn resolve_local_link_for_dir(
 }
 
 pub(crate) fn redact_debug_credentials(text: &str) -> String {
-    static BEARER_RE: LazyLock<Regex> =
+    static AUTH_BEARER_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)\bbearer[ \t]+\S+").unwrap());
-    static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:sk-[A-Za-z0-9._-]{4,}|mmb_v1_[A-Za-z0-9._=-]+|mmb_[A-Za-z0-9._=-]+|ya29\.[A-Za-z0-9._-]+)")
-            .unwrap()
+    static AUTH_BASIC_HEADER_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(\bauthorization[ \t]*:[ \t]*basic)[ \t]+\S+").unwrap());
+    static AUTH_BASIC_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bbasic[ \t]+(?:[A-Za-z0-9+/]{6,}={0,2})").unwrap());
+    static AUTH_DIGEST_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(\bauthorization[ \t]*:[ \t]*digest)[ \t]+[^\r\n]+").unwrap()
     });
-    let pass1 = BEARER_RE.replace_all(text, "Bearer [redacted]");
-    TOKEN_RE.replace_all(&pass1, "[redacted]").into_owned()
+    static AUTH_DIGEST_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\bdigest[ \t]+(?:username|realm|nonce|uri|response|qop|nc|cnonce|opaque|algorithm)[ \t]*=[^\r\n]*",
+        )
+        .unwrap()
+    });
+    static URL_USERINFO_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#]+@").unwrap());
+    static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\beyJ[A-Za-z0-9_-]{4,}\.(?:eyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?|[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*)",
+        )
+        .unwrap()
+    });
+    static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(?:sk-[A-Za-z0-9._-]{4,}|mmb_v1_[A-Za-z0-9._=-]+|mmb_[A-Za-z0-9._=-]+|ya29\.[A-Za-z0-9._-]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|AIza[0-9A-Za-z_-]{10,}|xox[baprs]-[A-Za-z0-9-]+)",
+        )
+        .unwrap()
+    });
+    let pass1 = AUTH_BEARER_RE.replace_all(text, "Bearer [redacted]");
+    let pass2 = AUTH_BASIC_HEADER_RE.replace_all(&pass1, "${1} [redacted]");
+    let pass3 = AUTH_BASIC_RE.replace_all(&pass2, "Basic [redacted]");
+    let pass4 = AUTH_DIGEST_HEADER_RE.replace_all(&pass3, "${1} [redacted]");
+    let pass5 = AUTH_DIGEST_RE.replace_all(&pass4, "Digest [redacted]");
+    let pass6 = URL_USERINFO_RE.replace_all(&pass5, "${1}[redacted]@");
+    let pass7 = JWT_RE.replace_all(&pass6, "[redacted]");
+    TOKEN_RE.replace_all(&pass7, "[redacted]").into_owned()
+}
+
+pub(crate) fn redact_debug_log_text(text: &str) -> String {
+    let cleaned = redact_debug_credentials(text);
+    let push_token = |out: &mut String, tok: &str| {
+        if tok.starts_with("sk-") || tok.starts_with("mmb_") || tok.len() > 36 {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(tok);
+        }
+    };
+    let mut out = String::with_capacity(cleaned.len());
+    let mut idx = 0usize;
+    for (i, ch) in cleaned.char_indices() {
+        if ch.is_whitespace() {
+            if idx < i {
+                push_token(&mut out, &cleaned[idx..i]);
+            }
+            out.push(ch);
+            idx = i + ch.len_utf8();
+        }
+    }
+    if idx < cleaned.len() {
+        push_token(&mut out, &cleaned[idx..]);
+    }
+    out
 }
 
 pub fn error_envelope(code: &str, message: &str) -> Value {

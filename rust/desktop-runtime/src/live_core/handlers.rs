@@ -41,9 +41,9 @@ use super::{
     async_ipc::ActiveSpokeGuard,
     db, error_envelope, fts_sync,
     local_archive_read::{self, LOCAL_ACCOUNT_ID},
-    now_epoch_ms, redact_debug_credentials, resolve_local_link_for_dir, ClipboardOutput, LiveCore,
+    now_epoch_ms, redact_debug_log_text, resolve_local_link_for_dir, ClipboardOutput, LiveCore,
     MailNotificationRequest, NotificationDelivery, NotificationStatusState, NotificationTarget,
-    PlatformEffects, QueryLane, CHECKLISTS_FILE, LOCAL_LINK_UNAVAILABLE, SETTINGS_FILE,
+    PlatformEffects, QueryLane, StoreUpdateError, LOCAL_LINK_UNAVAILABLE,
 };
 
 const OFFICIAL_RELEASES_URL: &str = "https://github.com/Coke1120/Morrow-Mail/releases/latest";
@@ -635,12 +635,12 @@ fn reply_reader<E: PlatformEffects>(
         "mail:previewAttachmentData" => {
             handle_preview_attachment_data_live(core, window_key, Some(&seed), payload)
         }
-        "mail:searchSender" => handle_search_sender_live(core, payload),
+        "mail:searchSender" => handle_search_sender_for_reader(core, &seed, payload),
         "reader:open" => {
             if payload.get("link").is_some() {
                 return json!({ "error": "Unsupported channel" });
             }
-            handle_reader_open_with_mode(core, payload, true)
+            handle_reader_open_for_reader(core, &seed, payload)
         }
         "mail:grantRules" => handle_reader_grant_rules(core, window_key, &seed, payload),
         "mail:prepareSummary" => {
@@ -687,7 +687,7 @@ fn reply_reader<E: PlatformEffects>(
 
 fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
     if channel == "reader:open" {
-        return handle_reader_open_with_mode(core, payload, false);
+        return handle_reader_open_with_mode(core, payload, false, None);
     }
     if channel == "reader:arrangePair" {
         core.with_state(|state| state.live_reads += 1);
@@ -2242,14 +2242,57 @@ fn handle_preview_attachment_data_live<E: PlatformEffects>(
     core.wrap_result(res)
 }
 
+fn handle_search_sender_for_reader<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    seed: &Value,
+    payload: &Value,
+) -> Value {
+    let Some(seed_acc) = seed
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return core.wrap_result(Err(error_envelope(
+            "invalid",
+            "Reader window is not bound.",
+        )));
+    };
+    let Some(_) = seed
+        .get("messageId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return core.wrap_result(Err(error_envelope(
+            "invalid",
+            "Reader window is not bound.",
+        )));
+    };
+    handle_search_sender_live_scoped(core, Some(seed_acc), payload)
+}
+
 fn handle_search_sender_live<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+    handle_search_sender_live_scoped(core, None, payload)
+}
+
+fn handle_search_sender_live_scoped<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    account_scope: Option<&str>,
+    payload: &Value,
+) -> Value {
     let gen = core.begin_cancellable_query(QueryLane::SearchSender);
     let pending_fts = core.has_pending_fts_resync();
     let res = core.with_cancellable_mail_db(
         QueryLane::SearchSender,
         gen,
         || json!({ "rows": [], "accounts": [], "resume": Value::Null, "interrupted": true }),
-        |cached| db::handle_search_sender_with_cache_and_dirty(cached, pending_fts, payload),
+        |cached| {
+            db::handle_search_sender_with_cache_and_dirty_scoped(
+                cached,
+                pending_fts,
+                account_scope,
+                payload,
+            )
+        },
     );
     core.wrap_result(res)
 }
@@ -3388,10 +3431,79 @@ fn dispatch_mailbox_state_live<E: PlatformEffects>(
     Some(reply)
 }
 
+fn handle_reader_open_for_reader<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    seed: &Value,
+    payload: &Value,
+) -> Value {
+    if let Err(err) = core.admit_unless_quiescent() {
+        return json!({ "error": err.to_string() });
+    }
+    let Some(seed_acc) = seed
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return json!({ "error": "Reader is closed" });
+    };
+    let Some(seed_msg) = seed
+        .get("messageId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return json!({ "error": "Reader is closed" });
+    };
+    let Some(req_acc) = payload["accountId"].as_str().filter(|s| !s.is_empty()) else {
+        return json!({ "error": "Unknown message" });
+    };
+    let Some(req_msg) = payload["messageId"].as_str().filter(|s| !s.is_empty()) else {
+        return json!({ "error": "Unknown message" });
+    };
+    if req_acc != seed_acc {
+        return json!({ "error": "Unknown message" });
+    }
+    if req_msg != seed_msg {
+        if seed_acc == LOCAL_ACCOUNT_ID {
+            return json!({ "error": "Unknown message" });
+        }
+        let same_thread = core.with_mail_db(|cached| {
+            if !db::has_column(&cached.conn, "messages", "thread_id") {
+                return Ok(false);
+            }
+            let ok: bool = cached
+                .conn
+                .prepare_cached(
+                    "SELECT EXISTS (
+                        SELECT 1
+                        FROM main.messages s
+                        JOIN main.messages t
+                          ON t.account_id COLLATE BINARY = s.account_id
+                        WHERE s.account_id COLLATE BINARY = ?1
+                          AND s.id COLLATE BINARY = ?2
+                          AND t.id COLLATE BINARY = ?3
+                          AND COALESCE(s.thread_id, '') != ''
+                          AND s.thread_id COLLATE BINARY = t.thread_id
+                    )",
+                )
+                .map_err(|_| Value::Null)?
+                .query_row(params![seed_acc, seed_msg, req_msg], |row| row.get(0))
+                .unwrap_or(false);
+            Ok(ok)
+        });
+        match same_thread {
+            Ok(true) => {}
+            Ok(false) => return json!({ "error": "Unknown message" }),
+            Err(_) => return json!({ "error": "Mailbox unavailable" }),
+        }
+    }
+    handle_reader_open_with_mode(core, payload, true, Some((seed_acc, seed_msg)))
+}
+
 fn handle_reader_open_with_mode<E: PlatformEffects>(
     core: &LiveCore<E>,
     payload: &Value,
     replace_existing: bool,
+    expected_reader_seed: Option<(&str, &str)>,
 ) -> Value {
     if let Err(err) = core.admit_unless_quiescent() {
         return json!({ "error": err.to_string() });
@@ -3456,16 +3568,25 @@ fn handle_reader_open_with_mode<E: PlatformEffects>(
         "messageId": message_id,
         "keepUnread": keep_unread,
     });
-    let already_open = core.with_state(|state| {
+    let rejected = core.with_state(|state| {
+        if let Some((exp_acc, exp_msg)) = expected_reader_seed {
+            let matches_current = state.reader_seed.as_ref().is_some_and(|cur| {
+                cur.get("accountId").and_then(Value::as_str) == Some(exp_acc)
+                    && cur.get("messageId").and_then(Value::as_str) == Some(exp_msg)
+            });
+            if !matches_current {
+                return Some("Reader is closed");
+            }
+        }
         if state.reader_seed.is_some() && !replace_existing {
-            return true;
+            return Some("Reader is already open");
         }
         state.reader_seed = Some(seed.clone());
         state.live_reads += 1;
-        false
+        None
     });
-    if already_open {
-        return json!({ "error": "Reader is already open" });
+    if let Some(err) = rejected {
+        return json!({ "error": err });
     }
     core.with_effects(|effects| effects.on_reader_open(&seed));
     json!({
@@ -3537,19 +3658,16 @@ fn handle_notification_settings<E: PlatformEffects>(core: &LiveCore<E>) -> Value
 }
 
 fn handle_setting_set<E: PlatformEffects>(core: &LiveCore<E>, key: &str, payload: &Value) -> Value {
-    let mut store = match core.read_settings_store() {
-        Ok(store) => store,
-        Err(err) => return json!({ "error": err.to_string() }),
+    let normalized = match core.update_settings_store(|store| {
+        let validated = validate_setting_value(key, payload, &store[key])?;
+        store[key] = validated;
+        let normalized = settings::recover(Some(&store.to_string()));
+        Ok::<_, &'static str>((normalized.clone(), normalized))
+    }) {
+        Ok(normalized) => normalized,
+        Err(StoreUpdateError::Io(err)) => return json!({ "error": err.to_string() }),
+        Err(StoreUpdateError::Rejected(msg)) => return json!({ "error": msg }),
     };
-    let validated = match validate_setting_value(key, payload, &store[key]) {
-        Ok(val) => val,
-        Err(msg) => return json!({ "error": msg }),
-    };
-    store[key] = validated;
-    let normalized = settings::recover(Some(&store.to_string()));
-    if let Err(err) = core.write_json_atomic(SETTINGS_FILE, &normalized) {
-        return json!({ "error": err.to_string() });
-    }
     let now = now_epoch_ms();
     core.with_state(|state| {
         state.live_reads += 1;
@@ -3755,7 +3873,7 @@ fn handle_get_debug_log<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value)
                 "Debug log export exceeds the 256 KiB limit.",
             )));
         }
-        let redacted = redact_debug_credentials(raw_content);
+        let redacted = redact_debug_log_text(raw_content);
         if redacted.len() > MAX_DEBUG_EXPORT_BYTES {
             return core.wrap_result(Err(error_envelope(
                 "too-large",
@@ -3797,12 +3915,12 @@ fn handle_get_debug_log<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value)
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let text_clean = redact_debug_credentials(text_raw);
+            let text_clean = redact_debug_log_text(text_raw);
             let text = text_clean.trim();
             if text.is_empty() {
                 return None;
             }
-            let source_clean = redact_debug_credentials(source_raw);
+            let source_clean = redact_debug_log_text(source_raw);
             let source_trimmed = source_clean.trim();
             let source = if source_trimmed.is_empty() {
                 "host"
@@ -3952,35 +4070,25 @@ fn handle_private_checklist<E: PlatformEffects>(
         Err(msg) => return json!({ "value": { "ok": false, "message": msg } }),
     };
 
-    let mut all = match core.read_checklists_store() {
-        Ok(store) => store,
-        Err(_) => {
-            return json!({
-                "value": {
-                    "ok": false,
-                    "message": "The private checklist could not be read or saved. Remove an item if the checklist is full."
-                }
-            });
-        }
-    };
     let is_list = matches!(action, private_checklist::ChecklistAction::List);
     let key = format!("{account_id}\0{message_id}");
-    let current = all.get(&key).cloned().unwrap_or_default();
-    let updated = match private_checklist::apply_action(current, action, new_uuid_v4) {
-        Ok(items) => items,
-        Err(msg) => return json!({ "value": { "ok": false, "message": msg } }),
-    };
-    if !is_list {
-        if updated.is_empty() {
-            all.remove(&key);
-        } else {
-            all.insert(key, updated.clone());
+    let updated = match core.update_checklists_store(|all| {
+        let current = all.get(&key).cloned().unwrap_or_default();
+        let updated = private_checklist::apply_action(current, action, new_uuid_v4)?;
+        if !is_list {
+            if updated.is_empty() {
+                all.remove(&key);
+            } else {
+                all.insert(key.clone(), updated.clone());
+            }
         }
-        let serializable: HashMap<String, Vec<private_checklist::ChecklistItem>> = all;
-        if core
-            .write_json_atomic(CHECKLISTS_FILE, &json!(serializable))
-            .is_err()
-        {
+        Ok::<_, &'static str>((!is_list, updated))
+    }) {
+        Ok(items) => items,
+        Err(StoreUpdateError::Rejected(msg)) => {
+            return json!({ "value": { "ok": false, "message": msg } });
+        }
+        Err(StoreUpdateError::Io(_)) => {
             return json!({
                 "value": {
                     "ok": false,
@@ -3988,7 +4096,7 @@ fn handle_private_checklist<E: PlatformEffects>(
                 }
             });
         }
-    }
+    };
     json!({ "value": { "ok": true, "items": updated } })
 }
 
@@ -4031,17 +4139,19 @@ fn handle_save_compose_settings<E: PlatformEffects>(core: &LiveCore<E>, payload:
             return json!({ "value": super::error_envelope("compose-settings", &msg) });
         }
     };
-    let mut store = match core.read_settings_store() {
-        Ok(store) => store,
-        Err(err) => {
+    let normalized = match core.update_settings_store(|store| {
+        store["brainCompose"] = validated;
+        let normalized = settings::recover(Some(&store.to_string()));
+        Ok::<_, String>((normalized.clone(), normalized))
+    }) {
+        Ok(normalized) => normalized,
+        Err(StoreUpdateError::Io(err)) => {
             return json!({ "value": super::error_envelope("settings", &err.to_string()) });
         }
+        Err(StoreUpdateError::Rejected(msg)) => {
+            return json!({ "value": super::error_envelope("compose-settings", &msg) });
+        }
     };
-    store["brainCompose"] = validated;
-    let normalized = settings::recover(Some(&store.to_string()));
-    if let Err(err) = core.write_json_atomic(SETTINGS_FILE, &normalized) {
-        return json!({ "value": super::error_envelope("settings", &err.to_string()) });
-    }
     core.with_state(|state| state.live_reads += 1);
     let data = normalize_brain_compose(&normalized["brainCompose"]);
     json!({ "value": { "success": true, "data": data } })
@@ -4947,13 +5057,11 @@ fn cleanup_removed_account_notification_and_sync_state<E: PlatformEffects>(
     core.with_recipient_index(|index| index.reset());
     morrow_attachment_store::store::invalidate_account(Some(&core.directory), removed_id);
     let checklist_prefix = format!("{removed_id}\0");
-    if let Ok(mut all) = core.read_checklists_store() {
+    let _ = core.update_checklists_store::<_, (), ()>(|all| {
         let before = all.len();
         all.retain(|k, _| !k.starts_with(&checklist_prefix));
-        if all.len() != before {
-            let _ = core.write_json_atomic(CHECKLISTS_FILE, &json!(all));
-        }
-    }
+        Ok((all.len() != before, ()))
+    });
     core.close_cached_db();
     if let Ok(Some(conn)) = core.with_effects(|effects| {
         db::open_mail_db_rw_with_mode(effects, &core.directory, core.sidecar_mode, true, false)

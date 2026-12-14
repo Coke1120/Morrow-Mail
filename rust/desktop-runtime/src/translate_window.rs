@@ -299,7 +299,16 @@ impl TranslateRegistry {
             prev.web_contents_id
         });
         let record = TranslateRecord::from_seed(web_contents_id, clean.clone());
-        self.by_web.insert(web_contents_id, clean.req_id.clone());
+        if let Some(prev_req_id) = self.by_web.insert(web_contents_id, clean.req_id.clone()) {
+            if prev_req_id != clean.req_id
+                && self
+                    .by_req
+                    .get(&prev_req_id)
+                    .is_some_and(|prev| prev.web_contents_id == web_contents_id)
+            {
+                self.by_req.remove(&prev_req_id);
+            }
+        }
         self.by_req.insert(clean.req_id, record.clone());
         Ok((replaced, record))
     }
@@ -332,5 +341,65 @@ impl TranslateRegistry {
                 self.by_req.remove(&req_id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopen_on_same_window_evicts_previous_req_id_and_ignores_stale_updates() {
+        let mut reg = TranslateRegistry::default();
+        let seed_one = json!({
+            "reqId": "req-1",
+            "subject": "First",
+            "language": "Japanese",
+            "original": "Hello",
+            "nodeIds": ["n1"],
+        });
+        let seed_two = json!({
+            "reqId": "req-2",
+            "subject": "Second",
+            "language": "French",
+            "original": "World",
+            "nodeIds": ["n2"],
+        });
+
+        let (replaced1, _) = reg.open(42, &seed_one).unwrap();
+        assert_eq!(replaced1, None);
+        let (replaced2, _) = reg.open(42, &seed_two).unwrap();
+        assert_eq!(replaced2, None);
+
+        assert!(reg
+            .report(&json!({
+                "reqId": "req-1",
+                "type": "node",
+                "nodeId": "n1",
+                "status": "success",
+                "translatedText": "Stale"
+            }))
+            .is_none());
+        let active_update = reg
+            .report(&json!({
+                "reqId": "req-2",
+                "type": "node",
+                "nodeId": "n2",
+                "status": "success",
+                "translatedText": "Monde"
+            }))
+            .expect("active reqId should still update");
+        assert_eq!(active_update.web_contents_id, 42);
+        assert_eq!(active_update.snapshot["translated"], "Monde");
+
+        reg.close(42);
+        assert!(reg
+            .report(&json!({ "reqId": "req-1", "type": "done" }))
+            .is_none());
+        assert!(reg
+            .report(&json!({ "reqId": "req-2", "type": "done" }))
+            .is_none());
+        assert!(reg.by_req.is_empty());
+        assert!(reg.by_web.is_empty());
     }
 }
