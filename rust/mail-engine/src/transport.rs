@@ -25477,8 +25477,6 @@ mod tests {
                             )
                             .as_bytes(),
                         );
-                    } else if upper.starts_with("UID STORE 99 ") {
-                        let _ = s.write_all(format!("{tag} NO delete rejected\r\n").as_bytes());
                     } else if upper.starts_with("UID STORE ") || upper.starts_with("UID EXPUNGE ") {
                         let _ = s.write_all(format!("{tag} OK done\r\n").as_bytes());
                     } else if upper == "LOGOUT" {
@@ -27961,6 +27959,18 @@ mod tests {
                         "messages": [{ "id": "gm-sig-only" }, { "id": "gm-mixed" }]
                     })
                     .to_string()
+                } else if target.contains("/history") {
+                    json!({
+                        "historyId": "12",
+                        "history": [{
+                            "id": "12",
+                            "labelsAdded": [
+                                { "message": { "id": "gm-sig-only", "labelIds": ["INBOX"] } },
+                                { "message": { "id": "gm-mixed", "labelIds": ["INBOX"] } }
+                            ]
+                        }]
+                    })
+                    .to_string()
                 } else if target.contains("/messages/gm-sig-only/attachments/att-sig") {
                     json!({ "data": png_b64url, "size": png_bytes.len() }).to_string()
                 } else if target.contains("/messages/gm-sig-only") {
@@ -28165,6 +28175,65 @@ mod tests {
             vec!["2".to_owned(), "3".to_owned()],
             "inlined logo.png must not be cached in attachment_bytes"
         );
+        drop(db);
+
+        let resynced = list_from_network(
+            &mut host,
+            &json!({ "accountId": "g-cid", "folderId": "INBOX", "limit": 20 }),
+        );
+        assert_eq!(resynced["value"]["success"], true, "{resynced}");
+
+        let db = open_mail_db(Some(&dir)).unwrap();
+        let (resync_sig_html, resync_sig_complete, resync_sig_has_att, resync_sig_atts): (
+            Option<String>,
+            i64,
+            i64,
+            String,
+        ) = db
+            .query_row(
+                "SELECT html_body, body_complete, has_attachments, attachments_json FROM messages WHERE id = 'g-cid:gm-sig-only'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert!(resync_sig_html.unwrap().contains("data:image/png;base64,"));
+        assert_eq!(resync_sig_complete, 1);
+        assert_eq!(
+            resync_sig_has_att, 0,
+            "Gmail resync must not restore stripped cid ghost attachment flag"
+        );
+        assert_eq!(
+            resync_sig_atts, "[]",
+            "Gmail resync must not restore stripped cid ghost attachment metadata"
+        );
+
+        let (resync_mix_html, resync_mix_complete, resync_mix_has_att, resync_mix_atts): (
+            Option<String>,
+            i64,
+            i64,
+            String,
+        ) = db
+            .query_row(
+                "SELECT html_body, body_complete, has_attachments, attachments_json FROM messages WHERE id = 'g-cid:gm-mixed'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert!(resync_mix_html.unwrap().contains("data:image/png;base64,"));
+        assert_eq!(resync_mix_complete, 1);
+        assert_eq!(resync_mix_has_att, 1);
+        let resync_parsed_atts: Value = serde_json::from_str(&resync_mix_atts).unwrap();
+        let resync_names: Vec<&str> = resync_parsed_atts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["filename"].as_str())
+            .collect();
+        assert_eq!(
+            resync_names,
+            vec!["explicit.png", "unused.png", "report.pdf"],
+            "Gmail resync must not reintroduce inlined logo.png: {resync_mix_atts}"
+        );
 
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
@@ -28268,7 +28337,6 @@ mod tests {
             secrets: HashMap::new(),
             events: Vec::new(),
         };
-        set_online(true);
 
         let res = move_imap_folder(
             &mut host,

@@ -1850,6 +1850,32 @@ fn prepare_and_run_upsert<'a>(
     stmt.execute(rusqlite::params_from_iter(values))
 }
 
+fn build_has_attachments_update_sql(
+    existing_prefix: &str,
+    incoming_expr: &str,
+    preserve_guard: Option<&str>,
+) -> String {
+    let guard_clause = preserve_guard
+        .map(|g| format!("WHEN {g} THEN COALESCE({existing_prefix}has_attachments, 0) "))
+        .unwrap_or_default();
+    format!(
+        "has_attachments = CASE {guard_clause}WHEN {incoming_expr} != 0 THEN 1 ELSE COALESCE({existing_prefix}has_attachments, 0) END"
+    )
+}
+
+fn build_attachments_json_update_sql(
+    existing_prefix: &str,
+    incoming_expr: &str,
+    preserve_guard: Option<&str>,
+) -> String {
+    let guard_clause = preserve_guard
+        .map(|g| format!("WHEN {g} THEN COALESCE({existing_prefix}attachments_json, '[]') "))
+        .unwrap_or_default();
+    format!(
+        "attachments_json = CASE {guard_clause}WHEN {incoming_expr} != '[]' AND {incoming_expr} != '' THEN {incoming_expr} ELSE COALESCE({existing_prefix}attachments_json, '[]') END"
+    )
+}
+
 fn build_compact_upsert_synced_sql(mcols: &HashSet<String>) -> String {
     let mut cols = vec![
         "id",
@@ -1938,15 +1964,28 @@ fn build_compact_upsert_synced_sql(mcols: &HashSet<String>) -> String {
             "html_body = COALESCE(excluded.html_body, messages.html_body)".to_owned()
         });
     }
+    let preserve_complete_attachments_guard = if has_complete {
+        if mcols.contains("is_draft") {
+            Some("COALESCE(messages.is_draft, 0) = 0 AND COALESCE(messages.body_complete, 0) = 1 AND COALESCE(excluded.body_complete, 0) = 0")
+        } else {
+            Some("COALESCE(messages.body_complete, 0) = 1 AND COALESCE(excluded.body_complete, 0) = 0")
+        }
+    } else {
+        None
+    };
     if mcols.contains("has_attachments") {
-        updates.push(
-            "has_attachments = CASE WHEN excluded.has_attachments != 0 THEN 1 ELSE COALESCE(messages.has_attachments, 0) END".to_owned(),
-        );
+        updates.push(build_has_attachments_update_sql(
+            "messages.",
+            "excluded.has_attachments",
+            preserve_complete_attachments_guard,
+        ));
     }
     if mcols.contains("attachments_json") {
-        updates.push(
-            "attachments_json = CASE WHEN excluded.attachments_json != '[]' AND excluded.attachments_json != '' THEN excluded.attachments_json ELSE COALESCE(messages.attachments_json, '[]') END".to_owned(),
-        );
+        updates.push(build_attachments_json_update_sql(
+            "messages.",
+            "excluded.attachments_json",
+            preserve_complete_attachments_guard,
+        ));
     }
     if has_complete {
         updates.push(
@@ -2508,17 +2547,32 @@ pub fn reconcile_gmail_folder_sync(
                         ));
                         vals.push(i64::from(msg.body_complete).into());
                     }
+                    let preserve_complete_attachments_guard = if !msg.body_complete {
+                        if mcols.contains("is_draft") {
+                            Some("COALESCE(is_draft, 0) = 0 AND COALESCE(body_complete, 0) = 1")
+                        } else {
+                            Some("COALESCE(body_complete, 0) = 1")
+                        }
+                    } else {
+                        None
+                    };
                     if mcols.contains("has_attachments") {
                         let p = vals.len() + 1;
-                        sets.push(format!(
-                            "has_attachments = CASE WHEN ?{p} != 0 THEN 1 ELSE COALESCE(has_attachments, 0) END"
+                        let expr = format!("?{p}");
+                        sets.push(build_has_attachments_update_sql(
+                            "",
+                            &expr,
+                            preserve_complete_attachments_guard,
                         ));
                         vals.push(i64::from(msg.has_attachments).into());
                     }
                     if mcols.contains("attachments_json") {
                         let p = vals.len() + 1;
-                        sets.push(format!(
-                            "attachments_json = CASE WHEN ?{p} != '[]' AND ?{p} != '' THEN ?{p} ELSE COALESCE(attachments_json, '[]') END"
+                        let expr = format!("?{p}");
+                        sets.push(build_attachments_json_update_sql(
+                            "",
+                            &expr,
+                            preserve_complete_attachments_guard,
                         ));
                         vals.push(msg.attachments_json.unwrap_or("[]").to_owned().into());
                     }
@@ -4832,5 +4886,215 @@ mod tests {
         let row = account_by_id(&db, "acct-oa").unwrap();
         assert_eq!(row.auth_kind, "oauth2");
         assert_eq!(row.mail_transport, "gmail_api");
+    }
+
+    #[test]
+    fn r10_w2_sync_preserves_complete_non_draft_attachments_across_upsert_and_gmail_reconcile() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE folders (
+                account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+                well_known TEXT, provider_id TEXT, unread INTEGER DEFAULT 0,
+                total INTEGER DEFAULT 0, synced_at INTEGER,
+                PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT, in_reply_to TEXT,
+                subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+                to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                bcc_json TEXT NOT NULL DEFAULT '[]', recipient_headers_json TEXT,
+                date_iso TEXT NOT NULL DEFAULT '', list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                html_body TEXT, text_body TEXT, body_complete INTEGER NOT NULL DEFAULT 0,
+                has_body INTEGER, gmail_id TEXT, list_unsubscribe_json TEXT
+             );
+             INSERT INTO folders (account_id, path, name, well_known, provider_id)
+             VALUES ('g1', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+                    ('g1', 'Drafts', 'Drafts', 'drafts', 'DRAFT');
+             INSERT INTO messages (
+                id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+                from_addr, to_json, date_iso, list_sort_ts, is_draft, draft_pending,
+                has_attachments, attachments_json, html_body, text_body, body_complete, gmail_id
+             ) VALUES
+                ('g1:gm-sig', 'g1', 'INBOX', 1, 1, 't1', 'Sig', 's', 'a@ex', '[]', '2026-12-10T00:00:00Z', 100, 0, 0, 0, '[]', '<p>ok</p>', 'ok', 1, 'gm-sig'),
+                ('g1:gm-mix', 'g1', 'INBOX', 2, 1, 't2', 'Mix', 's', 'a@ex', '[]', '2026-12-10T00:00:00Z', 101, 0, 0, 1, '[{\"filename\":\"report.pdf\"}]', '<p>ok</p>', 'ok', 1, 'gm-mix'),
+                ('g1:gm-inc', 'g1', 'INBOX', 3, 1, 't3', 'Inc', 's', 'a@ex', '[]', '2026-12-10T00:00:00Z', 102, 0, 0, 0, '[]', NULL, 's', 0, 'gm-inc'),
+                ('g1:Drafts:gm-srv-draft', 'g1', 'Drafts', 4, 1, 't4', 'Draft', 's', 'a@ex', '[]', '2026-12-10T00:00:00Z', 103, 1, 0, 0, '[]', '<p>d</p>', 'd', 1, 'gm-srv-draft');",
+        )
+        .unwrap();
+
+        let ghost_sig = "[{\"filename\":\"sig.png\"}]";
+        let ghost_mix = "[{\"filename\":\"logo.png\"},{\"filename\":\"report.pdf\"}]";
+        let draft_att = "[{\"filename\":\"draft-spec.pdf\"}]";
+        let inc_att = "[{\"filename\":\"inc.pdf\"}]";
+
+        // 1. Direct upsert_synced_message (build_compact_upsert_synced_sql ON CONFLICT path)
+        let base_msg = SyncedMessage {
+            id: "g1:gm-sig",
+            account_id: "g1",
+            folder_path: "INBOX",
+            uid: 1,
+            uid_validity: 1,
+            thread_id: "t1",
+            rfc_message_id: None,
+            in_reply_to: None,
+            subject: "Sig",
+            snippet: "s",
+            from_addr: "a@ex",
+            from_address: "a@ex",
+            from_display_name: "",
+            to_json: "[]",
+            cc_json: "[]",
+            recipient_headers_json: "{\"replyTo\":[]}",
+            date_iso: "2026-12-10T00:00:00Z",
+            list_sort_ts: 100,
+            unread: false,
+            is_draft: false,
+            text_body: Some("s"),
+            html_body: None,
+            has_attachments: true,
+            attachments_json: Some(ghost_sig),
+            body_complete: false,
+            gmail_id: Some("gm-sig"),
+            list_unsubscribe_json: None,
+        };
+        upsert_synced_message(&db, &base_msg).unwrap();
+        upsert_synced_message(
+            &db,
+            &SyncedMessage {
+                id: "g1:gm-mix",
+                thread_id: "t2",
+                subject: "Mix",
+                attachments_json: Some(ghost_mix),
+                gmail_id: Some("gm-mix"),
+                ..base_msg
+            },
+        )
+        .unwrap();
+        // Server draft (is_draft = 1, draft_pending = 0) with body_complete = 1 MUST still accept attachment updates.
+        upsert_synced_message(
+            &db,
+            &SyncedMessage {
+                id: "g1:Drafts:gm-srv-draft",
+                folder_path: "Drafts",
+                thread_id: "t4",
+                subject: "Draft",
+                is_draft: true,
+                attachments_json: Some(draft_att),
+                gmail_id: Some("gm-srv-draft"),
+                ..base_msg
+            },
+        )
+        .unwrap();
+
+        let (sig_has, sig_json): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-sig'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((sig_has, sig_json.as_str()), (0, "[]"));
+        let (mix_has, mix_json): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-mix'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((mix_has, mix_json.as_str()), (1, "[{\"filename\":\"report.pdf\"}]"));
+        let (draft_has, draft_json): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:Drafts:gm-srv-draft'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((draft_has, draft_json.as_str()), (1, draft_att));
+
+        // 2. reconcile_gmail_folder_sync path (extended = true): preserves complete non-draft, updates incomplete row & server draft.
+        let inbox_msgs = vec![
+            base_msg.clone(),
+            SyncedMessage {
+                id: "g1:gm-mix",
+                thread_id: "t2",
+                subject: "Mix",
+                attachments_json: Some(ghost_mix),
+                gmail_id: Some("gm-mix"),
+                ..base_msg
+            },
+            SyncedMessage {
+                id: "g1:gm-inc",
+                thread_id: "t3",
+                subject: "Inc",
+                attachments_json: Some(inc_att),
+                gmail_id: Some("gm-inc"),
+                ..base_msg
+            },
+        ];
+        reconcile_gmail_folder_sync(
+            &mut db,
+            "g1",
+            "INBOX",
+            "INBOX",
+            false,
+            false,
+            &HashSet::new(),
+            &[],
+            &[],
+            &inbox_msgs,
+        )
+        .unwrap();
+
+        let (sig_has2, sig_json2): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-sig'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((sig_has2, sig_json2.as_str()), (0, "[]"));
+        let (mix_has2, mix_json2): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-mix'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((mix_has2, mix_json2.as_str()), (1, "[{\"filename\":\"report.pdf\"}]"));
+        let (inc_has, inc_json): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-inc'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((inc_has, inc_json.as_str()), (1, inc_att));
+
+        // 3. Complete non-draft row DOES update when incoming msg has body_complete = true.
+        let full_att = "[{\"filename\":\"updated-full.pdf\"}]";
+        upsert_synced_message(
+            &db,
+            &SyncedMessage {
+                attachments_json: Some(full_att),
+                body_complete: true,
+                ..base_msg
+            },
+        )
+        .unwrap();
+        let (sig_has3, sig_json3): (i64, String) = db
+            .query_row(
+                "SELECT has_attachments, attachments_json FROM messages WHERE id = 'g1:gm-sig'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((sig_has3, sig_json3.as_str()), (1, full_att));
     }
 }
