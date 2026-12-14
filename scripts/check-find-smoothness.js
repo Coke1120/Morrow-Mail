@@ -323,6 +323,24 @@ async function testReaderFind() {
     raf.flush();
     assert.equal(status.textContent, "No matches", "custom <style> display:none hides inline node");
     assert.ok(computedStyleCalls > 4000, `custom <style> triggers full getComputedStyle check (${computedStyleCalls})`);
+
+    // 5. Inline overflow:hidden with 0 clientWidth/clientHeight stays searchable, while block overflow:hidden with 0 height stays hidden.
+    const inlineClip = document.createElement("span");
+    inlineClip.setAttribute("style", "overflow-x:hidden;overflow-y:hidden");
+    inlineClip.textContent = "inlineOverflowVisible";
+    const blockClip = document.createElement("div");
+    blockClip.setAttribute("style", "display:block;overflow-x:hidden;overflow-y:hidden");
+    blockClip.textContent = "blockOverflowHidden";
+    body.append(inlineClip, blockClip);
+    await new Promise(r => setTimeout(r, 10));
+    input.value = "inlineOverflowVisible";
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    raf.flush();
+    assert.equal(status.textContent, "1 of 1", "inline overflow:hidden remains searchable despite 0 client dimensions");
+    input.value = "blockOverflowHidden";
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    raf.flush();
+    assert.equal(status.textContent, "No matches", "block overflow:hidden with 0 clientHeight stays hidden");
   } finally {
     dom.window.close();
   }

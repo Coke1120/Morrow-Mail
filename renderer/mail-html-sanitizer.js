@@ -70,12 +70,20 @@
 
   function mailRemoteUrl(value) {
     const v = String(value || "").trim();
-    if (/^https?:\/\/[^\s"'<>]+$/i.test(v) && v.length <= 2000) return v;
+    if (!v || v.length > 2000 || /[\u0000-\u001f\u007f]/.test(v)) return "";
+    if (!/^https?:\/\/[^/?#\s"'<>\\]+(?:[/?#][^\s"'<>]*)?$/i.test(v)) return "";
+    const UrlCtor = (typeof window === "object" && window.URL) || globalThis.URL;
+    if (typeof UrlCtor !== "function") return "";
+    try {
+      const parsed = new UrlCtor(v);
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname && !/^\.+$/.test(parsed.hostname)) return v;
+    } catch {}
     return "";
   }
 
   function mailHref(value) {
     const v = String(value || "").trim();
+    if (!v || /[\u0000-\u001f\u007f]/.test(v)) return "";
     if (mailRemoteUrl(v)) return v;
     if (/^mailto:[^\s"'<>]+$/i.test(v) && v.length <= 500) return v;
     return "";
@@ -83,7 +91,7 @@
 
   function mailImageSrc(src, imagesOn) {
     const value = String(src || "").replace(/\s+/g, "").trim();
-    if (/^https?:\/\/[^\s"'<>]+$/i.test(value) && value.length <= 2000) return imagesOn ? value : "";
+    if (mailRemoteUrl(value)) return imagesOn ? value : "";
     if (/^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=]+$/i.test(value) && value.length <= 8000000) return value;
     return "";
   }
@@ -152,26 +160,47 @@
     return out;
   }
 
+  function mailBalancedCss(text) {
+    let quote = "";
+    let paren = 0;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (quote) {
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === "(") paren++;
+      else if (ch === ")" && --paren < 0) return false;
+    }
+    return !quote && paren === 0;
+  }
+
   const MAIL_CSS_FUNCTIONS = new Set(["url", "rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color", "color-mix", "calc", "min", "max", "clamp", "linear-gradient", "radial-gradient", "conic-gradient", "repeating-linear-gradient", "repeating-radial-gradient", "repeating-conic-gradient"]);
   function mailCssValue(prop, raw, imagesOn) {
     let value = String(raw || "").trim();
     if (!value || value.length > 100000) return "";
     if (/\/\*|[\u0000-\u001f\u007f]/.test(value)) return "";
     if (/[{}<>]|expression\s*\(|javascript\s*:|@import|-moz-binding|behavior\s*:|\\/i.test(value)) return "";
+    if (!mailBalancedCss(value)) return "";
     if (value.includes("(")) {
       for (const match of value.matchAll(/([a-z][a-z0-9-]*)\s*\(/gi)) {
         if (!MAIL_CSS_FUNCTIONS.has(match[1].toLowerCase())) return "";
       }
       const urls = [];
       const urlRe = /url\(\s*(?:(['"])([\s\S]*?)\1|([^)'"\s]+))\s*\)/gi;
-      value.replace(urlRe, (_all, _q, quoted, bare) => { urls.push(String(quoted || bare || "").trim()); return ""; });
+      const stripped = value.replace(urlRe, (_all, _q, quoted, bare) => {
+        urls.push(String(quoted || bare || "").trim());
+        return " ";
+      }).replace(/\s+/g, " ").trim();
+      if (/\burl\s*\(/i.test(stripped) || !mailBalancedCss(stripped)) return "";
       if (urls.length && !imagesOn) {
-        value = value.replace(/url\(\s*(?:(['"])([\s\S]*?)\1|([^)'"\s]+))\s*\)/gi, " ").replace(/\s+/g, " ").trim();
+        value = stripped;
         urls.length = 0;
         if (!value) return "";
       }
       for (const url of urls) {
-        const remote = /^https?:\/\/[^\s"'<>]+$/i.test(url) && url.length <= 2000;
+        const remote = Boolean(mailRemoteUrl(url));
         const raster = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=]+$/i.test(url.replace(/\s+/g, "")) && url.length <= 500000;
         if (!remote && !raster) return "";
       }
@@ -408,9 +437,9 @@
         }
       }
       i = j;
-      if (/^(style|script|textarea|title)$/i.test(tag)) {
+      if (/^(style|script|textarea|title|iframe|xmp|noembed|noframes)$/i.test(tag)) {
         const rest = src.slice(i);
-        const close = new RegExp("</" + tag.replace(/[^\w:-]/g, "") + "\\s*>", "i");
+        const close = new RegExp("</" + tag.replace(/[^\w:-]/g, "") + "(?:\\s[^>]*)?>", "i");
         const found = close.exec(rest);
         if (!found) { out.push(rest); i = len; }
         else {
