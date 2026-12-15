@@ -48,6 +48,20 @@
     return { header, malformed };
   }
 
+  function recipientKeyFromRange(header, range) {
+    const prefix = (range.mailboxEnd === undefined
+      ? header.slice(range.start, range.end)
+      : header.slice(range.start, range.mailboxEnd)).trim();
+    const named = /^((?:[^"<>]|"(?:[^"\\]|\\.)*")*)<([^<>]+)>$/.exec(prefix);
+    if (!named) return mailboxKey(prefix);
+    // Allow "@" in unquoted display names (e.g. "Alice @ Corp") without swallowing double addresses.
+    const unquoted = named[1].replace(/"(?:[^"\\]|\\.)*"/g, " ");
+    if (/(?:^|\s)\S+@\S+\.\S+(?:\s|$)/.test(unquoted) || policy.addresses(unquoted).length > 0) {
+      return "";
+    }
+    return mailboxKey(named[2]);
+  }
+
   function parseRecipientToken(rawToken) {
     const trimmed = String(rawToken || "").trim();
     if (!trimmed) return null;
@@ -58,11 +72,7 @@
       const slice = trimmed.slice(range.start, range.end).trim();
       if (!slice) continue;
       if (parsed) return null;
-      const prefix = (range.mailboxEnd === undefined
-        ? header.slice(range.start, range.end)
-        : header.slice(range.start, range.mailboxEnd)).trim();
-      const named = /^(?:[^"<>()@:;]|"(?:[^"\\]|\\.)*")*<([^<>]+)>$/.exec(prefix);
-      const key = mailboxKey(named ? named[1] : prefix);
+      const key = recipientKeyFromRange(header, range);
       if (!key) return null;
       parsed = { text: trimmed, email: key };
     }
@@ -161,9 +171,7 @@
         const token = candidate.slice(range.start, range.end).trim();
         if (!token) continue;
         tokensInRow += 1;
-        const prefix = (range.mailboxEnd === undefined ? header.slice(range.start, range.end) : header.slice(range.start, range.mailboxEnd)).trim();
-        const named = /^(?:[^"<>()@:;]|"(?:[^"\\]|\\.)*")*<([^<>]+)>$/.exec(prefix);
-        const key = mailboxKey(named ? named[1] : prefix);
+        const key = recipientKeyFromRange(header, range);
         if (!key) {
           invalid.push({ row, raw: token, reason: "Invalid email address" });
           continue;
