@@ -109,6 +109,8 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
   stage.before(toolbar);
 
   let navigationId = 0;
+  let anchoredNavigationId = 0;
+  let expectedScrollTop = null;
   let findId = 0;
   let scrollFrame = 0;
   let matches = [];
@@ -116,7 +118,12 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
   let progress = "";
   let selectedEntry;
   previous.disabled = next.disabled = true;
+  const clearAnchor = () => {
+    anchoredNavigationId = 0;
+    expectedScrollTop = null;
+  };
   const currentPage = () => {
+    if (selectedEntry && anchoredNavigationId === navigationId) return selectedEntry;
     if (selectedEntry && selectedEntry.slot.offsetTop < stage.scrollTop + stage.clientHeight
         && selectedEntry.slot.offsetTop + selectedEntry.slot.offsetHeight > stage.scrollTop) return selectedEntry;
     selectedEntry = null;
@@ -135,29 +142,63 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
     if (document.activeElement !== pageInput) pageInput.value = String(entry.pageNumber);
   };
   const scrolled = () => {
+    if (expectedScrollTop !== null && Math.abs(stage.scrollTop - expectedScrollTop) > 2) {
+      clearAnchor();
+      selectedEntry = null;
+    }
     if (scrollFrame) return;
     scrollFrame = requestAnimationFrame(() => {
       scrollFrame = 0;
       if (!isClosed()) updatePage();
     });
   };
+  const scrollKeys = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+  const onUserScrollIntent = () => {
+    clearAnchor();
+    selectedEntry = null;
+  };
+  const onStageKeyDown = event => {
+    if (scrollKeys.has(event.key)) onUserScrollIntent();
+  };
   stage.addEventListener("scroll", scrolled, { passive: true });
-  const align = entry => { stage.scrollTop = entry.slot.offsetTop; };
+  stage.addEventListener("wheel", onUserScrollIntent, { passive: true });
+  stage.addEventListener("pointerdown", onUserScrollIntent, { passive: true });
+  stage.addEventListener("touchstart", onUserScrollIntent, { passive: true });
+  stage.addEventListener("keydown", onStageKeyDown);
+  const align = entry => {
+    stage.scrollTop = entry.slot.offsetTop;
+    expectedScrollTop = stage.scrollTop;
+  };
+  const syncAlignment = () => {
+    if (isClosed() || !selectedEntry || anchoredNavigationId !== navigationId) return;
+    if (expectedScrollTop !== null && Math.abs(stage.scrollTop - expectedScrollTop) > 2) {
+      clearAnchor();
+      selectedEntry = null;
+      return;
+    }
+    align(selectedEntry);
+    updatePage();
+  };
   async function go(pageNumber, delta = 0) {
     const id = ++navigationId;
+    clearAnchor();
     const entry = await getEntry(pageNumber);
     if (!entry || isClosed() || id !== navigationId) return;
     selectedEntry = entry;
+    anchoredNavigationId = id;
     if (delta && entry.page) rotate(entry, delta);
     align(entry);
+    if (document.activeElement !== pageInput) pageInput.value = String(pageNumber);
     if (entry.page) {
       entry.visible = true;
       entry.dropped = false;
       await queuePaint(entry);
     }
     if (isClosed() || id !== navigationId) return;
-    align(entry);
-    pageInput.value = String(pageNumber);
+    if (anchoredNavigationId === id) {
+      align(entry);
+      pageInput.value = String(pageNumber);
+    }
     updatePage();
     notice.textContent = !entry.page || entry.error
       ? "Page " + pageNumber + " could not be previewed."
@@ -196,6 +237,7 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
   query.addEventListener("input", () => {
     ++findId;
     ++navigationId;
+    clearAnchor();
     progress = "";
     result.hidden = excerpt.hidden = true;
     previous.disabled = next.disabled = true;
@@ -287,10 +329,18 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
     if (matches.length) showMatch(0);
     else result.textContent = "No matches. " + progress;
   });
-  return () => {
-    if (scrollFrame) cancelAnimationFrame(scrollFrame);
-    stage.removeEventListener("scroll", scrolled);
-    toolbar.remove();
+  return {
+    dispose() {
+      if (scrollFrame) cancelAnimationFrame(scrollFrame);
+      clearAnchor();
+      stage.removeEventListener("scroll", scrolled);
+      stage.removeEventListener("wheel", onUserScrollIntent);
+      stage.removeEventListener("pointerdown", onUserScrollIntent);
+      stage.removeEventListener("touchstart", onUserScrollIntent);
+      stage.removeEventListener("keydown", onStageKeyDown);
+      toolbar.remove();
+    },
+    syncAlignment,
   };
 }
 
@@ -309,6 +359,7 @@ async function renderPdfPages(options) {
   let observer = null;
   let resize = null;
   let disposeControls;
+  let syncAlignment = () => {};
   let settled = false;
   let armed = false;
   const entries = [];
@@ -316,6 +367,7 @@ async function renderPdfPages(options) {
   const shutdown = () => {
     if (settled) return;
     settled = true;
+    syncAlignment = () => {};
     if (observer) observer.disconnect();
     if (resize) resize.disconnect();
     disposeControls?.();
@@ -407,6 +459,7 @@ async function renderPdfPages(options) {
         entries.push(entry);
         pages.appendChild(slot);
       }
+      syncAlignment();
       return entry;
     };
 
@@ -472,6 +525,7 @@ async function renderPdfPages(options) {
       if (entry.error && entry.error.contains(document.activeElement)) stage.focus();
       if (entry.error) entry.error.remove();
       entry.error = null;
+      syncAlignment();
     };
 
     const showSlotError = (entry) => {
@@ -552,6 +606,7 @@ async function renderPdfPages(options) {
           entry.canvas.width = placeholder.width;
           entry.canvas.height = placeholder.height;
           try { entry.page.cleanup(); } catch { /* page has nothing cached */ }
+          syncAlignment();
         }
       }
     }, { root: stage, rootMargin: "800px 0px" });
@@ -571,7 +626,7 @@ async function renderPdfPages(options) {
     resize.observe(stage);
 
     if (stage.parentElement) {
-      disposeControls = mountPdfPreviewControls({
+      const mountedControls = mountPdfPreviewControls({
         stage, total, entries, getEntry, readText, queuePaint, isClosed: () => settled,
         rotate(entry, delta) {
           entry.rotation = (entry.rotation + delta + 360) % 360;
@@ -581,6 +636,8 @@ async function renderPdfPages(options) {
           entry.renderTask?.cancel();
         },
       });
+      disposeControls = mountedControls.dispose;
+      syncAlignment = mountedControls.syncAlignment;
     }
     await readText(first);
     if (settled) return;

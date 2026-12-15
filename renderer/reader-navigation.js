@@ -55,7 +55,9 @@
         const index = entries.indexOf(entry);
         if (index < 0) return;
         entries.splice(index, 1);
-        if (index < cursor) cursor--;
+        if (!entries.length) cursor = -1;
+        else if (index <= cursor) cursor = Math.max(-1, cursor - 1);
+        if (cursor >= entries.length) cursor = entries.length - 1;
       },
     };
   }

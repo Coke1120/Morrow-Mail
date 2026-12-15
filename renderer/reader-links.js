@@ -79,15 +79,20 @@
     let dialog;
     function dismiss(restore) {
       if (!dialog) return;
-      dialog.close();
-      dialog.remove();
+      const modal = dialog;
       dialog = undefined;
+      if (modal.open) modal.close();
+      modal.remove();
       if (restore && trigger.isConnected && current()) {
         (doc.defaultView.morrowCompactMail?.focusTarget(trigger) || trigger).focus({ preventScroll: true });
       }
     }
 
     function inspect() {
+      if (dialog && !dialog.open) {
+        dialog.remove();
+        dialog = undefined;
+      }
       if (dialog || !isCurrent()) return;
       const links = visibleLinks(root);
       dialog = doc.createElement("dialog");
@@ -131,10 +136,15 @@
         row.append(description, copy, open);
         list.append(row);
       }
-      dialog.append(header, list, status);
-      dialog.addEventListener("cancel", event => { event.preventDefault(); dismiss(true); });
-      doc.body.append(dialog);
-      dialog.showModal();
+      const modal = dialog;
+      modal.append(header, list, status);
+      modal.addEventListener("cancel", event => { event.preventDefault(); dismiss(true); });
+      modal.addEventListener("close", () => {
+        modal.remove();
+        if (dialog === modal) dialog = undefined;
+      });
+      doc.body.append(modal);
+      modal.showModal();
       close.focus();
     }
 
