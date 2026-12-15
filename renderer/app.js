@@ -12656,7 +12656,7 @@ function initTranslateSlotOrder(slotState, nodeIds, initialNodes, nodeMapOut) {
   slotState.container.replaceChildren(frag);
 }
 
-function updateTranslateSlot(slotState, nodeId, text, nodeMapOut) {
+function updateTranslateSlot(slotState, nodeId, text, nodeMapOut, deferSeparatorSync = false) {
   if (!nodeId) return false;
   const next = text ? String(text) : "";
   if (slotState.fallbackMode) {
@@ -12687,8 +12687,8 @@ function updateTranslateSlot(slotState, nodeId, text, nodeMapOut) {
   }
   if (had !== has) {
     slotState.nonEmptyCount += has ? 1 : -1;
-    syncTranslateSlotSeparators(slotState);
-  } else if (orderChanged && has) {
+    if (!deferSeparatorSync) syncTranslateSlotSeparators(slotState);
+  } else if (orderChanged && has && !deferSeparatorSync) {
     syncTranslateSlotSeparators(slotState);
   }
   if (hadTrim !== hasTrim) {
@@ -37350,11 +37350,14 @@ function renderTranslateWindow(snap) {
       } else if (snap.nodes && typeof snap.nodes === "object") {
         let changed = false;
         for (const [id, text] of Object.entries(snap.nodes)) {
-          if (updateTranslateSlot(slotState, id, text || "", pane.__translateNodes)) {
+          if (updateTranslateSlot(slotState, id, text || "", pane.__translateNodes, true)) {
             changed = true;
           }
         }
-        if (changed) pane.dataset.translateCopied = "";
+        if (changed) {
+          syncTranslateSlotSeparators(slotState);
+          pane.dataset.translateCopied = "";
+        }
       }
     } else {
       if (typeof snap.original === "string" && originalEl && originalEl.textContent !== snap.original) {

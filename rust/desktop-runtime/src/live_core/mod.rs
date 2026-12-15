@@ -724,7 +724,7 @@ pub struct LiveCore<E: PlatformEffects> {
     idle_thread: Arc<Option<ImapIdleThreadGuard>>,
     pub(crate) updater_wake: Arc<updater::UpdaterWake>,
     updater_thread: Arc<Mutex<Option<UpdaterThreadGuard>>>,
-    pub(crate) ai_http_client: Arc<Mutex<Option<reqwest::Client>>>,
+    pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
     pub(crate) bot_controller: Option<Arc<morrow_bot_server::runtime_bridge::ListenerController>>,
     pub(crate) sidecar_mode: db::SidecarMode,
     pub(crate) live_sqlite: bool,
