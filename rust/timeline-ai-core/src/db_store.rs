@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
@@ -279,9 +279,18 @@ fn canonical_db_path(profile_dir: &Path) -> Result<std::path::PathBuf, TimelineE
     Ok(canon_db)
 }
 
-pub fn open_timeline_db_readonly(profile_dir: &Path) -> Result<Connection, TimelineError> {
+pub(crate) fn verify_db_sidecars_and_path(profile_dir: &Path) -> Result<PathBuf, TimelineError> {
     check_db_sidecars(profile_dir)?;
-    let db_path = canonical_db_path(profile_dir)?;
+    canonical_db_path(profile_dir)
+}
+
+pub(crate) fn query_data_version(conn: &Connection) -> Result<i64, TimelineError> {
+    conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+        .map_err(|_| TimelineError::new("timeline-failed", "Database version check failed."))
+}
+
+pub fn open_timeline_db_readonly(profile_dir: &Path) -> Result<Connection, TimelineError> {
+    let db_path = verify_db_sidecars_and_path(profile_dir)?;
     let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -302,9 +311,8 @@ pub fn open_timeline_db_readonly(profile_dir: &Path) -> Result<Connection, Timel
     Ok(conn)
 }
 
-pub fn open_timeline_db(profile_dir: &Path) -> Result<Connection, TimelineError> {
-    check_db_sidecars(profile_dir)?;
-    let db_path = canonical_db_path(profile_dir)?;
+pub fn open_timeline_db_unmigrated(profile_dir: &Path) -> Result<Connection, TimelineError> {
+    let db_path = verify_db_sidecars_and_path(profile_dir)?;
     let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -325,6 +333,12 @@ pub fn open_timeline_db(profile_dir: &Path) -> Result<Connection, TimelineError>
         .map_err(|_| {
             TimelineError::new("timeline-failed", "Mailbox database configuration failed.")
         })?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+pub fn open_timeline_db(profile_dir: &Path) -> Result<Connection, TimelineError> {
+    let conn = open_timeline_db_unmigrated(profile_dir)?;
     migrate(&conn)?;
     Ok(conn)
 }
@@ -390,33 +404,128 @@ pub fn namespace(conn: &Connection) -> Result<String, TimelineError> {
     .map_err(|_| TimelineError::new("timeline-failed", "Timeline namespace missing."))
 }
 
-pub fn public_identity(
+pub fn public_identity_key(account: &AccountRow, kind: &str, identity: &str) -> String {
+    serde_json::to_string(&json!([account.id, account.created_at, kind, identity]))
+        .unwrap_or_default()
+}
+
+pub fn lookup_public_identity(
     conn: &Connection,
     account: &AccountRow,
     kind: &str,
     identity: &str,
-) -> Result<String, TimelineError> {
-    let key = serde_json::to_string(&json!([account.id, account.created_at, kind, identity]))
-        .unwrap_or_default();
-    if let Some(existing) = conn
-        .query_row(
-            "SELECT public_id FROM main.timeline_source_ids WHERE local_key = ?1",
-            [&key],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))?
-    {
-        return Ok(existing);
+) -> Result<Option<String>, TimelineError> {
+    if !table_exists(conn, "timeline_source_ids") {
+        return Ok(None);
     }
-    let id = new_uuid_v4()
-        .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?;
-    conn.execute(
-        "INSERT INTO main.timeline_source_ids(local_key, public_id, account_id) VALUES (?1, ?2, ?3)",
-        params![key, id, account.id],
+    let key = public_identity_key(account, kind, identity);
+    conn.query_row(
+        "SELECT public_id FROM main.timeline_source_ids WHERE local_key = ?1",
+        [&key],
+        |r| r.get::<_, String>(0),
     )
-    .map_err(|_| TimelineError::new("timeline-failed", "Identity insert failed."))?;
-    Ok(id)
+    .optional()
+    .map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))
+}
+
+pub fn resolve_public_identities_batch(
+    conn: &Connection,
+    requests: &[(&AccountRow, &str, &str)],
+) -> Result<HashMap<String, String>, TimelineError> {
+    let mut out = HashMap::new();
+    if requests.is_empty() {
+        return Ok(out);
+    }
+    let mut pending: Vec<(String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for &(account, kind, identity) in requests {
+        let key = public_identity_key(account, kind, identity);
+        if seen.insert(key.clone()) {
+            pending.push((key, account.id.clone()));
+        }
+    }
+
+    for chunk in pending.chunks(250) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT local_key, public_id FROM main.timeline_source_ids WHERE local_key IN ({placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))?;
+        let keys_iter = chunk.iter().map(|(k, _)| k.as_str());
+        let rows = stmt
+            .query_map(params_from_iter(keys_iter), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))?;
+        for row in rows {
+            let (k, v) =
+                row.map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))?;
+            out.insert(k, v);
+        }
+    }
+
+    let missing: Vec<(String, String, String)> = pending
+        .into_iter()
+        .filter(|(k, _)| !out.contains_key(k))
+        .map(|(k, acct_id)| {
+            let id = new_uuid_v4()
+                .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?;
+            Ok((k, id, acct_id))
+        })
+        .collect::<Result<Vec<_>, TimelineError>>()?;
+
+    if !missing.is_empty() {
+        conn.execute("BEGIN IMMEDIATE", [])
+            .map_err(|_| TimelineError::new("timeline-failed", "Transaction failed."))?;
+        let res = (|| -> Result<(), TimelineError> {
+            let mut stmt = conn
+                .prepare_cached(
+                    "INSERT INTO main.timeline_source_ids(local_key, public_id, account_id) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(|_| TimelineError::new("timeline-failed", "Identity insert failed."))?;
+            for (k, id, acct_id) in &missing {
+                stmt.execute(params![k, id, acct_id]).map_err(|_| {
+                    TimelineError::new("timeline-failed", "Identity insert failed.")
+                })?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute("COMMIT", [])
+                    .map_err(|_| TimelineError::new("timeline-failed", "Transaction failed."))?;
+                for (k, id, _) in missing {
+                    out.insert(k, id);
+                }
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", []);
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedSchema {
+    pub messages_cols: HashSet<String>,
+    pub accounts_cols: HashSet<String>,
+}
+
+impl CachedSchema {
+    pub fn load(conn: &Connection) -> Self {
+        Self {
+            messages_cols: table_cols(conn, "messages"),
+            accounts_cols: table_cols(conn, "accounts"),
+        }
+    }
 }
 
 fn table_cols(conn: &Connection, table: &str) -> HashSet<String> {
@@ -538,11 +647,44 @@ fn map_mail_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailRow> {
     })
 }
 
-pub fn message_by_id(conn: &Connection, id: &str) -> Result<Option<MailRow>, TimelineError> {
-    let sql = format!("{} WHERE id COLLATE BINARY = ?1", message_select_sql(conn));
-    conn.query_row(&sql, [id], map_mail_row)
-        .optional()
-        .map_err(|_| TimelineError::new("timeline-failed", "Message query failed."))
+pub fn messages_by_ids_batch(
+    conn: &Connection,
+    schema: &CachedSchema,
+    ids: &[&str],
+) -> Result<HashMap<String, MailRow>, TimelineError> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::new();
+    for &id in ids {
+        if !id.is_empty() && seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+    let cols_sql = message_select_cols(&schema.messages_cols, None, true);
+    for chunk in unique_ids.chunks(250) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {cols_sql} FROM main.messages WHERE id COLLATE BINARY IN ({placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|_| TimelineError::new("timeline-failed", "Message query failed."))?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk.iter().copied()), map_mail_row)
+            .map_err(|_| TimelineError::new("timeline-failed", "Message query failed."))?;
+        for row in rows {
+            let row =
+                row.map_err(|_| TimelineError::new("timeline-failed", "Message query failed."))?;
+            out.insert(row.id.clone(), row);
+        }
+    }
+    Ok(out)
 }
 
 pub fn thread_messages(
@@ -581,7 +723,7 @@ pub fn inspect_search_tokens(query: &str) -> Result<Vec<String>, TimelineError> 
     Ok(tokens)
 }
 
-fn table_exists(conn: &Connection, table: &str) -> bool {
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> bool {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1)",
         [table],
@@ -823,35 +965,64 @@ pub fn search_messages(
     }
 }
 
-pub fn account_by_id(conn: &Connection, id: &str) -> Result<Option<AccountRow>, TimelineError> {
-    let cols = table_cols(conn, "accounts");
-    let created_col = if cols.contains("created_at") {
+pub fn accounts_by_ids_batch(
+    conn: &Connection,
+    schema: &CachedSchema,
+    ids: &[&str],
+) -> Result<HashMap<String, AccountRow>, TimelineError> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::new();
+    for &id in ids {
+        if !id.is_empty() && seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+    let created_col = if schema.accounts_cols.contains("created_at") {
         "created_at"
     } else {
         "0 AS created_at"
     };
-    let email_col = if cols.contains("email") {
+    let email_col = if schema.accounts_cols.contains("email") {
         "email"
     } else {
         "'' AS email"
     };
-    let sql = format!(
-        "SELECT id, {email_col}, {created_col} FROM main.accounts WHERE id COLLATE BINARY = ?1"
-    );
-    conn.query_row(&sql, [id], |r| {
-        let created_val = match r.get::<_, rusqlite::types::Value>(2) {
-            Ok(rusqlite::types::Value::Integer(n)) => json!(n),
-            Ok(rusqlite::types::Value::Text(s)) => Value::String(s),
-            _ => json!(0),
-        };
-        Ok(AccountRow {
-            id: r.get(0)?,
-            email: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            created_at: created_val,
-        })
-    })
-    .optional()
-    .map_err(|_| TimelineError::new("timeline-failed", "Account lookup failed."))
+    for chunk in unique_ids.chunks(250) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT id, {email_col}, {created_col} FROM main.accounts WHERE id COLLATE BINARY IN ({placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|_| TimelineError::new("timeline-failed", "Account lookup failed."))?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk.iter().copied()), |r| {
+                let created_val = match r.get::<_, rusqlite::types::Value>(2) {
+                    Ok(rusqlite::types::Value::Integer(n)) => json!(n),
+                    Ok(rusqlite::types::Value::Text(s)) => Value::String(s),
+                    _ => json!(0),
+                };
+                Ok(AccountRow {
+                    id: r.get(0)?,
+                    email: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    created_at: created_val,
+                })
+            })
+            .map_err(|_| TimelineError::new("timeline-failed", "Account lookup failed."))?;
+        for row in rows {
+            let row =
+                row.map_err(|_| TimelineError::new("timeline-failed", "Account lookup failed."))?;
+            out.insert(row.id.clone(), row);
+        }
+    }
+    Ok(out)
 }
 
 pub fn save_timeline(
@@ -896,6 +1067,9 @@ pub fn save_timeline(
 }
 
 pub fn list_timelines(conn: &Connection) -> Result<Value, TimelineError> {
+    if !table_exists(conn, "timelines") {
+        return Ok(Value::Array(Vec::new()));
+    }
     let mut stmt = conn
         .prepare("SELECT id, generated_at, revision FROM main.timelines ORDER BY generated_at DESC, id DESC LIMIT 100")
         .map_err(|_| TimelineError::new("timeline-failed", "Timeline list failed."))?;
@@ -914,6 +1088,12 @@ pub fn list_timelines(conn: &Connection) -> Result<Value, TimelineError> {
 }
 
 pub fn get_timeline(conn: &Connection, id: &str) -> Result<(Value, i64), TimelineError> {
+    if !table_exists(conn, "timelines") {
+        return Err(TimelineError::new(
+            "timeline-not-found",
+            "Timeline was not found.",
+        ));
+    }
     let row = conn
         .query_row(
             "SELECT document_json, revision FROM main.timelines WHERE id COLLATE BINARY = ?1",
@@ -931,13 +1111,17 @@ pub fn get_timeline(conn: &Connection, id: &str) -> Result<(Value, i64), Timelin
 }
 
 pub fn delete_timeline(conn: &Connection, id: &str) -> Result<(), TimelineError> {
-    conn.execute(
-        "DELETE FROM main.timeline_sources WHERE timeline_id = ?1",
-        [id],
-    )
-    .map_err(|_| TimelineError::new("timeline-failed", "Timeline delete failed."))?;
-    conn.execute("DELETE FROM main.timelines WHERE id = ?1", [id])
+    if table_exists(conn, "timeline_sources") {
+        conn.execute(
+            "DELETE FROM main.timeline_sources WHERE timeline_id = ?1",
+            [id],
+        )
         .map_err(|_| TimelineError::new("timeline-failed", "Timeline delete failed."))?;
+    }
+    if table_exists(conn, "timelines") {
+        conn.execute("DELETE FROM main.timelines WHERE id = ?1", [id])
+            .map_err(|_| TimelineError::new("timeline-failed", "Timeline delete failed."))?;
+    }
     Ok(())
 }
 
@@ -945,6 +1129,9 @@ pub fn source_records(
     conn: &Connection,
     timeline_id: &str,
 ) -> Result<Vec<(String, String, String, String)>, TimelineError> {
+    if !table_exists(conn, "timeline_sources") {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn
         .prepare("SELECT message_id, account_id, thread_id, fingerprint FROM main.timeline_sources WHERE timeline_id = ?1")
         .map_err(|_| TimelineError::new("timeline-failed", "Source lookup failed."))?;
