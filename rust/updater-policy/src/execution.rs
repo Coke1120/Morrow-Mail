@@ -2460,6 +2460,18 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn test_process_uid(dir: &Path) -> u32 {
+        #[cfg(unix)]
+        {
+            current_process_uid(dir).unwrap_or(0)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            0
+        }
+    }
+
     fn run_test_update(
         target: &Path,
         artifact_source: &Path,
@@ -2504,7 +2516,7 @@ mod tests {
         assert!(err.to_string().contains("checksum"), "{err}");
 
         let staging = root.join(".morrow-update-v2.0.0");
-        let journal = read_journal(&staging, current_process_uid(&root).unwrap_or(0)).unwrap();
+        let journal = read_journal(&staging, test_process_uid(&root)).unwrap();
         assert_eq!(journal["state"].as_str(), Some("failed"));
         assert_eq!(
             journal["reason"].as_str(),
@@ -2519,7 +2531,7 @@ mod tests {
             fs::read(target.join("Contents/version.txt")).unwrap(),
             b"2.0.0"
         );
-        let journal = read_journal(&staging, current_process_uid(&root).unwrap_or(0)).unwrap();
+        let journal = read_journal(&staging, test_process_uid(&root)).unwrap();
         assert_eq!(journal["state"].as_str(), Some("installed"));
         let _ = fs::remove_dir_all(&root);
     }
@@ -2541,7 +2553,7 @@ mod tests {
         assert_eq!(err, INVALID_ZIP);
 
         let staging = root.join(".morrow-update-v2.0.0");
-        let journal = read_journal(&staging, current_process_uid(&root).unwrap_or(0)).unwrap();
+        let journal = read_journal(&staging, test_process_uid(&root)).unwrap();
         assert_eq!(journal["state"].as_str(), Some("failed"));
         assert_eq!(
             journal["reason"].as_str(),
