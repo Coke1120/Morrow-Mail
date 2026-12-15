@@ -13,7 +13,9 @@ use serde_json::Value;
 use super::handlers::window_boot_read;
 
 pub const MAX_SPOKE_WORKERS: usize = 4;
+pub const MAX_AI_SPOKE_WORKERS: usize = 2;
 const MAX_QUEUED_JOBS: usize = 256;
+const MAX_QUEUED_AI_JOBS: usize = 32;
 
 /// Returns `true` when an IPC request routes to a potentially slow spoke
 /// (network sync, AI, OAuth, file transfer, or external bridge) and should
@@ -158,6 +160,20 @@ fn is_slow_compose_translate_selection(body: &Value) -> bool {
     payload.get("action").and_then(Value::as_str) == Some("translate")
 }
 
+/// Returns `true` when a slow spoke request runs a long synchronous AI generation
+/// (`compose:translateSelection` `translate`/`attachmentPromise.run` or `mail:summarizeEmail`)
+/// and should be isolated onto the dedicated bounded AI worker lane so mail sync/reads never stall.
+pub fn is_ai_lane_spoke_channel(window: Window, body: &Value) -> bool {
+    if !is_slow_spoke_channel(window, body) {
+        return false;
+    }
+    match body.get("channel").and_then(Value::as_str) {
+        Some("compose:translateSelection") => is_slow_compose_translate_selection(body),
+        Some("mail:summarizeEmail") => true,
+        _ => false,
+    }
+}
+
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Default)]
@@ -171,10 +187,69 @@ struct PoolShared {
     cv: Condvar,
 }
 
+fn spawn_lane_workers(
+    shared: &Arc<PoolShared>,
+    count: usize,
+    name_prefix: &str,
+    workers: &mut Vec<JoinHandle<()>>,
+) {
+    for index in 0..count {
+        let shared_ref = Arc::clone(shared);
+        let handle = thread::Builder::new()
+            .name(format!("{name_prefix}-{index}"))
+            .spawn(move || loop {
+                let job = {
+                    let mut guard = match shared_ref.queue.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    while guard.jobs.is_empty() && !guard.closed {
+                        guard = match shared_ref.cv.wait(guard) {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                    }
+                    if let Some(job) = guard.jobs.pop_front() {
+                        job
+                    } else if guard.closed {
+                        break;
+                    } else {
+                        continue;
+                    }
+                };
+                job();
+            })
+            .expect("spawn morrow IPC worker");
+        workers.push(handle);
+    }
+}
+
+fn enqueue_lane_job(
+    shared: &Arc<PoolShared>,
+    max_queued: usize,
+    job: impl FnOnce() + Send + 'static,
+) -> Result<(), &'static str> {
+    let mut guard = shared
+        .queue
+        .lock()
+        .map_err(|_| "IPC worker pool poisoned")?;
+    if guard.closed {
+        return Err("IPC worker pool is closed");
+    }
+    if guard.jobs.len() >= max_queued {
+        return Err("IPC worker pool is busy");
+    }
+    guard.jobs.push_back(Box::new(job));
+    shared.cv.notify_one();
+    Ok(())
+}
+
 /// Bounded background worker pool for slow network/AI/spoke IPC handlers.
-/// Shuts down cleanly by waking all idle workers and joining threads on drop.
+/// Separates long synchronous AI calls onto a dedicated 2-worker `ai_lane`
+/// while preserving the 4-worker `mail_lane`. Shuts down cleanly on drop.
 pub struct SpokePool {
-    shared: Arc<PoolShared>,
+    mail_shared: Arc<PoolShared>,
+    ai_shared: Arc<PoolShared>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -187,67 +262,65 @@ impl Default for SpokePool {
 impl SpokePool {
     pub fn new(worker_count: usize) -> Self {
         let count = worker_count.clamp(1, MAX_SPOKE_WORKERS);
-        let shared = Arc::new(PoolShared {
+        let mail_shared = Arc::new(PoolShared {
             queue: Mutex::new(PoolQueue::default()),
             cv: Condvar::new(),
         });
-        let mut workers = Vec::with_capacity(count);
-        for index in 0..count {
-            let shared_ref = Arc::clone(&shared);
-            let handle = thread::Builder::new()
-                .name(format!("morrow-ipc-worker-{index}"))
-                .spawn(move || loop {
-                    let job = {
-                        let mut guard = match shared_ref.queue.lock() {
-                            Ok(guard) => guard,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        while guard.jobs.is_empty() && !guard.closed {
-                            guard = match shared_ref.cv.wait(guard) {
-                                Ok(guard) => guard,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                        }
-                        if let Some(job) = guard.jobs.pop_front() {
-                            job
-                        } else if guard.closed {
-                            break;
-                        } else {
-                            continue;
-                        }
-                    };
-                    job();
-                })
-                .expect("spawn morrow IPC worker");
-            workers.push(handle);
+        let ai_shared = Arc::new(PoolShared {
+            queue: Mutex::new(PoolQueue::default()),
+            cv: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(count + MAX_AI_SPOKE_WORKERS);
+        spawn_lane_workers(&mail_shared, count, "morrow-ipc-worker", &mut workers);
+        spawn_lane_workers(
+            &ai_shared,
+            MAX_AI_SPOKE_WORKERS,
+            "morrow-ai-ipc-worker",
+            &mut workers,
+        );
+        Self {
+            mail_shared,
+            ai_shared,
+            workers,
         }
-        Self { shared, workers }
     }
 
     pub fn spawn(&self, job: impl FnOnce() + Send + 'static) -> Result<(), &'static str> {
-        let mut guard = self
-            .shared
-            .queue
-            .lock()
-            .map_err(|_| "IPC worker pool poisoned")?;
-        if guard.closed {
-            return Err("IPC worker pool is closed");
+        enqueue_lane_job(&self.mail_shared, MAX_QUEUED_JOBS, job)
+    }
+
+    pub fn spawn_for(
+        &self,
+        window: Window,
+        body: &Value,
+        job: impl FnOnce() + Send + 'static,
+    ) -> Result<(), &'static str> {
+        self.spawn_on_lane(is_ai_lane_spoke_channel(window, body), job)
+    }
+
+    pub fn spawn_on_lane(
+        &self,
+        ai_lane: bool,
+        job: impl FnOnce() + Send + 'static,
+    ) -> Result<(), &'static str> {
+        if ai_lane {
+            enqueue_lane_job(&self.ai_shared, MAX_QUEUED_AI_JOBS, job)
+        } else {
+            self.spawn(job)
         }
-        if guard.jobs.len() >= MAX_QUEUED_JOBS {
-            return Err("IPC worker pool is busy");
-        }
-        guard.jobs.push_back(Box::new(job));
-        self.shared.cv.notify_one();
-        Ok(())
     }
 
     pub fn shutdown(&mut self) {
         if self.workers.is_empty() {
             return;
         }
-        if let Ok(mut guard) = self.shared.queue.lock() {
+        for shared in [&self.mail_shared, &self.ai_shared] {
+            let mut guard = match shared.queue.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             guard.closed = true;
-            self.shared.cv.notify_all();
+            shared.cv.notify_all();
         }
         for handle in self.workers.drain(..) {
             let _ = handle.join();

@@ -597,6 +597,7 @@ pub(crate) struct LiveState {
     pub(crate) active_translations: HashMap<String, ai_summary_translate::ActiveTranslateHandle>,
     pub(crate) translate_sources: HashMap<String, ai_summary_translate::TranslateSourceState>,
     pub(crate) translate_source_order: VecDeque<String>,
+    pub(crate) translate_piece_cache: ai_summary_translate::TranslateLruCache,
     pub(crate) latest_translate_snapshot: Option<ai_summary_translate::TranslateSnapState>,
     pub(crate) next_translate_seq: u64,
     pub(crate) summary_plans: HashMap<String, SummaryPlan>,
@@ -723,6 +724,7 @@ pub struct LiveCore<E: PlatformEffects> {
     idle_thread: Arc<Option<ImapIdleThreadGuard>>,
     pub(crate) updater_wake: Arc<updater::UpdaterWake>,
     updater_thread: Arc<Mutex<Option<UpdaterThreadGuard>>>,
+    pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
     pub(crate) bot_controller: Option<Arc<morrow_bot_server::runtime_bridge::ListenerController>>,
     pub(crate) sidecar_mode: db::SidecarMode,
     pub(crate) live_sqlite: bool,
@@ -764,6 +766,7 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             idle_thread: Arc::clone(&self.idle_thread),
             updater_wake: Arc::clone(&self.updater_wake),
             updater_thread: Arc::clone(&self.updater_thread),
+            ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: self.bot_controller.clone(),
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
@@ -857,6 +860,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 active_translations: HashMap::new(),
                 translate_sources: HashMap::new(),
                 translate_source_order: VecDeque::new(),
+                translate_piece_cache: ai_summary_translate::TranslateLruCache::default(),
                 latest_translate_snapshot: None,
                 next_translate_seq: 1,
                 summary_plans: HashMap::new(),
@@ -905,6 +909,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_thread: Arc::new(None),
             updater_wake: Arc::new(updater::UpdaterWake::default()),
             updater_thread: Arc::new(Mutex::new(None)),
+            ai_http_client: Arc::new(Mutex::new(None)),
             bot_controller,
             sidecar_mode,
             live_sqlite,
@@ -1047,6 +1052,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_thread: Arc::new(None),
             updater_wake: Arc::clone(&self.updater_wake),
             updater_thread: Arc::new(Mutex::new(None)),
+            ai_http_client: Arc::clone(&self.ai_http_client),
             bot_controller: None,
             sidecar_mode: self.sidecar_mode,
             live_sqlite: self.live_sqlite,
@@ -1760,7 +1766,7 @@ impl<E: PlatformEffects> LiveCore<E> {
     }
 
     pub fn reply_for_key(&self, key: WindowKey, body: &Value) -> Value {
-        handlers::reply_with_key(self, key, body)
+        self.reply_for_key_with_shell_save_auth(key, body, false)
     }
 
     pub fn reply_for_key_with_shell_save_auth(
@@ -1769,7 +1775,23 @@ impl<E: PlatformEffects> LiveCore<E> {
         body: &Value,
         shell_save_authorized: bool,
     ) -> Value {
-        handlers::reply_with_key_with_shell_save_auth(self, key, body, shell_save_authorized)
+        let reply =
+            handlers::reply_with_key_with_shell_save_auth(self, key, body, shell_save_authorized);
+        if key.window() == Window::Main
+            && body.get("channel").and_then(Value::as_str) == Some("mail:removeAccount")
+            && reply["value"]["success"] == true
+        {
+            let removed_id = body["payload"]["accountId"]
+                .as_str()
+                .or_else(|| reply["value"]["data"]["account"]["id"].as_str())
+                .or_else(|| reply["value"]["data"]["id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(account_id) = removed_id {
+                ai_summary_translate::invalidate_account_translate_cache(self, account_id);
+            }
+        }
+        reply
     }
 
     pub fn wrap_result(&self, result: Result<Value, Value>) -> Value {
