@@ -428,10 +428,44 @@ pub fn lookup_public_identity(
     .map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))
 }
 
-pub fn resolve_public_identities_batch(
+fn query_public_identities_by_keys(
+    conn: &Connection,
+    keys: &[&str],
+    out: &mut HashMap<String, String>,
+) -> Result<(), TimelineError> {
+    for chunk in keys.chunks(250) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT local_key, public_id FROM main.timeline_source_ids WHERE local_key IN ({placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk.iter().copied()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))?;
+        for row in rows {
+            let (k, v) =
+                row.map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))?;
+            out.insert(k, v);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_public_identities_batch_with_hook<F>(
     conn: &Connection,
     requests: &[(&AccountRow, &str, &str)],
-) -> Result<HashMap<String, String>, TimelineError> {
+    before_insert: F,
+) -> Result<HashMap<String, String>, TimelineError>
+where
+    F: FnOnce(),
+{
     let mut out = HashMap::new();
     if requests.is_empty() {
         return Ok(out);
@@ -445,29 +479,8 @@ pub fn resolve_public_identities_batch(
         }
     }
 
-    for chunk in pending.chunks(250) {
-        let placeholders = (1..=chunk.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT local_key, public_id FROM main.timeline_source_ids WHERE local_key IN ({placeholders})"
-        );
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))?;
-        let keys_iter = chunk.iter().map(|(k, _)| k.as_str());
-        let rows = stmt
-            .query_map(params_from_iter(keys_iter), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))?;
-        for row in rows {
-            let (k, v) =
-                row.map_err(|_| TimelineError::new("timeline-failed", "Identity query failed."))?;
-            out.insert(k, v);
-        }
-    }
+    let pending_keys: Vec<&str> = pending.iter().map(|(k, _)| k.as_str()).collect();
+    query_public_identities_by_keys(conn, &pending_keys, &mut out)?;
 
     let missing: Vec<(String, String, String)> = pending
         .into_iter()
@@ -480,18 +493,34 @@ pub fn resolve_public_identities_batch(
         .collect::<Result<Vec<_>, TimelineError>>()?;
 
     if !missing.is_empty() {
+        before_insert();
         conn.execute("BEGIN IMMEDIATE", [])
             .map_err(|_| TimelineError::new("timeline-failed", "Transaction failed."))?;
         let res = (|| -> Result<(), TimelineError> {
             let mut stmt = conn
                 .prepare_cached(
-                    "INSERT INTO main.timeline_source_ids(local_key, public_id, account_id) VALUES (?1, ?2, ?3)",
+                    "INSERT OR IGNORE INTO main.timeline_source_ids(local_key, public_id, account_id) VALUES (?1, ?2, ?3)",
                 )
                 .map_err(|_| TimelineError::new("timeline-failed", "Identity insert failed."))?;
+            let mut conflicted: Vec<&str> = Vec::new();
             for (k, id, acct_id) in &missing {
-                stmt.execute(params![k, id, acct_id]).map_err(|_| {
+                let changes = stmt.execute(params![k, id, acct_id]).map_err(|_| {
                     TimelineError::new("timeline-failed", "Identity insert failed.")
                 })?;
+                if changes == 0 {
+                    conflicted.push(k.as_str());
+                } else {
+                    out.insert(k.clone(), id.clone());
+                }
+            }
+            if !conflicted.is_empty() {
+                query_public_identities_by_keys(conn, &conflicted, &mut out)?;
+                if conflicted.iter().any(|&k| !out.contains_key(k)) {
+                    return Err(TimelineError::new(
+                        "timeline-failed",
+                        "Identity insert failed.",
+                    ));
+                }
             }
             Ok(())
         })();
@@ -499,9 +528,6 @@ pub fn resolve_public_identities_batch(
             Ok(()) => {
                 conn.execute("COMMIT", [])
                     .map_err(|_| TimelineError::new("timeline-failed", "Transaction failed."))?;
-                for (k, id, _) in missing {
-                    out.insert(k, id);
-                }
             }
             Err(err) => {
                 let _ = conn.execute("ROLLBACK", []);
@@ -511,6 +537,13 @@ pub fn resolve_public_identities_batch(
     }
 
     Ok(out)
+}
+
+pub fn resolve_public_identities_batch(
+    conn: &Connection,
+    requests: &[(&AccountRow, &str, &str)],
+) -> Result<HashMap<String, String>, TimelineError> {
+    resolve_public_identities_batch_with_hook(conn, requests, || {})
 }
 
 #[derive(Debug, Clone)]
@@ -1965,6 +1998,99 @@ mod tests {
         assert_eq!(cg_ignores_env.base_url, "https://api.openai.com/v1/responses");
         assert_eq!(cg_ignores_env.model, "gpt-5.4");
         assert!(cg_ignores_env.api_key.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_public_identities_batch_handles_concurrent_and_preexisting_keys() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(format!("morrow-tl-ident-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, created_at INTEGER);
+                 INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid', 1000);",
+            )
+            .unwrap();
+            migrate(&conn).unwrap();
+        }
+
+        let acct = AccountRow {
+            id: "acct-1".into(),
+            email: "owner@example.invalid".into(),
+            created_at: json!(1000),
+        };
+
+        // 1. Deterministic interleaving: a concurrent writer inserts 260 (>250 batch boundary)
+        // of the missing keys after initial SELECT and before BEGIN IMMEDIATE.
+        let conn_main = open_timeline_db_unmigrated(&dir).unwrap();
+        let pre_reqs: Vec<(&AccountRow, &str, &str)> = vec![(&acct, "local-message", "pre-0")];
+        let pre_map = resolve_public_identities_batch(&conn_main, &pre_reqs).unwrap();
+        let pre_key = public_identity_key(&acct, "local-message", "pre-0");
+        let pre_id = pre_map[&pre_key].clone();
+
+        let idents: Vec<String> = (0..270).map(|i| format!("race-{i:03}")).collect();
+        let mut mix_reqs: Vec<(&AccountRow, &str, &str)> = vec![(&acct, "local-message", "pre-0")];
+        for id in &idents {
+            mix_reqs.push((&acct, "local-message", id.as_str()));
+        }
+
+        let dir_clone = dir.clone();
+        let acct_clone = acct.clone();
+        let raced_idents = idents[..260].to_vec();
+        let mut expected_raced = HashMap::new();
+        let resolved = resolve_public_identities_batch_with_hook(&conn_main, &mix_reqs, || {
+            let conn_other = open_timeline_db_unmigrated(&dir_clone).unwrap();
+            let other_reqs: Vec<(&AccountRow, &str, &str)> = raced_idents
+                .iter()
+                .map(|id| (&acct_clone, "local-message", id.as_str()))
+                .collect();
+            expected_raced = resolve_public_identities_batch(&conn_other, &other_reqs).unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(resolved.len(), 271);
+        assert_eq!(resolved[&pre_key], pre_id);
+        for (k, v) in &expected_raced {
+            assert_eq!(
+                resolved.get(k),
+                Some(v),
+                "conflicted key {k} must return existing DB public_id"
+            );
+        }
+        drop(conn_main);
+
+        // 2. Multi-threaded barrier contention across 4 connections for 300 fresh keys (>250 batch).
+        let barrier = Arc::new(Barrier::new(4));
+        let concurrent_ids: Arc<Vec<String>> =
+            Arc::new((0..300).map(|i| format!("mt-{i:03}")).collect());
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            let d = dir.clone();
+            let a = acct.clone();
+            let ids = Arc::clone(&concurrent_ids);
+            handles.push(std::thread::spawn(move || {
+                let c = open_timeline_db_unmigrated(&d).unwrap();
+                let reqs: Vec<(&AccountRow, &str, &str)> = ids
+                    .iter()
+                    .map(|id| (&a, "local-message", id.as_str()))
+                    .collect();
+                b.wait();
+                resolve_public_identities_batch(&c, &reqs).unwrap()
+            }));
+        }
+        let results: Vec<HashMap<String, String>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for res in &results {
+            assert_eq!(res.len(), 300);
+            assert_eq!(res, &results[0]);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

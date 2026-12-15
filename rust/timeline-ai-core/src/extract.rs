@@ -471,7 +471,6 @@ pub fn compact_quotes(chunk: &[ChunkRow]) -> CompactedChunk {
             }
         }
         flush_quote(&mut literal, &mut decoded, &mut quoted);
-        let non_empty_literal = !literal.trim().is_empty();
         if !literal.is_empty() {
             segments.push(json!({ "text": literal }));
         }
@@ -490,18 +489,7 @@ pub fn compact_quotes(chunk: &[ChunkRow]) -> CompactedChunk {
                         .entry((entry.quote_group.clone(), norm_text.to_owned()))
                         .or_insert_with(|| tok.clone());
                 }
-                originals.insert((entry.quote_group.clone(), text), tok.clone());
-                if has_ref && non_empty_literal {
-                    let norm_lit = strip_single_edge_newline(&literal);
-                    if norm_lit.len() >= 128 {
-                        normalized
-                            .entry((entry.quote_group.clone(), norm_lit.to_owned()))
-                            .or_insert_with(|| tok.clone());
-                    }
-                    originals
-                        .entry((entry.quote_group.clone(), literal))
-                        .or_insert(tok);
-                }
+                originals.insert((entry.quote_group.clone(), text), tok);
             }
         }
         rows.push(row);
@@ -764,7 +752,7 @@ pub fn plan_chunks(
     focus: Option<&Value>,
     case_mode: bool,
 ) -> Result<Vec<Vec<ChunkRow>>, TimelineError> {
-    let empty_msgs = build_request(&[], language, focus, false, true, None)?;
+    let empty_msgs = build_request(&[], language, focus, false, true, Some("schema"))?;
     let empty_size = json_size(&empty_msgs);
     if empty_size > REQUEST_BYTES {
         return Err(TimelineError::budget(
@@ -779,7 +767,7 @@ pub fn plan_chunks(
         if json_size(&comp.rows) > CHUNK_BYTES {
             return Ok(false);
         }
-        let msgs = build_request(&comp.rows, language, focus, false, true, None)?;
+        let msgs = build_request(&comp.rows, language, focus, false, true, Some("schema"))?;
         Ok(json_size(&msgs) <= REQUEST_BYTES
             && estimate_messages_tokens(&msgs) <= CHUNK_EST_INPUT_TOKENS)
     };
@@ -789,6 +777,13 @@ pub fn plan_chunks(
     } else {
         0
     };
+    if case_reserve >= CALLS_LIMIT {
+        return Err(TimelineError::budget(
+            "call-count",
+            case_reserve.saturating_add(1),
+            CALLS_LIMIT,
+        ));
+    }
     let mut chunks: Vec<Vec<ChunkRow>> = Vec::new();
     let mut chunk: Vec<ChunkRow> = Vec::new();
     let mut chunk_est_out = 0usize;
@@ -837,7 +832,7 @@ pub fn plan_chunks(
                 let first_char: String = remaining.chars().take(1).collect();
                 let mut row = base_part.clone();
                 row["text"] = Value::String(first_char);
-                let msgs = build_request(&[row], language, focus, false, true, None)?;
+                let msgs = build_request(&[row], language, focus, false, true, Some("schema"))?;
                 return Err(TimelineError::budget(
                     "request-bytes",
                     json_size(&msgs),
@@ -863,9 +858,20 @@ pub fn plan_chunks(
                 {
                     chunks.push(std::mem::take(&mut chunk));
                     chunk_est_out = 0;
-                    if chunks.len().saturating_add(case_reserve) > CALLS_LIMIT {
-                        let limit = CALLS_LIMIT.saturating_sub(case_reserve);
-                        return Err(TimelineError::budget("chunk-count", chunks.len(), limit));
+                    let total_with_case = chunks.len().saturating_add(case_reserve);
+                    if total_with_case > CALLS_LIMIT {
+                        if case_mode {
+                            return Err(TimelineError::budget(
+                                "call-count",
+                                total_with_case,
+                                CALLS_LIMIT,
+                            ));
+                        }
+                        return Err(TimelineError::budget(
+                            "chunk-count",
+                            chunks.len(),
+                            CALLS_LIMIT,
+                        ));
                     }
                 }
             }
@@ -1504,4 +1510,149 @@ pub fn validate_document(doc: &Value) -> Result<(), &'static str> {
 pub fn hash_json(val: &Value) -> String {
     let raw = serde_json::to_vec(val).unwrap_or_default();
     sha256_hex(&raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_source(idx: usize, text: String) -> SourceItem {
+        SourceItem {
+            event_id: format!("00000000-0000-4000-8000-{idx:012}"),
+            source_thread_id: "thr-1".into(),
+            source_message_id: format!("11111111-1111-4111-8111-{idx:012}"),
+            occurred_at: Some("2026-06-01T10:00:00Z".into()),
+            date_source: "header".into(),
+            from: json!({ "address": "a@example.invalid", "name": "Alice" }),
+            to: vec![],
+            cc: vec![],
+            via_alias: None,
+            attachments: vec![],
+            phase: None,
+            subject: format!("Subject {idx}"),
+            text,
+            extraction_text: None,
+            repeated_quote_blocks: 0,
+        }
+    }
+
+    #[test]
+    fn compact_quotes_does_not_bind_trailing_literal_as_whole_source_token() {
+        let base_body =
+            "Original baseline contract terms over 128 bytes for quote compaction check. "
+                .repeat(3);
+        let tail_reply =
+            "Interleaved or bottom reply tail over 128 bytes that is only part of m2. ".repeat(3);
+        let m2_body = format!("Opening note before quote.\n> {base_body}\n{tail_reply}");
+        let m3_body = format!("Reply quoting only m2 tail.\n> {tail_reply}");
+        let m4_body = format!(
+            "Reply quoting full m2.\n> {}",
+            m2_body.replace('\n', "\n> ")
+        );
+
+        let chunk = vec![
+            ChunkRow {
+                payload: json!({ "source_token": "m1:0", "text": base_body }),
+                quote_group: "thr-1".into(),
+                whole_body: true,
+            },
+            ChunkRow {
+                payload: json!({ "source_token": "m2:0", "text": m2_body }),
+                quote_group: "thr-1".into(),
+                whole_body: true,
+            },
+            ChunkRow {
+                payload: json!({ "source_token": "m3:0", "text": m3_body }),
+                quote_group: "thr-1".into(),
+                whole_body: true,
+            },
+            ChunkRow {
+                payload: json!({ "source_token": "m4:0", "text": m4_body }),
+                quote_group: "thr-1".into(),
+                whole_body: true,
+            },
+        ];
+
+        let comp = compact_quotes(&chunk);
+
+        // m2 references m1:0 while keeping both its opening note and trailing literal.
+        let m2_segs = comp.rows[1]["text_segments"].as_array().unwrap();
+        assert_eq!(m2_segs[0]["text"], "Opening note before quote.\n");
+        assert_eq!(m2_segs[1]["quoted_source_token"], "m1:0");
+        assert_eq!(m2_segs[2]["text"], tail_reply);
+
+        // m3 quotes only m2's trailing literal and must NOT be bound to m2:0 as whole-body ref.
+        assert!(
+            comp.rows[2].get("text_segments").is_none(),
+            "trailing literal of m2 must not bind as quoted_source_token: {}",
+            comp.rows[2]
+        );
+        assert_eq!(comp.rows[2]["text"], m3_body);
+
+        // m4 quotes the complete m2 body and still binds cleanly to m2:0.
+        let m4_segs = comp.rows[3]["text_segments"].as_array().unwrap();
+        assert_eq!(m4_segs[1]["quoted_source_token"], "m2:0");
+    }
+
+    #[test]
+    fn plan_chunks_case_mode_reports_call_count_and_respects_661_limit() {
+        let sources_661: Vec<SourceItem> = (0..661)
+            .map(|i| make_source(i, format!("Short case body {i}")))
+            .collect();
+        let err_661 = plan_chunks(&sources_661, "en", None, true).unwrap_err();
+        assert_eq!(err_661.code, "timeline-budget");
+        let b_661 = err_661.budget.unwrap();
+        assert_eq!(b_661.kind, "call-count");
+        assert_eq!(b_661.actual, CALLS_LIMIT + 1);
+        assert_eq!(b_661.limit, CALLS_LIMIT);
+
+        // Trigger the in-loop overflow check in case_mode (e.g. 50 sources splitting into 50 chunks; case_reserve = 6).
+        let big_body = "Milestone clause line confirming deliverable details. ".repeat(180);
+        let sources_50_big: Vec<SourceItem> = (0..50)
+            .map(|i| make_source(i, format!("Msg {i}: {big_body}")))
+            .collect();
+        let err_case_loop = plan_chunks(&sources_50_big, "en", None, true).unwrap_err();
+        assert_eq!(err_case_loop.code, "timeline-budget");
+        let b_case_loop = err_case_loop.budget.unwrap();
+        assert_eq!(b_case_loop.kind, "call-count");
+        assert_eq!(b_case_loop.actual, CALLS_LIMIT + 1);
+        assert_eq!(b_case_loop.limit, CALLS_LIMIT);
+
+        // Non-case mode still reports chunk-count when chunk count exceeds CALLS_LIMIT.
+        let err_thread_loop = plan_chunks(&sources_50_big, "en", None, false).unwrap_err();
+        assert_eq!(err_thread_loop.code, "timeline-budget");
+        let b_thread_loop = err_thread_loop.budget.unwrap();
+        assert_eq!(b_thread_loop.kind, "chunk-count");
+        assert_eq!(b_thread_loop.actual, CALLS_LIMIT + 1);
+        assert_eq!(b_thread_loop.limit, CALLS_LIMIT);
+    }
+
+    #[test]
+    fn plan_chunks_reserves_schema_retry_bytes_near_16kb() {
+        let emails: Vec<String> = (0..25)
+            .map(|i| format!("contact-{i:02}-{}@example.invalid", "x".repeat(160)))
+            .collect();
+        let focus = json!({
+            "keywords": "budget milestone audit deadline confirmation ".repeat(20),
+            "contact_emails": emails,
+        });
+        let body = format!(
+            "{}\n",
+            "Detailed line item for extraction boundary check. ".repeat(4)
+        )
+        .repeat(90);
+        let sources = vec![make_source(1, body)];
+        let chunks = plan_chunks(&sources, "en", Some(&focus), false).unwrap();
+        assert!(chunks.len() >= 2);
+        for chunk in &chunks {
+            let comp = compact_quotes(chunk);
+            let retry_msgs =
+                build_request(&comp.rows, "en", Some(&focus), false, true, Some("schema")).unwrap();
+            assert!(
+                json_size(&retry_msgs) <= REQUEST_BYTES,
+                "schema retry exceeded REQUEST_BYTES: {}",
+                json_size(&retry_msgs)
+            );
+        }
+    }
 }

@@ -1991,7 +1991,7 @@ fn consolidation_request_fits(
         "source_token": source_id,
         "text": serde_json::to_string(&part_objs).unwrap_or_else(|_| "[]".into()),
     })];
-    let msgs = build_request(&cons_rows, language, focus, true, true, None)?;
+    let msgs = build_request(&cons_rows, language, focus, true, true, Some("schema"))?;
     Ok(json_size(&msgs) <= REQUEST_BYTES
         && estimate_messages_tokens(&msgs) <= CHUNK_EST_INPUT_TOKENS)
 }
@@ -2192,7 +2192,7 @@ fn compact_case_event_row(event: &Event) -> Value {
 }
 
 fn case_batch_fits(rows: &[Value], lang_full: &str) -> bool {
-    let msgs = build_case_request(rows, lang_full, true, None);
+    let msgs = build_case_request(rows, lang_full, true, Some("schema"));
     json_size(&msgs) <= REQUEST_BYTES && estimate_messages_tokens(&msgs) <= CHUNK_EST_INPUT_TOKENS
 }
 
@@ -5659,5 +5659,450 @@ mod tests {
             reduced[2].extraction_text.as_deref(),
             Some("Third reply new body.\n")
         );
+    }
+
+    #[test]
+    fn slice_a_fix_near_16kb_batches_survive_schema_retry() {
+        // 1. Direct helper checks prove the 148-byte "schema" overhead boundary is reserved.
+        let focus_none = None;
+        let long_summary = "S".repeat(450);
+        let mut cons_parts = Vec::new();
+        loop {
+            let cand = PartEntry {
+                summary: long_summary.clone(),
+                open_actions: vec![format!(
+                    "Action item {:02} {}",
+                    cons_parts.len(),
+                    "A".repeat(120)
+                )],
+                unclear: vec![format!(
+                    "Unclear item {:02} {}",
+                    cons_parts.len(),
+                    "U".repeat(80)
+                )],
+            };
+            let mut next = cons_parts.clone();
+            next.push(cand);
+            let rows = vec![json!({
+                "source_token": "m-cons",
+                "text": serde_json::to_string(
+                    &next.iter().map(part_entry_json).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            })];
+            let schema_size = json_size(
+                &build_request(&rows, "en", focus_none, true, true, Some("schema")).unwrap(),
+            );
+            if schema_size > REQUEST_BYTES {
+                // Fine-tune the last part's summary length so the batch sits inside the 148 B window:
+                // <= REQUEST_BYTES under "incomplete" (None), > REQUEST_BYTES under Some("schema").
+                let edge_parts = (0..1000)
+                    .map(|len| {
+                        let mut cand_parts = cons_parts.clone();
+                        cand_parts.push(PartEntry {
+                            summary: "X".repeat(len),
+                            open_actions: vec![],
+                            unclear: vec![],
+                        });
+                        cand_parts
+                    })
+                    .find(|cand_parts| {
+                        let edge_rows = vec![json!({
+                            "source_token": "m-cons",
+                            "text": serde_json::to_string(
+                                &cand_parts.iter().map(part_entry_json).collect::<Vec<_>>(),
+                            )
+                            .unwrap(),
+                        })];
+                        let inc_sz = json_size(
+                            &build_request(&edge_rows, "en", focus_none, true, true, None).unwrap(),
+                        );
+                        let sch_sz = json_size(
+                            &build_request(
+                                &edge_rows,
+                                "en",
+                                focus_none,
+                                true,
+                                true,
+                                Some("schema"),
+                            )
+                            .unwrap(),
+                        );
+                        inc_sz <= REQUEST_BYTES && sch_sz > REQUEST_BYTES
+                    })
+                    .expect("expected 148 B consolidation boundary");
+                assert!(
+                    !consolidation_request_fits("m-cons", &edge_parts, "en", focus_none).unwrap(),
+                    "consolidation_request_fits must reject batch overflowing schema retry"
+                );
+                break;
+            }
+            cons_parts = next;
+        }
+        assert!(
+            consolidation_request_fits("m-cons", &cons_parts, "en", focus_none).unwrap(),
+            "fitting consolidation batch must pass"
+        );
+
+        let mut case_rows: Vec<Value> = Vec::new();
+        loop {
+            let mut next = case_rows.clone();
+            next.push(json!({
+                "source_message_ids": [format!("00000000-0000-4000-8000-{:012}", next.len())],
+                "phase": "main",
+                "from": { "address": "a@example.invalid", "name": "Alice" },
+                "mail_timestamp": "2026-06-01T10:00:00Z",
+                "date_source": "header",
+                "summary": format!("Milestone {} {}", next.len(), "C".repeat(380)),
+            }));
+            let sch_sz = json_size(&build_case_request(&next, "English", true, Some("schema")));
+            if sch_sz > REQUEST_BYTES {
+                let edge = (0..1000)
+                    .map(|len| {
+                        let mut cand = case_rows.clone();
+                        cand.push(json!({
+                            "source_message_ids": ["00000000-0000-4000-8000-999999999999"],
+                            "phase": "main",
+                            "from": { "address": "a@example.invalid", "name": "Alice" },
+                            "mail_timestamp": "2026-06-01T10:00:00Z",
+                            "date_source": "header",
+                            "summary": "Z".repeat(len),
+                        }));
+                        cand
+                    })
+                    .find(|cand| {
+                        let inc_sz = json_size(&build_case_request(cand, "English", true, None));
+                        let edge_sch =
+                            json_size(&build_case_request(cand, "English", true, Some("schema")));
+                        inc_sz <= REQUEST_BYTES && edge_sch > REQUEST_BYTES
+                    })
+                    .expect("expected 148 B case batch boundary");
+                assert!(
+                    !case_batch_fits(&edge, "English"),
+                    "case_batch_fits must reject batch overflowing schema retry"
+                );
+                break;
+            }
+            case_rows = next;
+        }
+        assert!(case_batch_fits(&case_rows, "English"));
+
+        // 2. End-to-end HTTP simulation: near-16 KB extraction, consolidation, and case batches
+        // all trigger a "schema" retry and succeed within REQUEST_BYTES.
+        let profile = TestProfile::new();
+        let ext_retry_bytes = Arc::new(AtomicUsize::new(0));
+        let ext_retry_ref = Arc::clone(&ext_retry_bytes);
+        let cons_retry_bytes = Arc::new(AtomicUsize::new(0));
+        let cons_retry_ref = Arc::clone(&cons_retry_bytes);
+        let case_retry_bytes = Arc::new(AtomicUsize::new(0));
+        let case_retry_ref = Arc::clone(&case_retry_bytes);
+        let ext_failed_once = Arc::new(AtomicBool::new(false));
+        let ext_flag = Arc::clone(&ext_failed_once);
+        let cons_failed_once = Arc::new(AtomicBool::new(false));
+        let cons_flag = Arc::clone(&cons_failed_once);
+        let case_failed_once = Arc::new(AtomicBool::new(false));
+        let case_flag = Arc::clone(&case_failed_once);
+
+        let (addr, stop, _req_count, server) = spawn_http_test_server(move |_seq, body| {
+            let req: Value = serde_json::from_str(body).unwrap();
+            let msgs = req["messages"].as_array().unwrap();
+            let msg_bytes = json_size(msgs);
+            assert!(
+                msg_bytes <= REQUEST_BYTES,
+                "request exceeded REQUEST_BYTES: {msg_bytes}"
+            );
+            let sys = msgs[0]["content"].as_str().unwrap();
+            let user_rows: Vec<Value> =
+                serde_json::from_str(msgs[1]["content"].as_str().unwrap()).unwrap();
+            let is_schema_retry = sys.contains("failed validation (schema)");
+
+            if sys.contains("Prepare a case overview") {
+                if !is_schema_retry && !case_flag.swap(true, Ordering::SeqCst) {
+                    return (
+                        200,
+                        json!({
+                            "choices": [{ "finish_reason": "stop", "message": { "content": json!({ "bad_case": true }).to_string() } }],
+                            "usage": { "prompt_tokens": 120, "completion_tokens": 20 }
+                        })
+                        .to_string(),
+                    );
+                }
+                if is_schema_retry {
+                    case_retry_ref.fetch_max(msg_bytes, Ordering::SeqCst);
+                }
+                let cited_id = if user_rows[0].get("current_status").is_some() {
+                    user_rows[0]["current_status"][0]["source_message_ids"][0]
+                        .as_str()
+                        .unwrap()
+                } else {
+                    user_rows[0]["source_message_ids"][0].as_str().unwrap()
+                };
+                let report = json!({
+                    "current_status": [{ "text": "Case batch completed cleanly.", "uncertainty": "Remaining replies unchecked.", "source_message_ids": [cited_id] }],
+                    "follow_ups": [],
+                    "gaps": [],
+                    "dates": []
+                });
+                return (
+                    200,
+                    json!({
+                        "choices": [{ "finish_reason": "stop", "message": { "content": report.to_string() } }],
+                        "usage": { "prompt_tokens": 180, "completion_tokens": 80 }
+                    })
+                    .to_string(),
+                );
+            }
+
+            if sys.contains("Consolidation.") {
+                if !is_schema_retry && !cons_flag.swap(true, Ordering::SeqCst) {
+                    return (
+                        200,
+                        json!({
+                            "choices": [{ "finish_reason": "stop", "message": { "content": json!({ "bad_cons": true }).to_string() } }],
+                            "usage": { "prompt_tokens": 120, "completion_tokens": 20 }
+                        })
+                        .to_string(),
+                    );
+                }
+                if is_schema_retry {
+                    cons_retry_ref.fetch_max(msg_bytes, Ordering::SeqCst);
+                }
+                let tok = user_rows[0]["source_token"].as_str().unwrap();
+                let out = json!({
+                    "events": [{
+                        "source_token": tok,
+                        "summary": "Consolidated milestone after schema retry.",
+                        "open_actions": ["Review consolidated milestone"],
+                        "unclear": ["Confirm final timestamp"]
+                    }]
+                });
+                return (
+                    200,
+                    json!({
+                        "choices": [{ "finish_reason": "stop", "message": { "content": out.to_string() } }],
+                        "usage": { "prompt_tokens": 150, "completion_tokens": 60 }
+                    })
+                    .to_string(),
+                );
+            }
+
+            // Extraction
+            let has_focus = msgs.len() > 2;
+            if has_focus && !is_schema_retry && !ext_flag.swap(true, Ordering::SeqCst) {
+                return (
+                    200,
+                    json!({
+                        "choices": [{ "finish_reason": "stop", "message": { "content": json!({ "bad_schema": true }).to_string() } }],
+                        "usage": { "prompt_tokens": 120, "completion_tokens": 20 }
+                    })
+                    .to_string(),
+                );
+            }
+            if has_focus && is_schema_retry {
+                ext_retry_ref.fetch_max(msg_bytes, Ordering::SeqCst);
+            }
+            let is_long = user_rows.len() == 1
+                && user_rows[0]["subject"].as_str() == Some("Long 16-Part Mail");
+            let events: Vec<Value> = user_rows
+                .iter()
+                .map(|r| {
+                    if is_long {
+                        json!({
+                            "source_token": r["source_token"],
+                            "summary": format!("Part {} {}", r["source_token"], "M".repeat(420)),
+                            "open_actions": [
+                                format!("Act1 {} {}", r["source_token"], "N".repeat(120)),
+                                format!("Act2 {} {}", r["source_token"], "O".repeat(120)),
+                                format!("Act3 {} {}", r["source_token"], "P".repeat(120)),
+                                format!("Act4 {} {}", r["source_token"], "Q".repeat(120)),
+                            ],
+                            "unclear": [format!("Unclear {} {}", r["source_token"], "R".repeat(90))],
+                        })
+                    } else {
+                        json!({
+                            "source_token": r["source_token"],
+                            "summary": format!("Case summary item: {}", "K".repeat(420)),
+                            "open_actions": [
+                                format!("Review action 1: {}", "L".repeat(150)),
+                                format!("Review action 2: {}", "M".repeat(150)),
+                            ],
+                            "unclear": [format!("Unclear point: {}", "N".repeat(150))],
+                        })
+                    }
+                })
+                .collect();
+            (
+                200,
+                json!({
+                    "choices": [{ "finish_reason": "stop", "message": { "content": json!({ "events": events }).to_string() } }],
+                    "usage": { "prompt_tokens": 160, "completion_tokens": 100 }
+                })
+                .to_string(),
+            )
+        });
+        write_test_ai_json(&profile.0, addr);
+
+        let conn = create_test_mail_db(&profile.0);
+        // Message 1: ~14 KB message paired with heavy focus so extraction chunk packing hits REQUEST_BYTES (16 KB).
+        let line_10 = "Item12345\n";
+        let ext_body = line_10.repeat(1_400);
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+             VALUES ('m-ext-16k', 'acct-1', 'INBOX', 1, 1, 'th-e16', 'Near 16KB Ext Mail', 's', 'Alice <alice@example.invalid>', '[]', '[]', '2026-06-01T09:00:00Z', 1780000000000, ?1, 1, 'header', 'Alice', 'alice@example.invalid')",
+            params![ext_body],
+        )
+        .unwrap();
+
+        // Message 2: ~135 KB across 16 chunks (no heavy focus, well under 128k token cap) -> near-16 KB consolidation batch.
+        let part_block = format!(
+            "{}\n",
+            "Detailed clause line for timeline extraction. ".repeat(180)
+        );
+        let long_16_body = part_block.repeat(16);
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+             VALUES ('m-long-16', 'acct-1', 'INBOX', 2, 1, 'th-l16', 'Long 16-Part Mail', 's', 'Alice <alice@example.invalid>', '[]', '[]', '2026-06-01T10:00:00Z', 1780000010000, ?1, 1, 'header', 'Alice', 'alice@example.invalid')",
+            params![long_16_body],
+        )
+        .unwrap();
+
+        // 25 short case messages producing 100 case_evidence rows (> 16 KB total) -> near-16 KB leaf batches.
+        let mut case_msgs = Vec::new();
+        for i in 0..25_i64 {
+            let id = format!("m-c25-{i:02}");
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+                 VALUES (?1, 'acct-1', 'INBOX', ?2, 1, ?3, ?4, 's', 'Alice <alice@example.invalid>', '[]', '[]', ?5, ?6, ?7, 1, 'header', 'Alice', 'alice@example.invalid')",
+                params![
+                    id,
+                    i + 10,
+                    format!("th-c25-{i:02}"),
+                    format!("Case item {i}"),
+                    format!("2026-06-02T10:{:02}:00Z", i),
+                    1_780_100_000_000_i64 + i * 1000,
+                    format!("Case message {i} review request confirmed.")
+                ],
+            )
+            .unwrap();
+            case_msgs.push(json!({ "accountId": "acct-1", "messageId": id, "phase": "main" }));
+        }
+        drop(conn);
+
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+
+        // Run A1: near-16 KB extraction with focus pushing empty_msgs to ~6.5 KB.
+        let focus_emails: Vec<String> = (0..25)
+            .map(|i| format!("reviewer-{i:02}-{}@example.invalid", "x".repeat(160)))
+            .collect();
+        let prep_ext = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-ext-16k" }], "expandThreads": false },
+                "options": {
+                    "title": "Near16KB Ext",
+                    "language": "en",
+                    "displayTimezone": "UTC",
+                    "keywords": "budget deadline milestone ".repeat(35),
+                    "contactEmails": focus_emails,
+                }
+            }),
+        )
+        .unwrap();
+        assert!(prep_ext.get("budget").is_none(), "prep_ext={prep_ext}");
+        let gen_ext = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_ext["manifestToken"],
+                "optionsDigest": prep_ext["optionsDigest"],
+                "acceptPartial": false
+            }),
+        )
+        .unwrap();
+        let ev_ext = wait_job_terminal(&mut host, gen_ext["jobId"].as_str().unwrap());
+        assert_eq!(ev_ext["phase"], "completed", "ev_ext={ev_ext}");
+        assert!(
+            ext_retry_bytes.load(Ordering::SeqCst) > 15_852
+                && ext_retry_bytes.load(Ordering::SeqCst) <= REQUEST_BYTES,
+            "expected extraction schema retry in (15852..=16000], got {}",
+            ext_retry_bytes.load(Ordering::SeqCst)
+        );
+
+        // Run A2: near-16 KB consolidation batch across 16 parts.
+        let prep_cons = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-long-16" }], "expandThreads": false },
+                "options": {
+                    "title": "Near16KB Cons",
+                    "language": "en",
+                    "displayTimezone": "UTC",
+                }
+            }),
+        )
+        .unwrap();
+        assert!(prep_cons.get("budget").is_none(), "prep_cons={prep_cons}");
+        let gen_cons = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_cons["manifestToken"],
+                "optionsDigest": prep_cons["optionsDigest"],
+                "acceptPartial": false
+            }),
+        )
+        .unwrap();
+        let ev_cons = wait_job_terminal(&mut host, gen_cons["jobId"].as_str().unwrap());
+        assert_eq!(ev_cons["phase"], "completed", "ev_cons={ev_cons}");
+        assert!(
+            cons_retry_bytes.load(Ordering::SeqCst) > 15_000
+                && cons_retry_bytes.load(Ordering::SeqCst) <= REQUEST_BYTES,
+            "expected near-16 KB consolidation schema retry <= 16000, got {}",
+            cons_retry_bytes.load(Ordering::SeqCst)
+        );
+
+        // Run B: near-16 KB case batch schema retry.
+        let ctx = handle_prepare(
+            &mut host,
+            &json!({
+                "contextOnly": true,
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-c25-00" }], "expandThreads": false },
+                "options": { "title": "Near16KB Case", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let prep_case = handle_prepare(
+            &mut host,
+            &json!({
+                "manifestToken": ctx["manifestToken"],
+                "selection": { "messages": case_msgs, "expandThreads": false },
+                "options": { "title": "Near16KB Case", "language": "en", "displayTimezone": "UTC", "mode": "case" }
+            }),
+        )
+        .unwrap();
+        assert!(prep_case.get("budget").is_none(), "prep_case={prep_case}");
+        let gen_case = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_case["manifestToken"],
+                "optionsDigest": prep_case["optionsDigest"],
+                "acceptPartial": false,
+                "reviewed": true
+            }),
+        )
+        .unwrap();
+        let ev_case = wait_job_terminal(&mut host, gen_case["jobId"].as_str().unwrap());
+        assert_eq!(ev_case["phase"], "completed", "ev_case={ev_case}");
+        assert!(
+            case_retry_bytes.load(Ordering::SeqCst) > 14_500
+                && case_retry_bytes.load(Ordering::SeqCst) <= REQUEST_BYTES,
+            "expected near-16 KB case schema retry <= 16000, got {}",
+            case_retry_bytes.load(Ordering::SeqCst)
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
     }
 }
