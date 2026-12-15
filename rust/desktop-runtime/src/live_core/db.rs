@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use morrow_attachment_store::preview::{self as att_preview, Preview as AttPreview};
+use morrow_attachment_store::{
+    body_progress::Identity as BodyIdentity,
+    preview::{self as att_preview, Preview as AttPreview},
+};
 use morrow_ipc_dispatcher::domain::{self, BotAccountEntry};
 use morrow_mail_engine::transport::TestLoopbackEndpoints;
 use morrow_mail_protocol_parse::list::project_action as project_unsubscribe_action;
@@ -944,6 +947,26 @@ pub(crate) fn ensure_deferred_mail_indexes(conn: &Connection) -> Result<usize, S
     conn.execute_batch(&ddl)
         .map_err(|err| format!("Failed to ensure deferred mail indexes: {err}"))?;
     Ok(count)
+}
+
+pub(crate) fn ensure_body_fill_mail_index(conn: &Connection) -> Result<usize, String> {
+    if !has_column(conn, "messages", "account_id")
+        || !has_column(conn, "messages", "list_sort_ts")
+        || !has_column(conn, "messages", "id")
+        || !has_column(conn, "messages", "body_complete")
+        || !has_column(conn, "messages", "is_draft")
+        || !has_column(conn, "messages", "draft_pending")
+        || !has_column(conn, "messages", "body_retry_blocked")
+    {
+        return Ok(0);
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS messages_incomplete_body_sort \
+         ON messages(account_id, list_sort_ts DESC, id DESC) \
+         WHERE body_complete = 0 AND is_draft = 0 AND draft_pending = 0 AND body_retry_blocked = 0;",
+    )
+    .map_err(|err| format!("Failed to ensure body-fill mail index: {err}"))?;
+    Ok(1)
 }
 
 pub(crate) fn ensure_delete_journal_mode(
@@ -2929,6 +2952,536 @@ pub(crate) fn read_body_progress_accounts(db: &Connection) -> Vec<(String, bool)
     .flatten()
     .filter_map(Result::ok)
     .collect()
+}
+
+pub(crate) struct BackgroundBodyCandidateSelection {
+    pub(crate) candidates: Vec<String>,
+    pub(crate) has_more_eligible: bool,
+    pub(crate) earliest_cooldown_until_ms: Option<u64>,
+}
+
+fn normalize_well_known_key(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && *ch != '-' && *ch != '_')
+        .collect()
+}
+
+fn is_excluded_body_fill_folder_name(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "trash"
+            | "deleted items"
+            | "deleted messages"
+            | "spam"
+            | "junk"
+            | "junk email"
+            | "junk e-mail"
+            | "draft"
+            | "drafts"
+    )
+}
+
+fn is_excluded_body_fill_folder(
+    folder_path: &str,
+    well_known: Option<&str>,
+    provider_id: Option<&str>,
+) -> bool {
+    let trimmed = folder_path.trim();
+    if trimmed.starts_with("__morrow_") || trimmed == "__search__" {
+        return true;
+    }
+    if let Some(wk) = well_known {
+        if matches!(
+            normalize_well_known_key(wk).as_str(),
+            "trash" | "deleteditems" | "junk" | "junkemail" | "spam" | "draft" | "drafts"
+        ) {
+            return true;
+        }
+    }
+    if let Some(pid) = provider_id {
+        if is_excluded_body_fill_folder_name(pid) {
+            return true;
+        }
+        let pid_last = pid.rsplit(['/', '.', '\\']).next().unwrap_or(pid);
+        if is_excluded_body_fill_folder_name(pid_last) {
+            return true;
+        }
+    }
+    let last_seg = trimmed.rsplit(['/', '.', '\\']).next().unwrap_or(trimmed);
+    is_excluded_body_fill_folder_name(last_seg)
+}
+
+fn sql_exclude_folder_segments(col_expr: &str) -> String {
+    const NAMES: &[&str] = &[
+        "trash",
+        "deleted items",
+        "deleted messages",
+        "spam",
+        "junk",
+        "junk email",
+        "junk e-mail",
+        "draft",
+        "drafts",
+    ];
+    let mut parts = Vec::with_capacity(NAMES.len());
+    for name in NAMES {
+        parts.push(format!(
+            "(lower(trim({col_expr})) != '{name}' \
+              AND lower(trim({col_expr})) NOT LIKE '%/{name}' \
+              AND lower(trim({col_expr})) NOT LIKE '%.{name}' \
+              AND lower(trim({col_expr})) NOT LIKE '%\\{name}')"
+        ));
+    }
+    parts.join(" AND ")
+}
+
+struct BodyFillSqlParts {
+    join_sql: String,
+    where_sql: String,
+    folder_path_expr: &'static str,
+    well_known_expr: &'static str,
+    provider_id_expr: &'static str,
+    has_list_sort_ts: bool,
+    has_folders: bool,
+    order_inbox_expr: &'static str,
+}
+
+impl BodyFillSqlParts {
+    fn build(conn: &Connection, include_horizon: bool) -> Option<Self> {
+        if !has_table(conn, "messages") || !has_column(conn, "messages", "body_complete") {
+            return None;
+        }
+        let has_folder_path = has_column(conn, "messages", "folder_path");
+        let has_is_draft = has_column(conn, "messages", "is_draft");
+        let has_draft_pending = has_column(conn, "messages", "draft_pending");
+        let has_retry_blocked = has_column(conn, "messages", "body_retry_blocked");
+        let has_uid = has_column(conn, "messages", "uid");
+        let has_uid_validity = has_column(conn, "messages", "uid_validity");
+        let has_gmail_id = has_column(conn, "messages", "gmail_id");
+        let has_list_sort_ts = has_column(conn, "messages", "list_sort_ts");
+
+        let has_folders = has_folder_path && has_table(conn, "folders");
+        let has_folder_well_known = has_folders && has_column(conn, "folders", "well_known");
+        let has_folder_provider_id = has_folders && has_column(conn, "folders", "provider_id");
+        let has_gmail_messages = has_gmail_id && has_table(conn, "gmail_messages");
+
+        let mut conds = vec![
+            "m.account_id = ?1".to_owned(),
+            "m.body_complete = 0".to_owned(),
+        ];
+        if has_is_draft {
+            conds.push("m.is_draft = 0".to_owned());
+        }
+        if has_draft_pending {
+            conds.push("m.draft_pending = 0".to_owned());
+        }
+        if has_retry_blocked {
+            conds.push("m.body_retry_blocked = 0".to_owned());
+        }
+        match (has_uid, has_gmail_id) {
+            (true, true) => conds.push(
+                "(COALESCE(m.uid, 0) > 0 OR COALESCE(trim(m.gmail_id), '') != '')".to_owned(),
+            ),
+            (true, false) => conds.push("COALESCE(m.uid, 0) > 0".to_owned()),
+            (false, true) => conds.push("COALESCE(trim(m.gmail_id), '') != ''".to_owned()),
+            (false, false) => return None,
+        }
+        if !has_uid_validity && !has_gmail_id && !has_uid {
+            return None;
+        }
+        if include_horizon && has_list_sort_ts {
+            conds.push("m.list_sort_ts >= ?2".to_owned());
+        }
+        if has_folder_path {
+            conds.push("m.folder_path NOT LIKE '__morrow_%'".to_owned());
+            conds.push("m.folder_path COLLATE BINARY != '__search__'".to_owned());
+            conds.push(sql_exclude_folder_segments("m.folder_path"));
+        }
+        if has_folder_well_known {
+            conds.push(
+                "lower(replace(replace(replace(COALESCE(f.well_known, ''), '-', ''), '_', ''), ' ', '')) \
+                 NOT IN ('trash', 'deleteditems', 'junk', 'junkemail', 'spam', 'draft', 'drafts')"
+                    .to_owned(),
+            );
+        }
+        if has_folder_provider_id {
+            conds.push(sql_exclude_folder_segments("COALESCE(f.provider_id, '')"));
+        }
+        if has_gmail_messages {
+            let has_trash_or_spam = gmail_has_trash_or_spam_sql();
+            conds.push(gmail_short_circuit_filter_for(
+                "m",
+                &format!(
+                    "SELECT 1 FROM main.gmail_messages gm
+                     WHERE gm.account_id COLLATE BINARY = m.account_id
+                       AND gm.provider_id COLLATE BINARY = m.gmail_id
+                       AND json_valid(gm.labels_json)
+                       AND json_type(gm.labels_json) = 'array'
+                       AND {has_trash_or_spam}"
+                ),
+            ));
+        }
+
+        let join_sql = if has_folders {
+            "LEFT JOIN main.folders f ON f.account_id COLLATE BINARY = m.account_id AND f.path COLLATE BINARY = m.folder_path".to_owned()
+        } else {
+            String::new()
+        };
+        let order_inbox_expr = match (has_folder_path, has_folder_well_known) {
+            (true, true) => {
+                "lower(m.folder_path) = 'inbox' OR lower(COALESCE(f.well_known, '')) = 'inbox'"
+            }
+            (true, false) => "lower(m.folder_path) = 'inbox'",
+            (false, true) => "lower(COALESCE(f.well_known, '')) = 'inbox'",
+            (false, false) => "0",
+        };
+        Some(Self {
+            join_sql,
+            where_sql: conds.join(" AND "),
+            folder_path_expr: if has_folder_path {
+                "COALESCE(m.folder_path, '')"
+            } else {
+                "''"
+            },
+            well_known_expr: if has_folder_well_known {
+                "f.well_known"
+            } else {
+                "NULL"
+            },
+            provider_id_expr: if has_folder_provider_id {
+                "f.provider_id"
+            } else {
+                "NULL"
+            },
+            has_list_sort_ts,
+            has_folders,
+            order_inbox_expr,
+        })
+    }
+}
+
+pub(crate) struct BackgroundBodyCandidateQuery<'a> {
+    pub account_id: &'a str,
+    pub open_folder: Option<&'a str>,
+    pub horizon_days: u64,
+    pub horizon_now_ms: i64,
+    pub cooldown_now_ms: u64,
+    pub cooldown_map: &'a HashMap<String, u64>,
+    pub max_batch: usize,
+}
+
+pub(crate) fn select_background_body_candidates(
+    conn: &Connection,
+    query: &BackgroundBodyCandidateQuery<'_>,
+) -> BackgroundBodyCandidateSelection {
+    let BackgroundBodyCandidateQuery {
+        account_id,
+        open_folder,
+        horizon_days,
+        horizon_now_ms,
+        cooldown_now_ms,
+        cooldown_map,
+        max_batch,
+    } = *query;
+    let empty = BackgroundBodyCandidateSelection {
+        candidates: Vec::new(),
+        has_more_eligible: false,
+        earliest_cooldown_until_ms: None,
+    };
+    if account_id.is_empty() || max_batch == 0 {
+        return empty;
+    }
+    let use_horizon = horizon_days > 0;
+    let Some(parts) = BodyFillSqlParts::build(conn, use_horizon) else {
+        return empty;
+    };
+    let cutoff_ms = if use_horizon && parts.has_list_sort_ts {
+        Some(
+            horizon_now_ms.saturating_sub(
+                i64::try_from(horizon_days)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(86_400_000),
+            ),
+        )
+    } else {
+        None
+    };
+
+    let open_folder_norm = open_folder
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let open_param_idx = if cutoff_ms.is_some() { 3 } else { 2 };
+    let limit_param_idx = open_param_idx + 1;
+    let offset_param_idx = open_param_idx + 2;
+    let sort_cols = if parts.has_list_sort_ts {
+        "m.list_sort_ts DESC, m.id DESC"
+    } else {
+        "m.id DESC"
+    };
+    let open_match = if parts.folder_path_expr != "''" {
+        format!("(?{open_param_idx} != '' AND m.folder_path COLLATE BINARY = ?{open_param_idx})")
+    } else {
+        "0".to_owned()
+    };
+    let sql = format!(
+        "SELECT m.id, {fp}, {wk}, {pid}
+         FROM main.messages m
+         {join}
+         WHERE {where_sql}
+         ORDER BY
+           CASE
+             WHEN {open_match} THEN 0
+             WHEN {inbox_match} THEN 1
+             ELSE 2
+           END ASC,
+           {sort_cols}
+         LIMIT ?{limit_param_idx} OFFSET ?{offset_param_idx}",
+        fp = parts.folder_path_expr,
+        wk = parts.well_known_expr,
+        pid = parts.provider_id_expr,
+        join = parts.join_sql,
+        where_sql = parts.where_sql,
+        inbox_match = parts.order_inbox_expr,
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return empty;
+    };
+
+    const PAGE_SIZE: usize = 200;
+    const MAX_PAGES: usize = 2;
+    let mut candidates = Vec::with_capacity(max_batch);
+    let mut has_more_eligible = false;
+    let mut earliest_cooldown_until_ms: Option<u64> = None;
+
+    for page in 0..MAX_PAGES {
+        let offset = (page * PAGE_SIZE) as i64;
+        let mut vals: Vec<rusqlite::types::Value> = vec![account_id.to_owned().into()];
+        if let Some(cutoff) = cutoff_ms {
+            vals.push(cutoff.into());
+        }
+        vals.push(open_folder_norm.to_owned().into());
+        vals.push((PAGE_SIZE as i64).into());
+        vals.push(offset.into());
+
+        let Ok(mapped) = stmt.query_map(params_from_iter(vals), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        }) else {
+            break;
+        };
+        let rows: Vec<(String, String, Option<String>, Option<String>)> =
+            mapped.filter_map(Result::ok).collect();
+        if rows.is_empty() {
+            break;
+        }
+        let page_full = rows.len() == PAGE_SIZE;
+        let mut saw_extra = false;
+        for (id, folder_path, well_known, provider_id) in rows {
+            if is_excluded_body_fill_folder(
+                &folder_path,
+                well_known.as_deref(),
+                provider_id.as_deref(),
+            ) {
+                continue;
+            }
+            if let Some(&until) = cooldown_map.get(&id) {
+                if until > cooldown_now_ms {
+                    earliest_cooldown_until_ms =
+                        Some(earliest_cooldown_until_ms.map_or(until, |cur| cur.min(until)));
+                    continue;
+                }
+            }
+            if candidates.len() < max_batch {
+                candidates.push(id);
+            } else {
+                has_more_eligible = true;
+                saw_extra = true;
+                break;
+            }
+        }
+        if saw_extra || !page_full {
+            if page == MAX_PAGES - 1 && page_full && candidates.len() == max_batch {
+                has_more_eligible = true;
+            }
+            break;
+        }
+        if page == MAX_PAGES - 1 && candidates.len() == max_batch {
+            has_more_eligible = true;
+        }
+    }
+
+    BackgroundBodyCandidateSelection {
+        candidates,
+        has_more_eligible,
+        earliest_cooldown_until_ms,
+    }
+}
+
+pub(crate) fn validate_incomplete_body_identity(
+    conn: &Connection,
+    account_id: &str,
+    identity: &BodyIdentity,
+) -> bool {
+    if account_id.is_empty()
+        || identity.id.is_empty()
+        || !has_table(conn, "messages")
+        || !has_column(conn, "messages", "body_complete")
+    {
+        return false;
+    }
+    let has_folder_path = has_column(conn, "messages", "folder_path");
+    let has_is_draft = has_column(conn, "messages", "is_draft");
+    let has_draft_pending = has_column(conn, "messages", "draft_pending");
+    let has_uid = has_column(conn, "messages", "uid");
+    let has_uid_validity = has_column(conn, "messages", "uid_validity");
+    let has_gmail_id = has_column(conn, "messages", "gmail_id");
+    let has_folders = has_folder_path && has_table(conn, "folders");
+    let has_wk = has_folders && has_column(conn, "folders", "well_known");
+    let has_pid = has_folders && has_column(conn, "folders", "provider_id");
+
+    let join_sql = if has_folders {
+        "LEFT JOIN main.folders f ON f.account_id COLLATE BINARY = m.account_id AND f.path COLLATE BINARY = m.folder_path"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT COALESCE(m.body_complete, 0), {draft_expr}, {pending_expr}, {fp_expr}, {uid_expr}, {uv_expr}, {gid_expr}, {wk_expr}, {pid_expr}
+         FROM main.messages m
+         {join_sql}
+         WHERE m.id COLLATE BINARY = ?1 AND m.account_id COLLATE BINARY = ?2
+         LIMIT 1",
+        draft_expr = if has_is_draft { "COALESCE(m.is_draft, 0)" } else { "0" },
+        pending_expr = if has_draft_pending { "COALESCE(m.draft_pending, 0)" } else { "0" },
+        fp_expr = if has_folder_path { "COALESCE(m.folder_path, '')" } else { "''" },
+        uid_expr = if has_uid { "COALESCE(m.uid, 0)" } else { "0" },
+        uv_expr = if has_uid_validity { "COALESCE(m.uid_validity, 0)" } else { "0" },
+        gid_expr = if has_gmail_id { "m.gmail_id" } else { "NULL" },
+        wk_expr = if has_wk { "f.well_known" } else { "NULL" },
+        pid_expr = if has_pid { "f.provider_id" } else { "NULL" },
+    );
+    let Ok(Some(row)) = conn
+        .query_row(&sql, params![&identity.id, account_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })
+        .optional()
+    else {
+        return false;
+    };
+    let (body_complete, is_draft, draft_pending, folder_path, uid, uid_validity, gmail_id, wk, pid) =
+        row;
+    if body_complete != 0 || is_draft != 0 || draft_pending != 0 {
+        return false;
+    }
+    if has_folder_path
+        && (folder_path != identity.folder_path
+            || is_excluded_body_fill_folder(&folder_path, wk.as_deref(), pid.as_deref()))
+    {
+        return false;
+    }
+    if identity.gmail_id.is_some() && has_gmail_id {
+        return gmail_id.as_deref() == identity.gmail_id.as_deref();
+    }
+    if has_uid && has_uid_validity {
+        return uid == identity.uid && uid_validity == identity.uid_validity;
+    }
+    true
+}
+
+pub(crate) fn newest_incomplete_body_target(
+    conn: &Connection,
+    account_id: &str,
+    horizon_days: u64,
+    horizon_now_ms: i64,
+) -> Option<String> {
+    if account_id.is_empty() || !has_table(conn, "accounts") {
+        return None;
+    }
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM main.accounts WHERE id COLLATE BINARY = ?1 LIMIT 1",
+            [account_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    exists?;
+
+    let use_horizon = horizon_days > 0;
+    let parts = BodyFillSqlParts::build(conn, use_horizon)?;
+    let cutoff_ms = if use_horizon && parts.has_list_sort_ts {
+        Some(
+            horizon_now_ms.saturating_sub(
+                i64::try_from(horizon_days)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(86_400_000),
+            ),
+        )
+    } else {
+        None
+    };
+    let sort_cols = if parts.has_list_sort_ts {
+        "m.list_sort_ts DESC, m.id DESC"
+    } else {
+        "m.id DESC"
+    };
+    let sql = format!(
+        "SELECT m.id, {fp}, {wk}, {pid}
+         FROM main.messages m
+         {join}
+         WHERE {where_sql}
+         ORDER BY {sort_cols}
+         LIMIT 50",
+        fp = parts.folder_path_expr,
+        wk = parts.well_known_expr,
+        pid = parts.provider_id_expr,
+        join = parts.join_sql,
+        where_sql = parts.where_sql,
+    );
+    let mut vals: Vec<rusqlite::types::Value> = vec![account_id.to_owned().into()];
+    if let Some(cutoff) = cutoff_ms {
+        vals.push(cutoff.into());
+    }
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let mapped = stmt
+        .query_map(params_from_iter(vals), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .ok()?;
+    for row in mapped.flatten() {
+        let (id, folder_path, well_known, provider_id) = row;
+        if !parts.has_folders && is_excluded_body_fill_folder(&folder_path, None, None) {
+            continue;
+        }
+        if is_excluded_body_fill_folder(&folder_path, well_known.as_deref(), provider_id.as_deref())
+        {
+            continue;
+        }
+        return Some(id);
+    }
+    None
 }
 
 pub fn handle_list_from_cache(

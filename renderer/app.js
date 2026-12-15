@@ -9447,7 +9447,7 @@ function rememberBodySync(snapshot) {
 }
 
 function bodySyncCopy(row) {
-  const sources = { open: "Message request", visible: "Message list", overnight: "Overnight fill" };
+  const sources = { open: "Message request", visible: "Message list", overnight: "Background fill" };
   const reasons = {
     "mail-work": "Waiting for other mail work", turn: "Waiting for its turn",
     "rate-limit": "Paused for mailbox rate limit", connection: "Check the mailbox connection",
@@ -9474,8 +9474,8 @@ function bodySyncView(snapshot, accounts, unavailable = false) {
   const active = priority.find(kind => rows.some(row => row.state === kind)) || "unknown";
   const label = unavailable ? "Status unavailable" : bodySyncCopy({ state: active }).label;
   const horizon = snapshot?.horizonDays === 0 ? "All history" : [180,365].includes(snapshot?.horizonDays) ? snapshot.horizonDays + " days" : "Mail & Sync history";
-  const help = (snapshot?.night ? "Overnight window active. " : "Overnight: 00:00–07:00 local while the app is awake and open. ")
-    + horizon + ". One indexed body per background pass; attachments on demand. Activity only, with no whole-mailbox completion estimate.";
+  const help = "Automatic background fill while the app is awake and open. "
+    + horizon + ". Newest first, prioritizing Inbox; attachments stay on demand. Activity only, with no whole-mailbox completion estimate.";
   return { rows, state: active, label: "Bodies · " + label, help };
 }
 
