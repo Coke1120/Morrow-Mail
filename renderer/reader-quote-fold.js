@@ -2,6 +2,7 @@
   "use strict";
 
   const PALETTE_SIZE = 5;
+  const MAX_PLAIN_QUOTE_DEPTH = 16;
 
   function applyQuoteStyle(quote, rawDepth) {
     const colorDepth = ((rawDepth - 1) % PALETTE_SIZE) + 1;
@@ -47,7 +48,7 @@
     let i = 0;
     while (i < 3 && clean[i] === " ") i++;
     let depth = 0;
-    while (clean[i] === ">" && (i + 1 >= clean.length || /[> \t]/.test(clean[i + 1]))) {
+    while (depth < MAX_PLAIN_QUOTE_DEPTH && clean[i] === ">" && (i + 1 >= clean.length || /[> \t]/.test(clean[i + 1]))) {
       depth++;
       i++;
       if (clean[i] === " " && clean[i + 1] === ">"

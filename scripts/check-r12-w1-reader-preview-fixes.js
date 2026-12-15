@@ -441,6 +441,64 @@ async function testBug4ReaderQuoteFoldJsdom() {
     assert.equal(sixQuotes.length, 6);
     assert.deepEqual(sixQuotes.map((q) => q.dataset.quoteDepth), ["1", "2", "3", "4", "5", "1"]);
     assert.deepEqual(sixQuotes.map((q) => q.classList.contains("reader-quote-deep")), [false, false, false, false, false, true]);
+
+    // 4c. Deep plain-text '>' prefix (> 16) is capped at MAX_PLAIN_QUOTE_DEPTH=16 and searchable by reader-find
+    const deepDom = new JSDOM(
+      '<!doctype html><html><body><div id="pane"><div id="controls"></div><div id="reader"><div id="deep-plain" class="body is-plain"></div></div></div></body></html>',
+      { url: "https://fixture.invalid/", runScripts: "outside-only", pretendToBeVisual: true },
+    );
+    try {
+      const { window: dWin } = deepDom;
+      const { document: dDoc } = dWin;
+      class Highlight extends Set {
+        constructor(...ranges) {
+          super(ranges);
+        }
+      }
+      const highlightMap = new Map();
+      dWin.Highlight = Highlight;
+      dWin.CSS = {
+        highlights: {
+          set: (k, v) => highlightMap.set(k, v),
+          get: (k) => highlightMap.get(k),
+          delete: (k) => highlightMap.delete(k),
+        },
+      };
+      dWin.HTMLElement.prototype.scrollIntoView = () => {};
+      dWin.HTMLElement.prototype.getClientRects = () => [{ top: 0, bottom: 20, height: 20 }];
+      dWin.Range.prototype.getClientRects = () => [{ top: 0, bottom: 20, height: 20 }];
+      dWin.Range.prototype.getBoundingClientRect = () => ({ top: 0, bottom: 20, height: 20 });
+
+      const deepCtx = deepDom.getInternalVMContext();
+      vm.runInContext(fs.readFileSync(path.join(root, "renderer", "reader-quote-fold.js"), "utf8"), deepCtx);
+      vm.runInContext(fs.readFileSync(path.join(root, "renderer", "reader-find.js"), "utf8"), deepCtx);
+
+      const deepBody = dDoc.getElementById("deep-plain");
+      const deepText = `${">".repeat(4000)} needle`;
+      const deepP = dDoc.createElement("p");
+      deepP.textContent = deepText;
+      deepBody.appendChild(deepP);
+      dWin.morrowReaderQuoteFold.mount(deepBody, deepText);
+
+      const nestedQuotes = deepBody.querySelectorAll("blockquote");
+      assert.ok(nestedQuotes.length > 0 && nestedQuotes.length <= 16, `expected <= 16 nested blockquotes, got ${nestedQuotes.length}`);
+      assert.equal(nestedQuotes.length, 16);
+      assert.equal(nestedQuotes[15].classList.contains("reader-quote-deep"), true);
+      assert.equal(nestedQuotes[15].querySelector("p")?.textContent, `${">".repeat(3984)} needle`);
+
+      dWin.morrowReaderFind.mount(dDoc.getElementById("pane"), dDoc.getElementById("controls"), deepBody, () => true);
+      dDoc.querySelector("#controls button").click();
+      const findForm = dDoc.querySelector("form.reader-find");
+      const findInput = findForm.querySelector("input");
+      findInput.value = "needle";
+      findInput.dispatchEvent(new dWin.Event("input", { bubbles: true }));
+      findForm.dispatchEvent(new dWin.Event("submit", { cancelable: true }));
+      assert.equal(findForm.querySelector('[role="status"]').textContent, "1 of 1");
+      assert.equal([...highlightMap.get("reader-find-current")][0].toString(), "needle");
+      dWin.morrowReaderFind.clear();
+    } finally {
+      deepDom.window.close();
+    }
   } finally {
     dom.window.close();
   }
