@@ -1,7 +1,17 @@
 (function (root) {
   function mount({ api, document = root.document,
-    openDialog = id => document.getElementById(id).showModal(),
-    closeDialog = id => document.getElementById(id).close() }) {
+    openDialog = id => {
+      const target = document.getElementById(id);
+      const motion = root.morrowMotion;
+      if (motion?.openModal) return motion.openModal(target);
+      if (target && !target.open) target.showModal();
+    },
+    closeDialog = id => {
+      const target = document.getElementById(id);
+      const motion = root.morrowMotion;
+      if (motion?.closeModal) return motion.closeModal(target);
+      if (target?.open) target.close();
+    } }) {
     const node = id => document.getElementById(id);
     const dialog = node("timeline-dialog");
     if (!dialog || !api) return null;
@@ -10,6 +20,35 @@
     let working = false, starting = false, earlyProgress = null, cancelRequested = false, cancelling = false, preparationFailed = false;
     let origin = null, selected = new Map(), candidates = [], searchSerial = 0, evidenceSerial = 0, sourceTrigger = null;
     const caseMode = () => node("timeline-mode").value === "case";
+    function createCenterLoader(labelText) {
+      const pending = document.createElement("div");
+      pending.className = "body-pending";
+      const spin = document.createElement("div");
+      spin.className = "page-busy-spin";
+      spin.setAttribute("aria-hidden", "true");
+      const label = document.createElement("p");
+      label.className = "body-pending-label";
+      label.textContent = labelText;
+      pending.append(spin, label);
+      return pending;
+    }
+    let busyNode = node("timeline-busy");
+    if (!busyNode) {
+      busyNode = createCenterLoader("");
+      busyNode.id = "timeline-busy";
+      busyNode.classList.add("timeline-busy");
+      busyNode.hidden = true;
+      const resultNode = node("timeline-result");
+      if (resultNode?.parentNode) resultNode.before(busyNode);
+      else dialog.querySelector(".dialog-body")?.append(busyNode);
+    }
+    function setBusyOverlay(labelText) {
+      if (!busyNode) return;
+      const text = String(labelText || "");
+      const label = busyNode.querySelector(".body-pending-label");
+      if (label) label.textContent = text;
+      busyNode.hidden = !text;
+    }
     const errorText = {
       "timeline-selection-limit": "This downloaded thread exceeds 1,000 messages or 200 threads. Nothing was silently truncated.",
       "timeline-budget": "Timeline reached a run limit. Shorten optional keywords and contacts, or open a smaller downloaded thread.",
@@ -187,7 +226,9 @@
         row.append(label, phaseLabel, sourceButton("Read cached source", { manifestToken: sourceToken, messageId: mail.messageId }));
         return row;
       }));
-      node("timeline-candidates").replaceChildren(...candidates.filter(mail => !selected.has(mail.messageId)).map(mail => {
+      const candidatesNode = node("timeline-candidates");
+      const hadPendingCandidates = !!candidatesNode?.querySelector?.(".body-pending");
+      const candidateItems = candidates.filter(mail => !selected.has(mail.messageId)).map(mail => {
         const row = element("div", "", "timeline-pick");
         const label = element("label", "", "timeline-choice");
         const check = element("input", ""); check.type = "checkbox"; check.disabled = selected.size >= 1000;
@@ -195,13 +236,24 @@
         check.addEventListener("change", () => { if (selected.size >= 1000) return; selected.set(mail.messageId, { ...mail, phase: "main" }); source = selectionSource(); invalidateCase(); paintSelection(); });
         row.append(label, sourceButton("Read cached source", { manifestToken: sourceToken, messageId: mail.messageId }));
         return row;
-      }));
+      });
+      candidatesNode.replaceChildren(...candidateItems);
+      if (hadPendingCandidates && candidateItems.length) root.morrowMotion?.swapContent?.(candidatesNode);
       buttons();
     }
     async function search() {
       if (!caseMode() || !sourceToken || working || starting || jobId) return;
       const current = ++searchSerial, session = serial;
       working = true; invalidateCase(); buttons();
+      const searchBtn = node("timeline-search-button");
+      const candidatesNode = node("timeline-candidates");
+      if (searchBtn) {
+        searchBtn.classList.add("is-loading");
+        searchBtn.setAttribute("aria-busy", "true");
+      }
+      if (candidatesNode && !candidatesNode.querySelector(".timeline-pick")) {
+        candidatesNode.replaceChildren(createCenterLoader("Searching downloaded mail in this account…"));
+      }
       node("timeline-search-status").textContent = "Searching downloaded mail in this account…";
       try {
         const value = await invoke("timeline:search", { manifestToken: sourceToken, query: node("timeline-search").value.trim() });
@@ -210,7 +262,16 @@
         node("timeline-search-status").textContent = `${value.queryCapped ? "At least " : ""}${value.matched} cached matches (label copies may repeat); showing ${candidates.length}. ${value.limited ? "Query limited; refine or search variants. " : ""}Only selected messages are used. Older, undownloaded or differently worded mail may be missing.`;
         paintSelection();
       } catch (error) { if (current === searchSerial && session === serial) { candidates = []; paintSelection(); report(error); node("timeline-search-status").textContent = "Search failed. Previous selected messages remain; no AI request was made."; } }
-      finally { if (current === searchSerial && session === serial) { working = false; buttons(); } }
+      finally {
+        if (current === searchSerial && session === serial) {
+          working = false;
+          if (searchBtn) {
+            searchBtn.classList.remove("is-loading");
+            searchBtn.setAttribute("aria-busy", "false");
+          }
+          buttons();
+        }
+      }
     }
     async function savedList() {
       const current = ++listSerial;
@@ -347,29 +408,38 @@
         }
         output.insertBefore(filters, sequence);
       }
+      root.morrowMotion?.swapContent?.(output);
       buttons();
     }
     async function load(id) {
       if (!id || working || starting || jobId) return;
       const current = ++serial;
       working = true; buttons();
+      setBusyOverlay("Loading saved timeline…");
       try {
         const value = await invoke("timeline:get", { id });
         if (serial !== current) return;
+        setBusyOverlay("");
         renderResult(value);
         status("Saved local timeline. Opening it makes no AI request.");
-      } finally { if (serial === current) { working = false; buttons(); } }
+      } finally { if (serial === current) { working = false; setBusyOverlay(""); buttons(); } }
     }
     async function cancel() {
       cancelRequested = true;
       if (!jobId || cancelling) return;
-      cancelling = true; buttons();
+      cancelling = true; setBusyOverlay(""); buttons();
       try { await invoke("timeline:cancel", { jobId }); status("Cancellation requested. Data already delivered cannot be recalled."); }
       catch (error) { cancelling = false; buttons(); throw error; }
     }
     function dismissed() {
       serial++; prepared = null; source = null; sourceToken = null; listSerial++;
       searchSerial++; evidenceSerial++; node("timeline-source").hidden = true;
+      setBusyOverlay("");
+      const searchBtn = node("timeline-search-button");
+      if (searchBtn) {
+        searchBtn.classList.remove("is-loading");
+        searchBtn.setAttribute("aria-busy", "false");
+      }
       if (!starting && !jobId) working = false;
       if (starting || jobId) cancel().catch(report);
       buttons();
@@ -379,7 +449,7 @@
       if (starting && !jobId) { earlyProgress = value; return; }
       if (!jobId || value.jobId !== jobId) return;
       if (["completed", "failed", "cancelled"].includes(value.phase)) {
-        jobId = null; prepared = null; cancelRequested = false; cancelling = false; buttons();
+        jobId = null; prepared = null; cancelRequested = false; cancelling = false; setBusyOverlay(""); buttons();
         if (value.phase === "completed") {
           if (dialog.open) { await load(value.timelineId); await savedList(); }
         } else {
@@ -387,7 +457,9 @@
           report({ code: value.code || "timeline-cancelled", budget: value.budget, calls: value.calls, validation: value.validation });
         }
       } else if (!cancelling && !cancelRequested) {
-        status(`${value.phase === "merging" ? "Consolidating validated summaries" : "Extracting downloaded messages"}: ${value.completed} / ${value.total} · ${value.calls} calls. Cancel stops later calls, not data already delivered.`);
+        const phaseLabel = value.phase === "merging" ? "Consolidating validated summaries" : "Extracting downloaded messages";
+        setBusyOverlay(`${phaseLabel}: ${value.completed} / ${value.total}`);
+        status(`${phaseLabel}: ${value.completed} / ${value.total} · ${value.calls} calls. Cancel stops later calls, not data already delivered.`);
       }
     }
     dialog.addEventListener("keydown", event => event.stopPropagation());
@@ -445,26 +517,26 @@
       if (node("timeline-generate").disabled) return;
       const current = ++serial;
       let submitted = false;
-      working = true; buttons(); status("Preparing downloaded messages…");
+      working = true; buttons(); status("Preparing downloaded messages…"); setBusyOverlay("Preparing downloaded messages…");
       try {
         const value = caseMode() ? prepared : await prepare(current);
         if (serial !== current) return;
-        if (!value || value.budget || !value.allowed || !value.coverage.included_message_count) return;
-        if (caseMode() && !node("timeline-case-confirm").checked) return;
-        if (value.coverage.omitted_message_count && !node("timeline-partial").checked) { status("Some messages cannot be included. Accept the shown omissions before generating."); return; }
+        if (!value || value.budget || !value.allowed || !value.coverage.included_message_count) { setBusyOverlay(""); return; }
+        if (caseMode() && !node("timeline-case-confirm").checked) { setBusyOverlay(""); return; }
+        if (value.coverage.omitted_message_count && !node("timeline-partial").checked) { setBusyOverlay(""); status("Some messages cannot be included. Accept the shown omissions before generating."); return; }
         submitted = true; starting = true; earlyProgress = null; cancelRequested = false; buttons();
         const result = await invoke("timeline:generate", { manifestToken: value.manifestToken, optionsDigest: value.optionsDigest, acceptPartial: node("timeline-partial").checked, ...(caseMode() ? { reviewed: true } : {}) });
         jobId = result.jobId;
-        if (serial === current) status("Starting timeline extraction…");
+        if (serial === current) { status("Starting timeline extraction…"); setBusyOverlay("Starting timeline extraction…"); }
       } catch (error) {
-        if (serial === current) report({ ...error, calls: 0 });
-        else if (submitted && dialog.open && !jobId) report(cancelRequested ? { code: "timeline-cancelled", calls: 0 } : { ...error, calls: 0 });
+        if (serial === current) { setBusyOverlay(""); report({ ...error, calls: 0 }); }
+        else if (submitted && dialog.open && !jobId) { setBusyOverlay(""); report(cancelRequested ? { code: "timeline-cancelled", calls: 0 } : { ...error, calls: 0 }); }
       }
       finally {
         if (serial === current || submitted) {
           working = false;
           starting = false;
-          if (!jobId) { cancelRequested = false; cancelling = false; earlyProgress = null; }
+          if (!jobId) { cancelRequested = false; cancelling = false; earlyProgress = null; setBusyOverlay(""); }
           buttons();
         }
       }

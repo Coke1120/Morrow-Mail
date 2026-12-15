@@ -18,3 +18,30 @@
 #compose-recipient-paste-preview h3 { margin: 0 0 4px; font-size: inherit; }
 #compose-recipient-paste-preview ul { margin: 0; padding-inline-start: 20px; }
 #compose-recipient-paste-preview ul + h3 { margin-top: 8px; }
+
+@keyframes recipient-paste-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes recipient-paste-preview-in {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+#compose-recipient-paste[open]::backdrop {
+  animation: recipient-paste-backdrop-in 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+#compose-recipient-paste-preview:not([hidden]) {
+  animation: recipient-paste-preview-in 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #compose-recipient-paste,
+  #compose-recipient-paste::backdrop,
+  #compose-recipient-paste-preview {
+    animation: none !important;
+    transition: none !important;
+  }
+}

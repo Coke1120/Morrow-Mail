@@ -19,6 +19,10 @@
     <p id="status" role="status">Preparing preview…</p>
   </header>
   <main id="stage" aria-label="PDF pages" tabindex="0">
+    <div id="stage-busy" class="stage-busy">
+      <div class="stage-busy-spin" aria-hidden="true"></div>
+      <p class="stage-busy-label">Preparing preview…</p>
+    </div>
     <div id="pages"></div>
   </main>
 </body>

@@ -213,15 +213,34 @@
         : remembered?.session === session() ? remembered.range : selection();
     }
 
-    function close() {
-      dialog.close();
-      if (editing?.session === session() && compose.open && editor.isContentEditable && editor.innerHTML === editing.html) {
-        editor.focus();
-        const current = document.getSelection();
-        current.removeAllRanges();
-        current.addRange(editing.range);
+    function close(options = {}) {
+      const currentEditing = editing;
+      const restore = options.restoreFocus !== false;
+      const finalize = () => {
+        if (editing !== currentEditing) return;
+        if (restore && currentEditing?.session === session() && compose.open && editor.isContentEditable && editor.innerHTML === currentEditing.html) {
+          editor.focus();
+          const current = document.getSelection();
+          current.removeAllRanges();
+          current.addRange(currentEditing.range);
+        }
+        editing = null;
+      };
+      if (!dialog.open) {
+        finalize();
+        return Promise.resolve();
       }
-      editing = null;
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      const closing = motion?.closeModal
+        ? motion.closeModal(dialog, options.immediate ? { immediate: true } : undefined)
+        : (dialog.close(), Promise.resolve());
+      if (!dialog.open) {
+        finalize();
+        return closing;
+      }
+      return closing.then(() => {
+        if (!dialog.open) finalize();
+      });
     }
 
     function report(message, invalid) {
@@ -235,6 +254,7 @@
 
     $("compose-link-open").addEventListener("click", () => {
       if (!available()) return;
+      if (dialog.open && dialog.dataset.closing !== "1") return;
       const range = currentRange();
       const target = authored(editor, range) && linkTarget(editor, range);
       if (!target) {
@@ -247,11 +267,14 @@
       remove.hidden = !target.anchor;
       address.removeAttribute("aria-invalid");
       report("");
-      dialog.showModal();
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      if (motion?.openModal) motion.openModal(dialog);
+      else if (!dialog.open) dialog.showModal();
       (label.value ? address : label).focus();
     });
 
     function commitLink(unlink) {
+      if (dialog.dataset.closing === "1") return;
       if (!editing || !available() || editing.session !== session() || editing.html !== editor.innerHTML
           || !authored(editor, editing.range)) {
         report("The draft changed. Cancel and choose the link again.");
@@ -261,8 +284,20 @@
       if (!unlink && !label.value.trim()) return report("Enter the text to display.", label);
       if (!unlink && !href) return report("Enter a valid https://, http://, or mailto: address.", address);
       const { range, target } = editing;
-      close();
-      if (!applyLink(editor, range, target, label.value, href)) notify("Could not change the link.");
+      const expectedSession = editing.session;
+      const expectedHtml = editing.html;
+      const labelText = label.value;
+      const afterClose = close({ restoreFocus: false });
+      const finishApply = () => {
+        if (dialog.open || !available() || session() !== expectedSession || editor.innerHTML !== expectedHtml
+            || !authored(editor, range)) {
+          notify("The draft changed. Choose the link again.");
+          return;
+        }
+        if (!applyLink(editor, range, target, labelText, href)) notify("Could not change the link.");
+      };
+      if (!dialog.open) finishApply();
+      else void afterClose.then(finishApply);
     }
 
     form.addEventListener("submit", event => {
@@ -276,15 +311,18 @@
       form.requestSubmit();
     });
     remove.addEventListener("click", () => commitLink(true));
-    $("compose-link-cancel").addEventListener("click", close);
+    $("compose-link-cancel").addEventListener("click", () => { void close(); });
     dialog.addEventListener("cancel", event => {
       event.preventDefault();
-      close();
+      void close();
+    });
+    dialog.addEventListener("close", () => {
+      if (!dialog.open && editing) editing = null;
     });
     compose.addEventListener("close", () => {
       if (compose.open) return;
       remembered = null;
-      if (dialog.open) close();
+      if (dialog.open) void close({ immediate: true, restoreFocus: false });
     });
 
     $("compose-clear-format").addEventListener("click", () => {
