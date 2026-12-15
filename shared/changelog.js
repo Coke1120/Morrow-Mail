@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.8": [
+      "Harden security and reliability across mail, calendar, attachments, updater, secrets, search, and AI: block legacy DPAPI credential resurrection with tombstones, fail closed on updater pre-swap cleanup and Google OAuth loading, enforce loopback TLS, Graph UTC all-day dates, O365 scope guards, strict IMAP FETCH/Sieve/MIME/RFC 2231/RFC 6532 parsing, UTF-16-safe search prefixes and ZIP names, recipient header-injection guards, and quoted-@ spam-block rules.",
+      "Replace quote fold accordions with always-expanded Thunderbird-style colored quote bars across HTML and plain-text messages, and speed up Reader translation and Timeline AI analysis with bounded parallel translation, an in-memory translation cache, incremental delta updates, and parallelized extraction and map-reduce.",
+      "Fill recent message bodies continuously in the background when idle while yielding immediately to foreground reading, sending, and search, upgrade Automatic processing in Settings to a grouped card with a segmented toggle, and add a direct Open AI Settings jump from Agent that refreshes automatically when Settings closes.",
+      "Deliver smoother micro-motion across dialogs, menus, lists, and shell transitions with reduced-motion support, and center loading spinners consistently inside empty panels, folds, previews, and scroll views.",
+    ],
     "2.3.7": [
       "Clean up sent Gmail and IMAP remote drafts, filter inline cid: images from attachment lists while preserving complete attachment metadata on resync, guard OAuth2/Gmail/Graph accounts against password-setup overwrites and invalid folder moves, enforce checked date math and warm-sync checks, clean up attachment, ZIP, and blocked-sender rows on account removal, and verify destination membership with preserved transfer receipts before remote deletion.",
       "Prefetch remote attachments for forwards and reopened drafts with attachment_bytes hydration, improve Outbox failure recovery and scheduled-draft reuse without duplicates, harden attachment save-retry flows, EML multipart/RFC 2047/256-attachment parsing, and Unicode-safe ZIP entry names, isolate Reader translation sessions with clean cancelled states, and sanitize saved archive/ZIP filenames.",
