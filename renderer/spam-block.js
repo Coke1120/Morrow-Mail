@@ -39,18 +39,7 @@
     return /^[\x00-\x7f]*$/.test(text);
   }
 
-  function normalizeBareEmail(raw) {
-    const trimmed = String(raw || "").trim();
-    if (!trimmed || trimmed.length > 512 || /[\x00-\x1f\x7f]/.test(trimmed)) return "";
-    let candidate = trimmed;
-    if (trimmed.includes("<") || trimmed.includes(">")) {
-      if (!trimmed.endsWith(">")) return "";
-      const idx = trimmed.lastIndexOf("<");
-      if (idx < 0) return "";
-      const prefix = trimmed.slice(0, idx);
-      if (/[<>@;\r\n]/.test(prefix)) return "";
-      candidate = trimmed.slice(idx + 1, -1).trim();
-    }
+  function normalizeSingleAddress(candidate) {
     if (!candidate || candidate.length > 200) return "";
     if (/[\s\x00-\x1f\x7f"'()[\]<>,;:\\/]/.test(candidate)) return "";
     const at = candidate.indexOf("@");
@@ -67,6 +56,24 @@
     const tld = labels[labels.length - 1];
     if (tld.length < 2 || /^[0-9]+$/.test(tld)) return "";
     return candidate.toLowerCase();
+  }
+
+  function normalizeBareEmail(raw) {
+    const text = String(raw || "");
+    if (/[\r\n]/.test(text)) return "";
+    const trimmed = text.trim();
+    if (!trimmed || trimmed.length > 512 || /[\x00-\x1f\x7f]/.test(trimmed)) return "";
+    if (trimmed.includes("<") || trimmed.includes(">")) {
+      if (!trimmed.endsWith(">")) return "";
+      const idx = trimmed.lastIndexOf("<");
+      if (idx < 0) return "";
+      const prefix = trimmed.slice(0, idx);
+      // Allow "@" inside complete double-quoted display names (including escaped quotes) while still rejecting unquoted spoofing/delimiters.
+      const unquotedPrefix = prefix.replace(/"(?:[^"\\]|\\.)*"/g, "");
+      if (/[<>@,;\\"\r\n]/.test(unquotedPrefix)) return "";
+      return normalizeSingleAddress(trimmed.slice(idx + 1, -1).trim());
+    }
+    return normalizeSingleAddress(trimmed);
   }
 
   function extractSenderAddress(email) {
@@ -667,8 +674,11 @@
           ? `${res.addr} is already blocked for ${accountDisplayLabel(account)}.`
           : `Blocked ${res.addr} for ${accountDisplayLabel(account)}.`;
         host?.showStatus?.(msg, false);
-        if (typeof onSuccess === "function") await onSuccess(msg);
-        if (isBlockedPaneActive()) await loadBlockedSenders();
+        let reloaded = false;
+        if (typeof onSuccess === "function") {
+          reloaded = (await onSuccess(msg)) === true;
+        }
+        if (!reloaded && isBlockedPaneActive()) await loadBlockedSenders();
         return;
       }
 
@@ -1127,6 +1137,7 @@
         if (emailInput) emailInput.value = "";
         setBlockedStatus(msg, false);
         await loadBlockedSenders();
+        return true;
       },
     });
   }
@@ -1254,6 +1265,7 @@
 
     el("blocked-senders-open")?.addEventListener("click", openBlockedSendersFromSettings);
     el("blocked-senders-refresh")?.addEventListener("click", () => {
+      setBlockedStatus("", false);
       loadBlockedSenders().catch(err => setBlockedStatus(err.message || String(err), true));
     });
     el("blocked-senders-account-filter")?.addEventListener("change", (e) => {
