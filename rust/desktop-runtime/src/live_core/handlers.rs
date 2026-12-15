@@ -5883,6 +5883,7 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
         Ok(outcomes) => {
             let mut completed_ids = Vec::new();
             let mut transient_ids = Vec::new();
+            let mut gone_or_changed_ids = Vec::new();
             let mut hit_rate_limit = false;
             let mut hit_needs_auth = false;
             let mut had_source_limit = false;
@@ -5904,7 +5905,7 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
                     }
                     BodyBatchStatus::RateLimited => hit_rate_limit = true,
                     BodyBatchStatus::NeedsAuth => hit_needs_auth = true,
-                    BodyBatchStatus::GoneOrChanged => {}
+                    BodyBatchStatus::GoneOrChanged => gone_or_changed_ids.push(item.email_id),
                     BodyBatchStatus::TransientError(_) => transient_ids.push(item.email_id),
                 }
             }
@@ -5959,7 +5960,7 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
             let yielded_after = should_yield();
             core.with_state(|state| {
                 let entry = state.bg_accounts.entry(account_id.to_owned()).or_default();
-                for id in transient_ids {
+                for id in transient_ids.into_iter().chain(gone_or_changed_ids) {
                     prune_and_insert_transient_body_failure(
                         &mut entry.transient_body_failures,
                         id,
@@ -12738,6 +12739,9 @@ mod bg_body_2_tests {
                                 let raw = b"From: a@ex.test\r\nSubject: Needle Subject\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello ZebraQuantumBackgroundNeedle world";
                                 send_imap_fetch_response(&mut s, tag, 13, raw);
                             }
+                            19 => {
+                                let _ = s.write_all(format!("{tag} OK FETCH\r\n").as_bytes());
+                            }
                             _ => {
                                 let raw = format!(
                                     "From: a@ex.test\r\nSubject: Msg {uid}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nNormal body {uid}"
@@ -12991,6 +12995,111 @@ mod bg_body_2_tests {
             fallback_target["value"]["data"],
             json!({ "accountId": "acct-im", "messageId": "m-eligible-inc" })
         );
+
+        // Stage D: Expunged/gone UID (GoneOrChanged) cools down for 60s without download-failed UI error and skips head-of-line starvation.
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute(
+                "UPDATE messages SET body_complete = 1, html_body = '<p>ok</p>' WHERE id = 'm-eligible-inc'",
+                [],
+            )
+            .unwrap();
+            insert_msg(
+                &db,
+                "m-gone",
+                "acct-im",
+                "INBOX",
+                19,
+                now_ms + 950,
+                (0, 0, 0),
+            );
+        }
+        core.with_state(|s| {
+            s.bg_accounts
+                .entry("acct-im".to_owned())
+                .or_default()
+                .transient_body_failures
+                .remove("m-transient");
+        });
+        fetched_uids.lock().unwrap().clear();
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+        );
+        let _ = run_background_sync_tick(&core);
+        assert_eq!(*fetched_uids.lock().unwrap(), vec![19]);
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            let (bc, brb): (i64, i64) = db
+                .query_row(
+                    "SELECT body_complete, body_retry_blocked FROM messages WHERE id = 'm-gone'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((bc, brb), (0, 0));
+        }
+        let (gone_until, gone_caught_up, gone_next_at) = core.with_state(|s| {
+            let bg = &s.bg_accounts["acct-im"];
+            (
+                bg.transient_body_failures.get("m-gone").copied(),
+                bg.body_caught_up,
+                bg.next_body_fill_at_ms,
+            )
+        });
+        let gone_until = gone_until.expect("GoneOrChanged must populate transient_body_failures");
+        assert!(gone_until > now_epoch_ms());
+        assert!(!gone_caught_up);
+        assert_eq!(gone_next_at, gone_until);
+        let st_d = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:getBodySyncStatus", "payload": {} }),
+        );
+        let row_d = &st_d["value"]["data"]["accounts"][0];
+        assert_ne!(row_d["state"], "error", "{row_d}");
+        assert_ne!(row_d["reason"], "download-failed", "{row_d}");
+
+        // Re-triggering within cooldown skips m-gone and fetches older m-after-gone without starvation.
+        fetched_uids.lock().unwrap().clear();
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+        );
+        let _ = run_background_sync_tick(&core);
+        let second_tick_uids = fetched_uids.lock().unwrap().clone();
+        assert!(
+            second_tick_uids.is_empty(),
+            "m-gone must stay cooled down without server retries, got {second_tick_uids:?}"
+        );
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            insert_msg(
+                &db,
+                "m-after-gone",
+                "acct-im",
+                "INBOX",
+                20,
+                now_ms + 900,
+                (0, 0, 0),
+            );
+        }
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+        );
+        let _ = run_background_sync_tick(&core);
+        assert_eq!(*fetched_uids.lock().unwrap(), vec![20]);
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            let after_gone_complete: i64 = db
+                .query_row(
+                    "SELECT body_complete FROM messages WHERE id = 'm-after-gone'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(after_gone_complete, 1);
+        }
 
         drop(_guard);
         stop.store(true, Ordering::SeqCst);
