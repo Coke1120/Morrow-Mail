@@ -494,8 +494,8 @@ test('rendered Features describe preserved late Details updates and accepted sch
   assert.match(undo.textContent, /checkbox.*description.*sender.*action.*destination.*mailbox/i);
   assert.match(undo.textContent, /late completions.*selection.*scroll.*focus/i);
   assert.match(undo.textContent, /reopened message or selection, even after all changes have been restored/);
-  assert.match(bodies.textContent, /at most two 200-header pages.*across nightly windows while the app stays open/);
-  assert.match(bodies.textContent, /exhausted scan restarts from newest only on a later pass/);
+  assert.match(bodies.textContent, /While the app is awake and open, background fill continuously downloads missing bodies in micro-batches of up to 8 messages/);
+  assert.match(bodies.textContent, /scans up to two 200-row pages for eligible candidates.*sleeps quietly once caught up until list sync or sync settings change/);
   assert.match(scheduled.textContent, /eight seconds/);
   assert.match(scheduled.textContent, /started.*feedback.*expires/);
   assert.match(scheduled.textContent, /older restore cannot consume it/);

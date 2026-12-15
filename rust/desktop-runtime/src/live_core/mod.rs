@@ -186,6 +186,21 @@ pub(crate) struct BgAccountSyncState {
     pub(crate) needs_auth: bool,
     pub(crate) folder_cursor: usize,
     pub(crate) idle_requested_inbox: bool,
+    pub(crate) body_caught_up: bool,
+    pub(crate) next_body_fill_at_ms: u64,
+    pub(crate) transient_body_failures: HashMap<String, u64>,
+}
+
+/// RAII guard tracking active foreground mail operations so background full-body
+/// micro-batches yield cleanly between single messages.
+pub(crate) struct ForegroundActivityGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ForegroundActivityGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub trait PlatformEffects: Send + 'static {
@@ -702,6 +717,7 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) recipient_index: Arc<Mutex<recipient_index::RecipientIndex>>,
     pub(crate) query_interrupts: Arc<QueryInterrupts>,
     pub(crate) active_spokes: Arc<AtomicUsize>,
+    pub(crate) foreground_mail_activity: Arc<AtomicUsize>,
     pub(crate) event_wake: Arc<Mutex<Option<EventWakeFn>>>,
     pub(crate) fts_sync_gate: Arc<Mutex<()>>,
     pub(crate) fts_catch_up_clean: Arc<AtomicBool>,
@@ -744,6 +760,7 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             recipient_index: Arc::clone(&self.recipient_index),
             query_interrupts: Arc::clone(&self.query_interrupts),
             active_spokes: Arc::clone(&self.active_spokes),
+            foreground_mail_activity: Arc::clone(&self.foreground_mail_activity),
             event_wake: Arc::clone(&self.event_wake),
             fts_sync_gate: Arc::clone(&self.fts_sync_gate),
             fts_catch_up_clean: Arc::clone(&self.fts_catch_up_clean),
@@ -887,6 +904,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             recipient_index: Arc::new(Mutex::new(recipient_index::RecipientIndex::default())),
             query_interrupts: Arc::new(QueryInterrupts::default()),
             active_spokes: Arc::new(AtomicUsize::new(0)),
+            foreground_mail_activity: Arc::new(AtomicUsize::new(0)),
             event_wake: Arc::new(Mutex::new(None)),
             fts_sync_gate: Arc::new(Mutex::new(())),
             fts_catch_up_clean: Arc::new(AtomicBool::new(false)),
@@ -1030,6 +1048,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             recipient_index: Arc::clone(&self.recipient_index),
             query_interrupts: Arc::clone(&self.query_interrupts),
             active_spokes: Arc::clone(&self.active_spokes),
+            foreground_mail_activity: Arc::clone(&self.foreground_mail_activity),
             event_wake: Arc::clone(&self.event_wake),
             fts_sync_gate: Arc::clone(&self.fts_sync_gate),
             fts_catch_up_clean: Arc::clone(&self.fts_catch_up_clean),
@@ -1108,6 +1127,13 @@ impl<E: PlatformEffects> LiveCore<E> {
 
     pub(crate) fn active_spokes_count(&self) -> usize {
         self.active_spokes.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn enter_foreground_mail_activity(&self) -> ForegroundActivityGuard {
+        self.foreground_mail_activity.fetch_add(1, Ordering::SeqCst);
+        ForegroundActivityGuard {
+            counter: Arc::clone(&self.foreground_mail_activity),
+        }
     }
 
     pub(crate) fn reconcile_update_gate(&self) -> bool {
