@@ -36,7 +36,7 @@
 html[data-window="reader"] #reader-area { flex: 1 1 auto; width: 100%; }
 html[data-window="compose"] #reader-area { display: none !important; }
 html[data-window="translate"] #reader-area { flex: 1 1 auto; }
-@media (prefers-reduced-motion: reduce) { #reader-area *, #timeline-dialog * { animation: none !important; transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { #reader-area *, #timeline-dialog *, #timeline-dialog::backdrop { animation: none !important; transition: none !important; } }
 
 .timeline-sequence { list-style: none; padding: 0 0 0 10px; }
 .timeline-event { position: relative; }
@@ -46,3 +46,66 @@ html[data-window="translate"] #reader-area { flex: 1 1 auto; }
 .timeline-evidence { font-size: 12px; }
 #timeline-processing { overflow-wrap: anywhere; }
 #timeline-processing-sources { padding-left: 20px; }
+
+@keyframes timeline-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes timeline-reveal {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes timeline-spin {
+  to { transform: rotate(360deg); }
+}
+
+#timeline-dialog[open]::backdrop {
+  animation: timeline-fade-in 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+#timeline-case:not([hidden]),
+#timeline-source:not([hidden]),
+#timeline-processing[open],
+#timeline-history[open] {
+  animation: timeline-reveal 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+#timeline-candidates:has(> .body-pending) {
+  display: flex;
+  flex-direction: column;
+  min-height: 180px;
+}
+
+#timeline-candidates > .body-pending,
+#timeline-busy:not([hidden]) {
+  flex: 1 1 auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 180px;
+  padding: 32px 20px;
+  text-align: center;
+  box-sizing: border-box;
+  animation: timeline-fade-in 120ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+#timeline-dialog .body-pending .page-busy-spin {
+  width: 28px;
+  height: 28px;
+  border: 3px solid rgba(25, 60, 52, 0.18);
+  border-top-color: var(--brand, #193c34);
+  border-radius: 50%;
+  animation: timeline-spin 0.8s linear infinite;
+}
+
+#timeline-dialog .body-pending .body-pending-label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted, var(--ink));
+}

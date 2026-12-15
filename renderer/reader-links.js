@@ -54,7 +54,7 @@
   }
 
   function clear() {
-    mounted?.dismiss(false);
+    mounted?.dismiss(false, true);
     mounted?.trigger.remove();
     mounted = undefined;
   }
@@ -77,11 +77,25 @@
     }
 
     let dialog;
-    function dismiss(restore) {
+    function dismiss(restore, immediate = false) {
       if (!dialog) return;
       const modal = dialog;
+      const motion = !immediate ? doc.defaultView?.morrowMotion : null;
+      if (motion?.closeModal && modal.open) {
+        void motion.closeModal(modal).then(() => {
+          if (modal.open) return;
+          if (dialog === modal) dialog = undefined;
+          modal.remove();
+          if (restore && !dialog && trigger.isConnected && current()) {
+            (doc.defaultView.morrowCompactMail?.focusTarget(trigger) || trigger).focus({ preventScroll: true });
+          }
+        });
+        return;
+      }
       dialog = undefined;
-      if (modal.open) modal.close();
+      const immediateMotion = doc.defaultView?.morrowMotion;
+      if (immediateMotion?.closeModal && modal.open) void immediateMotion.closeModal(modal, { immediate: true });
+      else if (modal.open) modal.close();
       modal.remove();
       if (restore && trigger.isConnected && current()) {
         (doc.defaultView.morrowCompactMail?.focusTarget(trigger) || trigger).focus({ preventScroll: true });
@@ -89,9 +103,13 @@
     }
 
     function inspect() {
-      if (dialog && !dialog.open) {
-        dialog.remove();
+      if (dialog && (!dialog.open || dialog.dataset.closing === "1")) {
+        const stale = dialog;
         dialog = undefined;
+        const motion = doc.defaultView?.morrowMotion;
+        if (motion?.closeModal && stale.open) void motion.closeModal(stale, { immediate: true });
+        else if (stale.open) stale.close();
+        stale.remove();
       }
       if (dialog || !isCurrent()) return;
       const links = visibleLinks(root);
@@ -144,7 +162,9 @@
         if (dialog === modal) dialog = undefined;
       });
       doc.body.append(modal);
-      modal.showModal();
+      const motion = doc.defaultView?.morrowMotion;
+      if (motion?.openModal) motion.openModal(modal);
+      else modal.showModal();
       close.focus();
     }
 

@@ -356,11 +356,28 @@
       }
     }
 
-    function close(restoreFocus) {
+    function close(restoreFocus, options) {
       const targetFocus = restoreFocus === true ? returnFocusEl : (restoreFocus || null);
-      if (dialog.open) dialog.close();
-      clearState();
-      if (targetFocus) focusTarget(targetFocus);
+      if (!dialog.open) {
+        clearState();
+        if (targetFocus) focusTarget(targetFocus);
+        return Promise.resolve();
+      }
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      const closing = motion?.closeModal
+        ? motion.closeModal(dialog, options)
+        : (dialog.close(), Promise.resolve());
+      if (!dialog.open) {
+        clearState();
+        if (targetFocus) focusTarget(targetFocus);
+        return closing;
+      }
+      const closedDraft = draft;
+      return closing.then(() => {
+        if (dialog.open || draft !== closedDraft) return;
+        clearState();
+        if (targetFocus) focusTarget(targetFocus);
+      });
     }
 
     function openPreviewModal(field, initialText, oversized, focusTargetEl) {
@@ -371,7 +388,9 @@
       target.value = ROLES[field] ? field : "to";
       textInput.value = oversized ? "" : initialText;
       renderPreview(textInput.value, oversized);
-      dialog.showModal();
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      if (motion?.openModal) motion.openModal(dialog);
+      else if (!dialog.open) dialog.showModal();
       textInput.focus();
     }
 
@@ -456,7 +475,7 @@
     }
 
     refresh = () => {
-      if (dialog.open && !owns(draft)) close(false);
+      if (dialog.open && dialog.dataset.closing !== "1" && !owns(draft)) void close(false);
     };
 
     if (mountedDialogs.has(dialog)) {
@@ -475,16 +494,16 @@
     }
 
     target.addEventListener("change", () => {
-      if (dialog.open) renderPreview(textInput.value);
+      if (dialog.open && dialog.dataset.closing !== "1") renderPreview(textInput.value);
     });
 
     textInput.addEventListener("input", () => {
-      if (dialog.open) renderPreview(textInput.value);
+      if (dialog.open && dialog.dataset.closing !== "1") renderPreview(textInput.value);
     });
 
     textInput.addEventListener("paste", event => {
       const pasted = event.clipboardData?.getData("text/plain");
-      if (typeof pasted !== "string" || !dialog.open) return;
+      if (typeof pasted !== "string" || !dialog.open || dialog.dataset.closing === "1") return;
       event.preventDefault();
       const start = textInput.selectionStart ?? textInput.value.length;
       const end = textInput.selectionEnd ?? textInput.value.length;
@@ -499,10 +518,10 @@
       renderPreview(textInput.value);
     });
 
-    cancel.addEventListener("click", () => close(true));
+    cancel.addEventListener("click", () => { void close(true); });
     dialog.addEventListener("cancel", event => {
       event.preventDefault();
-      close(true);
+      void close(true);
     });
     dialog.addEventListener("close", () => {
       if (!dialog.open && (draft || textInput.value)) clearState();
@@ -510,8 +529,9 @@
 
     form.addEventListener("submit", event => {
       event.preventDefault();
+      if (dialog.dataset.closing === "1") return;
       if (!dialog.open || !owns(draft)) {
-        close(true);
+        void close(true);
         callbacks.notify("The draft changed. Paste recipients again.", true);
         return;
       }
@@ -522,15 +542,17 @@
       const validRows = result.valid;
       const addedCount = validRows.length;
       const baseValue = draft.values[field];
-      close(false);
+      const afterClose = close(false);
       applyRecipientsToField(field, validRows, { clearSelection: false, baseValue });
       refresh();
-      focusTarget(entries[field] || inputs[field]);
+      const targetEl = entries[field] || inputs[field];
+      if (!dialog.open) focusTarget(targetEl);
+      else void afterClose.then(() => { if (!dialog.open) focusTarget(targetEl); });
       callbacks.notify(`Added ${addedCount} recipient${addedCount === 1 ? "" : "s"} to ${label}.`);
     });
 
     compose?.addEventListener("close", () => {
-      if (!compose.open && dialog.open) close(false);
+      if (!compose.open && dialog.open) void close(false, { immediate: true });
       refresh();
     });
 

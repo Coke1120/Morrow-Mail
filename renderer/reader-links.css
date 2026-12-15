@@ -35,3 +35,20 @@
   margin-inline-end: 0.45rem;
   margin-block-start: 0.4rem;
 }
+
+@keyframes reader-links-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.reader-links-dialog[open]::backdrop {
+  animation: reader-links-backdrop-in 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reader-links-dialog,
+  .reader-links-dialog::backdrop {
+    animation: none !important;
+    transition: none !important;
+  }
+}

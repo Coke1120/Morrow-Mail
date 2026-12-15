@@ -49,17 +49,35 @@
     let rows = [], personal = [], history = [], accounts = [], selectedAccount = "";
     let running, rerun = false, shortcut;
 
+    let subpage = "";
     function show(title, next) {
+      const wasOpen = dialog.open && dialog.dataset.closing !== "1";
+      const switched = wasOpen && subpage !== next;
+      subpage = next;
       ++revision;
       page = next;
       heading.textContent = title;
       status.textContent = "";
       content.replaceChildren();
       closeCompactPopovers();
-      if (!dialog.open) dialog.showModal();
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      if (!dialog.open || dialog.dataset.closing === "1") {
+        if (motion?.openModal) motion.openModal(dialog);
+        else if (!dialog.open) dialog.showModal();
+      }
+      return switched;
     }
-    function close() { dialog.close(); }
-    dialog.addEventListener("close", () => { if (!dialog.open) { ++revision; page = ""; } });
+    function close() {
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      if (motion?.closeModal) return motion.closeModal(dialog);
+      if (dialog.open) dialog.close();
+      return Promise.resolve();
+    }
+    dialog.addEventListener("cancel", event => {
+      event.preventDefault();
+      void close();
+    });
+    dialog.addEventListener("close", () => { if (!dialog.open) { ++revision; page = ""; subpage = ""; } });
     function fail(error) { status.textContent = error?.message || "The reminder could not be checked."; }
     function target(row) {
       return { accountId: row.accountId, messageId: row.messageId, expectedDueAt: row.dueAt };
@@ -71,7 +89,7 @@
 
     function edit(row, privateDate = false) {
       const title = privateDate ? "Private follow-up" : row.dueAt == null ? "Remind me if there’s no reply" : "Change reminder";
-      show(title, "edit");
+      const switched = show(title, "edit");
       const form = make("form");
       const label = make("label", "Date and time on this device");
       const date = make("input");
@@ -96,6 +114,7 @@
       content.append(make("p", row.subject));
       if (row.recipient) content.append(make("p", row.recipient, "hint"));
       content.append(form);
+      if (switched && typeof window !== "undefined") window.morrowMotion?.swapContent?.(content);
       const editing = revision;
       form.addEventListener("submit", async event => {
         event.preventDefault();
@@ -132,6 +151,7 @@
         content.append(make("p", `From ${email.from || ""}`, "meta"), make("p", `To ${(email.to || []).join(", ")}`, "meta"));
         paintOriginal(content, email);
         content.append(button("Back to follow-ups", showList), button("Close", close));
+        if (typeof window !== "undefined") window.morrowMotion?.swapContent?.(content);
       } catch (error) { if (viewing === revision) fail(error); }
     }
 
@@ -259,9 +279,10 @@
     }
 
     function showList() {
-      show("Follow-up reminders", "list");
+      const switched = show("Follow-up reminders", "list");
       listSignature = undefined;
       paintList();
+      if (switched && typeof window !== "undefined") window.morrowMotion?.swapContent?.(content);
       refresh();
     }
 

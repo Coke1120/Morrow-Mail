@@ -13,9 +13,32 @@
       label { display: block; font-weight: 600; margin: 14px 0 6px; }
       input:not([type="checkbox"]), select { width: 100%; box-sizing: border-box; border: 1px solid #d7e6dc; border-radius: 8px; padding: 8px 10px; font: inherit; }
       .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
-      button { border: 0; border-radius: 999px; padding: 8px 14px; font: inherit; cursor: pointer; }
+      button {
+        border: 0;
+        border-radius: 999px;
+        padding: 8px 14px;
+        font: inherit;
+        cursor: pointer;
+        transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+          border-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+          box-shadow 120ms cubic-bezier(0.22, 1, 0.36, 1),
+          transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
       button.primary { background: #193c34; color: white; }
+      button.primary:hover:not(:disabled) { background: #235046; box-shadow: 0 3px 10px rgba(16, 40, 34, 0.22); }
       button.ghost { background: white; color: #193c34; border: 1px solid #d7e6dc; }
+      button.ghost:hover:not(:disabled) { background: #f4f8f5; border-color: #b7cfc0; }
+      button:active:not(:disabled) { transform: scale(0.97); transition-duration: 70ms; }
+      button:disabled { opacity: 0.6; cursor: not-allowed; }
+      button:focus-visible { outline: 2px solid #193c34; outline-offset: 2px; }
+      @media (prefers-reduced-motion: reduce) {
+        button,
+        button:hover,
+        button:active {
+          transition: none !important;
+          transform: none !important;
+        }
+      }
       [hidden] { display: none !important; }
       input[type="checkbox"] { width: auto; }
       .hint { margin: 10px 0; font-size: 12px; }
