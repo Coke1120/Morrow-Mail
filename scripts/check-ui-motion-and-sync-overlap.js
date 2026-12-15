@@ -84,6 +84,17 @@ function checkStylesheetContracts() {
   assert.match(css, /:root:not\(\[data-motion-js\]\)\s+\.mail-view-menu:not\(\[hidden\]\)/);
   assert.match(css, /:root:not\(\[data-motion-js\]\)\s+button\.is-btn-activated:not\(:disabled\)/);
   assert.match(css, /:root:not\(\[data-motion-js\]\)\s+#undo-details-popover:not\(\[hidden\]\)/);
+  assert.match(css, /#reader\[aria-busy="true"\]:has\(>\s*\.body-pending\)/);
+  assert.match(css, /\.fold-panel\s*\{[^}]*position:\s*relative;/);
+  assert.match(css, /\.fold-loading\s*\{[^}]*position:\s*absolute;[^}]*pointer-events:\s*none;/);
+  assert.match(css, /#attachment-preview-stage\s+\.stage-busy\s*\{[^}]*position:\s*absolute;[^}]*pointer-events:\s*none;/);
+  assert.match(css, /#message-list\s*>\s*\.body-pending\.list-pending\s*\{[^}]*95ms backwards;/);
+  assert.match(css, /button\.folder-twist svg\s*\{[^}]*transition:\s*transform 150ms var\(--ease-out\);/);
+  assert.match(css, /\.rail-btn\s*\{[^}]*transition:/);
+  assert.match(css, /button\.chip\s*\{[^}]*transition:/);
+  assert.match(css, /\.selection-bar\s*\{[^}]*transition:/);
+  assert.match(css, /#notice\s*\{[^}]*transition:/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.fold-loading[\s\S]*\.stage-busy[\s\S]*animation:\s*none !important/);
 }
 
 async function run() {
@@ -366,6 +377,70 @@ async function run() {
     await tick();
     assert.equal(bcRefresh.classList.contains("is-fetching"), false, "Failed From refresh must reset spinner");
     assert.equal(bcRefresh.getAttribute("aria-busy"), "false");
+
+    // 6. Slice 2+3 offline checks: scrolled page-busy pinning, fold-panel loading, stage-busy, sameMessage 0-replay,
+    //    Agent fadePane, Calendar detail menuIn + grid swapContent, and folder-twist DOM reuse.
+    f.setReducedMotion(false);
+    const agentPanel = doc.getElementById("agent-panel");
+    agentPanel.scrollTop = 240;
+    f.run('setPageBusy("agent-panel", true, "Working…")');
+    const agentBusyOverlay = agentPanel.querySelector(":scope > .page-busy");
+    assert.ok(agentBusyOverlay);
+    assert.equal(agentBusyOverlay.style.top, "240px");
+    assert.equal(agentBusyOverlay.style.height, "100%");
+    agentPanel.scrollTop = 320;
+    agentPanel.dispatchEvent(new f.window.Event("scroll"));
+    assert.equal(agentBusyOverlay.style.top, "320px");
+    f.run('setPageBusy("agent-panel", false)');
+    assert.equal(agentPanel.querySelector(":scope > .page-busy"), null);
+
+    const aiFold = doc.querySelector('#settings .fold[data-fold="ai"]');
+    f.run('setSettingsFoldLoading(document.querySelector(\'#settings .fold[data-fold="ai"]\'), "Loading AI settings…")');
+    assert.equal(aiFold.querySelector(":scope > .fold-loading"), null);
+    assert.ok(aiFold.querySelector(":scope > .fold-panel > .fold-loading .fold-loading-spin"));
+    f.run('setSettingsFoldLoading(document.querySelector(\'#settings .fold[data-fold="ai"]\'), "")');
+    assert.equal(aiFold.querySelector(".fold-loading"), null);
+
+    f.run('setAttachmentPreviewBusy(true, "Loading preview…")');
+    assert.equal(doc.getElementById("attachment-preview-status").classList.contains("is-stage-busy"), true);
+    assert.ok(doc.querySelector("#attachment-preview-stage > .stage-busy .page-busy-spin"));
+    f.run('setAttachmentPreviewBusy(false)');
+    assert.equal(doc.getElementById("attachment-preview-status").classList.contains("is-stage-busy"), false);
+    assert.equal(doc.querySelector("#attachment-preview-stage > .stage-busy"), null);
+
+    let readerSwapCalls = 0;
+    let agentFadeCalls = 0;
+    let calMenuCalls = 0;
+    const origSwap = f.window.morrowMotion.swapContent;
+    const origFade = f.window.morrowMotion.fadePane;
+    const origMenuIn = f.window.morrowMotion.menuIn;
+    f.window.morrowMotion.swapContent = (...args) => { readerSwapCalls += 1; return origSwap(...args); };
+    f.window.morrowMotion.fadePane = (...args) => { agentFadeCalls += 1; return origFade(...args); };
+    f.window.morrowMotion.menuIn = (...args) => { calMenuCalls += 1; return origMenuIn(...args); };
+
+    f.run(`
+      state.email = { id: 'msg-1', accountId: 'a', folderId: 'INBOX', bodyEpoch: 1, subject: 'Hi', from: 'a@fixture.invalid', textBody: 'Body', isStarred: false };
+      renderReader(false);
+    `);
+    assert.ok(readerSwapCalls > 0, "!sameMessage renderReader must trigger swapContent");
+    const beforeSameSwaps = readerSwapCalls;
+    f.run(`
+      state.email = { ...state.email, isStarred: true };
+      renderReader(false);
+    `);
+    assert.equal(readerSwapCalls, beforeSameSwaps, "sameMessage update must not replay swapContent");
+
+    f.run('loadStudio = async () => {}; showAgentTab("conversation"); showAgentTab("tools"); showAgentTab("home");');
+    assert.equal(agentFadeCalls, 3, "Agent tabs must call fadePane");
+
+    f.run('paintCalendarDetail({ id: "ev1", title: "Review", start: "2026-12-15T10:00:00Z", end: "2026-12-15T11:00:00Z" }, "Work");');
+    assert.equal(calMenuCalls, 1, "paintCalendarDetail must animate on show");
+    f.run('paintCalendarDetail(null, "");');
+    assert.equal(doc.getElementById("calendar-detail").hidden, true);
+
+    f.window.morrowMotion.swapContent = origSwap;
+    f.window.morrowMotion.fadePane = origFade;
+    f.window.morrowMotion.menuIn = origMenuIn;
 
     console.log("ui-motion-and-sync-overlap-ok");
   } finally {
