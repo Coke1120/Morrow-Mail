@@ -146,7 +146,12 @@ impl Call {
         if parsed["apiVersion"] != API_VERSION {
             return Err(INVALID_RESPONSE);
         }
-        if ok && (status != 200 || parsed["installationId"] != self.installation) {
+        if ok
+            && (status != 200
+                || !parsed["installationId"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&self.installation)))
+        {
             return Err("The bridge response does not match the paired installation.");
         }
         println!("{parsed}");
@@ -202,6 +207,113 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    struct TempTokenFile(PathBuf);
+
+    impl TempTokenFile {
+        fn new() -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "morrow-bot-call-test-{}-{n}.tok",
+                std::process::id()
+            ));
+            let token = format!("mmb_v1_fixture1.{}", "x".repeat(43));
+            fs::write(&path, format!("{token}\n")).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempTokenFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn execute_with_mock_server(
+        cli_installation: &str,
+        response_installation: serde_json::Value,
+    ) -> Result<bool, &'static str> {
+        let token_file = TempTokenFile::new();
+        let listener = TcpListener::bind((HOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let request_id = "11111111-2222-4333-8444-555555555555";
+        let response_body = json!({
+            "apiVersion": API_VERSION,
+            "requestId": request_id,
+            "installationId": response_installation,
+            "ok": true,
+            "data": {},
+        })
+        .to_string();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let header_end = loop {
+                let read = stream.read(&mut tmp).unwrap();
+                if read == 0 {
+                    break None;
+                }
+                buf.extend_from_slice(&tmp[..read]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+            }
+            .unwrap();
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| val.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let read = stream.read(&mut tmp).unwrap();
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..read]);
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+
+        let endpoint = format!("http://{HOST}:{port}{CALL_PATH}");
+        let args = vec![
+            "--endpoint".to_owned(),
+            endpoint,
+            "--token-file".to_owned(),
+            token_file.0.to_string_lossy().into_owned(),
+            "--installation".to_owned(),
+            cli_installation.to_owned(),
+            "--operation".to_owned(),
+            "mail.send".to_owned(),
+            "--request-id".to_owned(),
+            request_id.to_owned(),
+        ];
+        let call = Call::from_args(&args).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(call.execute());
+        server.join().unwrap();
+        result
+    }
 
     #[test]
     fn endpoint_uses_the_pinned_bridge_path_and_secure_scheme() {
@@ -220,5 +332,27 @@ mod tests {
         ] {
             assert!(parse_endpoint(endpoint).is_err(), "{endpoint}");
         }
+    }
+
+    #[test]
+    fn uppercase_installation_matches_lowercase_server_response() {
+        let upper = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+        let lower = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        assert_eq!(execute_with_mock_server(upper, json!(lower)), Ok(true));
+        assert_eq!(execute_with_mock_server(lower, json!(upper)), Ok(true));
+    }
+
+    #[test]
+    fn mismatched_or_non_string_installation_uuid_is_rejected() {
+        let upper = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+        let wrong = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        assert_eq!(
+            execute_with_mock_server(upper, json!(wrong)),
+            Err("The bridge response does not match the paired installation.")
+        );
+        assert_eq!(
+            execute_with_mock_server(upper, serde_json::Value::Null),
+            Err("The bridge response does not match the paired installation.")
+        );
     }
 }
