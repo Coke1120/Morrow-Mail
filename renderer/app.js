@@ -5444,6 +5444,8 @@ function applyTranslate(view, event) {
   if (event.type === "node") {
     const text = event.status === "success" ? String(event.translatedText || "") : "";
     view.texts[event.nodeId] = text;
+    if (text) view.hasText = true;
+    else view.hasText = Object.values(view.texts).some(Boolean);
     if (!text && event.error) view.error = String(event.error);
     return view;
   }
@@ -12567,7 +12569,154 @@ function appendTranslateStatus(pane) {
   pane.appendChild(translated);
 }
 
-function paintTranslation() {
+function createTranslateSlotState(container) {
+  return {
+    container,
+    order: [],
+    slots: new Map(),
+    nonEmptyCount: 0,
+    nonEmptyTrimCount: 0,
+    fallbackMode: false,
+    fallbackNode: null,
+  };
+}
+
+function translateSlotOrdersEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function syncTranslateSlotSeparators(slotState) {
+  let seenNonEmpty = false;
+  for (let i = 0; i < slotState.order.length; i += 1) {
+    const slot = slotState.slots.get(slotState.order[i]);
+    if (!slot) continue;
+    const want = seenNonEmpty && Boolean(slot.text) ? "\n\n" : "";
+    if (slot.sep.nodeValue !== want) slot.sep.nodeValue = want;
+    if (slot.text) seenNonEmpty = true;
+  }
+}
+
+function initTranslateSlotOrder(slotState, nodeIds, initialNodes, nodeMapOut) {
+  const ids = Array.isArray(nodeIds) ? nodeIds.map(String).filter(Boolean) : [];
+  if (!slotState.fallbackMode && translateSlotOrdersEqual(slotState.order, ids)) {
+    slotState.nonEmptyCount = 0;
+    slotState.nonEmptyTrimCount = 0;
+    let seenNonEmpty = false;
+    for (let i = 0; i < ids.length; i += 1) {
+      const slot = slotState.slots.get(ids[i]);
+      if (!slot) continue;
+      const next = initialNodes && typeof initialNodes[ids[i]] === "string" ? initialNodes[ids[i]] : "";
+      if (slot.text !== next) {
+        slot.text = next;
+        slot.el.textContent = next;
+      }
+      slot.hasTrim = Boolean(next && next.trim());
+      if (next) slotState.nonEmptyCount += 1;
+      if (slot.hasTrim) slotState.nonEmptyTrimCount += 1;
+      const wantSep = seenNonEmpty && Boolean(next) ? "\n\n" : "";
+      if (slot.sep.nodeValue !== wantSep) slot.sep.nodeValue = wantSep;
+      if (next) seenNonEmpty = true;
+    }
+    return;
+  }
+
+  slotState.fallbackMode = false;
+  slotState.fallbackNode = null;
+  slotState.order = [];
+  slotState.slots.clear();
+  slotState.nonEmptyCount = 0;
+  slotState.nonEmptyTrimCount = 0;
+  if (nodeMapOut) nodeMapOut.clear();
+
+  const frag = document.createDocumentFragment();
+  let seenNonEmpty = false;
+  for (let i = 0; i < ids.length; i += 1) {
+    const id = ids[i];
+    const sep = document.createTextNode("");
+    const el = document.createElement("span");
+    el.dataset.nodeId = id;
+    const text = initialNodes && typeof initialNodes[id] === "string" ? initialNodes[id] : "";
+    const hasTrim = Boolean(text && text.trim());
+    if (text) {
+      if (seenNonEmpty) sep.nodeValue = "\n\n";
+      el.textContent = text;
+      slotState.nonEmptyCount += 1;
+      if (hasTrim) slotState.nonEmptyTrimCount += 1;
+      seenNonEmpty = true;
+    }
+    frag.append(sep, el);
+    slotState.order.push(id);
+    slotState.slots.set(id, { id, sep, el, text, hasTrim });
+    if (nodeMapOut) nodeMapOut.set(id, el);
+  }
+  slotState.container.replaceChildren(frag);
+}
+
+function updateTranslateSlot(slotState, nodeId, text, nodeMapOut) {
+  if (!nodeId) return false;
+  const next = text ? String(text) : "";
+  if (slotState.fallbackMode) {
+    initTranslateSlotOrder(slotState, [nodeId], { [nodeId]: next }, nodeMapOut);
+    return true;
+  }
+  let slot = slotState.slots.get(nodeId);
+  let orderChanged = false;
+  if (!slot) {
+    const sep = document.createTextNode("");
+    const el = document.createElement("span");
+    el.dataset.nodeId = nodeId;
+    slot = { id: nodeId, sep, el, text: "", hasTrim: false };
+    slotState.container.append(sep, el);
+    slotState.order.push(nodeId);
+    slotState.slots.set(nodeId, slot);
+    if (nodeMapOut) nodeMapOut.set(nodeId, el);
+    orderChanged = true;
+  }
+  const had = Boolean(slot.text);
+  const has = Boolean(next);
+  const hadTrim = slot.hasTrim;
+  const hasTrim = Boolean(next && next.trim());
+  const changed = slot.text !== next;
+  if (changed) {
+    slot.text = next;
+    slot.el.textContent = next;
+  }
+  if (had !== has) {
+    slotState.nonEmptyCount += has ? 1 : -1;
+    syncTranslateSlotSeparators(slotState);
+  } else if (orderChanged && has) {
+    syncTranslateSlotSeparators(slotState);
+  }
+  if (hadTrim !== hasTrim) {
+    slot.hasTrim = hasTrim;
+    slotState.nonEmptyTrimCount += hasTrim ? 1 : -1;
+  }
+  return changed;
+}
+
+function setTranslateFallbackText(slotState, text, nodeMapOut) {
+  const nextText = text ? String(text) : "";
+  if (!slotState.fallbackMode || !slotState.fallbackNode || slotState.fallbackNode.parentNode !== slotState.container) {
+    slotState.fallbackMode = true;
+    slotState.order = [];
+    slotState.slots.clear();
+    if (nodeMapOut) nodeMapOut.clear();
+    slotState.fallbackNode = document.createTextNode("");
+    slotState.container.replaceChildren(slotState.fallbackNode);
+  }
+  const changed = slotState.fallbackNode.nodeValue !== nextText;
+  if (changed) slotState.fallbackNode.nodeValue = nextText;
+  const hasTrim = Boolean(nextText.trim());
+  slotState.nonEmptyCount = nextText ? 1 : 0;
+  slotState.nonEmptyTrimCount = hasTrim ? 1 : 0;
+  return changed;
+}
+
+function paintTranslation(changedNodeId) {
   const box = $("reader").querySelector(".translation");
   const view = state.translate;
   const email = state.email;
@@ -12577,41 +12726,64 @@ function paintTranslation() {
   if (cancel) cancel.hidden = !(active && view.pending);
   if (go) go.disabled = !!(active && view.pending);
   if (!box) return;
-  box.replaceChildren();
   if (!active) {
+    box.__inlineTranslate = null;
+    box.replaceChildren();
     box.hidden = true;
     return;
   }
-  const text = translationText(view);
+  const inlineBodyNeeded = !view.windowOpen || !!view.openError;
+  const hasText = inlineBodyNeeded ? Boolean(view.hasText || Object.values(view.texts || {}).some(Boolean)) : false;
   const failed = !!(view.error || view.openError);
-  const show = !!(view.pending || failed || view.windowOpen || text);
+  const show = !!(view.pending || failed || view.windowOpen || hasText);
   box.hidden = !show;
   if (!show) return;
-  if (failed) {
-    const line = document.createElement("p");
-    line.className = "error";
-    line.textContent = view.error || view.openError;
-    box.appendChild(line);
+
+  if (!box.__inlineTranslate || box.__inlineTranslate.reqId !== view.reqId) {
+    const errEl = document.createElement("p");
+    errEl.className = "error";
+    errEl.dataset.role = "inline-error";
+    const statusEl = document.createElement("p");
+    statusEl.dataset.role = "inline-status";
+    const preEl = document.createElement("pre");
+    preEl.dataset.role = "inline-translated";
+    const slots = createTranslateSlotState(preEl);
+    if (inlineBodyNeeded) {
+      initTranslateSlotOrder(slots, (view.nodes || []).map((node) => node.node_id), view.texts, null);
+    }
+    box.replaceChildren(errEl, statusEl, preEl);
+    box.__inlineTranslate = { reqId: view.reqId, errEl, statusEl, preEl, slots };
   }
+
+  const ui = box.__inlineTranslate;
+  ui.errEl.hidden = !failed;
+  ui.errEl.textContent = failed ? (view.error || view.openError) : "";
+
   if (view.pending && !view.error) {
-    const line = document.createElement("p");
-    line.textContent = view.windowOpen ? "Translating… Opened in a new window." : "Translating…";
-    box.appendChild(line);
+    ui.statusEl.hidden = false;
+    ui.statusEl.textContent = view.windowOpen ? "Translating… Opened in a new window." : "Translating…";
   } else if (view.windowOpen && !failed) {
-    const line = document.createElement("p");
-    line.textContent = "Opened in a new window.";
-    box.appendChild(line);
+    ui.statusEl.hidden = false;
+    ui.statusEl.textContent = "Opened in a new window.";
+  } else {
+    ui.statusEl.hidden = true;
+    ui.statusEl.textContent = "";
   }
-  if (text && (!view.windowOpen || view.openError)) {
-    const pre = document.createElement("pre");
-    pre.textContent = text;
-    box.appendChild(pre);
+
+  ui.preEl.hidden = !inlineBodyNeeded || !hasText;
+  if (inlineBodyNeeded) {
+    if (changedNodeId && ui.slots.order.length > 0) {
+      updateTranslateSlot(ui.slots, changedNodeId, (view.texts && view.texts[changedNodeId]) || "", null);
+    } else {
+      initTranslateSlotOrder(ui.slots, (view.nodes || []).map((node) => node.node_id), view.texts, null);
+    }
   }
 }
 
 function onTranslateEvent(event) {
   applyTranslate(state.translate, event);
-  paintTranslation();
+  const changedNodeId = event && event.type === "node" ? String(event.nodeId || "") : "";
+  paintTranslation(changedNodeId);
 }
 
 function stopTranslate() {
@@ -12681,7 +12853,11 @@ async function startTranslate(email) {
   paintTranslation();
   if (state.translate !== view) return;
   try {
-    await call("mail:translateStart", { reqId, targetLanguage: code, nodes });
+    const startPayload = { reqId, targetLanguage: code, nodes };
+    if (email && typeof email.accountId === "string" && email.accountId) {
+      startPayload.accountId = email.accountId;
+    }
+    await call("mail:translateStart", startPayload);
   } catch (error) {
     if (state.translate !== view) return;
     const message = error instanceof Error ? error.message : String(error);
@@ -37112,6 +37288,8 @@ function buildTranslateWindow(pane, snap) {
   right.append(rightLabel, stateLine, errorLine, rightBody);
   columns.append(left, right);
   pane.append(chrome, columns);
+  pane.__translateNodes = new Map();
+  pane.__translateSlotState = createTranslateSlotState(translated);
 }
 
 function renderTranslateWindow(snap) {
@@ -37126,12 +37304,23 @@ function renderTranslateWindow(snap) {
   const heading = pane.querySelector("[data-role='translate-title']");
   const stateLine = pane.querySelector("[data-role='translate-state']");
   const errorLine = pane.querySelector("[data-role='translate-error']");
+  const originalEl = pane.querySelector("[data-role='original']");
   const translated = pane.querySelector("[data-role='translated']");
   const cancel = pane.querySelector("[data-action='translate-cancel']");
   const languageSelect = pane.querySelector("[data-action='translate-language']");
   const copy = pane.querySelector("[data-action='translate-copy']");
-  if (heading) heading.textContent = translateHeading(snap);
-  document.title = translateHeading(snap).slice(0, 180) + " — Morrow Mail";
+  if (!(pane.__translateNodes instanceof Map)) pane.__translateNodes = new Map();
+  if (!pane.__translateSlotState && translated) {
+    pane.__translateSlotState = createTranslateSlotState(translated);
+  }
+  const slotState = pane.__translateSlotState;
+  const kind = snap.kind ? String(snap.kind) : "";
+
+  if (kind !== "delta" || snap.subject || snap.language) {
+    const nextHeading = translateHeading(snap);
+    if (heading && heading.textContent !== nextHeading) heading.textContent = nextHeading;
+    document.title = nextHeading.slice(0, 180) + " — Morrow Mail";
+  }
   if (languageSelect) {
     languageSelect.disabled = !reqId;
     if (snap.targetLanguage || snap.language) {
@@ -37145,11 +37334,44 @@ function renderTranslateWindow(snap) {
   } else {
     pane.removeAttribute("aria-busy");
   }
-  const nextText = snap.translated ? String(snap.translated) : "";
-  if (translated && translated.textContent !== nextText) {
-    translated.textContent = nextText;
-    pane.dataset.translateCopied = "";
+
+  if (slotState) {
+    if (kind === "reset") {
+      if (typeof snap.original === "string" && originalEl && originalEl.textContent !== snap.original) {
+        originalEl.textContent = snap.original;
+      }
+      initTranslateSlotOrder(slotState, snap.nodeIds, snap.nodes, pane.__translateNodes);
+      pane.dataset.translateCopied = "";
+    } else if (kind === "delta") {
+      if (typeof snap.nodeId === "string" && snap.nodeId) {
+        if (updateTranslateSlot(slotState, snap.nodeId, snap.translatedText || "", pane.__translateNodes)) {
+          pane.dataset.translateCopied = "";
+        }
+      } else if (snap.nodes && typeof snap.nodes === "object") {
+        let changed = false;
+        for (const [id, text] of Object.entries(snap.nodes)) {
+          if (updateTranslateSlot(slotState, id, text || "", pane.__translateNodes)) {
+            changed = true;
+          }
+        }
+        if (changed) pane.dataset.translateCopied = "";
+      }
+    } else {
+      if (typeof snap.original === "string" && originalEl && originalEl.textContent !== snap.original) {
+        originalEl.textContent = snap.original;
+      }
+      if (snap.nodes && typeof snap.nodes === "object") {
+        const order = Array.isArray(snap.nodeIds) ? snap.nodeIds : Object.keys(snap.nodes);
+        initTranslateSlotOrder(slotState, order, snap.nodes, pane.__translateNodes);
+      } else {
+        const nextText = snap.translated ? String(snap.translated) : "";
+        if (setTranslateFallbackText(slotState, nextText, pane.__translateNodes)) {
+          pane.dataset.translateCopied = "";
+        }
+      }
+    }
   }
+
   if (stateLine) {
     if (pending) {
       stateLine.hidden = false;
@@ -37164,7 +37386,7 @@ function renderTranslateWindow(snap) {
     errorLine.textContent = snap.error ? String(snap.error) : "";
   }
   if (cancel) cancel.hidden = !pending;
-  if (copy) copy.disabled = !nextText.trim();
+  if (copy) copy.disabled = !slotState || slotState.nonEmptyTrimCount === 0;
 }
 
 function acceptTranslateSnap(snap) {

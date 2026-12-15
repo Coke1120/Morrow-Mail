@@ -284,7 +284,7 @@ fn spawn_live_slow_if_needed(
     let live_bg = live.clone();
     let out_bg = Arc::clone(output);
     let body_bg = body.clone();
-    if let Err(err) = spoke_pool.spawn(move || {
+    if let Err(err) = spoke_pool.spawn_for(key.window(), body, move || {
         let mut reply =
             live_bg.reply_for_key_with_shell_save_auth(key, &body_bg, shell_save_authorized);
         if reply["value"]["success"] == false && reply["value"]["error"].is_object() {

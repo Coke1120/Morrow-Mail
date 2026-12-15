@@ -476,7 +476,7 @@ fn run_live_draft_write<E: PlatformEffects>(
         }
     };
 
-    let client = match build_ai_http_client() {
+    let client = match shared_or_build_ai_http_client(core) {
         Ok(client) => client,
         Err(_) => {
             finish_with_terminal(
@@ -596,8 +596,25 @@ pub(crate) fn build_ai_http_client() -> Result<Client, reqwest::Error> {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(20))
         .user_agent("MorrowMail/2")
         .build()
+}
+
+pub(crate) fn shared_or_build_ai_http_client<E: PlatformEffects>(
+    core: &LiveCore<E>,
+) -> Result<Client, reqwest::Error> {
+    let mut guard = match core.ai_http_client.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(client) = guard.as_ref() {
+        return Ok(client.clone());
+    }
+    let client = build_ai_http_client()?;
+    *guard = Some(client.clone());
+    Ok(client)
 }
 
 async fn await_cancellable<F, T>(
