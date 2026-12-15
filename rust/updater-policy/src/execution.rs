@@ -16,6 +16,8 @@ use std::{
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt as _;
 
 const STAGING_PREFIX: &str = ".morrow-update-";
 const PRE_SWAP_FAILURE_REASONS: &[&str] = &[
@@ -32,6 +34,13 @@ const SWAP_TRACE_ENTRIES: &[&str] = &[
     "receipt.json",
     "candidate.pid",
 ];
+const POST_STAGING_SWAP_TRACES: &[&str] = &[
+    "previous.app",
+    "failed-candidate.app",
+    "receipt.json",
+    "candidate.pid",
+];
+const MAX_CLEANUP_DEPTH: usize = 64;
 const JOURNAL_LIMIT: u64 = 16_384;
 const MAX_ZIP_ENTRIES: usize = 30_000;
 const MAX_ZIP_DIRECTORY: usize = 16 * 1024 * 1024;
@@ -50,6 +59,8 @@ const RECOVERY_REQUIRED: Error = Error::coded(
     "Update recovery required; backup retained.",
     "UPDATE_RECOVERY_REQUIRED",
 );
+const RECOVERY_LOCKED: Error =
+    Error::new("Update transaction may have started; recovery files retained.");
 const INVALID_ZIP: Error = Error::new("Invalid signed update archive.");
 pub const MANUAL_TRUST_MESSAGE: &str = "macOS has not approved this update for automatic installation. Use Show downloaded update to review it in Finder and follow macOS security prompts.";
 const MACOS_APP_ID: &str = "com.coke1120.morrow-mail";
@@ -288,6 +299,17 @@ fn ensure_private_file(file: &Path, expected_uid: u32, max_bytes: u64) -> Result
     Ok(meta)
 }
 
+fn apply_nofollow_flags(opts: &mut OpenOptions) {
+    #[cfg(target_os = "macos")]
+    opts.custom_flags(0x0100); // O_NOFOLLOW
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    opts.custom_flags(0o400000); // O_NOFOLLOW
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    opts.custom_flags(0o100000); // O_NOFOLLOW
+    #[cfg(windows)]
+    opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+}
+
 pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<(File, fs::Metadata)> {
     ensure_clean_path(path)?;
     let lmeta = fs::symlink_metadata(path).map_err(|_| UNSAFE_PATH)?;
@@ -297,16 +319,11 @@ pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<(File, fs::Metad
 
     let mut opts = OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "macos")]
-    opts.custom_flags(0x0100); // O_NOFOLLOW
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    opts.custom_flags(0o400000); // O_NOFOLLOW
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    opts.custom_flags(0o100000); // O_NOFOLLOW
+    apply_nofollow_flags(&mut opts);
 
     let file = opts.open(path).map_err(|_| UNSAFE_PATH)?;
     let fmeta = file.metadata().map_err(|_| UNSAFE_PATH)?;
-    if !fmeta.is_file() || fmeta.len() != lmeta.len() {
+    if is_reparse_or_symlink(&fmeta) || !fmeta.is_file() || fmeta.len() != lmeta.len() {
         return Err(UNSAFE_PATH);
     }
     #[cfg(unix)]
@@ -919,10 +936,32 @@ fn replace_and_verify<F>(
     staged: &Path,
     staging: &Path,
     manifest: &Manifest,
-    mut health_check: F,
+    health_check: F,
 ) -> Result<ExecutionOutcome>
 where
     F: FnMut(&Path, &Manifest) -> HealthStatus,
+{
+    replace_and_verify_with_rename(
+        target,
+        staged,
+        staging,
+        manifest,
+        health_check,
+        |from, to| fs::rename(from, to),
+    )
+}
+
+fn replace_and_verify_with_rename<F, R>(
+    target: &Path,
+    staged: &Path,
+    staging: &Path,
+    manifest: &Manifest,
+    mut health_check: F,
+    mut rename_fn: R,
+) -> Result<ExecutionOutcome>
+where
+    F: FnMut(&Path, &Manifest) -> HealthStatus,
+    R: FnMut(&Path, &Path) -> io::Result<()>,
 {
     let parent = target.parent().ok_or(INVALID_STAGING_LOCATION)?;
     let backup = staging.join("previous.app");
@@ -949,7 +988,7 @@ where
         },
     )?;
 
-    if fs::rename(target, &backup).is_err() {
+    if rename_fn(target, &backup).is_err() {
         let _ = write_journal(
             staging,
             JournalEntry {
@@ -971,27 +1010,44 @@ where
         assert_dir_identity(&backup, original_id)?;
         assert_dir_identity(staged, candidate_id)?;
         assert_absent(target)?;
-        fs::rename(staged, target).map_err(|_| Error::new("Failed moving candidate to target."))
+        rename_fn(staged, target).map_err(|_| Error::new("Failed moving candidate to target."))
     })();
 
     if let Err(err) = move_in_result {
-        // Restore original bundle before returning error.
-        let _ = assert_dir_identity(&backup, original_id)
+        // Restore original bundle before returning error; retain "swapping" if rollback fails.
+        let rollback_res = assert_dir_identity(parent, parent_id)
+            .and_then(|()| assert_dir_identity(staging, staging_id))
+            .and_then(|()| assert_dir_identity(&backup, original_id))
             .and_then(|()| assert_absent(target))
-            .and_then(|()| fs::rename(&backup, target).map_err(|_| RECOVERY_REQUIRED));
+            .and_then(|()| rename_fn(&backup, target).map_err(|_| RECOVERY_REQUIRED));
+        if rollback_res.is_ok() {
+            let _ = write_journal(
+                staging,
+                JournalEntry {
+                    state: "rolled-back",
+                    version: manifest.version(),
+                    target,
+                    sha256: manifest.sha256(),
+                    size: manifest.size(),
+                    bytes_written: manifest.size(),
+                    reason: Some("pre-launch-swap-error"),
+                },
+            );
+            return Err(err);
+        }
         let _ = write_journal(
             staging,
             JournalEntry {
-                state: "rolled-back",
+                state: "swapping",
                 version: manifest.version(),
                 target,
                 sha256: manifest.sha256(),
                 size: manifest.size(),
                 bytes_written: manifest.size(),
-                reason: Some("pre-launch-swap-error"),
+                reason: Some("pre-launch-rollback-failed"),
             },
         );
-        return Err(err);
+        return Err(RECOVERY_REQUIRED);
     }
 
     write_journal(
@@ -1038,9 +1094,9 @@ where
             assert_dir_identity(target, candidate_id).map_err(|_| RECOVERY_REQUIRED)?;
             assert_absent(&failed_candidate).map_err(|_| RECOVERY_REQUIRED)?;
 
-            fs::rename(target, &failed_candidate).map_err(|_| RECOVERY_REQUIRED)?;
+            rename_fn(target, &failed_candidate).map_err(|_| RECOVERY_REQUIRED)?;
             assert_absent(target).map_err(|_| RECOVERY_REQUIRED)?;
-            fs::rename(&backup, target).map_err(|_| RECOVERY_REQUIRED)?;
+            rename_fn(&backup, target).map_err(|_| RECOVERY_REQUIRED)?;
 
             write_journal(
                 staging,
@@ -1117,11 +1173,178 @@ pub fn recover_interrupted_swap(
     })
 }
 
+fn is_journal_tmp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".journal.json.") else {
+        return false;
+    };
+    let Some(middle) = rest.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some((pid, seq)) = middle.split_once('.') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn remove_regular_file_nofollow(path: &Path, expected_uid: u32) -> Result<()> {
+    ensure_clean_path(path).map_err(|_| UNSAFE_STAGING_PERMS)?;
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.is_file() {
+                return Err(UNSAFE_STAGING_PERMS);
+            }
+            #[cfg(unix)]
+            if meta.uid() != expected_uid {
+                return Err(UNSAFE_STAGING_PERMS);
+            }
+            #[cfg(not(unix))]
+            let _ = expected_uid;
+            fs::remove_file(path).map_err(|_| UNSAFE_STAGING_PERMS)
+        }
+        Err(_) => Err(UNSAFE_STAGING_PERMS),
+    }
+}
+
+fn remove_unswapped_tree_nofollow(root: &Path, expected_uid: u32) -> Result<()> {
+    ensure_clean_path(root).map_err(|_| UNSAFE_STAGING_PERMS)?;
+    let meta = fs::symlink_metadata(root).map_err(|_| UNSAFE_STAGING_PERMS)?;
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return Err(UNSAFE_STAGING_PERMS);
+    }
+    #[cfg(unix)]
+    if meta.uid() != expected_uid {
+        return Err(UNSAFE_STAGING_PERMS);
+    }
+    remove_unswapped_tree_nofollow_inner(root, expected_uid, 0)
+}
+
+fn remove_unswapped_tree_nofollow_inner(dir: &Path, expected_uid: u32, depth: usize) -> Result<()> {
+    if depth >= MAX_CLEANUP_DEPTH {
+        return Err(UNSAFE_STAGING_PERMS);
+    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
+    for entry in fs::read_dir(dir).map_err(|_| UNSAFE_STAGING_PERMS)? {
+        let entry = entry.map_err(|_| UNSAFE_STAGING_PERMS)?;
+        let child_path = entry.path();
+        let meta = fs::symlink_metadata(&child_path).map_err(|_| UNSAFE_STAGING_PERMS)?;
+        #[cfg(unix)]
+        if meta.uid() != expected_uid {
+            return Err(UNSAFE_STAGING_PERMS);
+        }
+        if is_reparse_or_symlink(&meta) {
+            #[cfg(windows)]
+            return Err(UNSAFE_STAGING_PERMS);
+            #[cfg(not(windows))]
+            {
+                // Internal relative bundle symlinks are unlinked without following targets.
+                fs::remove_file(&child_path).map_err(|_| UNSAFE_STAGING_PERMS)?;
+                continue;
+            }
+        }
+        if meta.is_dir() {
+            remove_unswapped_tree_nofollow_inner(&child_path, expected_uid, depth + 1)?;
+        } else if meta.is_file() {
+            fs::remove_file(&child_path).map_err(|_| UNSAFE_STAGING_PERMS)?;
+        } else {
+            return Err(UNSAFE_STAGING_PERMS);
+        }
+    }
+    fs::remove_dir(dir).map_err(|_| UNSAFE_STAGING_PERMS)
+}
+
+struct StagingInspectOutcome {
+    staging_id: DirIdentity,
+    has_part: bool,
+    has_post_part_residual: bool,
+    tmp_files: Vec<PathBuf>,
+}
+
+fn inspect_active_staging_dir(staging: &Path, uid: u32) -> Result<StagingInspectOutcome> {
+    ensure_private_dir(staging, uid)?;
+    let staging_id = capture_dir_identity(staging)?;
+
+    for entry_name in POST_STAGING_SWAP_TRACES {
+        match fs::symlink_metadata(staging.join(entry_name)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Ok(meta) if is_reparse_or_symlink(&meta) => return Err(UNSAFE_STAGING_PERMS),
+            Ok(_) | Err(_) => return Err(RECOVERY_LOCKED),
+        }
+    }
+
+    let mut has_part = false;
+    let mut has_post_part_residual = false;
+    let mut tmp_files = Vec::new();
+    for entry in fs::read_dir(staging).map_err(|_| UNSAFE_STAGING_PERMS)? {
+        let entry = entry.map_err(|_| UNSAFE_STAGING_PERMS)?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            return Err(RECOVERY_LOCKED);
+        };
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path).map_err(|_| UNSAFE_STAGING_PERMS)?;
+        if is_reparse_or_symlink(&meta) {
+            return Err(UNSAFE_STAGING_PERMS);
+        }
+        #[cfg(unix)]
+        if meta.uid() != uid {
+            return Err(UNSAFE_STAGING_PERMS);
+        }
+        match name {
+            "journal.json" => {
+                if !meta.is_file() {
+                    return Err(UNSAFE_STAGING_PERMS);
+                }
+            }
+            "artifact.part" => {
+                if !meta.is_file() {
+                    return Err(UNSAFE_STAGING_PERMS);
+                }
+                has_part = true;
+            }
+            "artifact.zip" => {
+                if !meta.is_file() {
+                    return Err(UNSAFE_STAGING_PERMS);
+                }
+                has_post_part_residual = true;
+            }
+            "extracted" | "candidate.app" => {
+                if !meta.is_dir() {
+                    return Err(UNSAFE_STAGING_PERMS);
+                }
+                has_post_part_residual = true;
+            }
+            _ if is_journal_tmp_name(name) => {
+                if !meta.is_file() || meta.len() > JOURNAL_LIMIT {
+                    return Err(UNSAFE_STAGING_PERMS);
+                }
+                tmp_files.push(entry_path);
+            }
+            _ => return Err(RECOVERY_LOCKED),
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = uid;
+    assert_dir_identity(staging, staging_id)?;
+    Ok(StagingInspectOutcome {
+        staging_id,
+        has_part,
+        has_post_part_residual,
+        tmp_files,
+    })
+}
+
 fn verify_pre_swap_failed_staging(
     staging: &Path,
     journal: &Value,
     manifest: &Manifest,
     target: &Path,
+    uid: u32,
 ) -> Result<bool> {
     if journal["state"].as_str() != Some("failed")
         || journal["version"].as_str() != Some(manifest.version())
@@ -1156,6 +1379,10 @@ fn verify_pre_swap_failed_staging(
         if is_reparse_or_symlink(&meta) {
             return Err(UNSAFE_STAGING_PERMS);
         }
+        #[cfg(unix)]
+        if meta.uid() != uid {
+            return Err(UNSAFE_STAGING_PERMS);
+        }
         if PRE_SWAP_STAGING_FILES.contains(&name) {
             if !meta.is_file() {
                 return Err(UNSAFE_STAGING_PERMS);
@@ -1164,33 +1391,45 @@ fn verify_pre_swap_failed_staging(
             if !meta.is_dir() {
                 return Err(UNSAFE_STAGING_PERMS);
             }
+        } else if is_journal_tmp_name(name) {
+            if !meta.is_file() || meta.len() > JOURNAL_LIMIT {
+                return Err(UNSAFE_STAGING_PERMS);
+            }
         } else {
             return Ok(false);
         }
     }
 
+    #[cfg(not(unix))]
+    let _ = uid;
     Ok(true)
 }
 
-fn reset_pre_swap_staging(staging: &Path, target: &Path, manifest: &Manifest) -> Result<()> {
+fn reset_staging_entries(
+    staging: &Path,
+    target: &Path,
+    manifest: &Manifest,
+    uid: u32,
+    staging_id: DirIdentity,
+    tmp_files: &[PathBuf],
+    cleanup_dirs: &[&str],
+) -> Result<()> {
+    assert_dir_identity(staging, staging_id)?;
+    for tmp_path in tmp_files {
+        remove_regular_file_nofollow(tmp_path, uid)?;
+    }
     for name in ["artifact.part", "artifact.zip"] {
-        let path = staging.join(name);
-        match fs::symlink_metadata(&path) {
+        remove_regular_file_nofollow(&staging.join(name), uid)?;
+    }
+    for dir_name in cleanup_dirs {
+        let dir_path = staging.join(dir_name);
+        match fs::symlink_metadata(&dir_path) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_file() => {
-                fs::remove_file(&path).map_err(|_| UNSAFE_STAGING_PERMS)?;
-            }
-            _ => return Err(UNSAFE_STAGING_PERMS),
+            Ok(_) => remove_unswapped_tree_nofollow(&dir_path, uid)?,
+            Err(_) => return Err(UNSAFE_STAGING_PERMS),
         }
     }
-    let extracted_root = staging.join("extracted");
-    match fs::symlink_metadata(&extracted_root) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_dir() => {
-            fs::remove_dir_all(&extracted_root).map_err(|_| UNSAFE_STAGING_PERMS)?;
-        }
-        _ => return Err(UNSAFE_STAGING_PERMS),
-    }
+    assert_dir_identity(staging, staging_id)?;
     write_journal(
         staging,
         JournalEntry {
@@ -1202,6 +1441,34 @@ fn reset_pre_swap_staging(staging: &Path, target: &Path, manifest: &Manifest) ->
             bytes_written: 0,
             reason: None,
         },
+    )
+}
+
+fn reset_pre_swap_staging(
+    staging: &Path,
+    target: &Path,
+    manifest: &Manifest,
+    uid: u32,
+) -> Result<()> {
+    let staging_id = capture_dir_identity(staging)?;
+    let mut tmp_files = Vec::new();
+    for entry in fs::read_dir(staging).map_err(|_| UNSAFE_STAGING_PERMS)? {
+        let entry = entry.map_err(|_| UNSAFE_STAGING_PERMS)?;
+        let file_name = entry.file_name();
+        if let Some(name) = file_name.to_str() {
+            if is_journal_tmp_name(name) {
+                tmp_files.push(entry.path());
+            }
+        }
+    }
+    reset_staging_entries(
+        staging,
+        target,
+        manifest,
+        uid,
+        staging_id,
+        &tmp_files,
+        &["extracted"],
     )
 }
 
@@ -1274,6 +1541,7 @@ where
     }
 
     let mut resume_offset: u64 = 0;
+    let mut part_lmeta: Option<fs::Metadata> = None;
     if let Ok(meta) = fs::symlink_metadata(&staging) {
         if is_reparse_or_symlink(&meta) || !meta.is_dir() {
             return Err(UNSAFE_STAGING_PERMS);
@@ -1286,29 +1554,42 @@ where
         }
         if state == "failed" {
             // Only clear provably pre-swap failures; post-swap or ambiguous failures keep the lock.
-            if !verify_pre_swap_failed_staging(&staging, &journal, &manifest, req.target)? {
-                return Err(Error::new(
-                    "Update transaction may have started; recovery files retained.",
-                ));
+            if !verify_pre_swap_failed_staging(&staging, &journal, &manifest, req.target, uid)? {
+                return Err(RECOVERY_LOCKED);
             }
-            reset_pre_swap_staging(&staging, req.target, &manifest)?;
+            capture_dir_identity(req.target)?;
+            reset_pre_swap_staging(&staging, req.target, &manifest, uid)?;
         } else if state != "staging"
             || journal["version"].as_str() != Some(manifest.version())
             || journal["sha256"].as_str() != Some(manifest.sha256())
             || journal["size"].as_u64() != Some(manifest.size())
             || journal["target"].as_str() != Some(&req.target.to_string_lossy())
         {
-            return Err(Error::new(
-                "Update transaction may have started; recovery files retained.",
-            ));
+            return Err(RECOVERY_LOCKED);
         } else {
-            let part_path = staging.join("artifact.part");
-            if let Ok(part_meta) = fs::symlink_metadata(&part_path) {
-                if is_reparse_or_symlink(&part_meta) || !part_meta.is_file() {
-                    return Err(UNSAFE_STAGING_PERMS);
+            capture_dir_identity(req.target)?;
+            let inspected = inspect_active_staging_dir(&staging, uid)?;
+            if inspected.has_post_part_residual {
+                reset_staging_entries(
+                    &staging,
+                    req.target,
+                    &manifest,
+                    uid,
+                    inspected.staging_id,
+                    &inspected.tmp_files,
+                    &["extracted", "candidate.app"],
+                )?;
+            } else {
+                assert_dir_identity(&staging, inspected.staging_id)?;
+                for tmp_path in &inspected.tmp_files {
+                    remove_regular_file_nofollow(tmp_path, uid)?;
                 }
-                ensure_private_file(&part_path, uid, manifest.size())?;
-                resume_offset = part_meta.len();
+                if inspected.has_part {
+                    let part_path = staging.join("artifact.part");
+                    let meta = ensure_private_file(&part_path, uid, manifest.size())?;
+                    resume_offset = meta.len();
+                    part_lmeta = Some(meta);
+                }
             }
         }
     } else {
@@ -1334,13 +1615,33 @@ where
     capture_dir_identity(req.target)?;
 
     let part_path = staging.join("artifact.part");
-    let mut part_opts = OpenOptions::new();
-    part_opts.write(true).create(true);
-    #[cfg(unix)]
-    part_opts.mode(0o600);
-    let mut part_file = part_opts
-        .open(&part_path)
-        .map_err(|_| UNSAFE_STAGING_PERMS)?;
+    let mut part_file = if let Some(expected_meta) = part_lmeta {
+        let mut part_opts = OpenOptions::new();
+        part_opts.write(true);
+        apply_nofollow_flags(&mut part_opts);
+        let file = part_opts
+            .open(&part_path)
+            .map_err(|_| UNSAFE_STAGING_PERMS)?;
+        let fmeta = file.metadata().map_err(|_| UNSAFE_STAGING_PERMS)?;
+        if is_reparse_or_symlink(&fmeta) || !fmeta.is_file() || fmeta.len() != resume_offset {
+            return Err(UNSAFE_STAGING_PERMS);
+        }
+        #[cfg(unix)]
+        if fmeta.dev() != expected_meta.dev() || fmeta.ino() != expected_meta.ino() {
+            return Err(UNSAFE_STAGING_PERMS);
+        }
+        #[cfg(not(unix))]
+        let _ = expected_meta;
+        file
+    } else {
+        let mut part_opts = OpenOptions::new();
+        part_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        part_opts.mode(0o600);
+        part_opts
+            .open(&part_path)
+            .map_err(|_| UNSAFE_STAGING_PERMS)?
+    };
     part_file
         .seek(SeekFrom::Start(resume_offset))
         .map_err(|_| UNSAFE_STAGING_PERMS)?;
@@ -2707,6 +3008,408 @@ mod tests {
                 fs::read(target.join("Contents/version.txt")).unwrap(),
                 b"1.0.0"
             );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r13_s7_retries_same_version_after_post_rename_pre_staged_crashes() {
+        let root = test_root("r13-s7-post-rename-pre-staged");
+        let good_zip = build_stored_zip(&[
+            ("Morrow Mail.app/Contents/version.txt", b"2.0.0", 0o100644),
+            (
+                "Morrow Mail.app/Contents/Resources/readme.txt",
+                b"hello",
+                0o100644,
+            ),
+        ]);
+        let zip_path = root.join("good-2.0.0.zip");
+        fs::write(&zip_path, &good_zip).unwrap();
+        let (manifest_bytes, sig, key) = sign_manifest_fixture("2.0.0", &good_zip);
+        let manifest = manifest::verify_manifest_with_key(
+            &manifest_bytes,
+            &sig,
+            manifest::Options {
+                platform: "darwin",
+                arch: "arm64",
+                current_version: "1.0.0",
+                expected_version: None,
+                highest_accepted_version: None,
+            },
+            &key,
+        )
+        .unwrap();
+
+        for label in [
+            "w1-zip-only",
+            "w2-zip-and-extracted",
+            "w3-zip-candidate-and-tmp",
+            "w4-part-and-zip-coexist",
+        ] {
+            let case_dir = root.join(label);
+            let target = case_dir.join("Morrow Mail.app");
+            let staging = case_dir.join(".morrow-update-v2.0.0");
+            fs::create_dir_all(target.join("Contents")).unwrap();
+            fs::write(target.join("Contents/version.txt"), b"1.0.0").unwrap();
+            fs::create_dir_all(&staging).unwrap();
+            #[cfg(unix)]
+            {
+                fs::set_permissions(&case_dir, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            write_journal(
+                &staging,
+                JournalEntry {
+                    state: "staging",
+                    version: manifest.version(),
+                    target: &target,
+                    sha256: manifest.sha256(),
+                    size: manifest.size(),
+                    bytes_written: manifest.size(),
+                    reason: None,
+                },
+            )
+            .unwrap();
+            fs::write(staging.join("artifact.zip"), &good_zip).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(
+                staging.join("artifact.zip"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+
+            match label {
+                "w1-zip-only" => {}
+                "w2-zip-and-extracted" => {
+                    let res_dir = staging.join("extracted/Morrow Mail.app/Contents/Resources");
+                    fs::create_dir_all(&res_dir).unwrap();
+                    fs::write(res_dir.join("readme.txt"), b"partial").unwrap();
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink("readme.txt", res_dir.join("readme-link.txt"))
+                        .unwrap();
+                }
+                "w3-zip-candidate-and-tmp" => {
+                    let cand_contents = staging.join("candidate.app/Contents");
+                    fs::create_dir_all(&cand_contents).unwrap();
+                    fs::write(cand_contents.join("version.txt"), b"2.0.0").unwrap();
+                    fs::write(staging.join(".journal.json.4242.1.tmp"), b"{}").unwrap();
+                }
+                "w4-part-and-zip-coexist" => {
+                    fs::write(staging.join("artifact.part"), &good_zip).unwrap();
+                    #[cfg(unix)]
+                    fs::set_permissions(
+                        staging.join("artifact.part"),
+                        fs::Permissions::from_mode(0o600),
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            #[cfg(unix)]
+            let old_zip_ino = fs::symlink_metadata(staging.join("artifact.zip"))
+                .unwrap()
+                .ino();
+
+            let outcome = run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key)
+                .unwrap_or_else(|e| panic!("{label} retry failed: {e}"));
+            assert_eq!(outcome.status, ExecutionStatus::Installed, "{label}");
+            assert_eq!(
+                fs::read(target.join("Contents/version.txt")).unwrap(),
+                b"2.0.0",
+                "{label}"
+            );
+            assert_eq!(
+                fs::read(staging.join("previous.app/Contents/version.txt")).unwrap(),
+                b"1.0.0",
+                "{label}"
+            );
+            let journal = read_journal(&staging, test_process_uid(&case_dir)).unwrap();
+            assert_eq!(journal["state"].as_str(), Some("installed"), "{label}");
+            assert!(fs::symlink_metadata(staging.join(".journal.json.4242.1.tmp")).is_err());
+            assert!(fs::symlink_metadata(staging.join("extracted")).is_err());
+            assert!(fs::symlink_metadata(staging.join("artifact.part")).is_err());
+            assert!(fs::symlink_metadata(staging.join("candidate.app")).is_err());
+            #[cfg(unix)]
+            assert_ne!(
+                fs::symlink_metadata(staging.join("artifact.zip"))
+                    .unwrap()
+                    .ino(),
+                old_zip_ino,
+                "{label}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r13_s7_pre_swap_staging_cleanup_fails_closed_on_swap_traces_unknown_entries_or_symlinks() {
+        let root = test_root("r13-s7-fail-closed");
+        let good_zip =
+            build_stored_zip(&[("Morrow Mail.app/Contents/version.txt", b"2.0.0", 0o100644)]);
+        let zip_path = root.join("good-2.0.0.zip");
+        fs::write(&zip_path, &good_zip).unwrap();
+        let (manifest_bytes, sig, key) = sign_manifest_fixture("2.0.0", &good_zip);
+        let manifest = manifest::verify_manifest_with_key(
+            &manifest_bytes,
+            &sig,
+            manifest::Options {
+                platform: "darwin",
+                arch: "arm64",
+                current_version: "1.0.0",
+                expected_version: None,
+                highest_accepted_version: None,
+            },
+            &key,
+        )
+        .unwrap();
+
+        let make_staging_case = |label: &str| {
+            let case_dir = root.join(label);
+            let target = case_dir.join("Morrow Mail.app");
+            let staging = case_dir.join(".morrow-update-v2.0.0");
+            fs::create_dir_all(target.join("Contents")).unwrap();
+            fs::write(target.join("Contents/version.txt"), b"1.0.0").unwrap();
+            fs::create_dir_all(&staging).unwrap();
+            #[cfg(unix)]
+            {
+                fs::set_permissions(&case_dir, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            write_journal(
+                &staging,
+                JournalEntry {
+                    state: "staging",
+                    version: manifest.version(),
+                    target: &target,
+                    sha256: manifest.sha256(),
+                    size: manifest.size(),
+                    bytes_written: manifest.size(),
+                    reason: None,
+                },
+            )
+            .unwrap();
+            fs::write(staging.join("artifact.zip"), &good_zip).unwrap();
+            (case_dir, target, staging)
+        };
+
+        // 1. Any post-staging swap trace blocks cleanup and preserves trace + artifact.zip.
+        for trace in POST_STAGING_SWAP_TRACES {
+            let (_case_dir, target, staging) = make_staging_case(&format!("trace-{trace}"));
+            let trace_path = staging.join(trace);
+            if trace.ends_with(".app") {
+                fs::create_dir_all(trace_path.join("Contents")).unwrap();
+                fs::write(trace_path.join("Contents/marker.txt"), b"trace").unwrap();
+            } else {
+                fs::write(&trace_path, b"trace").unwrap();
+            }
+            let err = run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key).unwrap_err();
+            assert_eq!(err, RECOVERY_LOCKED, "trace={trace}");
+            assert!(fs::symlink_metadata(&trace_path).is_ok(), "trace={trace}");
+            assert!(
+                fs::symlink_metadata(staging.join("artifact.zip")).is_ok(),
+                "trace={trace}"
+            );
+            assert_eq!(
+                fs::read(target.join("Contents/version.txt")).unwrap(),
+                b"1.0.0"
+            );
+        }
+
+        // 2. Unknown file in staging fails closed without deleting unexpected.bin or artifact.zip.
+        {
+            let (_case_dir, target, staging) = make_staging_case("unknown-entry");
+            let unknown_path = staging.join("unexpected.bin");
+            fs::write(&unknown_path, b"keep-me").unwrap();
+            let err = run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key).unwrap_err();
+            assert_eq!(err, RECOVERY_LOCKED);
+            assert_eq!(fs::read(&unknown_path).unwrap(), b"keep-me");
+            assert!(fs::symlink_metadata(staging.join("artifact.zip")).is_ok());
+        }
+
+        // 3. Symlinks in staging reject with UNSAFE_STAGING_PERMS and leave external decoys untouched.
+        #[cfg(unix)]
+        {
+            let decoy_dir = root.join("external-decoy-dir");
+            fs::create_dir_all(&decoy_dir).unwrap();
+            fs::write(decoy_dir.join("keep.txt"), b"decoy-dir-content").unwrap();
+            let decoy_file = root.join("external-decoy-file.bin");
+            fs::write(&decoy_file, b"decoy-file-content").unwrap();
+
+            for (label, entry_name, is_file) in [
+                ("sym-artifact-zip", "artifact.zip", true),
+                ("sym-extracted", "extracted", false),
+                ("sym-candidate", "candidate.app", false),
+            ] {
+                let (_case_dir, target, staging) = make_staging_case(label);
+                if entry_name == "artifact.zip" {
+                    fs::remove_file(staging.join("artifact.zip")).unwrap();
+                }
+                let entry_path = staging.join(entry_name);
+                if is_file {
+                    std::os::unix::fs::symlink(&decoy_file, &entry_path).unwrap();
+                } else {
+                    std::os::unix::fs::symlink(&decoy_dir, &entry_path).unwrap();
+                }
+                let err =
+                    run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key).unwrap_err();
+                assert_eq!(err, UNSAFE_STAGING_PERMS, "{label}");
+                assert_eq!(
+                    fs::read(&decoy_file).unwrap(),
+                    b"decoy-file-content",
+                    "{label}"
+                );
+                assert_eq!(
+                    fs::read(decoy_dir.join("keep.txt")).unwrap(),
+                    b"decoy-dir-content",
+                    "{label}"
+                );
+            }
+
+            // Internal symlink inside extracted/ must unlink only the link without touching decoy_dir.
+            let tree_dir = root.join("inner-symlink-tree");
+            fs::create_dir_all(&tree_dir).unwrap();
+            std::os::unix::fs::symlink(&decoy_dir, tree_dir.join("escape-link")).unwrap();
+            remove_unswapped_tree_nofollow(&tree_dir, test_process_uid(&root)).unwrap();
+            assert!(fs::symlink_metadata(&tree_dir).is_err());
+            assert_eq!(
+                fs::read(decoy_dir.join("keep.txt")).unwrap(),
+                b"decoy-dir-content"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r13_s7_pre_launch_rollback_failure_retains_swapping_state_for_recovery() {
+        let root = test_root("r13-s7-rollback-fail");
+        let good_zip =
+            build_stored_zip(&[("Morrow Mail.app/Contents/version.txt", b"2.0.0", 0o100644)]);
+        let zip_path = root.join("good-2.0.0.zip");
+        fs::write(&zip_path, &good_zip).unwrap();
+        let (manifest_bytes, sig, key) = sign_manifest_fixture("2.0.0", &good_zip);
+        let manifest = manifest::verify_manifest_with_key(
+            &manifest_bytes,
+            &sig,
+            manifest::Options {
+                platform: "darwin",
+                arch: "arm64",
+                current_version: "1.0.0",
+                expected_version: None,
+                highest_accepted_version: None,
+            },
+            &key,
+        )
+        .unwrap();
+
+        let setup_case = |label: &str| {
+            let case_dir = root.join(label);
+            let target = case_dir.join("Morrow Mail.app");
+            let staging = case_dir.join(".morrow-update-v2.0.0");
+            let staged = staging.join("candidate.app");
+            fs::create_dir_all(target.join("Contents")).unwrap();
+            fs::write(target.join("Contents/version.txt"), b"1.0.0").unwrap();
+            fs::create_dir_all(staged.join("Contents")).unwrap();
+            fs::write(staged.join("Contents/version.txt"), b"2.0.0").unwrap();
+            #[cfg(unix)]
+            {
+                fs::set_permissions(&case_dir, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            (case_dir, target, staging, staged)
+        };
+
+        // 1a. move-in fails AND rollback fails -> keeps state == "swapping", then recover_interrupted_swap restores 1.0.0.
+        for via_execute in [false, true] {
+            let label = if via_execute {
+                "fail-both-execute-recover"
+            } else {
+                "fail-both-direct-recover"
+            };
+            let (case_dir, target, staging, staged) = setup_case(label);
+            let mut step = 0usize;
+            let err = replace_and_verify_with_rename(
+                &target,
+                &staged,
+                &staging,
+                &manifest,
+                |_, _| HealthStatus::Healthy,
+                |from, to| {
+                    step += 1;
+                    match step {
+                        1 => fs::rename(from, to),
+                        2 => Err(io::Error::other("injected move-in failure")),
+                        3 => Err(io::Error::other("injected rollback failure")),
+                        _ => unreachable!("unexpected rename step {step}"),
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, RECOVERY_REQUIRED);
+            assert_eq!(err.code, Some("UPDATE_RECOVERY_REQUIRED"));
+            assert!(fs::symlink_metadata(&target).is_err());
+            assert_eq!(
+                fs::read(staging.join("previous.app/Contents/version.txt")).unwrap(),
+                b"1.0.0"
+            );
+
+            let uid = test_process_uid(&case_dir);
+            let journal = read_journal(&staging, uid).unwrap();
+            assert_eq!(journal["state"].as_str(), Some("swapping"));
+            assert_eq!(
+                journal["reason"].as_str(),
+                Some("pre-launch-rollback-failed")
+            );
+
+            let recovered = if via_execute {
+                run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key).unwrap()
+            } else {
+                recover_interrupted_swap(&target, &staging, "darwin").unwrap()
+            };
+            assert_eq!(recovered.status, ExecutionStatus::RecoveredRollback);
+            assert_eq!(
+                fs::read(target.join("Contents/version.txt")).unwrap(),
+                b"1.0.0"
+            );
+            let post_journal = read_journal(&staging, uid).unwrap();
+            assert_eq!(post_journal["state"].as_str(), Some("rolled-back"));
+            assert_eq!(
+                post_journal["reason"].as_str(),
+                Some("interrupted-swap-recovered")
+            );
+        }
+
+        // 2. Control: move-in fails AND rollback succeeds -> restores target and writes state == "rolled-back".
+        {
+            let (case_dir, target, staging, staged) = setup_case("control-rollback-ok");
+            let mut step = 0usize;
+            let err = replace_and_verify_with_rename(
+                &target,
+                &staged,
+                &staging,
+                &manifest,
+                |_, _| HealthStatus::Healthy,
+                |from, to| {
+                    step += 1;
+                    match step {
+                        1 | 3 => fs::rename(from, to),
+                        2 => Err(io::Error::other("injected move-in failure")),
+                        _ => unreachable!("unexpected rename step {step}"),
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), "Failed moving candidate to target.");
+            assert_eq!(
+                fs::read(target.join("Contents/version.txt")).unwrap(),
+                b"1.0.0"
+            );
+            let journal = read_journal(&staging, test_process_uid(&case_dir)).unwrap();
+            assert_eq!(journal["state"].as_str(), Some("rolled-back"));
+            assert_eq!(journal["reason"].as_str(), Some("pre-launch-swap-error"));
         }
 
         let _ = fs::remove_dir_all(&root);
