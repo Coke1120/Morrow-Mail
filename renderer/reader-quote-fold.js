@@ -12,9 +12,23 @@
     return fold;
   }
 
+  function isHiddenQuote(node, root) {
+    const view = root.ownerDocument.defaultView;
+    for (let cur = node; cur && cur !== root; cur = cur.parentElement) {
+      if (cur.hidden || cur.style?.display === "none") return true;
+      const style = view?.getComputedStyle?.(cur);
+      if (!style) continue;
+      if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse"
+        || style.contentVisibility === "hidden" || (style.opacity !== "" && Number(style.opacity) === 0)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function foldHtml(root) {
     const quotes = Array.from(root.querySelectorAll("blockquote"))
-      .filter(quote => quote.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }));
+      .filter(quote => !isHiddenQuote(quote, root));
     for (const quote of quotes) {
       const fold = disclosure(root.ownerDocument);
       quote.before(fold);
@@ -27,7 +41,14 @@
     const paragraphs = text.split(/\n\s*\n/).filter(part => part.trim());
     let inSignature = false;
     for (const [index, block] of Array.from(root.children).entries()) {
-      const lines = paragraphs[index].split("\n");
+      const paragraph = paragraphs[index];
+      if (!paragraph) continue;
+      const rawLines = paragraph.split("\n");
+      let startLine = 0;
+      while (startLine < rawLines.length && !rawLines[startLine].trim()) startLine++;
+      let endLine = rawLines.length - 1;
+      while (endLine >= startLine && !rawLines[endLine].trim()) endLine--;
+      const lines = rawLines.slice(startLine, endLine + 1);
       const kinds = lines.map(line => {
         if (/^-- \r?$/.test(line)) inSignature = true;
         return !inSignature && /^ {0,3}>(?:[> \t\r]|$)/.test(line);
