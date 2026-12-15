@@ -16,9 +16,9 @@ function documentFor(html) {
     listeners.get(this).set(name, cb);
     return origAdd.call(this, name, cb, opts);
   };
-  window.Element.prototype.fire = async function (name) {
+  window.Element.prototype.fire = async function (name, event = {}) {
     if (name === "click" && this.disabled) return;
-    await listeners.get(this)?.get(name)?.({ target: this });
+    await listeners.get(this)?.get(name)?.({ target: this, preventDefault() {}, ...event });
   };
   Object.defineProperty(window.HTMLSelectElement.prototype, "options", {
     get() { return [...this.querySelectorAll("option")]; },
@@ -72,12 +72,33 @@ async function run() {
   assert.equal($("chatgpt-panel").hidden, true);
   assert.equal($("ai-base").value, config.baseUrl);
   assert.equal(ui.run("aiDirty()"), false);
+  assert.ok($("ai-automatic-card"));
+  assert.equal($("ai-automatic-card").dataset.state, "off");
+  assert.equal($("ai-automatic-badge").textContent, "Off");
+  assert.equal($("ai-automatic-badge").dataset.state, "off");
+  assert.equal($("ai-automatic-manual").getAttribute("aria-pressed"), "true");
+  assert.equal($("ai-automatic-manual").classList.contains("is-active"), true);
+  assert.equal($("ai-automatic-manual").disabled, false);
+  assert.equal($("ai-automatic-background").getAttribute("aria-pressed"), "false");
+  assert.equal($("ai-automatic-background").classList.contains("is-active"), false);
+  assert.equal($("ai-automatic-background").disabled, false);
+  assert.equal($("ai-automatic-processing").hidden, true);
+  assert.equal($("ai-automatic-status").textContent, "");
   $("ai-auth-mode").value = "chatgpt"; await $("ai-auth-mode").fire("change");
   assert.equal($("chatgpt-panel").hidden, false);
   assert.equal($("chatgpt-login").textContent, "Continue with ChatGPT");
   assert.equal(calls.filter(row => row.channel === "host:chatgptStart").length, 0, "selecting the option never opens the browser");
   assert.equal($("ai-api-key-field").hidden, true);
   assert.equal($("ai-automatic-processing").value, "manual");
+  assert.equal($("ai-automatic-manual").disabled, true);
+  assert.equal($("ai-automatic-background").disabled, true);
+  assert.match($("ai-automatic-status").textContent, /Save your AI connection changes before turning on Run background AI/);
+  ui.run("chatgptSettings.focusAutomaticProcessing()");
+  assert.equal($("ai-automatic-card").classList.contains("is-highlighted"), true);
+  assert.equal(document.activeElement, $("ai-automatic-card"));
+  $("ai-automatic-manual").focus();
+  await $("ai-automatic-segmented").fire("keydown", { target: $("ai-automatic-manual"), key: "ArrowRight" });
+  assert.notEqual(document.activeElement, $("ai-automatic-background"));
   assert.equal(ui.run("aiDirty()"), true);
   snapshot = { ...snapshot, available: false, message: "Synthetic secure storage locked" };
   await $("chatgpt-refresh").fire("click");
@@ -120,10 +141,18 @@ async function run() {
   assert.equal(config.authMode, "chatgpt"); assert.equal(config.chatgptModel, "synthetic-sol");
   assert.equal(config.baseUrl, "https://synthetic.invalid/v1"); assert.equal(config.model, "original-model");
   await new Promise(done => setImmediate(done));
+  assert.equal($("ai-automatic-manual").disabled, false);
+  assert.equal($("ai-automatic-background").disabled, false);
+  assert.equal($("ai-automatic-status").textContent, "");
   $("ai-automatic-processing").value = "automatic";
   await $("ai-automatic-processing").fire("change");
   assert.equal(calls.at(-1).input.background, true);
   assert.equal($("ai-automatic-processing").value, "automatic");
+  assert.equal($("ai-automatic-badge").textContent, "On");
+  assert.equal($("ai-automatic-badge").dataset.state, "on");
+  assert.equal($("ai-automatic-card").dataset.state, "on");
+  assert.equal($("ai-automatic-manual").getAttribute("aria-pressed"), "false");
+  assert.equal($("ai-automatic-background").getAttribute("aria-pressed"), "true");
   await ui.run("testAiConnection()");
   assert.equal(calls.at(-1).input.authMode, "chatgpt");
   assert.equal(calls.at(-1).input.chatgptModel, "synthetic-sol");
@@ -132,6 +161,11 @@ async function run() {
   $("ai-automatic-processing").value = "manual";
   await $("ai-automatic-processing").fire("change");
   assert.equal($("ai-automatic-processing").value, "manual");
+  assert.equal($("ai-automatic-badge").textContent, "Off");
+  assert.equal($("ai-automatic-badge").dataset.state, "off");
+  assert.equal($("ai-automatic-card").dataset.state, "off");
+  assert.equal($("ai-automatic-manual").getAttribute("aria-pressed"), "true");
+  assert.equal($("ai-automatic-background").getAttribute("aria-pressed"), "false");
   $("ai-auth-mode").value = "api_key"; await $("ai-auth-mode").fire("change");
   await ui.run("saveAiSettings()");
   assert.equal($("chatgpt-panel").hidden, true);
@@ -154,6 +188,80 @@ async function run() {
   $("ai-automatic-processing").value = "manual";
   await $("ai-automatic-processing").fire("change");
   assert.equal($("ai-automatic-processing").value, "manual");
+  // Direct segmented button clicks, keyboard navigation, and focusAutomaticProcessing() highlight lifecycle.
+  await $("ai-automatic-background").fire("click");
+  assert.equal(calls.at(-1).channel, "host:aiConsentGrant");
+  assert.equal(calls.at(-1).input.background, true);
+  assert.equal($("ai-automatic-processing").value, "automatic");
+  assert.equal($("ai-automatic-badge").textContent, "On");
+  assert.equal($("ai-automatic-badge").dataset.state, "on");
+  assert.equal($("ai-automatic-card").dataset.state, "on");
+  assert.equal($("ai-automatic-background").getAttribute("aria-pressed"), "true");
+  assert.equal($("ai-automatic-background").classList.contains("is-active"), true);
+  assert.equal($("ai-automatic-manual").getAttribute("aria-pressed"), "false");
+  assert.equal($("ai-automatic-status").textContent, "");
+  ui.run("chatgptSettings.focusAutomaticProcessing()");
+  assert.equal($("ai-automatic-card").classList.contains("is-highlighted"), true);
+  assert.equal(document.activeElement, $("ai-automatic-manual"));
+  await $("ai-automatic-manual").fire("click");
+  assert.equal(calls.at(-1).channel, "host:aiConsentRevoke");
+  assert.equal($("ai-automatic-processing").value, "manual");
+  assert.equal($("ai-automatic-badge").textContent, "Off");
+  assert.equal($("ai-automatic-badge").dataset.state, "off");
+  assert.equal($("ai-automatic-card").dataset.state, "off");
+  assert.equal($("ai-automatic-manual").getAttribute("aria-pressed"), "true");
+  assert.equal($("ai-automatic-manual").classList.contains("is-active"), true);
+  assert.equal($("ai-automatic-background").getAttribute("aria-pressed"), "false");
+  let scrollArgs = null;
+  $("ai-automatic-card").scrollIntoView = opts => { scrollArgs = opts; };
+  ui.run("chatgptSettings.focusAutomaticProcessing()");
+  assert.equal(scrollArgs?.block, "center");
+  assert.equal(scrollArgs?.behavior, "smooth");
+  assert.equal($("ai-automatic-card").classList.contains("is-highlighted"), true);
+  assert.equal(document.activeElement, $("ai-automatic-background"));
+  await $("ai-automatic-segmented").fire("keydown", { target: $("ai-automatic-background"), key: "ArrowLeft" });
+  assert.equal(document.activeElement, $("ai-automatic-manual"));
+  await $("ai-automatic-segmented").fire("keydown", { target: $("ai-automatic-manual"), key: "ArrowRight" });
+  assert.equal(document.activeElement, $("ai-automatic-background"));
+  await $("ai-automatic-segmented").fire("keydown", { target: $("ai-automatic-background"), key: "Home" });
+  assert.equal(document.activeElement, $("ai-automatic-manual"));
+  await $("ai-automatic-segmented").fire("keydown", { target: $("ai-automatic-manual"), key: "End" });
+  assert.equal(document.activeElement, $("ai-automatic-background"));
+  ui.run("chatgptSettings.dispose()");
+  assert.equal($("ai-automatic-card").classList.contains("is-highlighted"), false);
+  // Verify 1800ms highlight timer auto-clears and dispose() cancels pending timers cleanly.
+  const timerDoc = documentFor(setup);
+  const timers = new Map();
+  let nextTimerId = 10;
+  const clearedIds = [];
+  const timerCtx = vm.createContext({
+    document: timerDoc,
+    window: {},
+    setTimeout(fn, ms) { const id = ++nextTimerId; timers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { clearedIds.push(id); timers.delete(id); },
+  });
+  vm.runInContext(component, timerCtx);
+  const timerMount = timerCtx.window.morrowChatgptSettings.mount({
+    container: timerDoc.getElementById("ai-account-settings"),
+    consentContainer: timerDoc.getElementById("ai-data-settings"),
+    invoke: async ch => ch === "host:aiConsentStatus" ? { ready: true, background: false, token: "t" } : { accounts: [], activeId: "" },
+  });
+  await timerMount.load({ authMode: "api_key" });
+  timerMount.focusAutomaticProcessing();
+  const cardEl = timerDoc.getElementById("ai-automatic-card");
+  assert.equal(cardEl.classList.contains("is-highlighted"), true);
+  const firstTimer = [...timers.entries()].find(([, entry]) => entry.ms === 1800);
+  assert.ok(firstTimer);
+  timers.delete(firstTimer[0]);
+  firstTimer[1].fn();
+  assert.equal(cardEl.classList.contains("is-highlighted"), false);
+  timerMount.focusAutomaticProcessing();
+  assert.equal(cardEl.classList.contains("is-highlighted"), true);
+  const secondId = [...timers.entries()].find(([, entry]) => entry.ms === 1800)?.[0];
+  assert.ok(secondId);
+  timerMount.dispose();
+  assert.ok(clearedIds.includes(secondId));
+  assert.equal(cardEl.classList.contains("is-highlighted"), false);
   const feature = require("../renderer/features-catalog").items.find(row => row.id === "ai-connection");
   assert.ok(feature);
   for (const claim of ["Sign in with ChatGPT", "Run background AI", "Timeline and Case", "one-time callback"]) assert.ok(feature.blurb.includes(claim), claim);
@@ -168,6 +276,7 @@ async function run() {
   assert.ok(setup.includes('id="ai-account-settings"'));
   assert.ok(setup.includes("Save the connection before testing it."));
   assert.ok(!/localStorage|sessionStorage|console\./.test(component));
+  assert.ok(!/type\s*=\s*["']checkbox["']|\sstyle\s*=/.test(component));
   // Execute the actual native Setup controller with the same shared component.
   // This checks its renderer logic; it does not instantiate an Electron window.
   const setupDoc = documentFor(setup);
@@ -181,15 +290,29 @@ async function run() {
   vm.runInContext(component, setupContext);
   vm.runInContext(fs.readFileSync(require.resolve("../renderer/ai-setup.js"), "utf8"), setupContext);
   await new Promise(done => setImmediate(done));
+  assert.ok(setupDoc.getElementById("ai-automatic-card"));
+  assert.equal(setupDoc.getElementById("ai-automatic-badge").textContent, "Off");
+  assert.equal(setupDoc.getElementById("ai-automatic-manual").getAttribute("aria-pressed"), "true");
+  assert.equal(setupDoc.getElementById("ai-automatic-background").getAttribute("aria-pressed"), "false");
+  assert.equal(setupDoc.getElementById("ai-automatic-processing").hidden, true);
   assert.equal(setupDoc.getElementById("ai-auth-mode").value, "api_key");
   assert.equal(setupDoc.getElementById("ai-auth-mode").options.find(row => row.value === "chatgpt").textContent, "Sign in with ChatGPT");
   setupDoc.getElementById("ai-auth-mode").value = "chatgpt";
   await setupDoc.getElementById("ai-auth-mode").fire("change");
   assert.equal(setupDoc.getElementById("api-fields").hidden, true);
+  assert.equal(setupDoc.getElementById("ai-automatic-background").disabled, true);
   await setupDoc.getElementById("fetch").onclick();
   setupDoc.getElementById("chatgpt-model").value = "synthetic-sol";
   await setupDoc.getElementById("save").onclick();
   assert.equal(config.authMode, "chatgpt");
+  await new Promise(done => setImmediate(done));
+  assert.equal(setupDoc.getElementById("ai-automatic-background").disabled, false);
+  await setupDoc.getElementById("ai-automatic-background").fire("click");
+  assert.equal(setupDoc.getElementById("ai-automatic-badge").textContent, "On");
+  assert.equal(setupDoc.getElementById("ai-automatic-background").getAttribute("aria-pressed"), "true");
+  await setupDoc.getElementById("ai-automatic-manual").fire("click");
+  assert.equal(setupDoc.getElementById("ai-automatic-badge").textContent, "Off");
+  assert.equal(setupDoc.getElementById("ai-automatic-manual").getAttribute("aria-pressed"), "true");
   await setupDoc.getElementById("test").onclick();
   assert.equal(calls.at(-1).input.authMode, "chatgpt");
   assert.equal(calls.at(-1).input.chatgptModel, "synthetic-sol");
