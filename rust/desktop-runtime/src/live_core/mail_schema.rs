@@ -14,6 +14,7 @@ const LIVE_BUSY_TIMEOUT_MS: u64 = 5_000;
 const LARGE_MESSAGES_THRESHOLD_OFFSET: i64 = 2_000;
 const LEGACY_HEAL_STATE_KEY: &str = "legacy_heal_v1";
 const DEFERRED_INDEXES_STATE_KEY: &str = "deferred_indexes_v1";
+const BODY_FILL_INDEX_STATE_KEY: &str = "body_fill_index_v1";
 
 const CORE_TABLES_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS morrow_storage (
@@ -574,7 +575,8 @@ pub(crate) fn needs_deferred_mail_schema_maintenance(conn: &Connection) -> bool 
         return true;
     }
     !(schema_state_flag(conn, LEGACY_HEAL_STATE_KEY)
-        && schema_state_flag(conn, DEFERRED_INDEXES_STATE_KEY))
+        && schema_state_flag(conn, DEFERRED_INDEXES_STATE_KEY)
+        && schema_state_flag(conn, BODY_FILL_INDEX_STATE_KEY))
 }
 
 pub(crate) fn apply_deferred_mail_schema_maintenance(conn: &mut Connection) -> Result<bool, String> {
@@ -598,6 +600,11 @@ pub(crate) fn apply_deferred_mail_schema_maintenance(conn: &mut Connection) -> R
     if !schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY) {
         db::ensure_deferred_mail_indexes(&tx)?;
         set_schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY)?;
+        did_work = true;
+    }
+    if !schema_state_flag(&tx, BODY_FILL_INDEX_STATE_KEY) {
+        db::ensure_body_fill_mail_index(&tx)?;
+        set_schema_state_flag(&tx, BODY_FILL_INDEX_STATE_KEY)?;
         did_work = true;
     }
 
@@ -684,6 +691,8 @@ pub(crate) fn ensure_live_mail_db_with_options(
         set_schema_state_flag(&tx, LEGACY_HEAL_STATE_KEY)?;
         indexed += db::ensure_deferred_mail_indexes(&tx)?;
         set_schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY)?;
+        indexed += db::ensure_body_fill_mail_index(&tx)?;
+        set_schema_state_flag(&tx, BODY_FILL_INDEX_STATE_KEY)?;
     } else if force_heal {
         let _ = tx.execute(
             "DELETE FROM mail_schema_state WHERE key = ?1",
