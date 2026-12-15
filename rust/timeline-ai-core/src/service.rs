@@ -159,7 +159,6 @@ impl TimelineResultCache {
 struct ProfileTimelineState {
     session_nonce: String,
     migrated_db_path: Option<PathBuf>,
-    http_client: Option<reqwest::Client>,
     manifests: HashMap<String, ManifestEntry>,
     jobs: HashMap<String, ActiveJob>,
     result_cache: TimelineResultCache,
@@ -172,7 +171,6 @@ impl ProfileTimelineState {
             session_nonce: new_uuid_v4()
                 .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?,
             migrated_db_path: None,
-            http_client: None,
             manifests: HashMap::new(),
             jobs: HashMap::new(),
             result_cache: TimelineResultCache::default(),
@@ -181,25 +179,13 @@ impl ProfileTimelineState {
     }
 }
 
-fn shared_http_client(
-    st: &Arc<Mutex<ProfileTimelineState>>,
-) -> Result<reqwest::Client, TimelineError> {
-    if let Some(client) = st
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .http_client
-        .clone()
-    {
-        return Ok(client);
-    }
-    let built = reqwest::Client::builder()
+fn build_timeline_http_client() -> Result<reqwest::Client, TimelineError> {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(MAX_TIMELINE_CONCURRENCY)
         .pool_idle_timeout(Duration::from_secs(20))
         .build()
-        .map_err(|_| TimelineError::new("timeline-failed", "HTTP client error."))?;
-    let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(lock.http_client.get_or_insert(built).clone())
+        .map_err(|_| TimelineError::new("timeline-failed", "HTTP client error."))
 }
 
 fn ensure_timeline_db_ready(
@@ -2816,7 +2802,7 @@ fn run_generation_worker(
             .enable_all()
             .build()
             .map_err(|_| TimelineError::new("timeline-failed", "Async runtime error."))?;
-        let client = shared_http_client(&st)?;
+        let client = build_timeline_http_client()?;
 
         let source_texts = Arc::new(
             entry
@@ -2829,7 +2815,7 @@ fn run_generation_worker(
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_TIMELINE_CONCURRENCY));
         let ai_cfg_arc = Arc::new(ai_cfg);
 
-        let (sorted_events_json, case_report) = rt.block_on(async {
+        let async_outcome = rt.block_on(async {
             let total_chunks = plan_chunks_ref.chunks().len();
             let mut all_candidates: Vec<Candidate> = Vec::new();
             if total_chunks > 0 {
@@ -3116,8 +3102,10 @@ fn run_generation_worker(
             };
 
             Ok::<_, TimelineError>((sorted_events_json, case_report))
-        })?;
+        });
+        drop(client);
         drop(rt);
+        let (sorted_events_json, case_report) = async_outcome?;
 
         let schema_version = if case_mode { "1.1.0" } else { "1.0.0" };
         let timeline_id = new_uuid_v4()
@@ -3224,8 +3212,10 @@ async fn read_timeline_bounded_bytes(
     loop {
         let cancel_notified = notify.notified();
         tokio::pin!(cancel_notified);
+        cancel_notified.as_mut().enable();
         let abort_notified = usage.abort_notified();
         tokio::pin!(abort_notified);
+        abort_notified.as_mut().enable();
         usage.check_active()?;
         let next_chunk = tokio::select! {
             _ = &mut cancel_notified => {
@@ -3567,8 +3557,10 @@ async fn acquire_permit_or_abort<'a>(
 ) -> Result<tokio::sync::SemaphorePermit<'a>, TimelineError> {
     let cancel_notified = notify.notified();
     tokio::pin!(cancel_notified);
+    cancel_notified.as_mut().enable();
     let abort_notified = usage.abort_notified();
     tokio::pin!(abort_notified);
+    abort_notified.as_mut().enable();
     usage.check_active()?;
     let permit = tokio::select! {
         _ = &mut cancel_notified => {
@@ -3689,8 +3681,10 @@ async fn call_model_with_retry<T>(
 
         let cancel_notified = notify.notified();
         tokio::pin!(cancel_notified);
+        cancel_notified.as_mut().enable();
         let abort_notified = usage.abort_notified();
         tokio::pin!(abort_notified);
+        abort_notified.as_mut().enable();
         usage.check_active()?;
         let resp = tokio::select! {
             _ = &mut cancel_notified => {
@@ -6852,11 +6846,10 @@ mod tests {
         Arc<AtomicUsize>,
         std::thread::JoinHandle<()>,
     ) {
-        use std::io::{Read, Write};
+        use std::io::{ErrorKind, Read, Write};
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -6872,8 +6865,12 @@ mod tests {
             while !stop_bg.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if stop_bg.load(Ordering::SeqCst) {
+                            drop(stream);
+                            break;
+                        }
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                         let stop_c = Arc::clone(&stop_bg);
                         let count_c = Arc::clone(&req_count_bg);
                         let inflight_c = Arc::clone(&inflight);
@@ -6883,13 +6880,30 @@ mod tests {
                             let mut raw = Vec::new();
                             let mut buf = [0u8; 32 * 1024];
                             while !stop_c.load(Ordering::SeqCst) {
+                                let wait_started = Instant::now();
                                 let header_end = loop {
+                                    if stop_c.load(Ordering::SeqCst) {
+                                        break None;
+                                    }
                                     if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                                         break Some(pos + 4);
                                     }
                                     match stream.read(&mut buf) {
-                                        Ok(0) | Err(_) => break None,
+                                        Ok(0) => break None,
                                         Ok(n) => raw.extend_from_slice(&buf[..n]),
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            if stop_c.load(Ordering::SeqCst)
+                                                || wait_started.elapsed() >= Duration::from_secs(2)
+                                            {
+                                                break None;
+                                            }
+                                        }
+                                        Err(_) => break None,
                                     }
                                 };
                                 let Some(h_end) = header_end else {
@@ -6913,9 +6927,25 @@ mod tests {
                                     })
                                 });
                                 while raw.len() < h_end + cl {
+                                    if stop_c.load(Ordering::SeqCst) {
+                                        break;
+                                    }
                                     match stream.read(&mut buf) {
-                                        Ok(0) | Err(_) => break,
+                                        Ok(0) => break,
                                         Ok(n) => raw.extend_from_slice(&buf[..n]),
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            if stop_c.load(Ordering::SeqCst)
+                                                || wait_started.elapsed() >= Duration::from_secs(2)
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => break,
                                     }
                                 }
                                 if raw.len() < h_end + cl {
@@ -6952,9 +6982,6 @@ mod tests {
                             }
                         }));
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
                     Err(_) => break,
                 }
             }
@@ -6964,6 +6991,16 @@ mod tests {
         });
 
         (addr, stop, req_count, peak_inflight, handle)
+    }
+
+    fn stop_concurrent_http_test_server(
+        addr: std::net::SocketAddr,
+        stop: &AtomicBool,
+        server: std::thread::JoinHandle<()>,
+    ) {
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
     }
 
     #[test]
@@ -6981,7 +7018,11 @@ mod tests {
                     .iter()
                     .any(|r| r["subject"].as_str() == Some("T7 Msg 00"));
                 if !is_warmup {
-                    std::thread::sleep(Duration::from_millis(if is_first_chunk { 95 } else { 80 }));
+                    std::thread::sleep(Duration::from_millis(if is_first_chunk {
+                        180
+                    } else {
+                        160
+                    }));
                 }
                 let events: Vec<Value> = rows
                     .iter()
@@ -7040,7 +7081,7 @@ mod tests {
             secrets: HashMap::new(),
             events: Vec::new(),
         };
-        // Warm ProfileTimelineState.http_client once before timing the 12-chunk run (and test reuse across runtime Drops).
+        // Warm worker path once before timing the 12-chunk run.
         let prep_warm = handle_prepare(
             &mut host,
             &json!({
@@ -7110,10 +7151,10 @@ mod tests {
             (2..=MAX_TIMELINE_CONCURRENCY).contains(&peak),
             "expected 2 <= peak_inflight <= 4, got {peak}"
         );
-        // Serial baseline = 12 * 80 ms = 960 ms; require >= 2.5x speedup (<= 384 ms).
+        // Serial baseline = 12 * 160 ms = 1920 ms; require >= 2.5x speedup (<= 768 ms).
         assert!(
-            elapsed.as_secs_f64() * 2.5 <= 0.96,
-            "expected >= 2.5x speedup vs 960ms serial baseline, elapsed={:?}",
+            elapsed.as_secs_f64() * 2.5 <= 1.92,
+            "expected >= 2.5x speedup vs 1920ms serial baseline, elapsed={:?}",
             elapsed
         );
 
@@ -7145,7 +7186,7 @@ mod tests {
             );
         }
 
-        // Verify shared reqwest::Client remains healthy across sequential worker runtime Drops.
+        // Verify worker-scoped reqwest::Client stays clean across sequential worker runtime Drops.
         let prep2 = handle_prepare(
             &mut host,
             &json!({
@@ -7166,8 +7207,7 @@ mod tests {
         let ev2 = wait_job_terminal(&mut host, gen2["jobId"].as_str().unwrap());
         assert_eq!(ev2["phase"], "completed", "sequential reuse failed: {ev2}");
 
-        stop.store(true, Ordering::SeqCst);
-        let _ = server.join();
+        stop_concurrent_http_test_server(addr, &stop, server);
     }
 
     #[test]
@@ -7263,7 +7303,7 @@ mod tests {
                     if seq == 1 {
                         return (500, json!({ "error": "boom" }).to_string());
                     }
-                    std::thread::sleep(Duration::from_millis(350));
+                    std::thread::sleep(Duration::from_millis(800));
                     (
                         200,
                         json!({
@@ -7276,7 +7316,7 @@ mod tests {
                         .to_string(),
                     )
                 } else {
-                    std::thread::sleep(Duration::from_millis(600));
+                    std::thread::sleep(Duration::from_millis(1200));
                     (
                         200,
                         json!({
@@ -7376,8 +7416,8 @@ mod tests {
             per_mode_seq.load(Ordering::SeqCst)
         );
         assert!(
-            fail_elapsed < Duration::from_millis(280),
-            "expected in-flight 350ms requests to abort immediately, took {:?}",
+            fail_elapsed < Duration::from_millis(500),
+            "expected in-flight 800ms requests to abort immediately, took {:?}",
             fail_elapsed
         );
 
@@ -7421,8 +7461,8 @@ mod tests {
             per_mode_seq.load(Ordering::SeqCst)
         );
         assert!(
-            cancel_elapsed < Duration::from_millis(380),
-            "expected 600ms in-flight requests to abort immediately on cancel, took {:?}",
+            cancel_elapsed < Duration::from_millis(500),
+            "expected 1200ms in-flight requests to abort immediately on cancel, took {:?}",
             cancel_elapsed
         );
 
@@ -7449,8 +7489,7 @@ mod tests {
         );
         let _ = wait_job_terminal(&mut host, gen_after.unwrap()["jobId"].as_str().unwrap());
 
-        stop.store(true, Ordering::SeqCst);
-        let _ = server.join();
+        stop_concurrent_http_test_server(addr, &stop, server);
     }
 
     #[test]
@@ -7736,7 +7775,6 @@ mod tests {
             "recently read entry must remain"
         );
 
-        stop.store(true, Ordering::SeqCst);
-        let _ = server.join();
+        stop_concurrent_http_test_server(addr, &stop, server);
     }
 }
