@@ -253,6 +253,7 @@ async function verifyReadingLayouts(page) {
    assert.ok(await page.evaluate(()=>{const b=document.getElementById('messages').getBoundingClientRect();return !document.elementFromPoint(b.x+1,b.y+1)?.closest('#messages')}),'table chrome must follow the rounded card');
    await page.mouse.move(1400,940);await page.screenshot({path:path.join(output,`${layout}-${theme}.png`)});
    await page.locator('#mail-view-open').press('ArrowDown');
+   await page.waitForFunction(()=>{const menu=document.getElementById('mail-view-menu');if(!menu||menu.hidden||menu.dataset.motion)return false;const anims=typeof menu.getAnimations==='function'?menu.getAnimations({subtree:true}):[];return anims.every(anim=>anim.playState!=='running')&&parseFloat(getComputedStyle(menu).opacity)>=1});
    const violations=await page.evaluate(async()=> (await axe.run({include:[['#mail-view-control'],['.split']]},{runOnly:{type:'tag',values:['wcag2a','wcag2aa']}})).violations.map(v=>v.id));assert.deepEqual(violations,[]);
    if(theme==='light'&&layout==='right')await page.screenshot({path:path.join(output,'view-menu.png')});
    await page.keyboard.press('Escape');assert.equal(await page.locator('#mail-view-open').evaluate(node=>node===document.activeElement),true);
