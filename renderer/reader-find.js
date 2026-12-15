@@ -66,10 +66,6 @@
         return;
       }
       if (node.nodeType !== 1 || node.hidden || SKIP.has(node.tagName)) return;
-      const isQuoteLabel = node.classList
-        ? node.classList.contains("reader-quote-label")
-        : node.matches?.(".reader-quote-label");
-      if (isQuoteLabel) return;
       if (!hasCustomStyle && PLAIN_INLINE.has(node.tagName)
           && !node.hasAttribute("class") && !node.hasAttribute("style")
           && !(node.style && node.style.length) && !node.hasAttribute("hidden")) {

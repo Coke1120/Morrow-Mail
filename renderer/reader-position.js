@@ -12,7 +12,7 @@
     // Ignore the Reader's viewport here: a unique match can be brought into
     // view by scrolling it. A clip inside the message moves with its content.
     for (let node = element; node && node !== reader; node = node.parentElement) {
-      if (node.hidden || node.matches("details:not([open]), .reader-quote-label")) return null;
+      if (node.hidden || node.matches("details:not([open])")) return null;
       const style = win.getComputedStyle(node);
       if (style.display === "none" || style.visibility !== "visible"
           || style.opacity === "0" || style.contentVisibility === "hidden") return null;

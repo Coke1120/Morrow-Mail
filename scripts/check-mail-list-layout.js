@@ -561,8 +561,9 @@ test('replacing a hovered or focused row during renderList keeps row action SVGs
   assert.equal(newRow.querySelectorAll('.row-actions svg').length, 0);
 });
 
-test('collapsed thread and quote blocks declare content-visibility: auto with intrinsic sizes', () => {
+test('collapsed thread and compose quote blocks declare content-visibility: auto with intrinsic sizes', () => {
   const css = fs.readFileSync(require.resolve('../renderer/app.css'), 'utf8');
   assert.match(css, /button\.thread-item\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto\s+30px;/s);
-  assert.match(css, /\.compose-quote-message,\s*\.reader-quote-fold\[open\]\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto\s+180px;/s);
+  assert.match(css, /\.compose-quote-message\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto\s+180px;/s);
+  assert.doesNotMatch(css, /\.reader-quote-fold/);
 });
