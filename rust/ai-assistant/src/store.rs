@@ -213,36 +213,53 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
         .checked_sub(719_468)
 }
 
-pub fn parse_iso_opt(s: Option<&str>) -> Option<u64> {
-    let raw = s?.trim();
-    if raw.len() < 20 {
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+pub fn parse_iso_opt(s: Option<&str>) -> Option<u64> {
+    let raw = s?.trim();
     let bytes = raw.as_bytes();
-    if bytes.get(4) != Some(&b'-')
-        || bytes.get(7) != Some(&b'-')
-        || !matches!(bytes.get(10), Some(b'T' | b't'))
-        || bytes.get(13) != Some(&b':')
-        || bytes.get(16) != Some(&b':')
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
     {
         return None;
     }
-    let year: i64 = raw[0..4].parse().ok()?;
-    let month: u32 = raw[5..7].parse().ok()?;
-    let day: u32 = raw[8..10].parse().ok()?;
-    let hour: u64 = raw[11..13].parse().ok()?;
-    let minute: u64 = raw[14..16].parse().ok()?;
-    let rest = raw[17..]
-        .strip_suffix('Z')
-        .or_else(|| raw[17..].strip_suffix('z'))?;
-    let (sec_str, ms_val) = if let Some((s, frac)) = rest.split_once('.') {
-        let mut padded = format!("{frac}000");
-        padded.truncate(3);
-        (s, padded.parse::<u64>().ok()?)
+    let year = i64::try_from(parse_ascii_digits(&bytes[0..4])?).ok()?;
+    let month = u32::try_from(parse_ascii_digits(&bytes[5..7])?).ok()?;
+    let day = u32::try_from(parse_ascii_digits(&bytes[8..10])?).ok()?;
+    let hour = parse_ascii_digits(&bytes[11..13])?;
+    let minute = parse_ascii_digits(&bytes[14..16])?;
+    let rest = bytes[17..]
+        .strip_suffix(b"Z")
+        .or_else(|| bytes[17..].strip_suffix(b"z"))?;
+    let (sec_bytes, ms_val) = if let Some(dot) = rest.iter().position(|&b| b == b'.') {
+        let (s_part, frac_part) = (&rest[..dot], &rest[dot + 1..]);
+        if frac_part.is_empty() || !frac_part.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let ms = u64::from(frac_part[0] - b'0') * 100
+            + frac_part.get(1).map_or(0, |b| u64::from(b - b'0')) * 10
+            + frac_part.get(2).map_or(0, |b| u64::from(b - b'0'));
+        (s_part, ms)
     } else {
         (rest, 0)
     };
-    let second: u64 = sec_str.parse().ok()?;
+    if sec_bytes.len() != 2 {
+        return None;
+    }
+    let second = parse_ascii_digits(sec_bytes)?;
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 23
@@ -1201,5 +1218,53 @@ mod tests {
             next_cron_ms("0 9 * * 1-5/4294967295", mon_0900_ms),
             Some(parse_iso_opt(Some("2026-12-21T09:00:00Z")).unwrap())
         );
+    }
+
+    #[test]
+    fn r13_parse_iso_opt_handles_fractional_seconds_and_rejects_malformed_utf8_without_panic() {
+        let base_ms = parse_iso_opt(Some("2026-12-15T12:00:00Z")).unwrap();
+        assert_eq!(parse_iso_opt(Some("2026-12-15t12:00:00z")), Some(base_ms));
+        // 1, 2, 3, and 6 fractional digits
+        assert_eq!(
+            parse_iso_opt(Some("2026-12-15T12:00:00.1Z")),
+            Some(base_ms + 100)
+        );
+        assert_eq!(
+            parse_iso_opt(Some("2026-12-15T12:00:00.12Z")),
+            Some(base_ms + 120)
+        );
+        assert_eq!(
+            parse_iso_opt(Some("2026-12-15T12:00:00.123Z")),
+            Some(base_ms + 123)
+        );
+        assert_eq!(
+            parse_iso_opt(Some("2026-12-15T12:00:00.123456Z")),
+            Some(base_ms + 123)
+        );
+        assert_eq!(
+            parse_iso_opt(Some("2026-12-15T12:00:00.005Z")),
+            Some(base_ms + 5)
+        );
+        assert_eq!(
+            parse_iso_opt(Some("  2026-12-15T12:00:00.5Z  ")),
+            Some(base_ms + 500)
+        );
+
+        // Negative cases: non-ASCII UTF-8, empty fractional seconds, non-digit tokens, bad lengths
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:00.1你Z")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:00.你Z")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:00.123你Z")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:00.Z")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:00.12aZ")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:00.+1Z")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:00.1.2Z")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:00")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:+0Z")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:000Z")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:0.1Z")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:00:你Z")), None);
+        assert_eq!(parse_iso_opt(Some("2026-12-15T12:你:00Z")), None);
+        assert_eq!(parse_iso_opt(Some("你1-12-15T12:00:00Z")), None);
+        assert_eq!(parse_iso_opt(None), None);
     }
 }
