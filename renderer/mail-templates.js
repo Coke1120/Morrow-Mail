@@ -26,6 +26,7 @@
   }
 
   function selectTemplate(row, focus = true) {
+    const previousId = selected?.id || "";
     selected = row;
     $("template-detail").hidden = !row;
     $("templates-panel").classList.toggle("template-detail-open", !!row);
@@ -51,6 +52,9 @@
       $("template-preview").replaceChildren(notice);
       status("templates-status", message, true);
     }
+    if (row.id !== previousId && typeof window !== "undefined") {
+      window.morrowMotion?.swapContent?.($("template-detail"));
+    }
     if (focus) $("template-title").focus();
   }
 
@@ -60,17 +64,28 @@
     if (!force && accountId === pageMailbox) return;
     pageMailbox = accountId;
     const request = ++pageRequest;
+    const list = $("templates-list");
     $("templates-new").disabled = !account;
     $("templates-mailbox").textContent = account ? mailboxLabel(account) : "Choose a connected mailbox in Mail.";
-    $("templates-list").replaceChildren();
+    list.replaceChildren();
     selectTemplate(null);
     status("templates-status", account ? "Loading templates…" : "");
     if (!account) return;
+    const pending = document.createElement("li");
+    pending.className = "body-pending";
+    const spin = document.createElement("div");
+    spin.className = "page-busy-spin";
+    spin.setAttribute("aria-hidden", "true");
+    const pendingLabel = document.createElement("p");
+    pendingLabel.className = "body-pending-label";
+    pendingLabel.textContent = "Loading templates…";
+    pending.append(spin, pendingLabel);
+    list.append(pending);
     const current = () => request === pageRequest && state.view === "templates" && activeMailbox()?.id === accountId;
     try {
       const rows = await call("mail:listTemplates", { accountId });
       if (!current()) return;
-      const list = $("templates-list");
+      list.replaceChildren();
       for (const row of rows) {
         const item = document.createElement("li");
         const button = document.createElement("button");
@@ -83,12 +98,18 @@
         item.append(button);
         list.append(item);
       }
+      if (rows.length && typeof window !== "undefined") {
+        window.morrowMotion?.swapContent?.(list);
+      }
       status("templates-status", rows.length ? "" : "No saved templates yet.");
       const row = rows.find(item => item.id === selectId);
       if (row) selectTemplate(row, focus);
       else if (focus) (list.querySelector("button") || $("templates-new")).focus();
     } catch (error) {
-      if (current()) status("templates-status", error.message, true);
+      if (current()) {
+        list.replaceChildren();
+        status("templates-status", error.message, true);
+      }
     }
   }
 

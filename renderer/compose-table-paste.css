@@ -13,3 +13,30 @@
   overflow-wrap: anywhere;
   min-width: 2ch;
 }
+
+@keyframes table-paste-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes table-paste-preview-in {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+#compose-paste-table[open]::backdrop {
+  animation: table-paste-backdrop-in 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+#compose-paste-table-preview:not([hidden]) {
+  animation: table-paste-preview-in 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #compose-paste-table,
+  #compose-paste-table::backdrop,
+  #compose-paste-table-preview {
+    animation: none !important;
+    transition: none !important;
+  }
+}

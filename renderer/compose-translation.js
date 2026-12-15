@@ -160,12 +160,14 @@ window.morrowComposeTranslation = (() => {
       hideContextAction();
       const item = captured;
       captured = null;
-      if (!item || item.sequence !== sequence || !stillCurrent(item) || !selectionMatches(item.range) || dialog.open) return false;
+      if (!item || item.sequence !== sequence || !stillCurrent(item) || !selectionMatches(item.range) || (dialog.open && dialog.dataset.closing !== "1")) return false;
       review = { ...item, revision: 0, token: "" };
       sourceLang.value = "auto";
       targetLang.value = lang.DEFAULT;
       sourceLang.disabled = targetLang.disabled = false;
-      dialog.showModal();
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      if (motion?.openModal) motion.openModal(dialog);
+      else if (!dialog.open) dialog.showModal();
       sourceLang.focus();
       void prepare();
       return true;
@@ -196,7 +198,7 @@ window.morrowComposeTranslation = (() => {
 
     async function apply() {
       const item = review;
-      if (!item || item.phase !== "translated" || !output.value.trim() || output.value.length > 8000 || !stillCurrent(item)) return;
+      if (!item || item.phase !== "translated" || dialog.dataset.closing === "1" || !output.value.trim() || output.value.length > 8000 || !stillCurrent(item)) return;
       const reviewedText = output.value;
       item.phase = "replace";
       output.disabled = true;
@@ -207,25 +209,46 @@ window.morrowComposeTranslation = (() => {
       if (!stillCurrent(item) || output.value !== reviewedText) return retire(item, stale);
       if (result?.ok !== true) return retire(item, result?.message || "The saved translation review is unavailable.");
       item.token = "";
-      close();
-      if (!stillCurrent(item)) { notify(stale); return; }
-      editor.focus();
-      const selection = document.getSelection();
-      selection.removeAllRanges();
-      selection.addRange(item.range);
-      // insertText preserves native Undo. Never interpret model output as HTML.
-      if (document.activeElement === editor && selectionMatches(item.range) && document.execCommand("insertText", false, reviewedText)) sync();
-      else notify("The reviewed text could not be replaced. Your draft was not changed.");
+      const afterClose = close();
+      const finishReplace = () => {
+        if (dialog.open || !stillCurrent(item)) { notify(stale); return; }
+        editor.focus();
+        const selection = document.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(item.range);
+        // insertText preserves native Undo. Never interpret model output as HTML.
+        if (document.activeElement === editor && selectionMatches(item.range) && document.execCommand("insertText", false, reviewedText)) sync();
+        else notify("The reviewed text could not be replaced. Your draft was not changed.");
+      };
+      if (!dialog.open) finishReplace();
+      else void afterClose.then(finishReplace);
     }
 
-    function close() {
+    function clearFields() {
+      source.replaceChildren();
+      output.value = destination.textContent = warning.textContent = status.textContent = "";
+    }
+
+    function close(options = {}) {
       const item = review;
       review = null;
       captured = null;
       cancelToken(item?.token);
-      source.replaceChildren();
-      output.value = destination.textContent = warning.textContent = status.textContent = "";
-      if (dialog.open) dialog.close();
+      if (!dialog.open) {
+        clearFields();
+        return Promise.resolve();
+      }
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      const closing = motion?.closeModal
+        ? motion.closeModal(dialog, options.immediate ? { immediate: true } : undefined)
+        : (dialog.close(), Promise.resolve());
+      if (!dialog.open) {
+        clearFields();
+        return closing;
+      }
+      return closing.then(() => {
+        if (!dialog.open && !review) clearFields();
+      });
     }
 
     function invalidate() {
@@ -278,6 +301,7 @@ window.morrowComposeTranslation = (() => {
       const maxY = Math.max(8, (window.innerHeight || 600) - height - 8);
       contextButton.style.left = Math.max(8, Math.min(event.clientX || 8, maxX)) + "px";
       contextButton.style.top = Math.max(8, Math.min(event.clientY || 8, maxY)) + "px";
+      window.morrowMotion?.menuIn?.(contextButton, "top");
     });
     document.addEventListener("pointerdown", event => {
       if (contextButton && !contextButton.hidden && event.target !== contextButton) hideContextAction();
@@ -296,10 +320,10 @@ window.morrowComposeTranslation = (() => {
     output.addEventListener("input", showHints);
     send.addEventListener("click", translate);
     replace.addEventListener("click", apply);
-    $("compose-translation-cancel").addEventListener("click", close);
-    dialog.addEventListener("cancel", event => { event.preventDefault(); close(); });
-    dialog.addEventListener("close", () => { if (!dialog.open && review) close(); });
-    $("compose")?.addEventListener("close", () => { hideContextAction(); close(); });
+    $("compose-translation-cancel").addEventListener("click", () => { void close(); });
+    dialog.addEventListener("cancel", event => { event.preventDefault(); void close(); });
+    dialog.addEventListener("close", () => { if (!dialog.open) { if (review) void close({ immediate: true }); else clearFields(); } });
+    $("compose")?.addEventListener("close", () => { hideContextAction(); void close({ immediate: true }); });
     document.addEventListener("selectionchange", () => {
       const selection = document.getSelection();
       if (review && review.phase !== "stale" && selection?.rangeCount && editor.contains(selection.anchorNode) &&

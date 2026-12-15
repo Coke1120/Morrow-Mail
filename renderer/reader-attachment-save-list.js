@@ -98,7 +98,9 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
   opener.addEventListener("click", () => {
     status.textContent = "Review the sources, then choose one destination folder.";
     paint();
-    dialog.showModal();
+    const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+    if (motion?.openModal) motion.openModal(dialog);
+    else if (!dialog.open) dialog.showModal();
     title.focus();
   });
   function paintRetryAvailability(selection) {
@@ -141,7 +143,12 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
     }, title);
   });
   back.addEventListener("click", () => {
-    if (!review) { dialog.close(); return; }
+    if (!review) {
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      if (motion?.closeModal) void motion.closeModal(dialog);
+      else if (dialog.open) dialog.close();
+      return;
+    }
     return run(async () => {
       await request("revise");
       review = null;
@@ -155,8 +162,10 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
       items = [];
       retrying = false;
       review = results = null;
-      dialog.close();
-      document.getElementById("reader")?.focus();
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      if (motion?.closeModal) await motion.closeModal(dialog);
+      else if (dialog.open) dialog.close();
+      if (!dialog.open) document.getElementById("reader")?.focus();
     });
   }
   async function cancelSave() {
