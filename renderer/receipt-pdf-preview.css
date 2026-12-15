@@ -8,7 +8,7 @@ body {
   margin: 0;
   height: 100vh;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
 }
 header {
   border-bottom: 1px solid GrayText;
@@ -25,11 +25,56 @@ button {
   padding: 5px 12px;
   border: 1px solid ButtonBorder;
   border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-button:disabled { opacity: .65; }
+button:hover:not(:disabled) {
+  background: color-mix(in srgb, CanvasText 8%, ButtonFace);
+}
+button:active:not(:disabled) {
+  transform: scale(0.97);
+  transition-duration: 70ms;
+}
+button:disabled { opacity: .65; cursor: default; }
 #status { flex-basis: 100%; margin: 0; }
 #status:empty { display: none; }
-#stage { overflow: auto; background: color-mix(in srgb, Canvas 92%, CanvasText); }
+.pdf-preview-controls,
+.pdf-preview-controls form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pdf-preview-controls {
+  grid-row: 2;
+  row-gap: 4px;
+  padding: 8px 18px;
+  border-bottom: 1px solid GrayText;
+}
+.pdf-preview-controls :is(input, button) {
+  font: inherit;
+  min-height: 32px;
+  box-sizing: border-box;
+}
+.pdf-preview-controls input {
+  width: auto;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid ButtonBorder;
+  border-radius: 6px;
+}
+.pdf-preview-controls input[inputmode="numeric"] { width: 4em; }
+.pdf-preview-controls input[type="search"] { width: 11em; }
+.pdf-preview-controls .pdf-preview-result { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
+#stage {
+  position: relative;
+  grid-row: 3;
+  min-height: 0;
+  overflow: auto;
+  background: color-mix(in srgb, Canvas 92%, CanvasText);
+}
 #pages {
   max-width: 680px;
   margin: 0 auto;
@@ -45,4 +90,64 @@ button:disabled { opacity: .65; }
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+.stage-busy {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+  pointer-events: none;
+  animation: receipt-fade-in 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.stage-busy[hidden] {
+  display: none;
+}
+
+.stage-busy-spin {
+  width: 28px;
+  height: 28px;
+  border: 3px solid color-mix(in srgb, CanvasText 18%, transparent);
+  border-top-color: CanvasText;
+  border-radius: 50%;
+  animation: receipt-stage-spin 0.8s linear infinite;
+}
+
+.stage-busy-label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+#pages.is-revealed {
+  animation: receipt-fade-in 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes receipt-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes receipt-stage-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button,
+  button:hover,
+  button:active,
+  .stage-busy,
+  .stage-busy-spin,
+  #pages.is-revealed {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
 }

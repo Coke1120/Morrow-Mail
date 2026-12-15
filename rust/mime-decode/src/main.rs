@@ -111,6 +111,14 @@ fn word(input: &str) -> Option<(Charset, u8, &str, &str)> {
     Some((charset(label)?, transfer, payload, rest))
 }
 
+fn append_transfer_bytes(transfer: u8, payload: &str, out: &mut Vec<u8>) {
+    if transfer == b'B' {
+        out.extend(base64(payload));
+    } else {
+        out.extend(quoted(payload));
+    }
+}
+
 fn header(input: &str) -> Option<String> {
     // shortcut: non-ASCII text and legacy encoded-word syntax use libmime until parity is covered.
     if !input
@@ -123,8 +131,9 @@ fn header(input: &str) -> Option<String> {
     let mut output = String::with_capacity(input.len());
     while let Some(start) = remaining.find("=?") {
         output.push_str(&remaining[..start]);
-        let (charset, transfer, payload, tail) = word(&remaining[start..])?;
+        let (charset, mut transfer, payload, tail) = word(&remaining[start..])?;
         let mut joined = String::from(payload);
+        let mut bytes = Vec::new();
         remaining = tail;
         loop {
             let next = remaining.trim_start_matches([' ', '\t', '\r', '\n']);
@@ -132,18 +141,19 @@ fn header(input: &str) -> Option<String> {
                 break;
             }
             let (next_charset, next_transfer, payload, tail) = word(next)?;
-            if (next_charset, next_transfer) != (charset, transfer) {
+            if next_charset != charset {
                 remaining = next;
                 break;
+            }
+            if next_transfer != transfer {
+                append_transfer_bytes(transfer, &joined, &mut bytes);
+                joined.clear();
+                transfer = next_transfer;
             }
             joined.push_str(payload);
             remaining = tail;
         }
-        let bytes = if transfer == b'B' {
-            base64(&joined)
-        } else {
-            quoted(&joined)
-        };
+        append_transfer_bytes(transfer, &joined, &mut bytes);
         output.push_str(&decode(&bytes, charset, false).0);
     }
     output.push_str(remaining);
@@ -212,5 +222,40 @@ mod tests {
         assert_eq!(header("=?big5?Q?=A4=A4?="), None);
         assert_eq!(header("=?utf-8?Q?= C3=A9?="), None);
         assert_eq!(header("=?utf-8?Q?unfinished"), None);
+    }
+
+    #[test]
+    fn r13_joins_same_charset_alternating_b_and_q_before_utf8_decode() {
+        assert_eq!(
+            header("=?utf8?B?5Lg=?=\r\n\t=?UTF-8?Q?=AD?=").as_deref(),
+            Some("中")
+        );
+        assert_eq!(
+            header("=?UTF-8?Q?=E4=B8?= =?utf-8?B?rQ==?=").as_deref(),
+            Some("中")
+        );
+        assert_eq!(
+            header("Subject: =?UTF-8?B?5Lg=?= =?UTF-8?Q?=AD?= =?UTF-8?B?5paH?= ok").as_deref(),
+            Some("Subject: 中文 ok")
+        );
+        assert_eq!(
+            header("=?iso-8859-1?Q?Caf=E9?= =?UTF-8?B?5Lit?=").as_deref(),
+            Some("Café中")
+        );
+        assert_eq!(
+            header("=?utf8?B?5Lg=?= =?UTF-8?Q?=FF?=").as_deref(),
+            Some("\u{fffd}\u{fffd}")
+        );
+        assert_eq!(header("=?utf8?B?5Lg=?= =?big5?Q?=A4=A4?="), None);
+        assert_eq!(header("=?utf8?B?5Lg=?= =?UTF-8?Q?unfinished"), None);
+
+        let mut out = Vec::new();
+        run(
+            &["header".to_owned()],
+            b"=?utf8?B?5Lg=?=\r\n\t=?UTF-8?Q?=AD?=",
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, b"MD1:0\xe4\xb8\xad");
     }
 }

@@ -1,6 +1,7 @@
 use crate::{HEADER_LIMIT, MESSAGE_LIMIT};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::HashSet,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -548,10 +549,8 @@ fn collect_entity(
     let content_id = header_value(&headers, "content-id")
         .map(|s| s.trim().trim_matches(|c| c == '<' || c == '>').to_owned())
         .filter(|s| !s.is_empty());
-    let filename = param_get(&disp_params, "filename")
-        .or_else(|| param_get(&ct_params, "name"))
-        .map(decode_header_text)
-        .filter(|s| !s.is_empty());
+    let filename = param_get_rfc2231(&disp_params, "filename")
+        .or_else(|| param_get_rfc2231(&ct_params, "name"));
 
     let is_attachment = disp_kind == "attachment"
         || filename.is_some()
@@ -650,17 +649,49 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     parts
 }
 
+fn push_parsed_header_line(headers: &mut Vec<(String, String)>, line: &str) {
+    if let Some((name, value)) = line.split_once(':') {
+        let trimmed_name = name.trim().to_ascii_lowercase();
+        if !trimmed_name.is_empty() {
+            headers.push((trimmed_name, value.trim().to_owned()));
+        }
+    }
+}
+
 fn parse_header_list(head: &[u8]) -> Vec<(String, String)> {
-    let raw = decode_latin1(head);
-    let unfolded = unfold_headers(&raw);
     let mut headers = Vec::new();
-    for line in split_crlf_or_lf(&unfolded) {
-        if let Some((name, value)) = line.split_once(':') {
-            let trimmed_name = name.trim().to_ascii_lowercase();
-            if !trimmed_name.is_empty() {
-                headers.push((trimmed_name, value.trim().to_owned()));
+    if let Ok(utf8) = std::str::from_utf8(head) {
+        let unfolded = unfold_headers(utf8);
+        for line in split_crlf_or_lf(&unfolded) {
+            push_parsed_header_line(&mut headers, line);
+        }
+        return headers;
+    }
+
+    let mut raw_headers: Vec<Vec<u8>> = Vec::new();
+    for mut line in head.split(|&b| b == b'\n') {
+        if let Some(stripped) = line.strip_suffix(b"\r") {
+            line = stripped;
+        }
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            if let Some(prev) = raw_headers.last_mut() {
+                let lws_len = line
+                    .iter()
+                    .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                    .count();
+                prev.push(b' ');
+                prev.extend_from_slice(&line[lws_len..]);
+                continue;
             }
         }
+        raw_headers.push(line.to_vec());
+    }
+    for raw_line in raw_headers {
+        let line = match std::str::from_utf8(&raw_line) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => Cow::Owned(decode_latin1(&raw_line)),
+        };
+        push_parsed_header_line(&mut headers, &line);
     }
     headers
 }
@@ -670,6 +701,25 @@ fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
         .iter()
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.clone())
+}
+
+fn unquote_param_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return trimmed.to_owned();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn parse_header_value_params(input: &str) -> (String, Vec<(String, String)>) {
@@ -683,7 +733,7 @@ fn parse_header_value_params(input: &str) -> (String, Vec<(String, String)>) {
     for seg in segments {
         if let Some((k, v)) = seg.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().trim_matches('"').to_owned();
+            let val = unquote_param_value(v);
             if !key.is_empty() {
                 params.push((key, val));
             }
@@ -697,6 +747,118 @@ fn param_get<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.as_str())
+}
+
+fn percent_decode_bytes(input: &str, out: &mut Vec<u8>) {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+}
+
+fn decode_rfc2231_ext(first_raw: &str, rest: &[(bool, &str)]) -> Option<String> {
+    let mut parts = first_raw.splitn(3, '\'');
+    let charset = parts.next()?.trim();
+    let _lang = parts.next()?;
+    let first_encoded = parts.next()?;
+
+    let mut bytes = Vec::with_capacity(first_encoded.len());
+    let mut pending_pct = String::from(first_encoded);
+    for &(is_ext, val) in rest {
+        if is_ext {
+            pending_pct.push_str(val);
+        } else {
+            if !pending_pct.is_empty() {
+                percent_decode_bytes(&pending_pct, &mut bytes);
+                pending_pct.clear();
+            }
+            bytes.extend_from_slice(val.as_bytes());
+        }
+    }
+    if !pending_pct.is_empty() {
+        percent_decode_bytes(&pending_pct, &mut bytes);
+    }
+    let (decoded, _, _, _) = decode_charset(&bytes, charset);
+    Some(decoded).filter(|s| !s.is_empty())
+}
+
+fn param_get_rfc2231(params: &[(String, String)], base: &str) -> Option<String> {
+    let ext_key = format!("{base}*");
+    if let Some(ext_val) = param_get(params, &ext_key) {
+        if let Some(decoded) = decode_rfc2231_ext(ext_val, &[]) {
+            return Some(decoded);
+        }
+    }
+
+    let mut parts: Vec<(usize, bool, &str)> = Vec::new();
+    for (k, v) in params {
+        let Some(suffix) = k.strip_prefix(&ext_key) else {
+            continue;
+        };
+        if suffix.is_empty() {
+            continue;
+        }
+        let (digits, is_ext) = match suffix.strip_suffix('*') {
+            Some(d) => (d, true),
+            None => (suffix, false),
+        };
+        if digits.is_empty()
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+        {
+            continue;
+        }
+        let Ok(idx) = digits.parse::<usize>() else {
+            continue;
+        };
+        if idx > 1024 || parts.iter().any(|(existing, _, _)| *existing == idx) {
+            continue;
+        }
+        parts.push((idx, is_ext, v.as_str()));
+    }
+    parts.sort_by_key(|(idx, _, _)| *idx);
+
+    let contiguous_len = parts
+        .iter()
+        .enumerate()
+        .take_while(|(expected, (idx, _, _))| idx == expected)
+        .count();
+    if contiguous_len > 0 {
+        let first = parts[0];
+        let tail: Vec<(bool, &str)> = parts[1..contiguous_len]
+            .iter()
+            .map(|&(_, ext, val)| (ext, val))
+            .collect();
+        let decoded = if first.1 {
+            decode_rfc2231_ext(first.2, &tail)
+        } else {
+            let mut joined = String::from(first.2);
+            for &(ext, val) in &tail {
+                if ext {
+                    break;
+                }
+                joined.push_str(val);
+            }
+            let text = decode_header_text(&joined);
+            (!text.is_empty()).then_some(text)
+        };
+        if decoded.is_some() {
+            return decoded;
+        }
+    }
+
+    param_get(params, base)
+        .map(decode_header_text)
+        .filter(|s| !s.is_empty())
 }
 
 fn split_semicolon_unquoted(input: &str) -> impl Iterator<Item = &str> {
@@ -1449,5 +1611,108 @@ mod tests {
         let err = parse_archive(&over_raw, &SourceHint::default())
             .expect_err("257th attachment must fail instead of silent truncation");
         assert_eq!(err.code, "mbox_mime");
+    }
+
+    #[test]
+    fn r13_rfc2231_filename_and_name_continuations_prefer_extended_and_handle_invalid() {
+        let eml_single = concat!(
+            "From: a@b.test\r\n",
+            "Subject: R2231 single\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n",
+            "--b1\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename*=UTF-8''%E5%A0%B1%E8%A1%A8.pdf\r\n\r\n",
+            "PDF1\r\n",
+            "--b1\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename=\"____.pdf\"; filename*=UTF-8''%E5%A0%B1%E8%A1%A8.pdf\r\n\r\n",
+            "PDF2\r\n",
+            "--b1\r\n",
+            "Content-Type: application/pdf; name=\"____.pdf\";\r\n",
+            " name*0*=iso-8859-1''Caf%E9;\r\n",
+            " name*1*=%202026.pdf\r\n",
+            "Content-Disposition: attachment\r\n\r\n",
+            "PDF3\r\n",
+            "--b1\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment;\r\n",
+            " filename*0*=UTF-8'en'%E5%A0;\r\n",
+            " filename*1*=%B1%E8%A1%A8;\r\n",
+            " filename*2=\"100%.pdf\"\r\n\r\n",
+            "PDF4\r\n",
+            "--b1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Disposition: attachment; filename*0=\"part \"; filename*1=\"two.txt\"\r\n\r\n",
+            "TXT\r\n",
+            "--b1--\r\n"
+        );
+        let parsed = parse_archive(eml_single.as_bytes(), &SourceHint::default()).unwrap();
+        assert_eq!(parsed.files.len(), 5);
+        assert_eq!(parsed.files[0].filename, "報表.pdf");
+        assert_eq!(parsed.files[1].filename, "報表.pdf");
+        assert_eq!(parsed.files[2].filename, "Café 2026.pdf");
+        assert_eq!(parsed.files[3].filename, "報表100%.pdf");
+        assert_eq!(parsed.files[4].filename, "part two.txt");
+
+        let eml_negative = concat!(
+            "From: a@b.test\r\n",
+            "Subject: R2231 neg\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b2\"\r\n\r\n",
+            "--b2\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename*=UTF-8''a+b%ZZ%2.bin%\r\n\r\n",
+            "A\r\n",
+            "--b2\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename*=UTF-8''%FF%FE.bin\r\n\r\n",
+            "B\r\n",
+            "--b2\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename=\"fallback.pdf\"; filename*=malformed\r\n\r\n",
+            "C\r\n",
+            "--b2\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename*1=\"orphan.bin\"\r\n\r\n",
+            "D\r\n",
+            "--b2--\r\n"
+        );
+        let neg = parse_archive(eml_negative.as_bytes(), &SourceHint::default()).unwrap();
+        assert_eq!(neg.files.len(), 4);
+        assert_eq!(neg.files[0].filename, "a+b%ZZ%2.bin%");
+        assert_eq!(neg.files[1].filename, "\u{fffd}\u{fffd}.bin");
+        assert_eq!(neg.files[2].filename, "fallback.pdf");
+        assert_eq!(neg.files[3].filename, "attachment");
+    }
+
+    #[test]
+    fn r13_parse_header_list_decodes_raw_utf8_rfc6532_and_falls_back_to_latin1() {
+        let utf8_eml = concat!(
+            "From: 測試寄件人 <sender@b.test>\r\n",
+            "Subject: 測試郵件\r\n",
+            "Content-Type: multipart/mixed; boundary=\"u1\"\r\n\r\n",
+            "--u1\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename=\"報表.pdf\"\r\n\r\n",
+            "DATA\r\n",
+            "--u1--\r\n"
+        );
+        assert!(recognize_eml_headers(utf8_eml.as_bytes(), true));
+        let parsed = parse_archive(utf8_eml.as_bytes(), &SourceHint::default()).unwrap();
+        assert_eq!(parsed.info["subject"], "測試郵件");
+        assert_eq!(parsed.info["from"], "測試寄件人 <sender@b.test>");
+        assert_eq!(parsed.files[0].filename, "報表.pdf");
+
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(b"From: a@b.test\r\nX-Legacy: caf\xe9\r\nSubject: ");
+        mixed.extend_from_slice("測試郵件".as_bytes());
+        mixed.extend_from_slice(b"\r\n\r\nBody\r\n");
+        let parsed_mixed = parse_archive(&mixed, &SourceHint::default()).unwrap();
+        assert_eq!(parsed_mixed.info["subject"], "測試郵件");
+        let headers = parse_header_list(&mixed[..find_header_divider(&mixed).unwrap().0]);
+        assert_eq!(header_value(&headers, "x-legacy").as_deref(), Some("café"));
+
+        let latin1 = b"From: a@b.test\r\nSubject: Caf\xe9\r\n\r\nBody\r\n";
+        let parsed_latin1 = parse_archive(latin1, &SourceHint::default()).unwrap();
+        assert_eq!(parsed_latin1.info["subject"], "Café");
     }
 }

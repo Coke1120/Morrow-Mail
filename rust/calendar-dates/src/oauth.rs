@@ -340,6 +340,9 @@ const MAX_OAUTH_HTTP_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CALLBACK_REQUEST_LINE_BYTES: usize = 8 * 1024;
 const MAX_CALLBACK_HEADER_LINES: usize = 64;
 const MAX_CALLBACK_HEADERS_BYTES: usize = 16 * 1024;
+const MAX_CALLBACK_REJECTED_REQUESTS: usize = 64;
+const CALLBACK_SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(1);
+const CALLBACK_CONN_BUDGET: Duration = Duration::from_secs(2);
 
 pub(crate) enum BoundedBodyError {
     TooLarge,
@@ -593,130 +596,122 @@ fn bundled_google_oauth_candidates() -> Vec<BundledOauthCandidate> {
         .unwrap_or_default()
 }
 
-fn load_google_client_with_bundled(
+fn locate_google_client_from_sources(
+    env_file: Option<&str>,
+    env_json: Option<&str>,
     profile_dir: Option<&Path>,
     bundled_candidates: &[BundledOauthCandidate],
-) -> Option<GoogleClientCredentials> {
-    if let Ok(file) = std::env::var("MORROW_GOOGLE_OAUTH_FILE") {
-        let trimmed = file.trim();
-        if !trimmed.is_empty() {
-            let raw =
-                read_bounded_regular_file(Path::new(trimmed), MAX_GOOGLE_OAUTH_FILE_BYTES).ok()?;
-            return parse_google_desktop_json(&raw).ok();
-        }
+) -> Option<(&'static str, Result<GoogleClientCredentials, ()>)> {
+    if let Some(trimmed) = env_file.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((
+            "env",
+            read_bounded_regular_file(Path::new(trimmed), MAX_GOOGLE_OAUTH_FILE_BYTES)
+                .map_err(|_| ())
+                .and_then(|raw| parse_google_desktop_json(&raw).map_err(|_| ())),
+        ));
     }
-    for var in ["MORROW_GOOGLE_OAUTH_JSON", "GOOGLE_DESKTOP_OAUTH_JSON"] {
-        if let Ok(raw) = std::env::var(var) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return parse_google_desktop_json(trimmed).ok();
-            }
-        }
+    if let Some(trimmed) = env_json.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(("env", parse_google_desktop_json(trimmed).map_err(|_| ())));
     }
     if let Some(dir) = profile_dir {
-        let imported = dir.join("google-oauth.json");
-        if let Ok(raw) = read_bounded_regular_file(&imported, MAX_GOOGLE_OAUTH_FILE_BYTES) {
-            return parse_google_desktop_json(&raw).ok();
+        let path = dir.join("google-oauth.json");
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Some(("imported", Err(()))),
+            Ok(_) => {
+                return Some((
+                    "imported",
+                    read_bounded_regular_file(&path, MAX_GOOGLE_OAUTH_FILE_BYTES)
+                        .map_err(|_| ())
+                        .and_then(|raw| parse_google_desktop_json(&raw).map_err(|_| ())),
+                ));
+            }
         }
     }
     for candidate in bundled_candidates {
         match fs::symlink_metadata(&candidate.path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
+            Err(_) => return Some(("bundled", Err(()))),
             Ok(_) => {
                 if !is_safe_bundled_candidate(candidate) {
-                    return None;
+                    return Some(("bundled", Err(())));
                 }
-                let raw =
-                    read_bounded_regular_file(&candidate.path, MAX_GOOGLE_OAUTH_FILE_BYTES).ok()?;
-                return parse_google_desktop_json(&raw).ok();
+                return Some((
+                    "bundled",
+                    read_bounded_regular_file(&candidate.path, MAX_GOOGLE_OAUTH_FILE_BYTES)
+                        .map_err(|_| ())
+                        .and_then(|raw| parse_google_desktop_json(&raw).map_err(|_| ())),
+                ));
             }
         }
     }
     None
 }
 
+fn locate_google_client_with_bundled(
+    profile_dir: Option<&Path>,
+    bundled_candidates: &[BundledOauthCandidate],
+) -> Option<(&'static str, Result<GoogleClientCredentials, ()>)> {
+    let env_file = std::env::var("MORROW_GOOGLE_OAUTH_FILE")
+        .ok()
+        .and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+    let env_json = ["MORROW_GOOGLE_OAUTH_JSON", "GOOGLE_DESKTOP_OAUTH_JSON"]
+        .into_iter()
+        .find_map(|var| {
+            std::env::var(var).ok().and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+        });
+    locate_google_client_from_sources(
+        env_file.as_deref(),
+        env_json.as_deref(),
+        profile_dir,
+        bundled_candidates,
+    )
+}
+
+fn load_google_client_with_bundled(
+    profile_dir: Option<&Path>,
+    bundled_candidates: &[BundledOauthCandidate],
+) -> Option<GoogleClientCredentials> {
+    locate_google_client_with_bundled(profile_dir, bundled_candidates).and_then(|(_, r)| r.ok())
+}
+
 pub fn load_google_client(profile_dir: Option<&Path>) -> Option<GoogleClientCredentials> {
     load_google_client_with_bundled(profile_dir, &bundled_google_oauth_candidates())
+}
+
+fn google_oauth_status_from_located(
+    profile_dir: Option<&Path>,
+    located: Option<(&'static str, Result<GoogleClientCredentials, ()>)>,
+) -> GoogleOauthStatus {
+    let imported = profile_dir
+        .map(|dir| is_regular_non_link_file(&dir.join("google-oauth.json")))
+        .unwrap_or(false);
+    let (ready, source) = match located {
+        None => (false, "none"),
+        Some((src, Ok(_))) => (true, src),
+        Some((_, Err(()))) => (false, "invalid"),
+    };
+    GoogleOauthStatus {
+        ready,
+        source,
+        imported,
+    }
 }
 
 fn google_oauth_status_with_bundled(
     profile_dir: Option<&Path>,
     bundled_candidates: &[BundledOauthCandidate],
 ) -> GoogleOauthStatus {
-    let imported = profile_dir
-        .map(|dir| is_regular_non_link_file(&dir.join("google-oauth.json")))
-        .unwrap_or(false);
-    if let Ok(file) = std::env::var("MORROW_GOOGLE_OAUTH_FILE") {
-        let trimmed = file.trim();
-        if !trimmed.is_empty() {
-            let ready = read_bounded_regular_file(Path::new(trimmed), MAX_GOOGLE_OAUTH_FILE_BYTES)
-                .ok()
-                .and_then(|raw| parse_google_desktop_json(&raw).ok())
-                .is_some();
-            return GoogleOauthStatus {
-                ready,
-                source: if ready { "env" } else { "invalid" },
-                imported,
-            };
-        }
-    }
-    for var in ["MORROW_GOOGLE_OAUTH_JSON", "GOOGLE_DESKTOP_OAUTH_JSON"] {
-        if let Ok(raw) = std::env::var(var) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let ready = parse_google_desktop_json(trimmed).is_ok();
-                return GoogleOauthStatus {
-                    ready,
-                    source: if ready { "env" } else { "invalid" },
-                    imported,
-                };
-            }
-        }
-    }
-    if let Some(dir) = profile_dir {
-        let path = dir.join("google-oauth.json");
-        if fs::symlink_metadata(&path).is_ok() {
-            let ready = read_bounded_regular_file(&path, MAX_GOOGLE_OAUTH_FILE_BYTES)
-                .ok()
-                .and_then(|raw| parse_google_desktop_json(&raw).ok())
-                .is_some();
-            return GoogleOauthStatus {
-                ready,
-                source: if ready { "imported" } else { "invalid" },
-                imported,
-            };
-        }
-    }
-    for candidate in bundled_candidates {
-        match fs::symlink_metadata(&candidate.path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                return GoogleOauthStatus {
-                    ready: false,
-                    source: "invalid",
-                    imported,
-                };
-            }
-            Ok(_) => {
-                let ready = is_safe_bundled_candidate(candidate)
-                    && read_bounded_regular_file(&candidate.path, MAX_GOOGLE_OAUTH_FILE_BYTES)
-                        .ok()
-                        .and_then(|raw| parse_google_desktop_json(&raw).ok())
-                        .is_some();
-                return GoogleOauthStatus {
-                    ready,
-                    source: if ready { "bundled" } else { "invalid" },
-                    imported,
-                };
-            }
-        }
-    }
-    GoogleOauthStatus {
-        ready: false,
-        source: "none",
-        imported,
-    }
+    google_oauth_status_from_located(
+        profile_dir,
+        locate_google_client_with_bundled(profile_dir, bundled_candidates),
+    )
 }
 
 pub fn google_oauth_status(profile_dir: Option<&Path>) -> GoogleOauthStatus {
@@ -759,12 +754,12 @@ pub fn require_google_grant_client(
 pub fn decode_scope_text(value: &str) -> String {
     let mut text = value.trim().to_owned();
     for _ in 0..2 {
-        if !text.contains('%') {
+        if !text.contains(['%', '+']) {
             break;
         }
         let replaced = text.replace('+', "%20");
         match percent_decode_utf8(&replaced) {
-            Some(next) if next != text => text = next,
+            Some(next) if next != text => text = next.trim().to_owned(),
             _ => break,
         }
     }
@@ -1415,6 +1410,49 @@ fn expires_at_from_seconds(now_ms: i64, raw_expires_in: Option<i64>) -> i64 {
     now_ms.saturating_add(expires_in.saturating_mul(1000))
 }
 
+fn is_retryable_http_status(status: u16) -> bool {
+    status >= 500 || status == 429 || status == 408
+}
+
+fn parse_2xx_oauth_json(
+    status: u16,
+    body_res: Result<Vec<u8>, BoundedBodyError>,
+    transport_or_json_msg: &str,
+    too_large_msg: &str,
+) -> Result<Value, ApiError> {
+    let bytes = body_res.map_err(|err| match err {
+        BoundedBodyError::Transport => ApiError::new("provider", transport_or_json_msg)
+            .with_status(status)
+            .retryable(true),
+        BoundedBodyError::TooLarge => ApiError::new("provider", too_large_msg)
+            .with_status(status)
+            .retryable(false),
+    })?;
+    serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+        ApiError::new("provider", transport_or_json_msg)
+            .with_status(status)
+            .retryable(true)
+    })
+}
+
+fn parse_oauth_json_response(
+    status: u16,
+    body_res: Result<Vec<u8>, BoundedBodyError>,
+    non_2xx_msg: &str,
+    transport_or_json_msg: &str,
+    too_large_msg: &str,
+) -> Result<Value, ApiError> {
+    if !(200..300).contains(&status) {
+        if is_retryable_http_status(status) {
+            return Err(ApiError::new("provider", non_2xx_msg)
+                .with_status(status)
+                .retryable(true));
+        }
+        return Err(ApiError::new("oauth", non_2xx_msg).with_status(status));
+    }
+    parse_2xx_oauth_json(status, body_res, transport_or_json_msg, too_large_msg)
+}
+
 pub fn exchange_refresh_token(
     http: &Client,
     endpoints: &OAuthEndpoints,
@@ -1451,7 +1489,7 @@ pub fn exchange_refresh_token(
         }
     };
 
-    let (status, body_text) = block_on(async {
+    let (status, body_res) = block_on(async {
         let resp = http
             .post(token_url)
             .header("accept", "application/json")
@@ -1462,31 +1500,52 @@ pub fn exchange_refresh_token(
                 ApiError::new("provider", "Could not refresh OAuth access token.").retryable(true)
             })?;
         let status = resp.status().as_u16();
-        let bytes = read_bounded_response(resp, MAX_OAUTH_HTTP_BODY_BYTES)
-            .await
-            .unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        Ok::<_, ApiError>((status, text))
+        let body_res = read_bounded_response(resp, MAX_OAUTH_HTTP_BODY_BYTES).await;
+        Ok::<_, ApiError>((status, body_res))
     })??;
-    let json: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
     if !(200..300).contains(&status) {
-        let err_code = json["error"].as_str().unwrap_or("");
-        if matches!(
-            err_code,
-            "invalid_grant" | "interaction_required" | "consent_required"
-        ) {
-            return Err(ApiError::new(
-                "needs_auth",
-                "Authorization expired. Grant calendar access again.",
+        let retryable = is_retryable_http_status(status);
+        return match body_res {
+            Ok(bytes) => {
+                let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let err_code = json["error"].as_str().unwrap_or("");
+                if matches!(
+                    err_code,
+                    "invalid_grant" | "interaction_required" | "consent_required"
+                ) {
+                    Err(ApiError::new(
+                        "needs_auth",
+                        "Authorization expired. Grant calendar access again.",
+                    )
+                    .with_status(status))
+                } else {
+                    Err(
+                        ApiError::new("provider", "Could not refresh OAuth access token.")
+                            .with_status(status)
+                            .retryable(retryable),
+                    )
+                }
+            }
+            Err(BoundedBodyError::Transport) => Err(ApiError::new(
+                "provider",
+                "Could not refresh OAuth access token.",
             )
-            .with_status(status));
-        }
-        return Err(
-            ApiError::new("provider", "Could not refresh OAuth access token.")
-                .with_status(status)
-                .retryable(status >= 500 || status == 429),
-        );
+            .with_status(status)
+            .retryable(true)),
+            Err(BoundedBodyError::TooLarge) => Err(ApiError::new(
+                "provider",
+                "Could not refresh OAuth access token.",
+            )
+            .with_status(status)
+            .retryable(retryable)),
+        };
     }
+    let json = parse_2xx_oauth_json(
+        status,
+        body_res,
+        "Could not refresh OAuth access token.",
+        "The provider returned an oversized OAuth token response.",
+    )?;
 
     let access_token = json["access_token"]
         .as_str()
@@ -1895,7 +1954,7 @@ pub fn connect_calendar_pkce(
         form.push(("scope", scope.to_owned()));
     }
 
-    let (token_status, token_body) = block_on(async {
+    let (token_status, token_body_res) = block_on(async {
         let resp = http
             .post(token_url)
             .header("accept", "application/json")
@@ -1904,19 +1963,16 @@ pub fn connect_calendar_pkce(
             .await
             .map_err(|_| ApiError::new("oauth", "Could not exchange OAuth authorization code."))?;
         let status = resp.status().as_u16();
-        let bytes = read_bounded_response(resp, MAX_OAUTH_HTTP_BODY_BYTES)
-            .await
-            .unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        Ok::<_, ApiError>((status, text))
+        let body_res = read_bounded_response(resp, MAX_OAUTH_HTTP_BODY_BYTES).await;
+        Ok::<_, ApiError>((status, body_res))
     })??;
-    let token_json: Value = serde_json::from_str(&token_body).unwrap_or(Value::Null);
-    if !(200..300).contains(&token_status) {
-        return Err(
-            ApiError::new("oauth", "Provider rejected OAuth token exchange.")
-                .with_status(token_status),
-        );
-    }
+    let token_json = parse_oauth_json_response(
+        token_status,
+        token_body_res,
+        "Provider rejected OAuth token exchange.",
+        "Could not exchange OAuth authorization code.",
+        "The provider returned an oversized OAuth token response.",
+    )?;
 
     let access_token = token_json["access_token"]
         .as_str()
@@ -1952,7 +2008,7 @@ pub fn connect_calendar_pkce(
         Provider::Microsoft => endpoints.microsoft_profile.as_str(),
         Provider::Imap => unreachable!(),
     };
-    let (prof_ok, prof_body) = block_on(async {
+    let (prof_status, prof_body_res) = block_on(async {
         let resp = http
             .get(profile_url)
             .header("accept", "application/json")
@@ -1960,25 +2016,28 @@ pub fn connect_calendar_pkce(
             .send()
             .await
             .map_err(|_| ApiError::new("oauth", "Could not verify the signed-in account email."))?;
-        let ok = resp.status().is_success();
-        let bytes = read_bounded_response(resp, MAX_OAUTH_HTTP_BODY_BYTES)
-            .await
-            .unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        Ok::<_, ApiError>((ok, text))
+        let status = resp.status().as_u16();
+        let body_res = read_bounded_response(resp, MAX_OAUTH_HTTP_BODY_BYTES).await;
+        Ok::<_, ApiError>((status, body_res))
     })??;
-    if !prof_ok {
-        return Err(ApiError::new(
-            "oauth",
-            "Could not verify the signed-in account email.",
-        ));
-    }
-    let prof_json: Value = serde_json::from_str(&prof_body).unwrap_or(Value::Null);
+    let prof_json = parse_oauth_json_response(
+        prof_status,
+        prof_body_res,
+        "Could not verify the signed-in account email.",
+        "Could not verify the signed-in account email.",
+        "The provider returned an oversized account profile response.",
+    )?;
     let signed_email = prof_json["email"]
         .as_str()
         .or_else(|| prof_json["mail"].as_str())
         .or_else(|| prof_json["userPrincipalName"].as_str())
         .unwrap_or("");
+    if signed_email.trim().is_empty() {
+        return Err(
+            ApiError::new("oauth", "Could not verify the signed-in account email.")
+                .with_status(prof_status),
+        );
+    }
     if !same_email(signed_email, &account.email) {
         return Err(ApiError::new(
             "account_mismatch",
@@ -2007,22 +2066,14 @@ pub fn connect_calendar_pkce(
         ));
     }
 
+    if !has_purpose_scopes(&granted_scopes, provider, "calendar") {
+        return Err(ApiError::new(
+            "scope_missing",
+            missing_grant_message(provider, "calendar"),
+        ));
+    }
+
     let separate_calendar = provider == Provider::Google;
-    if separate_calendar && !has_purpose_scopes(&granted_scopes, provider, "calendar") {
-        return Err(ApiError::new(
-            "scope_missing",
-            missing_grant_message(provider, "calendar"),
-        ));
-    }
-    if !API_PURPOSES
-        .into_iter()
-        .any(|p| has_purpose_scopes(&granted_scopes, provider, p))
-    {
-        return Err(ApiError::new(
-            "scope_missing",
-            missing_grant_message(provider, "calendar"),
-        ));
-    }
 
     let slot_purpose = if separate_calendar {
         "calendar"
@@ -2069,16 +2120,7 @@ pub fn connect_calendar_pkce(
     }
     for (idx, (k, v)) in writes.iter().enumerate() {
         if write_secret(k, v).is_err() {
-            for (prev_k, prev_v) in before[..=idx].iter().rev() {
-                match prev_v {
-                    Some(val) => {
-                        let _ = write_secret(prev_k, val);
-                    }
-                    None => {
-                        let _ = delete_secret(prev_k);
-                    }
-                }
-            }
+            rollback_secret_writes(&before[..=idx], write_secret, delete_secret);
             return Err(ApiError::new(
                 "keychain",
                 "Could not save permissions. Previous credentials were restored.",
@@ -2086,14 +2128,38 @@ pub fn connect_calendar_pkce(
         }
     }
 
-    let verdict = grant_result(account, "calendar", profile_dir, read_secret)?;
+    let verdict = match grant_result(account, "calendar", profile_dir, read_secret) {
+        Ok(verdict) => verdict,
+        Err(err) => {
+            rollback_secret_writes(&before, write_secret, delete_secret);
+            return Err(err);
+        }
+    };
     if verdict["api"] != true {
+        rollback_secret_writes(&before, write_secret, delete_secret);
         return Err(ApiError::new(
             "scope_missing",
             missing_grant_message(provider, "calendar"),
         ));
     }
     Ok(verdict)
+}
+
+fn rollback_secret_writes(
+    entries: &[(String, Option<String>)],
+    write_secret: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+    delete_secret: &mut dyn FnMut(&str) -> Result<bool, String>,
+) {
+    for (prev_k, prev_v) in entries.iter().rev() {
+        match prev_v {
+            Some(val) => {
+                let _ = write_secret(prev_k, val);
+            }
+            None => {
+                let _ = delete_secret(prev_k);
+            }
+        }
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -2110,12 +2176,30 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 fn read_bounded_line(
     reader: &mut BufReader<&std::net::TcpStream>,
     max_bytes: usize,
+    conn_deadline: std::time::Instant,
 ) -> Option<String> {
     let mut buf = Vec::new();
-    let mut limited = reader.take(max_bytes as u64 + 1);
-    let n = limited.read_until(b'\n', &mut buf).ok()?;
-    if n == 0 || buf.len() > max_bytes {
-        return None;
+    loop {
+        if std::time::Instant::now() >= conn_deadline {
+            return None;
+        }
+        let available = reader.fill_buf().ok()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return None;
+            }
+            break;
+        }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(available.len(), |pos| pos + 1);
+        if buf.len().saturating_add(take) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline_pos.is_some() {
+            break;
+        }
     }
     String::from_utf8(buf).ok()
 }
@@ -2131,6 +2215,35 @@ fn await_loopback_callback(
     expected_path: &str,
     expected_state: &str,
 ) -> Result<String, ApiError> {
+    await_loopback_callback_with_limits(
+        listener,
+        expected_path,
+        expected_state,
+        Duration::from_secs(GOOGLE_OAUTH_TIMEOUT_SECS),
+        MAX_CALLBACK_REJECTED_REQUESTS,
+    )
+}
+
+fn await_loopback_callback_with_limits(
+    listener: TcpListener,
+    expected_path: &str,
+    expected_state: &str,
+    timeout: Duration,
+    max_rejected: usize,
+) -> Result<String, ApiError> {
+    const BAD_REQUEST_RESP: &[u8] =
+        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nBad request";
+    const METHOD_NOT_ALLOWED_RESP: &[u8] =
+        b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nMethod not allowed";
+    const INVALID_HOST_RESP: &[u8] =
+        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nInvalid host";
+    const INVALID_CALLBACK_RESP: &[u8] =
+        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nInvalid callback";
+    const NOT_FOUND_RESP: &[u8] =
+        b"HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<h1>Not found</h1>";
+    const SIGN_IN_NOT_FINISHED_RESP: &[u8] =
+        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<h1>Sign-in not finished</h1><p>You can close this window.</p>";
+
     let expected_port = listener
         .local_addr()
         .map_err(|_| ApiError::new("oauth", "Could not read OAuth callback port."))?
@@ -2138,19 +2251,51 @@ fn await_loopback_callback(
     listener
         .set_nonblocking(true)
         .map_err(|_| ApiError::new("oauth", "Could not configure OAuth callback listener."))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(GOOGLE_OAUTH_TIMEOUT_SECS);
+    let deadline = std::time::Instant::now() + timeout;
+    let mut rejected: usize = 0;
+    let mut record_rejected =
+        |stream: &mut std::net::TcpStream, response: &[u8]| -> Result<(), ApiError> {
+            let _ = stream.write_all(response);
+            rejected = rejected.saturating_add(1);
+            if rejected >= max_rejected {
+                return Err(ApiError::new(
+                    "oauth",
+                    "Too many invalid OAuth callback requests. Try signing in again.",
+                ));
+            }
+            Ok(())
+        };
+
     loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(ApiError::new(
+                "oauth_timeout",
+                "OAuth timed out. Keep the app open and try again.",
+            ));
+        }
         match listener.accept() {
             Ok((mut stream, peer)) => {
                 if !peer.ip().is_loopback() {
                     continue;
                 }
+                let conn_started = std::time::Instant::now();
+                let conn_deadline = deadline.min(conn_started + CALLBACK_CONN_BUDGET);
+                let io_timeout = CALLBACK_SOCKET_IO_TIMEOUT.min(
+                    deadline
+                        .saturating_duration_since(conn_started)
+                        .max(Duration::from_millis(1)),
+                );
                 let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_read_timeout(Some(io_timeout));
+                let _ = stream.set_write_timeout(Some(io_timeout));
+
                 let mut reader = BufReader::new(&stream);
                 let Some(request_line) =
-                    read_bounded_line(&mut reader, MAX_CALLBACK_REQUEST_LINE_BYTES)
+                    read_bounded_line(&mut reader, MAX_CALLBACK_REQUEST_LINE_BYTES, conn_deadline)
                 else {
+                    drop(reader);
+                    record_rejected(&mut stream, BAD_REQUEST_RESP)?;
                     continue;
                 };
                 let mut parts = request_line.split_whitespace();
@@ -2161,15 +2306,13 @@ fn await_loopback_callback(
                     || !version.starts_with("HTTP/1.")
                     || !raw_target.starts_with('/')
                 {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nBad request",
-                    );
+                    drop(reader);
+                    record_rejected(&mut stream, BAD_REQUEST_RESP)?;
                     continue;
                 }
                 if method != "GET" {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nMethod not allowed",
-                    );
+                    drop(reader);
+                    record_rejected(&mut stream, METHOD_NOT_ALLOWED_RESP)?;
                     continue;
                 }
 
@@ -2177,8 +2320,16 @@ fn await_loopback_callback(
                 let mut duplicate_host = false;
                 let mut headers_bytes = 0usize;
                 let mut headers_ok = true;
-                for _ in 0..MAX_CALLBACK_HEADER_LINES {
-                    let Some(line) = read_bounded_line(&mut reader, MAX_CALLBACK_HEADERS_BYTES)
+                let mut saw_header_end = false;
+                for _ in 0..=MAX_CALLBACK_HEADER_LINES {
+                    if conn_started.elapsed() > CALLBACK_CONN_BUDGET
+                        || std::time::Instant::now() >= deadline
+                    {
+                        headers_ok = false;
+                        break;
+                    }
+                    let Some(line) =
+                        read_bounded_line(&mut reader, MAX_CALLBACK_HEADERS_BYTES, conn_deadline)
                     else {
                         headers_ok = false;
                         break;
@@ -2190,6 +2341,7 @@ fn await_loopback_callback(
                     }
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if trimmed.is_empty() {
+                        saw_header_end = true;
                         break;
                     }
                     if let Some((name, val)) = trimmed.split_once(':') {
@@ -2202,28 +2354,26 @@ fn await_loopback_callback(
                         }
                     }
                 }
+                drop(reader);
+                if !saw_header_end {
+                    headers_ok = false;
+                }
                 if !headers_ok
                     || duplicate_host
                     || !host_header
                         .as_deref()
                         .is_some_and(|h| valid_loopback_host_header(h, expected_port))
                 {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nInvalid host",
-                    );
+                    record_rejected(&mut stream, INVALID_HOST_RESP)?;
                     continue;
                 }
 
                 let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{raw_target}")) else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nInvalid callback",
-                    );
+                    record_rejected(&mut stream, INVALID_CALLBACK_RESP)?;
                     continue;
                 };
                 if parsed.path() != expected_path {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<h1>Not found</h1>",
-                    );
+                    record_rejected(&mut stream, NOT_FOUND_RESP)?;
                     continue;
                 }
                 let mut code = None;
@@ -2240,11 +2390,17 @@ fn await_loopback_callback(
                 let state_ok = state
                     .as_deref()
                     .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()));
-                if !state_ok || err.is_some() || code.as_deref().is_none_or(str::is_empty) {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<h1>Sign-in not finished</h1><p>You can close this window.</p>",
-                    );
+                if !state_ok {
+                    record_rejected(&mut stream, SIGN_IN_NOT_FINISHED_RESP)?;
+                    continue;
+                }
+                if err.is_some() {
+                    let _ = stream.write_all(SIGN_IN_NOT_FINISHED_RESP);
                     return Err(ApiError::new("oauth", "Sign-in was canceled or rejected."));
+                }
+                if code.as_deref().is_none_or(str::is_empty) {
+                    record_rejected(&mut stream, SIGN_IN_NOT_FINISHED_RESP)?;
+                    continue;
                 }
                 let _ = stream.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<h1>Connected</h1><p>Return to Morrow Mail. You can close this window.</p>",
@@ -2252,13 +2408,14 @@ fn await_loopback_callback(
                 return Ok(code.unwrap_or_default());
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if std::time::Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
                     return Err(ApiError::new(
                         "oauth_timeout",
                         "OAuth timed out. Keep the app open and try again.",
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(20).min(remaining));
             }
             Err(_) => {
                 return Err(ApiError::new("oauth", "OAuth callback failed."));
@@ -2489,5 +2646,648 @@ mod tests {
 
         let min_exp = expires_at_from_seconds(now, Some(-999));
         assert_eq!(min_exp, now + 60_000);
+    }
+
+    #[test]
+    fn imported_google_oauth_fail_closed_parity_between_status_and_loader() {
+        let unique = format!(
+            "morrow-oauth-parity-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let profile = root.join("profile");
+        let bundled_dir = root.join("resources");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&bundled_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let bundled_path = bundled_dir.join("google-oauth.json");
+        fs::write(
+            &bundled_path,
+            r#"{"installed":{"client_id":"bundled.apps.googleusercontent.com","client_secret":"bundled-sec"}}"#,
+        )
+        .unwrap();
+        let outside_valid = outside_dir.join("valid-imported.json");
+        fs::write(
+            &outside_valid,
+            r#"{"installed":{"client_id":"imported.apps.googleusercontent.com","client_secret":"imported-sec"}}"#,
+        )
+        .unwrap();
+
+        let candidates = vec![BundledOauthCandidate {
+            anchor: root.clone(),
+            path: bundled_path,
+        }];
+        let check = || {
+            let located =
+                locate_google_client_from_sources(None, None, Some(&profile), &candidates);
+            let status = google_oauth_status_from_located(Some(&profile), located.clone());
+            let loaded = located.and_then(|(_, res)| res.ok());
+            (status, loaded)
+        };
+
+        // 1. Missing profile/google-oauth.json falls back to bundled.
+        let (status, loaded) = check();
+        assert!(status.ready);
+        assert_eq!(status.source, "bundled");
+        assert!(!status.imported);
+        assert_eq!(
+            loaded.as_ref().map(|c| c.client_id.as_str()),
+            Some("bundled.apps.googleusercontent.com")
+        );
+
+        let imported_path = profile.join("google-oauth.json");
+
+        // 2a. Oversized imported file must fail closed without falling back to bundled.
+        fs::write(&imported_path, vec![b'a'; MAX_GOOGLE_OAUTH_FILE_BYTES + 1]).unwrap();
+        let (status, loaded) = check();
+        assert!(!status.ready);
+        assert_eq!(status.source, "invalid");
+        assert!(!status.imported);
+        assert!(loaded.is_none());
+
+        // 2b. Directory at profile/google-oauth.json must fail closed without falling back.
+        fs::remove_file(&imported_path).unwrap();
+        fs::create_dir(&imported_path).unwrap();
+        let (status, loaded) = check();
+        assert!(!status.ready);
+        assert_eq!(status.source, "invalid");
+        assert!(!status.imported);
+        assert!(loaded.is_none());
+        fs::remove_dir(&imported_path).unwrap();
+
+        // 3. Symlink and hardlink (nlink > 1) on Unix must fail closed without falling back.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_valid, &imported_path).unwrap();
+            let (status, loaded) = check();
+            assert!(!status.ready);
+            assert_eq!(status.source, "invalid");
+            assert!(!status.imported);
+            assert!(loaded.is_none());
+            fs::remove_file(&imported_path).unwrap();
+
+            fs::hard_link(&outside_valid, &imported_path).unwrap();
+            let (status, loaded) = check();
+            assert!(!status.ready);
+            assert_eq!(status.source, "invalid");
+            assert!(!status.imported);
+            assert!(loaded.is_none());
+            fs::remove_file(&imported_path).unwrap();
+        }
+
+        // Valid regular imported file takes precedence cleanly.
+        fs::copy(&outside_valid, &imported_path).unwrap();
+        let (status, loaded) = check();
+        assert!(status.ready);
+        assert_eq!(status.source, "imported");
+        assert!(status.imported);
+        assert_eq!(
+            loaded.as_ref().map(|c| c.client_id.as_str()),
+            Some("imported.apps.googleusercontent.com")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loopback_callback_ignores_invalid_state_and_enforces_cancel_and_dos_bounds() {
+        use std::net::TcpStream;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let send_req = |port: u16, req: &str| -> String {
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        // 1. Invalid state / forged error / missing or empty code return 400 and keep listening.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for target in [
+                "/api/calendar-oauth/google/callback?code=c1&state=wrong-state",
+                "/api/calendar-oauth/google/callback?error=access_denied&state=wrong-state",
+                "/api/calendar-oauth/google/callback?state=expected-state",
+                "/api/calendar-oauth/google/callback?code=&state=expected-state",
+            ] {
+                let resp = send_req(
+                    port,
+                    &format!("GET {target} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+                );
+                assert!(
+                    resp.starts_with("HTTP/1.1 400"),
+                    "unexpected response for {target}: {resp}"
+                );
+            }
+            let ok_resp = send_req(
+                port,
+                &format!(
+                    "GET /api/calendar-oauth/google/callback?code=ok-code&state=expected-state HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert!(ok_resp.starts_with("HTTP/1.1 200"), "{ok_resp}");
+        });
+        let code = await_loopback_callback_with_limits(
+            listener,
+            "/api/calendar-oauth/google/callback",
+            "expected-state",
+            Duration::from_secs(5),
+            MAX_CALLBACK_REJECTED_REQUESTS,
+        )
+        .unwrap();
+        assert_eq!(code, "ok-code");
+        handle.join().unwrap();
+
+        // 2. Valid state + error cancels immediately without waiting for timeout.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let resp = send_req(
+                port,
+                &format!(
+                    "GET /api/calendar-oauth/google/callback?error=access_denied&state=expected-state HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        });
+        let started = std::time::Instant::now();
+        let err = await_loopback_callback_with_limits(
+            listener,
+            "/api/calendar-oauth/google/callback",
+            "expected-state",
+            Duration::from_secs(30),
+            MAX_CALLBACK_REJECTED_REQUESTS,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "oauth");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "valid-state cancel should return immediately, took {:?}",
+            started.elapsed()
+        );
+        handle.join().unwrap();
+
+        // 3a. Reaching max_rejected fails closed immediately.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for i in 0..4 {
+                let resp = send_req(
+                    port,
+                    &format!(
+                        "GET /api/calendar-oauth/google/callback?code=c{i}&state=wrong HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+                    ),
+                );
+                assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+            }
+        });
+        let err = await_loopback_callback_with_limits(
+            listener,
+            "/api/calendar-oauth/google/callback",
+            "expected-state",
+            Duration::from_secs(5),
+            4,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "oauth");
+        handle.join().unwrap();
+
+        // 3b. Continuous invalid loopback flood still obeys loop-top deadline.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_client = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let req = format!(
+                "GET /api/calendar-oauth/google/callback?code=bad&state=wrong HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+            );
+            while !stop_client.load(Ordering::Relaxed) {
+                let Ok(mut s) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
+                    break;
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
+                if s.write_all(req.as_bytes()).is_err() {
+                    break;
+                }
+                let mut sink = [0u8; 256];
+                let _ = s.read(&mut sink);
+            }
+        });
+        let started = std::time::Instant::now();
+        let err = await_loopback_callback_with_limits(
+            listener,
+            "/api/calendar-oauth/google/callback",
+            "expected-state",
+            Duration::from_millis(200),
+            10_000,
+        )
+        .unwrap_err();
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(err.code, "oauth_timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "flood must still honor deadline, took {:?}",
+            started.elapsed()
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn connect_calendar_pkce_rejects_partial_microsoft_scopes_without_secret_mutation() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let responses = Arc::new(Mutex::new(VecDeque::from(vec![
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                json!({
+                    "access_token": "partial-at",
+                    "refresh_token": "partial-rt",
+                    "expires_in": 3600,
+                    "scope": "offline_access User.Read Mail.ReadWrite Mail.Send",
+                })
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                json!({ "userPrincipalName": "bob@example.invalid" })
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                json!({
+                    "access_token": "partial-at-2",
+                    "refresh_token": "partial-rt-2",
+                    "expires_in": 3600,
+                    "scope": "offline_access User.Read Mail.ReadWrite Mail.Send",
+                })
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                json!({ "userPrincipalName": "bob@example.invalid" })
+            ),
+        ])));
+        let resp_srv = Arc::clone(&responses);
+        let server_handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let raw = resp_srv.lock().unwrap().pop_front().unwrap();
+                stream.write_all(raw.as_bytes()).unwrap();
+            }
+        });
+
+        let endpoints = OAuthEndpoints {
+            google_authorize: format!("{base}/oauth/auth"),
+            google_token: format!("{base}/oauth/token"),
+            google_userinfo: format!("{base}/oauth/userinfo"),
+            microsoft_authorize: format!("{base}/oauth/auth"),
+            microsoft_token: format!("{base}/oauth/token"),
+            microsoft_profile: format!("{base}/oauth/userinfo"),
+        };
+        let http = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let account = AccountRow {
+            id: "m1".to_owned(),
+            email: "bob@example.invalid".to_owned(),
+            username: "bob@example.invalid".to_owned(),
+            profile: "outlook".to_owned(),
+            auth_kind: "oauth2".to_owned(),
+            mail_transport: "imap".to_owned(),
+            gmail_generation: None,
+            imap_host: String::new(),
+            smtp_host: String::new(),
+            created_at: 1,
+        };
+
+        // Case 1: existing m1:bundle has only organize+vacation scopes, force_reauthorize = false.
+        let bundle_no_cal = json!({
+            "provider": "microsoft",
+            "purpose": "bundle",
+            "refreshToken": "old-rt-1",
+            "accessToken": "old-at-1",
+            "expiresAt": 1,
+            "grantedScopes": "offline_access User.Read Mail.ReadWrite Mail.Send MailboxSettings.ReadWrite",
+            "requestedScopes": BUNDLE_SCOPES_MICROSOFT,
+        })
+        .to_string();
+        let initial_1 = HashMap::from([("m1:bundle".to_owned(), bundle_no_cal)]);
+        let secrets_1 = std::cell::RefCell::new(initial_1.clone());
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let mut open_1 =
+            |auth_url: &str| spawn_loopback_callback_browser(auth_url, "ms-partial", &threads);
+        let err_1 = connect_calendar_pkce(
+            &account,
+            false,
+            None,
+            &endpoints,
+            &http,
+            &|k| Ok(secrets_1.borrow().get(k).cloned()),
+            &mut |k, v| {
+                secrets_1.borrow_mut().insert(k.to_owned(), v.to_owned());
+                Ok(())
+            },
+            &mut |k| Ok(secrets_1.borrow_mut().remove(k).is_some()),
+            &mut open_1,
+            &|_| Some(account.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(err_1.code, "scope_missing");
+        assert_eq!(*secrets_1.borrow(), initial_1);
+
+        // Case 2: existing m1:bundle HAS Calendars.ReadWrite, force_reauthorize = true.
+        let bundle_with_cal = json!({
+            "provider": "microsoft",
+            "purpose": "bundle",
+            "refreshToken": "old-rt-2",
+            "accessToken": "old-at-2",
+            "expiresAt": 1,
+            "grantedScopes": BUNDLE_SCOPES_MICROSOFT,
+            "requestedScopes": BUNDLE_SCOPES_MICROSOFT,
+        })
+        .to_string();
+        let initial_2 = HashMap::from([("m1:bundle".to_owned(), bundle_with_cal)]);
+        let secrets_2 = std::cell::RefCell::new(initial_2.clone());
+        let mut open_2 =
+            |auth_url: &str| spawn_loopback_callback_browser(auth_url, "ms-partial", &threads);
+        let err_2 = connect_calendar_pkce(
+            &account,
+            true,
+            None,
+            &endpoints,
+            &http,
+            &|k| Ok(secrets_2.borrow().get(k).cloned()),
+            &mut |k, v| {
+                secrets_2.borrow_mut().insert(k.to_owned(), v.to_owned());
+                Ok(())
+            },
+            &mut |k| Ok(secrets_2.borrow_mut().remove(k).is_some()),
+            &mut open_2,
+            &|_| Some(account.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(err_2.code, "scope_missing");
+        assert_eq!(*secrets_2.borrow(), initial_2);
+        assert!(!secrets_2.borrow().contains_key("m1:calendar"));
+
+        for h in threads.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn decode_scope_text_handles_plus_only_and_double_encoded_scopes() {
+        let ms_plus = "offline_access+User.Read+Calendars.ReadWrite";
+        let ms_decoded = decode_scope_text(ms_plus);
+        assert_eq!(ms_decoded, "offline_access User.Read Calendars.ReadWrite");
+        assert!(has_purpose_scopes(ms_plus, Provider::Microsoft, "calendar"));
+
+        let google_plus = "openid+email+https://www.googleapis.com/auth/calendar.calendarlist.readonly+https://www.googleapis.com/auth/calendar.events";
+        let google_decoded = decode_scope_text(google_plus);
+        assert_eq!(
+            google_decoded,
+            "openid email https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events"
+        );
+        assert!(has_purpose_scopes(
+            google_plus,
+            Provider::Google,
+            "calendar"
+        ));
+
+        let ms_double = "offline_access%2520User.Read%2BCalendars.ReadWrite";
+        assert_eq!(
+            decode_scope_text(ms_double),
+            "offline_access User.Read Calendars.ReadWrite"
+        );
+        assert!(has_purpose_scopes(
+            ms_double,
+            Provider::Microsoft,
+            "calendar"
+        ));
+
+        let google_mixed = "openid%2Bemail%2Bhttps%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%2Bhttps%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events";
+        assert_eq!(
+            decode_scope_text(google_mixed),
+            "openid email https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events"
+        );
+        assert!(has_purpose_scopes(
+            google_mixed,
+            Provider::Google,
+            "calendar"
+        ));
+    }
+
+    fn spawn_loopback_callback_browser(
+        auth_url: &str,
+        code: &str,
+        threads: &std::sync::Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    ) -> Result<(), String> {
+        let parsed = Url::parse(auth_url).map_err(|e| e.to_string())?;
+        let mut redirect_uri = None;
+        let mut state = None;
+        for (k, v) in parsed.query_pairs() {
+            if k == "redirect_uri" {
+                redirect_uri = Some(v.into_owned());
+            } else if k == "state" {
+                state = Some(v.into_owned());
+            }
+        }
+        let redirect = Url::parse(&redirect_uri.unwrap()).map_err(|e| e.to_string())?;
+        let cb_port = redirect.port().unwrap();
+        let cb_path = redirect.path().to_owned();
+        let st = state.unwrap();
+        let owned_code = code.to_owned();
+        let h = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, cb_port)).unwrap();
+            let req = format!(
+                "GET {cb_path}?code={owned_code}&state={st} HTTP/1.1\r\nHost: localhost:{cb_port}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+        });
+        threads.lock().unwrap().push(h);
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_http_truncated_and_oversized_bodies_preserve_retryable_semantics() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let oversized_len = MAX_OAUTH_HTTP_BODY_BYTES + 1;
+        let scripted: Vec<Vec<u8>> = vec![
+            // 1. exchange_refresh_token: 200 truncated body (Transport)
+            b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"access_token\":\"abc".to_vec(),
+            // 2a. exchange_refresh_token: 200 TooLarge
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+            // 2b. exchange_refresh_token: 502 TooLarge (must remain retryable)
+            format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+            // 3a. connect_calendar_pkce /token: 200 truncated body (Transport)
+            b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"access_token\":\"abc".to_vec(),
+            // 3b-1. connect_calendar_pkce /token: valid 200
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                json!({
+                    "access_token": "ok-at",
+                    "refresh_token": "ok-rt",
+                    "expires_in": 3600,
+                    "scope": BUNDLE_SCOPES_MICROSOFT,
+                })
+            )
+            .into_bytes(),
+            // 3b-2. connect_calendar_pkce /userinfo: 200 truncated body (Transport)
+            b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"userPrincipalName\":\"bob".to_vec(),
+        ];
+        let queue = Arc::new(Mutex::new(VecDeque::from(scripted)));
+        let queue_srv = Arc::clone(&queue);
+        let total = queue.lock().unwrap().len();
+        let server_handle = std::thread::spawn(move || {
+            for _ in 0..total {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let raw = queue_srv.lock().unwrap().pop_front().unwrap();
+                let _ = stream.write_all(&raw);
+                let _ = stream.flush();
+            }
+        });
+
+        let endpoints = OAuthEndpoints {
+            google_authorize: format!("{base}/oauth/auth"),
+            google_token: format!("{base}/oauth/token"),
+            google_userinfo: format!("{base}/oauth/userinfo"),
+            microsoft_authorize: format!("{base}/oauth/auth"),
+            microsoft_token: format!("{base}/oauth/token"),
+            microsoft_profile: format!("{base}/oauth/userinfo"),
+        };
+        let http = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let prev = GrantRecord {
+            provider: "microsoft".to_owned(),
+            purpose: "bundle".to_owned(),
+            refresh_token: "old-rt".to_owned(),
+            access_token: "old-at".to_owned(),
+            expires_at: 1,
+            granted_scopes: BUNDLE_SCOPES_MICROSOFT.to_owned(),
+            requested_scopes: BUNDLE_SCOPES_MICROSOFT.to_owned(),
+            google_client_id: None,
+        };
+
+        // 1. 200 truncated -> provider, status 200, retryable true
+        let err = exchange_refresh_token(&http, &endpoints, Provider::Microsoft, &prev, None)
+            .unwrap_err();
+        assert_eq!(err.code, "provider");
+        assert_eq!(err.status, 200);
+        assert!(err.retryable);
+
+        // 2a. 200 TooLarge -> provider, status 200, retryable false
+        let err = exchange_refresh_token(&http, &endpoints, Provider::Microsoft, &prev, None)
+            .unwrap_err();
+        assert_eq!(err.code, "provider");
+        assert_eq!(err.status, 200);
+        assert!(!err.retryable);
+
+        // 2b. 502 TooLarge -> provider, status 502, retryable true
+        let err = exchange_refresh_token(&http, &endpoints, Provider::Microsoft, &prev, None)
+            .unwrap_err();
+        assert_eq!(err.code, "provider");
+        assert_eq!(err.status, 502);
+        assert!(err.retryable);
+
+        let account = AccountRow {
+            id: "m1".to_owned(),
+            email: "bob@example.invalid".to_owned(),
+            username: "bob@example.invalid".to_owned(),
+            profile: "outlook".to_owned(),
+            auth_kind: "oauth2".to_owned(),
+            mail_transport: "imap".to_owned(),
+            gmail_generation: None,
+            imap_host: String::new(),
+            smtp_host: String::new(),
+            created_at: 1,
+        };
+        let cb_threads = Arc::new(Mutex::new(Vec::new()));
+        let mut open_cb =
+            |auth_url: &str| spawn_loopback_callback_browser(auth_url, "ok", &cb_threads);
+        let secrets = std::cell::RefCell::new(HashMap::<String, String>::new());
+
+        // 3a. /token 200 truncated -> provider, status 200, retryable true
+        let err = connect_calendar_pkce(
+            &account,
+            false,
+            None,
+            &endpoints,
+            &http,
+            &|k| Ok(secrets.borrow().get(k).cloned()),
+            &mut |k, v| {
+                secrets.borrow_mut().insert(k.to_owned(), v.to_owned());
+                Ok(())
+            },
+            &mut |k| Ok(secrets.borrow_mut().remove(k).is_some()),
+            &mut open_cb,
+            &|_| Some(account.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "provider");
+        assert_eq!(err.status, 200);
+        assert!(err.retryable);
+        assert!(!err.message.contains("offline access"));
+
+        // 3b. /userinfo 200 truncated -> provider, status 200, retryable true (not account_mismatch)
+        let err = connect_calendar_pkce(
+            &account,
+            false,
+            None,
+            &endpoints,
+            &http,
+            &|k| Ok(secrets.borrow().get(k).cloned()),
+            &mut |k, v| {
+                secrets.borrow_mut().insert(k.to_owned(), v.to_owned());
+                Ok(())
+            },
+            &mut |k| Ok(secrets.borrow_mut().remove(k).is_some()),
+            &mut open_cb,
+            &|_| Some(account.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "provider");
+        assert_eq!(err.status, 200);
+        assert!(err.retryable);
+
+        for h in cb_threads.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+        server_handle.join().unwrap();
     }
 }

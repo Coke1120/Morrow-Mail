@@ -33,6 +33,16 @@ fn is_windows_device(name: &str) -> bool {
     })
 }
 
+fn fit_clipped_base(base: &str, ext: &str, max_units: usize) -> String {
+    let mut clipped = format!("{}{ext}", clip_utf16(base, max_units));
+    clipped.truncate(clipped.trim_end_matches([' ', '.']).len());
+    if clipped.is_empty() {
+        "attachment".into()
+    } else {
+        clipped
+    }
+}
+
 fn clip_utf16(text: &str, max_units: usize) -> &str {
     let mut units = 0usize;
     for (idx, ch) in text.char_indices() {
@@ -79,17 +89,13 @@ pub fn safe_zip_name(
         } else {
             ""
         };
-        base = format!(
-            "{}{ext}",
-            clip_utf16(&base, NAME_LIMIT - ext.encode_utf16().count())
-        );
-        base.truncate(base.trim_end_matches([' ', '.']).len());
-        if base.is_empty() {
-            base = "attachment".into();
-        }
-        if is_windows_device(&base) {
-            base.insert(0, '_');
-        }
+        let room = NAME_LIMIT.saturating_sub(ext.encode_utf16().count());
+        let candidate = fit_clipped_base(&base, ext, room);
+        base = if is_windows_device(&candidate) {
+            format!("_{}", fit_clipped_base(&base, ext, room.saturating_sub(1)))
+        } else {
+            candidate
+        };
     }
     let key = base.to_lowercase();
     if used.insert(key.clone()) {
@@ -244,5 +250,44 @@ mod tests {
             assert!(candidate.encode_utf16().count() <= NAME_LIMIT);
         }
         assert_ne!(ext1, ext2);
+    }
+
+    #[test]
+    fn r13_clipped_windows_device_name_reserves_prefix_unit_within_120_limit() {
+        let mut used = HashSet::new();
+        let mut next = HashMap::new();
+
+        for raw in [
+            format!("CON{}a.txt", " ".repeat(115)),
+            format!("PRN{}a.txt", " ".repeat(113)),
+            format!("COM1{}a.txt", " ".repeat(112)),
+            format!("CON{}😀.txt", " ".repeat(112)),
+        ] {
+            let out = safe_zip_name(&raw, &mut used, &mut next);
+            assert!(
+                out.encode_utf16().count() <= NAME_LIMIT,
+                "{out} exceeded {NAME_LIMIT} UTF-16 units ({})",
+                out.encode_utf16().count()
+            );
+            assert!(!is_windows_device(&out), "still device name: {out}");
+            assert!(out.starts_with('_'), "expected '_' prefix: {out}");
+            assert!(!out.contains('\u{FFFD}'));
+        }
+
+        // Duplicate collision stays within 120 UTF-16 units
+        let mut dup_used = HashSet::new();
+        let mut dup_next = HashMap::new();
+        let dup_raw = format!("CON{}a.txt", " ".repeat(115));
+        let first_dup = safe_zip_name(&dup_raw, &mut dup_used, &mut dup_next);
+        assert_eq!(first_dup.encode_utf16().count(), NAME_LIMIT);
+        let dup = safe_zip_name(&dup_raw, &mut dup_used, &mut dup_next);
+        assert!(dup.encode_utf16().count() <= NAME_LIMIT);
+        assert!(dup.ends_with("-2.txt"));
+        assert!(!is_windows_device(&dup));
+
+        // Negative: ordinary non-device long filename keeps full 120-unit budget without '_' prefix
+        let normal = safe_zip_name(&format!("{}a.txt", "b".repeat(120)), &mut used, &mut next);
+        assert!(!normal.starts_with('_'));
+        assert_eq!(normal.encode_utf16().count(), NAME_LIMIT);
     }
 }

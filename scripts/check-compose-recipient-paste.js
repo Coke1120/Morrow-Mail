@@ -129,12 +129,17 @@ test("parseBatch, stripTrailingBlankLines, and parseRecipientTokens handle valid
   assert.equal(pasteApi.stripTrailingBlankLines("a@example.com\r\n\r\n   \t\r\n"), "a@example.com");
   assert.equal(pasteApi.stripTrailingBlankLines("a@example.com\n\nb@example.com\n\n"), "a@example.com\n\nb@example.com");
 
-  const tokens = pasteApi.parseRecipientTokens('"Doe, Jane" <jane@example.com> (work), Hans <hans@münchen.de>, partial@');
+  const tokens = pasteApi.parseRecipientTokens('"Doe, Jane" <jane@example.com> (work), Hans <hans@münchen.de>, Alice @ Corp <alice@example.com>, partial@');
   assert.deepStrictEqual(tokens.chips, [
     { text: '"Doe, Jane" <jane@example.com> (work)', email: "jane@example.com" },
     { text: "Hans <hans@münchen.de>", email: "hans@xn--mnchen-3ya.de" },
+    { text: "Alice @ Corp <alice@example.com>", email: "alice@example.com" },
   ]);
   assert.equal(tokens.remainder, "partial@");
+
+  assert.equal(pasteApi.parseRecipientToken("bob@example.com <alice@example.com>"), null);
+  assert.equal(pasteApi.parseRecipientToken("alice@corp@example.com"), null);
+  assert.equal(pasteApi.parseBatch("Alice @ Corp <alice@example.com>\nbob@example.com <alice@example.com>", "", "To").invalid.length, 1);
 
   const oversized = pasteApi.parseBatch("a@example.com\n".repeat(5000), "", "To");
   assert.match(oversized.error, /64,000/);

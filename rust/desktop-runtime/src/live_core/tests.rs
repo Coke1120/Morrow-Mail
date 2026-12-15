@@ -12061,3 +12061,795 @@ fn r8_w1_debug_redaction_covers_auth_userinfo_jwt_prefixes_and_export() {
         assert!(!written.contains(leaked), "export leaked {leaked}:\n{written}");
     }
 }
+
+fn tr_perf_read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+    use std::io::Read as _;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .ok();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let header_end;
+    loop {
+        let n = match stream.read(&mut tmp) {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+    let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = headers
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| val.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
+    Some((headers, body))
+}
+
+fn tr_perf_write_ai_config(core: &LiveCore<TestEffects>, base_url: &str, model: &str) {
+    std::fs::write(
+        core.directory.join("ai.json"),
+        serde_json::to_vec(&json!({
+            "authMode": "api_key",
+            "baseUrl": base_url,
+            "model": model,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    core.with_effects(|effects| {
+        effects.write_secret(
+            "ai:api_key",
+            &json!({ "apiKey": "sk-tr-perf-test" }).to_string(),
+        )
+    })
+    .unwrap();
+}
+
+fn tr_perf_collect_events_until(
+    core: &LiveCore<TestEffects>,
+    key: WindowKey,
+    timeout: std::time::Duration,
+    mut done: impl FnMut(&[Value]) -> bool,
+) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut collected = Vec::new();
+    while std::time::Instant::now() < deadline {
+        let batch = core.with_session(|session| session.drain_window(key));
+        if !batch.is_empty() {
+            collected.extend(batch);
+        }
+        if done(&collected) {
+            return collected;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    collected
+}
+
+#[test]
+fn tr_perf_b2_t10_four_way_concurrent_translate_out_of_order_split_half_and_keepalive() {
+    use std::{
+        io::Write as _,
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    let dir = temp_profile();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak_inflight = Arc::new(AtomicUsize::new(0));
+    let omit_once = Arc::new(AtomicBool::new(true));
+
+    let inflight_srv = Arc::clone(&inflight);
+    let peak_srv = Arc::clone(&peak_inflight);
+    let omit_srv = Arc::clone(&omit_once);
+    let srv = thread::spawn(move || {
+        listener.set_nonblocking(true).ok();
+        let mut workers = Vec::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let inflight_c = Arc::clone(&inflight_srv);
+            let peak_c = Arc::clone(&peak_srv);
+            let omit_c = Arc::clone(&omit_srv);
+            workers.push(thread::spawn(move || {
+                while let Some((_hdr, req_body)) = tr_perf_read_http_request(&mut stream) {
+                    let cur = inflight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_c.fetch_max(cur, Ordering::SeqCst);
+
+                    let parsed: Value = serde_json::from_str(&req_body).unwrap();
+                    let req_nodes: Vec<Value> = serde_json::from_str(
+                        parsed["messages"][1]["content"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    let first_id = req_nodes[0]["node_id"].as_str().unwrap_or("");
+                    if first_id == "n0#0" {
+                        // Force batch 0 to finish after later batches.
+                        thread::sleep(Duration::from_millis(180));
+                    } else {
+                        thread::sleep(Duration::from_millis(60));
+                    }
+
+                    let reply_json = if first_id == "n4#0"
+                        && req_nodes.len() > 1
+                        && omit_c.swap(false, Ordering::SeqCst)
+                    {
+                        // Omit second segment once to exercise async split-half recovery.
+                        json!({
+                            "translations": [{ "node_id": req_nodes[0]["node_id"], "text": "omit-trigger" }]
+                        })
+                    } else {
+                        let rows: Vec<Value> = req_nodes
+                            .iter()
+                            .map(|n| {
+                                let id = n["node_id"].as_str().unwrap();
+                                json!({ "node_id": id, "text": format!("譯:{id}") })
+                            })
+                            .collect();
+                        json!({ "translations": rows })
+                    };
+                    let payload = json!({
+                        "choices": [{
+                            "message": { "content": reply_json.to_string() },
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    inflight_c.fetch_sub(1, Ordering::SeqCst);
+                    if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    core.enable_live_draft_worker();
+    tr_perf_write_ai_config(&core, &format!("http://{addr}/v1"), "test-model");
+
+    let translate_key = WindowKey::Translate(101);
+    let _ = core.reply_for_key(
+        translate_key,
+        &json!({ "operation": "subscribe", "channel": "translate:update" }),
+    );
+
+    // 24 nodes * 1400 chars = 12 batches of 2 nodes each (BATCH_CHARS = 3200).
+    let nodes: Vec<Value> = (0..24)
+        .map(|i| {
+            json!({
+                "node_id": format!("n{i}"),
+                "text": format!("node-{i:02}-{}", "a".repeat(1390))
+            })
+        })
+        .collect();
+    let start = core.reply_for_key(
+        WindowKey::Main,
+        &json!({
+            "channel": "mail:translateStart",
+            "payload": {
+                "reqId": "tr-t10",
+                "accountId": "acc-t10",
+                "targetLanguage": "zh-Hant",
+                "nodes": nodes,
+            }
+        }),
+    );
+    assert_eq!(start["value"]["success"], true, "{start}");
+    assert_eq!(start["value"]["data"]["batches"], 12);
+
+    let evs = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(5), |list| {
+        list.iter()
+            .any(|e| e["payload"]["reqId"] == "tr-t10" && e["payload"]["pending"] == false)
+    });
+    assert!(
+        evs.iter()
+            .any(|e| e["payload"]["reqId"] == "tr-t10" && e["payload"]["pending"] == false),
+        "translation did not finish in time: {evs:?}"
+    );
+    let peak = peak_inflight.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&peak),
+        "expected bounded 4-way concurrency (2..=4), observed peak={peak}"
+    );
+
+    // Late subscribe replay must contain all 24 nodes in exact document order.
+    let replay_sub = core.reply_for_key(
+        WindowKey::Translate(102),
+        &json!({ "operation": "subscribe", "channel": "translate:update" }),
+    );
+    let replay = &replay_sub["events"][0]["payload"];
+    let expected_translated: String = (0..24)
+        .map(|i| format!("譯:n{i}#0"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert_eq!(replay["translated"], expected_translated);
+
+    // Second request reuses shared reqwest::Client across dropped current_thread runtimes with Connection: keep-alive.
+    let second = core.reply_for_key(
+        WindowKey::Main,
+        &json!({
+            "channel": "mail:translateStart",
+            "payload": {
+                "reqId": "tr-t10-second",
+                "accountId": "acc-t10-other",
+                "targetLanguage": "en",
+                "nodes": [{ "node_id": "s1", "text": "Second runtime check" }],
+            }
+        }),
+    );
+    assert_eq!(second["value"]["success"], true, "{second}");
+    let evs2 = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(3), |list| {
+        list.iter()
+            .any(|e| e["payload"]["reqId"] == "tr-t10-second" && e["payload"]["pending"] == false)
+    });
+    assert!(evs2.iter().any(|e| {
+        e["payload"]["reqId"] == "tr-t10-second"
+            && e["payload"]["kind"] == "delta"
+            && e["payload"]["nodeId"] == "s1"
+            && e["payload"]["translatedText"] == "譯:s1#0"
+    }));
+
+    stop.store(true, Ordering::Release);
+    srv.join().unwrap();
+}
+
+#[test]
+fn tr_perf_b2_t11_privacy_lru_cache_dedup_and_account_model_isolation() {
+    use std::{
+        io::Write as _,
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+        thread,
+        time::Duration,
+    };
+
+    let dir = temp_profile();
+    let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+         INSERT INTO accounts VALUES ('acc-a', 'a@example.invalid', 'A', 'custom');
+         INSERT INTO accounts VALUES ('acc-b', 'b@example.invalid', 'B', 'custom');",
+    )
+    .unwrap();
+    drop(db);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_srv = Arc::clone(&call_count);
+    let requested_node_counts = Arc::new(Mutex::new(Vec::new()));
+    let counts_srv = Arc::clone(&requested_node_counts);
+
+    let srv = thread::spawn(move || {
+        listener.set_nonblocking(true).ok();
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            if let Some((_hdr, req_body)) = tr_perf_read_http_request(&mut stream) {
+                call_count_srv.fetch_add(1, Ordering::SeqCst);
+                let parsed: Value = serde_json::from_str(&req_body).unwrap();
+                let req_nodes: Vec<Value> =
+                    serde_json::from_str(parsed["messages"][1]["content"].as_str().unwrap())
+                        .unwrap();
+                counts_srv.lock().unwrap().push(req_nodes.len());
+                let lang_tag = if req_body.contains("Japanese") {
+                    "JA"
+                } else {
+                    "EN"
+                };
+                let rows: Vec<Value> = req_nodes
+                    .iter()
+                    .map(|n| {
+                        json!({
+                            "node_id": n["node_id"],
+                            "text": format!("{lang_tag}:{}", n["text"].as_str().unwrap())
+                        })
+                    })
+                    .collect();
+                let payload = json!({
+                    "choices": [{
+                        "message": { "content": json!({ "translations": rows }).to_string() },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    core.enable_live_draft_worker();
+    let base_url = format!("http://{addr}/v1");
+    tr_perf_write_ai_config(&core, &base_url, "model-1");
+    let translate_key = WindowKey::Translate(111);
+    let _ = core.reply_for_key(
+        translate_key,
+        &json!({ "operation": "subscribe", "channel": "translate:update" }),
+    );
+
+    let nodes = json!([
+        { "node_id": "n1", "text": "Repeated quote paragraph" },
+        { "node_id": "n2", "text": "Unique body A" },
+        { "node_id": "n3", "text": "Repeated quote paragraph" },
+    ]);
+
+    // 1. Cold run dedups identical repeated quote paragraphs inside the same email (2 unique pieces, not 3).
+    assert_eq!(
+        core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "t11-1", "accountId": "acc-a", "targetLanguage": "ja", "nodes": nodes }
+            }),
+        )["value"]["success"],
+        true
+    );
+    let _ = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+        evs.iter()
+            .any(|e| e["payload"]["reqId"] == "t11-1" && e["payload"]["pending"] == false)
+    });
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+    assert_eq!(requested_node_counts.lock().unwrap()[0], 2);
+
+    // 2. Switch language -> en (miss), then switch back -> ja (100% cache hit, 0 HTTP calls).
+    assert_eq!(
+        core.reply_for_key(
+            translate_key,
+            &json!({ "channel": "mail:translateStart", "payload": { "reqId": "t11-1", "targetLanguage": "en" } }),
+        )["value"]["success"],
+        true
+    );
+    let _ = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| {
+            e["payload"]["reqId"] == "t11-1"
+                && e["payload"]["kind"] == "delta"
+                && e["payload"]["pending"] == false
+        })
+    });
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
+
+    assert_eq!(
+        core.reply_for_key(
+            translate_key,
+            &json!({ "channel": "mail:translateStart", "payload": { "reqId": "t11-1", "targetLanguage": "ja" } }),
+        )["value"]["success"],
+        true
+    );
+    let _ = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| {
+            e["payload"]["reqId"] == "t11-1"
+                && e["payload"]["kind"] == "delta"
+                && e["payload"]["pending"] == false
+        })
+    });
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        2,
+        "switching back to cached language must make zero upstream HTTP calls"
+    );
+    assert!(core.with_state(|s| s.translate_piece_cache.len() >= 4));
+
+    // 3. Cross-account isolation: acc-b translating exact same text MUST hit upstream.
+    assert_eq!(
+        core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "t11-b", "accountId": "acc-b", "targetLanguage": "ja", "nodes": nodes }
+            }),
+        )["value"]["success"],
+        true
+    );
+    let _ = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+        evs.iter()
+            .any(|e| e["payload"]["reqId"] == "t11-b" && e["payload"]["pending"] == false)
+    });
+    assert_eq!(call_count.load(Ordering::SeqCst), 3);
+
+    // 4. Reader seed account switching must isolate cache across Reader accounts.
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "acc-c", "messageId": "m-1" }));
+    });
+    assert_eq!(
+        core.reply_for_key(
+            WindowKey::Reader(1),
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "t11-rc", "targetLanguage": "ja", "nodes": nodes }
+            }),
+        )["value"]["success"],
+        true
+    );
+    let _ = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+        evs.iter()
+            .any(|e| e["payload"]["reqId"] == "t11-rc" && e["payload"]["pending"] == false)
+    });
+    assert_eq!(call_count.load(Ordering::SeqCst), 4);
+
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "acc-d", "messageId": "m-2" }));
+    });
+    assert_eq!(
+        core.reply_for_key(
+            WindowKey::Reader(1),
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "t11-rd", "targetLanguage": "ja", "nodes": nodes }
+            }),
+        )["value"]["success"],
+        true
+    );
+    let _ = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+        evs.iter()
+            .any(|e| e["payload"]["reqId"] == "t11-rd" && e["payload"]["pending"] == false)
+    });
+    assert_eq!(call_count.load(Ordering::SeqCst), 5);
+
+    // 5. Model change in ai.json invalidates cache via backend.fingerprint().
+    tr_perf_write_ai_config(&core, &base_url, "model-2");
+    assert_eq!(
+        core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "t11-m2", "accountId": "acc-a", "targetLanguage": "ja", "nodes": nodes }
+            }),
+        )["value"]["success"],
+        true
+    );
+    let _ = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+        evs.iter()
+            .any(|e| e["payload"]["reqId"] == "t11-m2" && e["payload"]["pending"] == false)
+    });
+    assert_eq!(call_count.load(Ordering::SeqCst), 6);
+
+    // 6. mail:removeAccount immediately evicts acc-a cache while preserving acc-b cache.
+    tr_perf_write_ai_config(&core, &base_url, "model-1");
+    let rm = core.reply_for_key(
+        WindowKey::Main,
+        &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acc-a" } }),
+    );
+    assert_eq!(rm["value"]["success"], true, "{rm}");
+
+    assert_eq!(
+        core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "t11-b-hit", "accountId": "acc-b", "targetLanguage": "ja", "nodes": nodes }
+            }),
+        )["value"]["success"],
+        true
+    );
+    let _ = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+        evs.iter()
+            .any(|e| e["payload"]["reqId"] == "t11-b-hit" && e["payload"]["pending"] == false)
+    });
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        6,
+        "removing acc-a must not evict acc-b"
+    );
+
+    assert_eq!(
+        core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": { "reqId": "t11-a-after-rm", "accountId": "acc-a", "targetLanguage": "ja", "nodes": nodes }
+            }),
+        )["value"]["success"],
+        true
+    );
+    let _ = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
+        evs.iter()
+            .any(|e| e["payload"]["reqId"] == "t11-a-after-rm" && e["payload"]["pending"] == false)
+    });
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        7,
+        "removed acc-a must miss cache on subsequent translate"
+    );
+
+    // Profile directory must contain zero persisted cache files.
+    let mut filenames: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    filenames.sort();
+    assert_eq!(filenames, vec!["ai.json".to_owned(), MAIL_DB.to_owned()]);
+
+    stop.store(true, Ordering::Release);
+    srv.join().unwrap();
+}
+
+#[test]
+fn tr_perf_b2_t12_delta_protocol_traffic_reduction_and_late_replay() {
+    use std::{
+        io::Write as _,
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    let dir = temp_profile();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv = thread::spawn(move || {
+        listener.set_nonblocking(true).ok();
+        let mut workers = Vec::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            workers.push(thread::spawn(move || {
+                if let Some((_hdr, req_body)) = tr_perf_read_http_request(&mut stream) {
+                    let parsed: Value = serde_json::from_str(&req_body).unwrap();
+                    let req_nodes: Vec<Value> = serde_json::from_str(
+                        parsed["messages"][1]["content"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    let rows: Vec<Value> = req_nodes
+                        .iter()
+                        .map(|n| {
+                            json!({
+                                "node_id": n["node_id"],
+                                "text": format!("T:{}", n["text"].as_str().unwrap())
+                            })
+                        })
+                        .collect();
+                    let payload = json!({
+                        "choices": [{
+                            "message": { "content": json!({ "translations": rows }).to_string() },
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    core.enable_live_draft_worker();
+    tr_perf_write_ai_config(&core, &format!("http://{addr}/v1"), "test-model");
+
+    let translate_key = WindowKey::Translate(121);
+    let _ = core.reply_for_key(
+        translate_key,
+        &json!({ "operation": "subscribe", "channel": "translate:update" }),
+    );
+
+    // 120 nodes totaling ~31 KB original text.
+    let nodes: Vec<Value> = (0..120)
+        .map(|i| {
+            json!({
+                "node_id": format!("n{i}"),
+                "text": format!("Paragraph #{i:03}: {}", "x".repeat(240))
+            })
+        })
+        .collect();
+    let start = core.reply_for_key(
+        WindowKey::Main,
+        &json!({
+            "channel": "mail:translateStart",
+            "payload": {
+                "reqId": "tr-t12",
+                "accountId": "acc-t12",
+                "subject": "120-node perf check",
+                "targetLanguage": "zh-Hant",
+                "nodes": nodes,
+            }
+        }),
+    );
+    assert_eq!(start["value"]["success"], true, "{start}");
+
+    let evs = tr_perf_collect_events_until(&core, translate_key, Duration::from_secs(5), |list| {
+        list.iter()
+            .any(|e| e["payload"]["reqId"] == "tr-t12" && e["payload"]["pending"] == false)
+    });
+    assert!(evs
+        .iter()
+        .any(|e| e["payload"]["reqId"] == "tr-t12" && e["payload"]["pending"] == false));
+
+    let total_json_bytes: usize = evs
+        .iter()
+        .map(|e| serde_json::to_vec(e).unwrap().len())
+        .sum();
+    assert!(
+        total_json_bytes < 80 * 1000,
+        "cumulative translate:update JSON bytes must be < 80 KB, got {total_json_bytes}"
+    );
+    let deltas: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e["payload"]["kind"] == "delta")
+        .collect();
+    assert!(!deltas.is_empty());
+    let mut delivered_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for d in &deltas {
+        assert!(
+            d["payload"].get("original").is_none(),
+            "delta leaked original: {d}"
+        );
+        assert!(
+            d["payload"].get("translated").is_none(),
+            "delta leaked translated: {d}"
+        );
+        if let Some(id) = d["payload"].get("nodeId").and_then(Value::as_str) {
+            delivered_ids.insert(id.to_owned());
+        }
+        if let Some(map) = d["payload"].get("nodes").and_then(Value::as_object) {
+            for k in map.keys() {
+                delivered_ids.insert(k.clone());
+            }
+        }
+    }
+    assert_eq!(delivered_ids.len(), 120);
+
+    // Late Window::Translate subscriber receives complete replay snapshot.
+    let late_sub = core.reply_for_key(
+        WindowKey::Translate(122),
+        &json!({ "operation": "subscribe", "channel": "translate:update" }),
+    );
+    let replay = &late_sub["events"][0]["payload"];
+    assert_eq!(replay["reqId"], "tr-t12");
+    assert_eq!(replay["pending"], false);
+    assert_eq!(replay["nodeIds"].as_array().unwrap().len(), 120);
+    assert_eq!(replay["nodes"].as_object().unwrap().len(), 120);
+    assert!(replay["original"].as_str().unwrap().len() > 30_000);
+    assert!(replay["translated"]
+        .as_str()
+        .unwrap()
+        .starts_with("T:Paragraph #000:"));
+
+    stop.store(true, Ordering::Release);
+    srv.join().unwrap();
+}
+
+#[test]
+fn tr_perf_b2_t14_spoke_pool_ai_lane_isolation_prevents_mail_starvation() {
+    use std::{
+        sync::{mpsc, Arc, Barrier},
+        time::{Duration, Instant},
+    };
+
+    use super::async_ipc::{is_ai_lane_spoke_channel, SpokePool};
+
+    let translate_sel = json!({
+        "channel": "compose:translateSelection",
+        "payload": { "action": "translate", "token": "tok-1" }
+    });
+    let attachment_promise = json!({
+        "channel": "compose:translateSelection",
+        "payload": { "attachmentPromise": { "action": "run", "token": "tok-2" } }
+    });
+    let summarize = json!({
+        "channel": "mail:summarizeEmail",
+        "payload": { "planId": "p1" }
+    });
+    let mail_open = json!({
+        "channel": "mail:openEmail",
+        "payload": { "accountId": "a1", "emailId": "m1" }
+    });
+    assert!(is_ai_lane_spoke_channel(Window::Compose, &translate_sel));
+    assert!(is_ai_lane_spoke_channel(Window::Main, &attachment_promise));
+    assert!(is_ai_lane_spoke_channel(Window::Reader, &summarize));
+    assert!(!is_ai_lane_spoke_channel(Window::Main, &mail_open));
+    assert!(!is_ai_lane_spoke_channel(
+        Window::Compose,
+        &json!({ "channel": "compose:translateSelection", "payload": { "action": "prepare" } })
+    ));
+
+    let mut pool = SpokePool::new(4);
+    let ai_entered = Arc::new(Barrier::new(3));
+    let ai_release = Arc::new(Barrier::new(3));
+
+    for req in [&translate_sel, &attachment_promise] {
+        let entered = Arc::clone(&ai_entered);
+        let release = Arc::clone(&ai_release);
+        let win = if req["payload"].get("attachmentPromise").is_some() {
+            Window::Main
+        } else {
+            Window::Compose
+        };
+        pool.spawn_for(win, req, move || {
+            entered.wait();
+            std::thread::sleep(Duration::from_millis(500));
+            release.wait();
+        })
+        .unwrap();
+    }
+    ai_entered.wait();
+
+    // While both ai_lane workers are blocked for 500ms+, 4 mail_lane tasks finish in < 50ms.
+    let (mail_tx, mail_rx) = mpsc::channel();
+    let t0 = Instant::now();
+    for i in 0..4 {
+        let tx = mail_tx.clone();
+        pool.spawn_for(Window::Main, &mail_open, move || {
+            let _ = tx.send(i);
+        })
+        .unwrap();
+    }
+    for _ in 0..4 {
+        mail_rx.recv_timeout(Duration::from_millis(50)).unwrap();
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "mail_lane starved by ai_lane: {elapsed:?}"
+    );
+
+    ai_release.wait();
+    pool.shutdown();
+}

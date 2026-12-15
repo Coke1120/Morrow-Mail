@@ -54,6 +54,22 @@
     if (tail) yield tail;
   }
 
+  function* recipientTokens(value) {
+    const suggest = window.morrowRecipientSuggest;
+    if (suggest && typeof suggest.recipientRanges === "function") {
+      for (const range of suggest.recipientRanges(value, { trailingComments: true })) {
+        const raw = value.slice(range.start, range.end).trim();
+        if (!raw) continue;
+        yield (range.mailboxEnd === undefined
+          ? raw
+          : value.slice(range.start, range.mailboxEnd)).trim();
+      }
+      return;
+    }
+    // Isolated unit fixtures (such as check-send-previews.js) may omit recipient-suggest.
+    yield* tokens(value);
+  }
+
   function recipient(token) {
     const named = /^(?:"(?:[^"\\\p{Cc}]|\\[^\p{Cc}])*"[ \t]*|[\p{L}\p{M}\p{N}!#$%&'*+/=?^_`{|}~. \t-]+)?<([^<>\s]+)>$/u.exec(token);
     return address(named ? named[1] : token);
@@ -79,7 +95,7 @@
         continue;
       }
       let index = 0;
-      for (const token of tokens(value)) {
+      for (const token of recipientTokens(value)) {
         index++;
         const mailbox = recipient(token);
         if (!mailbox) {

@@ -39,18 +39,7 @@
     return /^[\x00-\x7f]*$/.test(text);
   }
 
-  function normalizeBareEmail(raw) {
-    const trimmed = String(raw || "").trim();
-    if (!trimmed || trimmed.length > 512 || /[\x00-\x1f\x7f]/.test(trimmed)) return "";
-    let candidate = trimmed;
-    if (trimmed.includes("<") || trimmed.includes(">")) {
-      if (!trimmed.endsWith(">")) return "";
-      const idx = trimmed.lastIndexOf("<");
-      if (idx < 0) return "";
-      const prefix = trimmed.slice(0, idx);
-      if (/[<>@;\r\n]/.test(prefix)) return "";
-      candidate = trimmed.slice(idx + 1, -1).trim();
-    }
+  function normalizeSingleAddress(candidate) {
     if (!candidate || candidate.length > 200) return "";
     if (/[\s\x00-\x1f\x7f"'()[\]<>,;:\\/]/.test(candidate)) return "";
     const at = candidate.indexOf("@");
@@ -67,6 +56,24 @@
     const tld = labels[labels.length - 1];
     if (tld.length < 2 || /^[0-9]+$/.test(tld)) return "";
     return candidate.toLowerCase();
+  }
+
+  function normalizeBareEmail(raw) {
+    const text = String(raw || "");
+    if (/[\r\n]/.test(text)) return "";
+    const trimmed = text.trim();
+    if (!trimmed || trimmed.length > 512 || /[\x00-\x1f\x7f]/.test(trimmed)) return "";
+    if (trimmed.includes("<") || trimmed.includes(">")) {
+      if (!trimmed.endsWith(">")) return "";
+      const idx = trimmed.lastIndexOf("<");
+      if (idx < 0) return "";
+      const prefix = trimmed.slice(0, idx);
+      // Allow "@" inside complete double-quoted display names (including escaped quotes) while still rejecting unquoted spoofing/delimiters.
+      const unquotedPrefix = prefix.replace(/"(?:[^"\\]|\\.)*"/g, "");
+      if (/[<>@,;\\"\r\n]/.test(unquotedPrefix)) return "";
+      return normalizeSingleAddress(trimmed.slice(idx + 1, -1).trim());
+    }
+    return normalizeSingleAddress(trimmed);
   }
 
   function extractSenderAddress(email) {
@@ -636,7 +643,9 @@
     const dialog = el("spam-block-dialog");
     dialogSession = null;
     if (!dialog) return;
+    const motion = typeof window !== "undefined" ? window.morrowMotion : null;
     if (host?.closeDialog) host.closeDialog("spam-block-dialog");
+    else if (motion?.closeModal) void motion.closeModal(dialog);
     else if (dialog.open) dialog.close();
   }
 
@@ -667,8 +676,11 @@
           ? `${res.addr} is already blocked for ${accountDisplayLabel(account)}.`
           : `Blocked ${res.addr} for ${accountDisplayLabel(account)}.`;
         host?.showStatus?.(msg, false);
-        if (typeof onSuccess === "function") await onSuccess(msg);
-        if (isBlockedPaneActive()) await loadBlockedSenders();
+        let reloaded = false;
+        if (typeof onSuccess === "function") {
+          reloaded = (await onSuccess(msg)) === true;
+        }
+        if (!reloaded && isBlockedPaneActive()) await loadBlockedSenders();
         return;
       }
 
@@ -801,7 +813,9 @@
     const checkbox = el("spam-block-also");
     if (checkbox) checkbox.checked = false;
     paintDialog();
+    const motion = typeof window !== "undefined" ? window.morrowMotion : null;
     if (host?.openDialog) host.openDialog("spam-block-dialog");
+    else if (motion?.openModal) motion.openModal(dialog);
     else if (!dialog.open) dialog.showModal();
   }
 
@@ -834,7 +848,9 @@
       onSuccess: options.onSuccess || null,
     };
     paintDialog();
+    const motion = typeof window !== "undefined" ? window.morrowMotion : null;
     if (host?.openDialog) host.openDialog("spam-block-dialog");
+    else if (motion?.openModal) motion.openModal(dialog);
     else if (!dialog.open) dialog.showModal();
   }
 
@@ -939,6 +955,7 @@
     }
 
     if (!list) return;
+    const hadPending = !!list.querySelector(".body-pending");
     list.replaceChildren();
 
     if (!accounts.length) {
@@ -949,10 +966,17 @@
       return;
     }
     if (blockedState.loading && !blockedState.rows.length) {
+      const pending = document.createElement("div");
+      pending.className = "body-pending";
+      pending.setAttribute("role", "status");
+      const spin = document.createElement("div");
+      spin.className = "page-busy-spin";
+      spin.setAttribute("aria-hidden", "true");
       const p = document.createElement("p");
-      p.className = "hint";
+      p.className = "body-pending-label";
       p.textContent = "Loading blocked senders…";
-      list.appendChild(p);
+      pending.append(spin, p);
+      list.appendChild(pending);
       return;
     }
 
@@ -1009,6 +1033,9 @@
       item.append(info, unblockBtn);
       list.appendChild(item);
     }
+    if (hadPending && typeof window !== "undefined") {
+      window.morrowMotion?.swapContent?.(list);
+    }
   }
 
   async function grantAccountRules(account) {
@@ -1040,10 +1067,19 @@
   async function loadBlockedSenders() {
     const gen = ++blockedLoadGen;
     const accounts = accountList();
+    const refreshBtn = el("blocked-senders-refresh");
     blockedState.loading = true;
+    if (refreshBtn) {
+      refreshBtn.classList.add("is-loading");
+      refreshBtn.setAttribute("aria-busy", "true");
+    }
     paintBlockedSenders();
     if (!accounts.length) {
       blockedState.loading = false;
+      if (refreshBtn) {
+        refreshBtn.classList.remove("is-loading");
+        refreshBtn.setAttribute("aria-busy", "false");
+      }
       blockedState.rows = [];
       blockedState.grantMissing = [];
       blockedState.errors = [];
@@ -1055,6 +1091,10 @@
       accounts.map(account => host.call("mail:listInboxRules", { accountId: account.id }).then(data => ({ account, data })))
     );
     if (gen !== blockedLoadGen) return;
+    if (refreshBtn) {
+      refreshBtn.classList.remove("is-loading");
+      refreshBtn.setAttribute("aria-busy", "false");
+    }
 
     const rows = [];
     const grantMissing = [];
@@ -1127,6 +1167,7 @@
         if (emailInput) emailInput.value = "";
         setBlockedStatus(msg, false);
         await loadBlockedSenders();
+        return true;
       },
     });
   }
@@ -1254,6 +1295,7 @@
 
     el("blocked-senders-open")?.addEventListener("click", openBlockedSendersFromSettings);
     el("blocked-senders-refresh")?.addEventListener("click", () => {
+      setBlockedStatus("", false);
       loadBlockedSenders().catch(err => setBlockedStatus(err.message || String(err), true));
     });
     el("blocked-senders-account-filter")?.addEventListener("change", (e) => {

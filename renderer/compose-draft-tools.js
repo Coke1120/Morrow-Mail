@@ -19,8 +19,30 @@
     };
   }
 
-  function close() {
-    if (comparison?.open) comparison.close();
+  function openModal(dialog) {
+    const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+    if (motion?.openModal) motion.openModal(dialog);
+    else if (!dialog.open) dialog.showModal();
+  }
+
+  function closeModal(dialog, immediate = false) {
+    const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+    if (motion?.closeModal) return motion.closeModal(dialog, immediate ? { immediate: true } : undefined);
+    if (dialog.open) dialog.close();
+    return Promise.resolve();
+  }
+
+  function close(immediate = false) {
+    if (!comparison) return Promise.resolve();
+    if (immediate) {
+      const old = comparison;
+      comparison = null;
+      void closeModal(old, true);
+      if (old.isConnected) old.remove();
+      return Promise.resolve();
+    }
+    if (comparison.open) return closeModal(comparison, false);
+    return Promise.resolve();
   }
 
   function comparisonText({ htmlBody, textBody }) {
@@ -62,7 +84,7 @@
   }
 
   function compare(local, saved, restoreFocus) {
-    close();
+    void close(true);
     local = { ...local, body: comparisonText(local) };
     saved = { ...saved, body: comparisonText(saved) };
     const dialog = document.createElement("dialog");
@@ -96,8 +118,12 @@
     done.type = "button";
     done.textContent = "Close comparison";
     done.autofocus = true;
-    done.addEventListener("click", () => dialog.close());
+    done.addEventListener("click", () => { void close(); });
     dialog.append(title, hint, columns, done);
+    dialog.addEventListener("cancel", event => {
+      event.preventDefault();
+      void close();
+    });
     dialog.addEventListener("close", () => {
       const isCurrent = comparison === dialog;
       if (isCurrent) comparison = null;
@@ -106,8 +132,8 @@
     });
     document.body.append(dialog);
     comparison = dialog;
-    dialog.showModal();
+    openModal(dialog);
   }
 
-  window.morrowComposeDraftTools = { reuseSeed, compare, close };
+  window.morrowComposeDraftTools = { reuseSeed, compare, close: () => close(false) };
 })();

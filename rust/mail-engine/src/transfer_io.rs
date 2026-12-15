@@ -3,10 +3,10 @@ use crate::storage::{
     account_by_id, folders_for, open_mail_db, table_columns, table_exists, AccountRecord,
 };
 use crate::transport::{
-    encode_imap_wire_mailbox, is_online, maybe_enable_imap_utf8, parse_fetch_rfc822_size,
-    parse_fetch_uid, read_bounded_line_bytes_timeout, read_bounded_line_timeout,
-    refresh_oauth_token_for_transfer, TestLoopbackEndpoints, MAX_IMAP_FETCH_HEADER_LINE_BYTES,
-    MAX_IMAP_PROTOCOL_LINE_BYTES,
+    encode_imap_wire_mailbox, is_imap_fetch_untagged_start, is_imap_untagged_ok, is_online,
+    match_imap_tagged_status, maybe_enable_imap_utf8, parse_fetch_rfc822_size, parse_fetch_uid,
+    read_bounded_line_bytes_timeout, read_bounded_line_timeout, refresh_oauth_token_for_transfer,
+    TestLoopbackEndpoints, MAX_IMAP_FETCH_HEADER_LINE_BYTES, MAX_IMAP_PROTOCOL_LINE_BYTES,
 };
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -150,9 +150,9 @@ async fn connect_mail_stream(
     host: &str,
     port: u16,
     use_tls: bool,
-    is_loopback_test: bool,
+    has_test_port_override: bool,
 ) -> Result<Box<dyn AsyncMailStream>, String> {
-    let addr = if is_loopback_test {
+    let addr = if has_test_port_override {
         SocketAddr::from((Ipv4Addr::LOCALHOST, port))
     } else {
         (host, port)
@@ -165,10 +165,15 @@ async fn connect_mail_stream(
         .await
         .map_err(|_| "Timed out connecting to mail server.".to_owned())?
         .map_err(|_| "Could not connect to mail server.".to_owned())?;
-    if !use_tls || is_loopback_test {
+    let tls_override = test_tls_override().filter(|(p, _)| *p == port);
+    if !use_tls || (has_test_port_override && tls_override.is_none()) {
         return Ok(Box::new(tcp));
     }
-    let connector = TLS_CONNECTOR.clone()?;
+    let connector = if let Some((_, test_cfg)) = tls_override {
+        tokio_rustls::TlsConnector::from(test_cfg)
+    } else {
+        TLS_CONNECTOR.clone()?
+    };
     let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|_| "Invalid mail server hostname.".to_owned())?;
     let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(server_name, tcp))
@@ -486,8 +491,7 @@ async fn authenticate_imap_session<R: AsyncBufReadExt + Unpin, W: AsyncWriteExt 
             return Err("IMAP server closed the connection.".to_owned());
         };
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.starts_with("A001 ") {
-            let ok = trimmed.starts_with("A001 OK");
+        if let Some(ok) = match_imap_tagged_status(trimmed, "A001") {
             return Ok((ok, trimmed.to_owned(), lines));
         }
         if trimmed == "+" || trimmed.starts_with("+ ") {
@@ -514,7 +518,6 @@ async fn read_imap_tagged_lines<R: AsyncBufReadExt + Unpin>(
 ) -> Result<(bool, String, Vec<String>), String> {
     let mut lines = Vec::new();
     let mut total_bytes = 0usize;
-    let prefix = format!("{tag} ");
     for _ in 0..1024 {
         let Some(line) = read_bounded_line_timeout(
             reader,
@@ -533,8 +536,7 @@ async fn read_imap_tagged_lines<R: AsyncBufReadExt + Unpin>(
             return Err("IMAP response exceeded size limit.".to_owned());
         }
         let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-        if trimmed.starts_with(&prefix) {
-            let ok = trimmed.starts_with(&format!("{tag} OK"));
+        if let Some(ok) = match_imap_tagged_status(&trimmed, tag) {
             return Ok((ok, trimmed, lines));
         }
         lines.push(trimmed);
@@ -626,18 +628,45 @@ fn parse_imap_fetch_header_tokens(
     (uid, rfc_size, literal_len)
 }
 
+#[derive(Default)]
+struct PendingFetchItem {
+    uid: Option<i64>,
+    rfc_size: Option<usize>,
+    body: Option<Vec<u8>>,
+}
+
 async fn read_imap_fetch_raw<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     tag: &str,
     expected_uid: i64,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let prefix = format!("{tag} ");
-    let mut fetched: Option<Vec<u8>> = None;
-    let mut in_fetch = false;
-    let mut seen_uid: Option<i64> = None;
-    let mut seen_rfc_size: Option<usize> = None;
+    let mut pending: Option<PendingFetchItem> = None;
+    let mut verified_body: Option<Vec<u8>> = None;
     let mut non_body_literal_bytes = 0usize;
+    let settle_pending = |pending: &mut Option<PendingFetchItem>,
+                          verified: &mut Option<Vec<u8>>|
+     -> Result<(), String> {
+        let Some(item) = pending.take() else {
+            return Ok(());
+        };
+        let Some(body) = item.body else {
+            return Ok(());
+        };
+        if item.uid != Some(expected_uid) {
+            return Err("IMAP server returned a mismatched UID.".to_owned());
+        }
+        if let Some(sz) = item.rfc_size {
+            if sz != body.len() {
+                return Err("IMAP message length did not match RFC822.SIZE.".to_owned());
+            }
+        }
+        if verified.is_some() {
+            return Err("IMAP server returned duplicate message bodies.".to_owned());
+        }
+        *verified = Some(body);
+        Ok(())
+    };
     for _ in 0..1024 {
         let mut line_buf = Vec::new();
         if !read_bounded_line_bytes_timeout(
@@ -655,48 +684,44 @@ async fn read_imap_fetch_raw<R: AsyncBufReadExt + Unpin>(
         }
         let line = String::from_utf8_lossy(&line_buf);
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.starts_with(&prefix) {
-            if !trimmed.starts_with(&format!("{tag} OK")) {
+        if let Some(ok) = match_imap_tagged_status(trimmed, tag) {
+            if !ok {
                 return Err("IMAP server rejected message download.".to_owned());
             }
-            if let (Some(sz), Some(ref raw)) = (seen_rfc_size, &fetched) {
-                if sz != raw.len() {
-                    return Err("IMAP message length did not match RFC822.SIZE.".to_owned());
-                }
-            }
-            return fetched
+            settle_pending(&mut pending, &mut verified_body)?;
+            return verified_body
                 .filter(|b| !b.is_empty())
                 .ok_or_else(|| "IMAP server did not return raw message bytes.".to_owned());
         }
-        if trimmed.starts_with("* ") && trimmed.to_ascii_uppercase().contains(" FETCH ") {
-            in_fetch = true;
-            seen_uid = None;
-            seen_rfc_size = None;
-        } else if trimmed.starts_with("* ") {
-            in_fetch = false;
+        if trimmed.trim_start().starts_with('*') {
+            settle_pending(&mut pending, &mut verified_body)?;
+            pending = is_imap_fetch_untagged_start(trimmed).then(PendingFetchItem::default);
         }
-        if in_fetch {
+        if let Some(ref mut item) = pending {
             let (uid, rfc_size, literal) = parse_imap_fetch_header_tokens(trimmed);
             if let Some(got_uid) = uid {
-                if got_uid != expected_uid {
+                if item.uid.is_some_and(|prev| prev != got_uid)
+                    || (item.body.is_some() && got_uid != expected_uid)
+                {
                     return Err("IMAP server returned a mismatched UID.".to_owned());
                 }
-                seen_uid = Some(got_uid);
+                item.uid = Some(got_uid);
             }
             if let Some(sz) = rfc_size {
-                if let Some(ref raw) = fetched {
-                    if sz != raw.len() {
-                        return Err("IMAP message length did not match RFC822.SIZE.".to_owned());
-                    }
+                if item.rfc_size.is_some_and(|prev| prev != sz)
+                    || item.body.as_ref().is_some_and(|b| b.len() != sz)
+                {
+                    return Err("IMAP message length did not match RFC822.SIZE.".to_owned());
                 }
-                seen_rfc_size = Some(sz);
+                item.rfc_size = Some(sz);
             }
             if let Some((len, is_body)) = literal {
                 if is_body {
-                    if let Some(got_uid) = seen_uid {
-                        if got_uid != expected_uid {
-                            return Err("IMAP server returned a mismatched UID.".to_owned());
-                        }
+                    if item.uid.is_some_and(|u| u != expected_uid) {
+                        return Err("IMAP server returned a mismatched UID.".to_owned());
+                    }
+                    if item.body.is_some() {
+                        return Err("IMAP server returned duplicate message bodies.".to_owned());
                     }
                     if len == 0 || len > max_bytes {
                         return Err(
@@ -704,7 +729,7 @@ async fn read_imap_fetch_raw<R: AsyncBufReadExt + Unpin>(
                                 .to_owned(),
                         );
                     }
-                    if let Some(sz) = seen_rfc_size {
+                    if let Some(sz) = item.rfc_size {
                         if sz != len {
                             return Err("IMAP message length did not match RFC822.SIZE.".to_owned());
                         }
@@ -721,7 +746,7 @@ async fn read_imap_fetch_raw<R: AsyncBufReadExt + Unpin>(
                     .map_err(|_| "IMAP message download timed out.".to_owned())?
                     .map_err(|_| "IMAP message download was truncated.".to_owned())?;
                 if is_body {
-                    fetched = Some(raw);
+                    item.body = Some(raw);
                 } else {
                     non_body_literal_bytes = non_body_literal_bytes.saturating_add(len);
                 }
@@ -782,7 +807,7 @@ fn fetch_imap_raw(
             message: "Source folder path contains unsupported line breaks.".to_owned(),
         });
     }
-    let is_loopback = overrides.imap_port.is_some() || snap.account.imap_host == "127.0.0.1";
+    let has_test_port_override = overrides.imap_port.is_some();
     let port = overrides.imap_port.unwrap_or(snap.account.imap_port);
     let mut retry = ImapLoginRetry::default();
     let mut failed_oauth_token: Option<String> = None;
@@ -809,7 +834,7 @@ fn fetch_imap_raw(
                 &snap.account.imap_host,
                 port,
                 snap.account.imap_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             .map_err(|e| ("connect", e))?;
@@ -827,7 +852,7 @@ fn fetch_imap_raw(
             .await
             .map_err(|msg| ("greet", msg))?
             .ok_or_else(|| ("greet", "IMAP greeting failed.".to_owned()))?;
-            if !greeting.starts_with("* OK") {
+            if !is_imap_untagged_ok(&greeting) {
                 return Err(("greet", "IMAP greeting failed.".to_owned()));
             }
             let mut caps = extract_capabilities(&[greeting]);
@@ -1454,7 +1479,7 @@ fn remove_imap_source(
         };
     }
 
-    let is_loopback = overrides.imap_port.is_some() || snap.account.imap_host == "127.0.0.1";
+    let has_test_port_override = overrides.imap_port.is_some();
     let port = overrides.imap_port.unwrap_or(snap.account.imap_port);
     let mut retry = ImapLoginRetry::default();
     let mut failed_oauth_token: Option<String> = None;
@@ -1495,7 +1520,7 @@ fn remove_imap_source(
                 &snap.account.imap_host,
                 port,
                 snap.account.imap_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             {
@@ -1519,7 +1544,7 @@ fn remove_imap_source(
                     "Local copy saved. IMAP greeting failed.".to_owned(),
                 );
             };
-            if !greeting.starts_with("* OK") {
+            if !is_imap_untagged_ok(&greeting) {
                 return ImapMoveOutcome::NotMoved(
                     "Local copy saved. IMAP greeting failed.".to_owned(),
                 );
@@ -1754,15 +1779,25 @@ pub fn connect_cross_mailbox_imap(
     } else {
         overrides.imap_port
     };
+    let has_test_port_override = override_port.is_some();
+    if req.imap_host.trim().is_empty() && !has_test_port_override {
+        return Err(CrossMailboxImapError::new(
+            "imap_config",
+            "IMAP server host is not configured.",
+        ));
+    }
     let tls_test = test_tls_override();
-    let is_loopback_tcp =
-        override_port.is_some() || (req.imap_host == "127.0.0.1" && tls_test.is_none());
-    let connect_host = if override_port.is_some() || req.imap_host.is_empty() {
+    let tls_for_port = if let Some(ov_port) = override_port {
+        tls_test.filter(|(p, _)| *p == ov_port)
+    } else {
+        tls_test
+    };
+    let connect_host = if has_test_port_override {
         "127.0.0.1".to_owned()
     } else {
         req.imap_host.clone()
     };
-    let port = if let Some((tls_port, _)) = tls_test {
+    let port = if let Some((tls_port, _)) = tls_for_port {
         tls_port
     } else {
         override_port.unwrap_or(req.imap_port)
@@ -1843,7 +1878,7 @@ pub fn connect_cross_mailbox_imap(
         (pw, false)
     };
 
-    let addr = if is_loopback_tcp || tls_test.is_some() {
+    let addr = if has_test_port_override || tls_for_port.is_some() {
         SocketAddr::from((Ipv4Addr::LOCALHOST, port))
     } else {
         (connect_host.as_str(), port)
@@ -1865,7 +1900,7 @@ pub fn connect_cross_mailbox_imap(
     let _ = tcp.set_read_timeout(Some(IMAP_TIMEOUT));
     let _ = tcp.set_write_timeout(Some(IMAP_TIMEOUT));
 
-    if !req.imap_tls || is_loopback_tcp {
+    if !req.imap_tls || (has_test_port_override && tls_for_port.is_none()) {
         return Ok(CrossMailboxImapSession {
             stream: Box::new(tcp),
             credential,
@@ -1873,7 +1908,7 @@ pub fn connect_cross_mailbox_imap(
         });
     }
 
-    let config = if let Some((_, test_cfg)) = tls_test {
+    let config = if let Some((_, test_cfg)) = tls_for_port {
         test_cfg
     } else {
         TLS_CLIENT_CONFIG
@@ -3826,5 +3861,312 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r13_s8_transfer_io_127_0_0_1_enforces_tls_when_imap_tls_true() {
+        let mut _global_guard = crate::test_support::GlobalTestGuard::acquire();
+        _global_guard.set_env("MORROW_MAIL_TEST_LOOPBACK_JSON", None);
+        crate::transport::set_online(true);
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let wire = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let wire_srv = Arc::clone(&wire);
+        let raw_mime = b"From: a@ex.test\r\nSubject: Plain\r\n\r\nBody";
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = tcp.set_nonblocking(false);
+                let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = tcp.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE] ready\r\n");
+                let _ = tcp.flush();
+                let mut buf = [0u8; 4096];
+                'conn: loop {
+                    let n = tcp.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break 'conn;
+                    }
+                    wire_srv.lock().unwrap().extend_from_slice(&buf[..n]);
+                    let txt = String::from_utf8_lossy(&buf[..n]);
+                    for line in txt.lines() {
+                        let cmd = line.trim_end_matches('\r');
+                        let tag = cmd.split_whitespace().next().unwrap_or("");
+                        if cmd.starts_with("A001 LOGIN ") {
+                            let _ = tcp.write_all(b"A001 OK login ok\r\n");
+                        } else if cmd.contains(" SELECT ") {
+                            let _ = tcp.write_all(
+                                format!(
+                                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{tag} OK SELECT\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                        } else if cmd.contains(" UID FETCH ") {
+                            let hdr = format!(
+                                "* 1 FETCH (UID 7 RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                                raw_mime.len(),
+                                raw_mime.len()
+                            );
+                            let _ = tcp.write_all(hdr.as_bytes());
+                            let _ = tcp.write_all(raw_mime);
+                            let _ = tcp.write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes());
+                        } else if cmd.contains(" UID MOVE ") {
+                            let _ = tcp.write_all(format!("{tag} OK MOVE\r\n").as_bytes());
+                        } else if cmd.ends_with(" LOGOUT") {
+                            let _ = tcp.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                            let _ = tcp.flush();
+                            break 'conn;
+                        }
+                        let _ = tcp.flush();
+                    }
+                }
+            }
+        });
+
+        let mut host = TestHost::new("r13-s8-127-tls");
+        host.secrets.insert("t-tls".into(), "pw-127-secret".into());
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER, smtp_host TEXT, smtp_port INTEGER, smtp_tls INTEGER, delimiter TEXT, auth_error TEXT, created_at INTEGER, display_name TEXT, label TEXT, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT, provider_id TEXT);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, uid INTEGER, uid_validity INTEGER, message_id TEXT, gmail_id TEXT, is_draft INTEGER, draft_pending INTEGER);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO accounts VALUES ('t-tls','u@ex.test','u@ex.test','custom','127.0.0.1',?1,1,'127.0.0.1',465,1,'/',NULL,1700000000,'U',NULL,'password','imap',NULL)",
+            [i64::from(port)],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO folders VALUES ('t-tls','INBOX','Inbox','inbox',NULL),('t-tls','Trash','Trash','deleteditems',NULL)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('m-tls','t-tls','INBOX',7,1,'<m@ex.test>',NULL,0,0)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let fetch_res = fetch_source_raw(
+            &mut host,
+            &TransferFetchRequest {
+                account_id: "t-tls".into(),
+                folder_path: "INBOX".into(),
+                uid: 7,
+                uid_validity: 1,
+                gmail_id: None,
+                max_bytes: 1024 * 1024,
+            },
+        );
+        assert!(matches!(fetch_res, Err(TransferFetchError::Failed { .. })));
+
+        let remove_res = remove_transfer_source(
+            &mut host,
+            &TransferRemoveRequest {
+                account_id: "t-tls".into(),
+                email_id: "m-tls".into(),
+                folder_path: "INBOX".into(),
+                uid: 7,
+                uid_validity: 1,
+                gmail_id: None,
+                rfc_message_id: None,
+                source_key: "t-tls:INBOX:7".into(),
+            },
+        );
+        assert!(matches!(
+            remove_res,
+            TransferRemoveOutcome::NotRemoved { .. }
+        ));
+
+        let cross_res = connect_cross_mailbox_imap(
+            &mut host,
+            &CrossMailboxImapRequest {
+                account_id: "t-tls".into(),
+                username: "u@ex.test".into(),
+                imap_host: "127.0.0.1".into(),
+                imap_port: port,
+                imap_tls: true,
+                auth_kind: "password".into(),
+                is_dest: false,
+                force_oauth_refresh: false,
+            },
+        );
+        assert!(matches!(
+            cross_res,
+            Err(CrossMailboxImapError {
+                code: "PROVIDER_ERROR",
+                ..
+            })
+        ));
+
+        let leaked = String::from_utf8_lossy(&wire.lock().unwrap()).to_ascii_lowercase();
+        assert!(!leaked.contains("login"), "leaked LOGIN: {leaked:?}");
+        assert!(
+            !leaked.contains("authenticate"),
+            "leaked AUTHENTICATE: {leaked:?}"
+        );
+        assert!(
+            !leaked.contains("pw-127-secret"),
+            "leaked password: {leaked:?}"
+        );
+
+        // Explicit imap_tls=false still permits plaintext 127.0.0.1 connections.
+        let db = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        db.execute("UPDATE accounts SET imap_tls = 0 WHERE id = 't-tls'", [])
+            .unwrap();
+        drop(db);
+
+        let plain_fetched = fetch_source_raw(
+            &mut host,
+            &TransferFetchRequest {
+                account_id: "t-tls".into(),
+                folder_path: "INBOX".into(),
+                uid: 7,
+                uid_validity: 1,
+                gmail_id: None,
+                max_bytes: 1024 * 1024,
+            },
+        )
+        .expect("explicit imap_tls=false must still fetch plaintext");
+        assert_eq!(plain_fetched, raw_mime);
+
+        let mut cross_plain = connect_cross_mailbox_imap(
+            &mut host,
+            &CrossMailboxImapRequest {
+                account_id: "t-tls".into(),
+                username: "u@ex.test".into(),
+                imap_host: "127.0.0.1".into(),
+                imap_port: port,
+                imap_tls: false,
+                auth_kind: "password".into(),
+                is_dest: false,
+                force_oauth_refresh: false,
+            },
+        )
+        .expect("explicit imap_tls=false must connect");
+        let mut greeting = String::new();
+        StdBufReader::new(&mut cross_plain.stream)
+            .read_line(&mut greeting)
+            .unwrap();
+        assert!(is_imap_untagged_ok(&greeting));
+        drop(cross_plain);
+
+        let plain_removed = remove_transfer_source(
+            &mut host,
+            &TransferRemoveRequest {
+                account_id: "t-tls".into(),
+                email_id: "m-tls".into(),
+                folder_path: "INBOX".into(),
+                uid: 7,
+                uid_validity: 1,
+                gmail_id: None,
+                rfc_message_id: None,
+                source_key: "t-tls:INBOX:7".into(),
+            },
+        );
+        assert!(
+            matches!(plain_removed, TransferRemoveOutcome::Removed { .. }),
+            "explicit imap_tls=false must remove source: {plain_removed:?}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn r13_s8_read_imap_fetch_raw_uid_state_machine() {
+        let rt = tokio_rt().unwrap();
+        let run = |wire: &[u8]| {
+            let mut reader = BufReader::new(wire);
+            rt.block_on(read_imap_fetch_raw(&mut reader, "A003", 42, 1024 * 1024))
+        };
+
+        // 1. Missing UID in FETCH record carrying BODY[] must be rejected.
+        let missing_uid = b"* 1 FETCH (BODY[] {5}\r\nhello)\r\nA003 OK\r\n";
+        assert!(
+            run(missing_uid).is_err_and(|e| e.contains("mismatched UID")),
+            "FETCH lacking UID must fail"
+        );
+
+        // 2. Wrong UID in FETCH record must be rejected (including pre-allocation when UID precedes literal).
+        let wrong_uid = b"* 1 FETCH (UID 99 BODY[] {5}\r\nhello)\r\nA003 OK\r\n";
+        assert!(
+            run(wrong_uid).is_err_and(|e| e.contains("mismatched UID")),
+            "FETCH with wrong UID must fail"
+        );
+        let wrong_uid_huge_len = b"* 1 FETCH (UID 99 BODY[] {999999999}\r\n";
+        assert!(
+            run(wrong_uid_huge_len).is_err_and(|e| e.contains("mismatched UID")),
+            "wrong UID before literal must reject before allocating buffer"
+        );
+
+        // 3. RFC 3501 trailing UID after BODY[] plus unsolicited FLAGS FETCH records must succeed.
+        let trailing_and_unsolicited = b"* 2 FETCH (UID 99 FLAGS (\\Seen))\r\n* 1 FETCH (BODY[] {5}\r\nhello UID 42 RFC822.SIZE 5)\r\n* 3 FETCH (UID 101 FLAGS (\\Flagged))\r\nA003 OK\r\n";
+        assert_eq!(run(trailing_and_unsolicited).unwrap(), b"hello");
+
+        // 4. Duplicate BODY[] across FETCH records must be rejected.
+        let duplicate = b"* 1 FETCH (UID 42 BODY[] {5}\r\nhello)\r\n* 2 FETCH (UID 42 BODY[] {5}\r\nworld)\r\nA003 OK\r\n";
+        assert!(run(duplicate).is_err());
+    }
+
+    #[test]
+    fn r13_s8_imap_ok_case_insensitive_word_boundary() {
+        assert!(is_imap_untagged_ok("* ok ready\r\n"));
+        assert!(is_imap_untagged_ok("* Ok [CAPABILITY IMAP4rev1]\r\n"));
+        assert!(!is_imap_untagged_ok("* OKAY\r\n"));
+
+        assert_eq!(
+            match_imap_tagged_status("A001 ok Logged in", "A001"),
+            Some(true)
+        );
+        assert_eq!(
+            match_imap_tagged_status("A002 Ok [READ-WRITE] SELECT", "A002"),
+            Some(true)
+        );
+        assert_eq!(match_imap_tagged_status("A001 OKAY", "A001"), Some(false));
+        assert_eq!(match_imap_tagged_status("A003 OK_NO", "A003"), Some(false));
+        assert_eq!(match_imap_tagged_status("A001OK", "A001"), None);
+
+        let rt = tokio_rt().unwrap();
+        let auth_wire = b"A001 ok Logged in\r\n";
+        let mut auth_rd = BufReader::new(&auth_wire[..]);
+        let mut sink = Vec::new();
+        let (ok, _, _) = rt
+            .block_on(authenticate_imap_session(
+                &mut auth_rd,
+                &mut sink,
+                "A001 LOGIN u p\r\n",
+            ))
+            .unwrap();
+        assert!(ok);
+
+        let sel_wire = b"* 1 EXISTS\r\nA002 Ok [READ-WRITE] SELECT\r\n";
+        let mut sel_rd = BufReader::new(&sel_wire[..]);
+        let (sel_ok, _, _) = rt
+            .block_on(read_imap_tagged_lines(&mut sel_rd, "A002"))
+            .unwrap();
+        assert!(sel_ok);
+
+        let fetch_ok = b"* 1 FETCH (UID 42 BODY[] {5}\r\nhello)\r\nA003 ok UID FETCH\r\n";
+        let mut fetch_rd = BufReader::new(&fetch_ok[..]);
+        assert_eq!(
+            rt.block_on(read_imap_fetch_raw(&mut fetch_rd, "A003", 42, 1024))
+                .unwrap(),
+            b"hello"
+        );
+
+        let fetch_okay = b"* 1 FETCH (UID 42 BODY[] {5}\r\nhello)\r\nA003 OKAY\r\n";
+        let mut fetch_bad_rd = BufReader::new(&fetch_okay[..]);
+        assert!(rt
+            .block_on(read_imap_fetch_raw(&mut fetch_bad_rd, "A003", 42, 1024))
+            .is_err());
     }
 }

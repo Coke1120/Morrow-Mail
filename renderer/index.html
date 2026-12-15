@@ -500,7 +500,10 @@
       </nav>
       <div id="agent-setup" class="setup-state motion-block" hidden><p id="agent-setup-copy" class="hint"></p><div class="row"><button type="button" class="ghost" id="agent-setup-ai">Set up AI</button><button type="button" class="ghost" id="agent-setup-connect">Connect an account</button></div></div>
       <div class="agent-meta motion-block">
-        <p id="agent-status" role="status"></p>
+        <div class="agent-status-bar">
+          <p id="agent-status" role="status"></p>
+          <button type="button" class="ghost agent-open-ai-settings" id="agent-open-ai-settings" hidden>Open AI Settings</button>
+        </div>
         <p id="agent-context" class="hint"></p>
       </div>
       <div id="agent-skill-chips" aria-label="Home skill shortcuts"></div>
@@ -551,7 +554,10 @@
       <section id="agent-tools" role="tabpanel" aria-labelledby="agent-tab-tools" hidden>
         <h3>Skills and history</h3>
         <p class="hint">Skills are on demand unless their schedule is enabled below. Scheduled runs need Morrow open; a missed run fires once on relaunch. Pause stops scheduled runs. Drafts need review and Send; filing proposals need confirmation. New skill creates a custom skill, the same as Brain → Skills.</p>
-        <p id="agent-skill-status" role="status"></p>
+        <div class="agent-status-bar">
+          <p id="agent-skill-status" role="status"></p>
+          <button type="button" class="ghost agent-open-ai-settings" id="agent-skill-open-ai-settings" hidden>Open AI Settings</button>
+        </div>
         <div id="agent-result" hidden></div>
         <label for="agent-contact">Person <span class="optional">(Brief This Person)</span></label>
         <input id="agent-contact" type="email" spellcheck="false" autocomplete="off" placeholder="name@example.com" />

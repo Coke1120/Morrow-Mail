@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::{Host, Url};
 
-use crate::list::{self, Metadata};
+use crate::list::{self, is_loopback_http, Metadata};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -1076,17 +1076,6 @@ fn parse_mailto_fields(mailto: &str) -> (String, String, String) {
     (to, subject, body)
 }
 
-fn is_loopback_http(raw: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw) else {
-        return false;
-    };
-    parsed.scheme() == "http"
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]" | "::1"))
-        && parsed.port().is_some()
-}
-
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -1318,8 +1307,16 @@ mod tests {
                 let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
                 out.push(B64[b0 >> 2] as char);
                 out.push(B64[((b0 & 0x3) << 4) | (b1 >> 4)] as char);
-                out.push(if chunk.len() > 1 { B64[((b1 & 0xf) << 2) | (b2 >> 6)] as char } else { '=' });
-                out.push(if chunk.len() > 2 { B64[b2 & 0x3f] as char } else { '=' });
+                out.push(if chunk.len() > 1 {
+                    B64[((b1 & 0xf) << 2) | (b2 >> 6)] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    B64[b2 & 0x3f] as char
+                } else {
+                    '='
+                });
             }
             out
         };
@@ -1362,7 +1359,10 @@ mod tests {
         let endpoint = format!("http://127.0.0.1:{port}/verify");
         assert_eq!(
             verify_one_click_bytes(&raw, 1_700_000_000, Some(&endpoint), false),
-            Some(("https://example.com/unsub".to_owned(), "example.com".to_owned()))
+            Some((
+                "https://example.com/unsub".to_owned(),
+                "example.com".to_owned()
+            ))
         );
         handle.join().unwrap();
     }

@@ -72,7 +72,8 @@ fn draft_recipient_list(input: Option<&Value>) -> Result<Vec<String>, Value> {
         }
         let name = raw_name.trim();
         let quoted;
-        let label = if name.contains(['"', '<', '>', ',', ';']) {
+        let label = if name.contains(['"', '<', '>', ',', ';', '\\', '@', ':', '(', ')', '[', ']'])
+        {
             quoted = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
             &quoted
         } else {
@@ -222,6 +223,99 @@ mod blob_ownership_tests {
         )
         .unwrap();
         assert_eq!(check().unwrap_err()["value"]["error"]["code"], "mail_db");
+    }
+
+    struct DraftTestHost {
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for DraftTestHost {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl SpokeHost for DraftTestHost {
+        fn profile_dir(&self) -> Option<&std::path::Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn r13_s9_upsert_draft_quotes_at_specials_and_rejects_crlf_in_reply_to() {
+        let formatted = draft_recipient_list(Some(&json!([
+            { "name": "Alice @ Ops", "address": "alice@example.test" },
+            { "name": "Team: Ops (HQ) [1] \\ \"X\"", "address": "team@example.test" }
+        ])))
+        .unwrap();
+        assert_eq!(
+            formatted,
+            vec![
+                "\"Alice @ Ops\" <alice@example.test>".to_owned(),
+                "\"Team: Ops (HQ) [1] \\\\ \\\"X\\\"\" <team@example.test>".to_owned()
+            ]
+        );
+        let reparsed = parse_outgoing_recipients(&json!(formatted), "To").unwrap();
+        assert_eq!(reparsed.len(), 2);
+        assert_eq!(reparsed[0].display_name, "Alice @ Ops");
+        assert_eq!(reparsed[0].bare_email, "alice@example.test");
+        assert_eq!(reparsed[1].display_name, "Team: Ops (HQ) [1] \\ \"X\"");
+        assert_eq!(reparsed[1].bare_email, "team@example.test");
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r13-s9-draft-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        mail.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL, smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL, delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL, display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap');
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT, uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, synced_at INTEGER, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL, rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT, disposition_json TEXT, gmail_id TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+             CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, payload_json TEXT NOT NULL, send_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', error TEXT, message_id TEXT, receipt_json TEXT, summary_json TEXT, created_at INTEGER NOT NULL);
+             INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, display_name, send_as_json)
+             VALUES ('acct-1', 'owner@example.test', 'owner@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 587, 1, 1000, 'Owner Name', '{\"email\":\"owner@example.test\",\"identities\":[{\"email\":\"owner@example.test\",\"name\":\"Owner Name\",\"verified\":true}]}');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-1', 'Drafts', 'Drafts', 'drafts');",
+        )
+        .unwrap();
+        drop(mail);
+
+        let mut host = DraftTestHost { dir };
+        for bad_irt in ["<id@ex>\r\nBcc: x@y.test", "<id@ex>\nX-Bad: 1", "<id@ex>\0"] {
+            let res = crate::ipc::dispatch(
+                &mut host,
+                "mail:upsertDraft",
+                &json!({
+                    "accountId": "acct-1",
+                    "fromAddress": "owner@example.test",
+                    "to": [{ "name": "Alice @ Ops", "address": "alice@example.test" }],
+                    "subject": "Re: Hello",
+                    "inReplyTo": bad_irt,
+                    "body": "<p>Hi</p>"
+                }),
+            )
+            .unwrap();
+            assert_eq!(res["value"]["error"]["code"], "invalid");
+        }
     }
 }
 
@@ -730,6 +824,12 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    if in_reply_to
+        .as_deref()
+        .is_some_and(|s| s.contains(['\r', '\n', '\0']))
+    {
+        return fail("invalid", "Reply header cannot contain control characters.");
+    }
     let attachments_json = serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".to_owned());
     let to_json = serde_json::to_string(&to_list).unwrap_or_else(|_| "[]".to_owned());
     let cc_json = serde_json::to_string(&cc_list).unwrap_or_else(|_| "[]".to_owned());

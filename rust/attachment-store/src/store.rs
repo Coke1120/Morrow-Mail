@@ -90,6 +90,21 @@ fn next_uuid_like() -> String {
     )
 }
 
+fn check_cancelled_after_write(
+    guard: &RequestGuard,
+    written_path: &Path,
+    identity: &crate::saved_location::FileIdentity,
+    created_new: bool,
+) -> Result<(), Error> {
+    if guard.is_cancelled() {
+        if created_new {
+            let _ = fs_nofollow::remove_matching_regular_file(written_path, identity);
+        }
+        return Err(err("cancelled", "cancelled"));
+    }
+    Ok(())
+}
+
 fn err(code: &'static str, message: &'static str) -> Error {
     Error::new(code, message)
 }
@@ -1533,6 +1548,7 @@ pub fn handle_download_attachment(
     guard.emit_progress(host, "waitingToSave", json!({}));
     guard.check_cancelled()?;
     guard.emit_progress(host, "writing", json!({}));
+    guard.check_cancelled()?;
 
     let parent = target_path
         .parent()
@@ -1542,19 +1558,20 @@ pub fn handle_download_attachment(
         .and_then(|s| s.to_str())
         .ok_or_else(|| err("invalid", "Invalid destination filename."))?;
 
-    let (written_path, identity) =
-        fs_nofollow::write_file_nofollow(parent, leaf, &bytes, has_rename).map_err(|e| {
-            if has_rename && e.code == "EEXIST" {
-                err(
-                    "name-taken",
-                    "That name is already taken. The existing file was kept. Choose another name.",
-                )
-            } else {
-                e
-            }
-        })?;
+    let (written_path, identity, created_new) =
+        fs_nofollow::write_file_nofollow_tracking_create(parent, leaf, &bytes, has_rename)
+            .map_err(|e| {
+                if has_rename && e.code == "EEXIST" {
+                    err(
+                "name-taken",
+                "That name is already taken. The existing file was kept. Choose another name.",
+            )
+                } else {
+                    e
+                }
+            })?;
 
-    guard.check_cancelled()?;
+    check_cancelled_after_write(&guard, &written_path, &identity, created_new)?;
 
     let receipt = if let Some(generation) = capture_gen {
         let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
@@ -1714,8 +1731,10 @@ pub fn handle_download_attachments_zip(
     guard.emit_progress(host, "waitingToSave", json!({}));
     guard.check_cancelled()?;
     guard.emit_progress(host, "writing", json!({}));
-    let (written_path, _) = fs_nofollow::write_file_nofollow(parent, leaf, &archive_bytes, false)?;
     guard.check_cancelled()?;
+    let (written_path, identity, created_new) =
+        fs_nofollow::write_file_nofollow_tracking_create(parent, leaf, &archive_bytes, false)?;
+    check_cancelled_after_write(&guard, &written_path, &identity, created_new)?;
     Ok(json!({ "path": written_path }))
 }
 
@@ -1772,10 +1791,7 @@ pub fn handle_open_attachment_externally(
 
     let (written_path, identity) =
         fs_nofollow::write_file_nofollow(&clean_dir, &leaf, &bytes, true)?;
-    if guard.is_cancelled() {
-        let _ = fs_nofollow::remove_matching_regular_file(&written_path, &identity);
-        return Err(err("cancelled", "cancelled"));
-    }
+    check_cancelled_after_write(&guard, &written_path, &identity, true)?;
 
     guard.emit_progress(host, "opening", json!({ "path": written_path }));
     host.diagnostics_note(
@@ -2456,10 +2472,17 @@ pub fn clear_uploads(profile_dir: Option<&Path>) {
     lock.clear_uploads();
 }
 
-pub fn release_uploads_from_payload(profile_dir: Option<&Path>, payload: &Value, include_attachments: bool) {
+pub fn release_uploads_from_payload(
+    profile_dir: Option<&Path>,
+    payload: &Value,
+    include_attachments: bool,
+) {
     let mut urls: Vec<String> = Vec::new();
     let mut push_url = |val: Option<&Value>| {
-        if let Some(url) = val.and_then(Value::as_str).filter(|s| s.starts_with("local:")) {
+        if let Some(url) = val
+            .and_then(Value::as_str)
+            .filter(|s| s.starts_with("local:"))
+        {
             if !urls.iter().any(|u| u == url) {
                 urls.push(url.to_owned());
             }
@@ -3006,5 +3029,189 @@ mod tests {
         )
         .unwrap();
         assert_eq!(add_after_remove["items"].as_array().unwrap().len(), 1);
+    }
+
+    struct CancelOnWriteHost {
+        profile: PathBuf,
+        request_id: String,
+        cancel_on_writing: bool,
+    }
+
+    impl SpokeHost for CancelOnWriteHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.profile)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, channel: &str, payload: Value) {
+            if self.cancel_on_writing
+                && channel == "mail:attachmentProgress"
+                && payload.get("phase").and_then(Value::as_str) == Some("writing")
+            {
+                let cancel_payload = json!({ "requestId": &self.request_id });
+                let _ = handle_cancel_attachment_request(self, &cancel_payload);
+            }
+        }
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    fn seed_download_cancel_db(profile_dir: &Path) {
+        let db = Connection::open(profile_dir.join("mail.sqlite")).unwrap();
+        let attachments = json!([
+            { "id": "att-1", "filename": "report.txt", "mimeType": "text/plain", "size": 5, "storageUrl": "local:b1" },
+            { "id": "att-2", "filename": "notes.txt", "mimeType": "text/plain", "size": 5, "storageUrl": "local:b2" }
+        ])
+        .to_string();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 1000, 'password', 'imap', 0, 'ada', 'imap.invalid', 993, 1);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, attachments_json TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-1', 'acct-1', 'INBOX', 'Subj', 'Ada <ada@example.invalid>', '2026-07-10T10:00:00Z', ?1)",
+            [attachments],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b1', 'report.txt', 'text/plain', ?1), ('b2', 'notes.txt', 'text/plain', ?2)",
+            [b"hello".as_slice(), b"world".as_slice()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn r13_cancelled_download_and_zip_clean_newly_created_files_and_keep_preexisting() {
+        let dir = TempDirGuard::new("cancel-cleanup");
+        seed_download_cancel_db(&dir.0);
+        let dest = dir.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        // 1. Cancelled single-file download leaves no new file on disk
+        let single_target = dest.join("new-report.txt");
+        let mut host = CancelOnWriteHost {
+            profile: dir.0.clone(),
+            request_id: "req-single".into(),
+            cancel_on_writing: true,
+        };
+        let err_single = handle_download_attachment(
+            &mut host,
+            &json!({
+                "requestId": "req-single",
+                "accountId": "acct-1",
+                "emailId": "msg-1",
+                "attachmentId": "att-1",
+                "targetPath": &single_target,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_single.code, "cancelled");
+        assert!(!single_target.exists());
+
+        // 2. Cancelled ZIP download leaves no new zip file on disk
+        let zip_target = dest.join("new-bundle.zip");
+        host.request_id = "req-zip".into();
+        let err_zip = handle_download_attachments_zip(
+            &mut host,
+            &json!({
+                "requestId": "req-zip",
+                "accountId": "acct-1",
+                "emailId": "msg-1",
+                "attachmentIds": ["att-1", "att-2"],
+                "targetPath": &zip_target,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_zip.code, "cancelled");
+        assert!(!zip_target.exists());
+
+        // 3. Pre-existing same-named files are never deleted on writing-stage cancel
+        let existing_single = dest.join("existing.txt");
+        fs::write(&existing_single, b"keep-existing-single").unwrap();
+        host.request_id = "req-existing-single".into();
+        let err_existing = handle_download_attachment(
+            &mut host,
+            &json!({
+                "requestId": "req-existing-single",
+                "accountId": "acct-1",
+                "emailId": "msg-1",
+                "attachmentId": "att-1",
+                "targetPath": &existing_single,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_existing.code, "cancelled");
+        assert_eq!(fs::read(&existing_single).unwrap(), b"keep-existing-single");
+
+        let existing_zip = dest.join("existing.zip");
+        fs::write(&existing_zip, b"keep-existing-zip").unwrap();
+        host.request_id = "req-existing-zip".into();
+        let err_existing_zip = handle_download_attachments_zip(
+            &mut host,
+            &json!({
+                "requestId": "req-existing-zip",
+                "accountId": "acct-1",
+                "emailId": "msg-1",
+                "attachmentIds": ["att-1", "att-2"],
+                "targetPath": &existing_zip,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_existing_zip.code, "cancelled");
+        assert_eq!(fs::read(&existing_zip).unwrap(), b"keep-existing-zip");
+
+        // 4. Direct post-write cancellation guard removes created_new=true, keeps created_new=false,
+        // and refuses to unlink if file identity changed before cleanup.
+        let rt = runtime_for_profile(Some(&dir.0));
+        let guard = RequestGuard::acquire(
+            Arc::clone(&rt),
+            WindowRole::Main,
+            &json!({ "requestId": "req-post-write" }),
+        )
+        .unwrap();
+        let (created_path, created_id, created_flag) =
+            fs_nofollow::write_file_nofollow_tracking_create(&dest, "post-new.txt", b"tmp", false)
+                .unwrap();
+        assert!(created_flag);
+        guard.cancelled.store(true, Ordering::SeqCst);
+        let post_err =
+            check_cancelled_after_write(&guard, &created_path, &created_id, created_flag)
+                .unwrap_err();
+        assert_eq!(post_err.code, "cancelled");
+        assert!(!created_path.exists());
+
+        let (pre_path, pre_id, pre_flag) =
+            fs_nofollow::write_file_nofollow_tracking_create(&dest, "existing.txt", b"new", false)
+                .unwrap();
+        assert!(!pre_flag);
+        let pre_err =
+            check_cancelled_after_write(&guard, &pre_path, &pre_id, pre_flag).unwrap_err();
+        assert_eq!(pre_err.code, "cancelled");
+        assert!(pre_path.exists());
+
+        let (swapped_path, stale_id, swapped_flag) =
+            fs_nofollow::write_file_nofollow_tracking_create(&dest, "swapped.txt", b"old", true)
+                .unwrap();
+        assert!(swapped_flag);
+        fs::remove_file(&swapped_path).unwrap();
+        fs::write(&swapped_path, b"replacement-file").unwrap();
+        let swap_err = check_cancelled_after_write(&guard, &swapped_path, &stale_id, swapped_flag)
+            .unwrap_err();
+        assert_eq!(swap_err.code, "cancelled");
+        assert_eq!(fs::read(&swapped_path).unwrap(), b"replacement-file");
     }
 }
