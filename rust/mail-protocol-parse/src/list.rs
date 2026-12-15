@@ -149,6 +149,20 @@ fn mailto(value: &str) -> Option<String> {
     (url.len() <= MAX_URL).then_some(url)
 }
 
+fn is_loopback_http_url(url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "::1"))
+        && url.port().is_some()
+}
+
+pub(crate) fn is_loopback_http(raw: &str) -> bool {
+    Url::parse(raw)
+        .ok()
+        .is_some_and(|url| is_loopback_http_url(&url))
+}
+
 fn safe_uri_inner(raw: &str, allow_loopback: bool) -> Option<String> {
     if !safe_text(raw, MAX_URL)
         || raw
@@ -177,10 +191,7 @@ fn safe_uri_inner(raw: &str, allow_loopback: bool) -> Option<String> {
         return None;
     }
     let url = Url::parse(raw).ok()?;
-    let loopback_http = allow_loopback
-        && url.scheme() == "http"
-        && matches!(url.host_str(), Some("127.0.0.1" | "::1"))
-        && url.port().is_some();
+    let loopback_http = allow_loopback && is_loopback_http_url(&url);
     if !url.username().is_empty()
         || url.password().is_some()
         || (!loopback_http && (url.port().is_some() || !public_host(url.host()?)))
@@ -343,11 +354,9 @@ fn list_metadata(source: &[u8], allow_loopback: bool) -> Option<Metadata> {
             && !candidates.iter().any(|v| scheme(v, "http"))
             && urls.iter().any(|v| v.starts_with("https:")))
             || (allow_loopback
-                && candidates
-                    .iter()
-                    .filter(|v| v.starts_with("http://127.0.0.1:"))
-                    .count()
-                    == 1));
+                && candidates.iter().filter(|v| scheme(v, "http")).count() == 1
+                && !candidates.iter().any(|v| scheme(v, "https"))
+                && urls.iter().any(|u| is_loopback_http(u))));
     Some(Metadata {
         version: 1,
         urls,
@@ -377,15 +386,8 @@ pub fn project_action(
     if valid_urls.is_empty() {
         return None;
     }
-    let is_web_uri = |u: &String| -> bool {
-        u.starts_with("https:")
-            || (allow_loopback
-                && Url::parse(u).ok().is_some_and(|p| {
-                    p.scheme() == "http"
-                        && matches!(p.host_str(), Some("127.0.0.1" | "::1" | "[::1]"))
-                        && p.port().is_some()
-                }))
-    };
+    let is_web_uri =
+        |u: &String| -> bool { u.starts_with("https:") || (allow_loopback && is_loopback_http(u)) };
     let web_label = |u: &str| -> Option<String> {
         let parsed = Url::parse(u).ok()?;
         let host = parsed.host_str()?;
@@ -458,13 +460,30 @@ pub(crate) fn dkim_candidate_with_loopback(source: &[u8], allow_loopback: bool) 
         .iter()
         .map(|uri| safe_uri_inner(uri, allow_loopback))
         .collect::<Option<_>>()?;
-    let is_web = |url: &String| {
-        url.starts_with("https:") || (allow_loopback && url.starts_with("http://127.0.0.1:"))
-    };
+    let is_web =
+        |url: &String| url.starts_with("https:") || (allow_loopback && is_loopback_http(url));
     match urls.as_slice() {
         [url] if is_web(url) => Some(url.clone()),
         [first, second] if is_web(first) && second.starts_with("mailto:") => Some(first.clone()),
         [first, second] if is_web(second) && first.starts_with("mailto:") => Some(second.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dkim_candidate_with_loopback_accepts_ipv6_and_rejects_non_loopback_http() {
+        let ipv6_raw = b"From: list@example.com\r\nList-Unsubscribe: <http://[::1]:8080/unsub>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nDKIM-Signature: v=1; d=example.com; s=sel1; h=from; bh=x; b=y\r\n\r\n";
+        assert_eq!(
+            dkim_candidate_with_loopback(ipv6_raw, true).as_deref(),
+            Some("http://[::1]:8080/unsub")
+        );
+        assert_eq!(dkim_candidate_with_loopback(ipv6_raw, false), None);
+
+        let public_http = b"From: list@example.com\r\nList-Unsubscribe: <http://example.com/unsub>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nDKIM-Signature: v=1; d=example.com; s=sel1; h=from; bh=x; b=y\r\n\r\n";
+        assert_eq!(dkim_candidate_with_loopback(public_http, true), None);
     }
 }

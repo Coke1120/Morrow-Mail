@@ -166,6 +166,7 @@ pub fn parse_response(source: &[u8]) -> Result<Response, ResponseError> {
         };
         let line = String::from_utf8_lossy(&rest[..end]);
         rest = &rest[end + 2..];
+        let is_terminal = terminal(&line);
         if let Some(matched) = LITERAL.captures(&line) {
             let length: usize = matched[1]
                 .parse()
@@ -177,10 +178,23 @@ pub fn parse_response(source: &[u8]) -> Result<Response, ResponseError> {
             rest = &rest[length..];
             lines.push(line.into_owned());
             lines.push(String::from_utf8_lossy(literal).into_owned());
+            if is_terminal {
+                let Some(after) = rest.strip_prefix(b"\r\n") else {
+                    return Err(if rest.is_empty() || rest == b"\r" {
+                        ResponseError::Incomplete
+                    } else {
+                        ResponseError::InvalidResponse
+                    });
+                };
+                rest = after;
+                return Ok(Response {
+                    lines,
+                    consumed: source.len() - rest.len(),
+                });
+            }
         } else {
-            let done = terminal(&line);
             lines.push(line.into_owned());
-            if done {
+            if is_terminal {
                 return Ok(Response {
                     lines,
                     consumed: source.len() - rest.len(),
