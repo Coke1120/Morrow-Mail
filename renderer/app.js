@@ -27197,6 +27197,7 @@ function paintAiDirty(preserveStatus = false) {
 function closeAiSettings() {
   aiViewRevision++;
   aiOperation++;
+  aiAutoFocusRevision++;
   chatgptSettings?.dispose();
   // A new dialog session must not join a closed session's pending fold read.
   const key = settingsFoldKey("ai");
@@ -27600,6 +27601,7 @@ function setSettingsFold(name, open, animate) {
 }
 
 function revealSettingsFold(name) {
+  aiAutoFocusRevision++;
   setSettingsFold(name, true, false);
   $("settings-tab-" + name)?.focus({ preventScroll: true });
 }
@@ -27612,6 +27614,7 @@ function wireSettingsFolds() {
     const button = event.target.closest && event.target.closest("button[data-fold]");
     if (!button || !nav.contains(button)) return;
     const name = button.getAttribute("data-fold");
+    aiAutoFocusRevision++;
     setSettingsFold(name, true, true);
   });
   nav.addEventListener("keydown", event => {
@@ -27621,6 +27624,7 @@ function wireSettingsFolds() {
     event.preventDefault();
     const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
       : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+    aiAutoFocusRevision++;
     setSettingsFold(tabs[next].dataset.fold, true, true);
     tabs[next].focus({ preventScroll: true });
   });
@@ -27688,7 +27692,9 @@ function wireAgentTabs() {
 }
 
 function openSettings() {
-  if ($("settings").open && $("settings").dataset.closing !== "1") return;
+  const dialog = $("settings");
+  if (dialog.open && dialog.dataset.closing !== "1") return;
+  if (dialog.dataset.closing === "1") closeAiSettings();
   if (!state.settingsAccountId) state.settingsAccountId = state.accountId;
   openDialog("settings");
   settingsFoldLoaded.clear();
@@ -30350,13 +30356,14 @@ function skillPayload(row) {
   });
 }
 
-function setSkillStatus(text, isError) {
-  for (const id of ["brain-skill-status", "agent-skill-status", "brain-skill-dialog-status"]) {
+function setSkillStatus(text, isError, payload = null) {
+  for (const id of ["brain-skill-status", "brain-skill-dialog-status"]) {
     const status = $(id);
     if (!status) continue;
     status.textContent = text || "";
     status.classList.toggle("error", !!isError && !!text);
   }
+  setAgentSkillStatus(text, isError, payload);
 }
 
 function proposalContext(proposal, kind) {
@@ -30400,6 +30407,28 @@ async function refreshAiSetupState() {
     $(space + "-setup-connect").hidden = state.accounts.length > 0;
   }
 }
+let aiAutoFocusRevision = 0;
+
+function isAutomaticProcessingPrompt(payload, text) {
+  if (payload && (payload.reason === "consent_required" || payload.errorCode === "ai-consent-required")) return true;
+  return /Automatic processing is off|Run background AI[\s\S]*Settings\s*(?:->|→)\s*AI/i.test(String(text || ""));
+}
+
+function syncAutomaticProcessingButton(buttonId, show) {
+  const button = $(buttonId);
+  if (button) button.hidden = !show;
+}
+
+async function openAiAutomaticSettings() {
+  openSettings();
+  const rev = ++aiAutoFocusRevision;
+  setSettingsFold("ai", true, false);
+  await loadSettingsFold("ai");
+  if (rev !== aiAutoFocusRevision || !$("settings")?.open || $("settings")?.dataset.closing === "1"
+    || $("settings-ai")?.hidden || $("settings-ai-panel")?.inert) return;
+  chatgptSettings?.focusAutomaticProcessing?.();
+}
+
 function openAiSetup() {
   openSettings();
   revealSettingsFold("ai");
@@ -30568,11 +30597,15 @@ function paintProposals(root, proposals, append) {
   }
 }
 
-function setAgentSkillStatus(text, isError) {
+function setAgentSkillStatus(text, isError, payload = null) {
   const status = $("agent-skill-status");
   if (!status) return;
   status.textContent = text || "";
   status.classList.toggle("error", !!isError && !!text);
+  syncAutomaticProcessingButton(
+    "agent-skill-open-ai-settings",
+    isAutomaticProcessingPrompt(payload, status.textContent),
+  );
 }
 
 const AGENT_ICON = {
@@ -30743,8 +30776,8 @@ function paintStoredRun(run) {
   const root = $("agent-result");
   if (!root || !view) return;
   if (root.isConnected) agentSuggestionSurfaces.set(root, { kind: "run", data: run });
-  if (!view.accepted) setAgentSkillStatus(view.summary || "That run did not finish.", true);
-  else setAgentSkillStatus(view.summary || view.name, false);
+  if (!view.accepted) setAgentSkillStatus(view.summary || "That run did not finish.", true, run);
+  else setAgentSkillStatus(view.summary || view.name, false, run);
   const mailSections = view.sections.filter(sectionItemsAreMail);
   if (mailSections.length) {
     root.replaceChildren();
@@ -30941,7 +30974,7 @@ function onScheduleFired(payload) {
   const text = accepted
     ? name + " finished in the background." + (summary ? " " + summary : "")
     : String((payload && payload.error) || (name + " did not finish."));
-  setSkillStatus(text, !accepted);
+  setSkillStatus(text, !accepted, payload);
   const panel = $("agent-panel");
   if (panel && !panel.hidden) {
     call("nativeAgent:history").then((history) => {
@@ -31446,7 +31479,7 @@ async function runBrainSkill(row) {
   try {
     const data = await call("emailBrain:runSkill", skillPayload(row));
     const message = skillResultMessage(data);
-    setSkillStatus(message.text, message.error);
+    setSkillStatus(message.text, message.error, data);
     paintSkillBlocks($("brain-skill-result"), data);
     if ($("brain-skill-dialog") && $("brain-skill-dialog").open && brainSkillDialogId === skillId) {
       paintSkillBlocks($("brain-skill-dialog-result"), data);
@@ -31870,6 +31903,10 @@ function paintAgent(payload, errorText) {
     status.textContent = !errorText && copy.text === rawUpdated ? "Updated " + formatBrainTime(updated) : copy.text;
     status.classList.toggle("error", copy.error);
   }
+  syncAutomaticProcessingButton(
+    "agent-open-ai-settings",
+    isAutomaticProcessingPrompt(errorText ? null : payload, status ? status.textContent : copy.text),
+  );
   const context = $("agent-context");
   if (context) context.textContent = agentContextCopy(state.email);
   if (payload && Array.isArray(payload.proposals)) {
@@ -32899,13 +32936,14 @@ function applyChatPayload(data, memoryVersion = agentMemoryVersion) {
       status.textContent = "";
       status.classList.remove("error");
     }
+    syncAutomaticProcessingButton("agent-open-ai-settings", false);
     if (data.result && Array.isArray(data.result.proposals)) {
       agentProposalIds = data.result.proposals.map((item) => item && item.id).filter(Boolean);
       paintProposals($("agent-proposals"), data.result.proposals);
     }
     paintThread();
   }
-  if (data.turn) setAgentSkillStatus(data.turn.text || "", !!data.turn.error);
+  if (data.turn) setAgentSkillStatus(data.turn.text || "", !!data.turn.error, data.turn);
 }
 
 function agentChatRequest(text) {
@@ -32960,6 +32998,7 @@ async function sendAgentText(text, skillId) {
     status.textContent = "Working…";
     status.classList.remove("error");
   }
+  syncAutomaticProcessingButton("agent-open-ai-settings", false);
   try {
     const memoryVersion = agentMemoryVersion;
     const request = agentChatRequest(trimmed);
@@ -33036,6 +33075,7 @@ async function loadAgent(options) {
     if (quiet && status && !agentChatBusy) {
       status.textContent = "Updating triage… Showing saved suggestions.";
       status.setAttribute("aria-busy", "true");
+      syncAutomaticProcessingButton("agent-open-ai-settings", false);
     }
     if (!agentTriageLoad) agentTriageLoad = call("nativeAgent:triage", { source: "open" }).finally(() => { agentTriageLoad = null; });
     const fresh = await agentTriageLoad;
@@ -36343,7 +36383,7 @@ function wire() {
   wireMailView();
   wireSettingsFolds();
   $("pref-brain-refresh").addEventListener("change", saveBrainCadence);
-  $("brain-refresh-ai-settings").addEventListener("click", () => revealSettingsFold("ai"));
+  $("brain-refresh-ai-settings").addEventListener("click", () => { openAiAutomaticSettings().catch(() => {}); });
   wireAgentTabs();
   wireAgentTodoView();
   for (const dialog of document.querySelectorAll("dialog")) {
@@ -36410,6 +36450,8 @@ function wire() {
   $("rail-brain").addEventListener("click", () => openBrain("profile"));
   $("agent-manage-skills").addEventListener("click", () => { $("brain-return-agent").hidden = false; openBrain("skills"); });
   $("brain-return-agent").addEventListener("click", showAgent);
+  $("agent-open-ai-settings")?.addEventListener("click", () => { openAiAutomaticSettings().catch(() => {}); });
+  $("agent-skill-open-ai-settings")?.addEventListener("click", () => { openAiAutomaticSettings().catch(() => {}); });
   for (const space of ["agent", "brain"]) {
     $(space + "-setup-ai").addEventListener("click", openAiSetup);
     $(space + "-setup-connect").addEventListener("click", () => openConnectFor(null));
@@ -36879,6 +36921,19 @@ function wire() {
       paintPrefs();
       if ($("compose") && $("compose").open) syncCompose();
     }).catch((error) => showStatus(error instanceof Error ? error.message : String(error), true));
+    if (state.view === "agent" || state.view === "brain") {
+      refreshAiSetupState().catch(() => {});
+    }
+    if (state.view === "agent") {
+      if (!agentChatBusy) loadAgent({ overlay: false }).catch(() => {});
+      if (isAutomaticProcessingPrompt(null, $("agent-skill-status")?.textContent)) {
+        api.invoke("host:aiConsentStatus").then((consent) => {
+          if (consent?.background && isAutomaticProcessingPrompt(null, $("agent-skill-status")?.textContent)) {
+            setAgentSkillStatus("", false);
+          }
+        }).catch(() => {});
+      }
+    }
   });
   for (const id of ["pref-schedule-hours", "pref-schedule-minutes"]) {
     $(id).addEventListener("change", () => {
