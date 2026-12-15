@@ -1543,6 +1543,8 @@ pub fn ensure_messages_sync_columns(db: &Connection) {
         ("draft_pending", "INTEGER NOT NULL DEFAULT 0"),
         ("html_body", "TEXT"),
         ("body_complete", "INTEGER NOT NULL DEFAULT 0"),
+        ("body_warning", "TEXT"),
+        ("body_retry_blocked", "INTEGER NOT NULL DEFAULT 0"),
         ("gmail_id", "TEXT"),
         ("gmail_draft_id", "TEXT"),
     ] {
@@ -2033,6 +2035,21 @@ fn build_compact_upsert_synced_sql(mcols: &HashSet<String>) -> String {
             "list_unsubscribe_json = COALESCE(excluded.list_unsubscribe_json, messages.list_unsubscribe_json)"
                 .to_owned(),
         );
+    }
+    if mcols.contains("body_retry_blocked") {
+        let identity_changed = if mcols.contains("gmail_id") {
+            "((excluded.gmail_id IS NOT NULL AND trim(excluded.gmail_id) != '' AND COALESCE(messages.gmail_id, '') != excluded.gmail_id) OR ((excluded.gmail_id IS NULL OR trim(excluded.gmail_id) = '') AND (COALESCE(messages.uid, 0) != excluded.uid OR COALESCE(messages.uid_validity, 0) != excluded.uid_validity)))"
+        } else {
+            "(COALESCE(messages.uid, 0) != excluded.uid OR COALESCE(messages.uid_validity, 0) != excluded.uid_validity)"
+        };
+        updates.push(format!(
+            "body_retry_blocked = CASE WHEN {identity_changed} THEN 0 ELSE COALESCE(messages.body_retry_blocked, 0) END"
+        ));
+        if mcols.contains("body_warning") {
+            updates.push(format!(
+                "body_warning = CASE WHEN {identity_changed} THEN '' ELSE messages.body_warning END"
+            ));
+        }
     }
     let pending_guard = if mcols.contains("draft_pending") {
         " WHERE COALESCE(messages.draft_pending, 0) = 0"
@@ -5343,5 +5360,136 @@ mod tests {
         assert_eq!(err_count, worker_count - 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bg_body_1_upsert_resets_body_retry_blocked_only_when_remote_identity_changes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0,
+                uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '',
+                rfc_message_id TEXT,
+                subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '',
+                to_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL DEFAULT '',
+                list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 0,
+                text_body TEXT,
+                body_complete INTEGER NOT NULL DEFAULT 0,
+                gmail_id TEXT
+            );",
+        )
+        .unwrap();
+        ensure_messages_sync_columns(&db);
+        let cols = table_columns(&db, "messages");
+        assert!(cols.contains("body_retry_blocked"));
+        assert!(cols.contains("body_warning"));
+
+        db.execute_batch(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, body_complete, body_retry_blocked, body_warning, gmail_id)
+             VALUES
+                ('im-1:imap:1:10', 'im-1', 'INBOX', 10, 1, 't1', 'Subj', 'snip', 'a@ex', '2026-12-15T00:00:00Z', 100, 'snip', 0, 1, 'Reached the 3 MiB source limit; available content is kept.', NULL),
+                ('gm-1:msg-1', 'gm-1', 'INBOX', 100, 1, 't2', 'SubjG', 'snip', 'a@ex', '2026-12-15T00:00:00Z', 101, 'snip', 0, 1, 'Reached the 3 MiB source limit; available content is kept.', 'gid-1');",
+        )
+        .unwrap();
+
+        let base_imap = SyncedMessage {
+            id: "im-1:imap:1:10",
+            account_id: "im-1",
+            folder_path: "INBOX",
+            uid: 10,
+            uid_validity: 1,
+            thread_id: "t1",
+            rfc_message_id: None,
+            in_reply_to: None,
+            subject: "Subj",
+            snippet: "snip",
+            from_addr: "a@ex",
+            from_address: "a@ex",
+            from_display_name: "",
+            to_json: "[]",
+            cc_json: "[]",
+            recipient_headers_json: "{\"replyTo\":[]}",
+            date_iso: "2026-12-15T00:00:00Z",
+            list_sort_ts: 100,
+            unread: false,
+            is_draft: false,
+            text_body: Some("snip"),
+            html_body: None,
+            has_attachments: false,
+            attachments_json: None,
+            body_complete: false,
+            gmail_id: None,
+            list_unsubscribe_json: None,
+        };
+        // Same IMAP (uid, uid_validity) preserves body_retry_blocked=1 and body_warning.
+        upsert_synced_message(&db, &base_imap).unwrap();
+        let (im_blocked, im_warn): (i64, String) = db
+            .query_row(
+                "SELECT body_retry_blocked, COALESCE(body_warning, '') FROM messages WHERE id = 'im-1:imap:1:10'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(im_blocked, 1);
+        assert!(im_warn.contains("3 MiB"));
+
+        // Same Gmail gmail_id preserves body_retry_blocked=1 even if synthetic uid differs.
+        let same_gmail = SyncedMessage {
+            id: "gm-1:msg-1",
+            account_id: "gm-1",
+            uid: 999,
+            uid_validity: 1,
+            gmail_id: Some("gid-1"),
+            ..base_imap
+        };
+        upsert_synced_message(&db, &same_gmail).unwrap();
+        let gm_blocked: i64 = db
+            .query_row(
+                "SELECT body_retry_blocked FROM messages WHERE id = 'gm-1:msg-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gm_blocked, 1);
+
+        // Changed IMAP uid resets body_retry_blocked=0 and clears body_warning.
+        let changed_imap = SyncedMessage {
+            uid: 11,
+            ..base_imap
+        };
+        upsert_synced_message(&db, &changed_imap).unwrap();
+        let (im_blocked_after, im_warn_after): (i64, String) = db
+            .query_row(
+                "SELECT body_retry_blocked, COALESCE(body_warning, '') FROM messages WHERE id = 'im-1:imap:1:10'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(im_blocked_after, 0);
+        assert_eq!(im_warn_after, "");
+
+        // Changed Gmail gmail_id resets body_retry_blocked=0 and clears body_warning.
+        let changed_gmail = SyncedMessage {
+            gmail_id: Some("gid-2"),
+            ..same_gmail
+        };
+        upsert_synced_message(&db, &changed_gmail).unwrap();
+        let (gm_blocked_after, gm_warn_after): (i64, String) = db
+            .query_row(
+                "SELECT body_retry_blocked, COALESCE(body_warning, '') FROM messages WHERE id = 'gm-1:msg-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(gm_blocked_after, 0);
+        assert_eq!(gm_warn_after, "");
     }
 }
