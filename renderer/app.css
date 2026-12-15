@@ -5200,8 +5200,7 @@ button.attachment-name:hover { text-decoration: underline; }
 
 .compose-quote-body .remote-gate { margin: 8px 12px 0; }
 
-.compose-quote-message,
-.reader-quote-fold[open] {
+.compose-quote-message {
   content-visibility: auto;
   contain-intrinsic-size: auto 180px;
 }

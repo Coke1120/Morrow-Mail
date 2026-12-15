@@ -1,12 +1,42 @@
-.reader-quote-fold > summary {
-  cursor: pointer;
-  width: fit-content;
-  max-width: 100%;
-  margin-block: .35em;
-  font-weight: 600;
-  overflow-wrap: anywhere;
+.body {
+  --reader-quote-1: #2b6cb0;
+  --reader-quote-2: #2c7a5b;
+  --reader-quote-3: #7b4f9e;
+  --reader-quote-4: #b45309;
+  --reader-quote-5: #9f3a56;
 }
 
-.reader-quote-fold > summary::after {
-  content: attr(aria-label);
+:root[data-theme="dark"] .body.is-plain {
+  --reader-quote-1: #63a4eb;
+  --reader-quote-2: #7bc49e;
+  --reader-quote-3: #b794e6;
+  --reader-quote-4: #e5a454;
+  --reader-quote-5: #e5859f;
 }
+
+.body .reader-quote-block {
+  --reader-quote-bar: var(--reader-quote-1);
+  box-sizing: border-box;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  margin-block: 0.45em !important;
+  margin-inline: 0 !important;
+  padding-block: 0.08em !important;
+  padding-inline: 10px 0 !important;
+  border-inline-start: 2px solid var(--reader-quote-bar) !important;
+}
+
+.body .reader-quote-block[data-quote-depth="1"] { --reader-quote-bar: var(--reader-quote-1); }
+.body .reader-quote-block[data-quote-depth="2"] { --reader-quote-bar: var(--reader-quote-2); }
+.body .reader-quote-block[data-quote-depth="3"] { --reader-quote-bar: var(--reader-quote-3); }
+.body .reader-quote-block[data-quote-depth="4"] { --reader-quote-bar: var(--reader-quote-4); }
+.body .reader-quote-block[data-quote-depth="5"] { --reader-quote-bar: var(--reader-quote-5); }
+
+.body .reader-quote-block.reader-quote-deep {
+  padding-inline-start: 4px !important;
+}
+
+.body .reader-quote-block > :first-child { margin-block-start: 0; }
+.body .reader-quote-block > :last-child { margin-block-end: 0; }
+.body.is-plain .reader-quote-block { color: var(--ink-mid); }
+.reader-quote-spacer { height: 0.55em; }
