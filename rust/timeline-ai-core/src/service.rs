@@ -5676,7 +5676,8 @@ mod tests {
     }
 
     fn wait_job_terminal(host: &mut SecretMapHost, job_id: &str) -> Value {
-        for _ in 0..400 {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
             let _ = handle_list(host, &json!({})).unwrap();
             if let Some((_, ev)) = host.events.iter().rev().find(|(ch, ev)| {
                 ch == "timeline:progress"
@@ -5688,9 +5689,20 @@ mod tests {
             }) {
                 return ev.clone();
             }
+            if Instant::now() >= deadline {
+                let tail: Vec<&Value> = host
+                    .events
+                    .iter()
+                    .filter(|(ch, ev)| {
+                        ch == "timeline:progress"
+                            && ev.get("jobId").and_then(Value::as_str) == Some(job_id)
+                    })
+                    .map(|(_, ev)| ev)
+                    .collect();
+                panic!("timed out waiting for job {job_id}; seen_events={tail:?}");
+            }
             std::thread::sleep(Duration::from_millis(15));
         }
-        panic!("timed out waiting for job {job_id}");
     }
 
     #[test]
@@ -6837,6 +6849,16 @@ mod tests {
         let _ = server.join();
     }
 
+    fn sleep_unless_stopped(dur: Duration, stop: &AtomicBool) {
+        let deadline = Instant::now() + dur;
+        while !stop.load(Ordering::SeqCst) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    }
+
     fn spawn_concurrent_http_test_server(
         handler: impl Fn(usize, &str) -> (u16, String) + Send + Sync + 'static,
     ) -> (
@@ -6891,6 +6913,7 @@ mod tests {
                                     match stream.read(&mut buf) {
                                         Ok(0) => break None,
                                         Ok(n) => raw.extend_from_slice(&buf[..n]),
+                                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                                         Err(e)
                                             if matches!(
                                                 e.kind(),
@@ -6898,7 +6921,8 @@ mod tests {
                                             ) =>
                                         {
                                             if stop_c.load(Ordering::SeqCst)
-                                                || wait_started.elapsed() >= Duration::from_secs(2)
+                                                || wait_started.elapsed()
+                                                    >= Duration::from_secs(10)
                                             {
                                                 break None;
                                             }
@@ -6933,6 +6957,7 @@ mod tests {
                                     match stream.read(&mut buf) {
                                         Ok(0) => break,
                                         Ok(n) => raw.extend_from_slice(&buf[..n]),
+                                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                                         Err(e)
                                             if matches!(
                                                 e.kind(),
@@ -6940,7 +6965,8 @@ mod tests {
                                             ) =>
                                         {
                                             if stop_c.load(Ordering::SeqCst)
-                                                || wait_started.elapsed() >= Duration::from_secs(2)
+                                                || wait_started.elapsed()
+                                                    >= Duration::from_secs(10)
                                             {
                                                 break;
                                             }
@@ -6982,6 +7008,7 @@ mod tests {
                             }
                         }));
                     }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -6999,13 +7026,17 @@ mod tests {
         server: std::thread::JoinHandle<()>,
     ) {
         stop.store(true, Ordering::SeqCst);
-        let _ = std::net::TcpStream::connect(addr);
+        let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250));
         let _ = server.join();
     }
 
     #[test]
     fn slice_b1_t7_four_way_concurrency_monotonic_progress_and_deterministic_order() {
         let profile = TestProfile::new();
+        let first_req_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let last_resp_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let first_req_bg = Arc::clone(&first_req_at);
+        let last_resp_bg = Arc::clone(&last_resp_at);
         let (addr, stop, req_count, peak_inflight, server) =
             spawn_concurrent_http_test_server(move |_seq, body| {
                 let req: Value = serde_json::from_str(body).unwrap();
@@ -7018,11 +7049,20 @@ mod tests {
                     .iter()
                     .any(|r| r["subject"].as_str() == Some("T7 Msg 00"));
                 if !is_warmup {
+                    {
+                        let mut first = first_req_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        if first.is_none() {
+                            *first = Some(Instant::now());
+                        }
+                    }
+                    // 270ms vs 240ms (>1 Windows 15.625ms tick) keeps out-of-order completion deterministic
+                    // and leaves ample headroom for Windows debug timer quantization.
                     std::thread::sleep(Duration::from_millis(if is_first_chunk {
-                        180
+                        270
                     } else {
-                        160
+                        240
                     }));
+                    *last_resp_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 }
                 let events: Vec<Value> = rows
                     .iter()
@@ -7103,6 +7143,8 @@ mod tests {
         assert_eq!(ev_warm["phase"], "completed");
         req_count.store(0, Ordering::SeqCst);
         peak_inflight.store(0, Ordering::SeqCst);
+        *first_req_at.lock().unwrap() = None;
+        *last_resp_at.lock().unwrap() = None;
 
         let prep = handle_prepare(
             &mut host,
@@ -7114,7 +7156,6 @@ mod tests {
         .unwrap();
         assert_eq!(prep["chunks"], 12);
 
-        let t0 = Instant::now();
         let gen = handle_generate(
             &mut host,
             &json!({
@@ -7125,23 +7166,7 @@ mod tests {
         )
         .unwrap();
         let job_id = gen["jobId"].as_str().unwrap().to_string();
-        let mut ev = Value::Null;
-        for _ in 0..800 {
-            let _ = handle_list(&mut host, &json!({})).unwrap();
-            if let Some((_, found)) = host.events.iter().rev().find(|(ch, v)| {
-                ch == "timeline:progress"
-                    && v.get("jobId").and_then(Value::as_str) == Some(job_id.as_str())
-                    && matches!(
-                        v.get("phase").and_then(Value::as_str),
-                        Some("completed" | "failed" | "cancelled")
-                    )
-            }) {
-                ev = found.clone();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(4));
-        }
-        let elapsed = t0.elapsed();
+        let ev = wait_job_terminal(&mut host, &job_id);
         assert_eq!(ev["phase"], "completed", "ev={ev}");
         assert_eq!(ev["calls"], 12);
         assert_eq!(req_count.load(Ordering::SeqCst), 12);
@@ -7151,11 +7176,22 @@ mod tests {
             (2..=MAX_TIMELINE_CONCURRENCY).contains(&peak),
             "expected 2 <= peak_inflight <= 4, got {peak}"
         );
-        // Serial baseline = 12 * 160 ms = 1920 ms; require >= 2.5x speedup (<= 768 ms).
+        // Pure request window from first mock request arrival to last mock response completion
+        // excludes build_timeline_http_client() cold start and SQLite NTFS fsync overhead.
+        // Serial baseline = 12 * 240 ms = 2880 ms; require >= 2.5x speedup (<= 1152 ms).
+        let first_at = first_req_at
+            .lock()
+            .unwrap()
+            .expect("expected mock server to record first request timestamp");
+        let last_at = last_resp_at
+            .lock()
+            .unwrap()
+            .expect("expected mock server to record last response timestamp");
+        let request_window = last_at.saturating_duration_since(first_at);
         assert!(
-            elapsed.as_secs_f64() * 2.5 <= 1.92,
-            "expected >= 2.5x speedup vs 1920ms serial baseline, elapsed={:?}",
-            elapsed
+            request_window.as_secs_f64() * 2.5 <= 2.88,
+            "expected >= 2.5x speedup vs 2880ms serial baseline across multi-wave concurrency, request_window={:?}",
+            request_window
         );
 
         let progress_completed: Vec<u64> = host
@@ -7259,79 +7295,40 @@ mod tests {
         assert_eq!(final_out, OUTPUT_TOKENS - 200);
         assert!(final_out <= OUTPUT_TOKENS);
 
-        // 2. End-to-end OUTPUT_TOKENS edge + fail-fast on 2nd request failure + timeline:cancel.
-        let mode_flag = Arc::new(AtomicUsize::new(0)); // 0=budget_edge, 1=fail_fast, 2=cancel
-        let mode_bg = Arc::clone(&mode_flag);
-        let per_mode_seq = Arc::new(AtomicUsize::new(0));
-        let seq_bg = Arc::clone(&per_mode_seq);
-        let profile = TestProfile::new();
-        let (addr, stop, _total_req, _peak, server) =
-            spawn_concurrent_http_test_server(move |_global_seq, body| {
-                let seq = seq_bg.fetch_add(1, Ordering::SeqCst);
-                let mode = mode_bg.load(Ordering::SeqCst);
-                let req: Value = serde_json::from_str(body).unwrap();
-                let rows: Vec<Value> =
-                    serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
-                let events: Vec<Value> = rows
-                    .iter()
-                    .map(|r| {
-                        json!({
-                            "source_token": r["source_token"],
-                            "summary": "Ok.",
-                            "open_actions": [],
-                            "unclear": [],
-                        })
+        let make_ok_body = |body: &str, max_tok_cap: Option<usize>| -> String {
+            let req: Value = serde_json::from_str(body).unwrap();
+            let rows: Vec<Value> =
+                serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let events: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "source_token": r["source_token"],
+                        "summary": "Ok.",
+                        "open_actions": [],
+                        "unclear": [],
                     })
-                    .collect();
-                if mode == 0 {
-                    let max_tok = req["max_tokens"]
-                        .as_u64()
-                        .map_or(OUTPUT_PER_CALL, |v| v as usize);
-                    let comp = 3_900.min(max_tok);
-                    (
-                        200,
-                        json!({
-                            "choices": [{
-                                "finish_reason": "stop",
-                                "message": { "content": json!({ "events": events }).to_string() }
-                            }],
-                            "usage": { "prompt_tokens": 100, "completion_tokens": comp }
-                        })
-                        .to_string(),
-                    )
-                } else if mode == 1 {
-                    if seq == 1 {
-                        return (500, json!({ "error": "boom" }).to_string());
-                    }
-                    std::thread::sleep(Duration::from_millis(800));
-                    (
-                        200,
-                        json!({
-                            "choices": [{
-                                "finish_reason": "stop",
-                                "message": { "content": json!({ "events": events }).to_string() }
-                            }],
-                            "usage": { "prompt_tokens": 100, "completion_tokens": 40 }
-                        })
-                        .to_string(),
-                    )
-                } else {
-                    std::thread::sleep(Duration::from_millis(1200));
-                    (
-                        200,
-                        json!({
-                            "choices": [{
-                                "finish_reason": "stop",
-                                "message": { "content": json!({ "events": events }).to_string() }
-                            }],
-                            "usage": { "prompt_tokens": 100, "completion_tokens": 40 }
-                        })
-                        .to_string(),
-                    )
-                }
-            });
-        write_test_ai_json(&profile.0, addr);
+                })
+                .collect();
+            let comp = if let Some(cap) = max_tok_cap {
+                let max_tok = req["max_tokens"]
+                    .as_u64()
+                    .map_or(OUTPUT_PER_CALL, |v| v as usize);
+                cap.min(max_tok)
+            } else {
+                40
+            };
+            json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": { "content": json!({ "events": events }).to_string() }
+                }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": comp }
+            })
+            .to_string()
+        };
 
+        let profile = TestProfile::new();
         let conn = create_test_mail_db(&profile.0);
         let body_9k = "Edge budget & fail-fast verification message body. ".repeat(180);
         for i in 0..12_i64 {
@@ -7358,6 +7355,11 @@ mod tests {
         };
 
         // Run A: OUTPUT_TOKENS boundary rejects queued concurrent calls before hitting all 12.
+        let (addr_a, stop_a, req_a, _peak_a, server_a) =
+            spawn_concurrent_http_test_server(move |_seq, body| {
+                (200, make_ok_body(body, Some(3_900)))
+            });
+        write_test_ai_json(&profile.0, addr_a);
         let prep_edge = handle_prepare(
             &mut host,
             &json!({
@@ -7380,15 +7382,34 @@ mod tests {
         assert_eq!(ev_edge["phase"], "failed", "ev_edge={ev_edge}");
         assert_eq!(ev_edge["code"], "timeline-budget");
         assert_eq!(ev_edge["budget"]["kind"], "output-tokens");
-        let sent_edge = per_mode_seq.load(Ordering::SeqCst);
+        let sent_edge = req_a.load(Ordering::SeqCst);
         assert!(
             sent_edge < 12,
             "expected budget pre-reserve / fail-fast to block queued chunks (<12), sent={sent_edge}",
         );
+        stop_concurrent_http_test_server(addr_a, &stop_a, server_a);
 
-        // Run B: Fail-fast on 2nd request error aborts in-flight calls and keeps queued chunks unsent.
-        mode_flag.store(1, Ordering::SeqCst);
-        per_mode_seq.store(0, Ordering::SeqCst);
+        // Run B: Fail-fast on 2nd request error aborts 2000ms in-flight calls and keeps queued chunks unsent.
+        // Dedicated server avoids cross-run stale TCP packets; timing starts on first request arrival.
+        let first_req_b: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let first_req_b_bg = Arc::clone(&first_req_b);
+        let stop_b_flag = Arc::new(AtomicBool::new(false));
+        let stop_b_sleep = Arc::clone(&stop_b_flag);
+        let (addr_b, stop_b, req_b, _peak_b, server_b) =
+            spawn_concurrent_http_test_server(move |seq, body| {
+                {
+                    let mut first = first_req_b_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    if first.is_none() {
+                        *first = Some(Instant::now());
+                    }
+                }
+                if seq == 1 {
+                    return (500, json!({ "error": "boom" }).to_string());
+                }
+                sleep_unless_stopped(Duration::from_millis(2000), &stop_b_sleep);
+                (200, make_ok_body(body, None))
+            });
+        write_test_ai_json(&profile.0, addr_b);
         let prep_fail = handle_prepare(
             &mut host,
             &json!({
@@ -7397,7 +7418,6 @@ mod tests {
             }),
         )
         .unwrap();
-        let t_fail = Instant::now();
         let gen_fail = handle_generate(
             &mut host,
             &json!({
@@ -7408,22 +7428,34 @@ mod tests {
         )
         .unwrap();
         let ev_fail = wait_job_terminal(&mut host, gen_fail["jobId"].as_str().unwrap());
-        let fail_elapsed = t_fail.elapsed();
+        let fail_window = first_req_b
+            .lock()
+            .unwrap()
+            .expect("expected first request arrival in fail-fast run")
+            .elapsed();
         assert_eq!(ev_fail["phase"], "failed", "ev_fail={ev_fail}");
+        let sent_fail = req_b.load(Ordering::SeqCst);
         assert!(
-            per_mode_seq.load(Ordering::SeqCst) <= MAX_TIMELINE_CONCURRENCY,
-            "queued chunks must not be sent after 2nd request fails, sent={}",
-            per_mode_seq.load(Ordering::SeqCst)
+            (2..=MAX_TIMELINE_CONCURRENCY).contains(&sent_fail),
+            "queued chunks must not be sent after 2nd request fails, sent={sent_fail}"
         );
         assert!(
-            fail_elapsed < Duration::from_millis(500),
-            "expected in-flight 800ms requests to abort immediately, took {:?}",
-            fail_elapsed
+            fail_window < Duration::from_millis(1000),
+            "expected in-flight 2000ms requests to abort immediately, took {:?}",
+            fail_window
         );
+        stop_b_flag.store(true, Ordering::SeqCst);
+        stop_concurrent_http_test_server(addr_b, &stop_b, server_b);
 
-        // Run C: timeline:cancel aborts in-flight 600ms requests, leaves queued chunks unsent, and frees ActiveJobGuard.
-        mode_flag.store(2, Ordering::SeqCst);
-        per_mode_seq.store(0, Ordering::SeqCst);
+        // Run C: timeline:cancel aborts 2000ms in-flight requests, leaves queued chunks unsent, and frees ActiveJobGuard.
+        let stop_c_flag = Arc::new(AtomicBool::new(false));
+        let stop_c_sleep = Arc::clone(&stop_c_flag);
+        let (addr_c, stop_c, req_c, _peak_c, server_c) =
+            spawn_concurrent_http_test_server(move |_seq, body| {
+                sleep_unless_stopped(Duration::from_millis(2000), &stop_c_sleep);
+                (200, make_ok_body(body, None))
+            });
+        write_test_ai_json(&profile.0, addr_c);
         let prep_cancel = handle_prepare(
             &mut host,
             &json!({
@@ -7432,7 +7464,6 @@ mod tests {
             }),
         )
         .unwrap();
-        let t_cancel = Instant::now();
         let gen_cancel = handle_generate(
             &mut host,
             &json!({
@@ -7443,30 +7474,38 @@ mod tests {
         )
         .unwrap();
         let cancel_job_id = gen_cancel["jobId"].as_str().unwrap().to_string();
-        for _ in 0..100 {
-            if per_mode_seq.load(Ordering::SeqCst) >= 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        let wait_c = Instant::now();
+        while req_c.load(Ordering::SeqCst) < 1 {
+            assert!(
+                wait_c.elapsed() < Duration::from_secs(15),
+                "timed out waiting for first request in cancel run"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
+        let cancel_started = Instant::now();
         let cancelled = handle_cancel(&mut host, &json!({ "jobId": &cancel_job_id })).unwrap();
         assert_eq!(cancelled["cancelled"], true);
         let ev_cancel = wait_job_terminal(&mut host, &cancel_job_id);
-        let cancel_elapsed = t_cancel.elapsed();
+        let cancel_elapsed = cancel_started.elapsed();
         assert_eq!(ev_cancel["phase"], "cancelled", "ev_cancel={ev_cancel}");
         assert_eq!(ev_cancel["code"], "timeline-cancelled");
+        let sent_cancel = req_c.load(Ordering::SeqCst);
         assert!(
-            per_mode_seq.load(Ordering::SeqCst) <= MAX_TIMELINE_CONCURRENCY,
-            "queued chunks must not send after cancel, sent={}",
-            per_mode_seq.load(Ordering::SeqCst)
+            (1..=MAX_TIMELINE_CONCURRENCY).contains(&sent_cancel),
+            "queued chunks must not send after cancel, sent={sent_cancel}"
         );
         assert!(
-            cancel_elapsed < Duration::from_millis(500),
-            "expected 1200ms in-flight requests to abort immediately on cancel, took {:?}",
+            cancel_elapsed < Duration::from_millis(1000),
+            "expected 2000ms in-flight requests to abort immediately on cancel, took {:?}",
             cancel_elapsed
         );
+        stop_c_flag.store(true, Ordering::SeqCst);
+        stop_concurrent_http_test_server(addr_c, &stop_c, server_c);
 
         // Verify ActiveJobGuard did NOT leak timeline-busy lock after failure or cancel.
+        let (addr_d, stop_d, _req_d, _peak_d, server_d) =
+            spawn_concurrent_http_test_server(move |_seq, body| (200, make_ok_body(body, None)));
+        write_test_ai_json(&profile.0, addr_d);
         let prep_after = handle_prepare(
             &mut host,
             &json!({
@@ -7487,9 +7526,9 @@ mod tests {
             gen_after.is_ok(),
             "ActiveJobGuard leaked busy lock: {gen_after:?}"
         );
-        let _ = wait_job_terminal(&mut host, gen_after.unwrap()["jobId"].as_str().unwrap());
-
-        stop_concurrent_http_test_server(addr, &stop, server);
+        let ev_after = wait_job_terminal(&mut host, gen_after.unwrap()["jobId"].as_str().unwrap());
+        assert_eq!(ev_after["phase"], "completed", "ev_after={ev_after}");
+        stop_concurrent_http_test_server(addr_d, &stop_d, server_d);
     }
 
     #[test]
