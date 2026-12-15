@@ -33,7 +33,7 @@ async function main() {
     if (unit.stderr) console.error(unit.stderr);
     throw unit.error;
   }
-  assert.equal(unit.status, 0, unit.stderr || unit.stdout);
+  assert.equal(unit.status, 0, [unit.stdout, unit.stderr].filter(Boolean).join("\n"));
   const timelineSmokeInput = JSON.stringify(
     Array.from({ length: 2 }, () => ({ op: "split", text: "字 🌱 synthetic \\ \"\n".repeat(4), limit: 512 })),
   );
