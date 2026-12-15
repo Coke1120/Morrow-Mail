@@ -1,6 +1,7 @@
-use crate::{rows, string, trim, truthy, SPACE};
+use crate::{rows, string, trim, SPACE};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -84,6 +85,48 @@ fn split_address_list(text: &str) -> Vec<&str> {
     parts
 }
 
+fn fold_header_breaks(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\r', '\n', '\0']) {
+        return Cow::Borrowed(text);
+    }
+    let cleaned: Cow<'_, str> = if text.contains('\0') {
+        Cow::Owned(text.replace('\0', ""))
+    } else {
+        Cow::Borrowed(text)
+    };
+    let mut out = String::with_capacity(cleaned.len());
+    let mut chars = cleaned.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, ' ' | '\t') {
+            let start_len = out.len();
+            out.push(ch);
+            while let Some(&next) = chars.peek() {
+                if matches!(next, ' ' | '\t') {
+                    out.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if matches!(chars.peek(), Some('\r' | '\n')) {
+                out.truncate(start_len);
+                while matches!(chars.peek(), Some('\r' | '\n' | ' ' | '\t')) {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+        } else if matches!(ch, '\r' | '\n') {
+            while matches!(chars.peek(), Some('\r' | '\n' | ' ' | '\t')) {
+                chars.next();
+            }
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(trim(&out).to_owned())
+}
+
 fn address_rows(value: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for item in rows(value) {
@@ -91,16 +134,31 @@ fn address_rows(value: &Value) -> Vec<(String, String)> {
         if structured.is_empty() {
             for part in split_address_list(trim(string(item))) {
                 let address = last_angled(part).unwrap_or(part);
+                if address.contains(['\r', '\n', '\0']) {
+                    continue;
+                }
+                let clean_part = fold_header_breaks(part);
                 let key = trim(address).to_lowercase();
                 if key.contains('@') {
-                    out.push((key, part.to_owned()));
+                    out.push((key, clean_part.into_owned()));
                 }
             }
         } else {
-            let text = if truthy(&item["name"]) {
-                format!("{} <{structured}>", item["name"])
-            } else {
-                structured.to_owned()
+            if structured.contains(['\r', '\n', '\0']) {
+                continue;
+            }
+            let text = match item["name"].as_str() {
+                Some(raw_name) => {
+                    let clean_name = crate::sanitize_inline_header(raw_name);
+                    if clean_name.is_empty() {
+                        structured.to_owned()
+                    } else if let Ok(quoted) = serde_json::to_string(clean_name.as_ref()) {
+                        format!("{quoted} <{structured}>")
+                    } else {
+                        structured.to_owned()
+                    }
+                }
+                None => structured.to_owned(),
             };
             // Renderer reply recipients use the original label and a looser key
             // than the sender authorization policy.
@@ -164,7 +222,8 @@ static STANDARD_REPLY: LazyLock<Regex> = LazyLock::new(|| prefix_pattern("re", f
 static STANDARD_FORWARD: LazyLock<Regex> = LazyLock::new(|| prefix_pattern("fwd|fw", false));
 
 pub fn subject(input: &str, forward: bool) -> String {
-    let text = trim(input);
+    let folded = fold_header_breaks(trim(input));
+    let text = trim(folded.as_ref());
     let (prefix, pattern, standard) = if forward {
         ("Fwd:", &*FORWARD_PREFIX, &*STANDARD_FORWARD)
     } else {
@@ -195,14 +254,18 @@ pub fn seed(message: &Value, kind: &str, own: &Value) -> Value {
     };
     let mut seed = json!({
         "kind": match kind { "forward" | "all" => kind, _ => "reply" },
-        "sourceMessageId": string(&message["id"]),
-        "accountId": string(&message["accountId"]),
+        "sourceMessageId": crate::sanitize_inline_header(string(&message["id"])).into_owned(),
+        "accountId": crate::sanitize_inline_header(string(&message["accountId"])).into_owned(),
         "to": to, "cc": cc, "subject": subject(string(&message["subject"]), forward),
     });
     if !forward {
         for (source, target) in [("messageId", "inReplyTo"), ("threadId", "threadId")] {
-            if truthy(&message[source]) {
-                seed[target] = message[source].clone();
+            if let Some(val) = message[source]
+                .as_str()
+                .map(trim)
+                .filter(|s| !s.is_empty() && !s.contains(['\r', '\n', '\0']))
+            {
+                seed[target] = json!(val);
             }
         }
     }
@@ -296,6 +359,28 @@ pub fn contextual_parties(message: &Value, context: &Value, all: bool) -> (Strin
     parties(message, reply_to, &context["selfAddresses"], all)
 }
 
+fn has_unsafe_header_break(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\0' => return true,
+            b'\r' => {
+                if bytes.get(i + 1) != Some(&b'\n') {
+                    return true;
+                }
+                if !matches!(bytes.get(i + 2), Some(b' ' | b'\t')) {
+                    return true;
+                }
+                i += 3;
+            }
+            b'\n' => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// Recipient and threading options at the host MIME boundary. A Compose seed supplies only
 /// In-Reply-To; host callers can independently provide an array of References.
 pub fn mime_fields(params: &Value) -> Value {
@@ -304,21 +389,35 @@ pub fn mime_fields(params: &Value) -> Value {
         let recipients: Vec<_> = rows(&params[key])
             .iter()
             .filter_map(|item| {
-                if let Some(text) = item.as_str() {
-                    let text = trim(text);
+                if let Some(raw) = item.as_str() {
+                    if raw.contains(['\r', '\n', '\0']) {
+                        return None;
+                    }
+                    let text = trim(raw);
                     return (!text.is_empty()).then(|| text.to_owned());
                 }
                 let email = string(crate::or(&item["address"], &item["email"]));
-                (!email.is_empty()).then(|| crate::sender_preview(email, string(&item["name"])))
+                if email.is_empty() || email.contains(['\r', '\n', '\0']) {
+                    return None;
+                }
+                Some(crate::sender_preview(email, string(&item["name"])))
             })
             .collect();
         result[key] = json!(recipients);
     }
-    if truthy(&params["inReplyTo"]) {
-        result["inReplyTo"] = params["inReplyTo"].clone();
+    if let Some(irt) = params["inReplyTo"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains(['\r', '\n', '\0']))
+    {
+        result["inReplyTo"] = json!(irt);
     }
-    if params["references"].is_array() {
-        result["references"] = params["references"].clone();
+    if let Some(arr) = params["references"].as_array() {
+        let refs: Vec<_> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !has_unsafe_header_break(s))
+            .collect();
+        result["references"] = json!(refs);
     }
     result
 }
@@ -451,5 +550,102 @@ mod tests {
             all_2["cc"],
             "\"Doe, Jane\" <jane@example.test>, Peer, One <peer@example.test>, Carol <carol@example.test>, Bob <bob@example.test>"
         );
+    }
+
+    #[test]
+    fn r13_s9_reply_seed_and_mime_fields_block_non_string_names_and_header_injection_preserving_parity(
+    ) {
+        let msg = json!({
+            "id": "src-1\r\nX-Bad: 1",
+            "accountId": "acct-1\0",
+            "subject": "Re: Quarterly\r\nBcc: evil@attacker.test",
+            "messageId": "<id@x.test>\r\nBcc: evil@attacker.test",
+            "threadId": true,
+            "replyTo": [
+                { "address": "alice@x.test", "name": true },
+                { "address": "num@x.test", "name": 42 },
+                { "address": "obj@x.test", "name": { "nested": 1 } },
+                { "address": "desk@work.invalid", "name": "Desk" },
+                { "address": "bad@x.test\r\nCc: evil@x.test", "name": "BadAddr" }
+            ],
+            "to": [
+                "Eve\r\nBcc: evil@x.test <eve@x.test>",
+                "Injected <in@x.test\r\nCc: evil@x.test>"
+            ]
+        });
+        let s = seed(&msg, "all", &json!([]));
+        assert_eq!(s["sourceMessageId"], "src-1X-Bad: 1");
+        assert_eq!(s["accountId"], "acct-1");
+        assert_eq!(s["subject"], "Re: Quarterly Bcc: evil@attacker.test");
+        assert!(s.get("inReplyTo").is_none());
+        assert!(s.get("threadId").is_none());
+        assert_eq!(
+            s["to"],
+            "alice@x.test, num@x.test, obj@x.test, \"Desk\" <desk@work.invalid>"
+        );
+        assert_eq!(s["cc"], "Eve Bcc: evil@x.test <eve@x.test>");
+
+        let msg_non_str_id = json!({
+            "id": "m2",
+            "accountId": "a2",
+            "messageId": 999,
+            "threadId": "thr\nX-Bad: 1",
+            "from": "sender@x.test",
+            "subject": "Hello"
+        });
+        let s2 = seed(&msg_non_str_id, "reply", &json!([]));
+        assert!(s2.get("inReplyTo").is_none());
+        assert!(s2.get("threadId").is_none());
+
+        assert_eq!(
+            crate::sender_preview("alice@x.test\r\nBcc: e@x.test", "Bob\r\nCc: y@x.test\0"),
+            "BobCc: y@x.test <alice@x.testBcc: e@x.test>"
+        );
+        assert_eq!(
+            crate::sender_preview("alice@x.test", "\r\n\0"),
+            "alice@x.test"
+        );
+
+        let mime = mime_fields(&json!({
+            "to": [
+                "Ok <ok@work.invalid>",
+                "Injected <bad@x.test>\r\nBcc: evil@x.test",
+                { "email": "obj@work.invalid", "name": "Obj\r\nX-Evil: 1" },
+                { "address": "bad-obj@x.test\nCc: evil@x.test", "name": "BadObj" }
+            ],
+            "cc": ["cc\0@x.test", "good-cc@work.invalid"],
+            "bcc": [{ "email": "bad-bcc@x.test\r", "name": "Bcc" }],
+            "inReplyTo": "bare@id.invalid",
+            "references": [
+                " <root @ id.invalid>\r\n parent@id.invalid",
+                "<bad\r\n@evil.test>",
+                "<id>\r\nBcc: evil@x.test",
+                "<trailing>\r\n",
+                "<bare-lf>\n<next>",
+                "<bare-cr>\r<next>",
+                "<nul\0@x.test>",
+                123
+            ]
+        }));
+        assert_eq!(
+            mime["to"],
+            json!(["Ok <ok@work.invalid>", "ObjX-Evil: 1 <obj@work.invalid>"])
+        );
+        assert_eq!(mime["cc"], json!(["good-cc@work.invalid"]));
+        assert_eq!(mime["bcc"], json!([]));
+        assert_eq!(mime["inReplyTo"], json!("bare@id.invalid"));
+        assert_eq!(
+            mime["references"],
+            json!([" <root @ id.invalid>\r\n parent@id.invalid"])
+        );
+
+        let blocked_irt = mime_fields(&json!({
+            "inReplyTo": "<id@x.test>\r\nX-Evil: 1"
+        }));
+        assert!(blocked_irt.get("inReplyTo").is_none());
+        let bool_irt = mime_fields(&json!({
+            "inReplyTo": true
+        }));
+        assert!(bool_irt.get("inReplyTo").is_none());
     }
 }
