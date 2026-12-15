@@ -8,7 +8,7 @@ body {
   margin: 0;
   height: 100vh;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
 }
 header {
   border-bottom: 1px solid GrayText;
@@ -29,7 +29,41 @@ button {
 button:disabled { opacity: .65; }
 #status { flex-basis: 100%; margin: 0; }
 #status:empty { display: none; }
-#stage { overflow: auto; background: color-mix(in srgb, Canvas 92%, CanvasText); }
+.pdf-preview-controls,
+.pdf-preview-controls form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pdf-preview-controls {
+  grid-row: 2;
+  row-gap: 4px;
+  padding: 8px 18px;
+  border-bottom: 1px solid GrayText;
+}
+.pdf-preview-controls :is(input, button) {
+  font: inherit;
+  min-height: 32px;
+  box-sizing: border-box;
+}
+.pdf-preview-controls input {
+  width: auto;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid ButtonBorder;
+  border-radius: 6px;
+}
+.pdf-preview-controls input[inputmode="numeric"] { width: 4em; }
+.pdf-preview-controls input[type="search"] { width: 11em; }
+.pdf-preview-controls .pdf-preview-result { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
+#stage {
+  position: relative;
+  grid-row: 3;
+  min-height: 0;
+  overflow: auto;
+  background: color-mix(in srgb, Canvas 92%, CanvasText);
+}
 #pages {
   max-width: 680px;
   margin: 0 auto;

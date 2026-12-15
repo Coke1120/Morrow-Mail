@@ -121,7 +121,8 @@
     });
   }
 
-  function mailScopeSelector(selector) {
+  function mailScopeSelector(selector, scopedNames) {
+    const scopePrefix = (sigil, name) => sigil + (scopedNames && name.startsWith("mmail-") ? name.slice(0, 86) : "mmail-" + name.slice(0, 80));
     return selector.split(",").map((group) => {
       const scoped = group.trim().split(/(\s*[>+~]\s*|\s+)/).map((part) => {
         if (!part || /^[\s>+~]+$/.test(part)) return part;
@@ -130,8 +131,8 @@
           ? "[data-mail-body]" + match[2]
           : part;
         return mapped
-          .replace(/\.(-?[_a-zA-Z][\w-]*)/g, (_, name) => ".mmail-" + name.slice(0, 80))
-          .replace(/#(-?[_a-zA-Z][\w-]*)/g, (_, name) => "#mmail-" + name.slice(0, 80));
+          .replace(/\.(-?[_a-zA-Z][\w-]*)/g, (_, name) => scopePrefix(".", name))
+          .replace(/#(-?[_a-zA-Z][\w-]*)/g, (_, name) => scopePrefix("#", name));
       }).join("");
       return scoped.replace(/^\[data-mail-body\](?:[.#][^\s>+~]*)*\s*(?:>\s*|\s+)\[data-mail-body\]/i, "[data-mail-body]");
     }).join(", ");
@@ -176,6 +177,28 @@
     return !quote && paren === 0;
   }
 
+  function mailSplitCssLayers(value) {
+    const out = [];
+    let cur = "";
+    let quote = "";
+    let paren = 0;
+    for (let i = 0; i < value.length; i++) {
+      const ch = value[i];
+      if (quote) {
+        cur += ch;
+        if (ch === quote && value[i - 1] !== "\\") quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+      if (ch === "(") paren++;
+      else if (ch === ")") paren = Math.max(0, paren - 1);
+      if (ch === "," && paren === 0) { out.push(cur); cur = ""; continue; }
+      cur += ch;
+    }
+    out.push(cur);
+    return out;
+  }
+
   const MAIL_CSS_FUNCTIONS = new Set(["url", "rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color", "color-mix", "calc", "min", "max", "clamp", "linear-gradient", "radial-gradient", "conic-gradient", "repeating-linear-gradient", "repeating-radial-gradient", "repeating-conic-gradient"]);
   function mailCssValue(prop, raw, imagesOn) {
     let value = String(raw || "").trim();
@@ -183,6 +206,7 @@
     if (/\/\*|[\u0000-\u001f\u007f]/.test(value)) return "";
     if (/[{}<>]|expression\s*\(|javascript\s*:|@import|-moz-binding|behavior\s*:|\\/i.test(value)) return "";
     if (!mailBalancedCss(value)) return "";
+    const name = String(prop || "").toLowerCase();
     if (value.includes("(")) {
       for (const match of value.matchAll(/([a-z][a-z0-9-]*)\s*\(/gi)) {
         if (!MAIL_CSS_FUNCTIONS.has(match[1].toLowerCase())) return "";
@@ -195,7 +219,28 @@
       }).replace(/\s+/g, " ").trim();
       if (/\burl\s*\(/i.test(stripped) || !mailBalancedCss(stripped)) return "";
       if (urls.length && !imagesOn) {
-        value = stripped;
+        const layers = mailSplitCssLayers(value);
+        if (layers.length <= 1) {
+          value = stripped;
+        } else {
+          const kept = [];
+          for (const layer of layers) {
+            urlRe.lastIndex = 0;
+            if (!urlRe.test(layer)) {
+              const clean = layer.replace(/\s+/g, " ").trim();
+              if (clean) kept.push(clean);
+              continue;
+            }
+            if (name === "background") {
+              urlRe.lastIndex = 0;
+              const remainder = layer.replace(urlRe, " ").replace(/\s+/g, " ").trim();
+              if (remainder && /(?:^|\s)(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\()/i.test(remainder)) {
+                kept.push(remainder);
+              }
+            }
+          }
+          value = kept.join(", ");
+        }
         urls.length = 0;
         if (!value) return "";
       }
@@ -205,7 +250,6 @@
         if (!remote && !raster) return "";
       }
     }
-    const name = String(prop || "").toLowerCase();
     if (name === "position" && !/^(static|relative)$/i.test(value)) return "";
     if (name === "display" && !/^(block|inline|inline-block|inline-table|table|table-row|table-cell|table-row-group|table-header-group|table-footer-group|none|flex|inline-flex|list-item)$/i.test(value)) return "";
     if ((name === "overflow" || name === "overflow-x" || name === "overflow-y") && !/^(visible|hidden|auto|scroll)$/i.test(value)) return "";
@@ -252,7 +296,7 @@
     try { return typeof matchMedia === "function" && matchMedia(query).matches; } catch { return false; }
   }
 
-  function mailStyleRules(css) {
+  function mailStyleRules(css, scopedNames) {
     const text = String(css || "")
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/<!--|-->/g, "")
@@ -279,7 +323,7 @@
         }
         const inner = body.slice(open + 1, j - 1);
         if (/^@media\b/i.test(selector)) { if (mailMediaMatches(selector)) walk(inner); }
-        else if (selector && !selector.startsWith("@") && mailSelectorOk(selector)) rules.push({ selector: mailScopeSelector(selector), body: inner });
+        else if (selector && !selector.startsWith("@") && mailSelectorOk(selector)) rules.push({ selector: mailScopeSelector(selector, scopedNames), body: inner });
         i = j;
       }
     }
@@ -715,7 +759,7 @@
       target.appendChild(dest);
     }
     for (const child of fragment.childNodes) copy(child, parent);
-    let rules = styles.flatMap(mailStyleRules);
+    let rules = styles.flatMap((css) => mailStyleRules(css, scopedNames));
     if (skipExcessStyles && rules.length > 600) {
       rules = rules.slice(0, 600);
       formattingLimited = true;

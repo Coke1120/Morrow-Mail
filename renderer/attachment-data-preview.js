@@ -10,6 +10,7 @@
 
   function render(data, status) {
     const container = panel();
+    if (!container) return;
     const zip = data.type === "zip";
     const values = zip ? data.entries.map(entry => [entry.name, String(entry.bytes)]) : data.rows;
     const headings = zip ? ["Entry path", "Uncompressed bytes"]
@@ -32,8 +33,9 @@
         row.insertCell().textContent = fields[column] ?? "";
       }
     }
-    container.append(tabular);
+    container.replaceChildren(tabular);
     container.hidden = false;
+    if (!status) return;
     status.hidden = false;
     status.textContent = zip ? `${values.length} entries · 250-entry preview limit.`
       : `Showing ${values.length} of ${data.total} rows · 100-row preview limit.`;
