@@ -41,26 +41,60 @@
       <button id="chatgpt-resume" type="button" class="ghost" hidden>Retry after checking usage</button>
     </section>`;
   consentContainer.insertAdjacentHTML("beforeend", `
-    <section class="ai-automatic">
-      <label for="ai-automatic-processing">Automatic processing</label>
-      <select id="ai-automatic-processing" disabled>
+    <section id="ai-automatic-card" class="ai-automatic" data-state="off" aria-labelledby="ai-automatic-heading" tabindex="-1">
+      <div class="ai-automatic-head">
+        <h4 id="ai-automatic-heading">Automatic processing</h4>
+        <span id="ai-automatic-badge" class="ai-automatic-badge" data-state="off">Off</span>
+      </div>
+      <p id="ai-automatic-help" class="hint ai-automatic-help">Allows background Brain refresh, Agent-open triage, reply suggestions, and scheduled skills using your saved AI connection.</p>
+      <div id="ai-automatic-segmented" class="ai-automatic-segmented" role="group" aria-labelledby="ai-automatic-heading" aria-describedby="ai-automatic-help ai-automatic-status">
+        <button type="button" id="ai-automatic-manual" class="ai-automatic-option is-active" data-ai-automatic-choice="manual" aria-pressed="true">Only when requested</button>
+        <button type="button" id="ai-automatic-background" class="ai-automatic-option" data-ai-automatic-choice="automatic" aria-pressed="false">Run background AI</button>
+      </div>
+      <select id="ai-automatic-processing" class="ai-automatic-select-proxy" hidden disabled tabindex="-1" aria-hidden="true">
         <option value="manual">Only when requested</option>
         <option value="automatic">Run background AI</option>
       </select>
-      <p id="ai-automatic-status" class="hint" role="status" aria-live="polite"></p>
+      <p id="ai-automatic-status" class="hint ai-automatic-status" role="status" aria-live="polite"></p>
     </section>`);
   const $ = id => container.querySelector("#" + id) || consentContainer.querySelector("#" + id);
+  const card = $("ai-automatic-card");
+  const badge = $("ai-automatic-badge");
+  const segmented = $("ai-automatic-segmented");
+  const manualBtn = $("ai-automatic-manual");
+  const bgBtn = $("ai-automatic-background");
   const processing = $("ai-automatic-processing");
   const processingStatus = $("ai-automatic-status");
-  let snapshot = {}, busy = false, cancelling = false, timer = null, selectedModel = "";
+  let snapshot = {}, busy = false, cancelling = false, timer = null, highlightTimer = null, selectedModel = "";
   let disposed = false, actionRevision = 0, statusRevision = 0, modelRevision = 0;
-  let permission = null, consentRevision = 0, consentBusy = false, consentLoading = false, consentRefreshPending = false;
+  let permission = null, consentNote = "", consentRevision = 0, consentBusy = false, consentLoading = false, consentRefreshPending = false;
   let connectionDirty = false, connectionSaving = false;
 
+  function clearHighlight() {
+    clearTimeout(highlightTimer);
+    highlightTimer = null;
+    card?.classList.remove("is-highlighted");
+  }
   function consentControls() {
-    processing.value = permission?.background ? "automatic" : "manual";
-    processing.disabled = disposed || consentBusy || consentLoading || !permission?.ready ||
-      (!permission.background && (connectionDirty || connectionSaving));
+    const isBg = !!permission?.background;
+    const locked = disposed || consentBusy || consentLoading || !permission?.ready ||
+      (!isBg && (connectionDirty || connectionSaving));
+    processing.value = isBg ? "automatic" : "manual";
+    processing.disabled = locked;
+    manualBtn.setAttribute("aria-pressed", String(!isBg));
+    bgBtn.setAttribute("aria-pressed", String(isBg));
+    manualBtn.classList.toggle("is-active", !isBg);
+    bgBtn.classList.toggle("is-active", isBg);
+    manualBtn.disabled = locked;
+    bgBtn.disabled = locked || (!isBg && (connectionDirty || connectionSaving));
+    badge.textContent = isBg ? "On" : "Off";
+    badge.dataset.state = isBg ? "on" : "off";
+    card.dataset.state = isBg ? "on" : "off";
+    if (!consentBusy && !consentLoading && !consentNote && permission?.ready && !isBg && connectionDirty) {
+      processingStatus.textContent = "Save your AI connection changes before turning on Run background AI.";
+    } else {
+      processingStatus.textContent = consentNote;
+    }
   }
   function setConnectionState({ dirty = false, saving = false } = {}) {
     connectionDirty = dirty;
@@ -77,12 +111,12 @@
       const result = await invoke("host:aiConsentStatus");
       if (!disposed && revision === consentRevision) {
         permission = result;
-        processingStatus.textContent = result?.ready ? "" : result?.blocker || "Save an AI connection first.";
+        consentNote = result?.ready ? "" : result?.blocker || "Save an AI connection first.";
       }
     } catch (error) {
       if (!disposed && revision === consentRevision) {
         permission = null;
-        processingStatus.textContent = error.message || "Could not load automatic processing.";
+        consentNote = error.message || "Could not load automatic processing.";
       }
     } finally {
       if (!disposed && revision === consentRevision) {
@@ -91,17 +125,18 @@
       }
     }
   }
-  processing.addEventListener("change", async () => {
-    const enable = processing.value === "automatic";
-    if (processing.disabled || !permission || enable === permission.background ||
-        (enable && (connectionDirty || connectionSaving))) {
+  async function applyAutomaticChoice(nextValue) {
+    const enable = nextValue === "automatic";
+    const isBg = !!permission?.background;
+    if (disposed || consentBusy || consentLoading || !permission?.ready ||
+        enable === isBg || (enable && (connectionDirty || connectionSaving))) {
       consentControls();
       return;
     }
     const revision = ++consentRevision;
     consentBusy = true;
-    processing.disabled = true;
-    processingStatus.textContent = "Saving automatic processing…";
+    consentNote = "Saving automatic processing…";
+    consentControls();
     onContext();
     try {
       const result = enable
@@ -109,12 +144,12 @@
         : await invoke("host:aiConsentRevoke");
       if (!disposed && revision === consentRevision) {
         permission = result;
-        processingStatus.textContent = "";
+        consentNote = result?.ready === false ? (result?.blocker || "") : "";
       }
     } catch (error) {
       if (!disposed && revision === consentRevision) {
         permission = null;
-        processingStatus.textContent = error.message || "Could not save automatic processing.";
+        consentNote = error.message || "Could not save automatic processing.";
       }
     } finally {
       if (!disposed && revision === consentRevision) {
@@ -123,6 +158,37 @@
         if (consentRefreshPending) { consentRefreshPending = false; await refreshConsent(); }
       }
     }
+  }
+  function focusAutomaticProcessing() {
+    if (disposed || !card) return;
+    card.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    card.classList.add("is-highlighted");
+    clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => {
+      highlightTimer = null;
+      card?.classList.remove("is-highlighted");
+    }, 1800);
+    const isBg = !!permission?.background;
+    const target = !isBg
+      ? (!bgBtn.disabled ? bgBtn : card)
+      : (!manualBtn.disabled ? manualBtn : (!bgBtn.disabled ? bgBtn : card));
+    target.focus?.({ preventScroll: true });
+  }
+  manualBtn.addEventListener("click", () => applyAutomaticChoice("manual"));
+  bgBtn.addEventListener("click", () => applyAutomaticChoice("automatic"));
+  processing.addEventListener("change", () => applyAutomaticChoice(processing.value));
+  segmented.addEventListener("keydown", event => {
+    const buttons = [manualBtn, bgBtn];
+    const index = buttons.indexOf(event.target);
+    if (index < 0) return;
+    let target = null;
+    if (event.key === "ArrowLeft") target = buttons[(index + buttons.length - 1) % buttons.length];
+    else if (event.key === "ArrowRight") target = buttons[(index + 1) % buttons.length];
+    else if (event.key === "Home") target = buttons[0];
+    else if (event.key === "End") target = buttons[buttons.length - 1];
+    else return;
+    event.preventDefault?.();
+    if (target && !target.disabled && target !== event.target) target.focus?.();
   });
   const context = () => JSON.stringify([snapshot.activeId, snapshot.connected, snapshot.planEnabled]);
   const message = text => { $("chatgpt-status").textContent = text || ""; };
@@ -267,7 +333,7 @@
   async function resume() {
     disposed = false;
     consentRevision++; consentBusy = false; consentLoading = false; consentRefreshPending = false;
-    permission = null; processingStatus.textContent = ""; consentControls();
+    permission = null; consentNote = ""; clearHighlight(); consentControls();
     const owner = ++actionRevision; statusRevision++; modelRevision++;
     busy = false; cancelling = false;
     clearTimeout(timer);
@@ -293,6 +359,7 @@
     refresh,
     refreshConsent,
     setConnectionState,
+    focusAutomaticProcessing,
     async fetchModels() {
       const revision = ++modelRevision;
       const accountId = snapshot.activeId;
@@ -306,7 +373,8 @@
       disposed = true;
       actionRevision++; statusRevision++; modelRevision++;
       consentRevision++; consentBusy = false; consentLoading = false; consentRefreshPending = false; permission = null;
-      processingStatus.textContent = "";
+      consentNote = "";
+      clearHighlight();
       consentControls();
       busy = false; cancelling = false;
       clearTimeout(timer); $("chatgpt-callback").value = "";
