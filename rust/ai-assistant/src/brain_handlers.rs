@@ -593,8 +593,7 @@ pub fn set_writing_rule(
             .and_then(Value::as_array_mut)
         {
             for (i, item) in gen_writing.iter_mut().enumerate() {
-                let key = writing_key(item, i);
-                if key == item_id {
+                if writing_key(item, i) == item_id {
                     if item.is_object() {
                         if let Some(t) = next_text {
                             item["value"] = json!(t);
@@ -606,7 +605,6 @@ pub fn set_writing_rule(
                         let val = next_text.or_else(|| item.as_str()).unwrap_or("").to_owned();
                         if let Some(en) = enabled {
                             *item = json!({
-                                "id": key,
                                 "value": val,
                                 "enabled": en,
                             });
@@ -2726,6 +2724,107 @@ mod tests {
         let rules2 = user_json2["writingRules"].as_str().unwrap();
         assert!(rules2.contains("- Keep replies very short"));
         assert!(rules2.contains("- Use bullet points"));
+    }
+
+    #[test]
+    fn set_writing_rule_upgraded_string_keeps_positional_key_after_preceding_delete() {
+        let dir = TempDir::new().unwrap();
+        let store = BrainStore {
+            generated: Some(json!({
+                "ownerName": "Owner",
+                "writing": ["A", "B", "C"],
+                "sections": []
+            })),
+            ..Default::default()
+        };
+        store.save(dir.path()).unwrap();
+
+        let cfg = test_ai_cfg(1);
+        let mut host = RecordingHost::new(dir.path());
+
+        let toggled = set_writing_rule(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "how-you-write:1", "enabled": false }),
+        );
+        assert_eq!(toggled["value"]["success"], json!(true));
+        let after_toggle = BrainStore::load(dir.path());
+        let toggled_item = &after_toggle.generated.as_ref().unwrap()["writing"][1];
+        assert!(toggled_item.get("id").is_none());
+        assert_eq!(toggled_item, &json!({ "value": "B", "enabled": false }));
+
+        let forgot_first = forget_or_delete_rule(
+            &mut host,
+            dir.path(),
+            "emailBrain:forgetItem",
+            &json!({ "itemId": "how-you-write:0" }),
+        );
+        assert_eq!(forgot_first["value"]["success"], json!(true));
+
+        let persona = persona_from(&host, &BrainStore::load(dir.path()), &cfg, Some(dir.path()));
+        let rows = persona["profile"]["sections"][0]["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], json!("how-you-write:0"));
+        assert_eq!(rows[0]["value"], json!("B"));
+        assert_eq!(rows[0]["enabled"], json!(false));
+        assert_eq!(rows[1]["id"], json!("how-you-write:1"));
+        assert_eq!(rows[1]["value"], json!("C"));
+        assert_ne!(rows[0]["id"], rows[1]["id"]);
+
+        // Editing one row must not alter the other.
+        let edited_second = set_writing_rule(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "how-you-write:1", "text": "C-edited" }),
+        );
+        assert_eq!(edited_second["value"]["success"], json!(true));
+        let edited_rows = edited_second["value"]["data"]["persona"]["profile"]["sections"][0]
+            ["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(edited_rows[0]["value"], json!("B"));
+        assert_eq!(edited_rows[0]["enabled"], json!(false));
+        assert_eq!(edited_rows[1]["value"], json!("C-edited"));
+
+        let edited_first = set_writing_rule(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "how-you-write:0", "text": "B-edited" }),
+        );
+        assert_eq!(edited_first["value"]["success"], json!(true));
+        let edited_rows_2 = edited_first["value"]["data"]["persona"]["profile"]["sections"][0]
+            ["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(edited_rows_2[0]["value"], json!("B-edited"));
+        assert_eq!(edited_rows_2[0]["enabled"], json!(false));
+        assert_eq!(edited_rows_2[1]["value"], json!("C-edited"));
+
+        // Deleting one row must leave the other intact.
+        let forgot_second = forget_or_delete_rule(
+            &mut host,
+            dir.path(),
+            "emailBrain:forgetItem",
+            &json!({ "itemId": "how-you-write:1" }),
+        );
+        assert_eq!(forgot_second["value"]["success"], json!(true));
+        let final_store = BrainStore::load(dir.path());
+        let final_writing = final_store.generated.as_ref().unwrap()["writing"]
+            .as_array()
+            .unwrap();
+        assert_eq!(final_writing.len(), 1);
+        assert_eq!(
+            final_writing[0],
+            json!({ "value": "B-edited", "enabled": false })
+        );
     }
 
     #[test]
