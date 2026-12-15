@@ -13,11 +13,12 @@ impl OutgoingRecipient {
     pub fn canonical(&self) -> String {
         if self.display_name.is_empty() {
             self.bare_email.clone()
-        } else if self
-            .display_name
-            .chars()
-            .any(|c| matches!(c, '"' | '<' | '>' | ',' | ';' | '\\'))
-        {
+        } else if self.display_name.chars().any(|c| {
+            matches!(
+                c,
+                '"' | '<' | '>' | ',' | ';' | '\\' | '@' | ':' | '(' | ')' | '[' | ']'
+            )
+        }) {
             format!(
                 "\"{}\" <{}>",
                 self.display_name.replace('\\', "\\\\").replace('"', "\\\""),
@@ -444,6 +445,42 @@ mod tests {
                 parse_outgoing_recipients(&bad, "Cc").is_err(),
                 "expected invalid recipient to fail: {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn r13_s9_canonical_quotes_rfc5322_specials_and_roundtrips_losslessly() {
+        let cases = [
+            ("Alice @ Ops", "alice@example.com"),
+            ("Team: Ops", "team@example.com"),
+            ("Alice (Ops)", "alice.ops@example.com"),
+            ("Alice (Ops", "alice.unpaired@example.com"),
+            ("Ops [HQ]", "ops.hq@example.com"),
+            ("Ops \\ \"HQ\" @ [1]: (A)", "complex@example.com"),
+        ];
+        for (name, email) in cases {
+            let structured = json!({ "name": name, "address": email });
+            let from_obj = parse_outgoing_recipients(&structured, "To").unwrap();
+            assert_eq!(from_obj.len(), 1);
+            let canon = from_obj[0].canonical();
+            assert!(
+                canon.starts_with('"') && canon.ends_with(&format!(" <{email}>")),
+                "expected quoted canonical for {name:?}, got {canon:?}"
+            );
+
+            let quoted_input = format!(
+                "\"{}\" <{}>",
+                name.replace('\\', "\\\\").replace('"', "\\\""),
+                email
+            );
+            let from_str = parse_outgoing_recipients(&Value::String(quoted_input), "To").unwrap();
+            assert_eq!(from_str, from_obj);
+
+            let roundtrip = parse_outgoing_recipients(&Value::String(canon.clone()), "To").unwrap();
+            assert_eq!(roundtrip.len(), 1);
+            assert_eq!(roundtrip[0].display_name, name);
+            assert_eq!(roundtrip[0].bare_email, email);
+            assert_eq!(roundtrip[0].canonical(), canon);
         }
     }
 }

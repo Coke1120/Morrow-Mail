@@ -749,20 +749,261 @@ pub fn message_detail(row: &MessageRow) -> Value {
     })
 }
 
-pub fn strip_html_plain(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                out.push(' ');
-            }
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
+fn find_tag_end(
+    bytes: &[u8],
+    start: usize,
+    last_gt: Option<usize>,
+    failed_states: &mut Option<Vec<u8>>,
+) -> Option<usize> {
+    let last_gt = last_gt?;
+    if start > last_gt {
+        return None;
     }
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(ref failed) = failed_states {
+            let bit = match quote {
+                None => 1u8,
+                Some(b'\'') => 2u8,
+                Some(_) => 4u8,
+            };
+            if (failed[i] & bit) != 0 {
+                return None;
+            }
+        }
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'>' => return Some(i),
+                b'"' | b'\'' => quote = Some(b),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let failed = failed_states.get_or_insert_with(|| vec![0u8; bytes.len()]);
+    let mut j = start;
+    let mut mark_quote: Option<u8> = None;
+    while j < bytes.len() {
+        let bit = match mark_quote {
+            None => 1u8,
+            Some(b'\'') => 2u8,
+            Some(_) => 4u8,
+        };
+        if (failed[j] & bit) != 0 {
+            break;
+        }
+        failed[j] |= bit;
+        let b = bytes[j];
+        if let Some(q) = mark_quote {
+            if b == q {
+                mark_quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            mark_quote = Some(b);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_closing_raw_tag_end(bytes: &[u8], start: usize, tag: &[u8]) -> Option<usize> {
+    let mut i = start;
+    while i + 2 + tag.len() < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag)
+        {
+            let after = bytes[i + 2 + tag.len()];
+            if after == b'>' {
+                return Some(i + 2 + tag.len());
+            }
+            if after.is_ascii_whitespace() || after == b'/' {
+                let mut k = i + 2 + tag.len();
+                let mut quote: Option<u8> = None;
+                while k < bytes.len() {
+                    let b = bytes[k];
+                    if let Some(q) = quote {
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'>' {
+                        return Some(k);
+                    } else if matches!(b, b'"' | b'\'') {
+                        quote = Some(b);
+                    }
+                    k += 1;
+                }
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn decode_plain_entity_at(input: &str, start: usize) -> Option<(char, usize)> {
+    let bytes = input.as_bytes();
+    let after_amp = start + 1;
+    if after_amp >= bytes.len() {
+        return None;
+    }
+    if bytes[after_amp] == b'#' {
+        let mut idx = after_amp + 1;
+        if idx >= bytes.len() {
+            return None;
+        }
+        let radix = if matches!(bytes[idx], b'x' | b'X') {
+            idx += 1;
+            16u32
+        } else {
+            10u32
+        };
+        let mut cp: u32 = 0;
+        let mut count = 0usize;
+        while idx < bytes.len() {
+            let d = match radix {
+                16 if bytes[idx].is_ascii_hexdigit() => (bytes[idx] as char).to_digit(16)?,
+                10 if bytes[idx].is_ascii_digit() => u32::from(bytes[idx] - b'0'),
+                _ => break,
+            };
+            cp = cp.saturating_mul(radix).saturating_add(d).min(0x11_0000);
+            count += 1;
+            idx += 1;
+        }
+        if count == 0 || bytes.get(idx) != Some(&b';') {
+            return None;
+        }
+        let ch = if cp == 0 || (0xD800..=0xDFFF).contains(&cp) || cp > 0x10_FFFF {
+            '\u{FFFD}'
+        } else {
+            char::from_u32(cp).unwrap_or('\u{FFFD}')
+        };
+        return Some((ch, idx + 1));
+    }
+
+    let mut idx = after_amp;
+    while idx < bytes.len() && bytes[idx].is_ascii_alphanumeric() && idx - after_amp < 16 {
+        idx += 1;
+    }
+    if idx == after_amp || bytes.get(idx) != Some(&b';') {
+        return None;
+    }
+    let name = &input[after_amp..idx];
+    let ch = if name.eq_ignore_ascii_case("amp") {
+        '&'
+    } else if name.eq_ignore_ascii_case("lt") {
+        '<'
+    } else if name.eq_ignore_ascii_case("gt") {
+        '>'
+    } else if name.eq_ignore_ascii_case("quot") {
+        '"'
+    } else if name.eq_ignore_ascii_case("apos") {
+        '\''
+    } else if name.eq_ignore_ascii_case("nbsp") {
+        ' '
+    } else {
+        return None;
+    };
+    Some((ch, idx + 1))
+}
+
+pub fn strip_html_plain(html: &str) -> String {
+    let bytes = html.as_bytes();
+    let last_gt = bytes.iter().rposition(|&b| b == b'>');
+    let mut failed_states: Option<Vec<u8>> = None;
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<!--") {
+                if let Some(rel) = html[i + 4..].find("-->") {
+                    i = i + 4 + rel + 3;
+                } else {
+                    i = bytes.len();
+                }
+                out.push(' ');
+                continue;
+            }
+
+            let raw_tag: Option<&[u8]> = if i + 6 < bytes.len()
+                && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"style")
+                && (bytes[i + 6].is_ascii_whitespace() || matches!(bytes[i + 6], b'/' | b'>'))
+            {
+                Some(b"style")
+            } else if i + 7 < bytes.len()
+                && bytes[i + 1..i + 7].eq_ignore_ascii_case(b"script")
+                && (bytes[i + 7].is_ascii_whitespace() || matches!(bytes[i + 7], b'/' | b'>'))
+            {
+                Some(b"script")
+            } else {
+                None
+            };
+
+            if let Some(tag) = raw_tag {
+                if let Some(gt_pos) =
+                    find_tag_end(bytes, i + 1 + tag.len(), last_gt, &mut failed_states)
+                {
+                    let self_closing = gt_pos > i + 1 + tag.len() && bytes[gt_pos - 1] == b'/';
+                    if self_closing {
+                        i = gt_pos + 1;
+                    } else if let Some(close_gt) = find_closing_raw_tag_end(bytes, gt_pos + 1, tag)
+                    {
+                        i = close_gt + 1;
+                    } else {
+                        i = bytes.len();
+                    }
+                    out.push(' ');
+                    continue;
+                }
+                out.push('<');
+                i += 1;
+                continue;
+            }
+
+            let is_tag_start = match bytes.get(i + 1) {
+                Some(&b) if b.is_ascii_alphabetic() => true,
+                Some(b'/') => bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic),
+                Some(b'!' | b'?') => true,
+                _ => false,
+            };
+            if is_tag_start {
+                if let Some(gt_pos) = find_tag_end(bytes, i + 1, last_gt, &mut failed_states) {
+                    i = gt_pos + 1;
+                    out.push(' ');
+                    continue;
+                }
+            }
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'&' {
+            if let Some((ch, next_idx)) = decode_plain_entity_at(html, i) {
+                out.push(ch);
+                i = next_idx;
+            } else {
+                out.push('&');
+                i += 1;
+            }
+            continue;
+        }
+
+        let start = i;
+        i += 1;
+        while i < bytes.len() && bytes[i] != b'<' && bytes[i] != b'&' {
+            i += 1;
+        }
+        out.push_str(&html[start..i]);
+    }
+
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -927,5 +1168,38 @@ mod tests {
         assert_eq!(parse_iso_utc_ms("999999999-01-01T00:00:00Z"), None);
         assert_eq!(parse_iso_utc_ms("-999999999-01-01T00:00:00Z"), None);
         assert!(parse_iso_utc_ms("2026-12-08T10:00:00.123Z").is_some());
+    }
+}
+
+#[cfg(test)]
+mod strip_html_plain_tests {
+    use super::strip_html_plain;
+
+    #[test]
+    fn r13_s9_strip_html_plain_suppresses_style_script_comments_decodes_entities_and_keeps_orphan_lt(
+    ) {
+        assert_eq!(
+            strip_html_plain(
+                "<style type=\"text/css\">.x{color:red}</style><script>alert(\"1 > 0\")</script><!-- secret -->Hello &amp; world&#33; &#x1F642;"
+            ),
+            "Hello & world! 🙂"
+        );
+        assert_eq!(
+            strip_html_plain(
+                "<STYLE>.a{display:none}</STYLE><SCRIPT SRC=\"a.js\"/>Keep&nbsp;&apos;it&apos; &QUOT;safe\u{FFFD}&quot; &#0; &#xD800; &#x110000;"
+            ),
+            "Keep 'it' \"safe\u{FFFD}\" \u{FFFD} \u{FFFD} \u{FFFD}"
+        );
+        assert_eq!(strip_html_plain("a < b and c > d"), "a < b and c > d");
+        assert_eq!(strip_html_plain("price < 100"), "price < 100");
+        assert_eq!(strip_html_plain("<3 and a <div"), "<3 and a <div");
+        assert_eq!(strip_html_plain("<p title=\"1 > 0\">ok</p>"), "ok");
+        assert_eq!(
+            strip_html_plain("&lt;script&gt;keep&lt;/script&gt;"),
+            "<script>keep</script>"
+        );
+        let adversarial = format!("{}\" >", "<a ".repeat(10_000));
+        let stripped = strip_html_plain(&adversarial);
+        assert!(stripped.starts_with("<a "));
     }
 }
