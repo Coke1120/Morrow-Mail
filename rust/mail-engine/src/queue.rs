@@ -114,9 +114,11 @@ impl Lane {
                 }
                 return Admission::Shared(id);
             }
-        } else if aborted {
+        }
+        if aborted {
             return Admission::Cancelled;
-        } else {
+        }
+        if read.is_none() {
             self.revision += 1;
         }
         self.last_id += 1;
@@ -202,5 +204,44 @@ impl Lane {
             self.reads.remove(key);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enqueue_rejects_aborted_uncached_read_without_poisoning_reads() {
+        let mut lane = Lane::default();
+        assert_eq!(
+            lane.enqueue(1, false, Some("INBOX".to_owned()), true),
+            Admission::Cancelled
+        );
+        assert_eq!(lane.reserve(), None);
+
+        assert_eq!(
+            lane.enqueue(1, false, Some("INBOX".to_owned()), false),
+            Admission::Queued(1)
+        );
+        assert_eq!(lane.reserve(), Some(1));
+        assert_eq!(lane.start(1, 1), Some(Start::Run));
+        assert!(lane.finish(1));
+    }
+
+    #[test]
+    fn enqueue_shares_existing_read_even_when_caller_aborted_and_aborted_write_keeps_revision() {
+        let mut lane = Lane::default();
+        assert_eq!(
+            lane.enqueue(1, true, Some("Sent".to_owned()), false),
+            Admission::Queued(1)
+        );
+        assert_eq!(lane.enqueue(1, false, None, true), Admission::Cancelled);
+        assert_eq!(
+            lane.enqueue(1, false, Some("Sent".to_owned()), true),
+            Admission::Shared(1)
+        );
+        assert_eq!(lane.reserve(), Some(1));
+        assert_eq!(lane.start(1, 1), Some(Start::Run));
     }
 }

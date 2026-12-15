@@ -20,6 +20,34 @@ const COMPACT_JOURNAL_TARGET_BYTES: usize = 12 * 1024 * 1024;
 const MAX_JOURNAL_FRAME_BYTES: usize = 1024 * 1024;
 static OUTBOX_JOURNAL_IO_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+static OUTBOX_JOURNAL_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+#[cfg(unix)]
+fn canonical_or_raw_dir(dir: &Path) -> std::path::PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+fn with_outbox_journal_lock<R>(dir: &Path, f: impl FnOnce() -> R) -> R {
+    if let Ok(canon) = fs::canonicalize(dir) {
+        let lock = {
+            let mut map = OUTBOX_JOURNAL_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.entry(canon)
+                .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        f()
+    } else {
+        let _guard = OUTBOX_JOURNAL_IO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f()
+    }
+}
 
 pub fn ok(data: Value) -> Value {
     json!({ "value": { "success": true, "data": data } })
@@ -2942,6 +2970,29 @@ pub struct OutboxIntent {
     pub receipt_id: Option<String>,
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JournalFileStamp {
+    len: u64,
+    dev_ino: (u64, u64),
+}
+
+#[cfg(unix)]
+impl JournalFileStamp {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            dev_ino: (meta.dev(), meta.ino()),
+        }
+    }
+}
+
+enum PrepareDecision {
+    Replay(OutboxIntent),
+    NewIntent(OutboxIntent),
+}
+
 #[derive(Debug, Default)]
 pub struct OutboxJournal {
     records: BTreeMap<String, OutboxIntent>,
@@ -2949,6 +3000,10 @@ pub struct OutboxJournal {
     next_seq: u64,
     quarantined_ids: BTreeSet<String>,
     quarantined_tuples: BTreeSet<(String, String, String)>,
+    #[cfg(unix)]
+    synced_dir: Option<std::path::PathBuf>,
+    #[cfg(unix)]
+    synced_stamp: Option<JournalFileStamp>,
 }
 
 impl OutboxJournal {
@@ -3041,35 +3096,76 @@ impl OutboxJournal {
         Ok(())
     }
 
-    pub fn load(profile_dir: Option<&Path>) -> Self {
-        let mut journal = Self::default();
-        let Some(dir) = profile_dir else {
-            return journal;
-        };
-        let _io_guard = OUTBOX_JOURNAL_IO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn apply_record(&mut self, rec: OutboxIntent) {
+        if rec.state == OutboxState::Unknown {
+            self.quarantined_ids.insert(rec.request_id.clone());
+            self.quarantined_tuples.insert((
+                rec.account_id.clone(),
+                rec.op.clone(),
+                rec.payload_sha256.clone(),
+            ));
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.record_order
+            .insert(rec.request_id.clone(), self.next_seq);
+        self.records.insert(rec.request_id.clone(), rec);
+    }
+
+    fn matches_synced_disk(&self, dir: &Path, meta: &fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            let canon_dir = canonical_or_raw_dir(dir);
+            let stamp = JournalFileStamp::from_meta(meta);
+            self.synced_dir.as_ref() == Some(&canon_dir)
+                && self.synced_stamp.as_ref() == Some(&stamp)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, meta);
+            false
+        }
+    }
+
+    fn record_synced_disk(&mut self, dir: &Path, meta: Option<&fs::Metadata>) {
+        #[cfg(unix)]
+        {
+            self.synced_dir = Some(canonical_or_raw_dir(dir));
+            self.synced_stamp = meta.map(JournalFileStamp::from_meta);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, meta);
+        }
+    }
+
+    fn merge_disk_locked(&mut self, dir: &Path) -> Result<u64, Value> {
         let path = dir.join(JOURNAL_FILE);
-        let Ok(Some(lmeta)) = check_regular_file_metadata(&path, true, None) else {
-            return journal;
+        let Some(lmeta) = check_regular_file_metadata(&path, true, None)
+            .map_err(|_| fail("storage", "Could not open outbox intent journal."))?
+        else {
+            self.record_synced_disk(dir, None);
+            return Ok(0);
         };
+        if self.matches_synced_disk(dir, &lmeta) {
+            return Ok(lmeta.len());
+        }
         let mut opts = OpenOptions::new();
         opts.read(true);
         apply_nofollow_flags(&mut opts);
-        let Ok(file) = opts.open(&path) else {
-            return journal;
-        };
-        let Ok(fmeta) = file.metadata() else {
-            return journal;
-        };
+        let file = opts
+            .open(&path)
+            .map_err(|_| fail("storage", "Could not open outbox intent journal."))?;
+        let fmeta = file
+            .metadata()
+            .map_err(|_| fail("storage", "Could not open outbox intent journal."))?;
         if !fmeta.is_file() || !check_single_link(&fmeta) {
-            return journal;
+            return Err(fail("storage", "Could not open outbox intent journal."));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-                return journal;
+                return Err(fail("storage", "Could not open outbox intent journal."));
             }
         }
         let _ = lmeta;
@@ -3089,58 +3185,58 @@ impl OutboxJournal {
                 break;
             }
             if let Ok(rec) = serde_json::from_slice::<OutboxIntent>(&payload) {
-                if rec.state == OutboxState::Unknown {
-                    journal.quarantined_ids.insert(rec.request_id.clone());
-                    journal.quarantined_tuples.insert((
-                        rec.account_id.clone(),
-                        rec.op.clone(),
-                        rec.payload_sha256.clone(),
-                    ));
-                }
-                journal.next_seq = journal.next_seq.saturating_add(1);
-                journal
-                    .record_order
-                    .insert(rec.request_id.clone(), journal.next_seq);
-                journal.records.insert(rec.request_id.clone(), rec);
+                self.apply_record(rec);
             }
         }
-        drop(reader);
-        if file_len > MAX_JOURNAL_BYTES as u64 {
-            let _ = journal.write_compacted_file_atomic(dir, &path);
-        }
-        journal
+        self.record_synced_disk(dir, Some(&fmeta));
+        Ok(file_len)
     }
 
-    fn append_frame(profile_dir: Option<&Path>, rec: &OutboxIntent) -> Result<(), Value> {
+    pub fn load(profile_dir: Option<&Path>) -> Self {
+        let mut journal = Self::default();
         let Some(dir) = profile_dir else {
-            return Ok(());
+            return journal;
         };
+        with_outbox_journal_lock(dir, || {
+            let Ok(file_len) = journal.merge_disk_locked(dir) else {
+                return Self::default();
+            };
+            let path = dir.join(JOURNAL_FILE);
+            if file_len > MAX_JOURNAL_BYTES as u64
+                && journal.write_compacted_file_atomic(dir, &path).is_ok()
+            {
+                let meta = check_regular_file_metadata(&path, true, None)
+                    .ok()
+                    .flatten();
+                journal.record_synced_disk(dir, meta.as_ref());
+            }
+            journal
+        })
+    }
+
+    fn append_frame_locked(dir: &Path, rec: &OutboxIntent) -> Result<fs::Metadata, Value> {
         let frame = Self::encode_frame(rec)?;
-        let _io_guard = OUTBOX_JOURNAL_IO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut file = open_append_regular_file(&dir.join(JOURNAL_FILE))
             .map_err(|_| fail("storage", "Could not open outbox intent journal."))?;
         file.write_all(&frame)
             .and_then(|()| file.sync_data())
             .map_err(|_| fail("storage", "Could not persist outbox intent journal."))?;
-        Ok(())
+        file.metadata()
+            .map_err(|_| fail("storage", "Could not stat outbox intent journal."))
     }
 
-    pub fn prepare(
-        &mut self,
-        profile_dir: Option<&Path>,
+    fn prepare_decision(
+        &self,
         request_id: &str,
         account_id: &str,
         op: &str,
-        payload_bytes: &[u8],
-    ) -> Result<OutboxIntent, Value> {
-        let payload_sha256 = sha256_hex(payload_bytes);
+        payload_sha256: &str,
+    ) -> Result<PrepareDecision, Value> {
         if self.quarantined_ids.contains(request_id)
             || self.quarantined_tuples.contains(&(
                 account_id.to_owned(),
                 op.to_owned(),
-                payload_sha256.clone(),
+                payload_sha256.to_owned(),
             ))
         {
             return Err(fail(
@@ -3171,7 +3267,7 @@ impl OutboxJournal {
                 ));
             }
             if existing.state == OutboxState::Confirmed {
-                return Ok(existing.clone());
+                return Ok(PrepareDecision::Replay(existing.clone()));
             }
         }
         if self.records.values().any(|rec| {
@@ -3185,20 +3281,46 @@ impl OutboxJournal {
                 "Previous send intent has not settled; automatic retry and requestId reissue are blocked.",
             ));
         }
-        let rec = OutboxIntent {
+        Ok(PrepareDecision::NewIntent(OutboxIntent {
             request_id: request_id.to_owned(),
             account_id: account_id.to_owned(),
             op: op.to_owned(),
-            payload_sha256,
+            payload_sha256: payload_sha256.to_owned(),
             state: OutboxState::IntentLogged,
             receipt_id: None,
+        }))
+    }
+
+    pub fn prepare(
+        &mut self,
+        profile_dir: Option<&Path>,
+        request_id: &str,
+        account_id: &str,
+        op: &str,
+        payload_bytes: &[u8],
+    ) -> Result<OutboxIntent, Value> {
+        let payload_sha256 = sha256_hex(payload_bytes);
+        let Some(dir) = profile_dir else {
+            return match self.prepare_decision(request_id, account_id, op, &payload_sha256)? {
+                PrepareDecision::Replay(existing) => Ok(existing),
+                PrepareDecision::NewIntent(rec) => {
+                    self.apply_record(rec.clone());
+                    Ok(rec)
+                }
+            };
         };
-        Self::append_frame(profile_dir, &rec)?;
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.record_order
-            .insert(request_id.to_owned(), self.next_seq);
-        self.records.insert(request_id.to_owned(), rec.clone());
-        Ok(rec)
+        with_outbox_journal_lock(dir, || {
+            self.merge_disk_locked(dir)?;
+            match self.prepare_decision(request_id, account_id, op, &payload_sha256)? {
+                PrepareDecision::Replay(existing) => Ok(existing),
+                PrepareDecision::NewIntent(rec) => {
+                    let fmeta = Self::append_frame_locked(dir, &rec)?;
+                    self.record_synced_disk(dir, Some(&fmeta));
+                    self.apply_record(rec.clone());
+                    Ok(rec)
+                }
+            }
+        })
     }
 
     pub fn record_outcome(
@@ -3208,24 +3330,27 @@ impl OutboxJournal {
         state: OutboxState,
         receipt_id: Option<String>,
     ) -> Result<(), Value> {
-        let Some(rec) = self.records.get_mut(request_id) else {
+        let Some(dir) = profile_dir else {
+            let Some(mut rec) = self.records.get(request_id).cloned() else {
+                return Ok(());
+            };
+            rec.state = state;
+            rec.receipt_id = receipt_id;
+            self.apply_record(rec);
             return Ok(());
         };
-        if state == OutboxState::Unknown {
-            self.quarantined_ids.insert(rec.request_id.clone());
-            self.quarantined_tuples.insert((
-                rec.account_id.clone(),
-                rec.op.clone(),
-                rec.payload_sha256.clone(),
-            ));
-        }
-        rec.state = state;
-        rec.receipt_id = receipt_id;
-        let rec_clone = rec.clone();
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.record_order
-            .insert(request_id.to_owned(), self.next_seq);
-        Self::append_frame(profile_dir, &rec_clone)
+        with_outbox_journal_lock(dir, || {
+            self.merge_disk_locked(dir)?;
+            let Some(mut rec) = self.records.get(request_id).cloned() else {
+                return Ok(());
+            };
+            rec.state = state;
+            rec.receipt_id = receipt_id;
+            let fmeta = Self::append_frame_locked(dir, &rec)?;
+            self.record_synced_disk(dir, Some(&fmeta));
+            self.apply_record(rec);
+            Ok(())
+        })
     }
 }
 
@@ -5096,5 +5221,127 @@ mod tests {
             )
             .unwrap();
         assert_eq!((sig_has3, sig_json3.as_str()), (1, full_att));
+    }
+
+    #[test]
+    fn outbox_journal_concurrent_instances_deduplicate_same_request_and_tuple() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-r13-w4b-outbox-dedup-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Sequential stale-snapshot check across two pre-loaded instances:
+        //    same requestId and reissued requestId with same tuple must both be rejected.
+        let mut j1 = OutboxJournal::load(Some(&dir));
+        let mut j2 = OutboxJournal::load(Some(&dir));
+        let first = j1
+            .prepare(
+                Some(&dir),
+                "req-seq-1",
+                "acct-1",
+                "smtp.send",
+                b"payload-seq",
+            )
+            .unwrap();
+        assert_eq!(first.state, OutboxState::IntentLogged);
+        let dup_same_id = j2
+            .prepare(
+                Some(&dir),
+                "req-seq-1",
+                "acct-1",
+                "smtp.send",
+                b"payload-seq",
+            )
+            .unwrap_err();
+        assert_eq!(
+            dup_same_id["value"]["error"]["code"],
+            "unknown_mutation_quarantined"
+        );
+        let dup_reissued_id = j2
+            .prepare(
+                Some(&dir),
+                "req-seq-2",
+                "acct-1",
+                "smtp.send",
+                b"payload-seq",
+            )
+            .unwrap_err();
+        assert_eq!(
+            dup_reissued_id["value"]["error"]["code"],
+            "unknown_mutation_quarantined"
+        );
+
+        // Once j1 confirms on disk, j2 (loaded before j1.prepare) replays Confirmed without appending.
+        j1.record_outcome(
+            Some(&dir),
+            "req-seq-1",
+            OutboxState::Confirmed,
+            Some("rcpt-seq-1".to_owned()),
+        )
+        .unwrap();
+        let replay = j2
+            .prepare(
+                Some(&dir),
+                "req-seq-1",
+                "acct-1",
+                "smtp.send",
+                b"payload-seq",
+            )
+            .unwrap();
+        assert_eq!(replay.state, OutboxState::Confirmed);
+        assert_eq!(replay.receipt_id.as_deref(), Some("rcpt-seq-1"));
+
+        // 2. Concurrent threads loading independent OutboxJournal instances for the same profile dir
+        //    must admit at most one IntentLogged frame for a given payload/requestId.
+        let worker_count = 8usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(worker_count));
+        let mut handles = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
+            let dir_c = dir.clone();
+            let barrier_c = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut journal = OutboxJournal::load(Some(&dir_c));
+                barrier_c.wait();
+                let req_id = if idx % 2 == 0 {
+                    "req-race-shared".to_owned()
+                } else {
+                    format!("req-race-{idx}")
+                };
+                journal.prepare(
+                    Some(&dir_c),
+                    &req_id,
+                    "acct-race",
+                    "smtp.send",
+                    b"payload-race",
+                )
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(intent) => {
+                    assert_eq!(intent.state, OutboxState::IntentLogged);
+                    ok_count += 1;
+                }
+                Err(err) => {
+                    assert_eq!(
+                        err["value"]["error"]["code"],
+                        "unknown_mutation_quarantined"
+                    );
+                    err_count += 1;
+                }
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert_eq!(err_count, worker_count - 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
