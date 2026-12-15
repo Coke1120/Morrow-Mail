@@ -83,7 +83,9 @@ pub fn validate_parent(
 
 pub fn validate_staging_location(staging: &str, target: &str) -> Result<()> {
     if !target.ends_with(".app")
+        || basename(target) == ".app"
         || !canonical_absolute(target)
+        || !canonical_absolute(staging)
         || dirname(staging) != dirname(target)
         || !basename(staging).starts_with(STAGING_PREFIX)
     {
@@ -220,5 +222,67 @@ mod tests {
         assert!(trusted_parent(APPLICATIONS, stat, "darwin", 501));
         assert!(!trusted_parent("/Shared", stat, "darwin", 501));
         assert!(!trusted_parent(APPLICATIONS, stat, "linux", 501));
+    }
+
+    #[test]
+    fn r13_s7_validate_staging_location_rejects_non_canonical_staging_and_dot_app_target() {
+        assert!(validate_staging_location(
+            "/Applications/.morrow-update-v2.0.0",
+            "/Applications/Morrow Mail.app",
+        )
+        .is_ok());
+
+        for (staging, target) in [
+            (
+                "/Applications/.morrow-update-v2.0.0/",
+                "/Applications/Morrow Mail.app",
+            ),
+            ("///", "/Applications/Morrow Mail.app"),
+            (
+                "/Applications/./.morrow-update-v2.0.0",
+                "/Applications/Morrow Mail.app",
+            ),
+            (
+                "/Applications/../Applications/.morrow-update-v2.0.0",
+                "/Applications/Morrow Mail.app",
+            ),
+            (
+                "/Applications//.morrow-update-v2.0.0",
+                "/Applications/Morrow Mail.app",
+            ),
+            (".morrow-update-v2.0.0", "/Applications/Morrow Mail.app"),
+            ("/Applications/.morrow-update-v2.0.0", "/Applications/.app"),
+            ("/.morrow-update-v2.0.0", "/.app"),
+        ] {
+            assert!(
+                validate_staging_location(staging, target).is_err(),
+                "expected rejection for staging={staging:?} target={target:?}"
+            );
+        }
+
+        let nonce = "a".repeat(64);
+        let valid_argv = vec![
+            "--morrow-update-receipt=/Applications/.morrow-update-v2.0.0/receipt.json".to_owned(),
+            format!("--morrow-update-nonce={nonce}"),
+        ];
+        let parsed = startup_arguments(&valid_argv, "/Applications/Morrow Mail.app", "2.0.0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.staging, "/Applications/.morrow-update-v2.0.0");
+        assert_eq!(
+            parsed.receipt,
+            "/Applications/.morrow-update-v2.0.0/receipt.json"
+        );
+
+        let non_canonical_receipt_argv = vec![
+            "--morrow-update-receipt=/Applications/.morrow-update-v2.0.0//receipt.json".to_owned(),
+            format!("--morrow-update-nonce={nonce}"),
+        ];
+        assert!(startup_arguments(
+            &non_canonical_receipt_argv,
+            "/Applications/Morrow Mail.app",
+            "2.0.0",
+        )
+        .is_err());
     }
 }

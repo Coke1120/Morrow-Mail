@@ -28,6 +28,10 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 static SEQ: AtomicU64 = AtomicU64::new(1);
 static RUNTIMES: OnceLock<Mutex<HashMap<PathBuf, ProfileRuntime>>> = OnceLock::new();
 
+pub(crate) fn next_seq() -> u64 {
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PendingLogin {
     pub attempt_id: u64,
@@ -57,6 +61,7 @@ pub(crate) struct ProfileRuntime {
     pub discovery: Option<chatgpt::OidcDiscovery>,
     pub jwks: Option<chatgpt::JwksCache>,
     pub versions: HashMap<String, u64>,
+    pub session_versions: HashMap<String, u64>,
     pub refreshing: HashMap<String, Arc<chatgpt::RefreshInflight>>,
     pub signing_out: HashSet<String>,
     pub model_catalogs: HashMap<String, chatgpt::CachedModels>,
@@ -83,6 +88,7 @@ impl ProfileRuntime {
             discovery: None,
             jwks: None,
             versions: HashMap::new(),
+            session_versions: HashMap::new(),
             refreshing: HashMap::new(),
             signing_out: HashSet::new(),
             model_catalogs: HashMap::new(),
@@ -109,6 +115,16 @@ impl ProfileRuntime {
     pub(crate) fn bump_version(&mut self, id: &str) -> u64 {
         let next = self.version_of(id).saturating_add(1);
         self.versions.insert(id.to_owned(), next);
+        next
+    }
+
+    pub(crate) fn session_version_of(&self, id: &str) -> u64 {
+        self.session_versions.get(id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn bump_session_version(&mut self, id: &str) -> u64 {
+        let next = self.session_version_of(id).saturating_add(1);
+        self.session_versions.insert(id.to_owned(), next);
         next
     }
 }
@@ -1432,6 +1448,7 @@ fn complete_chatgpt_callback_exchange(
                 rt.pending_login = None;
                 rt.retry_client_id = None;
                 rt.staged_login = Some(chatgpt::StagedLogin {
+                    seq: next_seq(),
                     login,
                     selected_account_id: accepted.selected_account_id,
                 });
@@ -1454,94 +1471,168 @@ fn complete_chatgpt_callback_exchange(
     })?
 }
 
+enum FlushStagedOutcome {
+    Committed { reg_id: String, reg_val: Value },
+    CancelledOrSuperseded,
+    PermanentIdentityMismatch(String),
+    TransientIo(String),
+}
+
+fn prepare_and_write_staged_login(
+    host: &mut dyn SpokeHost,
+    profile_dir: &Path,
+    staged: &chatgpt::StagedLogin,
+) -> FlushStagedOutcome {
+    let mut data = match read_chatgpt_store(host) {
+        Ok(d) => d,
+        Err(err) => return FlushStagedOutcome::TransientIo(err),
+    };
+    let regs = data["registrations"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    if let Some(ref aid) = staged.selected_account_id {
+        let by_acct = regs.iter().find(|r| r["id"].as_str() == Some(aid));
+        if let Some(existing) = by_acct {
+            if existing["subject"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .is_some_and(|sub| sub != staged.login.subject)
+            {
+                return FlushStagedOutcome::PermanentIdentityMismatch(
+                    "ChatGPT returned a different account. The original connection was preserved."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    let by_client = regs
+        .iter()
+        .find(|r| r["clientId"].as_str() == Some(staged.login.client_id.as_str()));
+    if let Some(existing) = by_client {
+        if existing["subject"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .is_some_and(|sub| sub != staged.login.subject)
+        {
+            return FlushStagedOutcome::PermanentIdentityMismatch(
+                "ChatGPT identity does not match the saved registration.".to_owned(),
+            );
+        }
+    }
+
+    let matched = staged
+        .selected_account_id
+        .as_deref()
+        .and_then(|aid| regs.iter().find(|r| r["id"].as_str() == Some(aid)))
+        .or(by_client);
+
+    let reg_id = match matched
+        .and_then(|r| r["id"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => s.to_owned(),
+        None => match new_uuid() {
+            Ok(id) => id,
+            Err(err) => return FlushStagedOutcome::TransientIo(err),
+        },
+    };
+    let background_consent = matched.is_some_and(|r| r["backgroundConsent"] == true);
+    let welcomed = matched.is_some_and(|r| r["welcomed"] == true);
+    let reg_val = chatgpt::registration_value(&reg_id, &staged.login, background_consent, welcomed);
+
+    let mut next_regs: Vec<Value> = regs
+        .iter()
+        .filter(|r| r["id"].as_str() != Some(reg_id.as_str()))
+        .cloned()
+        .collect();
+    next_regs.push(reg_val.clone());
+    data["registrations"] = Value::Array(next_regs);
+    data["activeId"] = Value::String(reg_id.clone());
+
+    let still_same_seq = match with_runtime(profile_dir, |rt| {
+        rt.staged_login
+            .as_ref()
+            .is_some_and(|s| s.seq == staged.seq)
+    }) {
+        Ok(same) => same,
+        Err(err) => return FlushStagedOutcome::TransientIo(err),
+    };
+    if !still_same_seq {
+        return FlushStagedOutcome::CancelledOrSuperseded;
+    }
+
+    if let Err(err) = write_chatgpt_store(host, &data) {
+        return FlushStagedOutcome::TransientIo(err);
+    }
+
+    FlushStagedOutcome::Committed { reg_id, reg_val }
+}
+
 fn flush_staged_login_inner(host: &mut dyn SpokeHost, profile_dir: &Path) -> Result<(), String> {
-    let Some(staged) = with_runtime(profile_dir, |rt| rt.staged_login.take())? else {
+    let Some(staged) = with_runtime(profile_dir, |rt| rt.staged_login.clone())? else {
         return Ok(());
     };
 
-    let commit_res = (|| -> Result<(), String> {
-        let mut data = read_chatgpt_store(host)?;
-        let regs = data["registrations"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-
-        if let Some(ref aid) = staged.selected_account_id {
-            let by_acct = regs.iter().find(|r| r["id"].as_str() == Some(aid));
-            if let Some(existing) = by_acct {
-                if existing["subject"].as_str().filter(|s| !s.is_empty())
-                    .is_some_and(|sub| sub != staged.login.subject)
+    match prepare_and_write_staged_login(host, profile_dir, &staged) {
+        FlushStagedOutcome::Committed { reg_id, reg_val } => {
+            with_runtime(profile_dir, |rt| {
+                if rt
+                    .staged_login
+                    .as_ref()
+                    .is_some_and(|s| s.seq == staged.seq)
                 {
-                    return Err(
-                        "ChatGPT returned a different account. The original connection was preserved."
-                            .to_owned(),
-                    );
+                    rt.staged_login = None;
                 }
-            }
+                rt.bump_version(&reg_id);
+                rt.bump_session_version(&reg_id);
+                rt.paused.remove(&reg_id);
+                rt.ended.remove(&reg_id);
+                rt.model_catalogs.remove(&reg_id);
+                rt.retry_client_id = None;
+                rt.request_epoch += 1;
+                rt.last_phase = "connected".to_owned();
+                rt.last_message = if plan_enabled(&reg_val) {
+                    "Connected to ChatGPT. Eligible AI requests use your ChatGPT plan."
+                } else {
+                    "Signed in. ChatGPT plan usage is disabled; enable it by signing in again."
+                }
+                .to_owned();
+            })?;
+            Ok(())
         }
-
-        let by_client = regs
-            .iter()
-            .find(|r| r["clientId"].as_str() == Some(staged.login.client_id.as_str()));
-        if let Some(existing) = by_client {
-            if existing["subject"].as_str().filter(|s| !s.is_empty())
-                .is_some_and(|sub| sub != staged.login.subject)
-            {
-                return Err("ChatGPT identity does not match the saved registration.".to_owned());
-            }
+        FlushStagedOutcome::CancelledOrSuperseded => Ok(()),
+        FlushStagedOutcome::PermanentIdentityMismatch(msg) => {
+            let _ = with_runtime(profile_dir, |rt| {
+                if rt
+                    .staged_login
+                    .as_ref()
+                    .is_some_and(|s| s.seq == staged.seq)
+                {
+                    rt.staged_login = None;
+                    rt.last_phase = "failed".to_owned();
+                    rt.last_message = msg.clone();
+                }
+            });
+            Err(msg)
         }
-
-        let matched = staged
-            .selected_account_id
-            .as_deref()
-            .and_then(|aid| regs.iter().find(|r| r["id"].as_str() == Some(aid)))
-            .or(by_client);
-
-        let reg_id = matched
-            .and_then(|r| r["id"].as_str())
-            .filter(|s| !s.is_empty())
-            .map_or_else(new_uuid, |s| Ok(s.to_owned()))?;
-        let background_consent = matched.is_some_and(|r| r["backgroundConsent"] == true);
-        let welcomed = matched.is_some_and(|r| r["welcomed"] == true);
-        let reg_val =
-            chatgpt::registration_value(&reg_id, &staged.login, background_consent, welcomed);
-
-        let mut next_regs: Vec<Value> = regs
-            .iter()
-            .filter(|r| r["id"].as_str() != Some(reg_id.as_str()))
-            .cloned()
-            .collect();
-        next_regs.push(reg_val.clone());
-        data["registrations"] = Value::Array(next_regs);
-        data["activeId"] = Value::String(reg_id.clone());
-
-        write_chatgpt_store(host, &data)?;
-
-        with_runtime(profile_dir, |rt| {
-            rt.bump_version(&reg_id);
-            rt.paused.remove(&reg_id);
-            rt.ended.remove(&reg_id);
-            rt.model_catalogs.remove(&reg_id);
-            rt.retry_client_id = None;
-            rt.request_epoch += 1;
-            rt.last_phase = "connected".to_owned();
-            rt.last_message = if plan_enabled(&reg_val) {
-                "Connected to ChatGPT. Eligible AI requests use your ChatGPT plan."
-            } else {
-                "Signed in. ChatGPT plan usage is disabled; enable it by signing in again."
-            }
-            .to_owned();
-        })?;
-        Ok(())
-    })();
-
-    if let Err(ref msg) = commit_res {
-        let _ = with_runtime(profile_dir, |rt| {
-            rt.last_phase = "failed".to_owned();
-            rt.last_message = msg.clone();
-        });
+        FlushStagedOutcome::TransientIo(msg) => {
+            // Preserve staged_login for subsequent retries while keeping cancellation authoritative.
+            let _ = with_runtime(profile_dir, |rt| {
+                if rt
+                    .staged_login
+                    .as_ref()
+                    .is_some_and(|s| s.seq == staged.seq)
+                {
+                    rt.last_phase = "failed".to_owned();
+                    rt.last_message = msg.clone();
+                }
+            });
+            Err(msg)
+        }
     }
-    commit_res
 }
 
 pub(crate) fn flush_staged_login_best_effort(host: &mut dyn SpokeHost, profile_dir: &Path) {
@@ -1604,10 +1695,11 @@ pub(crate) fn chatgpt_sign_out(
     let stored_refresh =
         chatgpt::SecretString::new(reg_snapshot["refreshToken"].as_str().unwrap_or("").to_owned());
 
-    with_runtime(profile_dir, |rt| {
+    let inflight = with_runtime(profile_dir, |rt| {
         rt.signing_out.insert(id.clone());
         rt.ended.insert(id.clone());
         rt.bump_version(&id);
+        rt.bump_session_version(&id);
         rt.request_epoch += 1;
         if let Some(pending) = rt.pending_login.take() {
             pending.cancel_flag.store(true, Ordering::Release);
@@ -1615,15 +1707,20 @@ pub(crate) fn chatgpt_sign_out(
         }
         rt.staged_login = None;
         rt.model_catalogs.remove(&id);
+        rt.refreshing.get(&id).cloned()
     })?;
 
     let sign_out_work = (|| -> Result<bool, String> {
         let mut latest_refresh = stored_refresh.clone();
         let mut uncertain_refresh = false;
-        if let Some(outcome) = chatgpt::wait_inflight_refresh(profile_dir, &id) {
+        let had_inflight = inflight.is_some();
+        if let Some(outcome) = inflight.and_then(|inf| inf.wait()) {
             match outcome {
-                chatgpt::RefreshOutcome::Ok(login) => {
+                chatgpt::RefreshOutcome::Ok(login, _) => {
                     latest_refresh = login.refresh_token;
+                }
+                chatgpt::RefreshOutcome::Aborted(refresh_token, _) => {
+                    latest_refresh = refresh_token;
                 }
                 chatgpt::RefreshOutcome::Terminal(_)
                 | chatgpt::RefreshOutcome::Transient(_) => {
@@ -1635,6 +1732,12 @@ pub(crate) fn chatgpt_sign_out(
         let mut next_data = read_chatgpt_store(host)?;
         if let Some(regs) = next_data["registrations"].as_array_mut() {
             if let Some(reg) = regs.iter_mut().find(|r| r["id"].as_str() == Some(&id)) {
+                if !had_inflight {
+                    if let Some(fresh_rt) = reg["refreshToken"].as_str().filter(|s| !s.is_empty())
+                    {
+                        latest_refresh = chatgpt::SecretString::new(fresh_rt.to_owned());
+                    }
+                }
                 if let Some(obj) = reg.as_object_mut() {
                     obj.remove("accessToken");
                     obj.remove("refreshToken");
@@ -2227,7 +2330,7 @@ fn extract_json_value(text: &str) -> Result<Value, String> {
     Err("The model did not return JSON".to_owned())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -2268,6 +2371,122 @@ pub(crate) fn clear_discovery_cache(profile_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use morrow_ipc_dispatcher::Window;
+
+    struct TempProfile(PathBuf);
+
+    impl TempProfile {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "morrow-rt-{tag}-{}-{}",
+                std::process::id(),
+                next_seq()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    type ReadHook = Box<dyn FnMut() -> Result<Option<String>, String> + Send>;
+    type WriteHook = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
+
+    // Wrap read_hook via interior Mutex so SpokeHost::read_secret(&self) can trigger concurrent cancel.
+    struct SyncHookedHost {
+        profile: PathBuf,
+        secrets: Arc<Mutex<HashMap<String, String>>>,
+        read_error: Option<String>,
+        write_error: Option<String>,
+        on_read: Mutex<Option<ReadHook>>,
+        on_write: Mutex<Option<WriteHook>>,
+        write_calls: Mutex<usize>,
+    }
+
+    impl SyncHookedHost {
+        fn new(profile: &Path) -> Self {
+            Self {
+                profile: profile.to_path_buf(),
+                secrets: Arc::new(Mutex::new(HashMap::new())),
+                read_error: None,
+                write_error: None,
+                on_read: Mutex::new(None),
+                on_write: Mutex::new(None),
+                write_calls: Mutex::new(0),
+            }
+        }
+    }
+
+    impl SpokeHost for SyncHookedHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.profile)
+        }
+        fn window(&self) -> Window {
+            Window::AiSetup
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            if let Some(mut hook) = self.on_read.lock().unwrap().take() {
+                if let Some(val) = hook()? {
+                    return Ok(Some(val));
+                }
+            }
+            if let Some(ref err) = self.read_error {
+                return Err(err.clone());
+            }
+            Ok(self.secrets.lock().unwrap().get(account).cloned())
+        }
+        fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            *self.write_calls.lock().unwrap() += 1;
+            if let Some(mut hook) = self.on_write.lock().unwrap().take() {
+                hook(secret_json)?;
+            }
+            if let Some(ref err) = self.write_error {
+                return Err(err.clone());
+            }
+            self.secrets
+                .lock()
+                .unwrap()
+                .insert(account.to_owned(), secret_json.to_owned());
+            Ok(())
+        }
+        fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            Ok(self.secrets.lock().unwrap().remove(account).is_some())
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn open_external_url(&mut self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn synthetic_login(subject: &str, client_id: &str, refresh: &str) -> chatgpt::VerifiedLogin {
+        chatgpt::VerifiedLogin {
+            client_id: client_id.to_owned(),
+            subject: subject.to_owned(),
+            issuer: "https://auth.example.invalid".to_owned(),
+            email: format!("{subject}@example.invalid"),
+            access_token: chatgpt::SecretString::new(format!("at-{subject}")),
+            refresh_token: chatgpt::SecretString::new(refresh.to_owned()),
+            id_token: chatgpt::SecretString::new(format!("id-{subject}")),
+            scopes: vec![
+                "openid".to_owned(),
+                "profile".to_owned(),
+                "email".to_owned(),
+                "offline_access".to_owned(),
+                "resource.invoke".to_owned(),
+                "chatgpt.tokens.use.direct".to_owned(),
+            ],
+            expires_at: now_ms() + 3_600_000,
+            earliest_refresh_at: 0,
+        }
+    }
 
     #[test]
     fn csprng_fails_closed_when_entropy_unavailable() {
@@ -2276,5 +2495,173 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("CSPRNG"));
         assert_eq!(buf, [0u8; 32]);
+    }
+
+    #[test]
+    fn r13_s6b_flush_staged_login_retries_after_transient_store_failure_and_clears_on_mismatch_or_cancel(
+    ) {
+        let profile = TempProfile::new("s6b-staged");
+        let mut host = SyncHookedHost::new(&profile.0);
+
+        // 1. Transient read_secret and write_secret failures retain staged_login for retry.
+        let seq1 = next_seq();
+        with_runtime(&profile.0, |rt| {
+            rt.staged_login = Some(chatgpt::StagedLogin {
+                seq: seq1,
+                login: synthetic_login("sub-1", "cid-1", "rt-1"),
+                selected_account_id: None,
+            });
+        })
+        .unwrap();
+
+        host.read_error = Some("keychain temporarily locked".to_owned());
+        flush_staged_login_best_effort(&mut host, &profile.0);
+        let retained_after_read_err =
+            with_runtime(&profile.0, |rt| rt.staged_login.as_ref().map(|s| s.seq)).unwrap();
+        assert_eq!(retained_after_read_err, Some(seq1));
+
+        host.read_error = None;
+        host.write_error = Some("transient keychain write error".to_owned());
+        let inner_err = flush_staged_login_inner(&mut host, &profile.0).unwrap_err();
+        assert!(inner_err.contains("transient keychain write error"));
+        let retained_after_write_err = with_runtime(&profile.0, |rt| {
+            (
+                rt.staged_login.as_ref().map(|s| s.seq),
+                rt.last_phase.clone(),
+            )
+        })
+        .unwrap();
+        assert_eq!(retained_after_write_err.0, Some(seq1));
+        assert_eq!(retained_after_write_err.1, "failed");
+
+        // Recovering SecretStore allows flush_staged_login_best_effort + chatgpt_status to succeed.
+        host.write_error = None;
+        flush_staged_login_best_effort(&mut host, &profile.0);
+        let status = chatgpt_status(&host, &profile.0).unwrap();
+        assert_eq!(status["connected"], true);
+        assert_eq!(status["phase"], "connected");
+        assert!(with_runtime(&profile.0, |rt| rt.staged_login.is_none()).unwrap());
+        let reg_id = status["activeId"].as_str().unwrap().to_owned();
+        let store_after_ok = read_chatgpt_store(&host).unwrap();
+        assert_eq!(store_after_ok["registrations"][0]["subject"], "sub-1");
+
+        // 2. Permanent IdentityMismatch clears staged_login so status polls never loop on errors.
+        let seq2 = next_seq();
+        with_runtime(&profile.0, |rt| {
+            rt.staged_login = Some(chatgpt::StagedLogin {
+                seq: seq2,
+                login: synthetic_login("sub-other", "cid-1", "rt-other"),
+                selected_account_id: Some(reg_id.clone()),
+            });
+        })
+        .unwrap();
+        let mismatch_err = flush_staged_login_inner(&mut host, &profile.0).unwrap_err();
+        assert!(mismatch_err.contains("different account"));
+        let (staged_after_mismatch, phase_after_mismatch) = with_runtime(&profile.0, |rt| {
+            (rt.staged_login.is_none(), rt.last_phase.clone())
+        })
+        .unwrap();
+        assert!(staged_after_mismatch);
+        assert_eq!(phase_after_mismatch, "failed");
+
+        with_runtime(&profile.0, |rt| rt.last_phase = "connected".to_owned()).unwrap();
+        flush_staged_login_best_effort(&mut host, &profile.0);
+        assert_eq!(
+            with_runtime(&profile.0, |rt| rt.last_phase.clone()).unwrap(),
+            "connected"
+        );
+
+        let seq2_client = next_seq();
+        with_runtime(&profile.0, |rt| {
+            rt.staged_login = Some(chatgpt::StagedLogin {
+                seq: seq2_client,
+                login: synthetic_login("sub-other-2", "cid-1", "rt-other-2"),
+                selected_account_id: None,
+            });
+        })
+        .unwrap();
+        let client_mismatch_err = flush_staged_login_inner(&mut host, &profile.0).unwrap_err();
+        assert!(client_mismatch_err.contains("does not match"));
+        assert!(with_runtime(&profile.0, |rt| rt.staged_login.is_none()).unwrap());
+
+        // 3. Concurrent chatgpt_cancel during read or write never resurrects cancelled staged_login.
+        let seq3 = next_seq();
+        with_runtime(&profile.0, |rt| {
+            rt.staged_login = Some(chatgpt::StagedLogin {
+                seq: seq3,
+                login: synthetic_login("sub-1", "cid-1", "rt-3"),
+                selected_account_id: Some(reg_id.clone()),
+            });
+        })
+        .unwrap();
+        let p_read_cancel = profile.0.clone();
+        let writes_before_cancel = *host.write_calls.lock().unwrap();
+        *host.on_read.lock().unwrap() = Some(Box::new(move || {
+            with_runtime(&p_read_cancel, |rt| {
+                rt.staged_login = None;
+                rt.last_phase = "cancelled".to_owned();
+            })?;
+            Ok(None)
+        }));
+        flush_staged_login_inner(&mut host, &profile.0).unwrap();
+        assert_eq!(*host.write_calls.lock().unwrap(), writes_before_cancel);
+        assert!(with_runtime(&profile.0, |rt| rt.staged_login.is_none()).unwrap());
+
+        let seq4 = next_seq();
+        with_runtime(&profile.0, |rt| {
+            rt.staged_login = Some(chatgpt::StagedLogin {
+                seq: seq4,
+                login: synthetic_login("sub-1", "cid-1", "rt-4"),
+                selected_account_id: Some(reg_id),
+            });
+        })
+        .unwrap();
+        let p_write_cancel = profile.0.clone();
+        *host.on_write.lock().unwrap() = Some(Box::new(move |_| {
+            with_runtime(&p_write_cancel, |rt| {
+                rt.staged_login = None;
+                rt.last_phase = "cancelled".to_owned();
+            })?;
+            Err("cancelled mid-write".to_owned())
+        }));
+        let _ = flush_staged_login_inner(&mut host, &profile.0);
+        let (staged_after_cancel, phase_after_cancel) = with_runtime(&profile.0, |rt| {
+            (rt.staged_login.is_none(), rt.last_phase.clone())
+        })
+        .unwrap();
+        assert!(staged_after_cancel);
+        assert_eq!(phase_after_cancel, "cancelled");
+
+        // 4. chatgpt_cancel and chatgpt_sign_out clear staged_login and subsequent flushes stay clean.
+        let seq5 = next_seq();
+        with_runtime(&profile.0, |rt| {
+            rt.staged_login = Some(chatgpt::StagedLogin {
+                seq: seq5,
+                login: synthetic_login("sub-1", "cid-1", "rt-5"),
+                selected_account_id: None,
+            });
+        })
+        .unwrap();
+        let cancelled_st = chatgpt_cancel(&host, &profile.0).unwrap();
+        assert_eq!(cancelled_st["connected"], true);
+        assert!(with_runtime(&profile.0, |rt| rt.staged_login.is_none()).unwrap());
+
+        let seq6 = next_seq();
+        with_runtime(&profile.0, |rt| {
+            rt.staged_login = Some(chatgpt::StagedLogin {
+                seq: seq6,
+                login: synthetic_login("sub-1", "cid-1", "rt-6"),
+                selected_account_id: None,
+            });
+        })
+        .unwrap();
+        let signed_out = chatgpt_sign_out(&mut host, &profile.0, &Value::Null).unwrap();
+        assert_eq!(signed_out["connected"], false);
+        assert!(with_runtime(&profile.0, |rt| rt.staged_login.is_none()).unwrap());
+        flush_staged_login_best_effort(&mut host, &profile.0);
+        assert_eq!(
+            chatgpt_status(&host, &profile.0).unwrap()["connected"],
+            false
+        );
     }
 }

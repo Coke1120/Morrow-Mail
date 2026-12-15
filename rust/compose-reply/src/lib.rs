@@ -18,6 +18,7 @@ pub mod storage;
 pub mod templates_signatures;
 
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 const SPACE: &str =
@@ -269,11 +270,24 @@ pub fn addresses(input: &Value) -> Vec<String> {
     ordered
 }
 
+pub(crate) fn sanitize_inline_header(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\r', '\n', '\0']) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect(),
+    )
+}
+
 pub fn sender_preview(email: &str, name: &str) -> String {
-    if name.is_empty() {
-        email.to_owned()
+    let clean_email = sanitize_inline_header(email);
+    let clean_name = sanitize_inline_header(name);
+    if clean_name.is_empty() {
+        clean_email.into_owned()
     } else {
-        format!("{name} <{email}>")
+        format!("{clean_name} <{clean_email}>")
     }
 }
 

@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -14,20 +16,20 @@ use morrow_compose_assist::{
     summary_input,
     translate::{
         language, plan_translate, split_segment, validate_output, validate_selection, Language,
-        Node,
+        Node, BATCH_CHARS,
     },
     validate_summary, Mail, Summary,
 };
 use morrow_ipc_dispatcher::{session::WindowKey, Window};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::runtime::Builder;
+use tokio::{sync::Semaphore, task::JoinSet};
 
 use super::{
     ai_draft_write::{
-        build_ai_http_client, execute_ai_request, extract_json_value, resolve_draft_backend,
-        sanitize_error_message, sha256_hex_bytes, AiRequestOptions, DraftBackend, DraftStreamError,
-        EnvOverrides,
+        execute_ai_request, extract_json_value, resolve_draft_backend, sanitize_error_message,
+        sha256_hex_bytes, shared_or_build_ai_http, AiRequestOptions, DraftBackend,
+        DraftStreamError, EnvOverrides, SharedAiHttp,
     },
     db, fts_sync,
     local_archive_read::{self, LOCAL_ACCOUNT_ID},
@@ -53,6 +55,11 @@ const TRANSLATE_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const TRANSLATE_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 const TRANSLATE_MAX_STREAM_BYTES: usize = 512 * 1024;
 const TRANSLATE_REPLAY_WINDOW_MS: u64 = 5_000;
+const MAX_TRANSLATE_CONCURRENCY: usize = 4;
+const MAX_TRANSLATE_CACHE_ENTRIES: usize = 256;
+const MAX_TRANSLATE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const TRANSLATE_CACHE_TTL_MS: u64 = 30 * 60 * 1000;
+const MAX_TRANSLATE_CACHE_VALUE_BYTES: usize = 32 * 1024;
 
 const SELECTION_STALE_MSG: &str =
     "The reviewed selection or saved AI connection changed. Close this review and start again.";
@@ -79,17 +86,278 @@ pub(crate) struct ActiveTranslateHandle {
     pub(crate) origin_window_key: WindowKey,
     pub(crate) from_reader: bool,
     pub(crate) reader_email: Option<(String, String)>,
+    pub(crate) account_scope: String,
     pub(crate) cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
 pub(crate) struct TranslateSnapState {
+    pub(crate) seq: u64,
     pub(crate) req_id: String,
     pub(crate) owner_window: WindowKey,
     pub(crate) from_reader: bool,
     pub(crate) reader_email: Option<(String, String)>,
+    pub(crate) account_scope: String,
+    pub(crate) cancelled: Option<Arc<AtomicBool>>,
+    pub(crate) subject: String,
+    pub(crate) language: String,
+    pub(crate) target_language: String,
+    pub(crate) original: String,
+    pub(crate) node_ids: Vec<String>,
+    pub(crate) nodes: HashMap<String, String>,
+    pub(crate) error: String,
+    pub(crate) pending: bool,
+    pub(crate) current: usize,
+    pub(crate) total: usize,
     pub(crate) updated_at_ms: u64,
-    pub(crate) snapshot: Value,
+}
+
+impl TranslateSnapState {
+    pub(crate) fn to_full_replay_json(&self) -> Value {
+        let translated = assemble_ordered_translation(&self.node_ids, &self.nodes);
+        json!({
+            "seq": self.seq,
+            "reqId": self.req_id,
+            "subject": self.subject,
+            "language": self.language,
+            "targetLanguage": self.target_language,
+            "original": self.original,
+            "nodeIds": self.node_ids,
+            "nodes": self.nodes,
+            "translated": translated,
+            "error": self.error,
+            "pending": self.pending,
+            "current": self.current,
+            "total": self.total,
+        })
+    }
+}
+
+struct TranslateCacheEntry {
+    key: [u8; 32],
+    scope_tag: String,
+    translated: String,
+    bytes: usize,
+    expires_at_ms: u64,
+}
+
+/// Bounded in-memory LRU cache for translated pieces.
+/// Keys store only SHA-256 digests bound to account scope, backend fingerprint,
+/// target language, and source piece UTF-8 bytes; plaintext is never persisted.
+#[derive(Default)]
+pub(crate) struct TranslateLruCache {
+    entries: VecDeque<TranslateCacheEntry>,
+    total_bytes: usize,
+    invalidation_gen: u64,
+}
+
+impl TranslateLruCache {
+    fn prune_expired(&mut self, now_ms: u64) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut removed = false;
+        self.entries.retain(|entry| {
+            if entry.expires_at_ms <= now_ms {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if removed {
+            self.total_bytes = self.entries.iter().map(|e| e.bytes).sum();
+        }
+    }
+
+    pub(crate) fn get(&mut self, key: &[u8; 32], now_ms: u64) -> Option<String> {
+        self.prune_expired(now_ms);
+        let pos = self.entries.iter().position(|entry| entry.key == *key)?;
+        let entry = self.entries.remove(pos)?;
+        let value = entry.translated.clone();
+        self.entries.push_back(entry);
+        Some(value)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: [u8; 32],
+        scope_tag: String,
+        translated: String,
+        now_ms: u64,
+    ) {
+        let bytes = translated.len();
+        if bytes == 0 || bytes > MAX_TRANSLATE_CACHE_VALUE_BYTES {
+            return;
+        }
+        self.prune_expired(now_ms);
+        if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
+            if let Some(old) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+        }
+        while self.entries.len() >= MAX_TRANSLATE_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(bytes) > MAX_TRANSLATE_CACHE_BYTES
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back(TranslateCacheEntry {
+            key,
+            scope_tag,
+            translated,
+            bytes,
+            expires_at_ms: now_ms.saturating_add(TRANSLATE_CACHE_TTL_MS),
+        });
+    }
+
+    pub(crate) fn invalidation_gen(&self) -> u64 {
+        self.invalidation_gen
+    }
+
+    pub(crate) fn invalidate_account(&mut self, account_id: &str) {
+        self.invalidation_gen = self.invalidation_gen.wrapping_add(1);
+        let acct_tag = format!("acct:{}", account_id.trim());
+        self.entries.retain(|entry| {
+            entry.scope_tag != acct_tag
+                && !entry.scope_tag.starts_with("win:")
+                && !entry.scope_tag.starts_with("compose:")
+        });
+        self.total_bytes = self.entries.iter().map(|e| e.bytes).sum();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn translate_cache_key(
+    account_scope: &str,
+    backend_fp: &str,
+    target_code: &str,
+    piece_utf8: &str,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"morrow-translate-piece-v1\0");
+    for field in [
+        account_scope.as_bytes(),
+        backend_fp.as_bytes(),
+        target_code.as_bytes(),
+        piece_utf8.as_bytes(),
+    ] {
+        h.update((field.len() as u64).to_le_bytes());
+        h.update(field);
+    }
+    h.finalize().into()
+}
+
+fn scope_matches_removed_account(
+    account_scope: &str,
+    reader_email: Option<&(String, String)>,
+    acct_tag: &str,
+    trimmed_acct: &str,
+) -> bool {
+    account_scope == acct_tag
+        || account_scope.starts_with("win:")
+        || reader_email.is_some_and(|(acct, _)| acct == trimmed_acct)
+}
+
+pub(crate) fn invalidate_account_translate_cache<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    account_id: &str,
+) {
+    let trimmed = account_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let acct_tag = format!("acct:{trimmed}");
+    let (cancelled_origins, cancel_snap) = core.with_state(|state| {
+        state.translate_piece_cache.invalidate_account(trimmed);
+        let mut removed_reqs = Vec::new();
+        state.translate_sources.retain(|req_id, src| {
+            let remove = scope_matches_removed_account(
+                &src.account_scope,
+                src.reader_email.as_ref(),
+                &acct_tag,
+                trimmed,
+            );
+            if remove {
+                removed_reqs.push(req_id.clone());
+            }
+            !remove
+        });
+        if !removed_reqs.is_empty() {
+            state
+                .translate_source_order
+                .retain(|id| !removed_reqs.iter().any(|r| r == id));
+        }
+        let mut cancelled_origins = Vec::new();
+        state.active_translations.retain(|req_id, handle| {
+            let remove = removed_reqs.iter().any(|r| r == req_id)
+                || scope_matches_removed_account(
+                    &handle.account_scope,
+                    handle.reader_email.as_ref(),
+                    &acct_tag,
+                    trimmed,
+                );
+            if remove {
+                handle.cancelled.store(true, Ordering::Release);
+                cancelled_origins.push((req_id.clone(), handle.origin_window_key));
+            }
+            !remove
+        });
+        let cancel_snap = if state.latest_translate_snapshot.as_ref().is_some_and(|s| {
+            removed_reqs.iter().any(|r| r == &s.req_id)
+                || cancelled_origins.iter().any(|(r, _)| r == &s.req_id)
+                || scope_matches_removed_account(
+                    &s.account_scope,
+                    s.reader_email.as_ref(),
+                    &acct_tag,
+                    trimmed,
+                )
+        }) {
+            state
+                .latest_translate_snapshot
+                .take()
+                .and_then(|snap_state| {
+                    if snap_state.pending {
+                        state.next_translate_seq = state.next_translate_seq.saturating_add(1).max(2);
+                        Some(json!({
+                            "seq": state.next_translate_seq,
+                            "kind": "delta",
+                            "reqId": snap_state.req_id,
+                            "pending": false,
+                            "current": snap_state.current,
+                            "total": snap_state.total,
+                            "error": "Translation cancelled.",
+                        }))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        (cancelled_origins, cancel_snap)
+    });
+    for (req_id, origin_window_key) in cancelled_origins {
+        emit_translate_to_origin(
+            core,
+            origin_window_key,
+            json!({
+                "reqId": req_id,
+                "type": "error",
+                "message": "Translation cancelled.",
+            }),
+        );
+    }
+    if let Some(snap) = cancel_snap {
+        broadcast_translate_snapshot(core, snap);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,13 +402,21 @@ fn finalize_cancelled_snapshot_in_state(
 ) -> Option<Value> {
     let mut snap_state = state.latest_translate_snapshot.take()?;
     state.next_translate_seq = state.next_translate_seq.saturating_add(1).max(2);
-    snap_state.snapshot["seq"] = json!(state.next_translate_seq);
-    snap_state.snapshot["pending"] = json!(false);
-    snap_state.snapshot["error"] = json!(cancel_msg);
+    snap_state.seq = state.next_translate_seq;
+    snap_state.pending = false;
+    snap_state.error = cancel_msg.to_owned();
     snap_state.updated_at_ms = now_epoch_ms();
-    let snap = snap_state.snapshot.clone();
+    let delta = json!({
+        "seq": snap_state.seq,
+        "kind": "delta",
+        "reqId": snap_state.req_id,
+        "pending": false,
+        "current": snap_state.current,
+        "total": snap_state.total,
+        "error": snap_state.error,
+    });
     state.latest_translate_snapshot = Some(snap_state);
-    Some(snap)
+    Some(delta)
 }
 
 fn broadcast_translate_snapshot<E: PlatformEffects>(core: &LiveCore<E>, snap: Value) {
@@ -185,7 +461,7 @@ pub(crate) fn cancel_window_tasks<E: PlatformEffects>(core: &LiveCore<E>, window
             review.cancelled.store(true, Ordering::Release);
         }
         let should_finalize_snap = state.latest_translate_snapshot.as_ref().is_some_and(|s| {
-            s.snapshot["pending"].as_bool() == Some(true)
+            s.pending
                 && (cancelled_reqs.iter().any(|id| id == &s.req_id)
                     || (s.owner_window == window_key
                         && !state.active_translations.contains_key(&s.req_id)))
@@ -223,7 +499,7 @@ pub(crate) fn cancel_reader_tasks<E: PlatformEffects>(core: &LiveCore<E>) {
         });
         state.summary_plans.retain(|_, plan| !plan.from_reader);
         let should_finalize_snap = state.latest_translate_snapshot.as_ref().is_some_and(|s| {
-            s.snapshot["pending"].as_bool() == Some(true)
+            s.pending
                 && (cancelled_reqs.iter().any(|id| id == &s.req_id)
                     || (s.from_reader && !state.active_translations.contains_key(&s.req_id)))
         });
@@ -254,10 +530,10 @@ pub(crate) fn maybe_attach_translate_replay_events<E: PlatformEffects>(
     let now = now_epoch_ms();
     let replay = core.with_state(|state| {
         let snap_state = state.latest_translate_snapshot.as_ref()?;
-        let pending = snap_state.snapshot["pending"].as_bool() == Some(true);
+        let pending = snap_state.pending;
         let active = state.active_translations.contains_key(&snap_state.req_id);
         let recent = now.saturating_sub(snap_state.updated_at_ms) <= TRANSLATE_REPLAY_WINDOW_MS;
-        (pending || active || recent).then(|| snap_state.snapshot.clone())
+        (pending || active || recent).then(|| snap_state.to_full_replay_json())
     });
     let Some(snap) = replay else {
         return;
@@ -617,6 +893,7 @@ pub(crate) fn handle_summarize_email<E: PlatformEffects>(
     };
 
     match run_summary_blocking(
+        core,
         &email,
         scope,
         &backend,
@@ -633,7 +910,8 @@ pub(crate) fn handle_summarize_email<E: PlatformEffects>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_summary_blocking(
+fn run_summary_blocking<E: PlatformEffects>(
+    core: &LiveCore<E>,
     email: &Value,
     scope: &str,
     backend: &DraftBackend,
@@ -684,15 +962,8 @@ fn run_summary_blocking(
         }
         let warning_refs: Vec<&str> = call_warnings.iter().map(String::as_str).collect();
 
-        let client = build_ai_http_client().map_err(|_| {
-            super::error_envelope("summary-failed", "Could not initialize AI HTTP client.")
-        })?;
-        let rt = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| {
-                super::error_envelope("summary-failed", "Could not initialize AI network runtime.")
-            })?;
+        let shared = shared_or_build_ai_http(core)
+            .map_err(|msg| super::error_envelope("summary-failed", msg))?;
 
         let run_timeout = if parts.len() == 1 {
             SUMMARY_SINGLE_TIMEOUT
@@ -719,8 +990,7 @@ fn run_summary_blocking(
                 final_on_leaf,
             );
             let summary = execute_summary_turn(
-                &rt,
-                &client,
+                &shared,
                 backend,
                 cancelled,
                 &msgs[0].content,
@@ -761,8 +1031,7 @@ fn run_summary_blocking(
                 })?;
 
                 let summary = execute_summary_turn(
-                    &rt,
-                    &client,
+                    &shared,
                     backend,
                     cancelled,
                     &sys,
@@ -817,8 +1086,7 @@ fn run_summary_blocking(
 
 #[allow(clippy::too_many_arguments)]
 fn execute_summary_turn(
-    rt: &tokio::runtime::Runtime,
-    client: &reqwest::Client,
+    shared: &SharedAiHttp,
     backend: &DraftBackend,
     cancelled: &AtomicBool,
     system_prompt: &str,
@@ -873,11 +1141,11 @@ fn execute_summary_turn(
     };
 
     let mut raw = String::new();
-    let res = rt.block_on(async {
+    let res = shared.rt.handle().block_on(async {
         tokio::time::timeout(
             remaining,
             execute_ai_request(
-                client,
+                &shared.client,
                 backend,
                 system_prompt,
                 user_prompt,
@@ -976,6 +1244,7 @@ pub(crate) struct TranslateSourceState {
     owner_window: WindowKey,
     from_reader: bool,
     reader_email: Option<(String, String)>,
+    account_scope: String,
 }
 
 const MAX_TRANSLATE_SOURCES: usize = 16;
@@ -1128,13 +1397,7 @@ struct OwnedPiece {
 struct TranslateFinalizeGuard<'a, E: PlatformEffects> {
     core: &'a LiveCore<E>,
     origin_window_key: WindowKey,
-    from_reader: bool,
-    reader_email: Option<(String, String)>,
     req_id: String,
-    subject: String,
-    target_lang: Language,
-    original: String,
-    translated: String,
     current: usize,
     total: usize,
     cancelled: Arc<AtomicBool>,
@@ -1146,36 +1409,21 @@ impl<E: PlatformEffects> Drop for TranslateFinalizeGuard<'_, E> {
         if self.terminal_sent {
             return;
         }
-        let still_active =
-            remove_if_same_translate_handle(self.core, &self.req_id, &self.cancelled);
-        if still_active && !self.cancelled.load(Ordering::Acquire) {
-            let msg = "Translation failed unexpectedly.";
-            emit_translate_to_origin(
-                self.core,
-                self.origin_window_key,
-                json!({
-                    "reqId": self.req_id,
-                    "type": "error",
-                    "message": msg,
-                }),
-            );
-            publish_translate_snapshot(
-                self.core,
-                self.origin_window_key,
-                self.from_reader,
-                self.reader_email.clone(),
-                Some(&self.cancelled),
-                &self.req_id,
-                &self.subject,
-                self.target_lang,
-                &self.original,
-                &self.translated,
-                msg,
-                false,
-                self.current,
-                self.total,
-            );
-        }
+        let msg = "Translation failed unexpectedly.";
+        finish_translate_terminal(
+            self.core,
+            self.origin_window_key,
+            &self.req_id,
+            &self.cancelled,
+            self.current,
+            self.total,
+            json!({
+                "reqId": self.req_id,
+                "type": "error",
+                "message": msg,
+            }),
+            msg,
+        );
     }
 }
 
@@ -1199,8 +1447,7 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
 
     let caller_is_reader = from_reader || origin_window_key.window() == Window::Reader;
     let has_nodes = payload.get("nodes").is_some();
-    let allow_translate_switch =
-        !has_nodes && origin_window_key.window() == Window::Translate;
+    let allow_translate_switch = !has_nodes && origin_window_key.window() == Window::Translate;
 
     let caller_reader_email = if caller_is_reader {
         match core.with_state(|state| {
@@ -1243,12 +1490,19 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
         Err(envelope) => return json!({ "value": envelope }),
     };
 
+    let payload_account_id = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let (
         owned_nodes,
         stored_subject,
         effective_origin_key,
         effective_from_reader,
         effective_reader_email,
+        account_scope,
     ) = if has_nodes {
         let raw_nodes = payload["nodes"]
             .as_array()
@@ -1265,12 +1519,20 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
                 })
             })
             .collect();
+        let scope = if let Some((ref acct, _)) = caller_reader_email {
+            format!("acct:{acct}")
+        } else if let Some(acct) = payload_account_id {
+            format!("acct:{acct}")
+        } else {
+            format!("win:{origin_window_key:?}")
+        };
         (
             parsed,
             None,
             origin_window_key,
             caller_is_reader,
             caller_reader_email.clone(),
+            scope,
         )
     } else if let Some(stored) = stored_source {
         (
@@ -1279,6 +1541,7 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
             stored.owner_window,
             stored.from_reader,
             stored.reader_email,
+            stored.account_scope,
         )
     } else {
         unreachable!("missing stored_source rejected above")
@@ -1286,20 +1549,19 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
 
     if owned_nodes.is_empty() {
         if core.live_draft_worker_enabled() {
-            publish_translate_snapshot(
+            begin_translate_snapshot(
                 core,
                 effective_origin_key,
                 effective_from_reader,
                 effective_reader_email,
+                account_scope,
                 None,
                 req_id,
                 stored_subject.as_deref().unwrap_or(""),
                 target_lang,
                 "",
-                "",
-                "",
+                Vec::new(),
                 false,
-                0,
                 0,
             );
         }
@@ -1332,12 +1594,14 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
         .collect();
     let batch_count = owned_batches.len();
     let pieces: usize = owned_batches.iter().map(Vec::len).sum();
+    let node_ids: Vec<String> = owned_nodes.iter().map(|n| n.node_id.clone()).collect();
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let handle = ActiveTranslateHandle {
         origin_window_key: effective_origin_key,
         from_reader: effective_from_reader,
         reader_email: effective_reader_email.clone(),
+        account_scope: account_scope.clone(),
         cancelled: Arc::clone(&cancelled),
     };
     let reader_subject = if effective_from_reader {
@@ -1383,6 +1647,7 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
                 owner_window: effective_origin_key,
                 from_reader: effective_from_reader,
                 reader_email: effective_reader_email.clone(),
+                account_scope: account_scope.clone(),
             },
         );
         if let Some(prev) = state.active_translations.insert(req_id.to_owned(), handle) {
@@ -1424,27 +1689,25 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
             .join("\n\n"),
         TRANSLATE_BODY_CAP_UTF16,
     );
-    publish_translate_snapshot(
+    begin_translate_snapshot(
         core,
         effective_origin_key,
         effective_from_reader,
-        effective_reader_email.clone(),
+        effective_reader_email,
+        account_scope.clone(),
         Some(&cancelled),
         req_id,
         &subject,
         target_lang,
         &original,
-        "",
-        "",
+        node_ids,
         true,
-        0,
         pieces,
     );
 
     let worker_core = core.clone_without_scheduler();
     let req_id_owned = req_id.to_owned();
     let cancel_flag = Arc::clone(&cancelled);
-    let worker_reader_email = effective_reader_email.clone();
     let spawn_res = thread::Builder::new()
         .name("morrow-ai-translate".to_owned())
         .spawn(move || {
@@ -1452,13 +1715,9 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
                 run_live_translate(
                     &worker_core,
                     effective_origin_key,
-                    effective_from_reader,
-                    worker_reader_email,
                     &req_id_owned,
                     target_lang,
-                    subject,
-                    original,
-                    owned_nodes,
+                    account_scope,
                     owned_batches,
                     pieces,
                     cancel_flag,
@@ -1466,23 +1725,25 @@ pub(crate) fn handle_translate_start<E: PlatformEffects>(
             }));
         });
     if spawn_res.is_err() {
-        let still_active = remove_if_same_translate_handle(core, req_id, &cancelled);
-        cancelled.store(true, Ordering::Release);
-        if still_active {
-            let err_snap = core.with_state(|state| {
-                if state
-                    .latest_translate_snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.req_id == req_id && s.snapshot["pending"] == true)
-                {
-                    finalize_cancelled_snapshot_in_state(state, "Could not start translation.")
-                } else {
-                    None
-                }
-            });
-            if let Some(snap) = err_snap {
-                broadcast_translate_snapshot(core, snap);
+        let err_snap = core.with_state(|state| {
+            let still_active = remove_if_same_translate_handle_in_state(state, req_id, &cancelled);
+            cancelled.store(true, Ordering::Release);
+            if still_active
+                && state.latest_translate_snapshot.as_ref().is_some_and(|s| {
+                    s.req_id == req_id
+                        && s.pending
+                        && s.cancelled
+                            .as_ref()
+                            .is_some_and(|c| Arc::ptr_eq(c, &cancelled))
+                })
+            {
+                finalize_cancelled_snapshot_in_state(state, "Could not start translation.")
+            } else {
+                None
             }
+        });
+        if let Some(snap) = err_snap {
+            broadcast_translate_snapshot(core, snap);
         }
         return json!({
             "value": super::error_envelope("translate-worker-unavailable", "Could not start translation.")
@@ -1586,17 +1847,75 @@ pub(crate) fn handle_translate_cancel<E: PlatformEffects>(
     }
 }
 
+#[derive(Clone)]
+struct KeyedPiece {
+    piece: OwnedPiece,
+    cache_key: [u8; 32],
+}
+
+struct TranslateAssemblyState<'a> {
+    origin_window_key: WindowKey,
+    req_id: &'a str,
+    cancelled: &'a Arc<AtomicBool>,
+    planned_ids: &'a HashSet<String>,
+    parent_piece_order: &'a HashMap<String, Vec<String>>,
+    piece_texts: HashMap<String, String>,
+    emitted_nodes: HashSet<String>,
+    finished: usize,
+    completed_nodes: Vec<(String, String)>,
+}
+
+fn emit_completed_piece<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    piece: &OwnedPiece,
+    text: String,
+    asm: &mut TranslateAssemblyState<'_>,
+    guard: &mut TranslateFinalizeGuard<'_, E>,
+) -> bool {
+    if asm.planned_ids.contains(&piece.node_id) {
+        asm.finished += 1;
+        guard.current = asm.finished;
+    }
+    asm.piece_texts.insert(piece.node_id.clone(), text);
+    let Some(required) = asm.parent_piece_order.get(&piece.parent_id) else {
+        return false;
+    };
+    if asm.emitted_nodes.contains(&piece.parent_id)
+        || !required.iter().all(|id| asm.piece_texts.contains_key(id))
+    {
+        return false;
+    }
+    let assembled_node = required
+        .iter()
+        .filter_map(|id| asm.piece_texts.get(id).map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("");
+    asm.emitted_nodes.insert(piece.parent_id.clone());
+    if !asm.cancelled.load(Ordering::Acquire) {
+        emit_translate_to_origin(
+            core,
+            asm.origin_window_key,
+            json!({
+                "reqId": asm.req_id,
+                "type": "node",
+                "nodeId": piece.parent_id,
+                "translatedText": assembled_node,
+                "status": "success",
+            }),
+        );
+        asm.completed_nodes
+            .push((piece.parent_id.clone(), assembled_node));
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_live_translate<E: PlatformEffects>(
     core: &LiveCore<E>,
     origin_window_key: WindowKey,
-    from_reader: bool,
-    reader_email: Option<(String, String)>,
     req_id: &str,
     target_lang: Language,
-    subject: String,
-    original: String,
-    nodes: Vec<OwnedNode>,
+    account_scope: String,
     batches: Vec<Vec<OwnedPiece>>,
     total_pieces: usize,
     cancelled: Arc<AtomicBool>,
@@ -1604,13 +1923,7 @@ fn run_live_translate<E: PlatformEffects>(
     let mut guard = TranslateFinalizeGuard {
         core,
         origin_window_key,
-        from_reader,
-        reader_email,
         req_id: req_id.to_owned(),
-        subject,
-        target_lang,
-        original,
-        translated: String::new(),
         current: 0,
         total: total_pieces,
         cancelled: Arc::clone(&cancelled),
@@ -1631,20 +1944,7 @@ fn run_live_translate<E: PlatformEffects>(
             return;
         }
     };
-    let rt = match Builder::new_current_thread().enable_all().build() {
-        Ok(rt) => rt,
-        Err(_) => {
-            fail_translate_with_guard(&mut guard, "Could not initialize AI network runtime.");
-            return;
-        }
-    };
-    let client = match build_ai_http_client() {
-        Ok(client) => client,
-        Err(_) => {
-            fail_translate_with_guard(&mut guard, "Could not initialize AI HTTP client.");
-            return;
-        }
-    };
+    let backend_fp = backend.fingerprint();
 
     let planned_ids: HashSet<String> = batches
         .iter()
@@ -1658,36 +1958,255 @@ fn run_live_translate<E: PlatformEffects>(
             .or_default()
             .push(piece.node_id.clone());
     }
-    let node_order: Vec<String> = nodes.iter().map(|n| n.node_id.clone()).collect();
-    let mut piece_texts: HashMap<String, String> = HashMap::new();
-    let mut emitted_nodes: HashSet<String> = HashSet::new();
-    let mut translated_by_node: HashMap<String, String> = HashMap::new();
-    let mut finished = 0usize;
 
-    let system_prompt = format!(
-        "Translate each node into {}. Reply with JSON only: {{\"translations\":[{{\"node_id\":string,\"text\":string}}]}}. Keep every node_id unchanged.",
-        target_lang.instruction()
-    );
+    let mut asm = TranslateAssemblyState {
+        origin_window_key,
+        req_id,
+        cancelled: &cancelled,
+        planned_ids: &planned_ids,
+        parent_piece_order: &parent_piece_order,
+        piece_texts: HashMap::new(),
+        emitted_nodes: HashSet::new(),
+        finished: 0,
+        completed_nodes: Vec::new(),
+    };
 
-    for batch in &batches {
-        if cancelled.load(Ordering::Acquire) {
-            guard.terminal_sent = true;
-            return;
+    let mut cached_hits: Vec<(OwnedPiece, String)> = Vec::new();
+    let mut miss_groups: HashMap<[u8; 32], Vec<OwnedPiece>> = HashMap::new();
+    let mut miss_order: Vec<[u8; 32]> = Vec::new();
+    let all_pieces: Vec<OwnedPiece> = batches.into_iter().flatten().collect();
+    let keys_and_pieces: Vec<(OwnedPiece, [u8; 32])> = all_pieces
+        .into_iter()
+        .map(|piece| {
+            let utf8 = String::from_utf16_lossy(&piece.text_utf16);
+            let key = translate_cache_key(&account_scope, &backend_fp, target_lang.code(), &utf8);
+            (piece, key)
+        })
+        .collect();
+
+    let cache_gen = core.with_state(|state| {
+        let gen = state.translate_piece_cache.invalidation_gen();
+        let now = now_epoch_ms();
+        for (piece, key) in keys_and_pieces {
+            if piece.text_utf16.is_empty() {
+                cached_hits.push((piece, String::new()));
+            } else if let Some(hit) = state.translate_piece_cache.get(&key, now) {
+                cached_hits.push((piece, hit));
+            } else {
+                miss_groups
+                    .entry(key)
+                    .or_insert_with(|| {
+                        miss_order.push(key);
+                        Vec::new()
+                    })
+                    .push(piece);
+            }
         }
-        let rows = match translate_batch_recursive(
-            &rt,
-            &client,
-            &backend,
-            &system_prompt,
-            batch,
-            0,
-            &planned_ids,
-            &cancelled,
-            &mut finished,
+        gen
+    });
+
+    if !cached_hits.is_empty() {
+        let prev_finished = asm.finished;
+        asm.completed_nodes.clear();
+        for (piece, text) in cached_hits {
+            if cancelled.load(Ordering::Acquire) {
+                guard.terminal_sent = true;
+                return;
+            }
+            emit_completed_piece(core, &piece, text, &mut asm, &mut guard);
+        }
+        publish_translate_nodes_delta(
+            core,
+            Some(&cancelled),
+            req_id,
+            &asm.completed_nodes,
+            asm.finished,
             total_pieces,
-            &mut guard,
-        ) {
-            Ok(rows) => rows,
+        );
+        if asm.finished > prev_finished && !cancelled.load(Ordering::Acquire) {
+            let percent = if total_pieces > 0 {
+                ((asm.finished as f64 / total_pieces as f64) * 100.0).round() as usize
+            } else {
+                0
+            };
+            emit_translate_to_origin(
+                core,
+                origin_window_key,
+                json!({
+                    "reqId": req_id,
+                    "type": "progress",
+                    "percent": percent,
+                    "current": asm.finished,
+                    "total": total_pieces,
+                }),
+            );
+            if asm.completed_nodes.is_empty() {
+                publish_translate_progress_delta(
+                    core,
+                    Some(&cancelled),
+                    req_id,
+                    asm.finished,
+                    total_pieces,
+                );
+            }
+        }
+    }
+
+    if !miss_order.is_empty() {
+        let mut work_batches: Vec<Vec<KeyedPiece>> = Vec::new();
+        let mut cur_batch: Vec<KeyedPiece> = Vec::new();
+        let mut cur_size: usize = 0;
+        for key in miss_order {
+            let Some(group) = miss_groups.get(&key) else {
+                continue;
+            };
+            let Some(rep) = group.first() else {
+                continue;
+            };
+            let len = rep.text_utf16.len();
+            if !cur_batch.is_empty() && cur_size + len > BATCH_CHARS {
+                work_batches.push(std::mem::take(&mut cur_batch));
+                cur_size = 0;
+            }
+            cur_size += len;
+            cur_batch.push(KeyedPiece {
+                piece: rep.clone(),
+                cache_key: key,
+            });
+        }
+        if !cur_batch.is_empty() {
+            work_batches.push(cur_batch);
+        }
+
+        let shared = match shared_or_build_ai_http(core) {
+            Ok(shared) => shared,
+            Err(msg) => {
+                fail_translate_with_guard(&mut guard, msg);
+                return;
+            }
+        };
+
+        let system_prompt = Arc::new(format!(
+            "Translate each node into {}. Reply with JSON only: {{\"translations\":[{{\"node_id\":string,\"text\":string}}]}}. Keep every node_id unchanged.",
+            target_lang.instruction()
+        ));
+        let backend = Arc::new(backend);
+        let sem = Arc::new(Semaphore::new(MAX_TRANSLATE_CONCURRENCY));
+
+        let concurrent_res = shared.rt.handle().block_on(async {
+            let mut join_set: JoinSet<BatchTranslateResult> = JoinSet::new();
+            for batch in work_batches {
+                let sem_ref = Arc::clone(&sem);
+                let client_ref = shared.client.clone();
+                let backend_ref = Arc::clone(&backend);
+                let prompt_ref = Arc::clone(&system_prompt);
+                let cancel_ref = Arc::clone(&cancelled);
+                join_set.spawn(async move {
+                    translate_batch_async(
+                        &sem_ref,
+                        &client_ref,
+                        &backend_ref,
+                        &prompt_ref,
+                        &batch,
+                        0,
+                        &cancel_ref,
+                    )
+                    .await
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                if cancelled.load(Ordering::Acquire) {
+                    join_set.abort_all();
+                    return Err(DraftStreamError::Cancelled);
+                }
+                let batch_res = match joined {
+                    Ok(res) => res,
+                    Err(join_err) if join_err.is_cancelled() => Err(DraftStreamError::Cancelled),
+                    Err(_) => Err(DraftStreamError::Message(
+                        "Translation failed unexpectedly.".to_owned(),
+                    )),
+                };
+                let rows = match batch_res {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        join_set.abort_all();
+                        return Err(err);
+                    }
+                };
+
+                core.with_state(|state| {
+                    let can_cache = state.translate_piece_cache.invalidation_gen() == cache_gen
+                        && !cancelled.load(Ordering::Acquire)
+                        && state
+                            .active_translations
+                            .get(req_id)
+                            .is_some_and(|entry| Arc::ptr_eq(&entry.cancelled, &cancelled))
+                        && state.translate_sources.contains_key(req_id);
+                    if can_cache {
+                        let now = now_epoch_ms();
+                        for (key, text) in &rows {
+                            state.translate_piece_cache.insert(
+                                *key,
+                                account_scope.clone(),
+                                text.clone(),
+                                now,
+                            );
+                        }
+                    }
+                });
+
+                let prev_finished = asm.finished;
+                asm.completed_nodes.clear();
+                for (key, text) in rows {
+                    let Some(group) = miss_groups.remove(&key) else {
+                        continue;
+                    };
+                    for piece in group {
+                        emit_completed_piece(core, &piece, text.clone(), &mut asm, &mut guard);
+                    }
+                }
+                publish_translate_nodes_delta(
+                    core,
+                    Some(&cancelled),
+                    req_id,
+                    &asm.completed_nodes,
+                    asm.finished,
+                    total_pieces,
+                );
+                if asm.finished > prev_finished && !cancelled.load(Ordering::Acquire) {
+                    let percent = if total_pieces > 0 {
+                        ((asm.finished as f64 / total_pieces as f64) * 100.0).round() as usize
+                    } else {
+                        0
+                    };
+                    emit_translate_to_origin(
+                        core,
+                        origin_window_key,
+                        json!({
+                            "reqId": req_id,
+                            "type": "progress",
+                            "percent": percent,
+                            "current": asm.finished,
+                            "total": total_pieces,
+                        }),
+                    );
+                    if asm.completed_nodes.is_empty() {
+                        publish_translate_progress_delta(
+                            core,
+                            Some(&cancelled),
+                            req_id,
+                            asm.finished,
+                            total_pieces,
+                        );
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        match concurrent_res {
+            Ok(()) => {}
             Err(DraftStreamError::Cancelled) => {
                 guard.terminal_sent = true;
                 return;
@@ -1697,55 +2216,6 @@ fn run_live_translate<E: PlatformEffects>(
                 fail_translate_with_guard(&mut guard, &safe);
                 return;
             }
-        };
-
-        for (piece_id, parent_id, text) in rows {
-            piece_texts.insert(piece_id, text);
-            if let Some(required) = parent_piece_order.get(&parent_id) {
-                if !emitted_nodes.contains(&parent_id)
-                    && required.iter().all(|id| piece_texts.contains_key(id))
-                {
-                    let assembled_node = required
-                        .iter()
-                        .filter_map(|id| piece_texts.get(id).map(String::as_str))
-                        .collect::<Vec<_>>()
-                        .join("");
-                    emitted_nodes.insert(parent_id.clone());
-                    translated_by_node.insert(parent_id.clone(), assembled_node.clone());
-                    guard.translated =
-                        assemble_ordered_translation(&node_order, &translated_by_node);
-                    guard.current = finished;
-                    if !cancelled.load(Ordering::Acquire) {
-                        emit_translate_to_origin(
-                            core,
-                            origin_window_key,
-                            json!({
-                                "reqId": req_id,
-                                "type": "node",
-                                "nodeId": parent_id,
-                                "translatedText": assembled_node,
-                                "status": "success",
-                            }),
-                        );
-                        publish_translate_snapshot(
-                            core,
-                            guard.origin_window_key,
-                            guard.from_reader,
-                            guard.reader_email.clone(),
-                            Some(&cancelled),
-                            req_id,
-                            &guard.subject,
-                            guard.target_lang,
-                            &guard.original,
-                            &guard.translated,
-                            "",
-                            true,
-                            finished,
-                            total_pieces,
-                        );
-                    }
-                }
-            }
         }
     }
 
@@ -1754,63 +2224,42 @@ fn run_live_translate<E: PlatformEffects>(
         return;
     }
 
-    let final_translated = assemble_ordered_translation(&node_order, &translated_by_node);
-    guard.translated = final_translated.clone();
     guard.current = total_pieces;
-    let still_active = remove_if_same_translate_handle(core, req_id, &cancelled);
     guard.terminal_sent = true;
-    if still_active && !cancelled.load(Ordering::Acquire) {
-        emit_translate_to_origin(
-            core,
-            origin_window_key,
-            json!({
-                "reqId": req_id,
-                "type": "done",
-            }),
-        );
-        publish_translate_snapshot(
-            core,
-            guard.origin_window_key,
-            guard.from_reader,
-            guard.reader_email.clone(),
-            Some(&cancelled),
-            req_id,
-            &guard.subject,
-            guard.target_lang,
-            &guard.original,
-            &final_translated,
-            "",
-            false,
-            total_pieces,
-            total_pieces,
-        );
-    }
+    finish_translate_terminal(
+        core,
+        origin_window_key,
+        req_id,
+        &cancelled,
+        total_pieces,
+        total_pieces,
+        json!({
+            "reqId": req_id,
+            "type": "done",
+        }),
+        "",
+    );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn translate_batch_recursive<E: PlatformEffects>(
-    rt: &tokio::runtime::Runtime,
+async fn translate_batch_async(
+    sem: &Semaphore,
     client: &reqwest::Client,
     backend: &DraftBackend,
     system_prompt: &str,
-    batch: &[OwnedPiece],
+    batch: &[KeyedPiece],
     depth: usize,
-    planned_ids: &HashSet<String>,
     cancelled: &AtomicBool,
-    finished: &mut usize,
-    total_pieces: usize,
-    guard: &mut TranslateFinalizeGuard<'_, E>,
-) -> Result<Vec<(String, String, String)>, DraftStreamError> {
+) -> Result<Vec<([u8; 32], String)>, DraftStreamError> {
     if cancelled.load(Ordering::Acquire) {
         return Err(DraftStreamError::Cancelled);
     }
 
     let payload_nodes: Vec<Value> = batch
         .iter()
-        .map(|p| {
+        .map(|item| {
             json!({
-                "node_id": p.node_id,
-                "text": String::from_utf16_lossy(&p.text_utf16),
+                "node_id": item.piece.node_id,
+                "text": String::from_utf16_lossy(&item.piece.text_utf16),
             })
         })
         .collect();
@@ -1828,7 +2277,14 @@ fn translate_batch_recursive<E: PlatformEffects>(
     };
 
     let mut raw = String::new();
-    let res = rt.block_on(async {
+    let res = {
+        let _permit = sem
+            .acquire()
+            .await
+            .map_err(|_| DraftStreamError::Message("Translation pool closed.".to_owned()))?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(DraftStreamError::Cancelled);
+        }
         tokio::time::timeout(
             TRANSLATE_CALL_TIMEOUT,
             execute_ai_request(
@@ -1842,7 +2298,7 @@ fn translate_batch_recursive<E: PlatformEffects>(
             ),
         )
         .await
-    });
+    };
 
     match res {
         Ok(Ok(_meta)) => {}
@@ -1858,7 +2314,7 @@ fn translate_batch_recursive<E: PlatformEffects>(
         return Err(DraftStreamError::Cancelled);
     }
 
-    let recoverable_parse = (|| -> Result<Vec<(String, String, String)>, String> {
+    let recoverable_parse = (|| -> Result<Vec<([u8; 32], String)>, String> {
         let parsed = extract_json_value(&raw)?;
         let rows = parsed
             .get("translations")
@@ -1875,219 +2331,128 @@ fn translate_batch_recursive<E: PlatformEffects>(
                 by_id.insert(id.to_owned(), text);
             }
         }
-        let missing = batch.iter().any(|p| {
-            !p.text_utf16.is_empty() && by_id.get(&p.node_id).is_none_or(String::is_empty)
+        let missing = batch.iter().any(|item| {
+            !item.piece.text_utf16.is_empty()
+                && by_id.get(&item.piece.node_id).is_none_or(String::is_empty)
         });
         if missing {
             return Err("The model omitted this segment.".to_owned());
         }
         let out = batch
             .iter()
-            .map(|p| {
-                let text = if p.text_utf16.is_empty() {
+            .map(|item| {
+                let text = if item.piece.text_utf16.is_empty() {
                     String::new()
                 } else {
-                    by_id.get(&p.node_id).cloned().unwrap_or_default()
+                    by_id.get(&item.piece.node_id).cloned().unwrap_or_default()
                 };
-                (p.node_id.clone(), p.parent_id.clone(), text)
+                (item.cache_key, text)
             })
             .collect();
         Ok(out)
     })();
 
     match recoverable_parse {
-        Ok(rows) => {
-            let planned = batch
-                .iter()
-                .filter(|p| planned_ids.contains(&p.node_id))
-                .count();
-            if planned > 0 {
-                *finished += planned;
-                guard.current = *finished;
-                let percent = if total_pieces > 0 {
-                    ((*finished as f64 / total_pieces as f64) * 100.0).round() as usize
-                } else {
-                    0
-                };
-                if !cancelled.load(Ordering::Acquire) {
-                    emit_translate_to_origin(
-                        guard.core,
-                        guard.origin_window_key,
-                        json!({
-                            "reqId": guard.req_id,
-                            "type": "progress",
-                            "percent": percent,
-                            "current": *finished,
-                            "total": total_pieces,
-                        }),
-                    );
-                    publish_translate_snapshot(
-                        guard.core,
-                        guard.origin_window_key,
-                        guard.from_reader,
-                        guard.reader_email.clone(),
-                        Some(cancelled),
-                        &guard.req_id,
-                        &guard.subject,
-                        guard.target_lang,
-                        &guard.original,
-                        &guard.translated,
-                        "",
-                        true,
-                        *finished,
-                        total_pieces,
-                    );
-                }
-            }
-            Ok(rows)
+        Ok(rows) => Ok(rows),
+        Err(err_msg) => {
+            recover_translate_batch_async(
+                sem,
+                client,
+                backend,
+                system_prompt,
+                batch,
+                depth,
+                cancelled,
+                &err_msg,
+            )
+            .await
         }
-        Err(err_msg) => recover_translate_batch(
-            rt,
-            client,
-            backend,
-            system_prompt,
-            batch,
-            depth,
-            planned_ids,
-            cancelled,
-            finished,
-            total_pieces,
-            guard,
-            &err_msg,
-        ),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn recover_translate_batch<E: PlatformEffects>(
-    rt: &tokio::runtime::Runtime,
-    client: &reqwest::Client,
-    backend: &DraftBackend,
-    system_prompt: &str,
-    batch: &[OwnedPiece],
-    depth: usize,
-    planned_ids: &HashSet<String>,
-    cancelled: &AtomicBool,
-    finished: &mut usize,
-    total_pieces: usize,
-    guard: &mut TranslateFinalizeGuard<'_, E>,
-    err_msg: &str,
-) -> Result<Vec<(String, String, String)>, DraftStreamError> {
-    if cancelled.load(Ordering::Acquire) {
-        return Err(DraftStreamError::Cancelled);
-    }
-    if batch.len() > 1 {
-        let mid = batch.len() / 2;
-        let mut left = translate_batch_recursive(
-            rt,
-            client,
-            backend,
-            system_prompt,
-            &batch[..mid],
-            depth + 1,
-            planned_ids,
-            cancelled,
-            finished,
-            total_pieces,
-            guard,
-        )?;
-        let right = translate_batch_recursive(
-            rt,
-            client,
-            backend,
-            system_prompt,
-            &batch[mid..],
-            depth + 1,
-            planned_ids,
-            cancelled,
-            finished,
-            total_pieces,
-            guard,
-        )?;
-        left.extend(right);
-        return Ok(left);
-    }
+type BatchTranslateResult = Result<Vec<([u8; 32], String)>, DraftStreamError>;
+type AsyncRecoverFuture<'a> = Pin<Box<dyn Future<Output = BatchTranslateResult> + Send + 'a>>;
 
-    if let Some(piece) = batch.first() {
-        if depth < 6 && piece.text_utf16.len() > 1 {
-            let cap = (piece.text_utf16.len() / 2).max(1) as f64;
-            let smaller = split_segment(&piece.text_utf16, cap);
-            let shrinks = smaller.len() > 1
-                && smaller
-                    .iter()
-                    .all(|part| part.len() < piece.text_utf16.len());
-            if shrinks {
-                let children: Vec<OwnedPiece> = smaller
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, part)| OwnedPiece {
-                        node_id: format!("{}.{index}", piece.node_id),
-                        parent_id: piece.parent_id.clone(),
-                        text_utf16: part,
-                    })
-                    .collect();
-                let rows = translate_batch_recursive(
-                    rt,
-                    client,
-                    backend,
-                    system_prompt,
-                    &children,
-                    depth + 1,
-                    planned_ids,
-                    cancelled,
-                    finished,
-                    total_pieces,
-                    guard,
-                )?;
-                if planned_ids.contains(&piece.node_id) {
-                    *finished += 1;
-                    guard.current = *finished;
-                    let percent = if total_pieces > 0 {
-                        ((*finished as f64 / total_pieces as f64) * 100.0).round() as usize
-                    } else {
-                        0
-                    };
-                    if !cancelled.load(Ordering::Acquire) {
-                        emit_translate_to_origin(
-                            guard.core,
-                            guard.origin_window_key,
-                            json!({
-                                "reqId": guard.req_id,
-                                "type": "progress",
-                                "percent": percent,
-                                "current": *finished,
-                                "total": total_pieces,
-                            }),
-                        );
-                        publish_translate_snapshot(
-                            guard.core,
-                            guard.origin_window_key,
-                            guard.from_reader,
-                            guard.reader_email.clone(),
-                            Some(cancelled),
-                            &guard.req_id,
-                            &guard.subject,
-                            guard.target_lang,
-                            &guard.original,
-                            &guard.translated,
-                            "",
-                            true,
-                            *finished,
-                            total_pieces,
-                        );
-                    }
+#[allow(clippy::too_many_arguments)]
+fn recover_translate_batch_async<'a>(
+    sem: &'a Semaphore,
+    client: &'a reqwest::Client,
+    backend: &'a DraftBackend,
+    system_prompt: &'a str,
+    batch: &'a [KeyedPiece],
+    depth: usize,
+    cancelled: &'a AtomicBool,
+    err_msg: &'a str,
+) -> AsyncRecoverFuture<'a> {
+    Box::pin(async move {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(DraftStreamError::Cancelled);
+        }
+        if batch.len() > 1 {
+            let mid = batch.len() / 2;
+            let mut left = translate_batch_async(
+                sem,
+                client,
+                backend,
+                system_prompt,
+                &batch[..mid],
+                depth + 1,
+                cancelled,
+            )
+            .await?;
+            let right = translate_batch_async(
+                sem,
+                client,
+                backend,
+                system_prompt,
+                &batch[mid..],
+                depth + 1,
+                cancelled,
+            )
+            .await?;
+            left.extend(right);
+            return Ok(left);
+        }
+
+        if let Some(item) = batch.first() {
+            if depth < 6 && item.piece.text_utf16.len() > 1 {
+                let cap = (item.piece.text_utf16.len() / 2).max(1) as f64;
+                let smaller = split_segment(&item.piece.text_utf16, cap);
+                let shrinks = smaller.len() > 1
+                    && smaller
+                        .iter()
+                        .all(|part| part.len() < item.piece.text_utf16.len());
+                if shrinks {
+                    let children: Vec<KeyedPiece> = smaller
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, part)| KeyedPiece {
+                            piece: OwnedPiece {
+                                node_id: format!("{}.{index}", item.piece.node_id),
+                                parent_id: item.piece.parent_id.clone(),
+                                text_utf16: part,
+                            },
+                            cache_key: item.cache_key,
+                        })
+                        .collect();
+                    let rows = translate_batch_async(
+                        sem,
+                        client,
+                        backend,
+                        system_prompt,
+                        &children,
+                        depth + 1,
+                        cancelled,
+                    )
+                    .await?;
+                    let joined: String = rows.into_iter().map(|(_, t)| t).collect();
+                    return Ok(vec![(item.cache_key, joined)]);
                 }
-                let joined: String = rows.into_iter().map(|(_, _, t)| t).collect();
-                return Ok(vec![(
-                    piece.node_id.clone(),
-                    piece.parent_id.clone(),
-                    joined,
-                )]);
             }
         }
-    }
 
-    Err(DraftStreamError::Message(err_msg.to_owned()))
+        Err(DraftStreamError::Message(err_msg.to_owned()))
+    })
 }
 
 fn assemble_ordered_translation(
@@ -2102,58 +2467,96 @@ fn assemble_ordered_translation(
         .join("\n\n")
 }
 
-fn remove_if_same_translate_handle<E: PlatformEffects>(
-    core: &LiveCore<E>,
+fn remove_if_same_translate_handle_in_state(
+    state: &mut super::LiveState,
     req_id: &str,
     cancelled: &Arc<AtomicBool>,
 ) -> bool {
-    core.with_state(|state| {
-        if state
-            .active_translations
-            .get(req_id)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.cancelled, cancelled))
-        {
-            state.active_translations.remove(req_id);
-            true
-        } else {
-            false
+    if state
+        .active_translations
+        .get(req_id)
+        .is_some_and(|entry| Arc::ptr_eq(&entry.cancelled, cancelled))
+    {
+        state.active_translations.remove(req_id);
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_translate_terminal<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    origin_window_key: WindowKey,
+    req_id: &str,
+    cancelled: &Arc<AtomicBool>,
+    current: usize,
+    total: usize,
+    origin_payload: Value,
+    error: &str,
+) {
+    let (should_emit_origin, delta) = core.with_state(|state| {
+        let still_active = remove_if_same_translate_handle_in_state(state, req_id, cancelled);
+        if !still_active || cancelled.load(Ordering::Acquire) {
+            return (false, None);
         }
-    })
+        let delta = state
+            .latest_translate_snapshot
+            .as_mut()
+            .filter(|s| {
+                s.req_id == req_id
+                    && s.cancelled
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, cancelled))
+            })
+            .map(|snap_state| {
+                state.next_translate_seq = state.next_translate_seq.saturating_add(1).max(2);
+                let seq = state.next_translate_seq;
+                snap_state.seq = seq;
+                snap_state.pending = false;
+                snap_state.current = current;
+                snap_state.total = total;
+                snap_state.error = error.to_owned();
+                snap_state.updated_at_ms = now_epoch_ms();
+                json!({
+                    "seq": seq,
+                    "kind": "delta",
+                    "reqId": req_id,
+                    "pending": false,
+                    "current": current,
+                    "total": total,
+                    "error": error,
+                })
+            });
+        (true, delta)
+    });
+    if should_emit_origin {
+        emit_translate_to_origin(core, origin_window_key, origin_payload);
+    }
+    if let Some(delta) = delta {
+        broadcast_translate_snapshot(core, delta);
+    }
 }
 
 fn fail_translate_with_guard<E: PlatformEffects>(
     guard: &mut TranslateFinalizeGuard<'_, E>,
     message: &str,
 ) {
-    let still_active = remove_if_same_translate_handle(guard.core, &guard.req_id, &guard.cancelled);
     guard.terminal_sent = true;
-    if still_active && !guard.cancelled.load(Ordering::Acquire) {
-        emit_translate_to_origin(
-            guard.core,
-            guard.origin_window_key,
-            json!({
-                "reqId": guard.req_id,
-                "type": "error",
-                "message": message,
-            }),
-        );
-        publish_translate_snapshot(
-            guard.core,
-            guard.origin_window_key,
-            guard.from_reader,
-            guard.reader_email.clone(),
-            Some(&guard.cancelled),
-            &guard.req_id,
-            &guard.subject,
-            guard.target_lang,
-            &guard.original,
-            &guard.translated,
-            message,
-            false,
-            guard.current,
-            guard.total,
-        );
-    }
+    finish_translate_terminal(
+        guard.core,
+        guard.origin_window_key,
+        &guard.req_id,
+        &guard.cancelled,
+        guard.current,
+        guard.total,
+        json!({
+            "reqId": guard.req_id,
+            "type": "error",
+            "message": message,
+        }),
+        message,
+    );
 }
 
 fn emit_translate_to_origin<E: PlatformEffects>(
@@ -2175,52 +2578,208 @@ fn emit_translate_to_origin<E: PlatformEffects>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn publish_translate_snapshot<E: PlatformEffects>(
+fn begin_translate_snapshot<E: PlatformEffects>(
     core: &LiveCore<E>,
     owner_window: WindowKey,
     from_reader: bool,
     reader_email: Option<(String, String)>,
-    cancelled: Option<&AtomicBool>,
+    account_scope: String,
+    cancelled: Option<&Arc<AtomicBool>>,
     req_id: &str,
     subject: &str,
     target_lang: Language,
     original: &str,
-    translated: &str,
-    error: &str,
+    node_ids: Vec<String>,
     pending: bool,
-    current: usize,
     total: usize,
 ) {
     let snap = core.with_state(|state| {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return None;
+        if let Some(flag) = cancelled {
+            if flag.load(Ordering::Acquire) {
+                return None;
+            }
+            if !state
+                .active_translations
+                .get(req_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.cancelled, flag))
+            {
+                return None;
+            }
         }
+        let same_req_id = state
+            .latest_translate_snapshot
+            .as_ref()
+            .is_some_and(|s| s.req_id == req_id);
         state.next_translate_seq = state.next_translate_seq.saturating_add(1).max(2);
-        let snap = json!({
-            "seq": state.next_translate_seq,
+        let seq = state.next_translate_seq;
+        let mut ev = json!({
+            "seq": seq,
+            "kind": "reset",
             "reqId": req_id,
             "subject": subject,
             "language": target_lang.label(),
             "targetLanguage": target_lang.code(),
-            "original": original,
-            "translated": translated,
-            "error": error,
+            "nodeIds": node_ids,
             "pending": pending,
-            "current": current,
+            "current": 0,
             "total": total,
+            "error": "",
         });
+        if !same_req_id {
+            ev["original"] = json!(original);
+        }
         state.latest_translate_snapshot = Some(TranslateSnapState {
+            seq,
             req_id: req_id.to_owned(),
             owner_window,
             from_reader,
             reader_email,
+            account_scope,
+            cancelled: cancelled.cloned(),
+            subject: subject.to_owned(),
+            language: target_lang.label().to_owned(),
+            target_language: target_lang.code().to_owned(),
+            original: original.to_owned(),
+            node_ids,
+            nodes: HashMap::new(),
+            error: String::new(),
+            pending,
+            current: 0,
+            total,
             updated_at_ms: now_epoch_ms(),
-            snapshot: snap.clone(),
         });
-        Some(snap)
+        Some(ev)
     });
     if let Some(snap) = snap {
         broadcast_translate_snapshot(core, snap);
+    }
+}
+
+fn publish_translate_nodes_delta<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    cancelled: Option<&Arc<AtomicBool>>,
+    req_id: &str,
+    completed: &[(String, String)],
+    current: usize,
+    total: usize,
+) {
+    if completed.is_empty() {
+        return;
+    }
+    let deltas: Vec<Value> = core
+        .with_state(|state| {
+            if let Some(flag) = cancelled {
+                if flag.load(Ordering::Acquire) {
+                    return None;
+                }
+                if !state
+                    .active_translations
+                    .get(req_id)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.cancelled, flag))
+                {
+                    return None;
+                }
+            }
+            let snap_state = state.latest_translate_snapshot.as_mut().filter(|s| {
+                s.req_id == req_id
+                    && cancelled
+                        .is_none_or(|flag| s.cancelled.as_ref().is_some_and(|c| Arc::ptr_eq(c, flag)))
+            })?;
+            let now = now_epoch_ms();
+            snap_state.current = current;
+            snap_state.total = total;
+            snap_state.updated_at_ms = now;
+            if completed.len() <= 2 {
+                let mut out = Vec::with_capacity(completed.len());
+                for (node_id, translated_text) in completed {
+                    state.next_translate_seq = state.next_translate_seq.saturating_add(1).max(2);
+                    let seq = state.next_translate_seq;
+                    snap_state.seq = seq;
+                    snap_state
+                        .nodes
+                        .insert(node_id.clone(), translated_text.clone());
+                    out.push(json!({
+                        "seq": seq,
+                        "kind": "delta",
+                        "reqId": req_id,
+                        "nodeId": node_id,
+                        "translatedText": translated_text,
+                        "pending": true,
+                        "current": current,
+                        "total": total,
+                    }));
+                }
+                Some(out)
+            } else {
+                state.next_translate_seq = state.next_translate_seq.saturating_add(1).max(2);
+                let seq = state.next_translate_seq;
+                snap_state.seq = seq;
+                let mut delta_nodes = serde_json::Map::with_capacity(completed.len());
+                for (node_id, translated_text) in completed {
+                    snap_state
+                        .nodes
+                        .insert(node_id.clone(), translated_text.clone());
+                    delta_nodes.insert(node_id.clone(), json!(translated_text));
+                }
+                Some(vec![json!({
+                    "seq": seq,
+                    "kind": "delta",
+                    "reqId": req_id,
+                    "nodes": Value::Object(delta_nodes),
+                    "pending": true,
+                    "current": current,
+                    "total": total,
+                })])
+            }
+        })
+        .unwrap_or_default();
+    for delta in deltas {
+        broadcast_translate_snapshot(core, delta);
+    }
+}
+
+fn publish_translate_progress_delta<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    cancelled: Option<&Arc<AtomicBool>>,
+    req_id: &str,
+    current: usize,
+    total: usize,
+) {
+    let delta = core.with_state(|state| {
+        if let Some(flag) = cancelled {
+            if flag.load(Ordering::Acquire) {
+                return None;
+            }
+            if !state
+                .active_translations
+                .get(req_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.cancelled, flag))
+            {
+                return None;
+            }
+        }
+        let snap_state = state.latest_translate_snapshot.as_mut().filter(|s| {
+            s.req_id == req_id
+                && cancelled
+                    .is_none_or(|flag| s.cancelled.as_ref().is_some_and(|c| Arc::ptr_eq(c, flag)))
+        })?;
+        state.next_translate_seq = state.next_translate_seq.saturating_add(1).max(2);
+        let seq = state.next_translate_seq;
+        snap_state.seq = seq;
+        snap_state.current = current;
+        snap_state.total = total;
+        snap_state.updated_at_ms = now_epoch_ms();
+        Some(json!({
+            "seq": seq,
+            "kind": "delta",
+            "reqId": req_id,
+            "pending": true,
+            "current": current,
+            "total": total,
+        }))
+    });
+    if let Some(delta) = delta {
+        broadcast_translate_snapshot(core, delta);
     }
 }
 
@@ -2408,34 +2967,57 @@ fn handle_selection_translate<E: PlatformEffects>(
         review.target.instruction()
     );
 
-    let output = match run_single_ai_call(
-        &backend,
-        &system_prompt,
+    let sel_scope = format!(
+        "compose:{:?}:{}",
+        window_key,
+        review.source.map_or("auto", |l| l.code())
+    );
+    let cache_key = translate_cache_key(
+        &sel_scope,
+        &backend.fingerprint(),
+        review.target.code(),
         &review.text,
-        &review.cancelled,
-        0.0,
-        Some(TRANSLATE_MAX_TOKENS),
-        64 * 1024,
-        SELECTION_TIMEOUT,
-        true,
-    ) {
-        Ok(text) => text,
-        Err(DraftStreamError::Cancelled) => {
-            retire_selection_review(core, window_key, req_token);
-            return json!({ "value": { "ok": false, "message": SELECTION_STALE_MSG } });
-        }
-        Err(_) => {
-            let still_valid =
-                verify_selection_review(core, window_key, req_token, now_epoch_ms(), None)
-                    .is_some();
-            retire_selection_review(core, window_key, req_token);
-            return json!({
-                "value": {
-                    "ok": false,
-                    "message": if still_valid { SELECTION_FAILED_MSG } else { SELECTION_STALE_MSG }
-                }
-            });
-        }
+    );
+    let (cached_output, cache_gen) = core.with_state(|state| {
+        (
+            state.translate_piece_cache.get(&cache_key, now_epoch_ms()),
+            state.translate_piece_cache.invalidation_gen(),
+        )
+    });
+    let (output, from_cache) = if let Some(hit) = cached_output {
+        (hit, true)
+    } else {
+        let out = match run_single_ai_call(
+            core,
+            &backend,
+            &system_prompt,
+            &review.text,
+            &review.cancelled,
+            0.0,
+            Some(TRANSLATE_MAX_TOKENS),
+            64 * 1024,
+            SELECTION_TIMEOUT,
+            true,
+        ) {
+            Ok(text) => text,
+            Err(DraftStreamError::Cancelled) => {
+                retire_selection_review(core, window_key, req_token);
+                return json!({ "value": { "ok": false, "message": SELECTION_STALE_MSG } });
+            }
+            Err(_) => {
+                let still_valid =
+                    verify_selection_review(core, window_key, req_token, now_epoch_ms(), None)
+                        .is_some();
+                retire_selection_review(core, window_key, req_token);
+                return json!({
+                    "value": {
+                        "ok": false,
+                        "message": if still_valid { SELECTION_FAILED_MSG } else { SELECTION_STALE_MSG }
+                    }
+                });
+            }
+        };
+        (out, false)
     };
 
     if verify_selection_review(
@@ -2464,6 +3046,14 @@ fn handle_selection_translate<E: PlatformEffects>(
                 && !entry.cancelled.load(Ordering::Acquire)
             {
                 entry.phase = SelectionPhase::Translated;
+                if !from_cache && state.translate_piece_cache.invalidation_gen() == cache_gen {
+                    state.translate_piece_cache.insert(
+                        cache_key,
+                        sel_scope,
+                        output.clone(),
+                        now_epoch_ms(),
+                    );
+                }
                 return true;
             }
         }
@@ -2636,6 +3226,7 @@ fn handle_compose_attachment_promise<E: PlatformEffects>(
             }
 
             let output = match run_single_ai_call(
+                core,
                 &backend,
                 PROMISE_INSTRUCTIONS,
                 &review.text,
@@ -2757,7 +3348,8 @@ fn is_valid_promise_text(text: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_single_ai_call(
+fn run_single_ai_call<E: PlatformEffects>(
+    core: &LiveCore<E>,
     backend: &DraftBackend,
     system_prompt: &str,
     user_prompt: &str,
@@ -2771,15 +3363,8 @@ fn run_single_ai_call(
     if cancelled.load(Ordering::Acquire) {
         return Err(DraftStreamError::Cancelled);
     }
-    let client = build_ai_http_client().map_err(|_| {
-        DraftStreamError::Message("Could not initialize AI HTTP client.".to_owned())
-    })?;
-    let rt = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| {
-            DraftStreamError::Message("Could not initialize AI network runtime.".to_owned())
-        })?;
+    let shared =
+        shared_or_build_ai_http(core).map_err(|msg| DraftStreamError::Message(msg.to_owned()))?;
     let opts = AiRequestOptions {
         temperature,
         max_tokens,
@@ -2790,11 +3375,11 @@ fn run_single_ai_call(
         chatgpt_timeout_msg: "ChatGPT connection was interrupted. Retry when ready.",
     };
     let mut output = String::new();
-    let res = rt.block_on(async {
+    let res = shared.rt.handle().block_on(async {
         tokio::time::timeout(
             timeout,
             execute_ai_request(
-                &client,
+                &shared.client,
                 backend,
                 system_prompt,
                 user_prompt,
@@ -2938,9 +3523,16 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::{json, Value};
 
-    use super::super::{
-        is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore,
-        MemorySandboxSecrets, PlatformEffects, MAIL_DB,
+    use super::{
+        finish_translate_terminal,
+        super::{
+            ai_draft_write::{
+                execute_ai_request, resolve_draft_backend, shared_or_build_ai_http,
+                AiRequestOptions, EnvOverrides,
+            },
+            is_allowed_readable_file, ClipboardOutput, ExternalUrlOutput, LiveCore,
+            MemorySandboxSecrets, PlatformEffects, MAIL_DB,
+        },
     };
 
     #[derive(Default)]
@@ -3497,10 +4089,32 @@ mod tests {
                 evs.iter()
                     .any(|e| e["payload"]["reqId"] == "tr-ok" && e["payload"]["pending"] == false)
             });
+        let reset_ev = &win_events[0]["payload"];
+        assert_eq!(reset_ev["kind"], "reset", "{win_events:?}");
+        assert_eq!(reset_ev["subject"], "Hello Subject");
+        assert!(win_events.iter().any(|e| {
+            e["payload"]["kind"] == "delta"
+                && e["payload"]["nodeId"] == "n1"
+                && e["payload"]["translatedText"] == "譯:Hello"
+        }));
+        assert!(win_events.iter().any(|e| {
+            e["payload"]["kind"] == "delta"
+                && e["payload"]["nodeId"] == "n2"
+                && e["payload"]["translatedText"] == "譯:World"
+        }));
         let final_snap = win_events.last().unwrap()["payload"].clone();
-        assert_eq!(final_snap["translated"], "譯:Hello\n\n譯:World");
-        assert_eq!(final_snap["subject"], "Hello Subject");
+        assert_eq!(final_snap["kind"], "delta");
+        assert!(final_snap.get("original").is_none());
+        assert!(final_snap.get("translated").is_none());
         assert!(final_snap["seq"].as_u64().unwrap() >= 2);
+        let replay_ok = core.reply_for_key(
+            WindowKey::Translate(21),
+            &json!({ "operation": "subscribe", "channel": "translate:update" }),
+        );
+        assert_eq!(
+            replay_ok["events"][0]["payload"]["translated"],
+            "譯:Hello\n\n譯:World"
+        );
 
         // 3. Stalled HTTP translation cancelled directly from Window::Translate aborts <1s & unlocks BOTH windows!
         let aborted = Arc::new(AtomicBool::new(false));
@@ -3932,9 +4546,13 @@ mod tests {
             evs.iter()
                 .any(|e| e["payload"]["reqId"] == "tr-sw-1" && e["payload"]["pending"] == false)
         });
-        let en_final = &en_evs.last().unwrap()["payload"];
-        assert_eq!(en_final["translated"], "EN:Hello", "{en_evs:?}");
-        assert_eq!(en_final["targetLanguage"], "en");
+        assert_eq!(en_evs[0]["payload"]["kind"], "reset", "{en_evs:?}");
+        assert_eq!(en_evs[0]["payload"]["targetLanguage"], "en");
+        assert!(en_evs.iter().any(|e| {
+            e["payload"]["kind"] == "delta"
+                && e["payload"]["nodeId"] == "n1"
+                && e["payload"]["translatedText"] == "EN:Hello"
+        }));
 
         // Switch target language from Window::Translate without re-sending nodes!
         let switched = core.reply_for_key(
@@ -3946,17 +4564,36 @@ mod tests {
         );
         assert_eq!(switched["value"]["success"], true, "{switched}");
         assert_eq!(switched["value"]["data"]["targetLanguage"], "ja");
-        let ja_evs = collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
-            evs.iter().any(|e| {
-                e["payload"]["reqId"] == "tr-sw-1"
-                    && e["payload"]["targetLanguage"] == "ja"
-                    && e["payload"]["pending"] == false
-            })
-        });
-        let ja_final = &ja_evs.last().unwrap()["payload"];
-        assert_eq!(ja_final["translated"], "JA:Hello", "{ja_final}");
-        assert_eq!(ja_final["language"], "Japanese");
-        assert_eq!(ja_final["subject"], "Switch Test");
+        let mut ja_evs = switched["events"].as_array().cloned().unwrap_or_default();
+        if !ja_evs
+            .iter()
+            .any(|e| e["payload"]["reqId"] == "tr-sw-1" && e["payload"]["pending"] == false)
+        {
+            ja_evs.extend(collect_events_until(
+                &core,
+                translate_key,
+                Duration::from_secs(3),
+                |evs| {
+                    evs.iter().any(|e| {
+                        e["payload"]["reqId"] == "tr-sw-1" && e["payload"]["pending"] == false
+                    })
+                },
+            ));
+        }
+        let ja_reset = &ja_evs[0]["payload"];
+        assert_eq!(ja_reset["kind"], "reset", "{ja_evs:?}");
+        assert_eq!(ja_reset["language"], "Japanese");
+        assert_eq!(ja_reset["targetLanguage"], "ja");
+        assert_eq!(ja_reset["subject"], "Switch Test");
+        assert!(
+            ja_reset.get("original").is_none(),
+            "same-reqId language switch reset must omit original: {ja_reset}"
+        );
+        assert!(ja_evs.iter().any(|e| {
+            e["payload"]["kind"] == "delta"
+                && e["payload"]["nodeId"] == "n1"
+                && e["payload"]["translatedText"] == "JA:Hello"
+        }));
 
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
@@ -4040,7 +4677,7 @@ mod tests {
             })
         });
         assert_eq!(
-            main_evs.last().unwrap()["payload"]["original"],
+            main_evs[0]["payload"]["original"],
             "Confidential Main Body"
         );
 
@@ -4111,15 +4748,14 @@ mod tests {
         assert_eq!(tr_switch["value"]["success"], true, "{tr_switch}");
         let switch_evs = collect_events_until(&core, translate_key, Duration::from_secs(3), |evs| {
             evs.iter().any(|e| {
-                e["payload"]["reqId"] == "tr-main-secret"
-                    && e["payload"]["targetLanguage"] == "ja"
-                    && e["payload"]["pending"] == false
+                e["payload"]["reqId"] == "tr-main-secret" && e["payload"]["pending"] == false
             })
         });
-        assert_eq!(
-            switch_evs.last().unwrap()["payload"]["translated"],
-            "譯:Confidential Main Body"
-        );
+        assert!(switch_evs.iter().any(|e| {
+            e["payload"]["kind"] == "delta"
+                && e["payload"]["nodeId"] == "n1"
+                && e["payload"]["translatedText"] == "譯:Confidential Main Body"
+        }));
 
         // 5. Reader-owned translation is isolated from other Reader windows, switched Reader messages, and Main.
         let r1_start = core.reply_for_key(
@@ -4283,7 +4919,7 @@ mod tests {
             s.active_translations.is_empty()
                 && s.latest_translate_snapshot
                     .as_ref()
-                    .is_none_or(|snap| snap.snapshot["pending"] == false)
+                    .is_none_or(|snap| !snap.pending)
         }));
         let cancel_evs = core.with_session(|s| s.drain_window(translate_open));
         assert_eq!(cancel_evs.len(), 1, "expected single terminal update: {cancel_evs:?}");
@@ -4378,7 +5014,7 @@ mod tests {
             s.active_translations.contains_key("tr-main-keep")
                 && s.latest_translate_snapshot
                     .as_ref()
-                    .is_some_and(|snap| snap.req_id == "tr-main-keep" && snap.snapshot["pending"] == true)
+                    .is_some_and(|snap| snap.req_id == "tr-main-keep" && snap.pending)
         }));
         assert!(core
             .with_session(|s| s.drain_window(translate_open))
@@ -4391,5 +5027,491 @@ mod tests {
         assert_eq!(cancel_keep["value"]["cancelled"], true);
         srv3.join().unwrap();
         assert!(aborted3.load(Ordering::SeqCst));
+    }
+
+    fn try_read_http_request(stream: &mut TcpStream) -> Option<(String, String)> {
+        stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let header_end;
+        loop {
+            let n = match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| val.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
+        Some((headers, body))
+    }
+
+    #[test]
+    fn shared_ai_http_keepalive_survives_overlapping_request_return_and_drops_cleanly() {
+        let dir = temp_profile();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let (req1_done_srv_tx, req1_done_srv_rx) = mpsc::channel();
+        let (req2_borrowed_tx, req2_borrowed_rx) = mpsc::channel();
+        let (release_req2_tx, release_req2_rx) = mpsc::channel();
+
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+
+            let (_hdr1, _body1) = try_read_http_request(&mut stream).unwrap();
+            let p1 = json!({
+                "choices": [{ "message": { "content": "ok-1" }, "finish_reason": "stop" }]
+            })
+            .to_string();
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{p1}",
+                p1.len()
+            );
+            stream.write_all(r1.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            req1_done_srv_tx.send(()).unwrap();
+
+            // Must borrow the exact same keep-alive socket for request 2 (zero second accept).
+            let (_hdr2, _body2) = try_read_http_request(&mut stream).unwrap();
+            req2_borrowed_tx.send(()).unwrap();
+            release_req2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let p2 = json!({
+                "choices": [{ "message": { "content": "ok-2" }, "finish_reason": "stop" }]
+            })
+            .to_string();
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{p2}",
+                p2.len()
+            );
+            stream.write_all(r2.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let core = LiveCore::new(dir.path().to_owned(), AiTestEffects::default()).unwrap();
+        core.enable_live_draft_worker();
+        write_api_key_config(&core, &format!("http://{addr}/v1"), "test-model");
+        let backend = resolve_draft_backend(&core, &EnvOverrides::runtime()).unwrap();
+
+        let (req1_returned_conn_tx, req1_returned_conn_rx) = mpsc::channel();
+        let (allow_req1_exit_tx, allow_req1_exit_rx) = mpsc::channel();
+        let core1 = core.clone();
+        let t1 = thread::spawn(move || {
+            let shared1 = shared_or_build_ai_http(&core1).unwrap();
+            let cancel1 = AtomicBool::new(false);
+            let opts = AiRequestOptions {
+                temperature: 0.0,
+                max_tokens: Some(64),
+                max_stream_bytes: 64 * 1024,
+                chunk_timeout: Duration::from_secs(5),
+                connect_timeout_msg: "connect timeout",
+                stream_timeout_msg: "stream timeout",
+                chatgpt_timeout_msg: "chatgpt timeout",
+            };
+            let mut out1 = String::new();
+            let res1 = shared1.rt.handle().block_on(execute_ai_request(
+                &shared1.client,
+                &backend,
+                "sys",
+                "req-1",
+                &opts,
+                &cancel1,
+                |piece| out1.push_str(piece),
+            ));
+            assert!(res1.is_ok(), "req-1 execute_ai_request failed");
+            assert_eq!(out1, "ok-1");
+            req1_returned_conn_tx.send(()).unwrap();
+            allow_req1_exit_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        });
+
+        req1_done_srv_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        req1_returned_conn_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+
+        let compose_key = WindowKey::Compose(11);
+        let prep = core.reply_for_key(
+            compose_key,
+            &json!({
+                "channel": "compose:translateSelection",
+                "payload": {
+                    "action": "prepare",
+                    "text": "Please confirm receipt",
+                    "source": "en",
+                    "target": "ja"
+                }
+            }),
+        );
+        assert_eq!(prep["value"]["ok"], true, "{prep}");
+        let tok = prep["value"]["token"].as_str().unwrap().to_owned();
+
+        let core2 = core.clone();
+        let t2 = thread::spawn(move || {
+            core2.reply_for_key(
+                compose_key,
+                &json!({
+                    "channel": "compose:translateSelection",
+                    "payload": { "action": "translate", "token": tok }
+                }),
+            )
+        });
+
+        // Request 2 has borrowed Request 1's keep-alive connection and is awaiting its response.
+        req2_borrowed_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        // Request 1 exits completely while Request 2 is mid-flight on the borrowed connection.
+        allow_req1_exit_tx.send(()).unwrap();
+        t1.join().unwrap();
+
+        release_req2_tx.send(()).unwrap();
+        let tr2 = t2.join().unwrap();
+        assert_eq!(tr2["value"]["ok"], true, "{tr2}");
+        assert_eq!(tr2["value"]["text"], "ok-2");
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        drop(core);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn remove_account_during_inflight_translate_and_selection_blocks_cache_writeback_and_clears_snapshot(
+    ) {
+        let dir = temp_profile();
+        {
+            let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            db.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+                 INSERT INTO accounts VALUES ('acc-del', 'del@example.invalid', 'Del', 'custom');
+                 INSERT INTO accounts VALUES ('acc-keep', 'keep@example.invalid', 'Keep', 'custom');",
+            )
+            .unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let (live_entered_tx, live_entered_rx) = mpsc::channel();
+        let (sel_entered_tx, sel_entered_rx) = mpsc::channel();
+        let (release_live_tx, release_live_rx) = mpsc::channel();
+        let (release_sel_tx, release_sel_rx) = mpsc::channel();
+        let release_live_rx = Arc::new(std::sync::Mutex::new(Some(release_live_rx)));
+        let release_sel_rx = Arc::new(std::sync::Mutex::new(Some(release_sel_rx)));
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            let mut workers = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let calls_w = Arc::clone(&calls_srv);
+                let live_tx = live_entered_tx.clone();
+                let sel_tx = sel_entered_tx.clone();
+                let rel_live = Arc::clone(&release_live_rx);
+                let rel_sel = Arc::clone(&release_sel_rx);
+                workers.push(thread::spawn(move || {
+                    let Some((_hdr, req_body)) = try_read_http_request(&mut stream) else {
+                        return;
+                    };
+                    let idx = calls_w.fetch_add(1, Ordering::SeqCst) + 1;
+                    let content = if req_body.contains("HOLD_LIVE") {
+                        let _ = live_tx.send(());
+                        if let Some(rx) = rel_live.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                        json!({
+                            "translations": [{ "node_id": "n1#0", "text": format!("LIVE_{idx}") }]
+                        })
+                        .to_string()
+                    } else if req_body.contains("HOLD_SEL") {
+                        let _ = sel_tx.send(());
+                        if let Some(rx) = rel_sel.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                        format!("SEL_{idx}")
+                    } else {
+                        json!({
+                            "translations": [{ "node_id": "n1#0", "text": format!("OK_{idx}") }]
+                        })
+                        .to_string()
+                    };
+                    let payload = json!({
+                        "choices": [{ "message": { "content": content }, "finish_reason": "stop" }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let core = LiveCore::new(dir.path().to_owned(), AiTestEffects::default()).unwrap();
+        core.enable_live_draft_worker();
+        write_api_key_config(&core, &format!("http://{addr}/v1"), "test-model");
+
+        // 1. Start in-flight live translation for acc-del and pause at mock server.
+        let start_live = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-rm-inflight",
+                    "accountId": "acc-del",
+                    "targetLanguage": "ja",
+                    "nodes": [{ "node_id": "n1", "text": "HOLD_LIVE secret body" }]
+                }
+            }),
+        );
+        assert_eq!(start_live["value"]["success"], true, "{start_live}");
+        live_entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(core.with_state(|s| {
+            s.latest_translate_snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.req_id == "tr-rm-inflight" && snap.pending)
+        }));
+
+        // 2. Start in-flight compose selection translation and pause right before upstream response.
+        let compose_key = WindowKey::Compose(12);
+        let prep = core.reply_for_key(
+            compose_key,
+            &json!({
+                "channel": "compose:translateSelection",
+                "payload": {
+                    "action": "prepare",
+                    "text": "HOLD_SEL secret snippet",
+                    "source": "en",
+                    "target": "ja"
+                }
+            }),
+        );
+        assert_eq!(prep["value"]["ok"], true, "{prep}");
+        let tok1 = prep["value"]["token"].as_str().unwrap().to_owned();
+        let worker_core = core.clone();
+        let sel_join = thread::spawn(move || {
+            worker_core.reply_for_key(
+                compose_key,
+                &json!({
+                    "channel": "compose:translateSelection",
+                    "payload": { "action": "translate", "token": tok1 }
+                }),
+            )
+        });
+        sel_entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        // 3. Remove acc-del while both requests are in-flight.
+        let rm = core.reply_for_key(
+            WindowKey::Main,
+            &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acc-del" } }),
+        );
+        assert_eq!(rm["value"]["success"], true, "{rm}");
+
+        assert!(core.with_state(|s| {
+            s.active_translations.is_empty() && s.latest_translate_snapshot.is_none()
+        }));
+        let late_sub = core.reply_for_key(
+            WindowKey::Translate(81),
+            &json!({ "operation": "subscribe", "channel": "translate:update" }),
+        );
+        assert!(
+            late_sub.get("events").is_none(),
+            "removed account snapshot must not replay to late Translate subscribers: {late_sub}"
+        );
+
+        // 4. Release upstream HTTP responses: in-flight write-backs must NOT enter translate_piece_cache.
+        release_live_tx.send(()).unwrap();
+        release_sel_tx.send(()).unwrap();
+        let sel_res = sel_join.join().unwrap();
+        assert_eq!(sel_res["value"]["ok"], true, "{sel_res}");
+        assert_eq!(core.with_state(|s| s.translate_piece_cache.len()), 0);
+
+        // Re-running identical selection translation must miss cache and hit upstream again.
+        let prep2 = core.reply_for_key(
+            compose_key,
+            &json!({
+                "channel": "compose:translateSelection",
+                "payload": {
+                    "action": "prepare",
+                    "text": "HOLD_SEL secret snippet",
+                    "source": "en",
+                    "target": "ja"
+                }
+            }),
+        );
+        let tok2 = prep2["value"]["token"].as_str().unwrap().to_owned();
+        let calls_before_retry = calls.load(Ordering::SeqCst);
+        let sel_retry = core.reply_for_key(
+            compose_key,
+            &json!({
+                "channel": "compose:translateSelection",
+                "payload": { "action": "translate", "token": tok2 }
+            }),
+        );
+        assert_eq!(sel_retry["value"]["ok"], true, "{sel_retry}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_before_retry + 1,
+            "in-flight selection response across removeAccount must not populate cache"
+        );
+
+        // Also verify finished snapshot for acc-keep is cleared when acc-keep is removed.
+        let keep_start = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-keep-done",
+                    "accountId": "acc-keep",
+                    "targetLanguage": "ja",
+                    "nodes": [{ "node_id": "n1", "text": "Keep body" }]
+                }
+            }),
+        );
+        assert_eq!(keep_start["value"]["success"], true, "{keep_start}");
+        let _ = collect_events_until(&core, WindowKey::Translate(81), Duration::from_secs(3), |evs| {
+            evs.iter()
+                .any(|e| e["payload"]["reqId"] == "tr-keep-done" && e["payload"]["pending"] == false)
+        });
+        assert!(core.with_state(|s| {
+            s.latest_translate_snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.req_id == "tr-keep-done")
+        }));
+        let rm_keep = core.reply_for_key(
+            WindowKey::Main,
+            &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acc-keep" } }),
+        );
+        assert_eq!(rm_keep["value"]["success"], true, "{rm_keep}");
+        assert!(core.with_state(|s| s.latest_translate_snapshot.is_none()));
+
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn atomic_translate_terminal_cannot_clobber_newer_same_req_id_language_switch() {
+        let dir = temp_profile();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_srv = Arc::clone(&aborted);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = try_read_http_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            stream.flush().unwrap();
+            let _ = entered_tx.send(());
+            let mut probe = [0u8; 32];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .ok();
+            while Instant::now() < deadline {
+                if stream.write_all(b": wait\n\n").is_err()
+                    || matches!(stream.read(&mut probe), Ok(0))
+                {
+                    aborted_srv.store(true, Ordering::SeqCst);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let core = LiveCore::new(dir.path().to_owned(), AiTestEffects::default()).unwrap();
+        core.enable_live_draft_worker();
+        write_api_key_config(&core, &format!("http://{addr}/v1"), "test-model");
+
+        let translate_key = WindowKey::Translate(91);
+        let _ = core.reply_for_key(
+            translate_key,
+            &json!({ "operation": "subscribe", "channel": "translate:update" }),
+        );
+        let started = core.reply_for_key(
+            WindowKey::Main,
+            &json!({
+                "channel": "mail:translateStart",
+                "payload": {
+                    "reqId": "tr-same-req",
+                    "targetLanguage": "ja",
+                    "nodes": [{ "node_id": "n1", "text": "Switch target body" }]
+                }
+            }),
+        );
+        assert_eq!(started["value"]["success"], true, "{started}");
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let _ = core.with_session(|s| s.drain_window(translate_key));
+
+        // Simulate a stale worker token completing for the same reqId after language switch.
+        let stale_cancelled = Arc::new(AtomicBool::new(false));
+        finish_translate_terminal(
+            &core,
+            WindowKey::Main,
+            "tr-same-req",
+            &stale_cancelled,
+            1,
+            1,
+            json!({ "reqId": "tr-same-req", "type": "done" }),
+            "",
+        );
+
+        assert!(core.with_state(|s| {
+            s.active_translations.contains_key("tr-same-req")
+                && s.latest_translate_snapshot.as_ref().is_some_and(|snap| {
+                    snap.req_id == "tr-same-req" && snap.target_language == "ja" && snap.pending
+                })
+        }));
+        assert!(core.with_session(|s| s.drain_window(translate_key)).is_empty());
+
+        let cancel = core.reply_for_key(
+            WindowKey::Main,
+            &json!({ "channel": "mail:translateCancel", "payload": { "reqId": "tr-same-req" } }),
+        );
+        assert_eq!(cancel["value"]["cancelled"], true);
+        srv.join().unwrap();
+        assert!(aborted.load(Ordering::SeqCst));
     }
 }

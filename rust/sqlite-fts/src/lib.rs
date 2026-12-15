@@ -171,14 +171,19 @@ pub fn fts5_phrase(text: &str) -> Option<String> {
 
 fn prefix_upper(term: &str) -> String {
     for (index, ch) in term.char_indices().rev() {
-        if (ch as u32) < 0x10fffd {
+        let next = match ch {
+            // Skip UTF-16 surrogates (U+D800..=U+DFFF) so U+D7FF steps directly to U+E000.
+            '\u{D7FF}' => Some('\u{E000}'),
+            char::MAX => None,
+            _ => char::from_u32(ch as u32 + 1),
+        };
+        if let Some(next) = next {
             let mut upper = term[..index].to_owned();
-            // The Node SQLite binding encodes an unpaired surrogate as U+FFFD.
-            upper.push(char::from_u32(ch as u32 + 1).unwrap_or(char::REPLACEMENT_CHARACTER));
+            upper.push(next);
             return upper;
         }
     }
-    format!("{term}\u{10fffd}")
+    format!("{term}\u{10ffff}")
 }
 
 #[derive(Clone, Copy)]
@@ -506,5 +511,93 @@ mod tests {
         assert!(mixed.iter().any(|t| t == "q1財報"));
         assert!(mixed.iter().any(|t| t == "1財報"));
         assert!(!mixed.iter().any(|t| t == "ongenglish中文"));
+    }
+
+    #[test]
+    fn prefix_upper_skips_surrogates_and_handles_char_max() {
+        use rusqlite::{params_from_iter, Connection};
+
+        assert_eq!(prefix_upper("cafe"), "caff");
+        assert_eq!(prefix_upper("\u{D7FE}"), "\u{D7FF}");
+        assert_eq!(prefix_upper("\u{D7FF}"), "\u{E000}");
+        assert_eq!(prefix_upper("pre\u{D7FF}"), "pre\u{E000}");
+        assert_eq!(prefix_upper("\u{E000}"), "\u{E001}");
+        assert_eq!(prefix_upper("pre\u{E000}"), "pre\u{E001}");
+        assert_eq!(prefix_upper("a\u{10FFFF}"), "b");
+        assert_eq!(prefix_upper("\u{D7FF}\u{10FFFF}"), "\u{E000}");
+        assert_eq!(prefix_upper("\u{10FFFD}"), "\u{10FFFE}");
+        assert_eq!(prefix_upper("\u{10FFFE}"), "\u{10FFFF}");
+        assert_eq!(prefix_upper("\u{10FFFF}"), "\u{10FFFF}\u{10FFFF}");
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL,
+                 date_iso TEXT NOT NULL,
+                 date_source TEXT NOT NULL,
+                 from_addr TEXT NOT NULL,
+                 from_display_name TEXT NOT NULL,
+                 subject TEXT NOT NULL
+             );
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL);
+             INSERT INTO accounts (id) VALUES ('acc-1');",
+        )
+        .unwrap();
+
+        let fixtures = [
+            ("msg-exact", "\u{D7FF}", 1_i64),
+            ("msg-hit", "\u{D7FF}hit", 2),
+            ("msg-max-trail", "\u{D7FF}\u{10FFFF}z", 3),
+            ("msg-pua", "\u{E000}", 4),
+            ("msg-pua-high", "\u{F8FF}item", 5),
+            ("msg-cjk-compat", "\u{F900}compat", 6),
+            ("msg-ffwc", "\u{FFFC}obj", 7),
+            ("msg-fffd", "\u{FFFD}", 8),
+        ];
+        for (id, term, ts) in fixtures {
+            db.execute(
+                "INSERT INTO messages (id, account_id, list_sort_ts, date_iso, date_source, from_addr, from_display_name, subject)
+                 VALUES (?, 'acc-1', ?, '2026-07-01T00:00:00Z', 'header', '', '', '')",
+                (id, ts),
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO message_fts (term, message_id, field) VALUES (?, ?, 'subject')",
+                (term, id),
+            )
+            .unwrap();
+        }
+
+        let run_search = |token: &str| -> Vec<String> {
+            let tokens = [token.to_owned()];
+            let query = build_query(
+                &Search {
+                    tokens: Some(&tokens),
+                    ..Search::default()
+                },
+                |sql, bindings| {
+                    db.query_row(sql, params_from_iter(bindings), |row| {
+                        row.get::<_, i64>(0).map(|n| n as u64)
+                    })
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let mut stmt = db.prepare(&query.sql).unwrap();
+            stmt.query_map(params_from_iter(&query.bindings), |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .unwrap()
+        };
+
+        assert_eq!(
+            run_search("\u{D7FF}"),
+            vec!["msg-max-trail", "msg-hit", "msg-exact"]
+        );
+        assert_eq!(run_search("\u{E000}"), vec!["msg-pua"]);
+        assert_eq!(run_search("\u{D7FF}\u{10FFFF}"), vec!["msg-max-trail"]);
     }
 }

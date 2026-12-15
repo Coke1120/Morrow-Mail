@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
@@ -56,12 +57,12 @@ pub fn parse(raw: &[u8]) -> Result<Value, Error> {
     }
     let header_slice = &raw[..raw.len().min(BODY_CHARS)];
     let (head_bytes, _) = split_header_body(header_slice).ok_or_else(invalid)?;
-    let head_latin1 = bytes_to_latin1(head_bytes);
-    if !has_primary_mail_header(&head_latin1) {
+    let head_text = decode_header_bytes(head_bytes);
+    if !has_primary_mail_header(&head_text) {
         return Err(invalid());
     }
     let (_, full_body) = split_header_body(raw).ok_or_else(invalid)?;
-    let top_headers = parse_headers(&head_latin1);
+    let top_headers = parse_headers(&head_text);
 
     let (top_ct, top_params) = parse_header_params(
         top_headers
@@ -154,13 +155,17 @@ fn collect_part(
         {
             for part_bytes in split_multipart(body, boundary) {
                 if let Some((part_head_bytes, part_body)) = split_header_body(part_bytes) {
-                    let part_headers = parse_headers(&bytes_to_latin1(part_head_bytes));
+                    let part_head = decode_header_bytes(part_head_bytes);
+                    let part_headers = parse_headers(&part_head);
                     collect_part(&part_headers, part_body, depth + 1, out)?;
                 }
             }
             return Ok(());
         }
-        return Err(invalid());
+        if depth == 0 {
+            return Err(invalid());
+        }
+        return Ok(());
     }
 
     let (disp_raw, disp_params) = parse_header_params(
@@ -170,17 +175,14 @@ fn collect_part(
             .unwrap_or(""),
     );
     let has_content_id = headers.contains_key("content-id");
-    let filename = disp_params
-        .get("filename")
-        .or_else(|| ct_params.get("name"))
-        .map(|s| decode_rfc2047(s))
+    let filename = extract_param_name(&disp_params, "filename")
+        .or_else(|| extract_param_name(&ct_params, "name"))
         .filter(|s| !s.is_empty());
 
     let is_inline_related = disp_raw == "inline" && has_content_id;
     let is_nested_rfc822 = depth > 0 && ct == "message/rfc822";
-    let is_attachment = disp_raw == "attachment"
-        || is_nested_rfc822
-        || (filename.is_some() && !is_inline_related && !matches!(ct, "text/plain" | "text/html"));
+    let is_attachment =
+        disp_raw == "attachment" || is_nested_rfc822 || (filename.is_some() && !is_inline_related);
 
     if is_attachment {
         out.total_attachments += 1;
@@ -216,11 +218,14 @@ fn collect_part(
 fn split_header_body(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut i = 0;
     while i < bytes.len() {
-        if i + 3 < bytes.len() && &bytes[i..i + 4] == b"\r\n\r\n" {
-            return Some((&bytes[..i], &bytes[i + 4..]));
-        }
         if i + 1 < bytes.len() && &bytes[i..i + 2] == b"\n\n" {
             return Some((&bytes[..i], &bytes[i + 2..]));
+        }
+        if i + 2 < bytes.len() && &bytes[i..i + 3] == b"\n\r\n" {
+            return Some((&bytes[..i], &bytes[i + 3..]));
+        }
+        if i + 3 < bytes.len() && &bytes[i..i + 4] == b"\r\n\r\n" {
+            return Some((&bytes[..i], &bytes[i + 4..]));
         }
         i += 1;
     }
@@ -238,9 +243,8 @@ fn has_primary_mail_header(head: &str) -> bool {
 
 fn has_closing_boundary(raw: &[u8], boundary: &str) -> bool {
     let closing = format!("--{boundary}--");
-    let text = bytes_to_latin1(raw);
-    text.split('\n')
-        .any(|line| line.trim_end_matches(['\r', ' ', '\t']) == closing)
+    raw.split(|&b| b == b'\n')
+        .any(|line| trim_boundary_line(line) == closing.as_bytes())
 }
 
 fn trim_boundary_line(line: &[u8]) -> &[u8] {
@@ -373,11 +377,16 @@ fn split_header_semicolons(raw: &str) -> std::vec::IntoIter<String> {
 fn decode_transfer_encoding(body: &[u8], cte: &str) -> Vec<u8> {
     match cte {
         "base64" => {
-            let compact: Vec<u8> = body
+            let mut compact: Vec<u8> = body
                 .iter()
                 .copied()
                 .filter(|b| !b.is_ascii_whitespace())
                 .collect();
+            match compact.len() % 4 {
+                2 => compact.extend_from_slice(b"=="),
+                3 => compact.push(b'='),
+                _ => {}
+            }
             B64_STD.decode(&compact).unwrap_or_else(|_| body.to_vec())
         }
         "quoted-printable" => decode_quoted_printable(body),
@@ -506,6 +515,106 @@ fn decode_rfc2047(input: &str) -> String {
 
 fn bytes_to_latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()
+}
+
+fn decode_header_bytes(bytes: &[u8]) -> Cow<'_, str> {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.split_inclusive(|&b| b == b'\n') {
+        match std::str::from_utf8(chunk) {
+            Ok(s) => out.push_str(s),
+            Err(_) => out.push_str(&bytes_to_latin1(chunk)),
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn percent_decode_into(input: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%' && i + 2 < input.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+}
+
+fn parse_rfc2231_ext_prefix(raw: &str) -> Option<(&str, &str)> {
+    let (charset, rest) = raw.split_once('\'')?;
+    let (_lang, value) = rest.split_once('\'')?;
+    Some((charset, value))
+}
+
+fn decode_rfc2231_ext(charset: &str, chunks: &[(&[u8], bool)]) -> String {
+    let total_len: usize = chunks.iter().map(|(bytes, _)| bytes.len()).sum();
+    let mut raw_bytes = Vec::with_capacity(total_len);
+    for &(chunk, is_pct_encoded) in chunks {
+        if is_pct_encoded {
+            percent_decode_into(chunk, &mut raw_bytes);
+        } else {
+            raw_bytes.extend_from_slice(chunk);
+        }
+    }
+    let normalized = canonical_rfc2047_charset(charset);
+    decode_charset(&raw_bytes, Some(&normalized))
+}
+
+fn extract_param_name(params: &HashMap<String, String>, base: &str) -> Option<String> {
+    const MAX_CONTINUATIONS: usize = 1024;
+    if let Some(raw) = params.get(&format!("{base}*")) {
+        if let Some((charset, value)) = parse_rfc2231_ext_prefix(raw) {
+            let decoded = decode_rfc2231_ext(charset, &[(value.as_bytes(), true)]);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    if let Some(first) = params.get(&format!("{base}*0*")) {
+        if let Some((charset, first_val)) = parse_rfc2231_ext_prefix(first) {
+            let mut chunks: Vec<(&[u8], bool)> = vec![(first_val.as_bytes(), true)];
+            for idx in 1..MAX_CONTINUATIONS {
+                if let Some(seg) = params.get(&format!("{base}*{idx}*")) {
+                    chunks.push((seg.as_bytes(), true));
+                } else if let Some(seg) = params.get(&format!("{base}*{idx}")) {
+                    chunks.push((seg.as_bytes(), false));
+                } else {
+                    break;
+                }
+            }
+            let decoded = decode_rfc2231_ext(charset, &chunks);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    if let Some(plain) = params.get(base) {
+        let decoded = decode_rfc2047(plain);
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+    if let Some(first) = params.get(&format!("{base}*0")) {
+        let mut combined = first.clone();
+        for idx in 1..MAX_CONTINUATIONS {
+            if let Some(seg) = params.get(&format!("{base}*{idx}")) {
+                combined.push_str(seg);
+            } else {
+                break;
+            }
+        }
+        let decoded = decode_rfc2047(&combined);
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+    None
 }
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
@@ -801,5 +910,173 @@ mod tests {
             decode_rfc2047("Check =?foo =?UTF-8?Q?ok?="),
             "Check =?foo ok"
         );
+    }
+    #[test]
+    fn r13_rfc2231_filename_and_continuations_decode_safely() {
+        let eml_only_ext = concat!(
+            "From: a@b.test\r\n",
+            "Subject: RFC 2231\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n",
+            "--b1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Body\r\n",
+            "--b1\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename*=UTF-8''%E5%A0%B1%E8%A1%A8.pdf\r\n\r\n",
+            "PDF1\r\n",
+            "--b1\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename=\"____.pdf\"; filename*=UTF-8''%E5%A0%B1%E8%A1%A82.pdf\r\n\r\n",
+            "PDF2\r\n",
+            "--b1\r\n",
+            "Content-Type: application/pdf; name=\"fallback.pdf\"; name*=utf-8'zh-TW'%E5%90%8D%E7%A8%B1.pdf\r\n\r\n",
+            "PDF3\r\n",
+            "--b1\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename*1*=%B1%E8%A1%A8; filename*0*=UTF-8''%E5%A0; filename*2=\"-2026%20.pdf\"\r\n\r\n",
+            "PDF4\r\n",
+            "--b1\r\n",
+            "Content-Type: text/plain\r\n",
+            "Content-Disposition: attachment; filename*=iso-8859-1''caf%E9.txt\r\n\r\n",
+            "TXT\r\n",
+            "--b1--\r\n"
+        );
+        let parsed = parse(eml_only_ext.as_bytes()).unwrap();
+        assert_eq!(
+            parsed["files"],
+            json!([
+                "報表.pdf",
+                "報表2.pdf",
+                "名稱.pdf",
+                "報表-2026%20.pdf",
+                "café.txt"
+            ])
+        );
+
+        // Negative/malformed RFC 2231 edge cases never panic and fall back safely
+        let eml_malformed = concat!(
+            "From: a@b.test\r\n",
+            "Subject: Malformed RFC 2231\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b2\"\r\n\r\n",
+            "--b2\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename*=UTF-8''bad%ZZ%\r\n\r\n",
+            "A\r\n",
+            "--b2\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename*=UTF-8''%FF%FE.bin\r\n\r\n",
+            "B\r\n",
+            "--b2\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename*=not-rfc2231; filename=\"safe.pdf\"\r\n\r\n",
+            "C\r\n",
+            "--b2--\r\n"
+        );
+        let malformed = parse(eml_malformed.as_bytes()).unwrap();
+        assert_eq!(
+            malformed["files"],
+            json!(["bad%ZZ%", "\u{fffd}\u{fffd}.bin", "safe.pdf"])
+        );
+    }
+
+    #[test]
+    fn r13_raw_utf8_headers_and_mixed_latin1_fallback() {
+        let raw_utf8 = concat!(
+            "From: 寄件人 <sender@example.test>\r\n",
+            "Subject: 測試郵件\r\n",
+            "Content-Type: multipart/mixed; boundary=\"u1\"\r\n\r\n",
+            "--u1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "內文\r\n",
+            "--u1\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename=\"報表.pdf\"\r\n\r\n",
+            "PDF\r\n",
+            "--u1--\r\n"
+        );
+        let parsed = parse(raw_utf8.as_bytes()).unwrap();
+        assert_eq!(parsed["from"], "寄件人 <sender@example.test>");
+        assert_eq!(parsed["subject"], "測試郵件");
+        assert_eq!(parsed["files"], json!(["報表.pdf"]));
+
+        // Negative: invalid UTF-8 bytes fall back to Latin-1 cleanly without corrupting UTF-8 lines
+        let mut mixed_raw = b"From: Jos\xe9 <j@example.test>\r\nSubject: ".to_vec();
+        mixed_raw.extend_from_slice("測試郵件".as_bytes());
+        mixed_raw.extend_from_slice(b"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi");
+        let mixed = parse(&mixed_raw).unwrap();
+        assert_eq!(mixed["from"], "José <j@example.test>");
+        assert_eq!(mixed["subject"], "測試郵件");
+    }
+
+    #[test]
+    fn r13_split_header_body_supports_lf_crlf_divider_and_rejects_missing_divider() {
+        let mixed_eml = concat!(
+            "From: a@b.test\n",
+            "Subject: Mixed divider\n",
+            "Content-Type: multipart/mixed; boundary=\"m1\"\n\r\n",
+            "--m1\r\n",
+            "Content-Type: text/plain; charset=utf-8\n\r\n",
+            "Body text\r\n",
+            "--m1\n",
+            "Content-Type: application/pdf\n",
+            "Content-Disposition: attachment; filename=\"doc.pdf\"\n\r\n",
+            "PDF\n",
+            "--m1--\n"
+        );
+        let parsed = parse(mixed_eml.as_bytes()).unwrap();
+        assert_eq!(parsed["subject"], "Mixed divider");
+        assert_eq!(parsed["textBody"], "Body text");
+        assert_eq!(parsed["files"], json!(["doc.pdf"]));
+
+        let no_divider = b"From: a@b.test\r\nSubject: No blank line\r\nBody";
+        assert!(parse(no_divider).is_err());
+    }
+
+    #[test]
+    fn r13_collect_part_text_attachments_nested_missing_boundary_and_unpadded_base64() {
+        let eml = concat!(
+            "From: a@b.test\r\n",
+            "Subject: Edge cases\r\n",
+            "Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n",
+            "--outer\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "SGVsbG8\r\n",
+            "--outer\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Disposition: inline; filename=\"notes.txt\"\r\n\r\n",
+            "Notes content\r\n",
+            "--outer\r\n",
+            "Content-Type: text/html; name=\"clip.html\"\r\n\r\n",
+            "<p>Clip</p>\r\n",
+            "--outer\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Disposition: inline; filename=\"inline.txt\"\r\n",
+            "Content-ID: <cid-inline-txt>\r\n\r\n",
+            "Inline cid text\r\n",
+            "--outer\r\n",
+            "Content-Type: multipart/alternative\r\n\r\n",
+            "Ignored nested multipart without boundary\r\n",
+            "--outer\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename=\"a.bin\"\r\n\r\n",
+            "BIN\r\n",
+            "--outer--\r\n"
+        );
+        let parsed = parse(eml.as_bytes()).unwrap();
+        assert_eq!(parsed["textBody"], "Hello");
+        assert_eq!(parsed["files"], json!(["notes.txt", "clip.html", "a.bin"]));
+
+        // Unpadded 2-char mod-4 base64 ("YQ" -> "a") and invalid base64 fallback
+        assert_eq!(decode_transfer_encoding(b"YQ", "base64"), b"a");
+        assert_eq!(decode_transfer_encoding(b"A", "base64"), b"A");
+        assert_eq!(decode_transfer_encoding(b"bad!b64", "base64"), b"bad!b64");
+
+        // Negative: top-level multipart missing boundary must still fail
+        let top_missing_boundary = b"From: a@b.test
+Content-Type: multipart/mixed
+
+Body";
+        assert!(parse(top_missing_boundary).is_err());
     }
 }

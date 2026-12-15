@@ -20,3 +20,20 @@
   box-sizing: border-box;
   resize: vertical;
 }
+
+@keyframes compose-draft-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.compose-draft-comparison[open]::backdrop {
+  animation: compose-draft-backdrop-in 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .compose-draft-comparison,
+  .compose-draft-comparison::backdrop {
+    animation: none !important;
+    transition: none !important;
+  }
+}

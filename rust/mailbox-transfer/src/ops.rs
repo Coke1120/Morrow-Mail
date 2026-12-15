@@ -33,6 +33,8 @@ const MAX_COPY_COUNT: usize = 50;
 const MAX_COPY_SINGLE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_COPY_BATCH_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GRAPH_FOLDER_PAGES: usize = 50;
+const MAX_PROVIDER_FOLDERS: usize = 5_000;
 const REVIEW_TTL_SECS: u64 = 120;
 const LABEL_GRACE_MS: i64 = 30_000;
 const GMAIL_DEFAULT_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -862,11 +864,21 @@ fn read_provider_secret(
     ))
 }
 
+fn has_valid_loopback_port(rest: &str) -> bool {
+    let port_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn allowed_api_origin(url: &str) -> Result<&str, OpError> {
-    if url.starts_with("http://127.0.0.1:")
-        || url.starts_with("http://[::1]:")
-        || url.starts_with("https://gmail.googleapis.com")
-        || url.starts_with("https://graph.microsoft.com")
+    let loopback_ok = url
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| url.strip_prefix("http://[::1]:"))
+        .is_some_and(has_valid_loopback_port);
+    if loopback_ok
+        || url == "https://gmail.googleapis.com"
+        || url.starts_with("https://gmail.googleapis.com/")
+        || url == "https://graph.microsoft.com"
+        || url.starts_with("https://graph.microsoft.com/")
     {
         Ok(url.trim_end_matches('/'))
     } else {
@@ -875,6 +887,22 @@ fn allowed_api_origin(url: &str) -> Result<&str, OpError> {
             "Provider endpoint URL is not permitted.",
         ))
     }
+}
+
+fn origin_prefix_with_slash(url: &str) -> Result<String, OpError> {
+    let scheme_end = url
+        .find("://")
+        .ok_or_else(|| OpError::new("PROVIDER_ERROR", "Provider endpoint URL is not permitted."))?;
+    let after_scheme = &url[scheme_end + 3..];
+    let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains(['?', '#', '@']) {
+        return Err(OpError::new(
+            "PROVIDER_ERROR",
+            "Provider endpoint URL is not permitted.",
+        ));
+    }
+    Ok(format!("{}://{}/", &url[..scheme_end], authority))
 }
 
 #[derive(Debug)]
@@ -1025,6 +1053,71 @@ fn extract_folders_array(body: Option<&Value>) -> Option<&Vec<Value>> {
             .or_else(|| b.get("value"))
     })
     .and_then(Value::as_array)
+}
+
+fn fetch_provider_folders(
+    provider: &str,
+    base: &str,
+    token: &str,
+    err_msg: &'static str,
+) -> Result<Vec<Value>, OpError> {
+    if provider == "google" {
+        let res = http_json("GET", &format!("{base}/labels"), token, None);
+        if !res.status.is_some_and(|s| (200..300).contains(&s)) {
+            return Err(OpError::new("PROVIDER_ERROR", err_msg));
+        }
+        let arr = extract_folders_array(res.body.as_ref())
+            .ok_or_else(|| OpError::new("PROVIDER_ERROR", err_msg))?;
+        if arr.len() > MAX_PROVIDER_FOLDERS {
+            return Err(OpError::new("PROVIDER_ERROR", err_msg));
+        }
+        return Ok(arr.clone());
+    }
+
+    let origin_slash = origin_prefix_with_slash(base)?;
+    let mut next_url = format!("{base}/mailFolders");
+    let mut seen_urls = HashSet::new();
+    seen_urls.insert(next_url.clone());
+    let mut out = Vec::new();
+    let mut pages = 0usize;
+
+    loop {
+        pages += 1;
+        let res = http_json("GET", &next_url, token, None);
+        if !res.status.is_some_and(|s| (200..300).contains(&s)) {
+            return Err(OpError::new("PROVIDER_ERROR", err_msg));
+        }
+        let body = res
+            .body
+            .as_ref()
+            .ok_or_else(|| OpError::new("PROVIDER_ERROR", err_msg))?;
+        let arr = extract_folders_array(Some(body))
+            .ok_or_else(|| OpError::new("PROVIDER_ERROR", err_msg))?;
+        if out.len().saturating_add(arr.len()) > MAX_PROVIDER_FOLDERS {
+            return Err(OpError::new("PROVIDER_ERROR", err_msg));
+        }
+        out.extend(arr.iter().cloned());
+
+        match body.get("@odata.nextLink") {
+            None | Some(Value::Null) => break,
+            Some(Value::String(next)) => {
+                let trimmed = next.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if !trimmed.starts_with(&origin_slash)
+                    || pages >= MAX_GRAPH_FOLDER_PAGES
+                    || !seen_urls.insert(trimmed.to_string())
+                {
+                    return Err(OpError::new("PROVIDER_ERROR", err_msg));
+                }
+                next_url = trimmed.to_string();
+            }
+            Some(_) => return Err(OpError::new("PROVIDER_ERROR", err_msg)),
+        }
+    }
+
+    Ok(out)
 }
 
 fn provider_folder_name(folder: &Value) -> Option<&str> {
@@ -1357,33 +1450,18 @@ pub fn handle_list_provider_folders(
         }));
     };
     let base = resolve_provider_base(provider, &secret)?;
-    let url = if provider == "google" {
-        format!("{base}/labels")
-    } else {
-        format!("{base}/mailFolders")
-    };
-    let res = http_json(
-        "GET",
-        &url,
+    let raw_folders = fetch_provider_folders(
+        provider,
+        &base,
         secret.access_token.as_deref().unwrap_or(""),
-        None,
+        "Could not list provider folders.",
+    )?;
+    let folders = Value::Array(
+        raw_folders
+            .into_iter()
+            .map(|f| normalize_provider_folder(f, provider))
+            .collect(),
     );
-    let Some(status) = res.status.filter(|s| (200..300).contains(s)) else {
-        return Err(OpError::new(
-            "PROVIDER_ERROR",
-            "Could not list provider folders.",
-        ));
-    };
-    let _ = status;
-    let folders = extract_folders_array(res.body.as_ref())
-        .map(|arr| {
-            arr.iter()
-                .cloned()
-                .map(|f| normalize_provider_folder(f, provider))
-                .collect::<Vec<_>>()
-        })
-        .map(Value::Array)
-        .unwrap_or_else(|| Value::Array(Vec::new()));
     Ok(json!({
         "api": true,
         "reason": "",
@@ -1442,10 +1520,12 @@ pub fn handle_create_provider_folder(
                 }
                 p.path
             } else {
-                let listed = http_json("GET", &format!("{base}/labels"), token, None);
-                let folders = extract_folders_array(listed.body.as_ref()).ok_or_else(|| {
-                    OpError::new("PROVIDER_ERROR", "Could not verify parent label.")
-                })?;
+                let folders = fetch_provider_folders(
+                    "google",
+                    &base,
+                    token,
+                    "Could not verify parent label.",
+                )?;
                 let found = folders
                     .iter()
                     .find(|f| {
@@ -1593,14 +1673,8 @@ pub fn handle_rename_provider_folder(
     drop(conn);
 
     let token = secret.access_token.as_deref().unwrap_or("");
-    let list_url = if provider == "google" {
-        format!("{base}/labels")
-    } else {
-        format!("{base}/mailFolders")
-    };
-    let listed = http_json("GET", &list_url, token, None);
-    let folders = extract_folders_array(listed.body.as_ref())
-        .ok_or_else(|| OpError::new("PROVIDER_ERROR", "Could not verify folder listing."))?;
+    let folders =
+        fetch_provider_folders(provider, &base, token, "Could not verify folder listing.")?;
     let mut fetched_child: Option<Value> = None;
     let source = folders
         .iter()
@@ -1951,9 +2025,8 @@ pub fn handle_move_provider_folder(
         let local_rows = load_folders(&conn, &acc.id)?;
         drop(conn);
 
-        let listed = http_json("GET", &format!("{base}/labels"), token, None);
-        let labels = extract_folders_array(listed.body.as_ref())
-            .ok_or_else(|| OpError::new("PROVIDER_ERROR", "Could not verify Gmail labels."))?;
+        let labels =
+            fetch_provider_folders("google", &base, token, "Could not verify Gmail labels.")?;
         let source = labels
             .iter()
             .find(|f| f.get("id").and_then(Value::as_str) == Some(folder_id))
@@ -2420,10 +2493,11 @@ pub fn handle_modify_message_labels(
     }
     let secret = read_provider_secret(read_secret, &account.id, "google")?;
     let base = resolve_provider_base("google", &secret)?;
-    let provider_id = if msg.gmail_id.is_empty() {
+    let resolved_gid = resolve_gmail_id(&conn, &msg);
+    let provider_id = if resolved_gid.is_empty() {
         msg.id.clone()
     } else {
-        msg.gmail_id.clone()
+        resolved_gid.clone()
     };
     let add_labels = payload
         .get("addLabelIds")
@@ -2506,6 +2580,7 @@ pub fn handle_modify_message_labels(
         &conn,
         &account.id,
         &msg,
+        &resolved_gid,
         &provider_id,
         &add_labels,
         &remove_labels,
@@ -2537,33 +2612,8 @@ pub fn handle_modify_message_labels(
                 affected_folders.push(f.path.clone());
             }
         }
-        let has_gmail_col = column_exists(&conn, "messages", "gmail_id");
-        let has_pending_col = column_exists(&conn, "messages", "draft_pending");
-        let not_pending = if has_pending_col {
-            "COALESCE(draft_pending, 0) = 0"
-        } else {
-            "1 = 1"
-        };
-        let query_sql = if has_gmail_col && !msg.gmail_id.is_empty() {
-            format!(
-                "SELECT id, folder_path FROM messages WHERE account_id = ?1 AND (gmail_id = ?2 OR id = ?3) AND {not_pending}"
-            )
-        } else {
-            format!(
-                "SELECT id, folder_path FROM messages WHERE account_id = ?1 AND id = ?3 AND {not_pending}"
-            )
-        };
-        let candidate_rows: Vec<(String, String)> = conn
-            .prepare(&query_sql)
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_map(params![account.id, provider_id, msg.id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .ok()
-                .map(|rows| rows.filter_map(Result::ok).collect())
-            })
-            .unwrap_or_default();
+        let candidate_rows =
+            load_gmail_sibling_message_rows(&conn, &account.id, &msg.id, &resolved_gid, false);
         for (row_id, row_fp) in candidate_rows {
             let folder_opt = by_path.get(&row_fp).copied();
             let should_remove = if let Some(f) = folder_opt {
@@ -2600,11 +2650,62 @@ pub fn handle_modify_message_labels(
     Ok(result)
 }
 
+fn load_gmail_sibling_message_rows(
+    conn: &Connection,
+    account_id: &str,
+    msg_id: &str,
+    resolved_gid: &str,
+    include_pending: bool,
+) -> Vec<(String, String)> {
+    let has_gmail_col = column_exists(conn, "messages", "gmail_id");
+    let has_aliases = table_exists(conn, "gmail_aliases");
+    let has_pending_col = column_exists(conn, "messages", "draft_pending");
+    let not_pending = if !include_pending && has_pending_col {
+        "COALESCE(draft_pending, 0) = 0"
+    } else {
+        "1 = 1"
+    };
+    let mut match_parts = vec!["id = ?2".to_string()];
+    if !resolved_gid.is_empty() {
+        if has_gmail_col {
+            match_parts.push("gmail_id = ?3".to_string());
+        }
+        if has_aliases {
+            match_parts.push(
+                "EXISTS (SELECT 1 FROM gmail_aliases ga WHERE ga.account_id = messages.account_id AND ga.folder_path = messages.folder_path AND ga.uid = messages.uid AND ga.uid_validity = messages.uid_validity AND ga.provider_id = ?3)".to_string(),
+            );
+        }
+    }
+    let match_expr = match_parts.join(" OR ");
+    let sql = format!(
+        "SELECT id, folder_path FROM messages WHERE account_id = ?1 AND ({match_expr}) AND {not_pending}"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    if !resolved_gid.is_empty() && (has_gmail_col || has_aliases) {
+        stmt.query_map(params![account_id, msg_id, resolved_gid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .ok()
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    } else {
+        stmt.query_map(params![account_id, msg_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .ok()
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project_added_gmail_labels(
     conn: &Connection,
     account_id: &str,
     msg: &MessageRow,
+    resolved_gid: &str,
     provider_id: &str,
     add_labels: &Value,
     remove_labels: &Value,
@@ -2639,34 +2740,33 @@ fn project_added_gmail_labels(
     };
 
     let has_gmail_col = column_exists(conn, "messages", "gmail_id");
-    let match_where = if has_gmail_col && !msg.gmail_id.is_empty() {
-        "account_id = ?2 AND (gmail_id = ?3 OR id = ?4)"
-    } else {
-        "account_id = ?2 AND id = ?4"
+    let sibling_rows =
+        load_gmail_sibling_message_rows(conn, account_id, &msg.id, resolved_gid, true);
+    let update_sibling_flag = |col: &str, val: i64| {
+        let sql = format!("UPDATE messages SET {col} = ?1 WHERE account_id = ?2 AND id = ?3");
+        for (sib_id, _) in &sibling_rows {
+            let _ = conn.execute(&sql, params![val, account_id, sib_id]);
+        }
     };
 
-    if effective_add.contains("UNREAD") {
-        let _ = conn.execute(
-            &format!("UPDATE messages SET unread = ?1 WHERE {match_where}"),
-            params![1i64, account_id, provider_id, msg.id],
-        );
-    } else if rem_set.contains("UNREAD") {
-        let _ = conn.execute(
-            &format!("UPDATE messages SET unread = ?1 WHERE {match_where}"),
-            params![0i64, account_id, provider_id, msg.id],
-        );
+    if effective_add.contains("UNREAD") || rem_set.contains("UNREAD") {
+        let val = if effective_add.contains("UNREAD") {
+            1
+        } else {
+            0
+        };
+        update_sibling_flag("unread", val);
+        for (_, sib_fp) in &sibling_rows {
+            if !affected_paths.contains(sib_fp) {
+                affected_paths.push(sib_fp.clone());
+            }
+        }
     }
 
     if effective_add.contains("STARRED") {
-        let _ = conn.execute(
-            &format!("UPDATE messages SET starred = ?1 WHERE {match_where}"),
-            params![1i64, account_id, provider_id, msg.id],
-        );
+        update_sibling_flag("starred", 1);
     } else if rem_set.contains("STARRED") {
-        let _ = conn.execute(
-            &format!("UPDATE messages SET starred = ?1 WHERE {match_where}"),
-            params![0i64, account_id, provider_id, msg.id],
-        );
+        update_sibling_flag("starred", 0);
     }
 
     if !effective_add.is_empty() || rem_set.contains("SPAM") || rem_set.contains("TRASH") {
@@ -2693,29 +2793,17 @@ fn project_added_gmail_labels(
                 if !affected_paths.contains(&f.path) {
                     affected_paths.push(f.path.clone());
                 }
-                let already: i64 = if has_gmail_col && !provider_id.is_empty() {
-                    conn.query_row(
-                        "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND (gmail_id = ?3 OR id = ?4)",
-                        params![account_id, f.path, provider_id, msg.id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0)
-                } else {
-                    conn.query_row(
-                        "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND id = ?3",
-                        params![account_id, f.path, msg.id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0)
-                };
-                if already == 0 {
+                let already = sibling_rows.iter().any(|(_, fp)| fp == &f.path);
+                if !already {
                     let projected_id = format!("{account_id}:{}:{provider_id}", f.path);
                     let col_list = cols.join(", ");
+                    let write_resolved_gid = has_gmail_col && !resolved_gid.is_empty();
                     let select_list = cols
                         .iter()
                         .map(|c| match c.as_str() {
                             "id" => "?2".to_string(),
                             "folder_path" => "?3".to_string(),
+                            "gmail_id" if write_resolved_gid => "?4".to_string(),
                             "unread" if effective_add.contains("UNREAD") => "1".to_string(),
                             "unread" if rem_set.contains("UNREAD") => "0".to_string(),
                             "starred" if effective_add.contains("STARRED") => "1".to_string(),
@@ -2727,7 +2815,14 @@ fn project_added_gmail_labels(
                     let insert_sql = format!(
                         "INSERT OR IGNORE INTO messages ({col_list}) SELECT {select_list} FROM messages WHERE id = ?1"
                     );
-                    let _ = conn.execute(&insert_sql, params![msg.id, projected_id, f.path]);
+                    if write_resolved_gid {
+                        let _ = conn.execute(
+                            &insert_sql,
+                            params![msg.id, projected_id, f.path, resolved_gid],
+                        );
+                    } else {
+                        let _ = conn.execute(&insert_sql, params![msg.id, projected_id, f.path]);
+                    }
                 }
             }
         }
@@ -2790,6 +2885,28 @@ fn table_column_names(conn: &Connection, table: &str) -> Vec<String> {
         return Vec::new();
     };
     rows.filter_map(Result::ok).collect()
+}
+
+fn graph_well_known_matches(folder_wk: &str, dest_id: &str) -> bool {
+    let wk = folder_wk.trim();
+    let dest = dest_id.trim();
+    if wk.is_empty() || dest.is_empty() {
+        return false;
+    }
+    if wk.eq_ignore_ascii_case(dest) {
+        return true;
+    }
+    let wk_lower = wk.to_ascii_lowercase();
+    let dest_lower = dest.to_ascii_lowercase();
+    matches!(
+        (wk_lower.as_str(), dest_lower.as_str()),
+        ("deleteditems", "trash")
+            | ("trash", "deleteditems")
+            | ("junkemail", "spam" | "junk")
+            | ("spam" | "junk", "junkemail")
+            | ("sentitems", "sent")
+            | ("sent", "sentitems")
+    )
 }
 
 pub fn handle_move_provider_message(
@@ -2898,12 +3015,32 @@ pub fn handle_move_provider_message(
         ));
     }
 
+    let moved_parent_id = res
+        .body
+        .as_ref()
+        .and_then(|b| b.get("parentFolderId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
     let folders = load_folders(&conn, &account.id)?;
     let dest_folder_path = folders
         .iter()
         .find(|f| !f.provider_id.is_empty() && f.provider_id == destination_id)
         .or_else(|| folders.iter().find(|f| f.path == destination_id))
+        .or_else(|| {
+            folders.iter().find(|f| {
+                !f.well_known.is_empty() && graph_well_known_matches(&f.well_known, destination_id)
+            })
+        })
+        .or_else(|| {
+            moved_parent_id.as_deref().and_then(|pid| {
+                folders
+                    .iter()
+                    .find(|f| !f.provider_id.is_empty() && f.provider_id == pid)
+            })
+        })
         .map(|f| f.path.clone())
         .unwrap_or_else(|| destination_id.to_string());
     let _ = conn.execute(
@@ -4336,6 +4473,60 @@ fn move_phase_to_str(p: MovePhase) -> &'static str {
     }
 }
 
+fn decode_move_receipt_row(
+    id: &str,
+    source_key: &str,
+    phase_col: &str,
+    body: &str,
+    sha: &str,
+) -> Result<(MovePhase, u32, Value), OpError> {
+    if id.trim().is_empty() || source_key.trim().is_empty() || sha256_hex(body.as_bytes()) != sha {
+        return Err(OpError::new(
+            "move_recovery",
+            "Move receipt integrity check failed.",
+        ));
+    }
+    let phase = move_phase_from_str(phase_col)
+        .ok_or_else(|| OpError::new("move_recovery", "Move receipt phase is invalid."))?;
+    let v: Value = serde_json::from_str(body)
+        .map_err(|_| OpError::new("move_recovery", "Move receipt JSON is invalid."))?;
+    if !v.is_object() {
+        return Err(OpError::new(
+            "move_recovery",
+            "Move receipt JSON is invalid.",
+        ));
+    }
+    if v.get("phase").and_then(Value::as_str) != Some(phase_col) {
+        return Err(OpError::new(
+            "move_recovery",
+            "Move receipt phase mismatch.",
+        ));
+    }
+    if let Some(body_id) = v.get("id") {
+        if body_id.as_str() != Some(id) {
+            return Err(OpError::new(
+                "move_recovery",
+                "Move receipt identity mismatch.",
+            ));
+        }
+    }
+    if let Some(body_source_key) = v.get("sourceKey") {
+        if body_source_key.as_str() != Some(source_key) {
+            return Err(OpError::new(
+                "move_recovery",
+                "Move receipt sourceKey mismatch.",
+            ));
+        }
+    }
+    let attempt = v
+        .get("attempt")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| crate::recovery::valid_move_attempt(n))
+        .ok_or_else(|| OpError::new("move_recovery", "Move receipt attempt counter is invalid."))?;
+    Ok((phase, attempt, v))
+}
+
 /// Recover interrupted in-flight transfers before allowing new Copy/Move actions.
 /// Prepared or unverified intents escalate cleanly to `unknown` / `source_unknown` so they NEVER auto-replay.
 fn recover_interrupted_transfers(
@@ -4383,7 +4574,7 @@ fn recover_interrupted_transfers(
     }
     if let Some(mconn) = move_conn {
         let mut stmt = mconn
-            .prepare("SELECT id, body, sha FROM mailbox_moves WHERE phase = 'prepared'")
+            .prepare("SELECT id, source_key, phase, body, sha FROM mailbox_moves")
             .map_err(|_| OpError::new("move_recovery", "Move recovery scan failed."))?;
         let rows = stmt
             .query_map([], |r| {
@@ -4391,28 +4582,30 @@ fn recover_interrupted_transfers(
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })
             .map_err(|_| OpError::new("move_recovery", "Move recovery scan failed."))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| OpError::new("move_recovery", "Move recovery scan failed."))?;
-        for (id, body, sha) in rows {
-            if sha256_hex(body.as_bytes()) != sha {
-                return Err(OpError::new("move_recovery", "Corrupt move receipt."));
+        for (id, source_key, phase, body, sha) in rows {
+            let (cur_phase, _attempt, mut v) =
+                decode_move_receipt_row(&id, &source_key, &phase, &body, &sha)?;
+            let next = cur_phase.on_restart();
+            if next != cur_phase {
+                let next_str = move_phase_to_str(next);
+                v["phase"] = json!(next_str);
+                v["updatedAt"] = json!(ts);
+                let enc = v.to_string();
+                let dig = sha256_hex(enc.as_bytes());
+                mconn
+                    .execute(
+                        "UPDATE mailbox_moves SET phase = ?1, updated_at = ?2, body = ?3, sha = ?4 WHERE id = ?5",
+                        params![next_str, ts, enc, dig, id],
+                    )
+                    .map_err(|_| OpError::new("move_recovery", "Move recovery update failed."))?;
             }
-            let next_str = move_phase_to_str(MovePhase::Prepared.on_restart());
-            let mut v: Value = serde_json::from_str(&body)
-                .map_err(|_| OpError::new("move_recovery", "Corrupt move receipt JSON."))?;
-            v["phase"] = json!(next_str);
-            v["updatedAt"] = json!(ts);
-            let enc = v.to_string();
-            let dig = sha256_hex(enc.as_bytes());
-            mconn
-                .execute(
-                    "UPDATE mailbox_moves SET phase = ?1, updated_at = ?2, body = ?3, sha = ?4 WHERE id = ?5",
-                    params![next_str, ts, enc, dig, id],
-                )
-                .map_err(|_| OpError::new("move_recovery", "Move recovery update failed."))?;
         }
     }
     Ok(())
@@ -5008,33 +5201,225 @@ type ImapFetchTokens = (
     Option<(bool, bool)>,
 );
 
+fn imap_fetch_body_start(line: &str) -> Option<usize> {
+    let after_star = line.strip_prefix("* ")?;
+    let bytes = after_star.as_bytes();
+    let seq_end = bytes
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(bytes.len());
+    if seq_end == 0 || !bytes.get(seq_end).is_some_and(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let mut pos = seq_end;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let kw = bytes.get(pos..pos + 5)?;
+    if !kw.eq_ignore_ascii_case(b"FETCH") {
+        return None;
+    }
+    pos += 5;
+    if !bytes
+        .get(pos)
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+    {
+        return None;
+    }
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if bytes.get(pos) == Some(&b'(') {
+        Some(2 + pos + 1)
+    } else {
+        None
+    }
+}
+
+fn is_untagged_imap_fetch_line(trimmed: &str) -> bool {
+    let Some(after_star) = trimmed.strip_prefix("* ") else {
+        return false;
+    };
+    let bytes = after_star.as_bytes();
+    let seq_end = bytes
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(bytes.len());
+    if seq_end == 0 || !bytes.get(seq_end).is_some_and(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let mut pos = seq_end;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    bytes
+        .get(pos..pos + 5)
+        .is_some_and(|kw| kw.eq_ignore_ascii_case(b"FETCH"))
+        && bytes
+            .get(pos + 5)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+}
+
+fn match_ascii_ci_token(bytes: &[u8], start: usize, kw: &[u8]) -> Option<usize> {
+    let end = start.checked_add(kw.len())?;
+    let slice = bytes.get(start..end)?;
+    if !slice.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    if end == bytes.len() || bytes[end].is_ascii_whitespace() || matches!(bytes[end], b'(' | b')') {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+fn parse_imap_uint<T: std::str::FromStr>(seg: &str, start: usize) -> Option<(T, usize)> {
+    let bytes = seg.as_bytes();
+    let mut pos = start;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let d_start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos == d_start {
+        return None;
+    }
+    if pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && !matches!(bytes[pos], b'(' | b')')
+    {
+        return None;
+    }
+    let val = seg[d_start..pos].parse::<T>().ok()?;
+    Some((val, pos))
+}
+
+fn parse_imap_flags_list(seg: &str, start: usize) -> Option<((bool, bool), usize)> {
+    let bytes = seg.as_bytes();
+    let mut pos = start;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if bytes.get(pos) != Some(&b'(') {
+        return None;
+    }
+    let inner_start = pos + 1;
+    let mut cursor = inner_start;
+    let mut depth = 1usize;
+    let mut in_quote = false;
+    let mut escape = false;
+    while cursor < bytes.len() {
+        let b = bytes[cursor];
+        if in_quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_quote = false;
+            }
+        } else {
+            match b {
+                b'"' => in_quote = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let flag_str = &seg[inner_start..cursor];
+                        let seen = flag_str
+                            .split_whitespace()
+                            .any(|f| f.eq_ignore_ascii_case("\\SEEN"));
+                        let flagged = flag_str
+                            .split_whitespace()
+                            .any(|f| f.eq_ignore_ascii_case("\\FLAGGED"));
+                        return Some(((!seen, flagged), cursor + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        cursor += 1;
+    }
+    None
+}
+
 fn parse_imap_fetch_tokens(header_line: &str) -> ImapFetchTokens {
-    let upper = header_line.to_ascii_uppercase();
-    let uid = upper.find("UID ").and_then(|idx| {
-        let rest = &upper[idx + 4..];
-        let end = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        rest[..end].parse::<i64>().ok()
-    });
-    let rfc_size = upper.find("RFC822.SIZE ").and_then(|idx| {
-        let rest = &upper[idx + "RFC822.SIZE ".len()..];
-        let end = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        rest[..end].parse::<usize>().ok()
-    });
-    let flags = upper.find("FLAGS (").and_then(|idx| {
-        let rest = &upper[idx + "FLAGS (".len()..];
-        let end = rest.find(')')?;
-        let flag_str = &rest[..end];
-        let seen = flag_str.split_whitespace().any(|f| f == "\\SEEN");
-        let flagged = flag_str.split_whitespace().any(|f| f == "\\FLAGGED");
-        Some((!seen, flagged))
-    });
+    let scan_start = imap_fetch_body_start(header_line).unwrap_or(0);
+    let seg = &header_line[scan_start..];
+    let bytes = seg.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut sub_depth = 0usize;
+    let mut in_quote = false;
+    let mut escape = false;
+
+    let mut uid: Option<i64> = None;
+    let mut rfc_size: Option<usize> = None;
+    let mut flags: Option<(bool, bool)> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if in_quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quote = true;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            sub_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            sub_depth = sub_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        let delim_before = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'(';
+        if sub_depth == 0 && delim_before {
+            if let Some(after) = match_ascii_ci_token(bytes, i, b"UID") {
+                if let Some((parsed_uid, next_i)) = parse_imap_uint::<i64>(seg, after) {
+                    if uid.is_none() {
+                        uid = Some(parsed_uid);
+                    }
+                    i = next_i;
+                    continue;
+                }
+            } else if let Some(after) = match_ascii_ci_token(bytes, i, b"RFC822.SIZE") {
+                if let Some((parsed_size, next_i)) = parse_imap_uint::<usize>(seg, after) {
+                    if rfc_size.is_none() {
+                        rfc_size = Some(parsed_size);
+                    }
+                    i = next_i;
+                    continue;
+                }
+            } else if let Some(after) = match_ascii_ci_token(bytes, i, b"FLAGS") {
+                if let Some((parsed_flags, next_i)) = parse_imap_flags_list(seg, after) {
+                    flags = Some(parsed_flags);
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
     let literal_len = header_line.rfind('{').and_then(|open| {
         let after = &header_line[open + 1..];
         let close = after.find('}')?;
+        if !after[close + 1..].trim().is_empty() {
+            return None;
+        }
         let digits = after[..close].trim_end_matches('+');
         if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
             digits.parse::<usize>().ok()
@@ -5202,16 +5587,29 @@ impl ImapClient {
                 }
                 return Err(OpError::new("auth", "IMAP authentication rejected."));
             }
-            caps.extend(extract_imap_capabilities(&[auth_ok_line]));
-            caps.extend(extract_imap_capabilities(&auth_lines));
+            let mut auth_caps = extract_imap_capabilities(&[auth_ok_line]);
+            auth_caps.extend(extract_imap_capabilities(&auth_lines));
+            if !auth_caps.is_empty() {
+                caps = auth_caps;
+            }
+            let has_append_cap = caps
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("UIDPLUS") || c.eq_ignore_ascii_case("IMAP4REV2"));
+            let has_move_cap = caps.iter().any(|c| c.eq_ignore_ascii_case("MOVE"));
+            let needs_cap_cmd = if is_dest {
+                !has_append_cap
+            } else {
+                !has_move_cap
+            };
 
-            if caps.is_empty()
-                || (!caps.iter().any(|c| c == "UIDPLUS") && !caps.iter().any(|c| c == "MOVE"))
-            {
+            if caps.is_empty() || needs_cap_cmd {
                 let (cap_ok, cap_line, cap_lines) = client.command("CAPABILITY")?;
                 if cap_ok {
-                    caps.extend(extract_imap_capabilities(&[cap_line]));
-                    caps.extend(extract_imap_capabilities(&cap_lines));
+                    let mut post_caps = extract_imap_capabilities(&[cap_line]);
+                    post_caps.extend(extract_imap_capabilities(&cap_lines));
+                    if !post_caps.is_empty() {
+                        caps = post_caps;
+                    }
                 }
             }
             client.capabilities = caps;
@@ -5320,32 +5718,38 @@ impl ImapClient {
         let mut in_fetch = false;
         let mut fetch_meta = String::new();
         let mut fetch_literal_len: Option<usize> = None;
+        let mut item_raw: Option<Vec<u8>> = None;
         let mut paren_depth = 0usize;
         let mut in_quote = false;
         let mut escape = false;
 
         let finalize_fetch = |meta: &str,
                               lit_len: Option<usize>,
+                              item_raw: &mut Option<Vec<u8>>,
+                              fetched: &mut Option<Vec<u8>>,
                               flags: &mut Option<(bool, bool)>|
          -> Result<(), OpError> {
             let (uid, rfc_size, _, parsed_flags) = parse_imap_fetch_tokens(meta);
-            if let Some(got_uid) = uid {
-                if got_uid != expected_uid {
+            if let Some(raw) = item_raw.take() {
+                if uid.is_some_and(|got_uid| got_uid != expected_uid) {
                     return Err(OpError::new(
                         "conflict",
                         "IMAP server returned a mismatched UID.",
                     ));
                 }
-            }
-            if let (Some(sz), Some(len)) = (rfc_size, lit_len) {
-                if sz != len {
-                    return Err(OpError::new(
-                        "PROVIDER_ERROR",
-                        "IMAP literal length did not match RFC822.SIZE.",
-                    ));
+                if let (Some(sz), Some(len)) = (rfc_size, lit_len) {
+                    if sz != len {
+                        return Err(OpError::new(
+                            "PROVIDER_ERROR",
+                            "IMAP literal length did not match RFC822.SIZE.",
+                        ));
+                    }
                 }
-            }
-            if parsed_flags.is_some() {
+                *fetched = Some(raw);
+                if parsed_flags.is_some() {
+                    *flags = parsed_flags;
+                }
+            } else if uid == Some(expected_uid) && parsed_flags.is_some() {
                 *flags = parsed_flags;
             }
             Ok(())
@@ -5367,7 +5771,13 @@ impl ImapClient {
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if trimmed.starts_with(&prefix) {
                 if in_fetch {
-                    finalize_fetch(&fetch_meta, fetch_literal_len, &mut flags)?;
+                    finalize_fetch(
+                        &fetch_meta,
+                        fetch_literal_len,
+                        &mut item_raw,
+                        &mut fetched,
+                        &mut flags,
+                    )?;
                 }
                 if !trimmed.starts_with(&format!("{tag} OK")) {
                     return Err(OpError::new(
@@ -5383,14 +5793,13 @@ impl ImapClient {
             }
 
             if !in_fetch {
-                let upper = trimmed.to_ascii_uppercase();
-                if trimmed.starts_with("* ") && upper.contains(" FETCH ") {
-                    let scan_from = upper
-                        .find(" FETCH ")
-                        .and_then(|f| trimmed[f..].find('(').map(|p| f + p))
+                if is_untagged_imap_fetch_line(trimmed) {
+                    let scan_from = imap_fetch_body_start(trimmed)
+                        .map(|idx| idx - 1)
                         .unwrap_or(0);
                     fetch_meta.clear();
                     fetch_literal_len = None;
+                    item_raw = None;
                     paren_depth = 0;
                     in_quote = false;
                     escape = false;
@@ -5404,39 +5813,29 @@ impl ImapClient {
                         &mut in_quote,
                         &mut escape,
                     );
-                    let (uid, rfc_size, literal_len, _) = parse_imap_fetch_tokens(trimmed);
+                    let (_, _, literal_len, _) = parse_imap_fetch_tokens(trimmed);
                     if let Some(len) = literal_len {
-                        if let Some(got_uid) = uid {
-                            if got_uid != expected_uid {
-                                return Err(OpError::new(
-                                    "conflict",
-                                    "IMAP server returned a mismatched UID.",
-                                ));
-                            }
-                        }
                         if len == 0 || len > max_bytes {
                             return Err(OpError::new(
                                 "copy_limit",
                                 "Message exceeds the 32 MiB cross-mailbox transfer limit.",
                             ));
                         }
-                        if let Some(sz) = rfc_size {
-                            if sz != len {
-                                return Err(OpError::new(
-                                    "PROVIDER_ERROR",
-                                    "IMAP literal length did not match RFC822.SIZE.",
-                                ));
-                            }
-                        }
                         let mut raw = vec![0u8; len];
                         self.reader.read_exact(&mut raw).map_err(|_| {
                             OpError::new("PROVIDER_ERROR", "IMAP message download truncated.")
                         })?;
-                        fetched = Some(raw);
+                        item_raw = Some(raw);
                         fetch_literal_len = Some(len);
                     }
                     if paren_depth == 0 {
-                        finalize_fetch(&fetch_meta, fetch_literal_len, &mut flags)?;
+                        finalize_fetch(
+                            &fetch_meta,
+                            fetch_literal_len,
+                            &mut item_raw,
+                            &mut fetched,
+                            &mut flags,
+                        )?;
                         in_fetch = false;
                     }
                 }
@@ -5460,12 +5859,18 @@ impl ImapClient {
                         self.reader.read_exact(&mut raw).map_err(|_| {
                             OpError::new("PROVIDER_ERROR", "IMAP message download truncated.")
                         })?;
-                        fetched = Some(raw);
+                        item_raw = Some(raw);
                         fetch_literal_len = Some(len);
                     }
                 }
                 if paren_depth == 0 {
-                    finalize_fetch(&fetch_meta, fetch_literal_len, &mut flags)?;
+                    finalize_fetch(
+                        &fetch_meta,
+                        fetch_literal_len,
+                        &mut item_raw,
+                        &mut fetched,
+                        &mut flags,
+                    )?;
                     in_fetch = false;
                 }
             }
@@ -5861,11 +6266,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
                         }
                     }
                 } else if dest_acc.mail_transport == "imap" {
-                    let has_mock_url = read_provider_secret(read_secret, &dest_acc.id, "")
-                        .ok()
-                        .and_then(|s| s.api_base_url)
-                        .is_some();
-                    if !has_mock_url {
+                    if !imap_uses_legacy_mock_http(&dest_acc, read_secret) {
                         match ImapClient::connect_and_auth(&dest_acc, true, transport) {
                             Ok(client) => {
                                 if !client.has_cap("UIDPLUS") && !client.has_cap("IMAP4REV2") {
@@ -6220,7 +6621,25 @@ pub fn handle_cross_mailbox_copy_with_transport(
                             "Copy receipt integrity check failed.",
                         ));
                     }
-                    copy_phase_from_str(p)
+                    let phase = copy_phase_from_str(p).ok_or_else(|| {
+                        OpError::new("copy_recovery", "Copy receipt phase is invalid.")
+                    })?;
+                    let body_val: Value = serde_json::from_str(b).map_err(|_| {
+                        OpError::new("copy_recovery", "Copy receipt JSON is invalid.")
+                    })?;
+                    if !body_val.is_object() {
+                        return Err(OpError::new(
+                            "copy_recovery",
+                            "Copy receipt JSON is invalid.",
+                        ));
+                    }
+                    if body_val.get("phase").and_then(Value::as_str) != Some(p.as_str()) {
+                        return Err(OpError::new(
+                            "copy_recovery",
+                            "Copy receipt phase mismatch.",
+                        ));
+                    }
+                    Some(phase)
                 }
                 None => None,
             };
@@ -6306,14 +6725,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
                 &receipt_body,
             )?;
 
-            let mut use_mock_http = false;
-            if dest_acc.mail_transport == "imap" {
-                if let Ok(sec) = read_provider_secret(read_secret, &dest_acc.id, "") {
-                    if sec.api_base_url.is_some() {
-                        use_mock_http = true;
-                    }
-                }
-            }
+            let mut use_mock_http = imap_uses_legacy_mock_http(&dest_acc, read_secret);
 
             if dest_acc.mail_transport == "gmail_api" {
                 let dest_secret = read_provider_secret(read_secret, &dest_acc.id, "google")?;
@@ -6746,6 +7158,17 @@ fn fetch_source_raw_bytes(
     }
 }
 
+fn imap_uses_legacy_mock_http(
+    account: &AccountRow,
+    read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
+) -> bool {
+    account.mail_transport == "imap"
+        && read_provider_secret(read_secret, &account.id, "")
+            .ok()
+            .and_then(|s| s.api_base_url)
+            .is_some_and(|u| !u.trim().is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn readback_and_verify_copy(
     profile_dir: &Path,
@@ -6795,13 +7218,14 @@ fn readback_and_verify_copy(
         }))
     };
 
-    if dest_acc.mail_transport == "imap"
-        && receipt_body["destination"]
+    if dest_acc.mail_transport == "imap" && !imap_uses_legacy_mock_http(dest_acc, read_secret) {
+        let dest_uid = receipt_body["destination"]
             .get("uid")
             .and_then(Value::as_i64)
-            .is_some()
-    {
-        let dest_uid = receipt_body["destination"]["uid"].as_i64().unwrap_or(0);
+            .unwrap_or(0);
+        if dest_uid <= 0 {
+            return mark_unknown("Missing destination IMAP UID for readback.");
+        }
         let dest_uv = receipt_body["destination"]["uidValidity"]
             .as_i64()
             .unwrap_or(0);
@@ -7795,16 +8219,13 @@ pub fn handle_cross_mailbox_move_with_transport(
                 )
                 .optional()
                 .map_err(|_| OpError::new("move_recovery", "Move recovery read failed."))?;
-            let existing_move_receipt = existing_move.as_ref().and_then(|(_, p, b, s)| {
-                if sha256_hex(b.as_bytes()) != *s {
-                    return None;
+            let existing_move_receipt = match existing_move.as_ref() {
+                Some((id, p, b, s)) => {
+                    let (phase, attempt, _) = decode_move_receipt_row(id, &source_key, p, b, s)?;
+                    Some((phase, attempt))
                 }
-                let attempt = serde_json::from_str::<Value>(b)
-                    .ok()
-                    .and_then(|v| v.get("attempt").and_then(Value::as_u64))
-                    .unwrap_or(0) as u32;
-                move_phase_from_str(p).map(|phase| (phase, attempt))
-            });
+                None => None,
+            };
             let attempt = next_move_attempt(existing_move_receipt).map_err(|code| {
                 OpError::new(
                     code,
@@ -8658,6 +9079,11 @@ mod tests {
                     let upper = parts.next().unwrap_or("").to_ascii_uppercase();
                     if upper.starts_with("LOGIN ") {
                         let _ = stream.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper == "CAPABILITY" {
+                        let _ = stream.write_all(
+                            format!("* CAPABILITY IMAP4rev1 UIDPLUS\r\n{tag} OK CAPABILITY\r\n")
+                                .as_bytes(),
+                        );
                     } else if upper.starts_with("SELECT ") {
                         if select_fail_srv.load(std::sync::atomic::Ordering::SeqCst) {
                             let _ = stream
@@ -8909,6 +9335,11 @@ mod tests {
                 let upper = parts.next().unwrap_or("").to_ascii_uppercase();
                 if upper.starts_with("LOGIN ") {
                     let _ = stream.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                } else if upper == "CAPABILITY" {
+                    let _ = stream.write_all(
+                        format!("* CAPABILITY IMAP4rev1 UIDPLUS\r\n{tag} OK CAPABILITY\r\n")
+                            .as_bytes(),
+                    );
                 } else if upper.starts_with("UID FETCH 10 ") {
                     let _ = stream.write_all(
                         format!("* 1 FETCH (BODY[] {{{}}}\r\n", msg.len()).as_bytes(),
@@ -9722,6 +10153,1092 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r13_s5_move_journal_fails_closed_on_corruption_without_bricking_valid_states() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-r13-s5-t1-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let raw_a = b"From: a@gmail.com\r\nSubject: Msg A\r\n\r\nBody A\r\n";
+        let raw_b = b"From: b@gmail.com\r\nSubject: Msg B\r\n\r\nBody B\r\n";
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE gmail_messages (account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, raw_mime BLOB);
+             INSERT INTO accounts VALUES
+               ('src', 'src@gmail.com', 'src@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1),
+               ('dst', 'dst@gmail.com', 'dst@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total) VALUES
+               ('src', 'INBOX', 'Inbox', 'inbox', 'INBOX', 2, 2),
+               ('dst', 'Archive', 'Archive', '', 'Label_Archive', 0, 0);
+             INSERT INTO gmail_messages VALUES
+               ('src', 'gm-a', '[\"INBOX\"]'),
+               ('src', 'gm-b', '[\"INBOX\"]');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, gmail_id, unread, starred, raw_mime) VALUES
+             ('mA', 'src', 'INBOX', 10, 1, 'gm-a', 0, 0, ?1),
+             ('mB', 'src', 'INBOX', 20, 1, 'gm-b', 0, 0, ?2)",
+            params![raw_a.as_slice(), raw_b.as_slice()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let modify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let modify_srv = Arc::clone(&modify_calls);
+        let stored: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let stored_srv = Arc::clone(&stored);
+        let (port, stop, srv) = spawn_mock_http_server(move |method, target, body| {
+            if method == "GET" && target.ends_with("/labels") {
+                return (
+                    200,
+                    json!({
+                        "labels": [
+                            { "id": "INBOX", "name": "INBOX", "type": "system" },
+                            { "id": "Label_Archive", "name": "Archive", "type": "user" }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && target.contains("/messages/import") {
+                let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let raw = base64_url_decode(parsed["raw"].as_str().unwrap_or("")).unwrap();
+                let dst_id = if raw == b"From: a@gmail.com\r\nSubject: Msg A\r\n\r\nBody A\r\n" {
+                    "dst-a"
+                } else {
+                    "dst-b"
+                };
+                stored_srv.lock().unwrap().insert(dst_id.to_string(), raw);
+                return (200, json!({ "id": dst_id }).to_string());
+            }
+            if method == "GET" && target.contains("?format=raw") {
+                let id = target
+                    .split("/messages/")
+                    .nth(1)
+                    .and_then(|s| s.split('?').next())
+                    .unwrap_or("");
+                let raw = stored_srv
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default();
+                return (
+                    200,
+                    json!({ "id": id, "raw": base64_url_encode(&raw) }).to_string(),
+                );
+            }
+            if method == "GET" && target.contains("?format=metadata") {
+                let id = target
+                    .split("/messages/")
+                    .nth(1)
+                    .and_then(|s| s.split('?').next())
+                    .unwrap_or("");
+                let labels = if id.starts_with("dst-") {
+                    json!(["Label_Archive"])
+                } else {
+                    json!([])
+                };
+                return (200, json!({ "id": id, "labelIds": labels }).to_string());
+            }
+            if method == "POST" && target.ends_with("/modify") {
+                modify_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let id = target
+                    .split("/messages/")
+                    .nth(1)
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or("");
+                return (200, json!({ "id": id, "labelIds": [] }).to_string());
+            }
+            (404, "{}".to_string())
+        });
+
+        let secret = json!({
+            "accessToken": "tok-t1",
+            "apiBaseUrl": format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let read_secret = |_k: &str| Ok(Some(secret.clone()));
+        let mut transport = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+
+        // Complete verified copy receipts for both messages.
+        let copy_rev = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst",
+                "folderId": "Archive",
+                "items": [
+                    { "emailId": "mA", "accountId": "src" },
+                    { "emailId": "mB", "accountId": "src" }
+                ]
+            }),
+            &read_secret,
+            &mut transport,
+        )
+        .unwrap();
+        let copy_rid = copy_rev["reviewId"].as_str().unwrap().to_string();
+        for eid in ["mA", "mB"] {
+            let res = handle_cross_mailbox_copy_with_transport(
+                &dir,
+                &json!({ "action": "copy", "reviewId": copy_rid, "emailId": eid, "accountId": "src" }),
+                &read_secret,
+                &mut transport,
+            )
+            .unwrap();
+            assert_eq!(res["phase"], "verified");
+        }
+
+        let move_rev = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst",
+                "folderId": "Archive",
+                "items": [
+                    { "emailId": "mA", "accountId": "src" },
+                    { "emailId": "mB", "accountId": "src" }
+                ]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap();
+        let move_rid = move_rev["reviewId"].as_str().unwrap().to_string();
+
+        let source_key_a =
+            sha256_hex(format!("src:INBOX:10:gm-a:{}", sha256_hex(raw_a)).as_bytes());
+        let source_key_b =
+            sha256_hex(format!("src:INBOX:20:gm-b:{}", sha256_hex(raw_b)).as_bytes());
+        let move_db = open_move_journal(&dir.join("move-recovery.sqlite")).unwrap();
+
+        // 1. Corruption variants must all fail closed with move_recovery and zero /modify calls.
+        let bad_sha_body = json!({
+            "id": "mv-corrupt-1",
+            "sourceKey": source_key_a,
+            "phase": "not_trashed",
+            "attempt": 1,
+            "updatedAt": 100
+        })
+        .to_string();
+        let mismatch_body = json!({
+            "id": "mv-corrupt-2",
+            "sourceKey": source_key_a,
+            "phase": "source_unknown",
+            "attempt": 1,
+            "updatedAt": 100
+        })
+        .to_string();
+        let unknown_phase_body = json!({
+            "id": "mv-corrupt-3",
+            "sourceKey": source_key_a,
+            "phase": "corrupt",
+            "attempt": 1,
+            "updatedAt": 100
+        })
+        .to_string();
+        let truncated_attempt_body = json!({
+            "id": "mv-corrupt-4",
+            "sourceKey": source_key_a,
+            "phase": "not_trashed",
+            "attempt": 4294967297u64,
+            "updatedAt": 100
+        })
+        .to_string();
+
+        let corrupt_cases = [
+            (
+                "mv-corrupt-1",
+                "not_trashed",
+                bad_sha_body.clone(),
+                "deadbeef".to_string(),
+            ),
+            (
+                "mv-corrupt-2",
+                "not_trashed",
+                mismatch_body.clone(),
+                sha256_hex(mismatch_body.as_bytes()),
+            ),
+            (
+                "mv-corrupt-3",
+                "corrupt",
+                unknown_phase_body.clone(),
+                sha256_hex(unknown_phase_body.as_bytes()),
+            ),
+            (
+                "mv-corrupt-4",
+                "not_trashed",
+                truncated_attempt_body.clone(),
+                sha256_hex(truncated_attempt_body.as_bytes()),
+            ),
+        ];
+
+        for (cid, cphase, cbody, csha) in corrupt_cases {
+            move_db.execute("DELETE FROM mailbox_moves", []).unwrap();
+            move_db
+                .execute(
+                    "INSERT INTO mailbox_moves (id, source_key, phase, updated_at, body, sha)
+                     VALUES (?1, ?2, ?3, 100, ?4, ?5)",
+                    params![cid, source_key_a, cphase, cbody, csha],
+                )
+                .unwrap();
+
+            for action_payload in [
+                json!({ "action": "capabilities", "items": [{ "emailId": "mA", "accountId": "src" }] }),
+                json!({
+                    "action": "review",
+                    "destinationAccountId": "dst",
+                    "folderId": "Archive",
+                    "items": [{ "emailId": "mA", "accountId": "src" }]
+                }),
+                json!({
+                    "action": "move",
+                    "reviewId": move_rid,
+                    "emailId": "mA",
+                    "accountId": "src",
+                    "confirmed": true
+                }),
+            ] {
+                let err = handle_cross_mailbox_move_with_transport(
+                    &dir,
+                    &action_payload,
+                    &read_secret,
+                    &mut |_, _| {},
+                    &mut transport,
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "move_recovery", "unexpected code for {cid}");
+            }
+            assert_eq!(modify_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            let persisted_sha: String = move_db
+                .query_row("SELECT sha FROM mailbox_moves WHERE id = ?1", [cid], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(persisted_sha, csha, "corrupt row must not be overwritten");
+        }
+
+        // Also check mailbox_copies unknown phase fails closed with copy_recovery.
+        let copy_db = open_copy_journal(&dir.join("copy-recovery.sqlite")).unwrap();
+        let (orig_cid, orig_cphase, orig_cbody, orig_csha): (String, String, String, String) =
+            copy_db
+                .query_row(
+                    "SELECT id, phase, body, sha FROM mailbox_copies LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+        let corrupt_copy_body = json!({ "id": orig_cid, "phase": "corrupt" }).to_string();
+        let corrupt_copy_sha = sha256_hex(corrupt_copy_body.as_bytes());
+        copy_db
+            .execute(
+                "UPDATE mailbox_copies SET phase = 'corrupt', body = ?1, sha = ?2 WHERE id = ?3",
+                params![corrupt_copy_body, corrupt_copy_sha, orig_cid],
+            )
+            .unwrap();
+        let copy_err = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({ "action": "copy", "reviewId": copy_rid, "emailId": "mA", "accountId": "src" }),
+            &read_secret,
+            &mut transport,
+        )
+        .unwrap_err();
+        assert_eq!(copy_err.code, "copy_recovery");
+        copy_db
+            .execute(
+                "UPDATE mailbox_copies SET phase = ?1, body = ?2, sha = ?3 WHERE id = ?4",
+                params![orig_cphase, orig_cbody, orig_csha, orig_cid],
+            )
+            .unwrap();
+        drop(copy_db);
+
+        // 2. Anti-bricking: valid source_unknown on mA stays intact while valid prepared on mB
+        // transitions to not_trashed and completes at attempt=2.
+        move_db.execute("DELETE FROM mailbox_moves", []).unwrap();
+        let body_a = json!({
+            "id": "mv-a",
+            "sourceKey": source_key_a,
+            "phase": "source_unknown",
+            "attempt": 1,
+            "updatedAt": 100
+        })
+        .to_string();
+        let body_b = json!({
+            "id": "mv-b",
+            "sourceKey": source_key_b,
+            "phase": "prepared",
+            "attempt": 1,
+            "updatedAt": 100
+        })
+        .to_string();
+        move_db
+            .execute(
+                "INSERT INTO mailbox_moves (id, source_key, phase, updated_at, body, sha) VALUES
+                 ('mv-a', ?1, 'source_unknown', 100, ?2, ?3),
+                 ('mv-b', ?4, 'prepared', 100, ?5, ?6)",
+                params![
+                    source_key_a,
+                    body_a,
+                    sha256_hex(body_a.as_bytes()),
+                    source_key_b,
+                    body_b,
+                    sha256_hex(body_b.as_bytes()),
+                ],
+            )
+            .unwrap();
+
+        let caps = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "capabilities",
+                "items": [
+                    { "emailId": "mA", "accountId": "src" },
+                    { "emailId": "mB", "accountId": "src" }
+                ]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(caps["moveEnabled"], json!(true));
+
+        let rev2 = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst",
+                "folderId": "Archive",
+                "items": [
+                    { "emailId": "mA", "accountId": "src" },
+                    { "emailId": "mB", "accountId": "src" }
+                ]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap();
+        let rev2_id = rev2["reviewId"].as_str().unwrap().to_string();
+
+        let phase_a_mid: String = move_db
+            .query_row(
+                "SELECT phase FROM mailbox_moves WHERE id = 'mv-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let phase_b_mid: String = move_db
+            .query_row(
+                "SELECT phase FROM mailbox_moves WHERE id = 'mv-b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase_a_mid, "source_unknown");
+        assert_eq!(phase_b_mid, "not_trashed");
+
+        let err_a = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "move",
+                "reviewId": rev2_id,
+                "emailId": "mA",
+                "accountId": "src",
+                "confirmed": true
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap_err();
+        assert_eq!(err_a.code, "move_unknown");
+        assert_eq!(modify_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let res_b = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "move",
+                "reviewId": rev2_id,
+                "emailId": "mB",
+                "accountId": "src",
+                "confirmed": true
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(res_b["status"], json!("moved"));
+        assert_eq!(modify_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let (phase_b_end, body_b_end): (String, String) = move_db
+            .query_row(
+                "SELECT phase, body FROM mailbox_moves WHERE id = 'mv-b'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(phase_b_end, "source_trashed");
+        let parsed_b: Value = serde_json::from_str(&body_b_end).unwrap();
+        assert_eq!(parsed_b["attempt"], json!(2));
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r13_s5_imap_verify_existing_without_uid_marks_unknown_without_http_fallthrough() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-r13-s5-t2-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let raw_msg = b"From: src@example.test\r\nSubject: Missing UID\r\n\r\nBody\r\n";
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, raw_mime BLOB);
+             INSERT INTO accounts VALUES
+               ('src', 'src@example.test', 'src@example.test', 'custom', 'password', '/', 'imap', 0, '127.0.0.1', 1, 0),
+               ('dst-pw', 'dstpw@example.test', 'dstpw@example.test', 'custom', 'password', '/', 'imap', 0, '127.0.0.1', 1, 0),
+               ('dst-oauth', 'dstoauth@outlook.com', 'dstoauth@outlook.com', 'outlook', 'oauth2', '/', 'imap', 0, '127.0.0.1', 1, 0);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity) VALUES
+               ('src', 'INBOX', 'Inbox', 'inbox', '', 11),
+               ('dst-pw', 'Archive', 'Archive', 'archive', '', 22),
+               ('dst-oauth', 'Archive', 'Archive', 'archive', '', 33);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, unread, starred, raw_mime)
+             VALUES ('m1', 'src', 'INBOX', 10, 11, 0, 1, ?1)",
+            params![raw_msg.as_slice()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let http_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let http_hits_srv = Arc::clone(&http_hits);
+        let (spy_port, stop, spy_srv) = spawn_mock_http_server(move |_m, _t, _b| {
+            http_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (500, "{}".to_string())
+        });
+        set_test_loopback(Some(json!({ "apiPort": spy_port, "gmailPort": spy_port })));
+
+        let raw_sha = sha256_hex(raw_msg);
+        let source_key = sha256_hex(format!("src:INBOX:10::{raw_sha}").as_bytes());
+        let copy_db = open_copy_journal(&dir.join("copy-recovery.sqlite")).unwrap();
+
+        for (idx, dst_id) in ["dst-pw", "dst-oauth"].iter().enumerate() {
+            let dest_key = sha256_hex(format!("{dst_id}:Archive").as_bytes());
+            let copy_key = sha256_hex(format!("{source_key}:{dest_key}").as_bytes());
+            let body = json!({
+                "id": format!("copy-missing-uid-{idx}"),
+                "copyKey": copy_key,
+                "sourceKey": source_key,
+                "destinationKey": dest_key,
+                "phase": "unknown",
+                "updatedAt": 100,
+                "rawSha": raw_sha,
+                "destination": {
+                    "accountId": dst_id,
+                    "folderId": "Archive"
+                }
+            });
+            save_copy_receipt(
+                &copy_db,
+                &format!("copy-missing-uid-{idx}"),
+                &copy_key,
+                &source_key,
+                &dest_key,
+                CopyPhase::Unknown,
+                100,
+                &body,
+            )
+            .unwrap();
+        }
+        drop(copy_db);
+
+        let read_secret = |key: &str| -> Result<Option<String>, String> {
+            match key {
+                "dst-pw" => Ok(Some(json!({ "password": "pw" }).to_string())),
+                "dst-oauth" => Ok(Some(json!({ "accessToken": "tok-imap-oauth" }).to_string())),
+                _ => Ok(None),
+            }
+        };
+
+        struct SpyNoConnectTransport {
+            connects: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl CrossMailboxImapTransport for SpyNoConnectTransport {
+            fn connect_imap(
+                &mut self,
+                _req: &ImapConnectRequest,
+            ) -> Result<ImapStreamSession, OpError> {
+                self.connects
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(OpError::new("unexpected", "should not connect"))
+            }
+        }
+        let imap_connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut transport = SpyNoConnectTransport {
+            connects: Arc::clone(&imap_connects),
+        };
+
+        for dst_id in ["dst-pw", "dst-oauth"] {
+            let rev = handle_cross_mailbox_copy_with_transport(
+                &dir,
+                &json!({
+                    "action": "review",
+                    "destinationAccountId": dst_id,
+                    "folderId": "Archive",
+                    "items": [{ "emailId": "m1", "accountId": "src" }]
+                }),
+                &read_secret,
+                &mut transport,
+            )
+            .unwrap();
+            let rid = rev["reviewId"].as_str().unwrap().to_string();
+            let res = handle_cross_mailbox_copy_with_transport(
+                &dir,
+                &json!({
+                    "action": "copy",
+                    "reviewId": rid,
+                    "emailId": "m1",
+                    "accountId": "src",
+                    "verifyExisting": true
+                }),
+                &read_secret,
+                &mut transport,
+            )
+            .unwrap();
+            assert_eq!(res["status"], json!("unknown"));
+            assert_eq!(res["phase"], json!("unknown"));
+            assert_eq!(res["sourceRetained"], json!(true));
+        }
+
+        assert_eq!(http_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(imap_connects.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        set_test_loopback(None);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        spy_srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r13_s5_imap_connect_queries_capability_when_greeting_omits_role_capability() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-r13-s5-t3-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        set_test_loopback(None);
+
+        let spawn_cap_imap = |greeting: &'static str, cap_resp: &'static str| {
+            let cap_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let cap_hits_srv = Arc::clone(&cap_hits);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let _ = stream.write_all(greeting.as_bytes());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        let mut parts = trimmed.splitn(2, ' ');
+                        let tag = parts.next().unwrap_or("M001");
+                        let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                        if upper.starts_with("LOGIN ") {
+                            let _ = stream.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                        } else if upper == "CAPABILITY" {
+                            cap_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let _ = stream.write_all(
+                                format!("{cap_resp}\r\n{tag} OK CAPABILITY\r\n").as_bytes(),
+                            );
+                        } else if upper == "LOGOUT" {
+                            let _ = stream.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                            break;
+                        }
+                    }
+                }
+            });
+            (port, cap_hits, stop, handle)
+        };
+
+        let (src_port, src_cap_hits, src_stop, src_srv) = spawn_cap_imap(
+            "* OK [CAPABILITY IMAP4rev1 UIDPLUS] Ready\r\n",
+            "* CAPABILITY IMAP4rev1 UIDPLUS MOVE",
+        );
+        let (dst_port, dst_cap_hits, dst_stop, dst_srv) = spawn_cap_imap(
+            "* OK [CAPABILITY IMAP4rev1 MOVE] Ready\r\n",
+            "* CAPABILITY IMAP4rev1 MOVE UIDPLUS",
+        );
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts VALUES ('src', 'src@example.test', 'src@example.test', 'custom', 'password', '/', 'imap', 0, '127.0.0.1', ?1, 0)",
+            params![src_port],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts VALUES ('dst', 'dst@example.test', 'dst@example.test', 'custom', 'password', '/', 'imap', 0, '127.0.0.1', ?1, 0)",
+            params![dst_port],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders (account_id, path, name, well_known) VALUES
+               ('src', 'INBOX', 'Inbox', 'inbox'),
+               ('src', 'Trash', 'Trash', 'deleteditems'),
+               ('dst', 'Archive', 'Archive', 'archive');
+             INSERT INTO messages (id, account_id, folder_path, uid) VALUES ('m1', 'src', 'INBOX', 10);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let read_secret = |key: &str| -> Result<Option<String>, String> {
+            match key {
+                "src" | "dst" => Ok(Some(json!({ "password": "pw" }).to_string())),
+                _ => Ok(None),
+            }
+        };
+        let mut transport = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+
+        let move_caps = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({ "action": "capabilities", "items": [{ "emailId": "m1", "accountId": "src" }] }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(move_caps["moveEnabled"], json!(true));
+        assert!(src_cap_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        let dests = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({
+                "action": "destinations",
+                "destinationAccountId": "dst",
+                "items": [{ "emailId": "m1", "accountId": "src" }]
+            }),
+            &read_secret,
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(dests["copyEnabled"], json!(true));
+        assert!(dst_cap_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        src_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        dst_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        src_srv.join().unwrap();
+        dst_srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r13_s5_imap_fetch_isolates_unsolicited_flags_and_enforces_token_boundaries() {
+        assert_eq!(
+            parse_imap_fetch_tokens(
+                "* 1 FETCH (FLAGS (X-THREADUID 999 \\Seen) X-THREADUID 888 UID 42 RFC822.SIZE 12 BODY[] {12}"
+            ),
+            (Some(42), Some(12), Some(12), Some((false, false)))
+        );
+        assert_eq!(
+            parse_imap_fetch_tokens(
+                "* 1 FETCH (BODY[HEADER.FIELDS (UID RFC822.SIZE)] \"UID 777\" FLAGS (\\Flagged) UID 42 RFC822.SIZE 12)"
+            ),
+            (Some(42), Some(12), None, Some((true, true)))
+        );
+        assert!(!is_untagged_imap_fetch_line("* OK Ready to FETCH"));
+        assert!(is_untagged_imap_fetch_line("* 2 FETCH (FLAGS ())"));
+        assert!(is_untagged_imap_fetch_line("* 2 FETCH(UID 10)"));
+
+        set_test_loopback(None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let msg = b"From: a@b.test\r\nSubject: Unsolicited\r\n\r\nBody\r\n";
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = stream.write_all(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS MOVE] Ready\r\n");
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                let mut parts = trimmed.splitn(2, ' ');
+                let tag = parts.next().unwrap_or("M001");
+                let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                if upper.starts_with("LOGIN ") {
+                    let _ = stream.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                } else if upper.starts_with("UID FETCH 10 ") {
+                    let _ = stream.write_all(b"* OK Ready to FETCH\r\n");
+                    let _ = stream.write_all(b"* 2 FETCH (FLAGS ())\r\n");
+                    let _ = stream.write_all(
+                        format!(
+                            "* 1 FETCH (UID 10 RFC822.SIZE {} FLAGS (\\Seen \\Flagged) BODY[] {{{}}}\r\n",
+                            msg.len(),
+                            msg.len()
+                        )
+                        .as_bytes(),
+                    );
+                    let _ = stream.write_all(msg);
+                    let _ = stream.write_all(b")\r\n");
+                    let _ = stream.write_all(b"* 2 FETCH (FLAGS ())\r\n");
+                    let _ = stream.write_all(b"* 3 FETCH (UID 99 FLAGS ())\r\n");
+                    let _ =
+                        stream.write_all(format!("{tag} OK UID FETCH completed\r\n").as_bytes());
+                } else if upper == "LOGOUT" {
+                    let _ = stream.write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                    break;
+                }
+            }
+        });
+
+        let read_secret = |_k: &str| Ok(Some(json!({ "password": "pw" }).to_string()));
+        let mut transport = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+        let account = AccountRow {
+            id: "acc1".into(),
+            email: "u@example.test".into(),
+            username: "u@example.test".into(),
+            profile: "custom".into(),
+            auth_kind: "password".into(),
+            delimiter: "/".into(),
+            mail_transport: "imap".into(),
+            gmail_generation: 0,
+            imap_host: "127.0.0.1".into(),
+            imap_port: port,
+            imap_tls: false,
+        };
+        let mut client = ImapClient::connect_and_auth(&account, false, &mut transport).unwrap();
+        let (fetched, unread, starred) = client.fetch_raw(10, MAX_COPY_SINGLE_BYTES).unwrap();
+        assert_eq!(fetched, msg);
+        assert!(!unread);
+        assert!(starred);
+
+        client.logout();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn r13_s5_graph_pagination_well_known_move_and_gmail_alias_label_modify() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-r13-s5-t5-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(allowed_api_origin("https://graph.microsoft.com.evil.test/v1.0/me").is_err());
+        assert!(allowed_api_origin("https://gmail.googleapis.com.evil.test/gmail/v1").is_err());
+
+        let db_path = dir.join("mail.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE gmail_messages (account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL, PRIMARY KEY (account_id, provider_id));
+             CREATE TABLE gmail_aliases (account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, provider_id TEXT NOT NULL, PRIMARY KEY (account_id, folder_path, uid, uid_validity));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO accounts VALUES
+               ('o1', 'u@outlook.com', 'u@outlook.com', 'outlook', 'oauth2', '/', 'graph', 1, 'outlook.office365.com', 993, 1),
+               ('g1', 'u@gmail.com', 'u@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, unread, total) VALUES
+               ('o1', 'INBOX', 'Inbox', 'inbox', 'AAMkInbox', 1, 1),
+               ('o1', 'Deleted Items', 'Deleted Items', 'deleteditems', 'AAMkTrash', 0, 0),
+               ('g1', 'INBOX', 'Inbox', 'inbox', 'INBOX', 1, 1),
+               ('g1', 'Projects', 'Projects', '', 'Label_Projects', 1, 1);
+             INSERT INTO gmail_messages VALUES ('g1', 'gm-alias-1', '[\"INBOX\",\"Label_Projects\",\"UNREAD\"]');
+             INSERT INTO gmail_aliases VALUES
+               ('g1', 'INBOX', 10, 1, 'gm-alias-1'),
+               ('g1', 'Projects', 20, 1, 'gm-alias-1');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, gmail_id, unread, starred) VALUES
+               ('mo1', 'o1', 'INBOX', 1, 1, '<mo1@example.test>', '', 1, 0),
+               ('g1:INBOX:10', 'g1', 'INBOX', 10, 1, '', '', 1, 0),
+               ('g1:Projects:20', 'g1', 'Projects', 20, 1, '', '', 1, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let evil_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let evil_hits_srv = Arc::clone(&evil_hits);
+        let (evil_port, evil_stop, evil_srv) = spawn_mock_http_server(move |_m, _t, _b| {
+            evil_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (200, json!({ "value": [] }).to_string())
+        });
+
+        let override_next_link: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let override_next_srv = Arc::clone(&override_next_link);
+        let graph_port_holder: Arc<Mutex<u16>> = Arc::new(Mutex::new(0));
+        let graph_port_srv = Arc::clone(&graph_port_holder);
+        let (graph_port, graph_stop, graph_srv) = spawn_mock_http_server(
+            move |method, target, body| {
+                let my_port = *graph_port_srv.lock().unwrap();
+                if method == "GET" && target == "/v1.0/me/mailFolders" {
+                    let next = override_next_srv
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| {
+                            format!("http://127.0.0.1:{my_port}/v1.0/me/mailFolders?$skiptoken=p2")
+                        });
+                    return (
+                    200,
+                    json!({
+                        "value": [{ "id": "f_page1", "displayName": "Page1", "parentFolderId": "msgfolderroot" }],
+                        "@odata.nextLink": next
+                    })
+                    .to_string(),
+                );
+                }
+                if method == "GET" && target == "/v1.0/me/mailFolders?$skiptoken=p2" {
+                    return (
+                    200,
+                    json!({
+                        "value": [{ "id": "f_page2", "displayName": "Page2", "parentFolderId": "msgfolderroot" }]
+                    })
+                    .to_string(),
+                );
+                }
+                if method == "PATCH" && target == "/v1.0/me/mailFolders/f_page2" {
+                    let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                    let name = parsed["displayName"].as_str().unwrap_or("Page2Renamed");
+                    return (
+                    200,
+                    json!({ "id": "f_page2", "displayName": name, "parentFolderId": "msgfolderroot" })
+                        .to_string(),
+                );
+                }
+                if method == "GET" && target.starts_with("/v1.0/me/messages?$filter=") {
+                    return (
+                        200,
+                        json!({ "value": [{ "id": "graph-m1", "parentFolderId": "AAMkInbox" }] })
+                            .to_string(),
+                    );
+                }
+                if method == "POST" && target == "/v1.0/me/messages/graph-m1/move" {
+                    return (200, json!({ "id": "graph-m1-moved" }).to_string());
+                }
+                (404, "{}".to_string())
+            },
+        );
+        *graph_port_holder.lock().unwrap() = graph_port;
+
+        let gmail_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let gmail_paths_srv = Arc::clone(&gmail_paths);
+        let (gmail_port, gmail_stop, gmail_srv) =
+            spawn_mock_http_server(move |method, target, _body| {
+                gmail_paths_srv
+                    .lock()
+                    .unwrap()
+                    .push(format!("{method} {target}"));
+                if method == "POST" && target == "/gmail/v1/users/me/messages/gm-alias-1/modify" {
+                    return (
+                        200,
+                        json!({ "id": "gm-alias-1", "labelIds": ["INBOX", "STARRED", "UNREAD"] })
+                            .to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            });
+
+        let read_secret = move |key: &str| -> Result<Option<String>, String> {
+            match key {
+                "o1:bundle" | "o1:organize" => Ok(Some(
+                    json!({
+                        "accessToken": "tok-o1",
+                        "apiBaseUrl": format!("http://127.0.0.1:{graph_port}/v1.0/me")
+                    })
+                    .to_string(),
+                )),
+                "g1" => Ok(Some(
+                    json!({
+                        "accessToken": "tok-g1",
+                        "apiBaseUrl": format!("http://127.0.0.1:{gmail_port}/gmail/v1/users/me")
+                    })
+                    .to_string(),
+                )),
+                _ => Ok(None),
+            }
+        };
+
+        // 1. Graph pagination + rename folder on page 2 + reject cross-origin/loop nextLink.
+        let listed =
+            handle_list_provider_folders(&dir, &json!({ "accountId": "o1" }), &read_secret)
+                .unwrap();
+        let names: Vec<&str> = listed["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["Page1", "Page2"]);
+
+        let renamed = handle_rename_provider_folder(
+            &dir,
+            &json!({ "accountId": "o1", "folderId": "Page2", "name": "Page2Renamed" }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(renamed["name"], json!("Page2Renamed"));
+
+        for bad_next in [
+            format!("http://127.0.0.1:{evil_port}/v1.0/me/mailFolders"),
+            "https://graph.microsoft.com.evil.test/v1.0/me/mailFolders".to_string(),
+            "https://gmail.googleapis.com/gmail/v1/users/me/labels".to_string(),
+            format!("http://127.0.0.1:{graph_port}/v1.0/me/mailFolders"),
+        ] {
+            *override_next_link.lock().unwrap() = Some(bad_next);
+            let err =
+                handle_list_provider_folders(&dir, &json!({ "accountId": "o1" }), &read_secret)
+                    .unwrap_err();
+            assert_eq!(err.code, "PROVIDER_ERROR");
+        }
+        assert_eq!(evil_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Graph moveProviderMessage well_known mapping ('deleteditems' -> 'Deleted Items').
+        let moved = handle_move_provider_message(
+            &dir,
+            &json!({ "accountId": "o1", "emailId": "mo1", "destinationId": "deleteditems" }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(moved["folderPath"], json!("Deleted Items"));
+
+        let check = Connection::open(&db_path).unwrap();
+        let mo1_fp: String = check
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'mo1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mo1_fp, "Deleted Items");
+        let o1_inbox_counts: (i64, i64) = check
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'o1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let o1_trash_counts: (i64, i64) = check
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'o1' AND path = 'Deleted Items'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(o1_inbox_counts, (0, 0));
+        assert_eq!(o1_trash_counts, (1, 1));
+        drop(check);
+
+        // 3. Gmail modifyMessageLabels with empty messages.gmail_id via gmail_aliases.
+        let modified = handle_modify_message_labels(
+            &dir,
+            &json!({
+                "accountId": "g1",
+                "emailId": "g1:INBOX:10",
+                "addLabelIds": ["STARRED"],
+                "removeLabelIds": ["Label_Projects"]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(modified["id"], json!("gm-alias-1"));
+        assert_eq!(
+            gmail_paths.lock().unwrap().as_slice(),
+            &["POST /gmail/v1/users/me/messages/gm-alias-1/modify"]
+        );
+
+        let check = Connection::open(&db_path).unwrap();
+        let projects_row_count: i64 = check
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = 'g1:Projects:20'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(projects_row_count, 0);
+        let inbox_starred: i64 = check
+            .query_row(
+                "SELECT starred FROM messages WHERE id = 'g1:INBOX:10'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inbox_starred, 1);
+        let g1_inbox_counts: (i64, i64) = check
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g1' AND path = 'INBOX'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let g1_proj_counts: (i64, i64) = check
+            .query_row(
+                "SELECT total, unread FROM folders WHERE account_id = 'g1' AND path = 'Projects'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(g1_inbox_counts, (1, 1));
+        assert_eq!(g1_proj_counts, (0, 0));
+
+        evil_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        graph_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        gmail_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        evil_srv.join().unwrap();
+        graph_srv.join().unwrap();
+        gmail_srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

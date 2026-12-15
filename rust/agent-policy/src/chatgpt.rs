@@ -183,13 +183,15 @@ pub(crate) struct VerifiedLogin {
 
 #[derive(Clone, Debug)]
 pub(crate) struct StagedLogin {
+    pub seq: u64,
     pub login: VerifiedLogin,
     pub selected_account_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum RefreshOutcome {
-    Ok(VerifiedLogin),
+    Ok(VerifiedLogin, u64),
+    Aborted(SecretString, String),
     Terminal(String),
     Transient(String),
 }
@@ -197,6 +199,8 @@ pub(crate) enum RefreshOutcome {
 pub(crate) struct RefreshInflight {
     state: Mutex<(bool, Option<RefreshOutcome>)>,
     cv: Condvar,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
 }
 
 impl RefreshInflight {
@@ -204,7 +208,14 @@ impl RefreshInflight {
         Self {
             state: Mutex::new((false, None)),
             cv: Condvar::new(),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.waiters.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn finish(&self, outcome: RefreshOutcome) {
@@ -217,6 +228,22 @@ impl RefreshInflight {
     pub(crate) fn wait(&self) -> Option<RefreshOutcome> {
         let Ok(mut guard) = self.state.lock() else {
             return None;
+        };
+        #[cfg(test)]
+        struct WaiterCountGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        #[cfg(test)]
+        impl Drop for WaiterCountGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+        #[cfg(test)]
+        let _waiter_guard = if !guard.0 {
+            self.waiters
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Some(WaiterCountGuard(&self.waiters))
+        } else {
+            None
         };
         while !guard.0 {
             guard = match self.cv.wait(guard) {
@@ -255,13 +282,15 @@ pub(crate) struct Lease {
     pub access_token: SecretString,
     pub epoch: u64,
     pub generation: u64,
+    pub session_generation: u64,
 }
 
 impl Lease {
     pub(crate) fn check(&self, profile_dir: &Path) -> Result<(), String> {
         let still_valid = runtime::with_runtime(profile_dir, |rt| {
             rt.request_epoch == self.epoch
-                && rt.version_of(&self.reg_id) == self.generation
+                && rt.version_of(&self.reg_id) >= self.generation
+                && rt.session_version_of(&self.reg_id) == self.session_generation
                 && !rt.ended.contains(&self.reg_id)
                 && !rt.signing_out.contains(&self.reg_id)
         })?;
@@ -1064,50 +1093,238 @@ pub(crate) fn registration_value(
     })
 }
 
+fn store_reg_is_usable_for_adoption(reg: &Value, now_ms: i64) -> bool {
+    reg["connected"] == true
+        && !reg["accessToken"].as_str().unwrap_or("").is_empty()
+        && runtime::plan_enabled(reg)
+        && expires_at_ms(reg.get("expiresAt")) > now_ms
+}
+
+fn verified_login_from_store_reg(reg: &Value) -> VerifiedLogin {
+    let scopes = reg["scopes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    VerifiedLogin {
+        client_id: reg["clientId"].as_str().unwrap_or("").to_owned(),
+        subject: reg["subject"].as_str().unwrap_or("").to_owned(),
+        issuer: reg["issuer"].as_str().unwrap_or("").to_owned(),
+        email: reg["email"].as_str().unwrap_or("").to_owned(),
+        access_token: SecretString::new(reg["accessToken"].as_str().unwrap_or("").to_owned()),
+        refresh_token: SecretString::new(reg["refreshToken"].as_str().unwrap_or("").to_owned()),
+        id_token: SecretString::new(reg["idToken"].as_str().unwrap_or("").to_owned()),
+        scopes,
+        expires_at: expires_at_ms(reg.get("expiresAt")),
+        earliest_refresh_at: parse_earliest_refresh_ms(reg.get("earliestRefreshAt")),
+    }
+}
+
+struct InflightLeaderGuard<'a> {
+    profile_dir: &'a Path,
+    reg_id: &'a str,
+    inflight: Arc<RefreshInflight>,
+    completed: bool,
+}
+
+impl<'a> InflightLeaderGuard<'a> {
+    fn new(profile_dir: &'a Path, reg_id: &'a str, inflight: Arc<RefreshInflight>) -> Self {
+        Self {
+            profile_dir,
+            reg_id,
+            inflight,
+            completed: false,
+        }
+    }
+
+    fn cleanup_runtime(&self) {
+        let _ = runtime::with_runtime(self.profile_dir, |rt| {
+            if rt
+                .refreshing
+                .get(self.reg_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.inflight))
+            {
+                rt.refreshing.remove(self.reg_id);
+            }
+        });
+    }
+
+    fn complete(mut self, outcome: RefreshOutcome) {
+        self.completed = true;
+        self.cleanup_runtime();
+        self.inflight.finish(outcome);
+    }
+}
+
+impl Drop for InflightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cleanup_runtime();
+            self.inflight
+                .finish(RefreshOutcome::Transient(MSG_UNREACHABLE.to_owned()));
+        }
+    }
+}
+
 fn clear_registration_tokens_in_store(
     host: &mut dyn SpokeHost,
     profile_dir: &Path,
     reg_id: &str,
+    expected_gen: u64,
+    failed_rt: &str,
 ) -> Result<(), String> {
+    let same_gen = runtime::with_runtime(profile_dir, |rt| rt.version_of(reg_id) == expected_gen)?;
+    if !same_gen {
+        return Ok(());
+    }
     let mut data = runtime::read_chatgpt_store(host)?;
+    let mut cleared = false;
     if let Some(regs) = data["registrations"].as_array_mut() {
         if let Some(reg) = regs.iter_mut().find(|r| r["id"].as_str() == Some(reg_id)) {
-            if let Some(obj) = reg.as_object_mut() {
-                obj.remove("accessToken");
-                obj.remove("refreshToken");
-                obj.remove("idToken");
-                obj.remove("expiresAt");
-                obj.remove("earliestRefreshAt");
-                obj.insert("scopes".into(), json!([]));
-                obj.insert("connected".into(), json!(false));
-                obj.insert("backgroundConsent".into(), json!(false));
+            let stored_rt =
+                SecretString::new(reg["refreshToken"].as_str().unwrap_or("").to_owned());
+            if !stored_rt.is_empty()
+                && runtime::constant_time_eq(stored_rt.as_str().as_bytes(), failed_rt.as_bytes())
+            {
+                if let Some(obj) = reg.as_object_mut() {
+                    obj.remove("accessToken");
+                    obj.remove("refreshToken");
+                    obj.remove("idToken");
+                    obj.remove("expiresAt");
+                    obj.remove("earliestRefreshAt");
+                    obj.insert("scopes".into(), json!([]));
+                    obj.insert("connected".into(), json!(false));
+                    obj.insert("backgroundConsent".into(), json!(false));
+                    cleared = true;
+                }
             }
         }
+    }
+    if !cleared {
+        return Ok(());
+    }
+    let still_same_gen =
+        runtime::with_runtime(profile_dir, |rt| rt.version_of(reg_id) == expected_gen)?;
+    if !still_same_gen {
+        return Ok(());
     }
     runtime::write_chatgpt_store(host, &data)?;
     runtime::with_runtime(profile_dir, |rt| {
         rt.ended.insert(reg_id.to_owned());
         rt.bump_version(reg_id);
+        rt.bump_session_version(reg_id);
         rt.request_epoch += 1;
         rt.model_catalogs.remove(reg_id);
     })?;
     Ok(())
 }
 
+enum CommitAbortReason {
+    SigningOutOrEnded,
+    StaleGeneration,
+}
+
+enum CommitOutcome {
+    Committed(u64),
+    Adopted(VerifiedLogin, u64),
+    AbortedSigningOut,
+    Aborted,
+    Transient(String),
+}
+
+fn check_commit_runtime(
+    profile_dir: &Path,
+    reg_id: &str,
+    expected_gen: u64,
+) -> Result<Result<i64, CommitAbortReason>, String> {
+    runtime::with_runtime(profile_dir, |rt| {
+        if rt.ended.contains(reg_id) || rt.signing_out.contains(reg_id) {
+            Err(CommitAbortReason::SigningOutOrEnded)
+        } else if rt.version_of(reg_id) != expected_gen {
+            Err(CommitAbortReason::StaleGeneration)
+        } else {
+            Ok(runtime::effective_now_ms(rt))
+        }
+    })
+}
+
 fn commit_refreshed_tokens_to_store(
     host: &mut dyn SpokeHost,
+    profile_dir: &Path,
     reg_id: &str,
+    expected_gen: u64,
+    expected_prev_rt: &str,
     login: &VerifiedLogin,
-) -> Result<(), String> {
-    let mut data = runtime::read_chatgpt_store(host)?;
-    if let Some(regs) = data["registrations"].as_array_mut() {
-        if let Some(slot) = regs.iter_mut().find(|r| r["id"].as_str() == Some(reg_id)) {
+) -> CommitOutcome {
+    let now_ms = match check_commit_runtime(profile_dir, reg_id, expected_gen) {
+        Ok(Ok(now)) => now,
+        Ok(Err(CommitAbortReason::SigningOutOrEnded)) => return CommitOutcome::AbortedSigningOut,
+        Ok(Err(CommitAbortReason::StaleGeneration)) => return CommitOutcome::Aborted,
+        Err(err) => return CommitOutcome::Transient(err),
+    };
+
+    let mut data = match runtime::read_chatgpt_store(host) {
+        Ok(d) => d,
+        Err(err) => return CommitOutcome::Transient(err),
+    };
+
+    let adopted = {
+        let Some(regs) = data["registrations"].as_array_mut() else {
+            return CommitOutcome::Aborted;
+        };
+        let Some(slot) = regs.iter_mut().find(|r| r["id"].as_str() == Some(reg_id)) else {
+            return CommitOutcome::Aborted;
+        };
+        if slot["connected"] != true {
+            return CommitOutcome::Aborted;
+        }
+        let current_rt = SecretString::new(slot["refreshToken"].as_str().unwrap_or("").to_owned());
+        if !runtime::constant_time_eq(current_rt.as_str().as_bytes(), expected_prev_rt.as_bytes()) {
+            if store_reg_is_usable_for_adoption(slot, now_ms) {
+                Some(verified_login_from_store_reg(slot))
+            } else {
+                return CommitOutcome::Aborted;
+            }
+        } else {
             let bg = slot["backgroundConsent"] == true;
             let welcomed = slot["welcomed"] == true;
             *slot = registration_value(reg_id, login, bg, welcomed);
+            None
         }
+    };
+
+    if let Some(adopted_login) = adopted {
+        return match runtime::with_runtime(profile_dir, |rt| {
+            if rt.ended.contains(reg_id) || rt.signing_out.contains(reg_id) {
+                Err(CommitAbortReason::SigningOutOrEnded)
+            } else {
+                Ok(rt.version_of(reg_id))
+            }
+        }) {
+            Ok(Ok(cur_gen)) => CommitOutcome::Adopted(adopted_login, cur_gen),
+            Ok(Err(_)) => CommitOutcome::AbortedSigningOut,
+            Err(err) => CommitOutcome::Transient(err),
+        };
     }
-    runtime::write_chatgpt_store(host, &data)
+
+    match check_commit_runtime(profile_dir, reg_id, expected_gen) {
+        Ok(Ok(_)) => {}
+        Ok(Err(CommitAbortReason::SigningOutOrEnded)) => return CommitOutcome::AbortedSigningOut,
+        Ok(Err(CommitAbortReason::StaleGeneration)) => return CommitOutcome::Aborted,
+        Err(err) => return CommitOutcome::Transient(err),
+    }
+
+    if let Err(err) = runtime::write_chatgpt_store(host, &data) {
+        return CommitOutcome::Transient(err);
+    }
+
+    match runtime::with_runtime(profile_dir, |rt| rt.bump_version(reg_id)) {
+        Ok(new_gen) => CommitOutcome::Committed(new_gen),
+        Err(err) => CommitOutcome::Transient(err),
+    }
 }
 
 struct RefreshParams<'a> {
@@ -1124,7 +1341,7 @@ fn run_single_flight_refresh(
     host: &mut dyn SpokeHost,
     profile_dir: &Path,
     params: RefreshParams<'_>,
-) -> Result<VerifiedLogin, String> {
+) -> Result<(VerifiedLogin, u64), String> {
     let reg_id = params.reg_id;
     let generation = params.generation;
     let (inflight, is_leader) = runtime::with_runtime(profile_dir, |rt| {
@@ -1140,75 +1357,146 @@ fn run_single_flight_refresh(
 
     if !is_leader {
         return match inflight.wait() {
-            Some(RefreshOutcome::Ok(login)) => Ok(login),
-            Some(RefreshOutcome::Terminal(message) | RefreshOutcome::Transient(message)) => {
-                Err(message)
-            }
+            Some(RefreshOutcome::Ok(login, gen)) => Ok((login, gen)),
+            Some(
+                RefreshOutcome::Aborted(_, message)
+                | RefreshOutcome::Terminal(message)
+                | RefreshOutcome::Transient(message),
+            ) => Err(message),
             None => Err(MSG_UNREACHABLE.to_owned()),
         };
+    }
+
+    let guard = InflightLeaderGuard::new(profile_dir, reg_id, inflight);
+
+    let data = match runtime::read_chatgpt_store(host) {
+        Ok(d) => d,
+        Err(err) => {
+            guard.complete(RefreshOutcome::Transient(err.clone()));
+            return Err(err);
+        }
+    };
+    let (ended, signing_out, cur_gen, now_ms) = match runtime::with_runtime(profile_dir, |rt| {
+        (
+            rt.ended.contains(reg_id),
+            rt.signing_out.contains(reg_id),
+            rt.version_of(reg_id),
+            runtime::effective_now_ms(rt),
+        )
+    }) {
+        Ok(v) => v,
+        Err(err) => {
+            guard.complete(RefreshOutcome::Transient(err.clone()));
+            return Err(err);
+        }
+    };
+    let reg = data["registrations"]
+        .as_array()
+        .and_then(|regs| regs.iter().find(|r| r["id"].as_str() == Some(reg_id)));
+    let Some(reg) = reg.filter(|r| !ended && !signing_out && r["connected"] == true) else {
+        guard.complete(RefreshOutcome::Transient(MSG_ABORTED.to_owned()));
+        return Err(MSG_ABORTED.to_owned());
+    };
+
+    let stored_rt = SecretString::new(reg["refreshToken"].as_str().unwrap_or("").to_owned());
+    let mut effective_rt = SecretString::new(params.refresh_token.to_owned());
+    let mut effective_gen = generation;
+    let mut effective_client_id = params.client_id.to_owned();
+    let mut effective_subject = params.subject.to_owned();
+    let mut effective_email = params.email.to_owned();
+    let mut effective_id_token = SecretString::new(params.id_token.to_owned());
+
+    if cur_gen != generation
+        || !runtime::constant_time_eq(
+            stored_rt.as_str().as_bytes(),
+            params.refresh_token.as_bytes(),
+        )
+    {
+        if store_reg_is_usable_for_adoption(reg, now_ms) {
+            let adopted = verified_login_from_store_reg(reg);
+            guard.complete(RefreshOutcome::Ok(adopted.clone(), cur_gen));
+            return Ok((adopted, cur_gen));
+        }
+        if stored_rt.is_empty() {
+            let msg = "ChatGPT access expired. Retry later or sign in again.".to_owned();
+            guard.complete(RefreshOutcome::Transient(msg.clone()));
+            return Err(msg);
+        }
+        effective_rt = stored_rt;
+        effective_gen = cur_gen;
+        effective_client_id = reg["clientId"].as_str().unwrap_or("").to_owned();
+        effective_subject = reg["subject"].as_str().unwrap_or("").to_owned();
+        effective_email = reg["email"].as_str().unwrap_or("").to_owned();
+        effective_id_token = SecretString::new(reg["idToken"].as_str().unwrap_or("").to_owned());
     }
 
     let result = exchange_tokens(
         profile_dir,
         TokenGrant::RefreshToken {
-            refresh_token: params.refresh_token,
+            refresh_token: effective_rt.as_str(),
         },
         ExpectedTokenContext {
-            client_id: params.client_id,
-            subject: Some(params.subject),
-            email: params.email,
-            id_token: params.id_token,
+            client_id: &effective_client_id,
+            subject: Some(&effective_subject),
+            email: &effective_email,
+            id_token: effective_id_token.as_str(),
             nonce: None,
         },
     );
 
-    let outcome = match result {
-        Ok(login) => RefreshOutcome::Ok(login),
+    match result {
+        Ok(login) => {
+            match commit_refreshed_tokens_to_store(
+                host,
+                profile_dir,
+                reg_id,
+                effective_gen,
+                effective_rt.as_str(),
+                &login,
+            ) {
+                CommitOutcome::Committed(new_gen) => {
+                    guard.complete(RefreshOutcome::Ok(login.clone(), new_gen));
+                    Ok((login, new_gen))
+                }
+                CommitOutcome::Adopted(adopted, adopted_gen) => {
+                    guard.complete(RefreshOutcome::Ok(adopted.clone(), adopted_gen));
+                    Ok((adopted, adopted_gen))
+                }
+                CommitOutcome::AbortedSigningOut => {
+                    guard.complete(RefreshOutcome::Aborted(
+                        login.refresh_token,
+                        MSG_ABORTED.to_owned(),
+                    ));
+                    Err(MSG_ABORTED.to_owned())
+                }
+                CommitOutcome::Aborted => {
+                    guard.complete(RefreshOutcome::Transient(MSG_ABORTED.to_owned()));
+                    Err(MSG_ABORTED.to_owned())
+                }
+                CommitOutcome::Transient(message) => {
+                    guard.complete(RefreshOutcome::Transient(message.clone()));
+                    Err(message)
+                }
+            }
+        }
         Err(err) => {
             let code = err.code().unwrap_or("").to_owned();
             let message = err.message().to_owned();
             if TERMINAL_REFRESH_CODES.contains(&code.as_str()) {
-                RefreshOutcome::Terminal(message)
+                let _ = clear_registration_tokens_in_store(
+                    host,
+                    profile_dir,
+                    reg_id,
+                    effective_gen,
+                    effective_rt.as_str(),
+                );
+                guard.complete(RefreshOutcome::Terminal(message.clone()));
+                Err(message)
             } else {
-                RefreshOutcome::Transient(message)
+                guard.complete(RefreshOutcome::Transient(message.clone()));
+                Err(message)
             }
         }
-    };
-
-    inflight.finish(outcome.clone());
-    runtime::with_runtime(profile_dir, |rt| {
-        if rt
-            .refreshing
-            .get(reg_id)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &inflight))
-        {
-            rt.refreshing.remove(reg_id);
-        }
-    })?;
-
-    match outcome {
-        RefreshOutcome::Ok(login) => {
-            let same_gen = runtime::with_runtime(profile_dir, |rt| {
-                rt.version_of(reg_id) == generation
-                    && !rt.ended.contains(reg_id)
-                    && !rt.signing_out.contains(reg_id)
-            })?;
-            if same_gen {
-                commit_refreshed_tokens_to_store(host, reg_id, &login)?;
-            } else {
-                return Err(MSG_ABORTED.to_owned());
-            }
-            Ok(login)
-        }
-        RefreshOutcome::Terminal(message) => {
-            let same_gen =
-                runtime::with_runtime(profile_dir, |rt| rt.version_of(reg_id) == generation)?;
-            if same_gen {
-                let _ = clear_registration_tokens_in_store(host, profile_dir, reg_id);
-            }
-            Err(message)
-        }
-        RefreshOutcome::Transient(message) => Err(message),
     }
 }
 
@@ -1231,7 +1519,7 @@ pub(crate) fn acquire_lease(
         return Err("Continue with ChatGPT in AI settings to connect your account.".to_owned());
     };
 
-    let (ended, signing_out, paused, epoch, generation, now_ms) =
+    let (ended, signing_out, paused, epoch, generation, session_generation, now_ms) =
         runtime::with_runtime(profile_dir, |rt| {
             (
                 rt.ended.contains(&active_id),
@@ -1239,6 +1527,7 @@ pub(crate) fn acquire_lease(
                 rt.paused.contains(&active_id),
                 rt.request_epoch,
                 rt.version_of(&active_id),
+                rt.session_version_of(&active_id),
                 runtime::effective_now_ms(rt),
             )
         })?;
@@ -1266,41 +1555,45 @@ pub(crate) fn acquire_lease(
     let exp_ms = expires_at_ms(reg.get("expiresAt"));
     let earliest_refresh = parse_earliest_refresh_ms(reg.get("earliestRefreshAt"));
 
-    let (access_token, final_exp, has_plan) =
-        if !refresh_tok.is_empty() && exp_ms <= now_ms.saturating_add(REFRESH_WINDOW_MS) && now_ms >= earliest_refresh {
-            let client_id = reg["clientId"].as_str().unwrap_or("");
-            let subject = reg["subject"].as_str().unwrap_or("");
-            let email = reg["email"].as_str().unwrap_or("");
-            let id_tok = SecretString::new(reg["idToken"].as_str().unwrap_or("").to_owned());
-            let next = run_single_flight_refresh(
-                host,
-                profile_dir,
-                RefreshParams {
-                    reg_id: &active_id,
-                    client_id,
-                    subject,
-                    email,
-                    refresh_token: refresh_tok.as_str(),
-                    id_token: id_tok.as_str(),
-                    generation,
-                },
-            )?;
-            let plan = next.scopes.iter().any(|s| s == "resource.invoke")
-                && next.scopes.iter().any(|s| s == "chatgpt.tokens.use.direct");
-            (next.access_token, next.expires_at, plan)
-        } else {
-            (
-                SecretString::new(reg["accessToken"].as_str().unwrap_or("").to_owned()),
-                exp_ms,
-                runtime::plan_enabled(&reg),
-            )
-        };
+    let (access_token, final_exp, has_plan, final_gen) = if !refresh_tok.is_empty()
+        && exp_ms <= now_ms.saturating_add(REFRESH_WINDOW_MS)
+        && now_ms >= earliest_refresh
+    {
+        let client_id = reg["clientId"].as_str().unwrap_or("");
+        let subject = reg["subject"].as_str().unwrap_or("");
+        let email = reg["email"].as_str().unwrap_or("");
+        let id_tok = SecretString::new(reg["idToken"].as_str().unwrap_or("").to_owned());
+        let (next, next_gen) = run_single_flight_refresh(
+            host,
+            profile_dir,
+            RefreshParams {
+                reg_id: &active_id,
+                client_id,
+                subject,
+                email,
+                refresh_token: refresh_tok.as_str(),
+                id_token: id_tok.as_str(),
+                generation,
+            },
+        )?;
+        let plan = next.scopes.iter().any(|s| s == "resource.invoke")
+            && next.scopes.iter().any(|s| s == "chatgpt.tokens.use.direct");
+        (next.access_token, next.expires_at, plan, next_gen)
+    } else {
+        (
+            SecretString::new(reg["accessToken"].as_str().unwrap_or("").to_owned()),
+            exp_ms,
+            runtime::plan_enabled(&reg),
+            generation,
+        )
+    };
 
     let lease = Lease {
         reg_id: active_id,
         access_token,
         epoch,
-        generation,
+        generation: final_gen,
+        session_generation,
     };
     lease.check(profile_dir)?;
 
@@ -1681,12 +1974,6 @@ pub(crate) fn execute_responses(
     })
 }
 
-pub(crate) fn wait_inflight_refresh(profile_dir: &Path, reg_id: &str) -> Option<RefreshOutcome> {
-    let inflight =
-        runtime::with_runtime(profile_dir, |rt| rt.refreshing.get(reg_id).cloned()).ok()??;
-    inflight.wait()
-}
-
 pub(crate) fn revoke_refresh_token(
     profile_dir: &Path,
     client_id: &str,
@@ -1740,7 +2027,484 @@ pub(crate) fn revoke_refresh_token(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_iso_timestamp_ms;
+    use super::*;
+    use morrow_ipc_dispatcher::Window;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    type Gate = Arc<(Mutex<(bool, bool)>, Condvar)>;
+
+    struct TempProfile(PathBuf);
+
+    impl TempProfile {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "morrow-cg-{tag}-{}-{}",
+                std::process::id(),
+                runtime::next_seq()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct EphemeralEcSigner {
+        rng: ring::rand::SystemRandom,
+        kp: EcdsaKeyPair,
+        x_b64: String,
+        y_b64: String,
+    }
+
+    impl EphemeralEcSigner {
+        fn new() -> Self {
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+            let kp =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+                    .unwrap();
+            let (x_b64, y_b64) = {
+                let pub_bytes = kp.public_key().as_ref();
+                (
+                    URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]),
+                    URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]),
+                )
+            };
+            Self {
+                rng,
+                kp,
+                x_b64,
+                y_b64,
+            }
+        }
+
+        fn jwks_json(&self) -> Value {
+            json!({
+                "keys": [{
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "use": "sig",
+                    "alg": "ES256",
+                    "kid": "ec-test-1",
+                    "x": self.x_b64,
+                    "y": self.y_b64
+                }]
+            })
+        }
+
+        fn sign_es256(&self, claims: &Value) -> String {
+            let hdr = json!({ "typ": "JWT", "alg": "ES256", "kid": "ec-test-1" });
+            let hdr_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&hdr).unwrap());
+            let pay_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+            let signing_input = format!("{hdr_b64}.{pay_b64}");
+            let sig = self.kp.sign(&self.rng, signing_input.as_bytes()).unwrap();
+            let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+            format!("{signing_input}.{sig_b64}")
+        }
+    }
+
+    #[derive(Clone)]
+    struct AuthServerState {
+        base_url: String,
+        single_use_tokens: bool,
+        consumed_refresh_tokens: HashSet<String>,
+        refresh_count: usize,
+        issued_access_tokens: Vec<String>,
+        issued_refresh_tokens: Vec<String>,
+        token_gate: Option<Gate>,
+        forced_error: Option<(u16, String, String)>,
+    }
+
+    struct LocalAuthServer {
+        base_url: String,
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        state: Arc<Mutex<AuthServerState>>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl LocalAuthServer {
+        fn start(single_use_tokens: bool) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base_url = format!("http://127.0.0.1:{}", addr.port());
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let state = Arc::new(Mutex::new(AuthServerState {
+                base_url: base_url.clone(),
+                single_use_tokens,
+                consumed_refresh_tokens: HashSet::new(),
+                refresh_count: 0,
+                issued_access_tokens: Vec::new(),
+                issued_refresh_tokens: Vec::new(),
+                token_gate: None,
+                forced_error: None,
+            }));
+            let st_ref = Arc::clone(&state);
+            let signer = Arc::new(EphemeralEcSigner::new());
+
+            let handle = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(stream) = stream else {
+                        break;
+                    };
+                    let s = Arc::clone(&st_ref);
+                    let sig = Arc::clone(&signer);
+                    thread::spawn(move || serve_auth_conn(stream, s, sig));
+                }
+            });
+
+            Self {
+                base_url,
+                addr,
+                stop,
+                state,
+                handle: Some(handle),
+            }
+        }
+
+        fn endpoints(&self) -> TestEndpoints {
+            TestEndpoints {
+                issuer: self.base_url.clone(),
+                authorize_url: format!("{}/api/accounts/authorize", self.base_url),
+                token_url: format!("{}/api/accounts/oauth/token", self.base_url),
+                resource: RESOURCE.to_owned(),
+                api_base: format!("{}/v1", self.base_url),
+            }
+        }
+    }
+
+    impl Drop for LocalAuthServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn read_http_req(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        while header_end.is_none() {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+        }
+        let h_end = header_end?;
+        let head = std::str::from_utf8(&buf[..h_end]).ok()?.to_owned();
+        let mut lines = head.split("\r\n");
+        let req_line = lines.next()?.to_owned();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = buf[h_end + 4..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_len);
+        Some((req_line, body))
+    }
+
+    fn write_json(stream: &mut TcpStream, status: &str, payload: &Value) {
+        let body = payload.to_string();
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn serve_auth_conn(
+        mut stream: TcpStream,
+        state: Arc<Mutex<AuthServerState>>,
+        signer: Arc<EphemeralEcSigner>,
+    ) {
+        let Some((req_line, body)) = read_http_req(&mut stream) else {
+            return;
+        };
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+
+        if method == "GET" && target == "/.well-known/openid-configuration" {
+            let base = state.lock().unwrap().base_url.clone();
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/api/accounts/authorize"),
+                    "token_endpoint": format!("{base}/api/accounts/oauth/token"),
+                    "jwks_uri": format!("{base}/.well-known/jwks.json"),
+                    "revocation_endpoint": format!("{base}/oauth/revoke"),
+                }),
+            );
+            return;
+        }
+
+        if method == "GET" && target == "/.well-known/jwks.json" {
+            write_json(&mut stream, "200 OK", &signer.jwks_json());
+            return;
+        }
+
+        if method == "POST" && target == "/oauth/revoke" {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+
+        if method == "POST" && target == "/api/accounts/oauth/token" {
+            let params: HashMap<String, String> =
+                url::form_urlencoded::parse(&body).into_owned().collect();
+            let gate = {
+                let mut st = state.lock().unwrap();
+                st.refresh_count += 1;
+                st.token_gate.clone()
+            };
+            if let Some(gate) = gate {
+                let (lock, cv) = &*gate;
+                let mut g = lock.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+
+            let rt_in = params.get("refresh_token").cloned().unwrap_or_default();
+            let client_id = params.get("client_id").cloned().unwrap_or_default();
+            let (base, seq_num, reused, forced_error) = {
+                let mut st = state.lock().unwrap();
+                let reused =
+                    st.single_use_tokens && !st.consumed_refresh_tokens.insert(rt_in.clone());
+                (
+                    st.base_url.clone(),
+                    st.refresh_count,
+                    reused,
+                    st.forced_error.clone(),
+                )
+            };
+
+            if let Some((status, code, msg)) = forced_error {
+                let status_line = if status >= 500 {
+                    "503 Service Unavailable"
+                } else {
+                    "400 Bad Request"
+                };
+                write_json(
+                    &mut stream,
+                    status_line,
+                    &json!({ "error": { "code": code, "message": msg } }),
+                );
+                return;
+            }
+            if reused {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": { "code": "refresh_token_reused", "message": "refresh token reused" } }),
+                );
+                return;
+            }
+
+            let now_s = runtime::now_ms() / 1000;
+            let id_jwt = signer.sign_es256(&json!({
+                "iss": base,
+                "aud": client_id,
+                "sub": "sub-1",
+                "email": "syn@example.invalid",
+                "iat": now_s,
+                "exp": now_s + 3600,
+            }));
+            let access_jwt = signer.sign_es256(&json!({
+                "iss": base,
+                "aud": RESOURCE,
+                "sub": "sub-1",
+                "client_id": client_id,
+                "scope": SCOPES,
+                "jti": format!("at-{seq_num}"),
+                "iat": now_s,
+                "exp": now_s + 3600,
+            }));
+            let new_rt = format!("rt-rot-{seq_num}");
+            {
+                let mut st = state.lock().unwrap();
+                st.issued_access_tokens.push(access_jwt.clone());
+                st.issued_refresh_tokens.push(new_rt.clone());
+            }
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "token_type": "Bearer",
+                    "access_token": access_jwt,
+                    "refresh_token": new_rt,
+                    "id_token": id_jwt,
+                    "scope": SCOPES,
+                    "expires_in": 3600,
+                }),
+            );
+            return;
+        }
+
+        write_json(&mut stream, "404 Not Found", &json!({}));
+    }
+
+    struct ControllableHost {
+        profile: PathBuf,
+        secrets: Arc<Mutex<HashMap<String, String>>>,
+        write_gate: Arc<Mutex<Option<Gate>>>,
+        write_error: Arc<Mutex<Option<String>>>,
+    }
+
+    impl ControllableHost {
+        fn new(profile: &Path, secrets: Arc<Mutex<HashMap<String, String>>>) -> Self {
+            Self {
+                profile: profile.to_path_buf(),
+                secrets,
+                write_gate: Arc::new(Mutex::new(None)),
+                write_error: Arc::new(Mutex::new(None)),
+            }
+        }
+    }
+
+    impl SpokeHost for ControllableHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.profile)
+        }
+        fn window(&self) -> Window {
+            Window::AiSetup
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.secrets.lock().unwrap().get(account).cloned())
+        }
+        fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            let gate = self.write_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let (lock, cv) = &*gate;
+                let mut g = lock.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            if let Some(ref err) = *self.write_error.lock().unwrap() {
+                return Err(err.clone());
+            }
+            self.secrets
+                .lock()
+                .unwrap()
+                .insert(account.to_owned(), secret_json.to_owned());
+            Ok(())
+        }
+        fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            Ok(self.secrets.lock().unwrap().remove(account).is_some())
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn open_external_url(&mut self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn seed_store_with_expiring_reg(
+        secrets: &Arc<Mutex<HashMap<String, String>>>,
+        issuer: &str,
+        access_token: &str,
+        refresh_token: &str,
+        expires_at_ms: i64,
+    ) {
+        let store = json!({
+            "version": 1,
+            "hostId": "urn:uuid:host-1",
+            "activeId": "reg-1",
+            "registrations": [{
+                "id": "reg-1",
+                "clientId": "cid-1",
+                "subject": "sub-1",
+                "issuer": issuer,
+                "email": "syn@example.invalid",
+                "accessToken": access_token,
+                "refreshToken": refresh_token,
+                "idToken": "id-init",
+                "scopes": ["openid", "profile", "email", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"],
+                "expiresAt": expires_at_ms,
+                "earliestRefreshAt": 0,
+                "connected": true,
+                "backgroundConsent": false,
+                "welcomed": true
+            }]
+        });
+        secrets
+            .lock()
+            .unwrap()
+            .insert(runtime::CHATGPT_SECRET.to_owned(), store.to_string());
+    }
+
+    fn wait_gate_entered(gate: &Gate) {
+        let (lock, cv) = &**gate;
+        let mut g = lock.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    }
+
+    fn release_gate(gate: &Gate) {
+        let (lock, cv) = &**gate;
+        lock.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+
+    fn wait_for_inflight_waiter(profile_dir: &Path, reg_id: &str) {
+        for _ in 0..2000 {
+            let count = runtime::with_runtime(profile_dir, |rt| {
+                rt.refreshing
+                    .get(reg_id)
+                    .map_or(0, |inf| inf.waiter_count())
+            })
+            .unwrap();
+            if count >= 1 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("timed out waiting for follower to join RefreshInflight");
+    }
 
     #[test]
     fn parse_iso_timestamp_ms_rejects_non_ascii_utf8_boundaries_without_panic() {
@@ -1754,6 +2518,252 @@ mod tests {
         assert_eq!(
             parse_iso_timestamp_ms("2026-12-14T12:00:00.123Z"),
             parse_iso_timestamp_ms("2026-12-14T12:00:00Z")
+        );
+    }
+
+    #[test]
+    fn r13_s6b_single_flight_refresh_holds_barrier_across_store_commit_and_bumps_version() {
+        let profile = TempProfile::new("s6b-t1");
+        let server = LocalAuthServer::start(true);
+        runtime::set_test_endpoints(&profile.0, Some(server.endpoints()));
+        let secrets = Arc::new(Mutex::new(HashMap::new()));
+        seed_store_with_expiring_reg(
+            &secrets,
+            &server.base_url,
+            "at-init",
+            "rt-1",
+            runtime::now_ms() + 10_000,
+        );
+
+        let write_gate: Gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let mut h1 = ControllableHost::new(&profile.0, Arc::clone(&secrets));
+        *h1.write_gate.lock().unwrap() = Some(Arc::clone(&write_gate));
+        let p1 = profile.0.clone();
+        let t1 = thread::spawn(move || acquire_lease(&mut h1, &p1, false));
+
+        wait_gate_entered(&write_gate);
+        assert_eq!(server.state.lock().unwrap().refresh_count, 1);
+        assert!(
+            runtime::with_runtime(&profile.0, |rt| rt.refreshing.contains_key("reg-1")).unwrap(),
+            "barrier must stay held until write_secret completes"
+        );
+
+        let mut h2 = ControllableHost::new(&profile.0, Arc::clone(&secrets));
+        let p2 = profile.0.clone();
+        let t2 = thread::spawn(move || acquire_lease(&mut h2, &p2, false));
+        wait_for_inflight_waiter(&profile.0, "reg-1");
+
+        release_gate(&write_gate);
+        let l1 = t1.join().unwrap().unwrap();
+        let l2 = t2.join().unwrap().unwrap();
+
+        let (expected_at, expected_rt, refresh_count) = {
+            let st = server.state.lock().unwrap();
+            (
+                st.issued_access_tokens[0].clone(),
+                st.issued_refresh_tokens[0].clone(),
+                st.refresh_count,
+            )
+        };
+        assert_eq!(refresh_count, 1);
+        assert_eq!(l1.access_token.as_str(), expected_at);
+        assert_eq!(l2.access_token.as_str(), expected_at);
+        l1.check(&profile.0).unwrap();
+        l2.check(&profile.0).unwrap();
+
+        let ver = runtime::with_runtime(&profile.0, |rt| rt.version_of("reg-1")).unwrap();
+        assert_eq!(ver, 1);
+
+        let stored: Value =
+            serde_json::from_str(&secrets.lock().unwrap()[runtime::CHATGPT_SECRET]).unwrap();
+        assert_eq!(stored["registrations"][0]["accessToken"], expected_at);
+        assert_eq!(stored["registrations"][0]["refreshToken"], expected_rt);
+    }
+
+    #[test]
+    fn r13_s6b_stale_pre_read_lease_adopts_rotated_token_and_cas_blocks_reused_token_wipe() {
+        let profile = TempProfile::new("s6b-t2");
+        let server = LocalAuthServer::start(true);
+        runtime::set_test_endpoints(&profile.0, Some(server.endpoints()));
+        let secrets = Arc::new(Mutex::new(HashMap::new()));
+        seed_store_with_expiring_reg(
+            &secrets,
+            &server.base_url,
+            "at-init",
+            "rt-1",
+            runtime::now_ms() + 10_000,
+        );
+        let mut host = ControllableHost::new(&profile.0, Arc::clone(&secrets));
+
+        let pre_lease = Lease {
+            reg_id: "reg-1".to_owned(),
+            access_token: SecretString::new("at-init".to_owned()),
+            epoch: 0,
+            generation: 0,
+            session_generation: 0,
+        };
+        pre_lease.check(&profile.0).unwrap();
+
+        // Thread A refreshes rt-1 -> (at-2, rt-2) and bumps version 0 -> 1 without touching session_version.
+        let lease_a = acquire_lease(&mut host, &profile.0, false).unwrap();
+        assert_eq!(server.state.lock().unwrap().refresh_count, 1);
+        pre_lease.check(&profile.0).unwrap();
+        lease_a.check(&profile.0).unwrap();
+
+        // Thread B enters run_single_flight_refresh with stale pre-read (rt-1, gen=0): adopts at-2 with 0 HTTP calls.
+        let (adopted_login, adopted_gen) = run_single_flight_refresh(
+            &mut host,
+            &profile.0,
+            RefreshParams {
+                reg_id: "reg-1",
+                client_id: "cid-1",
+                subject: "sub-1",
+                email: "syn@example.invalid",
+                refresh_token: "rt-1",
+                id_token: "id-init",
+                generation: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(server.state.lock().unwrap().refresh_count, 1);
+        assert_eq!(adopted_gen, 1);
+        assert_eq!(
+            adopted_login.access_token.as_str(),
+            lease_a.access_token.as_str()
+        );
+        let lease_b = Lease {
+            reg_id: "reg-1".to_owned(),
+            access_token: adopted_login.access_token,
+            epoch: 0,
+            generation: adopted_gen,
+            session_generation: 0,
+        };
+        lease_b.check(&profile.0).unwrap();
+
+        // Terminal clear for stale (gen=0, rt-1) must not wipe rotated credentials.
+        clear_registration_tokens_in_store(&mut host, &profile.0, "reg-1", 0, "rt-1").unwrap();
+        let stored_after_stale_gen: Value =
+            serde_json::from_str(&secrets.lock().unwrap()[runtime::CHATGPT_SECRET]).unwrap();
+        assert_eq!(
+            stored_after_stale_gen["registrations"][0]["connected"],
+            true
+        );
+        assert!(runtime::with_runtime(&profile.0, |rt| !rt.ended.contains("reg-1")).unwrap());
+
+        // Even when runtime version matches (gen=1), a 400 refresh_token_reused on rt-rot-1 must not wipe
+        // a newer store token (at-3, rt-3) written while exchange_tokens was in flight.
+        seed_store_with_expiring_reg(
+            &secrets,
+            &server.base_url,
+            "at-2",
+            "rt-rot-1",
+            runtime::now_ms() + 10_000,
+        );
+        let token_gate: Gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        {
+            let mut st = server.state.lock().unwrap();
+            st.token_gate = Some(Arc::clone(&token_gate));
+            st.forced_error = Some((
+                400,
+                "refresh_token_reused".to_owned(),
+                "refresh token reused".to_owned(),
+            ));
+        }
+        let mut host_race = ControllableHost::new(&profile.0, Arc::clone(&secrets));
+        let p_race = profile.0.clone();
+        let t_race = thread::spawn(move || acquire_lease(&mut host_race, &p_race, false));
+        wait_gate_entered(&token_gate);
+
+        seed_store_with_expiring_reg(
+            &secrets,
+            &server.base_url,
+            "at-3",
+            "rt-3",
+            runtime::now_ms() + 3_600_000,
+        );
+        release_gate(&token_gate);
+        assert!(t_race.join().unwrap().is_err());
+
+        let stored_after_cas: Value =
+            serde_json::from_str(&secrets.lock().unwrap()[runtime::CHATGPT_SECRET]).unwrap();
+        assert_eq!(stored_after_cas["registrations"][0]["connected"], true);
+        assert_eq!(stored_after_cas["registrations"][0]["accessToken"], "at-3");
+        assert_eq!(stored_after_cas["registrations"][0]["refreshToken"], "rt-3");
+        assert!(runtime::with_runtime(&profile.0, |rt| !rt.ended.contains("reg-1")).unwrap());
+
+        let lease_after_cas = acquire_lease(&mut host, &profile.0, false).unwrap();
+        assert_eq!(lease_after_cas.access_token.as_str(), "at-3");
+
+        // Sign-out immediately invalidates all previously held leases.
+        let _ = runtime::chatgpt_sign_out(&mut host, &profile.0, &Value::Null).unwrap();
+        assert!(pre_lease.check(&profile.0).is_err());
+        assert!(lease_b.check(&profile.0).is_err());
+        assert!(lease_after_cas.check(&profile.0).is_err());
+    }
+
+    #[test]
+    fn r13_s6b_refresh_leader_guard_releases_inflight_on_store_write_error() {
+        let profile = TempProfile::new("s6b-t3");
+        let server = LocalAuthServer::start(false);
+        runtime::set_test_endpoints(&profile.0, Some(server.endpoints()));
+        let secrets = Arc::new(Mutex::new(HashMap::new()));
+        seed_store_with_expiring_reg(
+            &secrets,
+            &server.base_url,
+            "at-init",
+            "rt-1",
+            runtime::now_ms() + 10_000,
+        );
+
+        let token_gate: Gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        server.state.lock().unwrap().token_gate = Some(Arc::clone(&token_gate));
+
+        let mut h1 = ControllableHost::new(&profile.0, Arc::clone(&secrets));
+        *h1.write_error.lock().unwrap() = Some("keychain locked".to_owned());
+        let p1 = profile.0.clone();
+        let t1 = thread::spawn(move || acquire_lease(&mut h1, &p1, false));
+
+        wait_gate_entered(&token_gate);
+        let mut h2 = ControllableHost::new(&profile.0, Arc::clone(&secrets));
+        let p2 = profile.0.clone();
+        let t2 = thread::spawn(move || acquire_lease(&mut h2, &p2, false));
+        wait_for_inflight_waiter(&profile.0, "reg-1");
+
+        release_gate(&token_gate);
+        let err1 = t1.join().unwrap().err().unwrap();
+        let err2 = t2.join().unwrap().err().unwrap();
+        assert!(err1.contains("keychain locked"));
+        assert!(err2.contains("keychain locked"));
+        assert!(runtime::with_runtime(&profile.0, |rt| rt.refreshing.is_empty()).unwrap());
+
+        // Also verify Drop fallback when guard exits without complete().
+        let inflight = Arc::new(RefreshInflight::new());
+        runtime::with_runtime(&profile.0, |rt| {
+            rt.refreshing
+                .insert("reg-drop".to_owned(), Arc::clone(&inflight));
+        })
+        .unwrap();
+        let guard = InflightLeaderGuard::new(&profile.0, "reg-drop", Arc::clone(&inflight));
+        let waiter_inflight = Arc::clone(&inflight);
+        let waiter = thread::spawn(move || waiter_inflight.wait());
+        wait_for_inflight_waiter(&profile.0, "reg-drop");
+        drop(guard);
+        match waiter.join().unwrap() {
+            Some(RefreshOutcome::Transient(msg)) => assert_eq!(msg, MSG_UNREACHABLE),
+            other => panic!("unexpected drop outcome: {other:?}"),
+        }
+        assert!(runtime::with_runtime(&profile.0, |rt| rt.refreshing.is_empty()).unwrap());
+
+        // Clearing write fault allows subsequent acquire_lease to refresh and commit cleanly.
+        server.state.lock().unwrap().token_gate = None;
+        let mut host_ok = ControllableHost::new(&profile.0, Arc::clone(&secrets));
+        let lease_ok = acquire_lease(&mut host_ok, &profile.0, false).unwrap();
+        lease_ok.check(&profile.0).unwrap();
+        let stored: Value =
+            serde_json::from_str(&secrets.lock().unwrap()[runtime::CHATGPT_SECRET]).unwrap();
+        assert_eq!(
+            stored["registrations"][0]["accessToken"],
+            lease_ok.access_token.as_str()
         );
     }
 }

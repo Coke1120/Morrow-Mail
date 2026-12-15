@@ -435,45 +435,13 @@ pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8
     Ok(out)
 }
 
-pub fn write_file_nofollow(
-    dir: &Path,
-    filename: &str,
-    bytes: &[u8],
-    exclusive: bool,
-) -> Result<(PathBuf, FileIdentity), Error> {
-    if filename.is_empty()
-        || filename == "."
-        || filename == ".."
-        || filename.contains(['/', '\\', '\0'])
-    {
-        return Err(Error::new("invalid", "Invalid destination filename."));
-    }
-    let (real_dir, _) = inspect_regular_dir(dir)?;
-    let target = real_dir.join(filename);
-    if !exclusive {
-        if let Ok(existing) = fs::symlink_metadata(&target) {
-            if existing.file_type().is_symlink() || !existing.is_file() {
-                return Err(Error::new(
-                    "destination-changed",
-                    "Cannot overwrite a symbolic link or directory.",
-                ));
-            }
-            #[cfg(unix)]
-            if existing.nlink() != 1 {
-                return Err(Error::new(
-                    "destination-changed",
-                    "Cannot overwrite a file with multiple links.",
-                ));
-            }
-        }
-    }
-
+fn configure_write_options(create_new: bool, truncate: bool) -> OpenOptions {
     let mut opts = OpenOptions::new();
     opts.write(true);
-    if exclusive {
+    if create_new {
         opts.create_new(true);
     } else {
-        opts.create(true).truncate(true);
+        opts.truncate(truncate);
     }
     #[cfg(unix)]
     {
@@ -487,8 +455,30 @@ pub fn write_file_nofollow(
         opts.access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES);
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    opts
+}
 
-    let mut file = opts.open(&target).map_err(|err| match err.kind() {
+fn check_existing_regular_target(target: &Path) -> Result<(), Error> {
+    if let Ok(existing) = fs::symlink_metadata(target) {
+        if existing.file_type().is_symlink() || !existing.is_file() {
+            return Err(Error::new(
+                "destination-changed",
+                "Cannot overwrite a symbolic link or directory.",
+            ));
+        }
+        #[cfg(unix)]
+        if existing.nlink() != 1 {
+            return Err(Error::new(
+                "destination-changed",
+                "Cannot overwrite a file with multiple links.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn map_write_open_err(err: io::Error) -> Error {
+    match err.kind() {
         io::ErrorKind::AlreadyExists => Error::new(
             "EEXIST",
             "That name is already taken. The existing file was kept.",
@@ -498,13 +488,48 @@ pub fn write_file_nofollow(
             Error::new("EACCES", "Permission denied writing attachment.")
         }
         _ => Error::new("write-failed", "Could not save attachment."),
-    })?;
+    }
+}
+
+pub fn write_file_nofollow_tracking_create(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+    exclusive: bool,
+) -> Result<(PathBuf, FileIdentity, bool), Error> {
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains(['/', '\\', '\0'])
+    {
+        return Err(Error::new("invalid", "Invalid destination filename."));
+    }
+    let (real_dir, _) = inspect_regular_dir(dir)?;
+    let target = real_dir.join(filename);
+    if !exclusive {
+        check_existing_regular_target(&target)?;
+    }
+
+    let (mut file, created_new) = match configure_write_options(true, false).open(&target) {
+        Ok(file) => (file, true),
+        Err(err) if !exclusive && err.kind() == io::ErrorKind::AlreadyExists => {
+            check_existing_regular_target(&target)?;
+            let existing = configure_write_options(false, true)
+                .open(&target)
+                .map_err(map_write_open_err)?;
+            (existing, false)
+        }
+        Err(err) => return Err(map_write_open_err(err)),
+    };
 
     if file.write_all(bytes).and_then(|()| file.flush()).is_err() {
-        let handle_id = file
-            .metadata()
-            .ok()
-            .and_then(|m| file_identity_from_open_file(&file, &m).ok());
+        let handle_id = if created_new {
+            file.metadata()
+                .ok()
+                .and_then(|m| file_identity_from_open_file(&file, &m).ok())
+        } else {
+            None
+        };
         drop(file);
         if let Some(id) = handle_id {
             let _ = remove_matching_regular_file(&target, &id);
@@ -530,6 +555,17 @@ pub fn write_file_nofollow(
             "The reviewed file path changed during save.",
         ));
     }
+    Ok((target, handle_id, created_new))
+}
+
+pub fn write_file_nofollow(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+    exclusive: bool,
+) -> Result<(PathBuf, FileIdentity), Error> {
+    let (target, handle_id, _) =
+        write_file_nofollow_tracking_create(dir, filename, bytes, exclusive)?;
     Ok((target, handle_id))
 }
 

@@ -4263,11 +4263,51 @@ function afterPaint(task) {
   }
 }
 
+function createCenterLoader(labelText, extraClass = "") {
+  const pending = document.createElement("div");
+  if (!pending || typeof pending.setAttribute !== "function" || typeof pending.append !== "function") return null;
+  pending.className = extraClass ? `body-pending ${extraClass}` : "body-pending";
+  pending.setAttribute("role", "status");
+  const spin = document.createElement("div");
+  spin.className = "page-busy-spin";
+  if (typeof spin.setAttribute === "function") spin.setAttribute("aria-hidden", "true");
+  const label = document.createElement("p");
+  label.className = "body-pending-label";
+  label.textContent = labelText;
+  pending.append(spin, label);
+  return pending;
+}
+
+const pageBusyScrollCleanups = new WeakMap();
+
+function syncPageBusyBounds(root, overlay) {
+  if (!root || !overlay || !overlay.style) return;
+  const top = Math.max(0, Number(root.scrollTop) || 0);
+  const left = Math.max(0, Number(root.scrollLeft) || 0);
+  const nextTop = top ? `${top}px` : "";
+  const nextBottom = top ? "auto" : "";
+  const nextHeight = top ? "100%" : "";
+  const nextLeft = left ? `${left}px` : "";
+  const nextRight = left ? "auto" : "";
+  const nextWidth = left ? "100%" : "";
+  if (overlay.style.top !== nextTop) overlay.style.top = nextTop;
+  if (overlay.style.bottom !== nextBottom) overlay.style.bottom = nextBottom;
+  if (overlay.style.height !== nextHeight) overlay.style.height = nextHeight;
+  if (overlay.style.left !== nextLeft) overlay.style.left = nextLeft;
+  if (overlay.style.right !== nextRight) overlay.style.right = nextRight;
+  if (overlay.style.width !== nextWidth) overlay.style.width = nextWidth;
+}
+
 function setPageBusy(panel, on, label) {
   const root = typeof panel === "string" ? $(panel) : panel;
   if (!root || !root.querySelector) return;
   let overlay = root.querySelector(":scope > .page-busy");
   if (!on) {
+    const cleanup = pageBusyScrollCleanups.get(root);
+    if (cleanup) {
+      cleanup();
+      pageBusyScrollCleanups.delete(root);
+    }
     root.removeAttribute("aria-busy");
     if (overlay) overlay.remove();
     return;
@@ -4285,6 +4325,41 @@ function setPageBusy(panel, on, label) {
     overlay.append(spin, text);
     root.appendChild(overlay);
   }
+  if (!pageBusyScrollCleanups.has(root)) {
+    const resync = () => {
+      const current = root.querySelector(":scope > .page-busy");
+      if (current) syncPageBusyBounds(root, current);
+    };
+    const teardowns = [];
+    if (typeof root.addEventListener === "function") {
+      root.addEventListener("scroll", resync, { passive: true });
+      teardowns.push(() => root.removeEventListener("scroll", resync));
+    }
+    if (typeof ResizeObserver === "function") {
+      const resizeObserver = new ResizeObserver(resync);
+      resizeObserver.observe(root);
+      teardowns.push(() => resizeObserver.disconnect());
+    }
+    if (typeof MutationObserver === "function") {
+      const mutationObserver = new MutationObserver((records) => {
+        const current = root.querySelector(":scope > .page-busy");
+        if (!current) return;
+        const external = records.some((record) => record.target !== current && !current.contains(record.target));
+        if (external) syncPageBusyBounds(root, current);
+      });
+      mutationObserver.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["hidden", "open", "data-agent-pane"],
+      });
+      teardowns.push(() => mutationObserver.disconnect());
+    }
+    pageBusyScrollCleanups.set(root, () => {
+      for (const stop of teardowns) stop();
+    });
+  }
+  syncPageBusyBounds(root, overlay);
   const text = overlay.querySelector(".page-busy-label");
   if (text) text.textContent = label || "Working…";
 }
@@ -5444,6 +5519,8 @@ function applyTranslate(view, event) {
   if (event.type === "node") {
     const text = event.status === "success" ? String(event.translatedText || "") : "";
     view.texts[event.nodeId] = text;
+    if (text) view.hasText = true;
+    else view.hasText = Object.values(view.texts).some(Boolean);
     if (!text && event.error) view.error = String(event.error);
     return view;
   }
@@ -6750,25 +6827,36 @@ function mirrorFolderTarget(line, button) {
   }
 }
 
+function syncFolderTwistNode(node, open, labelText) {
+  if (!node) return;
+  const expanded = !!open;
+  if (node.dataset) node.dataset.open = expanded ? "true" : "false";
+  if (node.classList?.contains?.("folder-twist")) {
+    const label = labelText || "folder";
+    const text = (expanded ? "Collapse " : "Expand ") + label;
+    node.setAttribute("aria-expanded", expanded ? "true" : "false");
+    node.setAttribute("aria-label", text);
+    node.title = text;
+  }
+}
+
 function folderTwistMark(open) {
   const mark = document.createElement("span");
   mark.className = "folder-twist-mark";
   mark.setAttribute("aria-hidden", "true");
-  mark.appendChild(strokeIcon([open ? MOVE_CHEVRON_DOWN : MOVE_CHEVRON_RIGHT], 12));
+  mark.appendChild(strokeIcon([MOVE_CHEVRON_DOWN], 12));
+  syncFolderTwistNode(mark, open);
   return mark;
 }
 
 function folderTwist(folder, accountId, labelText) {
   const open = folder.expanded !== false;
-  const label = labelText || "folder";
   const twist = document.createElement("button");
   twist.type = "button";
   twist.className = "folder-twist";
-  twist.setAttribute("aria-expanded", open ? "true" : "false");
-  twist.setAttribute("aria-label", (open ? "Collapse " : "Expand ") + label);
-  twist.title = twist.getAttribute("aria-label");
   twist.tabIndex = -1;
-  twist.appendChild(strokeIcon([open ? MOVE_CHEVRON_DOWN : MOVE_CHEVRON_RIGHT], 12));
+  twist.appendChild(strokeIcon([MOVE_CHEVRON_DOWN], 12));
+  syncFolderTwistNode(twist, open, labelText);
   twist.addEventListener("mousedown", (event) => {
     event.stopPropagation();
   });
@@ -6879,6 +6967,7 @@ function onFolderNavKey(event) {
 }
 
 const sidebarAccountTreeCache = new Map();
+let pendingFolderExpandMotion = false;
 
 function snoozedFolderVisible(account, folder) {
   if (folder?.id !== "__morrow_snoozed__" && canonicalFolderRole(folder?.wellKnownName || folder?.wellKnown) !== "snoozed") {
@@ -7011,7 +7100,7 @@ function sidebarFolderRowElement(entry, folder, liveFolder) {
   const account = entry.account;
   const isCurrent = !state.allInbox && !state.outbox && account.id === state.accountId && folder.id === state.folderId;
   const twistState = folder.hasChild
-    ? (folder.filtering ? (folder.expanded !== false ? "mo" : "mc") : (folder.expanded !== false ? "to" : "tc"))
+    ? (folder.filtering ? "mk" : "tw")
     : "sp";
   const labelText = folder._chipText || chipLabel(folder);
   const virtual = isVirtualMailbox(folder);
@@ -7149,6 +7238,9 @@ function sidebarFolderRowElement(entry, folder, liveFolder) {
     row.line.replaceChild(nextTwist, row.twistNode);
     row.twistNode = nextTwist;
   }
+  if (folder.hasChild) {
+    syncFolderTwistNode(row.twistNode, folder.expanded !== false, row.labelText);
+  }
   const navSig = (folder.hasChild ? "1" : "0") + (folder.expanded !== false ? "1" : "0") + (folder.filtering ? "1" : "0");
   if (row.navSig !== navSig) {
     row.navSig = navSig;
@@ -7211,8 +7303,7 @@ function sidebarAccountHeading(entry, expanded, filtering, provider) {
     heading.dataset.navOpen = expanded ? "1" : "0";
     if (filtering) heading.dataset.navLock = "1";
     else delete heading.dataset.navLock;
-    const nextTwist = folderTwistMark(expanded);
-    if (heading.firstElementChild) heading.replaceChild(nextTwist, heading.firstElementChild);
+    if (heading.firstElementChild) syncFolderTwistNode(heading.firstElementChild, expanded);
   }
   return heading;
 }
@@ -7516,6 +7607,8 @@ function syncFavoriteRowsBadges(nav, models) {
 }
 
 function paintSidebarFolderTree(createConnectButton = connectButton) {
+  const animateExpand = pendingFolderExpandMotion;
+  pendingFolderExpandMotion = false;
   const nav = $("folders");
   if (!nav) return;
   const accounts = mailAccounts();
@@ -7701,10 +7794,15 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     domNodes.push(empty);
   }
   const restoreFocus = folderNavRestore || !!(typeof document !== "undefined" && document.activeElement && nav.contains(document.activeElement) && document.activeElement !== nav);
+  const previousLines = animateExpand ? new Set(nav.querySelectorAll(".folder-line")) : null;
   if (!sameDomSequence(nav, domNodes)) {
     const frag = document.createDocumentFragment();
     for (let i = 0; i < domNodes.length; i += 1) frag.appendChild(domNodes[i]);
     nav.replaceChildren(frag);
+    if (previousLines) {
+      const addedLines = [...nav.querySelectorAll(".folder-line")].filter((node) => !previousLines.has(node)).slice(0, 8);
+      if (addedLines.length) motionApi()?.rows?.(addedLines);
+    }
   }
   applyFolderNavFocus(nav, navNodes, restoreFocus);
 }
@@ -7964,10 +8062,13 @@ function paintFolderManagement() {
   create.addEventListener("click", () => guard(() => reviewManagedFolder(account, "create")));
   const refresh = document.createElement("button"); refresh.type = "button"; refresh.className = "ghost";
   refresh.textContent = current?.loading ? "Loading…" : "Refresh folders"; refresh.disabled = !!current?.loading;
+  refresh.classList.toggle("is-fetching", !!current?.loading);
+  refresh.setAttribute("aria-busy", current?.loading ? "true" : "false");
   refresh.addEventListener("click", () => guard(() => loadFolderManagement(account, true)));
   toolbar.append(create, refresh); root.append(heading, toolbar);
-  if (!current || current.loading) {
-    const loading = document.createElement("p"); loading.className = "hint"; loading.setAttribute("role", "status"); loading.textContent = "Loading this mailbox’s current folder capabilities…"; root.appendChild(loading);
+  if ((!current || current.loading) && !current?.data) {
+    const loader = createCenterLoader("Loading this mailbox’s current folder capabilities…");
+    if (loader) root.appendChild(loader);
   }
   if (current?.error) {
     const error = document.createElement("p"); error.className = "folder-management-error"; error.setAttribute("role", "alert"); error.textContent = current.error; root.appendChild(error);
@@ -9445,7 +9546,7 @@ function rememberBodySync(snapshot) {
 }
 
 function bodySyncCopy(row) {
-  const sources = { open: "Message request", visible: "Message list", overnight: "Overnight fill" };
+  const sources = { open: "Message request", visible: "Message list", overnight: "Background fill" };
   const reasons = {
     "mail-work": "Waiting for other mail work", turn: "Waiting for its turn",
     "rate-limit": "Paused for mailbox rate limit", connection: "Check the mailbox connection",
@@ -9472,8 +9573,8 @@ function bodySyncView(snapshot, accounts, unavailable = false) {
   const active = priority.find(kind => rows.some(row => row.state === kind)) || "unknown";
   const label = unavailable ? "Status unavailable" : bodySyncCopy({ state: active }).label;
   const horizon = snapshot?.horizonDays === 0 ? "All history" : [180,365].includes(snapshot?.horizonDays) ? snapshot.horizonDays + " days" : "Mail & Sync history";
-  const help = (snapshot?.night ? "Overnight window active. " : "Overnight: 00:00–07:00 local while the app is awake and open. ")
-    + horizon + ". One indexed body per background pass; attachments on demand. Activity only, with no whole-mailbox completion estimate.";
+  const help = "Automatic background fill while the app is awake and open. "
+    + horizon + ". Newest first, prioritizing Inbox; attachments stay on demand. Activity only, with no whole-mailbox completion estimate.";
   return { rows, state: active, label: "Bodies · " + label, help };
 }
 
@@ -10850,6 +10951,8 @@ function renderList() {
       messageRows.delete(key);
     }
   }
+  const existingPending = list.querySelector(":scope > .body-pending.list-pending");
+  const hadPending = !!existingPending;
   list.querySelector(":scope > .empty")?.remove();
   list.querySelector(":scope > .outbox-load-error")?.remove();
   if (state.outbox && state.outboxError) {
@@ -10865,10 +10968,29 @@ function renderList() {
     error.appendChild(retry);
     list.appendChild(error);
   }
-  if (!shown.length) {
+  const listQuery = currentListFilter();
+  const pendingCopy = !shown.length && state.listLoading
+    ? (state.query && !state.listSearchError ? "Searching downloaded mail…"
+      : listQuery && !state.listFilterError ? "Filtering downloaded mail…"
+        : (!state.accounts.length && !selectedAccount()?.isLocal && !state.query) ? "" : "Loading messages…")
+    : "";
+  if (pendingCopy) {
+    if (existingPending) {
+      const label = existingPending.querySelector(".body-pending-label");
+      if (label && label.textContent !== pendingCopy) label.textContent = pendingCopy;
+    } else {
+      const pending = createCenterLoader(pendingCopy, "list-pending");
+      if (pending) {
+        pending.querySelector?.(".body-pending-label")?.classList.add("empty");
+        list.appendChild(pending);
+      }
+    }
+  } else {
+    existingPending?.remove();
+  }
+  if (!shown.length && !pendingCopy) {
     const empty = document.createElement("p");
     empty.className = "empty";
-    const listQuery = currentListFilter();
     if (!state.accounts.length && !selectedAccount()?.isLocal && !state.query) {
       empty.textContent = "Connect a mailbox to download messages here.";
     } else if (state.query && state.listLoading) {
@@ -10900,7 +11022,7 @@ function renderList() {
       empty.textContent = "No loaded messages match that filter.";
     }
     list.appendChild(empty);
-  } else {
+  } else if (shown.length) {
     let previous = columnHeader;
     const selected = new Set(state.selectedIds);
     const columns = visibleMailColumns();
@@ -10983,10 +11105,12 @@ function renderList() {
   paintDraftRecipients();
   refreshMailListDates();
   const motionKey = [state.accountId || "", state.folderId || "", state.query, state.listOffset, state.allInbox ? "all" : "", state.outbox ? "outbox" : "", aggregateMailView()].join("\0");
-  if (motionKey !== listMotionKey) {
+  if ((motionKey !== listMotionKey || hadPending) && shown.length) {
     listMotionKey = motionKey;
     const motion = motionApi();
     if (motion) motion.rows(list.querySelectorAll("button.message"));
+  } else {
+    listMotionKey = motionKey;
   }
   const current = list.querySelector('[aria-current="true"]');
   const filtering = document.activeElement && document.activeElement.id === "list-filter";
@@ -12148,6 +12272,8 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     state.remoteAllowed?.[emailView?.id], snoozedUntilOf(emailView), state.accounts.length, readerProviderFolders];
   if (onlyChanged && pane.morrowReaderSignature?.every((value, index) => value === signature[index])) return;
   const previous = pane.morrowReaderSignature?.[0];
+  const hadPending = !!pane.querySelector?.(":scope > .body-pending");
+  const hadEmpty = !!pane.querySelector?.(":scope > .empty-read");
   const sameMessage = previous && emailView && String(previous.id) === String(emailView.id)
     && previous.accountId === emailView.accountId && previous.bodyEpoch === emailView.bodyEpoch
     && previous.folderId === emailView.folderId;
@@ -12165,6 +12291,20 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   }
   window.morrowReaderFind?.clear();
   window.morrowReaderLinks?.clear();
+  const motion = motionApi();
+  if (motion?.reset && typeof pane.querySelectorAll === "function") {
+    for (const active of pane.querySelectorAll("[data-motion]")) motion.reset(active);
+  }
+  const revealReaderContent = (isEmpty = false) => {
+    if (sameMessage || !motion?.swapContent) return;
+    if (isEmpty && !previous && !hadPending && hadEmpty) return;
+    if (pane.closest?.('#shell[data-mail-layout="window"]')) return;
+    for (const child of pane.children) {
+      if (!child || child.hidden) continue;
+      if (child.classList?.contains("reader-actions") || child.classList?.contains("reader-navigation") || child.classList?.contains("reader-close-bar")) continue;
+      motion.swapContent(child, { y: 3, duration: 0.14 });
+    }
+  };
   pane.replaceChildren();
   syncAttachmentPreview(email);
   const paintReaderHistory = () => {
@@ -12203,6 +12343,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     }
     if (isReaderWindow()) pane.appendChild(readerCloseBar());
     pane.appendChild(wrap);
+    revealReaderContent(true);
     return;
   }
   if (email.bodyError) {
@@ -12216,6 +12357,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     if (isReaderWindow()) pane.appendChild(readerCloseBar());
     pane.append(heading, readerFromLine(email), error);
     pane.appendChild(bodyRetryButton(email));
+    revealReaderContent(false);
     if (focus) {
       heading.tabIndex = -1;
       heading.focus();
@@ -12224,6 +12366,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   }
   if (email.outbox) {
     renderOutboxReader(pane, email, focus);
+    revealReaderContent(false);
     return;
   }
   renderActions(pane, email);
@@ -12263,6 +12406,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   renderBody(pane, email);
   window.morrowCompactMail?.mountReader(pane);
   window.morrowReaderPosition?.restore(pane, position);
+  revealReaderContent(false);
   if (focus) {
     heading.tabIndex = -1;
     heading.focus({ preventScroll: !!position });
@@ -12567,7 +12711,154 @@ function appendTranslateStatus(pane) {
   pane.appendChild(translated);
 }
 
-function paintTranslation() {
+function createTranslateSlotState(container) {
+  return {
+    container,
+    order: [],
+    slots: new Map(),
+    nonEmptyCount: 0,
+    nonEmptyTrimCount: 0,
+    fallbackMode: false,
+    fallbackNode: null,
+  };
+}
+
+function translateSlotOrdersEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function syncTranslateSlotSeparators(slotState) {
+  let seenNonEmpty = false;
+  for (let i = 0; i < slotState.order.length; i += 1) {
+    const slot = slotState.slots.get(slotState.order[i]);
+    if (!slot) continue;
+    const want = seenNonEmpty && Boolean(slot.text) ? "\n\n" : "";
+    if (slot.sep.nodeValue !== want) slot.sep.nodeValue = want;
+    if (slot.text) seenNonEmpty = true;
+  }
+}
+
+function initTranslateSlotOrder(slotState, nodeIds, initialNodes, nodeMapOut) {
+  const ids = Array.isArray(nodeIds) ? nodeIds.map(String).filter(Boolean) : [];
+  if (!slotState.fallbackMode && translateSlotOrdersEqual(slotState.order, ids)) {
+    slotState.nonEmptyCount = 0;
+    slotState.nonEmptyTrimCount = 0;
+    let seenNonEmpty = false;
+    for (let i = 0; i < ids.length; i += 1) {
+      const slot = slotState.slots.get(ids[i]);
+      if (!slot) continue;
+      const next = initialNodes && typeof initialNodes[ids[i]] === "string" ? initialNodes[ids[i]] : "";
+      if (slot.text !== next) {
+        slot.text = next;
+        slot.el.textContent = next;
+      }
+      slot.hasTrim = Boolean(next && next.trim());
+      if (next) slotState.nonEmptyCount += 1;
+      if (slot.hasTrim) slotState.nonEmptyTrimCount += 1;
+      const wantSep = seenNonEmpty && Boolean(next) ? "\n\n" : "";
+      if (slot.sep.nodeValue !== wantSep) slot.sep.nodeValue = wantSep;
+      if (next) seenNonEmpty = true;
+    }
+    return;
+  }
+
+  slotState.fallbackMode = false;
+  slotState.fallbackNode = null;
+  slotState.order = [];
+  slotState.slots.clear();
+  slotState.nonEmptyCount = 0;
+  slotState.nonEmptyTrimCount = 0;
+  if (nodeMapOut) nodeMapOut.clear();
+
+  const frag = document.createDocumentFragment();
+  let seenNonEmpty = false;
+  for (let i = 0; i < ids.length; i += 1) {
+    const id = ids[i];
+    const sep = document.createTextNode("");
+    const el = document.createElement("span");
+    el.dataset.nodeId = id;
+    const text = initialNodes && typeof initialNodes[id] === "string" ? initialNodes[id] : "";
+    const hasTrim = Boolean(text && text.trim());
+    if (text) {
+      if (seenNonEmpty) sep.nodeValue = "\n\n";
+      el.textContent = text;
+      slotState.nonEmptyCount += 1;
+      if (hasTrim) slotState.nonEmptyTrimCount += 1;
+      seenNonEmpty = true;
+    }
+    frag.append(sep, el);
+    slotState.order.push(id);
+    slotState.slots.set(id, { id, sep, el, text, hasTrim });
+    if (nodeMapOut) nodeMapOut.set(id, el);
+  }
+  slotState.container.replaceChildren(frag);
+}
+
+function updateTranslateSlot(slotState, nodeId, text, nodeMapOut, deferSeparatorSync = false) {
+  if (!nodeId) return false;
+  const next = text ? String(text) : "";
+  if (slotState.fallbackMode) {
+    initTranslateSlotOrder(slotState, [nodeId], { [nodeId]: next }, nodeMapOut);
+    return true;
+  }
+  let slot = slotState.slots.get(nodeId);
+  let orderChanged = false;
+  if (!slot) {
+    const sep = document.createTextNode("");
+    const el = document.createElement("span");
+    el.dataset.nodeId = nodeId;
+    slot = { id: nodeId, sep, el, text: "", hasTrim: false };
+    slotState.container.append(sep, el);
+    slotState.order.push(nodeId);
+    slotState.slots.set(nodeId, slot);
+    if (nodeMapOut) nodeMapOut.set(nodeId, el);
+    orderChanged = true;
+  }
+  const had = Boolean(slot.text);
+  const has = Boolean(next);
+  const hadTrim = slot.hasTrim;
+  const hasTrim = Boolean(next && next.trim());
+  const changed = slot.text !== next;
+  if (changed) {
+    slot.text = next;
+    slot.el.textContent = next;
+  }
+  if (had !== has) {
+    slotState.nonEmptyCount += has ? 1 : -1;
+    if (!deferSeparatorSync) syncTranslateSlotSeparators(slotState);
+  } else if (orderChanged && has && !deferSeparatorSync) {
+    syncTranslateSlotSeparators(slotState);
+  }
+  if (hadTrim !== hasTrim) {
+    slot.hasTrim = hasTrim;
+    slotState.nonEmptyTrimCount += hasTrim ? 1 : -1;
+  }
+  return changed;
+}
+
+function setTranslateFallbackText(slotState, text, nodeMapOut) {
+  const nextText = text ? String(text) : "";
+  if (!slotState.fallbackMode || !slotState.fallbackNode || slotState.fallbackNode.parentNode !== slotState.container) {
+    slotState.fallbackMode = true;
+    slotState.order = [];
+    slotState.slots.clear();
+    if (nodeMapOut) nodeMapOut.clear();
+    slotState.fallbackNode = document.createTextNode("");
+    slotState.container.replaceChildren(slotState.fallbackNode);
+  }
+  const changed = slotState.fallbackNode.nodeValue !== nextText;
+  if (changed) slotState.fallbackNode.nodeValue = nextText;
+  const hasTrim = Boolean(nextText.trim());
+  slotState.nonEmptyCount = nextText ? 1 : 0;
+  slotState.nonEmptyTrimCount = hasTrim ? 1 : 0;
+  return changed;
+}
+
+function paintTranslation(changedNodeId) {
   const box = $("reader").querySelector(".translation");
   const view = state.translate;
   const email = state.email;
@@ -12577,41 +12868,64 @@ function paintTranslation() {
   if (cancel) cancel.hidden = !(active && view.pending);
   if (go) go.disabled = !!(active && view.pending);
   if (!box) return;
-  box.replaceChildren();
   if (!active) {
+    box.__inlineTranslate = null;
+    box.replaceChildren();
     box.hidden = true;
     return;
   }
-  const text = translationText(view);
+  const inlineBodyNeeded = !view.windowOpen || !!view.openError;
+  const hasText = inlineBodyNeeded ? Boolean(view.hasText || Object.values(view.texts || {}).some(Boolean)) : false;
   const failed = !!(view.error || view.openError);
-  const show = !!(view.pending || failed || view.windowOpen || text);
+  const show = !!(view.pending || failed || view.windowOpen || hasText);
   box.hidden = !show;
   if (!show) return;
-  if (failed) {
-    const line = document.createElement("p");
-    line.className = "error";
-    line.textContent = view.error || view.openError;
-    box.appendChild(line);
+
+  if (!box.__inlineTranslate || box.__inlineTranslate.reqId !== view.reqId) {
+    const errEl = document.createElement("p");
+    errEl.className = "error";
+    errEl.dataset.role = "inline-error";
+    const statusEl = document.createElement("p");
+    statusEl.dataset.role = "inline-status";
+    const preEl = document.createElement("pre");
+    preEl.dataset.role = "inline-translated";
+    const slots = createTranslateSlotState(preEl);
+    if (inlineBodyNeeded) {
+      initTranslateSlotOrder(slots, (view.nodes || []).map((node) => node.node_id), view.texts, null);
+    }
+    box.replaceChildren(errEl, statusEl, preEl);
+    box.__inlineTranslate = { reqId: view.reqId, errEl, statusEl, preEl, slots };
   }
+
+  const ui = box.__inlineTranslate;
+  ui.errEl.hidden = !failed;
+  ui.errEl.textContent = failed ? (view.error || view.openError) : "";
+
   if (view.pending && !view.error) {
-    const line = document.createElement("p");
-    line.textContent = view.windowOpen ? "Translating… Opened in a new window." : "Translating…";
-    box.appendChild(line);
+    ui.statusEl.hidden = false;
+    ui.statusEl.textContent = view.windowOpen ? "Translating… Opened in a new window." : "Translating…";
   } else if (view.windowOpen && !failed) {
-    const line = document.createElement("p");
-    line.textContent = "Opened in a new window.";
-    box.appendChild(line);
+    ui.statusEl.hidden = false;
+    ui.statusEl.textContent = "Opened in a new window.";
+  } else {
+    ui.statusEl.hidden = true;
+    ui.statusEl.textContent = "";
   }
-  if (text && (!view.windowOpen || view.openError)) {
-    const pre = document.createElement("pre");
-    pre.textContent = text;
-    box.appendChild(pre);
+
+  ui.preEl.hidden = !inlineBodyNeeded || !hasText;
+  if (inlineBodyNeeded) {
+    if (changedNodeId && ui.slots.order.length > 0) {
+      updateTranslateSlot(ui.slots, changedNodeId, (view.texts && view.texts[changedNodeId]) || "", null);
+    } else {
+      initTranslateSlotOrder(ui.slots, (view.nodes || []).map((node) => node.node_id), view.texts, null);
+    }
   }
 }
 
 function onTranslateEvent(event) {
   applyTranslate(state.translate, event);
-  paintTranslation();
+  const changedNodeId = event && event.type === "node" ? String(event.nodeId || "") : "";
+  paintTranslation(changedNodeId);
 }
 
 function stopTranslate() {
@@ -12681,7 +12995,11 @@ async function startTranslate(email) {
   paintTranslation();
   if (state.translate !== view) return;
   try {
-    await call("mail:translateStart", { reqId, targetLanguage: code, nodes });
+    const startPayload = { reqId, targetLanguage: code, nodes };
+    if (email && typeof email.accountId === "string" && email.accountId) {
+      startPayload.accountId = email.accountId;
+    }
+    await call("mail:translateStart", startPayload);
   } catch (error) {
     if (state.translate !== view) return;
     const message = error instanceof Error ? error.message : String(error);
@@ -13089,7 +13407,7 @@ function startAttachmentTask(channel, email, files, label, accountId, rename) {
   const off = typeof api.on === "function" ? api.on("mail:attachmentProgress", value => {
     if (value?.requestId !== task.requestId || task.done) return;
     Object.assign(task, { phase: value.phase, loaded: value.loaded, cached: value.cached, index: value.index, count: value.count }); paintAttachmentTasks();
-    if (task === attachmentPreviewRequest && $("attachment-preview-status")) $("attachment-preview-status").textContent = attachmentTaskCopy(task);
+    if (task === attachmentPreviewRequest && $("attachment-preview-status")) setAttachmentPreviewBusy(true, attachmentTaskCopy(task));
   }) : () => {};
   const params = { emailId: email.id, messageId: email.id, requestId: task.requestId,
     ...(accountId ? { accountId } : {}),
@@ -13156,10 +13474,47 @@ function revokeAttachmentPreviewUrl() {
   attachmentPreviewUrl = "";
 }
 
+function setAttachmentPreviewBusy(on, labelText = "Loading preview…") {
+  const status = $("attachment-preview-status");
+  const stage = $("attachment-preview-stage");
+  if (!on) {
+    if (status?.classList) status.classList.remove("is-stage-busy");
+    if (stage) {
+      stage.removeAttribute?.("aria-busy");
+      stage.querySelector(":scope > .stage-busy")?.remove();
+    }
+    return;
+  }
+  if (status) {
+    status.hidden = false;
+    status.textContent = labelText;
+    status.classList?.add("is-stage-busy");
+  }
+  if (stage) {
+    stage.setAttribute?.("aria-busy", "true");
+    let overlay = stage.querySelector(":scope > .stage-busy");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.className = "stage-busy";
+      overlay.setAttribute("aria-hidden", "true");
+      const spin = document.createElement("div");
+      spin.className = "page-busy-spin";
+      spin.setAttribute("aria-hidden", "true");
+      const label = document.createElement("p");
+      label.className = "page-busy-label";
+      overlay.append(spin, label);
+      stage.appendChild(overlay);
+    }
+    const label = overlay.querySelector(".page-busy-label");
+    if (label) label.textContent = labelText;
+  }
+}
+
 function clearPdfPreviewPages() {
   const pages = $("attachment-preview-pages");
   if (!pages) return;
   pages.replaceChildren();
+  pages.classList?.remove("is-revealed");
   pages.hidden = true;
   pages.removeAttribute("aria-busy");
 }
@@ -13183,6 +13538,7 @@ function updatePdfPreviewSave(source) {
 function showPdfPreviewSourceChanged() {
   if (document.activeElement === $("attachment-preview-save")) $("attachment-preview-close").focus();
   updatePdfPreviewSave(null);
+  setAttachmentPreviewBusy(false);
   const status = $("attachment-preview-status");
   status.textContent = PDF_PREVIEW_SOURCE_CHANGED;
   status.hidden = false;
@@ -13250,6 +13606,7 @@ function clearAttachmentPreview() {
     stage.classList.remove("is-image");
     stage.classList.remove("is-pdf");
   }
+  setAttachmentPreviewBusy(false);
   const status = $("attachment-preview-status");
   if (status) {
     status.hidden = true;
@@ -13320,10 +13677,7 @@ function showAttachmentPreviewShell(file, kind, email) {
     title.textContent = label;
     title.title = kind === "image" ? label : "";
   }
-  if (status) {
-    status.hidden = false;
-    status.textContent = "Loading preview…";
-  }
+  setAttachmentPreviewBusy(true, "Loading preview…");
   if (img) {
     img.onload = null;
     img.onerror = null;
@@ -13426,7 +13780,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
     if (!composeBytes) {
       let selected = file;
       if (draftPdf) {
-        if (status) { status.hidden = false; status.textContent = "Loading preview…"; }
+        setAttachmentPreviewBusy(true, "Loading preview…");
         savedId = await readComposeDraftPdfId(draftPdf, file.storageUrl);
         if (!current()) return;
         if (!savedId) throw new Error(changed);
@@ -13441,6 +13795,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   } catch (error) {
     if (!current()) return;
     attachmentPreviewFileId = "";
+    setAttachmentPreviewBusy(false);
     const message = error instanceof Error ? error.message : String(error);
     if (message === "cancelled") {
       const status = $("attachment-preview-status");
@@ -13457,17 +13812,20 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   if (!current() || (draftPdf && task?.cancelRequested)) return;
   if (isMessage) {
     if (task?.cancelRequested) return;
+    setAttachmentPreviewBusy(false);
     window.morrowAttachedMessage.render($("attachment-preview-message"), data, date => shownWhen(new Date(date), true));
     if (status) status.hidden = true;
     return;
   }
   if (isData) {
     if (task?.cancelRequested) return;
+    setAttachmentPreviewBusy(false);
     window.morrowAttachmentDataPreview.render(data, status);
     return;
   }
   const bytes = composeBytes || attachmentBytes(data);
   if (!bytes.byteLength) {
+    setAttachmentPreviewBusy(false);
     if (status) {
       status.hidden = false;
       status.textContent = "This file is empty.";
@@ -13484,6 +13842,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
     try {
       await img.decode();
       if (!current()) return;
+      setAttachmentPreviewBusy(false);
       img.hidden = false;
       if (status) status.hidden = true;
       imageAttachmentPreview?.ready();
@@ -13491,6 +13850,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
       if (!current()) return;
       attachmentPreviewFileId = "";
       revokeAttachmentPreviewUrl();
+      setAttachmentPreviewBusy(false);
       if (status) {
         status.hidden = false;
         status.textContent = "This image could not be previewed. Save or Open it instead.";
@@ -13504,7 +13864,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   const stage = $("attachment-preview-stage");
   if (!pages || !stage) return;
   pages.hidden = false;
-  if (status) { status.hidden = false; status.textContent = "Rendering PDF…"; }
+  setAttachmentPreviewBusy(true, "Rendering PDF…");
   try {
     const pdfApi = await loadPdfPreview();
     if (!current() || controller.signal.aborted) return;
@@ -13513,6 +13873,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
       if (!current() || task.cancelRequested) return;
       if (latestId !== savedId) {
         pages.hidden = true;
+        setAttachmentPreviewBusy(false);
         if (status) { status.hidden = false; status.textContent = changed; }
         return;
       }
@@ -13524,6 +13885,8 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
       signal: controller.signal,
       onFirstPage() {
         if (!current() || controller.signal.aborted || !$("attachment-preview").open) return;
+        setAttachmentPreviewBusy(false);
+        pages.classList?.add("is-revealed");
         if (status) status.hidden = true;
         if (!inCompose && source) {
           if (source.isCurrent()) updatePdfPreviewSave(source);
@@ -13535,6 +13898,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
     if (!current() || controller.signal.aborted) return;
     updatePdfPreviewSave(null);
     attachmentPreviewFileId = "";
+    setAttachmentPreviewBusy(false);
     const message = pdfPreviewError(error, inCompose);
     if (!message || !status) return;
     status.hidden = false;
@@ -18981,19 +19345,10 @@ function paintReaderPending(email) {
   pane.replaceChildren();
   if (isReaderWindow()) pane.appendChild(readerCloseBar());
   pane.setAttribute?.("aria-busy", "true");
-  const pending = document.createElement("div");
+  const pending = createCenterLoader("Loading message…");
   if (!pending || typeof pending.setAttribute !== "function" || typeof pending.append !== "function") return;
   const heading = document.createElement("h2");
   heading.textContent = (email && email.subject) || "(no subject)";
-  pending.className = "body-pending";
-  pending.setAttribute("role", "status");
-  const spin = document.createElement("div");
-  spin.className = "page-busy-spin";
-  spin.setAttribute("aria-hidden", "true");
-  const label = document.createElement("p");
-  label.className = "body-pending-label";
-  label.textContent = "Loading message…";
-  pending.append(spin, label);
   pane.append(heading, readerFromLine(email), pending);
 }
 
@@ -21204,6 +21559,25 @@ function syncScheduleFields() {
   return { when, description: zoned?.description, error: zoned?.error, focus: zoned?.focus };
 }
 
+function setScheduledLoading(on) {
+  const list = $("scheduled");
+  if (!list) return;
+  const existing = list.querySelector(":scope > .scheduled-pending-item");
+  if (!on) {
+    if (existing) existing.remove();
+    list.removeAttribute?.("aria-busy");
+    return;
+  }
+  if (existing) return;
+  const loader = createCenterLoader("Loading scheduled mail…");
+  if (!loader) return;
+  list.setAttribute?.("aria-busy", "true");
+  const item = document.createElement("li");
+  item.className = "scheduled-pending-item";
+  item.appendChild(loader);
+  list.replaceChildren(item);
+}
+
 function renderScheduled(rows) {
   const list = $("scheduled");
   const summary = $("scheduled-summary");
@@ -21213,6 +21587,8 @@ function renderScheduled(rows) {
   const open = $("scheduled-open");
   if (open) open.title = reviewCount ? "Check Sent and review saved delivery records. These messages will not resend automatically." : "Scheduled mail";
   if (!$("scheduled-dialog")?.open) return;
+  const hadPending = !!list.querySelector(":scope > .scheduled-pending-item");
+  setScheduledLoading(false);
   if (summary) summary.textContent = scheduledSummary(rows);
   if (!rows.length) {
     const item = document.createElement("li");
@@ -21246,6 +21622,7 @@ function renderScheduled(rows) {
     item.append(text, cancel, edit);
     return item;
   });
+  if (hadPending && rows.length) motionApi()?.swapContent?.(list, { y: 3, duration: 0.14 });
 }
 
 function showSignatureEmpty(message) {
@@ -23586,6 +23963,8 @@ function loadScheduled(options = {}) {
 async function readScheduled(request) {
   const gen = scheduledGen += 1;
   setButtonBusy("scheduled-refresh", true, "is-fetching");
+  const showDialogSpinner = !!(request.includeRows && !request.outbox && $("scheduled-dialog")?.open && !scheduledRecords.length);
+  if (showDialogSpinner) setScheduledLoading(true);
   try {
     const data = await call("mail:listScheduled", { summary: true, ...request, limit: 200 });
     if (gen !== scheduledGen) return;
@@ -23663,6 +24042,7 @@ async function readScheduled(request) {
     item.appendChild(retry);
     $("scheduled").appendChild(item);
   } finally {
+    if (showDialogSpinner && gen === scheduledGen) setScheduledLoading(false);
     setButtonBusy("scheduled-refresh", false, "is-fetching");
   }
 }
@@ -24563,8 +24943,18 @@ async function separatePartialReceipt(payload, message) {
   content.setAttribute("aria-label", "Partial delivery content");
   content.value = `To: ${seed.to}\nCc: ${seed.cc}\nBcc: ${seed.bcc}\nSubject: ${seed.subject}\n\n${seed.body}`;
   const close = document.createElement("button"); close.type = "button"; close.className = "ghost"; close.textContent = "Close receipt";
-  close.onclick = () => dialog.close(); dialog.onclose = () => dialog.remove();
-  dialog.append(heading, notice, content, close); document.body.appendChild(dialog); dialog.showModal();
+  const motion = motionApi();
+  close.onclick = () => { if (motion?.closeModal) void motion.closeModal(dialog); else dialog.close(); };
+  dialog.addEventListener("cancel", (event) => {
+    if (motion?.closeModal && motion.wantsCloseMotion?.()) {
+      event.preventDefault();
+      void motion.closeModal(dialog);
+    }
+  });
+  dialog.onclose = () => dialog.remove();
+  dialog.append(heading, notice, content, close); document.body.appendChild(dialog);
+  if (motion?.openModal) motion.openModal(dialog);
+  else dialog.showModal();
 }
 
 async function deliverMail(payload, session = state.composeSession) {
@@ -26309,6 +26699,7 @@ async function toggleAccountFolders(accountId) {
   const previous = collapse.normalizeAccountExpanded(state.prefs.accountExpanded);
   const expanded = !accountFoldersExpanded(account);
   state.prefs.accountExpanded = { ...previous, [accountId]: expanded };
+  pendingFolderExpandMotion = expanded;
   renderAccounts();
   const current = () => accountExpansionGenerations.get(accountId) === generation;
   const applySaved = (saved) => {
@@ -26352,7 +26743,10 @@ async function toggleSidebarFolder(accountId, folderId) {
   }
   const gen = ++folderCollapseGen;
   const next = collapse.toggle(state.prefs.collapsedFolders, accountId, folderId);
+  const previousCollapsed = collapse.normalize(state.prefs.collapsedFolders);
+  const wasCollapsed = !!previousCollapsed[accountId]?.includes?.(String(folderId));
   state.prefs.collapsedFolders = next;
+  pendingFolderExpandMotion = wasCollapsed;
   renderAccounts();
   try {
     const saved = collapse.normalize(await api.invoke("morrow:configSetSidebarCollapsedFolders", next));
@@ -26606,7 +27000,8 @@ const settingsFoldLoadingLabels = {
 };
 function setSettingsFoldLoading(fold, label) {
   if (!fold) return;
-  let loading = fold.querySelector(":scope > .fold-loading");
+  const host = fold.querySelector(":scope > .fold-panel") || fold;
+  let loading = fold.querySelector(":scope > .fold-loading, :scope > .fold-panel > .fold-loading");
   if (!label) {
     if (loading) loading.remove();
     return;
@@ -26621,7 +27016,7 @@ function setSettingsFoldLoading(fold, label) {
     const text = document.createElement("span");
     text.className = "fold-loading-label";
     loading.append(spin, text);
-    fold.insertBefore(loading, fold.firstChild);
+    host.appendChild(loading);
   }
   const text = loading.querySelector(".fold-loading-label");
   if (text) text.textContent = label;
@@ -27021,6 +27416,7 @@ function paintAiDirty(preserveStatus = false) {
 function closeAiSettings() {
   aiViewRevision++;
   aiOperation++;
+  aiAutoFocusRevision++;
   chatgptSettings?.dispose();
   // A new dialog session must not join a closed session's pending fold read.
   const key = settingsFoldKey("ai");
@@ -27424,6 +27820,7 @@ function setSettingsFold(name, open, animate) {
 }
 
 function revealSettingsFold(name) {
+  aiAutoFocusRevision++;
   setSettingsFold(name, true, false);
   $("settings-tab-" + name)?.focus({ preventScroll: true });
 }
@@ -27436,6 +27833,7 @@ function wireSettingsFolds() {
     const button = event.target.closest && event.target.closest("button[data-fold]");
     if (!button || !nav.contains(button)) return;
     const name = button.getAttribute("data-fold");
+    aiAutoFocusRevision++;
     setSettingsFold(name, true, true);
   });
   nav.addEventListener("keydown", event => {
@@ -27445,6 +27843,7 @@ function wireSettingsFolds() {
     event.preventDefault();
     const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
       : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+    aiAutoFocusRevision++;
     setSettingsFold(tabs[next].dataset.fold, true, true);
     tabs[next].focus({ preventScroll: true });
   });
@@ -27473,12 +27872,19 @@ function showAgentTab(name) {
   agentTab = name;
   const panel = $("agent-panel");
   panel.dataset.agentPane = name;
+  const motion = motionApi();
+  let activePanel = null;
   for (const tab of $("agent-nav").querySelectorAll("[data-agent-tab]")) {
     const active = tab.dataset.agentTab === name;
     tab.setAttribute("aria-selected", String(active));
     tab.setAttribute("aria-current", String(active));
     tab.tabIndex = active ? 0 : -1;
-    $(tab.getAttribute("aria-controls")).hidden = !active;
+    const tabPanel = $(tab.getAttribute("aria-controls"));
+    if (tabPanel) {
+      tabPanel.hidden = !active;
+      if (active) activePanel = tabPanel;
+      else if (changed) motion?.reset?.(tabPanel);
+    }
   }
   $("agent-skill-chips").hidden = name !== "home";
   $("agent-safety-review").hidden = name !== "home";
@@ -27490,6 +27896,9 @@ function showAgentTab(name) {
     const thread = $("agent-sections");
     thread.scrollTop = thread.scrollHeight;
   } else panel.scrollTop = 0;
+  const busyOverlay = panel.querySelector(":scope > .page-busy");
+  if (busyOverlay) syncPageBusyBounds(panel, busyOverlay);
+  if (activePanel && motion?.fadePane) motion.fadePane(activePanel, "y");
   if (name === "tools") loadStudio().catch(error => setAgentSkillStatus(error.message, true));
 }
 
@@ -27512,7 +27921,9 @@ function wireAgentTabs() {
 }
 
 function openSettings() {
-  if ($("settings").open && $("settings").dataset.closing !== "1") return;
+  const dialog = $("settings");
+  if (dialog.open && dialog.dataset.closing !== "1") return;
+  if (dialog.dataset.closing === "1") closeAiSettings();
   if (!state.settingsAccountId) state.settingsAccountId = state.accountId;
   openDialog("settings");
   settingsFoldLoaded.clear();
@@ -28633,13 +29044,19 @@ function paintInboxRules() {
     fillInboxRuleSelect("inbox-rule-label", data.destinations, "Pick a label, or add none");
   }
   const root = $("inbox-rules-list");
+  const hadPending = !!root.querySelector(":scope > .body-pending");
   root.replaceChildren();
   const rows = Array.isArray(data.rules) ? data.rules : [];
   if (!rows.length) {
-    const empty = document.createElement("p");
-    empty.className = "hint";
-    empty.textContent = data.api ? "No inbox automation rules yet." : "";
-    if (empty.textContent) root.append(empty);
+    if (data.loading && owner) {
+      const loader = createCenterLoader("Loading rules…");
+      if (loader) root.append(loader);
+    } else {
+      const empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = data.api ? "No inbox automation rules yet." : "";
+      if (empty.textContent) root.append(empty);
+    }
   }
   for (const row of rows) {
     const line = document.createElement("div");
@@ -28671,6 +29088,7 @@ function paintInboxRules() {
     root.append(line);
   }
   paintInboxRuleForm();
+  if (hadPending && rows.length) motionApi()?.swapContent?.(root, { y: 3, duration: 0.14 });
 }
 
 function startInboxRuleEdit(row) {
@@ -28734,10 +29152,20 @@ async function loadInboxRules() {
   const account = state.accounts.find((row) => row.id === inboxRulesAccountId);
   const previous = inboxRulesState.accountId === (account && account.id) ? inboxRulesState : {};
   inboxRulesState = { backend: "", rules: [], destinations: [], ...previous, accountId: account && account.id, api: false,
+    loading: !!account,
     message: account ? "Loading rules…" : "Connect an account to add an inbox automation rule." };
   paintInboxRules();
   if (!account) return;
-  const data = await call("mail:listInboxRules", { accountId: account.id });
+  let data;
+  try {
+    data = await call("mail:listInboxRules", { accountId: account.id });
+  } catch (error) {
+    if (gen === inboxRulesGen && account.id === inboxRulesAccountId) {
+      inboxRulesState = { ...inboxRulesState, loading: false, message: error instanceof Error ? error.message : String(error) };
+      paintInboxRules();
+    }
+    throw error;
+  }
   if (gen !== inboxRulesGen || account.id !== inboxRulesAccountId) return;
   if (!data || data.accountId !== account.id) throw new Error("Rules did not match the selected mailbox. Reload before editing.");
   inboxRulesState = data;
@@ -29109,6 +29537,7 @@ function resetCategoryForm() {
 
 function paintCategories() {
   const root = $("brain-category-list");
+  const hadPending = !!root.querySelector(":scope > .body-pending");
   root.replaceChildren();
   const hint = $("brain-category-defaults");
   hint.textContent = defaultCategoryHint(brainCategoryDefaults);
@@ -29116,10 +29545,15 @@ function paintCategories() {
   defaultsBtn.hidden = brainCategoryDefaults.length === 0;
   defaultsBtn.disabled = !brainCategoriesReady || brainCategoryBusy;
   if (!brainCategories.length) {
-    const empty = document.createElement("p");
-    empty.className = "hint";
-    empty.textContent = brainCategoriesReady ? "No categories." : "Loading categories…";
-    root.appendChild(empty);
+    if (!brainCategoriesReady) {
+      const loader = createCenterLoader("Loading categories…");
+      if (loader) root.appendChild(loader);
+    } else {
+      const empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = "No categories.";
+      root.appendChild(empty);
+    }
   }
   brainCategories.forEach((category, index) => {
     const line = document.createElement("div");
@@ -29189,6 +29623,7 @@ function paintCategories() {
   $("brain-category-cancel").hidden = brainCategoryIndex < 0;
   $("brain-category-save").disabled = locked || brainCategorySaving;
   $("brain-category-ai").disabled = locked;
+  if (hadPending && brainCategories.length) motionApi()?.swapContent?.(root, { y: 3, duration: 0.14 });
 }
 
 function lockedMove(index) {
@@ -30174,13 +30609,14 @@ function skillPayload(row) {
   });
 }
 
-function setSkillStatus(text, isError) {
-  for (const id of ["brain-skill-status", "agent-skill-status", "brain-skill-dialog-status"]) {
+function setSkillStatus(text, isError, payload = null) {
+  for (const id of ["brain-skill-status", "brain-skill-dialog-status"]) {
     const status = $(id);
     if (!status) continue;
     status.textContent = text || "";
     status.classList.toggle("error", !!isError && !!text);
   }
+  setAgentSkillStatus(text, isError, payload);
 }
 
 function proposalContext(proposal, kind) {
@@ -30224,6 +30660,28 @@ async function refreshAiSetupState() {
     $(space + "-setup-connect").hidden = state.accounts.length > 0;
   }
 }
+let aiAutoFocusRevision = 0;
+
+function isAutomaticProcessingPrompt(payload, text) {
+  if (payload && (payload.reason === "consent_required" || payload.errorCode === "ai-consent-required")) return true;
+  return /Automatic processing is off|Run background AI[\s\S]*Settings\s*(?:->|→)\s*AI/i.test(String(text || ""));
+}
+
+function syncAutomaticProcessingButton(buttonId, show) {
+  const button = $(buttonId);
+  if (button) button.hidden = !show;
+}
+
+async function openAiAutomaticSettings() {
+  openSettings();
+  const rev = ++aiAutoFocusRevision;
+  setSettingsFold("ai", true, false);
+  await loadSettingsFold("ai");
+  if (rev !== aiAutoFocusRevision || !$("settings")?.open || $("settings")?.dataset.closing === "1"
+    || $("settings-ai")?.hidden || $("settings-ai-panel")?.inert) return;
+  chatgptSettings?.focusAutomaticProcessing?.();
+}
+
 function openAiSetup() {
   openSettings();
   revealSettingsFold("ai");
@@ -30392,11 +30850,15 @@ function paintProposals(root, proposals, append) {
   }
 }
 
-function setAgentSkillStatus(text, isError) {
+function setAgentSkillStatus(text, isError, payload = null) {
   const status = $("agent-skill-status");
   if (!status) return;
   status.textContent = text || "";
   status.classList.toggle("error", !!isError && !!text);
+  syncAutomaticProcessingButton(
+    "agent-skill-open-ai-settings",
+    isAutomaticProcessingPrompt(payload, status.textContent),
+  );
 }
 
 const AGENT_ICON = {
@@ -30567,8 +31029,8 @@ function paintStoredRun(run) {
   const root = $("agent-result");
   if (!root || !view) return;
   if (root.isConnected) agentSuggestionSurfaces.set(root, { kind: "run", data: run });
-  if (!view.accepted) setAgentSkillStatus(view.summary || "That run did not finish.", true);
-  else setAgentSkillStatus(view.summary || view.name, false);
+  if (!view.accepted) setAgentSkillStatus(view.summary || "That run did not finish.", true, run);
+  else setAgentSkillStatus(view.summary || view.name, false, run);
   const mailSections = view.sections.filter(sectionItemsAreMail);
   if (mailSections.length) {
     root.replaceChildren();
@@ -30765,7 +31227,7 @@ function onScheduleFired(payload) {
   const text = accepted
     ? name + " finished in the background." + (summary ? " " + summary : "")
     : String((payload && payload.error) || (name + " did not finish."));
-  setSkillStatus(text, !accepted);
+  setSkillStatus(text, !accepted, payload);
   const panel = $("agent-panel");
   if (panel && !panel.hidden) {
     call("nativeAgent:history").then((history) => {
@@ -31195,31 +31657,83 @@ function invalidatePeek() {
   pruneBodyNotices();
 }
 
+function paintPeekPending(messageId) {
+  const title = $("agent-peek-title");
+  const known = listedMessage(messageId);
+  if (title) title.textContent = (known && String(known.subject || "").trim()) || "Message";
+  const pane = $("agent-peek-body");
+  if (pane) {
+    pane.setAttribute?.("aria-busy", "true");
+    const loader = createCenterLoader("Loading message…");
+    if (loader) pane.replaceChildren(loader);
+  }
+  const dialog = $("agent-peek");
+  if (dialog && (!dialog.open || dialog.dataset.closing === "1")) openDialog("agent-peek");
+}
+
 async function peekMessage(messageId, full, scopedAccountId = "") {
   if (!messageId) throw new Error("That message is not in the mailbox.");
   const gen = ++peekGen;
   pendingPeekId = String(messageId);
   pendingPeekAccountId = scopedAccountId || (peekEmail?.id === messageId ? peekEmail.accountId : listedMessage(messageId)?.accountId || "");
   const accountId = pendingPeekAccountId;
+  const dialog = $("agent-peek");
+  const wasOpen = !!(dialog && dialog.open && dialog.dataset.closing !== "1");
+  let peekTimer = null;
+  if (full && wasOpen) {
+    paintPeekPending(messageId);
+  } else {
+    peekTimer = setTimeout(() => {
+      peekTimer = null;
+      if (gen !== peekGen) return;
+      paintPeekPending(messageId);
+    }, OPEN_SPINNER_DELAY_MS);
+  }
   let data;
   try {
     data = await call("mail:openEmail", { emailId: messageId, includeThread: false, ...(accountId ? { accountId } : {}), ...(full ? { full: true, retry: true } : {}) });
   } catch (error) {
+    if (peekTimer) { clearTimeout(peekTimer); peekTimer = null; }
     if (gen !== peekGen) return;
     pendingPeekId = ""; pendingPeekAccountId = ""; pruneBodyNotices();
+    const pane = $("agent-peek-body");
+    pane?.removeAttribute("aria-busy");
+    if (!wasOpen && dialog?.open) closeDialog("agent-peek");
+    else if (pane?.querySelector(":scope > .body-pending")) {
+      const note = document.createElement("p");
+      note.className = "hint error";
+      note.setAttribute("role", "status");
+      note.textContent = error instanceof Error ? error.message : String(error);
+      pane.replaceChildren(note);
+    }
     throw error;
   }
+  if (peekTimer) { clearTimeout(peekTimer); peekTimer = null; }
   if (gen !== peekGen) return;
   const email = data && data.email;
   if (!email || (accountId && email.accountId !== accountId) || (scopedAccountId && String(email.id) !== String(messageId))
     || (email.bodyEpoch != null && !bodyIdentity(email))) {
     pendingPeekId = ""; pendingPeekAccountId = ""; pruneBodyNotices();
+    const pane = $("agent-peek-body");
+    pane?.removeAttribute("aria-busy");
+    if (!wasOpen && dialog?.open) closeDialog("agent-peek");
+    else if (pane?.querySelector(":scope > .body-pending")) {
+      const note = document.createElement("p");
+      note.className = "hint error";
+      note.setAttribute("role", "status");
+      note.textContent = "That message is no longer available for this mailbox.";
+      pane.replaceChildren(note);
+    }
     throw new Error("That message is no longer available for this mailbox.");
   }
   noteBody(email);
   peekEmail = preferBody(email);
   pendingPeekId = ""; pendingPeekAccountId = "";
+  const pane = $("agent-peek-body");
+  const hadPending = !!pane?.querySelector(":scope > .body-pending");
+  pane?.removeAttribute("aria-busy");
   paintPeek(peekEmail);
+  if (hadPending && pane) motionApi()?.swapContent?.(pane, { y: 3, duration: 0.14 });
   openDialog("agent-peek");
   pumpBodyRefreshes();
 }
@@ -31270,7 +31784,7 @@ async function runBrainSkill(row) {
   try {
     const data = await call("emailBrain:runSkill", skillPayload(row));
     const message = skillResultMessage(data);
-    setSkillStatus(message.text, message.error);
+    setSkillStatus(message.text, message.error, data);
     paintSkillBlocks($("brain-skill-result"), data);
     if ($("brain-skill-dialog") && $("brain-skill-dialog").open && brainSkillDialogId === skillId) {
       paintSkillBlocks($("brain-skill-dialog-result"), data);
@@ -31694,6 +32208,10 @@ function paintAgent(payload, errorText) {
     status.textContent = !errorText && copy.text === rawUpdated ? "Updated " + formatBrainTime(updated) : copy.text;
     status.classList.toggle("error", copy.error);
   }
+  syncAutomaticProcessingButton(
+    "agent-open-ai-settings",
+    isAutomaticProcessingPrompt(errorText ? null : payload, status ? status.textContent : copy.text),
+  );
   const context = $("agent-context");
   if (context) context.textContent = agentContextCopy(state.email);
   if (payload && Array.isArray(payload.proposals)) {
@@ -32723,13 +33241,14 @@ function applyChatPayload(data, memoryVersion = agentMemoryVersion) {
       status.textContent = "";
       status.classList.remove("error");
     }
+    syncAutomaticProcessingButton("agent-open-ai-settings", false);
     if (data.result && Array.isArray(data.result.proposals)) {
       agentProposalIds = data.result.proposals.map((item) => item && item.id).filter(Boolean);
       paintProposals($("agent-proposals"), data.result.proposals);
     }
     paintThread();
   }
-  if (data.turn) setAgentSkillStatus(data.turn.text || "", !!data.turn.error);
+  if (data.turn) setAgentSkillStatus(data.turn.text || "", !!data.turn.error, data.turn);
 }
 
 function agentChatRequest(text) {
@@ -32784,6 +33303,7 @@ async function sendAgentText(text, skillId) {
     status.textContent = "Working…";
     status.classList.remove("error");
   }
+  syncAutomaticProcessingButton("agent-open-ai-settings", false);
   try {
     const memoryVersion = agentMemoryVersion;
     const request = agentChatRequest(trimmed);
@@ -32860,6 +33380,7 @@ async function loadAgent(options) {
     if (quiet && status && !agentChatBusy) {
       status.textContent = "Updating triage… Showing saved suggestions.";
       status.setAttribute("aria-busy", "true");
+      syncAutomaticProcessingButton("agent-open-ai-settings", false);
     }
     if (!agentTriageLoad) agentTriageLoad = call("nativeAgent:triage", { source: "open" }).finally(() => { agentTriageLoad = null; });
     const fresh = await agentTriageLoad;
@@ -33078,6 +33599,7 @@ function paintCalendarDetail(event, calendarName) {
   calendarDetailKey = key;
   root.replaceChildren();
   if (!event) {
+    motionApi()?.reset?.(root);
     root.hidden = true;
     return;
   }
@@ -33127,6 +33649,7 @@ function paintCalendarDetail(event, calendarName) {
   });
   actions.append(edit, remove);
   root.appendChild(actions);
+  motionApi()?.menuIn?.(root, "top");
 }
 
 function paintAgenda(events) {
@@ -34082,6 +34605,7 @@ function ensureCalendarGrid(year, month) {
   const body = $("calendar-body");
   if (!body) return;
   if (calendarGridKey === range.timeMin && body.querySelector(".calendar-grid")) return;
+  const hadGrid = !!body.querySelector(".calendar-grid");
   calendarGridKey = range.timeMin;
   calendarEventsKey = "";
   const grid = document.createElement("div");
@@ -34124,6 +34648,9 @@ function ensureCalendarGrid(year, month) {
     grid.appendChild(cell);
   }
   body.replaceChildren(grid);
+  if (state.view === "calendar" && (hadGrid || state.calendarPayload)) {
+    motionApi()?.swapContent?.(grid, { y: 3, duration: 0.14 });
+  }
 }
 function paintCalendarShell() {
   calendarLoadedScopeKey = "";
@@ -35622,18 +36149,11 @@ function paintSenderHistory() {
   const busy = !!(view.loading && !view.rows.length);
   dialog.setAttribute("aria-busy", busy ? "true" : "false");
   if (chips) paintSenderChips(chips);
+  const hadPending = !!body.querySelector(":scope > .body-pending");
   body.replaceChildren();
   if (view.loading && !view.rows.length) {
-    const pending = document.createElement("div");
-    pending.className = "body-pending";
-    pending.setAttribute("role", "status");
-    const spin = document.createElement("div");
-    spin.className = "page-busy-spin";
-    spin.setAttribute("aria-hidden", "true");
-    const label = document.createElement("p");
-    label.textContent = "Searching…";
-    pending.append(spin, label);
-    body.appendChild(pending);
+    const loader = createCenterLoader("Searching…");
+    if (loader) body.appendChild(loader);
   } else if (!view.rows.length && (view.failed || (view.accounts || []).some((row) => row && row.status && row.status !== "ok"))) {
     const note = document.createElement("p");
     note.className = "hint";
@@ -35646,6 +36166,7 @@ function paintSenderHistory() {
     body.appendChild(note);
   } else {
     for (const row of view.rows) body.appendChild(senderHistoryRow(row));
+    if (hadPending && view.rows.length) motionApi()?.swapContent?.(body, { y: 3, duration: 0.14 });
   }
   if (more) {
     more.hidden = !view.rows.length || !!view.exhausted;
@@ -36167,7 +36688,7 @@ function wire() {
   wireMailView();
   wireSettingsFolds();
   $("pref-brain-refresh").addEventListener("change", saveBrainCadence);
-  $("brain-refresh-ai-settings").addEventListener("click", () => revealSettingsFold("ai"));
+  $("brain-refresh-ai-settings").addEventListener("click", () => { openAiAutomaticSettings().catch(() => {}); });
   wireAgentTabs();
   wireAgentTodoView();
   for (const dialog of document.querySelectorAll("dialog")) {
@@ -36234,6 +36755,8 @@ function wire() {
   $("rail-brain").addEventListener("click", () => openBrain("profile"));
   $("agent-manage-skills").addEventListener("click", () => { $("brain-return-agent").hidden = false; openBrain("skills"); });
   $("brain-return-agent").addEventListener("click", showAgent);
+  $("agent-open-ai-settings")?.addEventListener("click", () => { openAiAutomaticSettings().catch(() => {}); });
+  $("agent-skill-open-ai-settings")?.addEventListener("click", () => { openAiAutomaticSettings().catch(() => {}); });
   for (const space of ["agent", "brain"]) {
     $(space + "-setup-ai").addEventListener("click", openAiSetup);
     $(space + "-setup-connect").addEventListener("click", () => openConnectFor(null));
@@ -36703,6 +37226,19 @@ function wire() {
       paintPrefs();
       if ($("compose") && $("compose").open) syncCompose();
     }).catch((error) => showStatus(error instanceof Error ? error.message : String(error), true));
+    if (state.view === "agent" || state.view === "brain") {
+      refreshAiSetupState().catch(() => {});
+    }
+    if (state.view === "agent") {
+      if (!agentChatBusy) loadAgent({ overlay: false }).catch(() => {});
+      if (isAutomaticProcessingPrompt(null, $("agent-skill-status")?.textContent)) {
+        api.invoke("host:aiConsentStatus").then((consent) => {
+          if (consent?.background && isAutomaticProcessingPrompt(null, $("agent-skill-status")?.textContent)) {
+            setAgentSkillStatus("", false);
+          }
+        }).catch(() => {});
+      }
+    }
   });
   for (const id of ["pref-schedule-hours", "pref-schedule-minutes"]) {
     $(id).addEventListener("change", () => {
@@ -37112,6 +37648,8 @@ function buildTranslateWindow(pane, snap) {
   right.append(rightLabel, stateLine, errorLine, rightBody);
   columns.append(left, right);
   pane.append(chrome, columns);
+  pane.__translateNodes = new Map();
+  pane.__translateSlotState = createTranslateSlotState(translated);
 }
 
 function renderTranslateWindow(snap) {
@@ -37126,12 +37664,23 @@ function renderTranslateWindow(snap) {
   const heading = pane.querySelector("[data-role='translate-title']");
   const stateLine = pane.querySelector("[data-role='translate-state']");
   const errorLine = pane.querySelector("[data-role='translate-error']");
+  const originalEl = pane.querySelector("[data-role='original']");
   const translated = pane.querySelector("[data-role='translated']");
   const cancel = pane.querySelector("[data-action='translate-cancel']");
   const languageSelect = pane.querySelector("[data-action='translate-language']");
   const copy = pane.querySelector("[data-action='translate-copy']");
-  if (heading) heading.textContent = translateHeading(snap);
-  document.title = translateHeading(snap).slice(0, 180) + " — Morrow Mail";
+  if (!(pane.__translateNodes instanceof Map)) pane.__translateNodes = new Map();
+  if (!pane.__translateSlotState && translated) {
+    pane.__translateSlotState = createTranslateSlotState(translated);
+  }
+  const slotState = pane.__translateSlotState;
+  const kind = snap.kind ? String(snap.kind) : "";
+
+  if (kind !== "delta" || snap.subject || snap.language) {
+    const nextHeading = translateHeading(snap);
+    if (heading && heading.textContent !== nextHeading) heading.textContent = nextHeading;
+    document.title = nextHeading.slice(0, 180) + " — Morrow Mail";
+  }
   if (languageSelect) {
     languageSelect.disabled = !reqId;
     if (snap.targetLanguage || snap.language) {
@@ -37145,11 +37694,47 @@ function renderTranslateWindow(snap) {
   } else {
     pane.removeAttribute("aria-busy");
   }
-  const nextText = snap.translated ? String(snap.translated) : "";
-  if (translated && translated.textContent !== nextText) {
-    translated.textContent = nextText;
-    pane.dataset.translateCopied = "";
+
+  if (slotState) {
+    if (kind === "reset") {
+      if (typeof snap.original === "string" && originalEl && originalEl.textContent !== snap.original) {
+        originalEl.textContent = snap.original;
+      }
+      initTranslateSlotOrder(slotState, snap.nodeIds, snap.nodes, pane.__translateNodes);
+      pane.dataset.translateCopied = "";
+    } else if (kind === "delta") {
+      if (typeof snap.nodeId === "string" && snap.nodeId) {
+        if (updateTranslateSlot(slotState, snap.nodeId, snap.translatedText || "", pane.__translateNodes)) {
+          pane.dataset.translateCopied = "";
+        }
+      } else if (snap.nodes && typeof snap.nodes === "object") {
+        let changed = false;
+        for (const [id, text] of Object.entries(snap.nodes)) {
+          if (updateTranslateSlot(slotState, id, text || "", pane.__translateNodes, true)) {
+            changed = true;
+          }
+        }
+        if (changed) {
+          syncTranslateSlotSeparators(slotState);
+          pane.dataset.translateCopied = "";
+        }
+      }
+    } else {
+      if (typeof snap.original === "string" && originalEl && originalEl.textContent !== snap.original) {
+        originalEl.textContent = snap.original;
+      }
+      if (snap.nodes && typeof snap.nodes === "object") {
+        const order = Array.isArray(snap.nodeIds) ? snap.nodeIds : Object.keys(snap.nodes);
+        initTranslateSlotOrder(slotState, order, snap.nodes, pane.__translateNodes);
+      } else {
+        const nextText = snap.translated ? String(snap.translated) : "";
+        if (setTranslateFallbackText(slotState, nextText, pane.__translateNodes)) {
+          pane.dataset.translateCopied = "";
+        }
+      }
+    }
   }
+
   if (stateLine) {
     if (pending) {
       stateLine.hidden = false;
@@ -37164,7 +37749,7 @@ function renderTranslateWindow(snap) {
     errorLine.textContent = snap.error ? String(snap.error) : "";
   }
   if (cancel) cancel.hidden = !pending;
-  if (copy) copy.disabled = !nextText.trim();
+  if (copy) copy.disabled = !slotState || slotState.nonEmptyTrimCount === 0;
 }
 
 function acceptTranslateSnap(snap) {

@@ -20,6 +20,34 @@ const COMPACT_JOURNAL_TARGET_BYTES: usize = 12 * 1024 * 1024;
 const MAX_JOURNAL_FRAME_BYTES: usize = 1024 * 1024;
 static OUTBOX_JOURNAL_IO_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+static OUTBOX_JOURNAL_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+#[cfg(unix)]
+fn canonical_or_raw_dir(dir: &Path) -> std::path::PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+fn with_outbox_journal_lock<R>(dir: &Path, f: impl FnOnce() -> R) -> R {
+    if let Ok(canon) = fs::canonicalize(dir) {
+        let lock = {
+            let mut map = OUTBOX_JOURNAL_LOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.entry(canon)
+                .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        f()
+    } else {
+        let _guard = OUTBOX_JOURNAL_IO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f()
+    }
+}
 
 pub fn ok(data: Value) -> Value {
     json!({ "value": { "success": true, "data": data } })
@@ -1515,6 +1543,8 @@ pub fn ensure_messages_sync_columns(db: &Connection) {
         ("draft_pending", "INTEGER NOT NULL DEFAULT 0"),
         ("html_body", "TEXT"),
         ("body_complete", "INTEGER NOT NULL DEFAULT 0"),
+        ("body_warning", "TEXT"),
+        ("body_retry_blocked", "INTEGER NOT NULL DEFAULT 0"),
         ("gmail_id", "TEXT"),
         ("gmail_draft_id", "TEXT"),
     ] {
@@ -2005,6 +2035,21 @@ fn build_compact_upsert_synced_sql(mcols: &HashSet<String>) -> String {
             "list_unsubscribe_json = COALESCE(excluded.list_unsubscribe_json, messages.list_unsubscribe_json)"
                 .to_owned(),
         );
+    }
+    if mcols.contains("body_retry_blocked") {
+        let identity_changed = if mcols.contains("gmail_id") {
+            "((excluded.gmail_id IS NOT NULL AND trim(excluded.gmail_id) != '' AND COALESCE(messages.gmail_id, '') != excluded.gmail_id) OR ((excluded.gmail_id IS NULL OR trim(excluded.gmail_id) = '') AND (COALESCE(messages.uid, 0) != excluded.uid OR COALESCE(messages.uid_validity, 0) != excluded.uid_validity)))"
+        } else {
+            "(COALESCE(messages.uid, 0) != excluded.uid OR COALESCE(messages.uid_validity, 0) != excluded.uid_validity)"
+        };
+        updates.push(format!(
+            "body_retry_blocked = CASE WHEN {identity_changed} THEN 0 ELSE COALESCE(messages.body_retry_blocked, 0) END"
+        ));
+        if mcols.contains("body_warning") {
+            updates.push(format!(
+                "body_warning = CASE WHEN {identity_changed} THEN '' ELSE messages.body_warning END"
+            ));
+        }
     }
     let pending_guard = if mcols.contains("draft_pending") {
         " WHERE COALESCE(messages.draft_pending, 0) = 0"
@@ -2942,6 +2987,29 @@ pub struct OutboxIntent {
     pub receipt_id: Option<String>,
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JournalFileStamp {
+    len: u64,
+    dev_ino: (u64, u64),
+}
+
+#[cfg(unix)]
+impl JournalFileStamp {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            dev_ino: (meta.dev(), meta.ino()),
+        }
+    }
+}
+
+enum PrepareDecision {
+    Replay(OutboxIntent),
+    NewIntent(OutboxIntent),
+}
+
 #[derive(Debug, Default)]
 pub struct OutboxJournal {
     records: BTreeMap<String, OutboxIntent>,
@@ -2949,6 +3017,10 @@ pub struct OutboxJournal {
     next_seq: u64,
     quarantined_ids: BTreeSet<String>,
     quarantined_tuples: BTreeSet<(String, String, String)>,
+    #[cfg(unix)]
+    synced_dir: Option<std::path::PathBuf>,
+    #[cfg(unix)]
+    synced_stamp: Option<JournalFileStamp>,
 }
 
 impl OutboxJournal {
@@ -3041,35 +3113,76 @@ impl OutboxJournal {
         Ok(())
     }
 
-    pub fn load(profile_dir: Option<&Path>) -> Self {
-        let mut journal = Self::default();
-        let Some(dir) = profile_dir else {
-            return journal;
-        };
-        let _io_guard = OUTBOX_JOURNAL_IO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn apply_record(&mut self, rec: OutboxIntent) {
+        if rec.state == OutboxState::Unknown {
+            self.quarantined_ids.insert(rec.request_id.clone());
+            self.quarantined_tuples.insert((
+                rec.account_id.clone(),
+                rec.op.clone(),
+                rec.payload_sha256.clone(),
+            ));
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.record_order
+            .insert(rec.request_id.clone(), self.next_seq);
+        self.records.insert(rec.request_id.clone(), rec);
+    }
+
+    fn matches_synced_disk(&self, dir: &Path, meta: &fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            let canon_dir = canonical_or_raw_dir(dir);
+            let stamp = JournalFileStamp::from_meta(meta);
+            self.synced_dir.as_ref() == Some(&canon_dir)
+                && self.synced_stamp.as_ref() == Some(&stamp)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, meta);
+            false
+        }
+    }
+
+    fn record_synced_disk(&mut self, dir: &Path, meta: Option<&fs::Metadata>) {
+        #[cfg(unix)]
+        {
+            self.synced_dir = Some(canonical_or_raw_dir(dir));
+            self.synced_stamp = meta.map(JournalFileStamp::from_meta);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, meta);
+        }
+    }
+
+    fn merge_disk_locked(&mut self, dir: &Path) -> Result<u64, Value> {
         let path = dir.join(JOURNAL_FILE);
-        let Ok(Some(lmeta)) = check_regular_file_metadata(&path, true, None) else {
-            return journal;
+        let Some(lmeta) = check_regular_file_metadata(&path, true, None)
+            .map_err(|_| fail("storage", "Could not open outbox intent journal."))?
+        else {
+            self.record_synced_disk(dir, None);
+            return Ok(0);
         };
+        if self.matches_synced_disk(dir, &lmeta) {
+            return Ok(lmeta.len());
+        }
         let mut opts = OpenOptions::new();
         opts.read(true);
         apply_nofollow_flags(&mut opts);
-        let Ok(file) = opts.open(&path) else {
-            return journal;
-        };
-        let Ok(fmeta) = file.metadata() else {
-            return journal;
-        };
+        let file = opts
+            .open(&path)
+            .map_err(|_| fail("storage", "Could not open outbox intent journal."))?;
+        let fmeta = file
+            .metadata()
+            .map_err(|_| fail("storage", "Could not open outbox intent journal."))?;
         if !fmeta.is_file() || !check_single_link(&fmeta) {
-            return journal;
+            return Err(fail("storage", "Could not open outbox intent journal."));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-                return journal;
+                return Err(fail("storage", "Could not open outbox intent journal."));
             }
         }
         let _ = lmeta;
@@ -3089,58 +3202,58 @@ impl OutboxJournal {
                 break;
             }
             if let Ok(rec) = serde_json::from_slice::<OutboxIntent>(&payload) {
-                if rec.state == OutboxState::Unknown {
-                    journal.quarantined_ids.insert(rec.request_id.clone());
-                    journal.quarantined_tuples.insert((
-                        rec.account_id.clone(),
-                        rec.op.clone(),
-                        rec.payload_sha256.clone(),
-                    ));
-                }
-                journal.next_seq = journal.next_seq.saturating_add(1);
-                journal
-                    .record_order
-                    .insert(rec.request_id.clone(), journal.next_seq);
-                journal.records.insert(rec.request_id.clone(), rec);
+                self.apply_record(rec);
             }
         }
-        drop(reader);
-        if file_len > MAX_JOURNAL_BYTES as u64 {
-            let _ = journal.write_compacted_file_atomic(dir, &path);
-        }
-        journal
+        self.record_synced_disk(dir, Some(&fmeta));
+        Ok(file_len)
     }
 
-    fn append_frame(profile_dir: Option<&Path>, rec: &OutboxIntent) -> Result<(), Value> {
+    pub fn load(profile_dir: Option<&Path>) -> Self {
+        let mut journal = Self::default();
         let Some(dir) = profile_dir else {
-            return Ok(());
+            return journal;
         };
+        with_outbox_journal_lock(dir, || {
+            let Ok(file_len) = journal.merge_disk_locked(dir) else {
+                return Self::default();
+            };
+            let path = dir.join(JOURNAL_FILE);
+            if file_len > MAX_JOURNAL_BYTES as u64
+                && journal.write_compacted_file_atomic(dir, &path).is_ok()
+            {
+                let meta = check_regular_file_metadata(&path, true, None)
+                    .ok()
+                    .flatten();
+                journal.record_synced_disk(dir, meta.as_ref());
+            }
+            journal
+        })
+    }
+
+    fn append_frame_locked(dir: &Path, rec: &OutboxIntent) -> Result<fs::Metadata, Value> {
         let frame = Self::encode_frame(rec)?;
-        let _io_guard = OUTBOX_JOURNAL_IO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut file = open_append_regular_file(&dir.join(JOURNAL_FILE))
             .map_err(|_| fail("storage", "Could not open outbox intent journal."))?;
         file.write_all(&frame)
             .and_then(|()| file.sync_data())
             .map_err(|_| fail("storage", "Could not persist outbox intent journal."))?;
-        Ok(())
+        file.metadata()
+            .map_err(|_| fail("storage", "Could not stat outbox intent journal."))
     }
 
-    pub fn prepare(
-        &mut self,
-        profile_dir: Option<&Path>,
+    fn prepare_decision(
+        &self,
         request_id: &str,
         account_id: &str,
         op: &str,
-        payload_bytes: &[u8],
-    ) -> Result<OutboxIntent, Value> {
-        let payload_sha256 = sha256_hex(payload_bytes);
+        payload_sha256: &str,
+    ) -> Result<PrepareDecision, Value> {
         if self.quarantined_ids.contains(request_id)
             || self.quarantined_tuples.contains(&(
                 account_id.to_owned(),
                 op.to_owned(),
-                payload_sha256.clone(),
+                payload_sha256.to_owned(),
             ))
         {
             return Err(fail(
@@ -3171,7 +3284,7 @@ impl OutboxJournal {
                 ));
             }
             if existing.state == OutboxState::Confirmed {
-                return Ok(existing.clone());
+                return Ok(PrepareDecision::Replay(existing.clone()));
             }
         }
         if self.records.values().any(|rec| {
@@ -3185,20 +3298,46 @@ impl OutboxJournal {
                 "Previous send intent has not settled; automatic retry and requestId reissue are blocked.",
             ));
         }
-        let rec = OutboxIntent {
+        Ok(PrepareDecision::NewIntent(OutboxIntent {
             request_id: request_id.to_owned(),
             account_id: account_id.to_owned(),
             op: op.to_owned(),
-            payload_sha256,
+            payload_sha256: payload_sha256.to_owned(),
             state: OutboxState::IntentLogged,
             receipt_id: None,
+        }))
+    }
+
+    pub fn prepare(
+        &mut self,
+        profile_dir: Option<&Path>,
+        request_id: &str,
+        account_id: &str,
+        op: &str,
+        payload_bytes: &[u8],
+    ) -> Result<OutboxIntent, Value> {
+        let payload_sha256 = sha256_hex(payload_bytes);
+        let Some(dir) = profile_dir else {
+            return match self.prepare_decision(request_id, account_id, op, &payload_sha256)? {
+                PrepareDecision::Replay(existing) => Ok(existing),
+                PrepareDecision::NewIntent(rec) => {
+                    self.apply_record(rec.clone());
+                    Ok(rec)
+                }
+            };
         };
-        Self::append_frame(profile_dir, &rec)?;
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.record_order
-            .insert(request_id.to_owned(), self.next_seq);
-        self.records.insert(request_id.to_owned(), rec.clone());
-        Ok(rec)
+        with_outbox_journal_lock(dir, || {
+            self.merge_disk_locked(dir)?;
+            match self.prepare_decision(request_id, account_id, op, &payload_sha256)? {
+                PrepareDecision::Replay(existing) => Ok(existing),
+                PrepareDecision::NewIntent(rec) => {
+                    let fmeta = Self::append_frame_locked(dir, &rec)?;
+                    self.record_synced_disk(dir, Some(&fmeta));
+                    self.apply_record(rec.clone());
+                    Ok(rec)
+                }
+            }
+        })
     }
 
     pub fn record_outcome(
@@ -3208,24 +3347,27 @@ impl OutboxJournal {
         state: OutboxState,
         receipt_id: Option<String>,
     ) -> Result<(), Value> {
-        let Some(rec) = self.records.get_mut(request_id) else {
+        let Some(dir) = profile_dir else {
+            let Some(mut rec) = self.records.get(request_id).cloned() else {
+                return Ok(());
+            };
+            rec.state = state;
+            rec.receipt_id = receipt_id;
+            self.apply_record(rec);
             return Ok(());
         };
-        if state == OutboxState::Unknown {
-            self.quarantined_ids.insert(rec.request_id.clone());
-            self.quarantined_tuples.insert((
-                rec.account_id.clone(),
-                rec.op.clone(),
-                rec.payload_sha256.clone(),
-            ));
-        }
-        rec.state = state;
-        rec.receipt_id = receipt_id;
-        let rec_clone = rec.clone();
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.record_order
-            .insert(request_id.to_owned(), self.next_seq);
-        Self::append_frame(profile_dir, &rec_clone)
+        with_outbox_journal_lock(dir, || {
+            self.merge_disk_locked(dir)?;
+            let Some(mut rec) = self.records.get(request_id).cloned() else {
+                return Ok(());
+            };
+            rec.state = state;
+            rec.receipt_id = receipt_id;
+            let fmeta = Self::append_frame_locked(dir, &rec)?;
+            self.record_synced_disk(dir, Some(&fmeta));
+            self.apply_record(rec);
+            Ok(())
+        })
     }
 }
 
@@ -5096,5 +5238,258 @@ mod tests {
             )
             .unwrap();
         assert_eq!((sig_has3, sig_json3.as_str()), (1, full_att));
+    }
+
+    #[test]
+    fn outbox_journal_concurrent_instances_deduplicate_same_request_and_tuple() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-r13-w4b-outbox-dedup-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Sequential stale-snapshot check across two pre-loaded instances:
+        //    same requestId and reissued requestId with same tuple must both be rejected.
+        let mut j1 = OutboxJournal::load(Some(&dir));
+        let mut j2 = OutboxJournal::load(Some(&dir));
+        let first = j1
+            .prepare(
+                Some(&dir),
+                "req-seq-1",
+                "acct-1",
+                "smtp.send",
+                b"payload-seq",
+            )
+            .unwrap();
+        assert_eq!(first.state, OutboxState::IntentLogged);
+        let dup_same_id = j2
+            .prepare(
+                Some(&dir),
+                "req-seq-1",
+                "acct-1",
+                "smtp.send",
+                b"payload-seq",
+            )
+            .unwrap_err();
+        assert_eq!(
+            dup_same_id["value"]["error"]["code"],
+            "unknown_mutation_quarantined"
+        );
+        let dup_reissued_id = j2
+            .prepare(
+                Some(&dir),
+                "req-seq-2",
+                "acct-1",
+                "smtp.send",
+                b"payload-seq",
+            )
+            .unwrap_err();
+        assert_eq!(
+            dup_reissued_id["value"]["error"]["code"],
+            "unknown_mutation_quarantined"
+        );
+
+        // Once j1 confirms on disk, j2 (loaded before j1.prepare) replays Confirmed without appending.
+        j1.record_outcome(
+            Some(&dir),
+            "req-seq-1",
+            OutboxState::Confirmed,
+            Some("rcpt-seq-1".to_owned()),
+        )
+        .unwrap();
+        let replay = j2
+            .prepare(
+                Some(&dir),
+                "req-seq-1",
+                "acct-1",
+                "smtp.send",
+                b"payload-seq",
+            )
+            .unwrap();
+        assert_eq!(replay.state, OutboxState::Confirmed);
+        assert_eq!(replay.receipt_id.as_deref(), Some("rcpt-seq-1"));
+
+        // 2. Concurrent threads loading independent OutboxJournal instances for the same profile dir
+        //    must admit at most one IntentLogged frame for a given payload/requestId.
+        let worker_count = 8usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(worker_count));
+        let mut handles = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
+            let dir_c = dir.clone();
+            let barrier_c = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut journal = OutboxJournal::load(Some(&dir_c));
+                barrier_c.wait();
+                let req_id = if idx % 2 == 0 {
+                    "req-race-shared".to_owned()
+                } else {
+                    format!("req-race-{idx}")
+                };
+                journal.prepare(
+                    Some(&dir_c),
+                    &req_id,
+                    "acct-race",
+                    "smtp.send",
+                    b"payload-race",
+                )
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(intent) => {
+                    assert_eq!(intent.state, OutboxState::IntentLogged);
+                    ok_count += 1;
+                }
+                Err(err) => {
+                    assert_eq!(
+                        err["value"]["error"]["code"],
+                        "unknown_mutation_quarantined"
+                    );
+                    err_count += 1;
+                }
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert_eq!(err_count, worker_count - 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bg_body_1_upsert_resets_body_retry_blocked_only_when_remote_identity_changes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL DEFAULT 0,
+                uid_validity INTEGER NOT NULL DEFAULT 1,
+                thread_id TEXT NOT NULL DEFAULT '',
+                rfc_message_id TEXT,
+                subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '',
+                from_addr TEXT NOT NULL DEFAULT '',
+                to_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL DEFAULT '',
+                list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 0,
+                text_body TEXT,
+                body_complete INTEGER NOT NULL DEFAULT 0,
+                gmail_id TEXT
+            );",
+        )
+        .unwrap();
+        ensure_messages_sync_columns(&db);
+        let cols = table_columns(&db, "messages");
+        assert!(cols.contains("body_retry_blocked"));
+        assert!(cols.contains("body_warning"));
+
+        db.execute_batch(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, body_complete, body_retry_blocked, body_warning, gmail_id)
+             VALUES
+                ('im-1:imap:1:10', 'im-1', 'INBOX', 10, 1, 't1', 'Subj', 'snip', 'a@ex', '2026-12-15T00:00:00Z', 100, 'snip', 0, 1, 'Reached the 3 MiB source limit; available content is kept.', NULL),
+                ('gm-1:msg-1', 'gm-1', 'INBOX', 100, 1, 't2', 'SubjG', 'snip', 'a@ex', '2026-12-15T00:00:00Z', 101, 'snip', 0, 1, 'Reached the 3 MiB source limit; available content is kept.', 'gid-1');",
+        )
+        .unwrap();
+
+        let base_imap = SyncedMessage {
+            id: "im-1:imap:1:10",
+            account_id: "im-1",
+            folder_path: "INBOX",
+            uid: 10,
+            uid_validity: 1,
+            thread_id: "t1",
+            rfc_message_id: None,
+            in_reply_to: None,
+            subject: "Subj",
+            snippet: "snip",
+            from_addr: "a@ex",
+            from_address: "a@ex",
+            from_display_name: "",
+            to_json: "[]",
+            cc_json: "[]",
+            recipient_headers_json: "{\"replyTo\":[]}",
+            date_iso: "2026-12-15T00:00:00Z",
+            list_sort_ts: 100,
+            unread: false,
+            is_draft: false,
+            text_body: Some("snip"),
+            html_body: None,
+            has_attachments: false,
+            attachments_json: None,
+            body_complete: false,
+            gmail_id: None,
+            list_unsubscribe_json: None,
+        };
+        // Same IMAP (uid, uid_validity) preserves body_retry_blocked=1 and body_warning.
+        upsert_synced_message(&db, &base_imap).unwrap();
+        let (im_blocked, im_warn): (i64, String) = db
+            .query_row(
+                "SELECT body_retry_blocked, COALESCE(body_warning, '') FROM messages WHERE id = 'im-1:imap:1:10'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(im_blocked, 1);
+        assert!(im_warn.contains("3 MiB"));
+
+        // Same Gmail gmail_id preserves body_retry_blocked=1 even if synthetic uid differs.
+        let same_gmail = SyncedMessage {
+            id: "gm-1:msg-1",
+            account_id: "gm-1",
+            uid: 999,
+            uid_validity: 1,
+            gmail_id: Some("gid-1"),
+            ..base_imap
+        };
+        upsert_synced_message(&db, &same_gmail).unwrap();
+        let gm_blocked: i64 = db
+            .query_row(
+                "SELECT body_retry_blocked FROM messages WHERE id = 'gm-1:msg-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gm_blocked, 1);
+
+        // Changed IMAP uid resets body_retry_blocked=0 and clears body_warning.
+        let changed_imap = SyncedMessage {
+            uid: 11,
+            ..base_imap
+        };
+        upsert_synced_message(&db, &changed_imap).unwrap();
+        let (im_blocked_after, im_warn_after): (i64, String) = db
+            .query_row(
+                "SELECT body_retry_blocked, COALESCE(body_warning, '') FROM messages WHERE id = 'im-1:imap:1:10'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(im_blocked_after, 0);
+        assert_eq!(im_warn_after, "");
+
+        // Changed Gmail gmail_id resets body_retry_blocked=0 and clears body_warning.
+        let changed_gmail = SyncedMessage {
+            gmail_id: Some("gid-2"),
+            ..same_gmail
+        };
+        upsert_synced_message(&db, &changed_gmail).unwrap();
+        let (gm_blocked_after, gm_warn_after): (i64, String) = db
+            .query_row(
+                "SELECT body_retry_blocked, COALESCE(body_warning, '') FROM messages WHERE id = 'gm-1:msg-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(gm_blocked_after, 0);
+        assert_eq!(gm_warn_after, "");
     }
 }

@@ -14,9 +14,11 @@
 
     const input = text.replace(/\r\n?/g, "\n");
     const rows = [];
+    const pendingBlankRows = [];
     let cells = [];
     let value = "";
     let quoted = false;
+    let rowQuoted = false;
     let start = true;
     let cellCount = 0;
     for (let i = 0; i <= input.length; i += 1) {
@@ -30,9 +32,25 @@
         else value += char;
       } else if (char === '"' && start) {
         quoted = true;
+        rowQuoted = true;
         start = false;
       } else if (char === "\t" || char === "\n" || char === undefined) {
-        if (char === undefined && start && !cells.length && input.endsWith("\n")) break;
+        if (char === undefined && start && !cells.length && rows.length) break;
+        if (char !== "\t") {
+          const isBlankTailLine = rows.length > 0 && !cells.length && !rowQuoted && !value.trim();
+          if (isBlankTailLine) {
+            if (char === "\n") pendingBlankRows.push(value);
+            value = "";
+            start = true;
+            continue;
+          }
+          for (const blank of pendingBlankRows) {
+            cellCount += 1;
+            if (cellCount > MAX_CELLS || rows.length + 1 > MAX_ROWS) return { error: tooLarge };
+            rows.push([blank]);
+          }
+          pendingBlankRows.length = 0;
+        }
         cells.push(value);
         cellCount += 1;
         if (cells.length > MAX_COLUMNS || cellCount > MAX_CELLS) return { error: tooLarge };
@@ -41,6 +59,7 @@
         if (char !== "\t") {
           rows.push(cells);
           cells = [];
+          rowQuoted = false;
           if (rows.length > MAX_ROWS) return { error: tooLarge };
         }
       } else {
@@ -105,18 +124,37 @@
       message.textContent = result.error || `${result.rows.length} rows × ${result.rows[0].length} columns`;
     }
 
-    function close() {
-      const restore = current(operation);
-      const range = operation?.range;
-      operation = null;
-      if (dialog.open) dialog.close();
-      input.value = "";
-      preview.replaceChildren();
-      if (restore) restoreRange(editor, range);
+    function close(options = {}) {
+      const op = operation;
+      const restore = options.restoreFocus !== false && current(op);
+      const range = op?.range;
+      const finalize = () => {
+        if (operation !== op) return;
+        operation = null;
+        input.value = "";
+        preview.replaceChildren();
+        if (restore) restoreRange(editor, range);
+      };
+      if (!dialog.open) {
+        finalize();
+        return Promise.resolve();
+      }
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      const closing = motion?.closeModal
+        ? motion.closeModal(dialog, options.immediate ? { immediate: true } : undefined)
+        : (dialog.close(), Promise.resolve());
+      if (!dialog.open) {
+        finalize();
+        return closing;
+      }
+      return closing.then(() => {
+        if (!dialog.open) finalize();
+      });
     }
 
     trigger.addEventListener("click", async () => {
       if (!available()) return;
+      if (dialog.open && dialog.dataset.closing !== "1") return;
       const range = document.activeElement === editor ? rememberRange(editor)
         : remembered?.owner === owner() ? remembered.range : rememberRange(editor);
       if (!authored(editor, range)) return notify("Place the cursor in the message body to paste a table.");
@@ -125,7 +163,9 @@
       preview.hidden = true;
       insert.disabled = true;
       message.textContent = noTable;
-      dialog.showModal();
+      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+      if (motion?.openModal) motion.openModal(dialog);
+      else if (!dialog.open) dialog.showModal();
       input.focus();
       try {
         const text = await navigator.clipboard.readText();
@@ -137,12 +177,12 @@
     });
 
     input.addEventListener("input", () => {
-      if (!operation) return;
+      if (!operation || dialog.dataset.closing === "1") return;
       operation.edited = true;
       show(input.value);
     });
     input.addEventListener("paste", event => {
-      if (!event.clipboardData || !operation) return;
+      if (!event.clipboardData || !operation || dialog.dataset.closing === "1") return;
       event.preventDefault();
       const text = event.clipboardData.getData("text/plain");
       operation.edited = true;
@@ -151,25 +191,43 @@
     });
     $("compose-paste-table-form").addEventListener("submit", event => {
       event.preventDefault();
-      if (!operation?.rows) return;
+      if (dialog.dataset.closing === "1" || !operation?.rows) return;
       if (!available() || !current(operation)) {
         message.textContent = "The draft changed. Cancel and choose Paste as table again.";
         insert.disabled = true;
         return;
       }
-      const markup = window.morrowMailSanitizer.serialize(createTable(operation.rows).outerHTML, "editor-input");
-      close();
-      if (!document.execCommand("insertHTML", false, markup)) notify("Could not insert the table.");
+      const target = operation;
+      const markup = window.morrowMailSanitizer.serialize(createTable(target.rows).outerHTML, "editor-input");
+      const afterClose = close({ restoreFocus: false });
+      const finishInsert = () => {
+        if (dialog.open || !available() || target.owner !== owner() || target.html !== editor.innerHTML
+            || !authored(editor, target.range)) {
+          notify("The draft changed. Choose Paste as table again.");
+          return;
+        }
+        restoreRange(editor, target.range);
+        if (!document.execCommand("insertHTML", false, markup)) notify("Could not insert the table.");
+      };
+      if (!dialog.open) finishInsert();
+      else void afterClose.then(finishInsert);
     });
-    $("compose-paste-table-cancel").addEventListener("click", close);
+    $("compose-paste-table-cancel").addEventListener("click", () => { void close(); });
     dialog.addEventListener("cancel", event => {
       event.preventDefault();
-      close();
+      void close();
+    });
+    dialog.addEventListener("close", () => {
+      if (!dialog.open && operation) {
+        operation = null;
+        input.value = "";
+        preview.replaceChildren();
+      }
     });
     compose.addEventListener("close", () => {
       if (compose.open) return;
       remembered = null;
-      if (dialog.open) close();
+      if (dialog.open) void close({ immediate: true, restoreFocus: false });
     });
   }
 

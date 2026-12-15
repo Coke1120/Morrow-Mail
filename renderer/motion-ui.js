@@ -1,10 +1,15 @@
 import { animate, stagger, spring } from "motion";
 
-const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+const media = typeof window !== "undefined" && typeof window.matchMedia === "function"
+  ? window.matchMedia("(prefers-reduced-motion: reduce)")
+  : { matches: false, addEventListener() {} };
 const boundChrome = new WeakSet();
 const pulseTimers = new WeakMap();
 const activePressed = new WeakMap();
 const pendingReleases = new WeakMap();
+const modalCloseGen = new WeakMap();
+const modalClosePromise = new WeakMap();
+const modalCloseWatcher = new WeakSet();
 const SKIP_BUTTON_PULSE = "button.message, button.folder, button.favorite-folder, button.account, button.thread-item, button.sender-history-row, button.calendar-search-result, button.calendar-event, button.agenda-item, button.mini-day, button.provider-row, button.move-node, .mail-list-columns button";
 const SUBTLE_MENU_PULSE = ".mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button, .compose-translate-context";
 let sequence = 0;
@@ -112,6 +117,14 @@ function dialogIn(dialog) {
     return;
   }
   const value = token(dialog);
+  try {
+    if (typeof dialog.animate === "function") {
+      dialog.animate(
+        [{ opacity: 0 }, { opacity: 1 }],
+        { duration: 140, easing: "cubic-bezier(0.22, 1, 0.36, 1)", pseudoElement: "::backdrop" },
+      );
+    }
+  } catch { /* pseudoElement ::backdrop animation may be unsupported */ }
   finish(
     dialog,
     value,
@@ -130,6 +143,76 @@ function dialogOut(dialog) {
   }
 }
 
+function clearModalMotion(dialog) {
+  if (!dialog) return;
+  reset(dialog);
+  delete dialog.dataset.closing;
+}
+
+function cancelModalClose(dialog) {
+  if (!dialog) return;
+  modalCloseGen.set(dialog, (modalCloseGen.get(dialog) || 0) + 1);
+  modalClosePromise.delete(dialog);
+  clearModalMotion(dialog);
+}
+
+function ensureModalCloseWatcher(dialog) {
+  if (!dialog || modalCloseWatcher.has(dialog) || typeof dialog.addEventListener !== "function") return;
+  modalCloseWatcher.add(dialog);
+  dialog.addEventListener("close", () => {
+    if (!dialog.open) cancelModalClose(dialog);
+  });
+}
+
+function openModal(dialog) {
+  if (!dialog) return;
+  ensureModalCloseWatcher(dialog);
+  if (dialog.open) {
+    if (dialog.dataset.closing !== "1") return;
+    cancelModalClose(dialog);
+    if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+    dialogIn(dialog);
+    return;
+  }
+  if (dialog.dataset.closing === "1") {
+    cancelModalClose(dialog);
+  }
+  if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+  prepare(dialog);
+  dialog.showModal();
+  dialogIn(dialog);
+}
+
+function closeModal(dialog, options) {
+  if (!dialog || !dialog.open) return Promise.resolve();
+  ensureModalCloseWatcher(dialog);
+  if (options?.immediate) {
+    cancelModalClose(dialog);
+    if (dialog.open) dialog.close();
+    return Promise.resolve();
+  }
+  if (dialog.dataset.closing === "1") {
+    return modalClosePromise.get(dialog) || Promise.resolve();
+  }
+  if (!wantsCloseMotion() || document.hidden) {
+    cancelModalClose(dialog);
+    if (dialog.open) dialog.close();
+    return Promise.resolve();
+  }
+  const generation = (modalCloseGen.get(dialog) || 0) + 1;
+  modalCloseGen.set(dialog, generation);
+  dialog.dataset.closing = "1";
+  const pending = dialogOut(dialog).then(() => {
+    if (modalCloseGen.get(dialog) !== generation) return;
+    if (dialog.open) dialog.close();
+    clearModalMotion(dialog);
+  }).finally(() => {
+    if (modalClosePromise.get(dialog) === pending) modalClosePromise.delete(dialog);
+  });
+  modalClosePromise.set(dialog, pending);
+  return pending;
+}
+
 function menuIn(el, origin = "top") {
   if (!el) return Promise.resolve();
   if (reduced() || document.hidden) {
@@ -139,8 +222,24 @@ function menuIn(el, origin = "top") {
   const offset = origin === "bottom" ? 6 : -6;
   return run(
     el,
-    { y: [offset, 0], scale: [0.95, 1] },
-    { type: spring, visualDuration: 0.17, bounce: 0.16 },
+    { opacity: [0, 1], y: [offset, 0], scale: [0.96, 1] },
+    { type: spring, visualDuration: 0.16, bounce: 0.12, opacity: { duration: 0.11 } },
+  );
+}
+
+function swapContent(el, options) {
+  if (!el) return Promise.resolve();
+  reset(el);
+  if (reduced() || document.hidden || el.hidden) {
+    clearStyles(el);
+    return Promise.resolve();
+  }
+  const offset = options && Number.isFinite(options.y) ? options.y : 3;
+  const duration = options && Number.isFinite(options.duration) ? options.duration : 0.14;
+  return run(
+    el,
+    { opacity: [0, 1], y: [offset, 0] },
+    { duration, ease: [0.22, 1, 0.36, 1] },
   );
 }
 
@@ -343,7 +442,10 @@ window.morrowMotion = {
   enter,
   dialogIn,
   dialogOut,
+  openModal,
+  closeModal,
   menuIn,
+  swapContent,
   wantsCloseMotion,
   bindChrome,
   pulse: pulseButton,

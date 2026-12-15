@@ -23,8 +23,11 @@
     let run = [];
     for (const node of container.childNodes) {
       const display = node.nodeType === 1 ? getComputedStyle(node).display : "";
-      const inline = display.startsWith("inline") && !node.matches("pre,table");
-      if (node.nodeType === 3 || inline || display === "none") run.push(node);
+      const mediaBreak = node.nodeType === 1 && (
+        node.matches("pre,table,img") || Boolean(node.querySelector("pre,table,img"))
+      );
+      const inline = display.startsWith("inline") && !mediaBreak;
+      if (!mediaBreak && (node.nodeType === 3 || inline || display === "none")) run.push(node);
       else {
         inlineRuns.push(run);
         run = [];

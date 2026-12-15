@@ -165,28 +165,24 @@ pub fn default_scopes(provider: Provider, purpose: Purpose) -> &'static str {
     }
 }
 
+fn is_outlook_scope(scope: &str) -> bool {
+    let lower = scope.to_ascii_lowercase();
+    lower.starts_with("https://outlook.office.com/")
+        || lower.starts_with("https://outlook.office365.com/")
+        || matches!(lower.as_str(), "imap.accessasuser.all" | "smtp.send")
+}
+
 pub fn assert_microsoft_resource_scopes(scopes: &str) -> Result<(), RedactedError> {
     let tokens: Vec<&str> = scopes
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|s| !s.is_empty())
         .collect();
-    let has_outlook = tokens.iter().any(|s| {
-        s.to_ascii_lowercase()
-            .starts_with("https://outlook.office.com/")
-            || s.eq_ignore_ascii_case("IMAP.AccessAsUser.All")
-            || s.eq_ignore_ascii_case("SMTP.Send")
-    });
+    let has_outlook = tokens.iter().any(|s| is_outlook_scope(s));
     let has_graph = tokens.iter().any(|s| {
-        !s.to_ascii_lowercase()
-            .starts_with("https://outlook.office.com/")
+        !is_outlook_scope(s)
             && !matches!(
                 s.to_ascii_lowercase().as_str(),
-                "imap.accessasuser.all"
-                    | "smtp.send"
-                    | "offline_access"
-                    | "openid"
-                    | "profile"
-                    | "email"
+                "offline_access" | "openid" | "profile" | "email"
             )
     });
     if has_outlook && has_graph {
@@ -1078,6 +1074,38 @@ mod tests {
             .unwrap_err()
             .code,
             SafeErrorCode::GoogleClientChanged
+        );
+    }
+
+    #[test]
+    fn microsoft_scope_guard_handles_outlook_office365_symmetrically() {
+        let mixed = assert_microsoft_resource_scopes(
+            "https://outlook.office365.com/IMAP.AccessAsUser.All Mail.Read",
+        );
+        assert_eq!(
+            mixed.unwrap_err().code,
+            SafeErrorCode::MixedMicrosoftResource
+        );
+
+        let mixed_upper = assert_microsoft_resource_scopes(
+            "HTTPS://OUTLOOK.OFFICE365.COM/IMAP.AccessAsUser.All https://graph.microsoft.com/Mail.Read",
+        );
+        assert_eq!(
+            mixed_upper.unwrap_err().code,
+            SafeErrorCode::MixedMicrosoftResource
+        );
+
+        assert!(assert_microsoft_resource_scopes(
+            "https://outlook.office365.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
+        )
+        .is_ok());
+
+        let lookalike_mixed = assert_microsoft_resource_scopes(
+            "https://outlook.office365.com.attacker.test/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+        );
+        assert_eq!(
+            lookalike_mixed.unwrap_err().code,
+            SafeErrorCode::MixedMicrosoftResource
         );
     }
 }

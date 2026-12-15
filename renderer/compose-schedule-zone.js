@@ -14,14 +14,18 @@
 
   function formatter(timeZone) {
     return new Intl.DateTimeFormat("en-GB", {
-      timeZone, calendar: "iso8601", numberingSystem: "latn", hourCycle: "h23",
+      timeZone, calendar: "iso8601", numberingSystem: "latn", hourCycle: "h23", era: "short",
       year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
     });
   }
 
   function wallTime(format, instant) {
+    if (!Number.isFinite(instant) || Math.abs(instant) > 8_640_000_000_000_000) return NaN;
     const fields = Object.fromEntries(format.formatToParts(instant).map(({ type, value }) => [type, value]));
-    return Date.parse(fields.year + "-" + fields.month + "-" + fields.day + "T" + fields.hour + ":" + fields.minute + ":" + fields.second + "Z");
+    if (fields.era === "BC" || fields.era === "BCE") return NaN;
+    const year = Number(fields.year);
+    if (!Number.isInteger(year) || year < 1 || year > 9999) return NaN;
+    return Date.parse(String(year).padStart(4, "0") + "-" + fields.month + "-" + fields.day + "T" + fields.hour + ":" + fields.minute + ":" + fields.second + "Z");
   }
 
   function resolve(value, zone) {
@@ -33,9 +37,14 @@
     // Sample both sides of an offset change, then round-trip each possible instant.
     for (let hours = -36; hours <= 36; hours += 6) {
       const sample = wall + hours * hour;
-      offsets.add(wallTime(format, sample) - sample);
+      const wallSample = wallTime(format, sample);
+      if (Number.isFinite(wallSample)) offsets.add(wallSample - sample);
     }
-    return [...offsets].map(offset => wall - offset).filter(instant => wallTime(format, instant) === wall).sort((a, b) => a - b);
+    return [...offsets]
+      .filter(Number.isFinite)
+      .map(offset => wall - offset)
+      .filter(instant => Number.isFinite(instant) && wallTime(format, instant) === wall)
+      .sort((a, b) => a - b);
   }
 
   function describe(when, zone) {

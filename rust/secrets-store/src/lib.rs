@@ -31,6 +31,8 @@ pub const MEMORY_SERVICE: &str = "memory";
 pub const MAX_SECRET_BYTES: usize = 1024 * 1024;
 pub const MAX_CIPHERTEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LEGACY_FILENAME_BYTES: usize = 255;
+const TOMBSTONE_MAGIC: &[u8; 8] = b"MMTOMB1\0";
+const TOMBSTONE_BYTES: usize = 40;
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -96,10 +98,7 @@ impl SecretKey {
         self.dpapi_filename_for(SERVICE)
     }
 
-    /// Collision-free DPAPI storage filename using a length-prefixed SHA-256 digest
-    /// of `(service, account)`. Safe across punctuation, non-ASCII UTF-8, Windows
-    /// reserved device names, and long account identifiers.
-    pub fn dpapi_filename_for(&self, service: &str) -> String {
+    fn dpapi_v2_hex_for(&self, service: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(b"morrow-secrets-store:dpapi-v2\0");
         hasher.update((service.len() as u64).to_le_bytes());
@@ -112,7 +111,18 @@ impl SecretKey {
             use std::fmt::Write as _;
             let _ = write!(&mut hex, "{byte:02x}");
         }
-        format!("v2-{hex}.dpapi")
+        hex
+    }
+
+    /// Collision-free DPAPI storage filename using a length-prefixed SHA-256 digest
+    /// of `(service, account)`. Safe across punctuation, non-ASCII UTF-8, Windows
+    /// reserved device names, and long account identifiers.
+    pub fn dpapi_filename_for(&self, service: &str) -> String {
+        format!("v2-{}.dpapi", self.dpapi_v2_hex_for(service))
+    }
+
+    pub(crate) fn dpapi_tombstone_filename_for(&self, service: &str) -> String {
+        format!(".v2-{}.tombstone", self.dpapi_v2_hex_for(service))
     }
 }
 
@@ -680,6 +690,42 @@ pub(crate) fn read_regular_file_bounded(
     Ok(Some(bytes))
 }
 
+fn encode_tombstone(service: &str, account: &str) -> [u8; TOMBSTONE_BYTES] {
+    let mut out = [0u8; TOMBSTONE_BYTES];
+    out[..TOMBSTONE_MAGIC.len()].copy_from_slice(TOMBSTONE_MAGIC);
+    let mut hasher = Sha256::new();
+    hasher.update(b"morrow-secrets-store:dpapi-v2-tombstone\0");
+    hasher.update((service.len() as u64).to_le_bytes());
+    hasher.update(service.as_bytes());
+    hasher.update((account.len() as u64).to_le_bytes());
+    hasher.update(account.as_bytes());
+    out[TOMBSTONE_MAGIC.len()..].copy_from_slice(&hasher.finalize());
+    out
+}
+
+fn read_valid_tombstone(dir: &Path, service: &str, key: &SecretKey) -> Result<bool, StoreError> {
+    let tomb_name = key.dpapi_tombstone_filename_for(service);
+    let Some(bytes) = read_regular_file_bounded(dir, &tomb_name, TOMBSTONE_BYTES)? else {
+        return Ok(false);
+    };
+    let expected = encode_tombstone(service, key.account());
+    if bytes.len() != TOMBSTONE_BYTES || bytes.as_slice() != expected.as_slice() {
+        return Err(StoreError::new(
+            StoreErrorKind::CorruptRecord,
+            "Legacy secret tombstone record is invalid",
+        ));
+    }
+    Ok(true)
+}
+
+fn remove_file_if_present(path: &Path, err_context: &'static str) -> Result<bool, StoreError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(StoreError::new(StoreErrorKind::Io, err_context)),
+    }
+}
+
 fn read_regular_secret_bytes(dir: &Path, filename: &str) -> Result<Option<Vec<u8>>, StoreError> {
     read_regular_file_bounded(dir, filename, MAX_CIPHERTEXT_BYTES)
 }
@@ -712,7 +758,11 @@ pub(crate) fn write_atomic_secret_file(
     verify_safe_target_for_write_or_delete(&dest)?;
 
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{filename}.{}.{seq}.tmp", std::process::id()));
+    let tmp = dir.join(format!(
+        ".{}.{}.{seq}.tmp",
+        filename.trim_start_matches('.'),
+        std::process::id()
+    ));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -735,6 +785,56 @@ pub(crate) fn write_atomic_secret_file(
             "Unable to create temporary sealed secret file",
         )
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .is_err()
+        {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(StoreError::new(
+                StoreErrorKind::Io,
+                "Unable to restrict temporary sealed secret file permissions",
+            ));
+        }
+        let Ok(meta) = file.metadata() else {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(StoreError::new(
+                StoreErrorKind::Io,
+                "Unable to inspect temporary sealed secret file",
+            ));
+        };
+        if !meta.is_file() || meta.nlink() != 1 || (meta.mode() & 0o777) != 0o600 {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(StoreError::new(
+                StoreErrorKind::UnsafePath,
+                "Temporary sealed secret file failed regular-file invariants",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let Ok(meta) = file.metadata() else {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(StoreError::new(
+                StoreErrorKind::Io,
+                "Unable to inspect temporary sealed secret file",
+            ));
+        };
+        if !meta.is_file() || is_reparse_point(&meta) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(StoreError::new(
+                StoreErrorKind::UnsafePath,
+                "Temporary sealed secret file failed regular-file invariants",
+            ));
+        }
+    }
     if file
         .write_all(bytes)
         .and_then(|()| file.sync_all())
@@ -836,6 +936,9 @@ impl<C: SealCodec> FileSecretStore<C> {
             return Ok(false);
         }
         verify_safe_existing_dir(&self.dir)?;
+        if read_valid_tombstone(&self.dir, &self.service, key)? {
+            return Ok(false);
+        }
         let v2_name = key.dpapi_filename_for(&self.service);
         if verify_safe_target_for_write_or_delete(&self.dir.join(&v2_name))? {
             return Ok(false);
@@ -865,6 +968,9 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
 
     fn get(&self, key: &SecretKey) -> Result<Option<VaultRecord>, StoreError> {
         verify_safe_existing_dir(&self.dir)?;
+        if self.legacy_filename_fallback && read_valid_tombstone(&self.dir, &self.service, key)? {
+            return Ok(None);
+        }
         let v2_name = key.dpapi_filename_for(&self.service);
         if let Some(sealed) = read_regular_secret_bytes(&self.dir, &v2_name)? {
             let plaintext = self
@@ -896,22 +1002,66 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
             ));
         }
         verify_safe_existing_dir(&self.dir)?;
+        let tomb_name = key.dpapi_tombstone_filename_for(&self.service);
+        let tomb_path = self.dir.join(&tomb_name);
+        let had_tomb = verify_safe_target_for_write_or_delete(&tomb_path)?;
+
         let v2_name = key.dpapi_filename_for(&self.service);
         let sealed = self.codec.seal_for(&self.service, key.account(), bytes)?;
-        write_atomic_secret_file(&self.dir, &v2_name, &sealed)
+        // Publish v2 before unlinking the tombstone so a crash/ENOSPC cannot expose legacy.
+        write_atomic_secret_file(&self.dir, &v2_name, &sealed)?;
+
+        if had_tomb && verify_safe_target_for_write_or_delete(&tomb_path)? {
+            let _ = remove_file_if_present(&tomb_path, "Unable to remove legacy secret tombstone")?;
+        }
+        Ok(())
     }
 
     fn delete(&self, key: &SecretKey) -> Result<bool, StoreError> {
         verify_safe_existing_dir(&self.dir)?;
         let v2_name = key.dpapi_filename_for(&self.service);
-        let dest = self.dir.join(v2_name);
-        if !verify_safe_target_for_write_or_delete(&dest)? {
-            return Ok(false);
+        let v2_path = self.dir.join(&v2_name);
+        let had_v2 = verify_safe_target_for_write_or_delete(&v2_path)?;
+        if !self.legacy_filename_fallback {
+            if !had_v2 {
+                return Ok(false);
+            }
+            return remove_file_if_present(&v2_path, "Unable to delete sealed secret file");
         }
-        fs::remove_file(&dest).map_err(|_| {
-            StoreError::new(StoreErrorKind::Io, "Unable to delete sealed secret file")
-        })?;
-        Ok(true)
+
+        let tomb_name = key.dpapi_tombstone_filename_for(&self.service);
+        let tomb_path = self.dir.join(&tomb_name);
+        let tomb_entry_exists = verify_safe_target_for_write_or_delete(&tomb_path)?;
+        let already_tombstoned = match read_valid_tombstone(&self.dir, &self.service, key) {
+            Ok(valid) => valid,
+            Err(err) if err.kind() == StoreErrorKind::CorruptRecord => false,
+            Err(err) => return Err(err),
+        };
+        let has_legacy_file = key
+            .legacy_dpapi_filename_for(&self.service)
+            .map(|legacy_name| verify_safe_target_for_write_or_delete(&self.dir.join(legacy_name)))
+            .transpose()?
+            .unwrap_or(false);
+
+        if has_legacy_file {
+            if !already_tombstoned {
+                // Persist the tombstone before removing v2 so legacy never resurrects on crash.
+                let tomb_bytes = encode_tombstone(&self.service, key.account());
+                write_atomic_secret_file(&self.dir, &tomb_name, &tomb_bytes)?;
+            }
+            if had_v2 {
+                let _ = remove_file_if_present(&v2_path, "Unable to delete sealed secret file")?;
+            }
+            return Ok(!already_tombstoned);
+        }
+
+        if had_v2 {
+            let _ = remove_file_if_present(&v2_path, "Unable to delete sealed secret file")?;
+        }
+        if tomb_entry_exists {
+            let _ = remove_file_if_present(&tomb_path, "Unable to delete legacy secret tombstone")?;
+        }
+        Ok(!already_tombstoned && (had_v2 || tomb_entry_exists))
     }
 }
 
@@ -1434,5 +1584,375 @@ mod tests {
             fs::read(&legacy_path).unwrap().as_slice(),
             sealed_legacy.as_slice()
         );
+
+        let colliding_key = SecretKey::new("legacy_win@example.com".into()).unwrap();
+        assert_eq!(colliding_key.legacy_dpapi_filename(), Some(legacy_name));
+        assert!(store.delete(&legacy_key).unwrap());
+        assert!(!store.delete(&legacy_key).unwrap());
+        assert!(store.get(&legacy_key).unwrap().is_none());
+        assert!(!store.migrate_legacy(&legacy_key).unwrap());
+        assert_eq!(
+            store.get(&colliding_key).unwrap().unwrap().as_storage(),
+            "legacy-win-secret"
+        );
+
+        store
+            .set(
+                &legacy_key,
+                &VaultRecord::from_storage("reconnected-win".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get(&legacy_key).unwrap().unwrap().as_storage(),
+            "reconnected-win"
+        );
+        assert!(!dir
+            .path()
+            .join(legacy_key.dpapi_tombstone_filename_for(SERVICE))
+            .exists());
+        assert_eq!(
+            store.get(&colliding_key).unwrap().unwrap().as_storage(),
+            "legacy-win-secret"
+        );
+        assert_eq!(
+            fs::read(&legacy_path).unwrap().as_slice(),
+            sealed_legacy.as_slice()
+        );
+    }
+
+    #[test]
+    fn file_store_delete_blocks_legacy_resurrection_and_allows_recreate() {
+        // T1: migrate_legacy / set -> delete -> get == None (read-only legacy preserved).
+        let dir_t1 = tempfile::tempdir().unwrap();
+        let store_t1 =
+            FileSecretStore::open_or_create(dir_t1.path(), SERVICE, SyntheticXorCodec).unwrap();
+        let key_t1 = SecretKey::new("t1:user@example.com".into()).unwrap();
+        let legacy_path_t1 = dir_t1.path().join(key_t1.legacy_dpapi_filename().unwrap());
+        let legacy_blob_t1 = SyntheticXorCodec.seal(b"legacy-token-t1").unwrap();
+        let legacy_sha_t1 = Sha256::digest(&*legacy_blob_t1);
+        write_fixture_file(&legacy_path_t1, &legacy_blob_t1);
+
+        assert!(store_t1.migrate_legacy(&key_t1).unwrap());
+        assert!(store_t1.delete(&key_t1).unwrap());
+        assert!(store_t1.get(&key_t1).unwrap().is_none());
+        assert!(!store_t1.delete(&key_t1).unwrap());
+        assert!(!store_t1.migrate_legacy(&key_t1).unwrap());
+        let reopened =
+            FileSecretStore::open_existing(dir_t1.path(), SERVICE, SyntheticXorCodec).unwrap();
+        assert!(reopened.get(&key_t1).unwrap().is_none());
+        assert_eq!(
+            Sha256::digest(fs::read(&legacy_path_t1).unwrap()),
+            legacy_sha_t1
+        );
+        assert_eq!(
+            fs::read(&legacy_path_t1).unwrap().as_slice(),
+            legacy_blob_t1.as_slice()
+        );
+
+        // T3: recreate after tombstone -> tombstone cleared -> re-delete -> legacy stays blocked.
+        store_t1
+            .set(&key_t1, &VaultRecord::from_storage("fresh-t3".into()))
+            .unwrap();
+        let tomb_path_t1 = dir_t1
+            .path()
+            .join(key_t1.dpapi_tombstone_filename_for(SERVICE));
+        assert!(!tomb_path_t1.exists());
+        assert_eq!(
+            store_t1.get(&key_t1).unwrap().unwrap().as_storage(),
+            "fresh-t3"
+        );
+        assert!(store_t1.delete(&key_t1).unwrap());
+        assert!(store_t1.get(&key_t1).unwrap().is_none());
+        assert!(tomb_path_t1.is_file());
+        assert_eq!(
+            Sha256::digest(fs::read(&legacy_path_t1).unwrap()),
+            legacy_sha_t1
+        );
+
+        // Strict handle `set` also clears an existing tombstone.
+        let strict_t1 =
+            FileSecretStore::open_existing_strict(dir_t1.path(), SERVICE, SyntheticXorCodec)
+                .unwrap();
+        strict_t1
+            .set(&key_t1, &VaultRecord::from_storage("strict-t3".into()))
+            .unwrap();
+        assert!(!tomb_path_t1.exists());
+        assert_eq!(
+            store_t1.get(&key_t1).unwrap().unwrap().as_storage(),
+            "strict-t3"
+        );
+        assert!(store_t1.delete(&key_t1).unwrap());
+        assert!(store_t1.get(&key_t1).unwrap().is_none());
+
+        // T2: pure legacy account deleted directly without prior set/migrate_legacy.
+        let dir_t2 = tempfile::tempdir().unwrap();
+        let store_t2 =
+            FileSecretStore::open_or_create(dir_t2.path(), SERVICE, SyntheticXorCodec).unwrap();
+        let key_t2 = SecretKey::new("t2:only-legacy".into()).unwrap();
+        let legacy_path_t2 = dir_t2.path().join(key_t2.legacy_dpapi_filename().unwrap());
+        let legacy_blob_t2 = SyntheticXorCodec.seal(b"legacy-only-t2").unwrap();
+        let legacy_sha_t2 = Sha256::digest(&*legacy_blob_t2);
+        write_fixture_file(&legacy_path_t2, &legacy_blob_t2);
+        assert!(!dir_t2.path().join(key_t2.dpapi_filename()).exists());
+
+        assert!(store_t2.delete(&key_t2).unwrap());
+        assert!(store_t2.get(&key_t2).unwrap().is_none());
+        assert!(!store_t2.migrate_legacy(&key_t2).unwrap());
+        assert!(!store_t2.delete(&key_t2).unwrap());
+        assert_eq!(
+            Sha256::digest(fs::read(&legacy_path_t2).unwrap()),
+            legacy_sha_t2
+        );
+    }
+
+    #[test]
+    fn file_store_tombstone_isolates_colliding_keys_and_skips_non_legacy() {
+        // T4 Scenario A: set -> delete on colliding key preserves shared legacy file for peer.
+        let dir_a = tempfile::tempdir().unwrap();
+        let store_a =
+            FileSecretStore::open_or_create(dir_a.path(), SERVICE, SyntheticXorCodec).unwrap();
+        let colon = SecretKey::new("id:calendar".into()).unwrap();
+        let underscore = SecretKey::new("id_calendar".into()).unwrap();
+        let legacy_name = colon.legacy_dpapi_filename().unwrap();
+        assert_eq!(
+            underscore.legacy_dpapi_filename().as_deref(),
+            Some(legacy_name.as_str())
+        );
+        let legacy_path = dir_a.path().join(&legacy_name);
+        let legacy_blob = SyntheticXorCodec.seal(b"legacy-underscore").unwrap();
+        write_fixture_file(&legacy_path, &legacy_blob);
+
+        store_a
+            .set(&colon, &VaultRecord::from_storage("colon-v2".into()))
+            .unwrap();
+        assert!(store_a.delete(&colon).unwrap());
+        assert!(store_a.get(&colon).unwrap().is_none());
+        assert!(!store_a.migrate_legacy(&colon).unwrap());
+        assert_eq!(
+            store_a.get(&underscore).unwrap().unwrap().as_storage(),
+            "legacy-underscore"
+        );
+        assert!(store_a.migrate_legacy(&underscore).unwrap());
+        assert_eq!(
+            store_a.get(&underscore).unwrap().unwrap().as_storage(),
+            "legacy-underscore"
+        );
+        assert_eq!(
+            fs::read(&legacy_path).unwrap().as_slice(),
+            legacy_blob.as_slice()
+        );
+
+        // T4 Scenario B: direct delete on colliding key without prior set/migrate.
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_b =
+            FileSecretStore::open_or_create(dir_b.path(), SERVICE, SyntheticXorCodec).unwrap();
+        let acc_colon = SecretKey::new("acc:gmail".into()).unwrap();
+        let acc_under = SecretKey::new("acc_gmail".into()).unwrap();
+        let gmail_legacy_path = dir_b
+            .path()
+            .join(acc_colon.legacy_dpapi_filename().unwrap());
+        let gmail_blob = SyntheticXorCodec.seal(b"legacy-gmail").unwrap();
+        write_fixture_file(&gmail_legacy_path, &gmail_blob);
+
+        assert!(store_b.delete(&acc_colon).unwrap());
+        assert!(store_b.get(&acc_colon).unwrap().is_none());
+        assert!(!store_b.migrate_legacy(&acc_colon).unwrap());
+        assert_eq!(
+            store_b.get(&acc_under).unwrap().unwrap().as_storage(),
+            "legacy-gmail"
+        );
+        assert!(store_b.migrate_legacy(&acc_under).unwrap());
+        assert_eq!(
+            fs::read(&gmail_legacy_path).unwrap().as_slice(),
+            gmail_blob.as_slice()
+        );
+
+        // T5: deleting keys without a legacy file writes zero tombstone files.
+        let dir_t5 = tempfile::tempdir().unwrap();
+        let store_t5 =
+            FileSecretStore::open_or_create(dir_t5.path(), SERVICE, SyntheticXorCodec).unwrap();
+        let plain = SecretKey::new("plain-no-legacy".into()).unwrap();
+        let long_key = SecretKey::new("a".repeat(244)).unwrap();
+        for key in [&plain, &long_key] {
+            assert!(!store_t5.delete(key).unwrap());
+            store_t5
+                .set(key, &VaultRecord::from_storage("ephemeral".into()))
+                .unwrap();
+            assert!(store_t5.delete(key).unwrap());
+            assert!(store_t5.get(key).unwrap().is_none());
+        }
+        let tombstones: Vec<String> = fs::read_dir(dir_t5.path())
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                name.ends_with(".tombstone").then_some(name)
+            })
+            .collect();
+        assert!(tombstones.is_empty(), "unexpected tombstone files created");
+    }
+
+    #[test]
+    fn file_store_tombstone_wins_over_interrupted_v2() {
+        // T7: simultaneous valid v2 file + valid tombstone -> Tombstone-Wins (Ok(None)).
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
+        let key = SecretKey::new("t7:crashed-delete".into()).unwrap();
+        let legacy_path = dir.path().join(key.legacy_dpapi_filename().unwrap());
+        write_fixture_file(&legacy_path, &SyntheticXorCodec.seal(b"legacy-t7").unwrap());
+
+        let v2_name = key.dpapi_filename();
+        let tomb_name = key.dpapi_tombstone_filename_for(SERVICE);
+        assert!(!tomb_name.starts_with("v2-"));
+        assert!(tomb_name.starts_with(".v2-") && tomb_name.ends_with(".tombstone"));
+
+        let v2_sealed = SyntheticXorCodec.seal(b"stale-v2-t7").unwrap();
+        write_atomic_secret_file(dir.path(), &v2_name, &v2_sealed).unwrap();
+        let tomb_bytes = encode_tombstone(SERVICE, key.account());
+        write_atomic_secret_file(dir.path(), &tomb_name, &tomb_bytes).unwrap();
+
+        assert!(store.get(&key).unwrap().is_none());
+        assert!(!store.migrate_legacy(&key).unwrap());
+        assert!(!store.delete(&key).unwrap());
+        assert!(!dir.path().join(&v2_name).exists());
+
+        // Re-seed simultaneous state and verify `set` clears tombstone cleanly.
+        write_atomic_secret_file(dir.path(), &v2_name, &v2_sealed).unwrap();
+        store
+            .set(&key, &VaultRecord::from_storage("fresh-t7".into()))
+            .unwrap();
+        assert!(!dir.path().join(&tomb_name).exists());
+        assert_eq!(store.get(&key).unwrap().unwrap().as_storage(), "fresh-t7");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_store_tombstone_enforces_nofollow_hardlink_perms_and_integrity() {
+        use std::os::unix::fs::{symlink, MetadataExt as _, PermissionsExt as _};
+
+        // T6: mode 0o600, nlink == 1, reject symlink/hardlink/0o644, fail-closed on swap/corrupt.
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
+        let key_a = SecretKey::new("t6:a".into()).unwrap();
+        let key_b = SecretKey::new("t6:b".into()).unwrap();
+        let legacy_a = dir.path().join(key_a.legacy_dpapi_filename().unwrap());
+        let legacy_b = dir.path().join(key_b.legacy_dpapi_filename().unwrap());
+        write_fixture_file(&legacy_a, &SyntheticXorCodec.seal(b"legacy-a").unwrap());
+        write_fixture_file(&legacy_b, &SyntheticXorCodec.seal(b"legacy-b").unwrap());
+
+        assert!(store.delete(&key_a).unwrap());
+        assert!(store.delete(&key_b).unwrap());
+        let tomb_a = dir.path().join(key_a.dpapi_tombstone_filename_for(SERVICE));
+        let tomb_b = dir.path().join(key_b.dpapi_tombstone_filename_for(SERVICE));
+        let meta_a = fs::symlink_metadata(&tomb_a).unwrap();
+        assert!(meta_a.is_file());
+        assert_eq!(meta_a.nlink(), 1);
+        assert_eq!(meta_a.mode() & 0o777, 0o600);
+        assert_eq!(meta_a.len(), TOMBSTONE_BYTES as u64);
+
+        // Symlink tombstone -> UnsafePath across get, migrate_legacy, delete, set.
+        fs::remove_file(&tomb_b).unwrap();
+        symlink(&tomb_a, &tomb_b).unwrap();
+        assert_eq!(
+            store.get(&key_b).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+        assert_eq!(
+            store.migrate_legacy(&key_b).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+        assert_eq!(
+            store.delete(&key_b).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+        assert_eq!(
+            store
+                .set(&key_b, &VaultRecord::from_storage("blocked".into()))
+                .unwrap_err()
+                .kind(),
+            StoreErrorKind::UnsafePath
+        );
+
+        // Hardlink tombstone (nlink == 2) -> UnsafePath on get, migrate_legacy, delete.
+        fs::remove_file(&tomb_b).unwrap();
+        fs::hard_link(&tomb_a, &tomb_b).unwrap();
+        assert_eq!(
+            store.get(&key_b).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+        assert_eq!(
+            store.migrate_legacy(&key_b).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+        assert_eq!(
+            store.delete(&key_b).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+
+        // Loose permissions (0o644) -> UnsafePath on get, migrate_legacy, delete.
+        fs::remove_file(&tomb_b).unwrap();
+        let valid_b = encode_tombstone(SERVICE, key_b.account());
+        write_fixture_file(&tomb_b, &valid_b);
+        fs::set_permissions(&tomb_b, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            store.get(&key_b).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+        assert_eq!(
+            store.migrate_legacy(&key_b).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+        assert_eq!(
+            store.delete(&key_b).unwrap_err().kind(),
+            StoreErrorKind::UnsafePath
+        );
+
+        // Cross-key tombstone swap -> CorruptRecord (no legacy fallback), repairable via delete.
+        fs::set_permissions(&tomb_b, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&tomb_b, fs::read(&tomb_a).unwrap()).unwrap();
+        assert_eq!(
+            store.get(&key_b).unwrap_err().kind(),
+            StoreErrorKind::CorruptRecord
+        );
+        assert_eq!(
+            store.migrate_legacy(&key_b).unwrap_err().kind(),
+            StoreErrorKind::CorruptRecord
+        );
+        assert!(store.delete(&key_b).unwrap());
+        assert!(store.get(&key_b).unwrap().is_none());
+
+        // Truncated 0-byte tombstone -> CorruptRecord, repairable via set.
+        fs::write(&tomb_b, b"").unwrap();
+        assert_eq!(
+            store.get(&key_b).unwrap_err().kind(),
+            StoreErrorKind::CorruptRecord
+        );
+        assert_eq!(
+            store.migrate_legacy(&key_b).unwrap_err().kind(),
+            StoreErrorKind::CorruptRecord
+        );
+        store
+            .set(&key_b, &VaultRecord::from_storage("repaired-b".into()))
+            .unwrap();
+        assert!(!tomb_b.exists());
+        assert_eq!(
+            store.get(&key_b).unwrap().unwrap().as_storage(),
+            "repaired-b"
+        );
+
+        // Garbage / oversized tombstone -> CorruptRecord, repairable via delete.
+        assert!(store.delete(&key_b).unwrap());
+        fs::write(&tomb_b, [b'X'; TOMBSTONE_BYTES + 1]).unwrap();
+        assert_eq!(
+            store.get(&key_b).unwrap_err().kind(),
+            StoreErrorKind::CorruptRecord
+        );
+        assert_eq!(
+            store.migrate_legacy(&key_b).unwrap_err().kind(),
+            StoreErrorKind::CorruptRecord
+        );
+        assert!(store.delete(&key_b).unwrap());
+        assert!(store.get(&key_b).unwrap().is_none());
     }
 }

@@ -98,8 +98,13 @@ test("spam-block.js avoids innerHTML, normalizes bare email addresses, and enfor
   const f = setupFixture(t);
   const api = f.window.morrowSpamBlock;
   assert.equal(api.normalizeBareEmail("  Sales Team <Promo@ColdLeads.Example> "), "promo@coldleads.example");
+  assert.equal(api.normalizeBareEmail('"ceo@example.com" <Scammer@Evil.Example>'), "scammer@evil.example");
+  assert.equal(api.normalizeBareEmail('"CEO \\"ceo@example.com\\"" <Scammer@Evil.Example>'), "scammer@evil.example");
+  assert.equal(api.normalizeBareEmail("ceo@example.com <scammer@evil.example>"), "");
+  assert.equal(api.normalizeBareEmail('"ceo@example.com"; <scammer@evil.example>'), "");
   assert.equal(api.normalizeBareEmail("bad user@example.com OR from:x"), "");
   assert.equal(api.extractSenderAddress({ from: "Display <spoof@bad.example>", fromAddress: "Real@Sender.Example" }), "real@sender.example");
+  assert.equal(api.extractSenderAddress({ from: '"ceo@example.com" <scammer@evil.example>' }), "scammer@evil.example");
   assert.equal(api.isSelfBlock("ALIAS-ME@GMAIL.TEST", f.ui.run("state.accounts")), true);
   assert.equal(api.isSelfBlock("login@imap.test", f.ui.run("state.accounts")), true);
   assert.equal(api.isSelfBlock("external@partner.example", f.ui.run("state.accounts")), false);
@@ -311,4 +316,41 @@ test("spam-block dialog blocks Escape/cancel while busy, cleans up on close, and
   assert.equal(dialog.hasAttribute("open"), true);
   assert.equal(statusEl.textContent, "", "late s1 rejection must not overwrite active s2 status");
   assert.equal(confirmBtn.disabled, false);
+});
+
+test("Blocked Senders refresh clears stale errors and manual add reloads rules once", async t => {
+  const f = setupFixture(t);
+  const blockedPane = f.document.getElementById("brain-blocked");
+  const statusEl = f.document.getElementById("blocked-senders-status");
+  blockedPane.hidden = false;
+
+  f.ui.run(`
+    globalThis.__failListOnce = true;
+    const origCall = call;
+    call = async (channel, payload) => {
+      if (channel === 'mail:listInboxRules' && globalThis.__failListOnce && payload.accountId === 'gm') {
+        globalThis.__failListOnce = false;
+        throw new Error('Transient rules outage');
+      }
+      return origCall(channel, payload);
+    };
+  `);
+
+  await f.window.morrowSpamBlock.loadBlockedSenders();
+  assert.match(statusEl.textContent, /Transient rules outage/);
+  assert.equal(statusEl.classList.contains("error"), true);
+
+  f.document.getElementById("blocked-senders-refresh").click();
+  await tick();
+  assert.equal(statusEl.textContent, "");
+  assert.equal(statusEl.classList.contains("error"), false);
+
+  f.calls.length = 0;
+  f.document.getElementById("blocked-sender-add-account").value = "gm";
+  f.document.getElementById("blocked-sender-add-email").value = "once@evil.example";
+  f.document.getElementById("blocked-sender-add-form").dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  f.document.getElementById("spam-block-form").dispatchEvent(new f.window.Event("submit", { bubbles: true, cancelable: true }));
+  await tick();
+  assert.equal(f.calls.filter(c => c.channel === "mail:listInboxRules").length, 2, "single manual add across 2 accounts must call listInboxRules once per account");
+  assert.match(statusEl.textContent, /^Blocked once@evil\.example/);
 });

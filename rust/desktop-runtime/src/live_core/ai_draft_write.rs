@@ -461,30 +461,15 @@ fn run_live_draft_write<E: PlatformEffects>(
         }
     };
 
-    let rt = match Builder::new_current_thread().enable_all().build() {
-        Ok(rt) => rt,
-        Err(_) => {
+    let shared = match shared_or_build_ai_http(core) {
+        Ok(shared) => shared,
+        Err(message) => {
             finish_with_terminal(
                 &mut guard,
                 json!({
                     "reqId": req_id,
                     "type": "error",
-                    "message": "Could not initialize AI network runtime.",
-                }),
-            );
-            return;
-        }
-    };
-
-    let client = match build_ai_http_client() {
-        Ok(client) => client,
-        Err(_) => {
-            finish_with_terminal(
-                &mut guard,
-                json!({
-                    "reqId": req_id,
-                    "type": "error",
-                    "message": "Could not initialize AI HTTP client.",
+                    "message": message,
                 }),
             );
             return;
@@ -495,11 +480,11 @@ fn run_live_draft_write<E: PlatformEffects>(
 
     let mut plain_text = String::new();
     let mut emitted_non_ws = false;
-    let stream_res = rt.block_on(async {
+    let stream_res = shared.rt.handle().block_on(async {
         tokio::time::timeout(
             TOTAL_REQUEST_TIMEOUT,
             execute_draft_request(
-                &client,
+                &shared.client,
                 &backend,
                 system_prompt,
                 user_prompt,
@@ -592,12 +577,48 @@ fn run_live_draft_write<E: PlatformEffects>(
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct SharedAiHttp {
+    pub(crate) client: Client,
+    pub(crate) rt: Arc<tokio::runtime::Runtime>,
+}
+
 pub(crate) fn build_ai_http_client() -> Result<Client, reqwest::Error> {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(20))
         .user_agent("MorrowMail/2")
         .build()
+}
+
+pub(crate) fn shared_or_build_ai_http<E: PlatformEffects>(
+    core: &LiveCore<E>,
+) -> Result<SharedAiHttp, &'static str> {
+    let mut guard = match core.ai_http_client.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(shared) = guard.as_ref() {
+        return Ok(shared.clone());
+    }
+    let rt = Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("morrow-ai-io")
+        .enable_all()
+        .build()
+        .map_err(|_| "Could not initialize AI network runtime.")?;
+    let client = {
+        let _enter = rt.enter();
+        build_ai_http_client().map_err(|_| "Could not initialize AI HTTP client.")?
+    };
+    let shared = SharedAiHttp {
+        client,
+        rt: Arc::new(rt),
+    };
+    *guard = Some(shared.clone());
+    Ok(shared)
 }
 
 async fn await_cancellable<F, T>(
