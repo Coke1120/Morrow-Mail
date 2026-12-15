@@ -2090,7 +2090,31 @@ button.signature-pick .hint { display: block; font-weight: 400; }
 .agent-meta { margin: 0 0 8px; }
 .agent-meta:not(:has(p:not(:empty))) { display: none; }
 .agent-meta p { margin: 0; }
-.agent-meta p + p { margin-top: 2px; }
+.agent-meta p + p,
+.agent-meta .agent-status-bar + p { margin-top: 2px; }
+.agent-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+.agent-status-bar:not(:has(p:not(:empty), button:not([hidden]))) { display: none; }
+.agent-status-bar > p {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+#agent-tools .agent-status-bar { margin: 8px 0; }
+.agent-open-ai-settings {
+  flex: 0 0 auto;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 3px 10px;
+  font-size: 12px;
+  white-space: normal;
+  text-align: center;
+}
+.agent-open-ai-settings[hidden] { display: none; }
 #agent-status,
 #agent-context { font-size: 13px; }
 
