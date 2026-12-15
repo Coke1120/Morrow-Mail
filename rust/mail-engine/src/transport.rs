@@ -133,10 +133,17 @@ pub struct SrvInput {
 
 impl TestLoopbackEndpoints {
     pub fn from_env() -> Self {
-        let Ok(raw) = std::env::var("MORROW_MAIL_TEST_LOOPBACK_JSON") else {
-            return Self::default();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
+        #[cfg(any(test, debug_assertions))]
+        {
+            let Ok(raw) = std::env::var("MORROW_MAIL_TEST_LOOPBACK_JSON") else {
+                return Self::default();
+            };
+            serde_json::from_str(&raw).unwrap_or_default()
+        }
+        #[cfg(not(any(test, debug_assertions)))]
+        {
+            Self::default()
+        }
     }
 }
 
@@ -278,12 +285,24 @@ fn test_tls_connector_for_port(_port: u16) -> Option<tokio_rustls::TlsConnector>
     None
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    trimmed.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 async fn open_tcp_stream(
     host: &str,
     effective_port: u16,
-    is_loopback_test: bool,
+    has_test_port_override: bool,
 ) -> Result<TcpStream, String> {
-    let addr = if is_loopback_test {
+    let addr = if has_test_port_override {
         SocketAddr::from((Ipv4Addr::LOCALHOST, effective_port))
     } else {
         (host, effective_port)
@@ -302,11 +321,12 @@ async fn upgrade_tls_stream(
     tcp: TcpStream,
     host: &str,
     effective_port: u16,
-    is_loopback_test: bool,
+    has_test_port_override: bool,
 ) -> Result<Box<dyn AsyncMailStream>, String> {
-    let connector = if is_loopback_test {
-        test_tls_connector_for_port(effective_port)
-            .ok_or_else(|| "Mail server TLS connector unavailable for loopback.".to_owned())?
+    let connector = if let Some(test_connector) = test_tls_connector_for_port(effective_port) {
+        test_connector
+    } else if has_test_port_override {
+        return Err("Mail server TLS connector unavailable for loopback.".to_owned());
     } else {
         tls_connector()?
     };
@@ -458,18 +478,42 @@ async fn read_bounded_line_idle<R: AsyncBufReadExt + Unpin>(
     }
 }
 
-fn is_imap_untagged_ok(line: &str) -> bool {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    let Some(rest) = trimmed.strip_prefix('*') else {
-        return false;
-    };
-    let rest = rest.trim_start();
+fn is_imap_ok_after_prefix(rest: &str) -> bool {
+    let rest = rest.trim_start_matches([' ', '\t']);
     rest.get(..2)
         .is_some_and(|kw| kw.eq_ignore_ascii_case("OK"))
         && rest
             .as_bytes()
             .get(2)
-            .is_none_or(|&b| b == b' ' || b == b'\t' || b == b'[')
+            .is_none_or(|&b| matches!(b, b' ' | b'\t' | b'['))
+}
+
+pub(crate) fn is_imap_untagged_ok(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let Some(rest) = trimmed.strip_prefix('*') else {
+        return false;
+    };
+    is_imap_ok_after_prefix(rest)
+}
+
+pub(crate) fn match_imap_tagged_status(line: &str, tag: &str) -> Option<bool> {
+    if tag.is_empty() {
+        return None;
+    }
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let head = trimmed.get(..tag.len())?;
+    if !head.eq_ignore_ascii_case(tag) {
+        return None;
+    }
+    let after_tag = trimmed.get(tag.len()..)?;
+    if !after_tag
+        .as_bytes()
+        .first()
+        .is_some_and(|&b| matches!(b, b' ' | b'\t'))
+    {
+        return None;
+    }
+    Some(is_imap_ok_after_prefix(after_tag))
 }
 
 async fn connect_imap_stream(
@@ -477,16 +521,16 @@ async fn connect_imap_stream(
     effective_port: u16,
     configured_port: u16,
     use_tls: bool,
-    is_loopback_test: bool,
+    has_test_port_override: bool,
 ) -> Result<(MailReader, MailWriter, Vec<String>), String> {
     let mode = mail_tls_mode(use_tls, configured_port, MailProtocol::Imap);
-    let run_tls = mode != MailTlsMode::Plaintext
-        && (!is_loopback_test || test_tls_connector_for_port(effective_port).is_some());
-    let tcp = open_tcp_stream(host, effective_port, is_loopback_test).await?;
+    let has_test_tls = test_tls_connector_for_port(effective_port).is_some();
+    let run_tls = mode != MailTlsMode::Plaintext && (!has_test_port_override || has_test_tls);
+    let tcp = open_tcp_stream(host, effective_port, has_test_port_override).await?;
 
     if !run_tls || mode == MailTlsMode::ImplicitTls {
         let boxed: Box<dyn AsyncMailStream> = if run_tls {
-            upgrade_tls_stream(tcp, host, effective_port, is_loopback_test).await?
+            upgrade_tls_stream(tcp, host, effective_port, has_test_port_override).await?
         } else {
             Box::new(tcp)
         };
@@ -556,7 +600,8 @@ async fn connect_imap_stream(
         return Err("IMAP server sent unexpected plaintext data after STARTTLS.".to_owned());
     }
     let raw_tcp = reader.into_inner().unsplit(wr);
-    let tls_stream = upgrade_tls_stream(raw_tcp, host, effective_port, is_loopback_test).await?;
+    let tls_stream =
+        upgrade_tls_stream(raw_tcp, host, effective_port, has_test_port_override).await?;
     let (rd_tls, mut wr_tls) = tokio::io::split(tls_stream);
     let mut reader_tls = BufReader::new(rd_tls);
     wr_tls
@@ -582,16 +627,16 @@ async fn connect_smtp_stream(
     effective_port: u16,
     configured_port: u16,
     use_tls: bool,
-    is_loopback_test: bool,
+    has_test_port_override: bool,
 ) -> Result<(MailReader, MailWriter), String> {
     let mode = mail_tls_mode(use_tls, configured_port, MailProtocol::Smtp);
-    let run_tls = mode != MailTlsMode::Plaintext
-        && (!is_loopback_test || test_tls_connector_for_port(effective_port).is_some());
-    let tcp = open_tcp_stream(host, effective_port, is_loopback_test).await?;
+    let has_test_tls = test_tls_connector_for_port(effective_port).is_some();
+    let run_tls = mode != MailTlsMode::Plaintext && (!has_test_port_override || has_test_tls);
+    let tcp = open_tcp_stream(host, effective_port, has_test_port_override).await?;
 
     if !run_tls || mode == MailTlsMode::ImplicitTls {
         let boxed: Box<dyn AsyncMailStream> = if run_tls {
-            upgrade_tls_stream(tcp, host, effective_port, is_loopback_test).await?
+            upgrade_tls_stream(tcp, host, effective_port, has_test_port_override).await?
         } else {
             Box::new(tcp)
         };
@@ -650,7 +695,8 @@ async fn connect_smtp_stream(
         return Err("SMTP server sent unexpected plaintext data after STARTTLS.".to_owned());
     }
     let raw_tcp = reader.into_inner().unsplit(wr);
-    let tls_stream = upgrade_tls_stream(raw_tcp, host, effective_port, is_loopback_test).await?;
+    let tls_stream =
+        upgrade_tls_stream(raw_tcp, host, effective_port, has_test_port_override).await?;
     let (rd_tls, wr_tls) = tokio::io::split(tls_stream);
     Ok((BufReader::new(rd_tls), wr_tls))
 }
@@ -1202,22 +1248,6 @@ fn build_folder_specs_from_list_with_utf8(
     (delimiter, folders)
 }
 
-fn parse_imap_tagged_status(trimmed: &str, tag: &str) -> Option<bool> {
-    let head = trimmed.get(..tag.len())?;
-    if !head.eq_ignore_ascii_case(tag) || trimmed.as_bytes().get(tag.len()) != Some(&b' ') {
-        return None;
-    }
-    let after_tag = trimmed.get(tag.len() + 1..)?;
-    let is_ok = after_tag
-        .get(..2)
-        .is_some_and(|s| s.eq_ignore_ascii_case("OK"))
-        && after_tag
-            .as_bytes()
-            .get(2)
-            .is_none_or(|&b| b == b' ' || b == b'\t' || b == b'[');
-    Some(is_ok)
-}
-
 async fn read_imap_tagged<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     tag: &str,
@@ -1242,7 +1272,7 @@ async fn read_imap_tagged<R: AsyncBufReadExt + Unpin>(
             return Err("IMAP response exceeded size limit.".to_owned());
         }
         let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-        if let Some(ok) = parse_imap_tagged_status(&trimmed, tag) {
+        if let Some(ok) = match_imap_tagged_status(&trimmed, tag) {
             if !ok {
                 return Err("IMAP server rejected the request.".to_owned());
             }
@@ -1269,12 +1299,18 @@ async fn imap_list_with_auth(
     effective_port: u16,
     configured_port: u16,
     tls: bool,
-    is_loopback: bool,
+    has_test_port_override: bool,
     auth_cmd: &str,
     auth_err_msg: &str,
 ) -> Result<(String, Vec<FolderSpec>), String> {
-    let (mut reader, mut wr, mut caps) =
-        connect_imap_stream(host, effective_port, configured_port, tls, is_loopback).await?;
+    let (mut reader, mut wr, mut caps) = connect_imap_stream(
+        host,
+        effective_port,
+        configured_port,
+        tls,
+        has_test_port_override,
+    )
+    .await?;
     let (auth_ok_line, auth_lines) =
         authenticate_imap_session_with_caps(&mut reader, &mut wr, auth_cmd)
             .await
@@ -1319,7 +1355,7 @@ async fn imap_verify_and_list(
     effective_port: u16,
     configured_port: u16,
     tls: bool,
-    is_loopback: bool,
+    has_test_port_override: bool,
     username: &str,
     password: &str,
 ) -> Result<(String, Vec<FolderSpec>), String> {
@@ -1336,7 +1372,7 @@ async fn imap_verify_and_list(
         effective_port,
         configured_port,
         tls,
-        is_loopback,
+        has_test_port_override,
         &login_cmd,
         "Mail server rejected the password or username.",
     )
@@ -1348,7 +1384,7 @@ async fn imap_xoauth2_list(
     effective_port: u16,
     configured_port: u16,
     tls: bool,
-    is_loopback: bool,
+    has_test_port_override: bool,
     username: &str,
     access_token: &str,
 ) -> Result<(String, Vec<FolderSpec>), String> {
@@ -1362,7 +1398,7 @@ async fn imap_xoauth2_list(
         effective_port,
         configured_port,
         tls,
-        is_loopback,
+        has_test_port_override,
         &auth_cmd,
         "IMAP XOAUTH2 authentication failed.",
     )
@@ -1426,12 +1462,18 @@ async fn smtp_verify(
     effective_port: u16,
     configured_port: u16,
     tls: bool,
-    is_loopback: bool,
+    has_test_port_override: bool,
     username: &str,
     password: &str,
 ) -> Result<(), String> {
-    let (mut reader, mut wr) =
-        connect_smtp_stream(host, effective_port, configured_port, tls, is_loopback).await?;
+    let (mut reader, mut wr) = connect_smtp_stream(
+        host,
+        effective_port,
+        configured_port,
+        tls,
+        has_test_port_override,
+    )
+    .await?;
     wr.write_all(b"EHLO morrow.local\r\n")
         .await
         .map_err(|_| "SMTP EHLO failed.".to_owned())?;
@@ -1550,9 +1592,9 @@ pub fn connect_imap_smtp(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     };
 
     let overrides = TestLoopbackEndpoints::from_env();
-    let is_loopback_imap = overrides.imap_port.is_some() || imap_host == "127.0.0.1";
+    let has_test_port_override_imap = overrides.imap_port.is_some();
     let eff_imap_port = overrides.imap_port.unwrap_or(imap_port);
-    let is_loopback_smtp = overrides.smtp_port.is_some() || smtp_host == "127.0.0.1";
+    let has_test_port_override_smtp = overrides.smtp_port.is_some();
     let eff_smtp_port = overrides.smtp_port.unwrap_or(smtp_port);
 
     let rt = match tokio_rt() {
@@ -1564,7 +1606,7 @@ pub fn connect_imap_smtp(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         eff_imap_port,
         imap_port,
         imap_tls,
-        is_loopback_imap,
+        has_test_port_override_imap,
         &username,
         &password,
     )) {
@@ -1586,7 +1628,7 @@ pub fn connect_imap_smtp(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         eff_smtp_port,
         smtp_port,
         smtp_tls,
-        is_loopback_smtp,
+        has_test_port_override_smtp,
         &username,
         &password,
     )) {
@@ -2258,14 +2300,14 @@ fn connect_oauth_account(
                 || overrides.graph_port.is_some());
         if !test_mode_without_imap {
             let eff_imap_port = overrides.imap_port.unwrap_or(ep.imap_port);
-            let is_loopback_imap = overrides.imap_port.is_some();
+            let has_test_port_override_imap = overrides.imap_port.is_some();
             if let Ok(rt) = tokio_rt() {
                 if let Ok((delim, listed)) = rt.block_on(imap_xoauth2_list(
                     ep.imap_host,
                     eff_imap_port,
                     ep.imap_port,
                     ep.imap_tls,
-                    is_loopback_imap,
+                    has_test_port_override_imap,
                     &signed.email,
                     &signed.grant.access_token,
                 )) {
@@ -6312,7 +6354,7 @@ async fn authenticate_imap_session_with_caps<
             return Err(("transient", "IMAP server closed the connection.".to_owned()));
         };
         let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-        if let Some(ok) = parse_imap_tagged_status(&trimmed, "A001") {
+        if let Some(ok) = match_imap_tagged_status(&trimmed, "A001") {
             if ok {
                 return Ok((trimmed, untagged));
             }
@@ -6372,7 +6414,7 @@ async fn read_imap_tagged_bounded_timeout<R: AsyncBufReadExt + Unpin>(
         let trimmed = String::from_utf8_lossy(&buf)
             .trim_end_matches(['\r', '\n'])
             .to_owned();
-        if let Some(ok) = parse_imap_tagged_status(&trimmed, tag) {
+        if let Some(ok) = match_imap_tagged_status(&trimmed, tag) {
             return Ok((ok, trimmed, lines));
         }
         lines.push(trimmed);
@@ -6508,7 +6550,11 @@ fn strip_imap_fetch_prefix(seg: &str) -> &str {
         return seg;
     }
     let after_kw = &after_seq[5..];
-    if !after_kw.is_empty() && !after_kw.as_bytes()[0].is_ascii_whitespace() {
+    if !after_kw
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+    {
         return seg;
     }
     let after_ws2 = after_kw.trim_start();
@@ -6519,7 +6565,7 @@ fn strip_imap_fetch_prefix(seg: &str) -> &str {
     }
 }
 
-fn is_imap_fetch_untagged_start(trimmed: &str) -> bool {
+pub(crate) fn is_imap_fetch_untagged_start(trimmed: &str) -> bool {
     let s = trimmed.trim_start();
     let Some(after_star) = s.strip_prefix('*') else {
         return false;
@@ -6547,8 +6593,10 @@ fn is_imap_fetch_untagged_start(trimmed: &str) -> bool {
         return false;
     }
     let after_kw = &after_ws2[5..];
-    !after_kw.is_empty()
-        && after_kw.as_bytes()[0].is_ascii_whitespace()
+    after_kw
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
         && after_kw.trim_start().starts_with('(')
 }
 
@@ -7022,7 +7070,7 @@ async fn read_imap_fetch_items_bounded<R: AsyncBufReadExt + Unpin>(
         total_bytes = total_bytes.saturating_add(line_buf.len());
         let line = String::from_utf8_lossy(&line_buf);
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if let Some(ok) = parse_imap_tagged_status(trimmed, tag) {
+        if let Some(ok) = match_imap_tagged_status(trimmed, tag) {
             if let Some(prev) = current.take() {
                 if prev.uid > 0 {
                     items.push(prev);
@@ -9072,7 +9120,8 @@ fn sync_imap_folder(
     ensure_folder_sync_columns(db);
     ensure_messages_sync_columns(db);
     let overrides = TestLoopbackEndpoints::from_env();
-    let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+    let has_test_port_override = overrides.imap_port.is_some();
+    let fast_loopback = has_test_port_override || is_loopback_host(&account.imap_host);
     let port = overrides.imap_port.unwrap_or(account.imap_port);
     let folder_meta = folders_for(db, &account.id)
         .into_iter()
@@ -9141,7 +9190,7 @@ fn sync_imap_folder(
     let now_check = effective_now_ms(&overrides);
     let should_refresh_folders =
         folder_id.eq_ignore_ascii_case("INBOX") || imap_folder_list_stale(&account.id, now_check);
-    let list_timeout = if is_loopback {
+    let list_timeout = if fast_loopback {
         Duration::from_millis(150)
     } else {
         Duration::from_secs(10)
@@ -9159,14 +9208,14 @@ fn sync_imap_folder(
         }
         let sync_started = Instant::now();
         let sync_deadline =
-            effective_sync_deadline_for_payload(&overrides, is_loopback, Some(payload));
+            effective_sync_deadline_for_payload(&overrides, fast_loopback, Some(payload));
         let res = rt.block_on(async {
             let (mut reader, mut wr, mut caps) = connect_imap_stream(
                 &account.imap_host,
                 port,
                 account.imap_port,
                 account.imap_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             .map_err(ImapSyncAttemptError::Other)?;
@@ -9983,7 +10032,7 @@ pub fn fetch_full_email_body(
         if uid <= 0 || folder_path.trim().is_empty() || has_imap_control_chars(&folder_path) {
             return Err(fail("not-found", "IMAP message location is unavailable."));
         }
-        let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+        let has_test_port_override = overrides.imap_port.is_some();
         let port = overrides.imap_port.unwrap_or(account.imap_port);
         let mut retry = ImapLoginRetry::default();
         loop {
@@ -10005,7 +10054,7 @@ pub fn fetch_full_email_body(
                     port,
                     account.imap_port,
                     account.imap_tls,
-                    is_loopback,
+                    has_test_port_override,
                 )
                 .await
                 .map_err(|m| FullBodyImapErr::Code("provider_unavailable", m))?;
@@ -10600,7 +10649,7 @@ pub fn ensure_attachment_bytes_cached(
         if uid <= 0 || folder_path.trim().is_empty() || has_imap_control_chars(&folder_path) {
             return Err(fail("not-found", "IMAP message location is unavailable."));
         }
-        let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+        let has_test_port_override = overrides.imap_port.is_some();
         let port = overrides.imap_port.unwrap_or(account.imap_port);
         let mut retry = ImapLoginRetry::default();
         loop {
@@ -10621,7 +10670,7 @@ pub fn ensure_attachment_bytes_cached(
                     port,
                     account.imap_port,
                     account.imap_tls,
-                    is_loopback,
+                    has_test_port_override,
                 )
                 .await
                 .map_err(|m| AttImapErr::Code("provider_unavailable", m))?;
@@ -11006,7 +11055,7 @@ pub fn fetch_raw_message_for_unsubscribe(
     if uid <= 0 || folder_path.trim().is_empty() || has_imap_control_chars(&folder_path) {
         return Err(fail("not-found", "IMAP message location is unavailable."));
     }
-    let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+    let has_test_port_override = overrides.imap_port.is_some();
     let port = overrides.imap_port.unwrap_or(account.imap_port);
     let mut retry = ImapLoginRetry::default();
     loop {
@@ -11028,7 +11077,7 @@ pub fn fetch_raw_message_for_unsubscribe(
                 port,
                 account.imap_port,
                 account.imap_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             .map_err(|m| RawImapErr::Code("provider_unavailable", m))?;
@@ -11809,7 +11858,7 @@ pub fn sync_saved_draft_remote(
     if has_imap_control_chars(target_folder) {
         return Err("invalid drafts folder".to_owned());
     }
-    let is_loopback = overrides.imap_port.is_some() || row.account.imap_host == "127.0.0.1";
+    let has_test_port_override = overrides.imap_port.is_some();
     let port = overrides.imap_port.unwrap_or(row.account.imap_port);
     let mut retry = ImapLoginRetry::default();
     let (append_uid, old_uid_deleted) = loop {
@@ -11835,7 +11884,7 @@ pub fn sync_saved_draft_remote(
                 port,
                 row.account.imap_port,
                 row.account.imap_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             .map_err(AppendErr::Other)?;
@@ -12112,7 +12161,7 @@ fn imap_create_and_verify(
         return Err("Folder path contains unsupported control characters.".to_owned());
     }
     let overrides = TestLoopbackEndpoints::from_env();
-    let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+    let has_test_port_override = overrides.imap_port.is_some();
     let port = overrides.imap_port.unwrap_or(account.imap_port);
     let mut retry = ImapLoginRetry::default();
 
@@ -12126,7 +12175,7 @@ fn imap_create_and_verify(
                 port,
                 account.imap_port,
                 account.imap_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             .map_err(|e| ("connect", e))?;
@@ -12215,7 +12264,7 @@ fn imap_rename_and_verify(
         }
     }
     let overrides = TestLoopbackEndpoints::from_env();
-    let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+    let has_test_port_override = overrides.imap_port.is_some();
     let port = overrides.imap_port.unwrap_or(account.imap_port);
     let mut retry = ImapLoginRetry::default();
 
@@ -12229,7 +12278,7 @@ fn imap_rename_and_verify(
                 port,
                 account.imap_port,
                 account.imap_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             .map_err(|e| ("connect", e))?;
@@ -13517,7 +13566,7 @@ fn cleanup_remote_draft_after_send(
     if has_imap_control_chars(&delete_folder) {
         return;
     }
-    let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+    let has_test_port_override = overrides.imap_port.is_some();
     let port = overrides.imap_port.unwrap_or(account.imap_port);
     let mut retry = ImapLoginRetry::default();
     loop {
@@ -13539,7 +13588,7 @@ fn cleanup_remote_draft_after_send(
                 port,
                 account.imap_port,
                 account.imap_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             .map_err(|_| DeleteErr::Other)?;
@@ -13760,7 +13809,7 @@ fn send_via_smtp(
         };
     }
 
-    let is_loopback = overrides.smtp_port.is_some() || account.smtp_host == "127.0.0.1";
+    let has_test_port_override = overrides.smtp_port.is_some();
     let port = overrides.smtp_port.unwrap_or(account.smtp_port);
     let mut retry = ImapLoginRetry::default();
 
@@ -13790,7 +13839,7 @@ fn send_via_smtp(
                 port,
                 account.smtp_port,
                 account.smtp_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             {
@@ -14501,7 +14550,7 @@ pub fn move_imap_message(
     };
 
     let overrides = TestLoopbackEndpoints::from_env();
-    let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+    let has_test_port_override = overrides.imap_port.is_some();
     let port = overrides.imap_port.unwrap_or(account.imap_port);
     let mut retry = ImapLoginRetry::default();
 
@@ -14536,7 +14585,7 @@ pub fn move_imap_message(
                 port,
                 account.imap_port,
                 account.imap_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             {
@@ -15228,7 +15277,7 @@ fn publish_imap_mail_actions(
     };
 
     let overrides = TestLoopbackEndpoints::from_env();
-    let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+    let has_test_port_override = overrides.imap_port.is_some();
     let port = overrides.imap_port.unwrap_or(account.imap_port);
     let mut retry = ImapLoginRetry::default();
     let needs_move_or_uidplus = valid_actions
@@ -15284,7 +15333,7 @@ fn publish_imap_mail_actions(
                 port,
                 account.imap_port,
                 account.imap_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             {
@@ -16079,7 +16128,7 @@ fn execute_imap_on_sync_rules_with_prev_uv(
     }
 
     let overrides = TestLoopbackEndpoints::from_env();
-    let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+    let has_test_port_override = overrides.imap_port.is_some();
     let port = overrides.imap_port.unwrap_or(account.imap_port);
     let mut retry = ImapLoginRetry::default();
     let needs_move = steps.iter().any(|s| s.dest_folder.is_some());
@@ -16109,7 +16158,7 @@ fn execute_imap_on_sync_rules_with_prev_uv(
                 port,
                 account.imap_port,
                 account.imap_tls,
-                is_loopback,
+                has_test_port_override,
             )
             .await
             {
@@ -16545,7 +16594,7 @@ pub fn prepare_imap_idle_target(
         ));
     }
     let overrides = TestLoopbackEndpoints::from_env();
-    let is_loopback = overrides.imap_port.is_some() || account.imap_host == "127.0.0.1";
+    let is_loopback = overrides.imap_port.is_some();
     let effective_port = overrides.imap_port.unwrap_or(account.imap_port);
     if account.imap_host.trim().is_empty() && overrides.imap_port.is_none() {
         return Err(("ineligible".to_owned(), "Missing IMAP host.".to_owned()));
@@ -17039,11 +17088,85 @@ mod tests {
         0xa9, 0x27, 0x23,
     ];
 
-    fn make_test_tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+    const TEST_TLS_LOOPBACK_CA_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x7a, 0x30, 0x82, 0x01, 0x20, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14,
+        0x19, 0x56, 0xab, 0xa6, 0xe8, 0x1d, 0x91, 0x5e, 0x7a, 0x26, 0x16, 0x79, 0xe0, 0x54, 0x33,
+        0x12, 0x28, 0xdd, 0x8d, 0x4f, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04,
+        0x03, 0x02, 0x30, 0x22, 0x31, 0x20, 0x30, 0x1e, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x17,
+        0x4d, 0x6f, 0x72, 0x72, 0x6f, 0x77, 0x20, 0x4c, 0x6f, 0x6f, 0x70, 0x62, 0x61, 0x63, 0x6b,
+        0x20, 0x54, 0x65, 0x73, 0x74, 0x20, 0x43, 0x41, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x36, 0x31,
+        0x32, 0x31, 0x35, 0x30, 0x36, 0x30, 0x35, 0x35, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39,
+        0x35, 0x30, 0x35, 0x32, 0x37, 0x30, 0x36, 0x30, 0x35, 0x35, 0x30, 0x5a, 0x30, 0x22, 0x31,
+        0x20, 0x30, 0x1e, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x17, 0x4d, 0x6f, 0x72, 0x72, 0x6f,
+        0x77, 0x20, 0x4c, 0x6f, 0x6f, 0x70, 0x62, 0x61, 0x63, 0x6b, 0x20, 0x54, 0x65, 0x73, 0x74,
+        0x20, 0x43, 0x41, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+        0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+        0x2c, 0xc2, 0x98, 0xa1, 0x4d, 0x7f, 0x71, 0x37, 0x6f, 0xa0, 0x7b, 0x0d, 0x31, 0xbb, 0x81,
+        0x01, 0x74, 0x84, 0x57, 0x8a, 0x97, 0xe6, 0xb5, 0x72, 0x31, 0x3d, 0xcb, 0x61, 0xab, 0x1c,
+        0x02, 0xb1, 0xf4, 0x48, 0xe1, 0xfc, 0x22, 0x4f, 0x46, 0x09, 0x91, 0xd8, 0x96, 0x2d, 0xb1,
+        0x27, 0xcb, 0x60, 0x07, 0x65, 0xb6, 0x71, 0x20, 0x1f, 0x6e, 0xc8, 0xcd, 0x4b, 0x09, 0xb7,
+        0x03, 0x3d, 0x4b, 0x4a, 0xa3, 0x32, 0x30, 0x30, 0x30, 0x1d, 0x06, 0x03, 0x55, 0x1d, 0x0e,
+        0x04, 0x16, 0x04, 0x14, 0x9c, 0x86, 0xf1, 0x1a, 0x8b, 0xa6, 0xe2, 0xef, 0xdc, 0x18, 0xa2,
+        0xa7, 0x5d, 0x62, 0xed, 0x93, 0xf4, 0x5e, 0x73, 0xcb, 0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d,
+        0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x0a, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x20,
+        0x11, 0x2e, 0x19, 0x47, 0x68, 0x9b, 0xd5, 0xf8, 0xd5, 0x4e, 0x99, 0xfd, 0xe1, 0xd4, 0x13,
+        0x9c, 0x0e, 0xed, 0x24, 0xcd, 0xd8, 0x29, 0x72, 0x5a, 0xad, 0xd0, 0xa1, 0x15, 0xcc, 0xc9,
+        0xfe, 0x75, 0x02, 0x21, 0x00, 0xd8, 0x02, 0xbe, 0x1b, 0xc6, 0x9d, 0x00, 0xe1, 0x10, 0x6e,
+        0xc7, 0x30, 0xdc, 0xd3, 0xf7, 0xd1, 0x41, 0x52, 0xa6, 0x27, 0x8b, 0x26, 0xf0, 0x5f, 0xe9,
+        0xee, 0x15, 0xf6, 0x5d, 0x1d, 0xe5, 0x75,
+    ];
+    const TEST_TLS_LOOPBACK_LEAF_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x8b, 0x30, 0x82, 0x01, 0x31, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14,
+        0x57, 0x3f, 0x8e, 0xf4, 0xc2, 0x2d, 0xcf, 0x08, 0x4c, 0x00, 0x56, 0x34, 0xa0, 0x91, 0x2e,
+        0x7b, 0x7e, 0xfb, 0xc1, 0xe3, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04,
+        0x03, 0x02, 0x30, 0x22, 0x31, 0x20, 0x30, 0x1e, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x17,
+        0x4d, 0x6f, 0x72, 0x72, 0x6f, 0x77, 0x20, 0x4c, 0x6f, 0x6f, 0x70, 0x62, 0x61, 0x63, 0x6b,
+        0x20, 0x54, 0x65, 0x73, 0x74, 0x20, 0x43, 0x41, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x36, 0x31,
+        0x32, 0x31, 0x35, 0x30, 0x36, 0x30, 0x35, 0x35, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39,
+        0x35, 0x30, 0x35, 0x32, 0x37, 0x30, 0x36, 0x30, 0x35, 0x35, 0x30, 0x5a, 0x30, 0x14, 0x31,
+        0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x31, 0x32, 0x37, 0x2e, 0x30,
+        0x2e, 0x30, 0x2e, 0x31, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+        0x04, 0xcb, 0x06, 0x97, 0x90, 0x21, 0x70, 0x0f, 0xfd, 0x39, 0x68, 0x6e, 0xea, 0x6f, 0x34,
+        0xf5, 0xf7, 0x8a, 0x76, 0x62, 0xe0, 0x5f, 0x13, 0x6f, 0x20, 0xb5, 0x54, 0x63, 0x5b, 0x84,
+        0x00, 0xf2, 0xb3, 0x04, 0xc9, 0xf2, 0xc0, 0x5f, 0x6e, 0xcb, 0x62, 0xc4, 0x0f, 0x29, 0xc6,
+        0x47, 0xfc, 0xe0, 0xa8, 0x3c, 0xfa, 0xd1, 0xdb, 0x30, 0xdf, 0x1a, 0x2b, 0x3d, 0x67, 0xf4,
+        0x59, 0x3f, 0x93, 0x75, 0xa4, 0xa3, 0x51, 0x30, 0x4f, 0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d,
+        0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f,
+        0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1d,
+        0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+        0x30, 0x1a, 0x06, 0x03, 0x55, 0x1d, 0x11, 0x04, 0x13, 0x30, 0x11, 0x87, 0x04, 0x7f, 0x00,
+        0x00, 0x01, 0x82, 0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30, 0x0a,
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45,
+        0x02, 0x20, 0x7f, 0x15, 0xf4, 0xfe, 0x6a, 0xcb, 0xa9, 0x74, 0x38, 0x32, 0x60, 0xd8, 0xd5,
+        0x8d, 0xc5, 0x19, 0xd8, 0x3d, 0xc4, 0x7d, 0x50, 0x44, 0x25, 0x73, 0x2c, 0x7b, 0x4e, 0x70,
+        0x5d, 0x5c, 0x21, 0x64, 0x02, 0x21, 0x00, 0xb2, 0xe5, 0xb0, 0x42, 0xc3, 0x8e, 0x95, 0x4a,
+        0x39, 0x9f, 0xda, 0x1b, 0x8d, 0x47, 0xc4, 0x37, 0x39, 0x62, 0xa9, 0xcb, 0x8a, 0x66, 0x07,
+        0x1a, 0x8e, 0x8a, 0xb0, 0x39, 0xa4, 0xc6, 0x0f, 0x3f,
+    ];
+    const TEST_TLS_LOOPBACK_KEY_DER: &[u8] = &[
+        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30,
+        0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0x2c, 0x31, 0x2e, 0xa9, 0xed, 0x10, 0xb2, 0x29, 0xcd,
+        0x18, 0x60, 0x99, 0xe2, 0x51, 0x46, 0xa5, 0x5a, 0x3d, 0x7a, 0x13, 0x16, 0x20, 0x50, 0x0a,
+        0x30, 0xcf, 0xaa, 0xb5, 0xe2, 0x0b, 0x3d, 0x78, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0xcb,
+        0x06, 0x97, 0x90, 0x21, 0x70, 0x0f, 0xfd, 0x39, 0x68, 0x6e, 0xea, 0x6f, 0x34, 0xf5, 0xf7,
+        0x8a, 0x76, 0x62, 0xe0, 0x5f, 0x13, 0x6f, 0x20, 0xb5, 0x54, 0x63, 0x5b, 0x84, 0x00, 0xf2,
+        0xb3, 0x04, 0xc9, 0xf2, 0xc0, 0x5f, 0x6e, 0xcb, 0x62, 0xc4, 0x0f, 0x29, 0xc6, 0x47, 0xfc,
+        0xe0, 0xa8, 0x3c, 0xfa, 0xd1, 0xdb, 0x30, 0xdf, 0x1a, 0x2b, 0x3d, 0x67, 0xf4, 0x59, 0x3f,
+        0x93, 0x75, 0xa4,
+    ];
+
+    fn make_test_tls_configs_from_ders(
+        ca_der: &[u8],
+        leaf_der: &[u8],
+        key_der: &[u8],
+    ) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-        let ca_cert = CertificateDer::from(TEST_TLS_CA_DER.to_vec());
-        let leaf_cert = CertificateDer::from(TEST_TLS_LEAF_DER.to_vec());
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_TLS_KEY_DER.to_vec()));
+        let ca_cert = CertificateDer::from(ca_der.to_vec());
+        let leaf_cert = CertificateDer::from(leaf_der.to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec()));
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let srv_cfg = Arc::new(
@@ -17064,6 +17187,18 @@ mod tests {
                 .with_no_client_auth(),
         );
         (srv_cfg, cli_cfg)
+    }
+
+    fn make_test_tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        make_test_tls_configs_from_ders(TEST_TLS_CA_DER, TEST_TLS_LEAF_DER, TEST_TLS_KEY_DER)
+    }
+
+    fn make_loopback_test_tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        make_test_tls_configs_from_ders(
+            TEST_TLS_LOOPBACK_CA_DER,
+            TEST_TLS_LOOPBACK_LEAF_DER,
+            TEST_TLS_LOOPBACK_KEY_DER,
+        )
     }
 
     fn init_test_mail_db(dir: &std::path::Path) -> rusqlite::Connection {
@@ -28350,5 +28485,474 @@ mod tests {
         assert_eq!(res["value"]["error"]["code"], "unsupported", "{res}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r13_s8_127_0_0_1_enforces_tls_and_starttls_without_plaintext_leak() {
+        use std::io::{BufRead as _, Read as _, Write as _};
+
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host(" ::1 "));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(!is_loopback_host("imap.example.test"));
+
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", None);
+        let rt = tokio_rt().unwrap();
+
+        #[derive(Clone, Copy)]
+        enum PlainMode {
+            Immediate(&'static [u8]),
+            ImapStartTls { advertise_starttls: bool },
+            SmtpStartTls { advertise_starttls: bool },
+        }
+
+        let spawn_plain = |mode: PlainMode| {
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let wire = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let wire_srv = Arc::clone(&wire);
+            let handle = std::thread::spawn(move || {
+                while !stop_srv.load(Ordering::SeqCst) {
+                    let Ok((mut tcp, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = tcp.set_nonblocking(false);
+                    let _ = tcp.set_read_timeout(Some(Duration::from_millis(150)));
+                    match mode {
+                        PlainMode::Immediate(greet) => {
+                            let _ = tcp.write_all(greet);
+                            let _ = tcp.flush();
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n) = tcp.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                wire_srv.lock().unwrap().extend_from_slice(&buf[..n]);
+                            }
+                        }
+                        PlainMode::ImapStartTls { advertise_starttls } => {
+                            let _ = tcp.write_all(b"* OK ready\r\n");
+                            let _ = tcp.flush();
+                            let mut rdr = std::io::BufReader::new(tcp.try_clone().unwrap());
+                            loop {
+                                let mut line = String::new();
+                                let n = rdr.read_line(&mut line).unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                wire_srv.lock().unwrap().extend_from_slice(line.as_bytes());
+                                let upper = line.to_ascii_uppercase();
+                                let tag = line.split_whitespace().next().unwrap_or("S001");
+                                if upper.contains("CAPABILITY") {
+                                    let cap_line = if advertise_starttls {
+                                        "* CAPABILITY IMAP4rev1 STARTTLS\r\n"
+                                    } else {
+                                        "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n"
+                                    };
+                                    let _ = tcp.write_all(cap_line.as_bytes());
+                                    let _ = tcp
+                                        .write_all(format!("{tag} OK CAPABILITY\r\n").as_bytes());
+                                    let _ = tcp.flush();
+                                } else if upper.contains("STARTTLS") && advertise_starttls {
+                                    let _ =
+                                        tcp.write_all(format!("{tag} OK Begin TLS\r\n").as_bytes());
+                                    let _ = tcp.flush();
+                                    let mut raw_buf = [0u8; 4096];
+                                    while let Ok(m) = rdr.get_mut().read(&mut raw_buf) {
+                                        if m == 0 {
+                                            break;
+                                        }
+                                        wire_srv.lock().unwrap().extend_from_slice(&raw_buf[..m]);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        PlainMode::SmtpStartTls { advertise_starttls } => {
+                            let _ = tcp.write_all(b"220 ready\r\n");
+                            let _ = tcp.flush();
+                            let mut rdr = std::io::BufReader::new(tcp.try_clone().unwrap());
+                            loop {
+                                let mut line = String::new();
+                                let n = rdr.read_line(&mut line).unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                wire_srv.lock().unwrap().extend_from_slice(line.as_bytes());
+                                let upper = line.to_ascii_uppercase();
+                                if upper.starts_with("EHLO") {
+                                    let ehlo = if advertise_starttls {
+                                        "250-localhost\r\n250 STARTTLS\r\n"
+                                    } else {
+                                        "250-localhost\r\n250 AUTH PLAIN\r\n"
+                                    };
+                                    let _ = tcp.write_all(ehlo.as_bytes());
+                                    let _ = tcp.flush();
+                                } else if upper.starts_with("STARTTLS") && advertise_starttls {
+                                    let _ = tcp.write_all(b"220 Ready to start TLS\r\n");
+                                    let _ = tcp.flush();
+                                    let mut raw_buf = [0u8; 4096];
+                                    while let Ok(m) = rdr.get_mut().read(&mut raw_buf) {
+                                        if m == 0 {
+                                            break;
+                                        }
+                                        wire_srv.lock().unwrap().extend_from_slice(&raw_buf[..m]);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            (port, wire, stop, handle)
+        };
+
+        let assert_no_cred_leak = |bytes: &[u8], label: &str| {
+            let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+            assert!(!lower.contains("login"), "{label} leaked LOGIN: {lower:?}");
+            assert!(
+                !lower.contains("authenticate"),
+                "{label} leaked AUTHENTICATE: {lower:?}"
+            );
+            assert!(
+                !lower.contains("auth plain"),
+                "{label} leaked AUTH PLAIN: {lower:?}"
+            );
+            assert!(
+                !lower.contains("alice@example.test"),
+                "{label} leaked username: {lower:?}"
+            );
+            assert!(
+                !lower.contains("super-secret-pw"),
+                "{label} leaked password: {lower:?}"
+            );
+        };
+
+        // 1. Implicit TLS against plaintext 127.0.0.1 IMAP (993) and SMTP (465).
+        let (imap_plain_port, imap_plain_wire, stop1, h1) =
+            spawn_plain(PlainMode::Immediate(b"* OK ready\r\n"));
+        let (smtp_plain_port, smtp_plain_wire, stop2, h2) =
+            spawn_plain(PlainMode::Immediate(b"220 ready\r\n"));
+
+        assert!(rt
+            .block_on(imap_verify_and_list(
+                "127.0.0.1",
+                imap_plain_port,
+                993,
+                true,
+                false,
+                "alice@example.test",
+                "super-secret-pw",
+            ))
+            .is_err());
+        assert!(rt
+            .block_on(smtp_verify(
+                "127.0.0.1",
+                smtp_plain_port,
+                465,
+                true,
+                false,
+                "alice@example.test",
+                "super-secret-pw",
+            ))
+            .is_err());
+
+        // 2. STARTTLS against plaintext 127.0.0.1 IMAP (143) and SMTP (587): both missing-cap and downgrade.
+        let (imap_nostart_port, imap_nostart_wire, stop3, h3) =
+            spawn_plain(PlainMode::ImapStartTls {
+                advertise_starttls: false,
+            });
+        let (imap_downgrade_port, imap_downgrade_wire, stop4, h4) =
+            spawn_plain(PlainMode::ImapStartTls {
+                advertise_starttls: true,
+            });
+        let (smtp_nostart_port, smtp_nostart_wire, stop5, h5) =
+            spawn_plain(PlainMode::SmtpStartTls {
+                advertise_starttls: false,
+            });
+        let (smtp_downgrade_port, smtp_downgrade_wire, stop6, h6) =
+            spawn_plain(PlainMode::SmtpStartTls {
+                advertise_starttls: true,
+            });
+
+        assert!(rt
+            .block_on(imap_verify_and_list(
+                "127.0.0.1",
+                imap_nostart_port,
+                143,
+                true,
+                false,
+                "alice@example.test",
+                "super-secret-pw",
+            ))
+            .is_err());
+        assert!(rt
+            .block_on(imap_verify_and_list(
+                "127.0.0.1",
+                imap_downgrade_port,
+                143,
+                true,
+                false,
+                "alice@example.test",
+                "super-secret-pw",
+            ))
+            .is_err());
+        assert!(rt
+            .block_on(smtp_verify(
+                "127.0.0.1",
+                smtp_nostart_port,
+                587,
+                true,
+                false,
+                "alice@example.test",
+                "super-secret-pw",
+            ))
+            .is_err());
+        assert!(rt
+            .block_on(smtp_verify(
+                "127.0.0.1",
+                smtp_downgrade_port,
+                587,
+                true,
+                false,
+                "alice@example.test",
+                "super-secret-pw",
+            ))
+            .is_err());
+
+        for (stop, h) in [
+            (stop1, h1),
+            (stop2, h2),
+            (stop3, h3),
+            (stop4, h4),
+            (stop5, h5),
+            (stop6, h6),
+        ] {
+            stop.store(true, Ordering::SeqCst);
+            h.join().unwrap();
+        }
+        assert_no_cred_leak(&imap_plain_wire.lock().unwrap(), "imap-993-plain");
+        assert_no_cred_leak(&smtp_plain_wire.lock().unwrap(), "smtp-465-plain");
+        assert_no_cred_leak(&imap_nostart_wire.lock().unwrap(), "imap-143-no-starttls");
+        assert_no_cred_leak(&imap_downgrade_wire.lock().unwrap(), "imap-143-downgrade");
+        assert_no_cred_leak(&smtp_nostart_wire.lock().unwrap(), "smtp-587-no-starttls");
+        assert_no_cred_leak(&smtp_downgrade_wire.lock().unwrap(), "smtp-587-downgrade");
+
+        // 3. Valid 127.0.0.1 TLS (Implicit 993 + STARTTLS 143 + SMTP 465) via TlsOverrideGuard succeeds,
+        // and connect_imap_smtp connects TLS IMAP on 127.0.0.1 then fails closed on plaintext SMTP.
+        let (srv_cfg, cli_cfg) = make_loopback_test_tls_configs();
+        let tls_imap_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tls_imap_port = tls_imap_listener.local_addr().unwrap().port();
+        let srv_cfg_imap = Arc::clone(&srv_cfg);
+        let tls_imap_srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (tcp, _) = tls_imap_listener.accept().unwrap();
+                let mut tls = tokio_rustls::rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(Arc::clone(&srv_cfg_imap)).unwrap(),
+                    tcp,
+                );
+                let _ = tls.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                let _ = tls.flush();
+                let mut rdr = std::io::BufReader::new(tls);
+                let mut line = String::new();
+                while rdr.read_line(&mut line).unwrap_or(0) > 0 {
+                    let tag = line.split_whitespace().next().unwrap_or("A001").to_owned();
+                    let upper = line.to_ascii_uppercase();
+                    if upper.contains("LOGIN") {
+                        let _ = rdr
+                            .get_mut()
+                            .write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.contains("LIST") {
+                        let _ = rdr.get_mut().write_all(
+                            format!("* LIST () \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n").as_bytes(),
+                        );
+                    } else if upper.contains("LOGOUT") {
+                        let _ = rdr
+                            .get_mut()
+                            .write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                        let _ = rdr.get_mut().flush();
+                        break;
+                    }
+                    let _ = rdr.get_mut().flush();
+                    line.clear();
+                }
+            }
+        });
+        {
+            let _tls_guard = TlsOverrideGuard::set(tls_imap_port, Arc::clone(&cli_cfg));
+            let (delim, folders) = rt
+                .block_on(imap_verify_and_list(
+                    "127.0.0.1",
+                    tls_imap_port,
+                    993,
+                    true,
+                    false,
+                    "alice@example.test",
+                    "super-secret-pw",
+                ))
+                .expect("127.0.0.1 + use_tls=true with trusted CA must succeed");
+            assert_eq!(delim, "/");
+            assert!(!folders.is_empty());
+
+            // Also verify public connect_imap_smtp authenticates IMAP TLS on 127.0.0.1 then
+            // fails closed when SMTP on 127.0.0.1 speaks plaintext without sending SMTP creds.
+            let (plain_smtp2, plain_smtp2_wire, stop_smtp2, h_smtp2) =
+                spawn_plain(PlainMode::Immediate(b"220 ready\r\n"));
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("morrow-r13-s8-tls-{nanos}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let _db = init_test_mail_db(&dir);
+            let mut host = LocalTestHost {
+                dir: dir.clone(),
+                secrets: HashMap::new(),
+                events: Vec::new(),
+            };
+            let res = connect_imap_smtp(
+                &mut host,
+                &json!({
+                    "email": "alice@example.test",
+                    "password": "super-secret-pw",
+                    "profile": "custom",
+                    "custom": {
+                        "imap": { "host": "127.0.0.1", "port": tls_imap_port, "tls": true },
+                        "smtp": { "host": "127.0.0.1", "port": plain_smtp2, "tls": true }
+                    }
+                }),
+            );
+            assert_eq!(res["value"]["success"], false);
+            stop_smtp2.store(true, Ordering::SeqCst);
+            h_smtp2.join().unwrap();
+            assert_no_cred_leak(&plain_smtp2_wire.lock().unwrap(), "connect_imap_smtp-smtp");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        tls_imap_srv.join().unwrap();
+
+        // Valid 127.0.0.1 STARTTLS (port 143) + SMTP Implicit TLS (port 465).
+        let starttls_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let starttls_port = starttls_listener.local_addr().unwrap().port();
+        let srv_cfg_starttls = Arc::clone(&srv_cfg);
+        let starttls_srv = std::thread::spawn(move || {
+            let (tcp, _) = starttls_listener.accept().unwrap();
+            let mut rdr = std::io::BufReader::new(tcp);
+            let _ = rdr
+                .get_mut()
+                .write_all(b"* OK [CAPABILITY IMAP4rev1 STARTTLS] ready\r\n");
+            let _ = rdr.get_mut().flush();
+            let mut line = String::new();
+            let _ = rdr.read_line(&mut line);
+            assert!(line.to_ascii_uppercase().contains("STARTTLS"));
+            let tag = line.split_whitespace().next().unwrap_or("S002");
+            let _ = rdr
+                .get_mut()
+                .write_all(format!("{tag} OK Begin TLS\r\n").as_bytes());
+            let _ = rdr.get_mut().flush();
+            let raw_tcp = rdr.into_inner();
+            let tls = tokio_rustls::rustls::StreamOwned::new(
+                rustls::ServerConnection::new(srv_cfg_starttls).unwrap(),
+                raw_tcp,
+            );
+            let mut tls_rdr = std::io::BufReader::new(tls);
+            line.clear();
+            while tls_rdr.read_line(&mut line).unwrap_or(0) > 0 {
+                let tag = line.split_whitespace().next().unwrap_or("A001").to_owned();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains("CAPABILITY") {
+                    let _ = tls_rdr
+                        .get_mut()
+                        .write_all(b"* CAPABILITY IMAP4rev1\r\n")
+                        .and_then(|_| {
+                            tls_rdr
+                                .get_mut()
+                                .write_all(format!("{tag} OK CAPABILITY\r\n").as_bytes())
+                        });
+                } else if upper.contains("LOGIN") {
+                    let _ = tls_rdr
+                        .get_mut()
+                        .write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                } else if upper.contains("LIST") {
+                    let _ = tls_rdr.get_mut().write_all(
+                        format!("* LIST () \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n").as_bytes(),
+                    );
+                } else if upper.contains("LOGOUT") {
+                    let _ = tls_rdr
+                        .get_mut()
+                        .write_all(format!("{tag} OK LOGOUT\r\n").as_bytes());
+                    let _ = tls_rdr.get_mut().flush();
+                    break;
+                }
+                let _ = tls_rdr.get_mut().flush();
+                line.clear();
+            }
+        });
+        {
+            let _tls_guard = TlsOverrideGuard::set(starttls_port, Arc::clone(&cli_cfg));
+            let (_d, folders) = rt
+                .block_on(imap_verify_and_list(
+                    "127.0.0.1",
+                    starttls_port,
+                    143,
+                    true,
+                    false,
+                    "alice@example.test",
+                    "super-secret-pw",
+                ))
+                .expect("127.0.0.1 STARTTLS 143 with trusted CA must succeed");
+            assert!(!folders.is_empty());
+        }
+        starttls_srv.join().unwrap();
+
+        let tls_smtp_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tls_smtp_port = tls_smtp_listener.local_addr().unwrap().port();
+        let tls_smtp_srv = std::thread::spawn(move || {
+            let (tcp, _) = tls_smtp_listener.accept().unwrap();
+            let mut tls = tokio_rustls::rustls::StreamOwned::new(
+                rustls::ServerConnection::new(srv_cfg).unwrap(),
+                tcp,
+            );
+            let _ = tls.write_all(b"220 ready\r\n");
+            let _ = tls.flush();
+            let mut rdr = std::io::BufReader::new(tls);
+            let mut line = String::new();
+            while rdr.read_line(&mut line).unwrap_or(0) > 0 {
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    let _ = rdr.get_mut().write_all(b"250 OK\r\n");
+                } else if upper.starts_with("AUTH PLAIN") {
+                    let _ = rdr.get_mut().write_all(b"235 OK\r\n");
+                } else if upper.starts_with("QUIT") {
+                    let _ = rdr.get_mut().write_all(b"221 Bye\r\n");
+                    let _ = rdr.get_mut().flush();
+                    break;
+                }
+                let _ = rdr.get_mut().flush();
+                line.clear();
+            }
+        });
+        {
+            let _tls_guard = TlsOverrideGuard::set(tls_smtp_port, cli_cfg);
+            rt.block_on(smtp_verify(
+                "127.0.0.1",
+                tls_smtp_port,
+                465,
+                true,
+                false,
+                "alice@example.test",
+                "super-secret-pw",
+            ))
+            .expect("127.0.0.1 SMTP 465 with trusted CA must succeed");
+        }
+        tls_smtp_srv.join().unwrap();
     }
 }
