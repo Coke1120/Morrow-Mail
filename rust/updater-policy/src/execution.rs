@@ -18,6 +18,20 @@ use std::{
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 const STAGING_PREFIX: &str = ".morrow-update-";
+const PRE_SWAP_FAILURE_REASONS: &[&str] = &[
+    "artifact-verification-failed",
+    "archive-extraction-failed",
+    "candidate-staging-failed",
+];
+const PRE_SWAP_STAGING_FILES: &[&str] = &["journal.json", "artifact.part", "artifact.zip"];
+const PRE_SWAP_STAGING_DIRS: &[&str] = &["extracted"];
+const SWAP_TRACE_ENTRIES: &[&str] = &[
+    "previous.app",
+    "failed-candidate.app",
+    "candidate.app",
+    "receipt.json",
+    "candidate.pid",
+];
 const JOURNAL_LIMIT: u64 = 16_384;
 const MAX_ZIP_ENTRIES: usize = 30_000;
 const MAX_ZIP_DIRECTORY: usize = 16 * 1024 * 1024;
@@ -1103,6 +1117,127 @@ pub fn recover_interrupted_swap(
     })
 }
 
+fn verify_pre_swap_failed_staging(
+    staging: &Path,
+    journal: &Value,
+    manifest: &Manifest,
+    target: &Path,
+) -> Result<bool> {
+    if journal["state"].as_str() != Some("failed")
+        || journal["version"].as_str() != Some(manifest.version())
+        || journal["target"].as_str() != Some(&target.to_string_lossy())
+    {
+        return Ok(false);
+    }
+
+    let Some(reason) = journal["reason"].as_str() else {
+        return Ok(false);
+    };
+    if !PRE_SWAP_FAILURE_REASONS.contains(&reason) {
+        return Ok(false);
+    }
+
+    for entry_name in SWAP_TRACE_ENTRIES {
+        match fs::symlink_metadata(staging.join(entry_name)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Ok(meta) if is_reparse_or_symlink(&meta) => return Err(UNSAFE_STAGING_PERMS),
+            Ok(_) | Err(_) => return Ok(false),
+        }
+    }
+
+    let entries = fs::read_dir(staging).map_err(|_| UNSAFE_STAGING_PERMS)?;
+    for entry in entries {
+        let entry = entry.map_err(|_| UNSAFE_STAGING_PERMS)?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            return Ok(false);
+        };
+        let meta = fs::symlink_metadata(entry.path()).map_err(|_| UNSAFE_STAGING_PERMS)?;
+        if is_reparse_or_symlink(&meta) {
+            return Err(UNSAFE_STAGING_PERMS);
+        }
+        if PRE_SWAP_STAGING_FILES.contains(&name) {
+            if !meta.is_file() {
+                return Err(UNSAFE_STAGING_PERMS);
+            }
+        } else if PRE_SWAP_STAGING_DIRS.contains(&name) {
+            if !meta.is_dir() {
+                return Err(UNSAFE_STAGING_PERMS);
+            }
+        } else {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+fn reset_pre_swap_staging(staging: &Path, target: &Path, manifest: &Manifest) -> Result<()> {
+    for name in ["artifact.part", "artifact.zip"] {
+        let path = staging.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_file() => {
+                fs::remove_file(&path).map_err(|_| UNSAFE_STAGING_PERMS)?;
+            }
+            _ => return Err(UNSAFE_STAGING_PERMS),
+        }
+    }
+    let extracted_root = staging.join("extracted");
+    match fs::symlink_metadata(&extracted_root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_dir() => {
+            fs::remove_dir_all(&extracted_root).map_err(|_| UNSAFE_STAGING_PERMS)?;
+        }
+        _ => return Err(UNSAFE_STAGING_PERMS),
+    }
+    write_journal(
+        staging,
+        JournalEntry {
+            state: "staging",
+            version: manifest.version(),
+            target,
+            sha256: manifest.sha256(),
+            size: manifest.size(),
+            bytes_written: 0,
+            reason: None,
+        },
+    )
+}
+
+fn record_pre_swap_failure(
+    staging: &Path,
+    manifest: &Manifest,
+    target: &Path,
+    bytes_written: u64,
+    reason: &str,
+    cleanup_paths: &[&Path],
+) {
+    for path in cleanup_paths {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !is_reparse_or_symlink(&meta) {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir_all(path);
+                } else {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+    let _ = write_journal(
+        staging,
+        JournalEntry {
+            state: "failed",
+            version: manifest.version(),
+            target,
+            sha256: manifest.sha256(),
+            size: manifest.size(),
+            bytes_written,
+            reason: Some(reason),
+        },
+    );
+}
+
 /// Verify signed manifest + SHA-256 artifact, isolate staging (no symlinks / traversal),
 /// support interrupted partial staging resume, perform atomic swap, and automatically
 /// roll back if the post-swap health check fails.
@@ -1149,7 +1284,15 @@ where
         if state == "swapping" {
             return recover_interrupted_swap(req.target, &staging, req.platform);
         }
-        if state != "staging"
+        if state == "failed" {
+            // Only clear provably pre-swap failures; post-swap or ambiguous failures keep the lock.
+            if !verify_pre_swap_failed_staging(&staging, &journal, &manifest, req.target)? {
+                return Err(Error::new(
+                    "Update transaction may have started; recovery files retained.",
+                ));
+            }
+            reset_pre_swap_staging(&staging, req.target, &manifest)?;
+        } else if state != "staging"
             || journal["version"].as_str() != Some(manifest.version())
             || journal["sha256"].as_str() != Some(manifest.sha256())
             || journal["size"].as_u64() != Some(manifest.size())
@@ -1158,15 +1301,15 @@ where
             return Err(Error::new(
                 "Update transaction may have started; recovery files retained.",
             ));
-        }
-
-        let part_path = staging.join("artifact.part");
-        if let Ok(part_meta) = fs::symlink_metadata(&part_path) {
-            if is_reparse_or_symlink(&part_meta) || !part_meta.is_file() {
-                return Err(UNSAFE_STAGING_PERMS);
+        } else {
+            let part_path = staging.join("artifact.part");
+            if let Ok(part_meta) = fs::symlink_metadata(&part_path) {
+                if is_reparse_or_symlink(&part_meta) || !part_meta.is_file() {
+                    return Err(UNSAFE_STAGING_PERMS);
+                }
+                ensure_private_file(&part_path, uid, manifest.size())?;
+                resume_offset = part_meta.len();
             }
-            ensure_private_file(&part_path, uid, manifest.size())?;
-            resume_offset = part_meta.len();
         }
     } else {
         fs::create_dir(&staging).map_err(|_| UNSAFE_STAGING_PERMS)?;
@@ -1252,50 +1395,60 @@ where
     }
 
     if let Err(err) = verify_artifact_file(&part_path, &manifest) {
-        let _ = fs::remove_file(&part_path);
-        let _ = write_journal(
+        record_pre_swap_failure(
             &staging,
-            JournalEntry {
-                state: "failed",
-                version: manifest.version(),
-                target: req.target,
-                sha256: manifest.sha256(),
-                size: manifest.size(),
-                bytes_written: written,
-                reason: Some("artifact-verification-failed"),
-            },
+            &manifest,
+            req.target,
+            written,
+            "artifact-verification-failed",
+            &[&part_path],
         );
         return Err(err);
     }
 
     let artifact_bin = staging.join("artifact.zip");
     assert_absent(&artifact_bin)?;
-    fs::rename(&part_path, &artifact_bin).map_err(|_| UNSAFE_STAGING_PERMS)?;
+    if fs::rename(&part_path, &artifact_bin).is_err() {
+        record_pre_swap_failure(
+            &staging,
+            &manifest,
+            req.target,
+            written,
+            "candidate-staging-failed",
+            &[&part_path],
+        );
+        return Err(UNSAFE_STAGING_PERMS);
+    }
 
     let extracted_root = staging.join("extracted");
     assert_absent(&extracted_root)?;
     let extracted_bundle = match extract_zip(&artifact_bin, &extracted_root, &bundle_name) {
         Ok(bundle) => bundle,
         Err(err) => {
-            let _ = fs::remove_dir_all(&extracted_root);
-            let _ = write_journal(
+            record_pre_swap_failure(
                 &staging,
-                JournalEntry {
-                    state: "failed",
-                    version: manifest.version(),
-                    target: req.target,
-                    sha256: manifest.sha256(),
-                    size: manifest.size(),
-                    bytes_written: written,
-                    reason: Some("archive-extraction-failed"),
-                },
+                &manifest,
+                req.target,
+                written,
+                "archive-extraction-failed",
+                &[&extracted_root, &artifact_bin],
             );
             return Err(err);
         }
     };
     let staged_candidate = staging.join("candidate.app");
     assert_absent(&staged_candidate)?;
-    fs::rename(&extracted_bundle, &staged_candidate).map_err(|_| UNSAFE_STAGING_PERMS)?;
+    if fs::rename(&extracted_bundle, &staged_candidate).is_err() {
+        record_pre_swap_failure(
+            &staging,
+            &manifest,
+            req.target,
+            written,
+            "candidate-staging-failed",
+            &[&extracted_root, &artifact_bin],
+        );
+        return Err(UNSAFE_STAGING_PERMS);
+    }
     let _ = fs::remove_dir(&extracted_root);
 
     write_journal(
@@ -2303,6 +2456,258 @@ mod tests {
         assert_eq!(zip_q, app_q);
         let decoded = String::from_utf8(decode_hex_bytes(&app_q).unwrap()).unwrap();
         assert!(decoded.starts_with("0081;") && decoded.ends_with(";Morrow Mail;"), "{decoded}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn test_process_uid(dir: &Path) -> u32 {
+        #[cfg(unix)]
+        {
+            current_process_uid(dir).unwrap_or(0)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            0
+        }
+    }
+
+    fn run_test_update(
+        target: &Path,
+        artifact_source: &Path,
+        manifest_bytes: &[u8],
+        signature: &str,
+        trusted_key: &TrustedKey,
+    ) -> Result<ExecutionOutcome> {
+        execute_signed_update(
+            &ExecutionRequest {
+                target,
+                artifact_source,
+                manifest_bytes,
+                signature,
+                trusted_key,
+                platform: "darwin",
+                arch: "arm64",
+                current_version: "1.0.0",
+                expected_version: None,
+                highest_accepted_version: None,
+                interrupt_after_bytes: None,
+            },
+            |_, _| HealthStatus::Healthy,
+        )
+    }
+
+    #[test]
+    fn retries_same_version_after_pre_swap_checksum_failure() {
+        let root = test_root("retry-after-checksum-fail");
+        let target = root.join("Morrow Mail.app");
+        fs::create_dir_all(target.join("Contents")).unwrap();
+        fs::write(target.join("Contents/version.txt"), b"1.0.0").unwrap();
+
+        let good_zip =
+            build_stored_zip(&[("Morrow Mail.app/Contents/version.txt", b"2.0.0", 0o100644)]);
+        let mut wrong_zip = good_zip.clone();
+        wrong_zip[0] ^= 0xff;
+        let zip_path = root.join("update-2.0.0.zip");
+        fs::write(&zip_path, &wrong_zip).unwrap();
+        let (manifest_bytes, sig, key) = sign_manifest_fixture("2.0.0", &good_zip);
+
+        let err = run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key).unwrap_err();
+        assert!(err.to_string().contains("checksum"), "{err}");
+
+        let staging = root.join(".morrow-update-v2.0.0");
+        let journal = read_journal(&staging, test_process_uid(&root)).unwrap();
+        assert_eq!(journal["state"].as_str(), Some("failed"));
+        assert_eq!(
+            journal["reason"].as_str(),
+            Some("artifact-verification-failed")
+        );
+        assert!(fs::symlink_metadata(staging.join("previous.app")).is_err());
+
+        fs::write(&zip_path, &good_zip).unwrap();
+        let outcome = run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key).unwrap();
+        assert_eq!(outcome.status, ExecutionStatus::Installed);
+        assert_eq!(
+            fs::read(target.join("Contents/version.txt")).unwrap(),
+            b"2.0.0"
+        );
+        let journal = read_journal(&staging, test_process_uid(&root)).unwrap();
+        assert_eq!(journal["state"].as_str(), Some("installed"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retries_same_version_after_pre_swap_extract_failure() {
+        let root = test_root("retry-after-extract-fail");
+        let target = root.join("Morrow Mail.app");
+        fs::create_dir_all(target.join("Contents")).unwrap();
+        fs::write(target.join("Contents/version.txt"), b"1.0.0").unwrap();
+
+        let bad_zip = build_stored_zip(&[("Morrow Mail.app/../escaped.txt", b"pwn", 0o100644)]);
+        let bad_zip_path = root.join("bad-2.0.0.zip");
+        fs::write(&bad_zip_path, &bad_zip).unwrap();
+        let (bad_manifest, bad_sig, bad_key) = sign_manifest_fixture("2.0.0", &bad_zip);
+
+        let err =
+            run_test_update(&target, &bad_zip_path, &bad_manifest, &bad_sig, &bad_key).unwrap_err();
+        assert_eq!(err, INVALID_ZIP);
+
+        let staging = root.join(".morrow-update-v2.0.0");
+        let journal = read_journal(&staging, test_process_uid(&root)).unwrap();
+        assert_eq!(journal["state"].as_str(), Some("failed"));
+        assert_eq!(
+            journal["reason"].as_str(),
+            Some("archive-extraction-failed")
+        );
+        assert!(fs::symlink_metadata(staging.join("artifact.zip")).is_err());
+
+        // Also ensure leftover pre-swap artifact.zip in staging is cleaned on retry.
+        fs::write(staging.join("artifact.zip"), b"stale").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(
+            staging.join("artifact.zip"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        let good_zip =
+            build_stored_zip(&[("Morrow Mail.app/Contents/version.txt", b"2.0.0", 0o100644)]);
+        let good_zip_path = root.join("good-2.0.0.zip");
+        fs::write(&good_zip_path, &good_zip).unwrap();
+        let (good_manifest, good_sig, good_key) = sign_manifest_fixture("2.0.0", &good_zip);
+
+        let outcome =
+            run_test_update(&target, &good_zip_path, &good_manifest, &good_sig, &good_key)
+                .unwrap();
+        assert_eq!(outcome.status, ExecutionStatus::Installed);
+        assert_eq!(
+            fs::read(target.join("Contents/version.txt")).unwrap(),
+            b"2.0.0"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_lock_still_blocks_post_swap_failed_and_active_transaction_states() {
+        let root = test_root("recovery-lock-states");
+        let good_zip =
+            build_stored_zip(&[("Morrow Mail.app/Contents/version.txt", b"2.0.0", 0o100644)]);
+        let zip_path = root.join("good-2.0.0.zip");
+        fs::write(&zip_path, &good_zip).unwrap();
+        let (manifest_bytes, sig, key) = sign_manifest_fixture("2.0.0", &good_zip);
+        let manifest = manifest::verify_manifest_with_key(
+            &manifest_bytes,
+            &sig,
+            manifest::Options {
+                platform: "darwin",
+                arch: "arm64",
+                current_version: "1.0.0",
+                expected_version: None,
+                highest_accepted_version: None,
+            },
+            &key,
+        )
+        .unwrap();
+
+        let make_case = |label: &str| {
+            let case_dir = root.join(label);
+            let target = case_dir.join("Morrow Mail.app");
+            let staging = case_dir.join(".morrow-update-v2.0.0");
+            fs::create_dir_all(target.join("Contents")).unwrap();
+            fs::write(target.join("Contents/version.txt"), b"1.0.0").unwrap();
+            fs::create_dir_all(&staging).unwrap();
+            #[cfg(unix)]
+            {
+                fs::set_permissions(&case_dir, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            (target, staging)
+        };
+
+        // 1. Post-swap failed with previous.app or candidate.app must stay locked.
+        for (label, trace_dir) in [
+            ("failed-with-backup", "previous.app"),
+            ("failed-with-candidate", "candidate.app"),
+        ] {
+            let (target, staging) = make_case(label);
+            fs::create_dir_all(staging.join(trace_dir).join("Contents")).unwrap();
+            fs::write(
+                staging.join(trace_dir).join("Contents/version.txt"),
+                b"1.0.0",
+            )
+            .unwrap();
+            write_journal(
+                &staging,
+                JournalEntry {
+                    state: "failed",
+                    version: manifest.version(),
+                    target: &target,
+                    sha256: manifest.sha256(),
+                    size: manifest.size(),
+                    bytes_written: manifest.size(),
+                    reason: Some("artifact-verification-failed"),
+                },
+            )
+            .unwrap();
+            let err =
+                run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key).unwrap_err();
+            assert!(err.to_string().contains("recovery files retained"), "{err}");
+            assert!(staging.join(trace_dir).is_dir());
+        }
+
+        // 2. Swap-phase failed reason (rename-target-to-backup-failed) must stay locked.
+        {
+            let (target, staging) = make_case("failed-rename-backup");
+            write_journal(
+                &staging,
+                JournalEntry {
+                    state: "failed",
+                    version: manifest.version(),
+                    target: &target,
+                    sha256: manifest.sha256(),
+                    size: manifest.size(),
+                    bytes_written: manifest.size(),
+                    reason: Some("rename-target-to-backup-failed"),
+                },
+            )
+            .unwrap();
+            let err =
+                run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key).unwrap_err();
+            assert!(err.to_string().contains("recovery files retained"), "{err}");
+        }
+
+        // 3. swapping, launched, and rolled-back must remain blocked by recovery lock.
+        for (label, state) in [
+            ("state-swapping", "swapping"),
+            ("state-launched", "launched"),
+            ("state-rolled-back", "rolled-back"),
+        ] {
+            let (target, staging) = make_case(label);
+            write_journal(
+                &staging,
+                JournalEntry {
+                    state,
+                    version: manifest.version(),
+                    target: &target,
+                    sha256: manifest.sha256(),
+                    size: manifest.size(),
+                    bytes_written: manifest.size(),
+                    reason: None,
+                },
+            )
+            .unwrap();
+            let err =
+                run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key).unwrap_err();
+            if state == "swapping" {
+                assert_eq!(err, RECOVERY_REQUIRED);
+            } else {
+                assert!(err.to_string().contains("recovery files retained"), "{err}");
+            }
+            assert_eq!(
+                fs::read(target.join("Contents/version.txt")).unwrap(),
+                b"1.0.0"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
