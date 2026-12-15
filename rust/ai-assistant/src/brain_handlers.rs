@@ -42,19 +42,39 @@ pub fn on_demand_refusal() -> Value {
     }))
 }
 
-fn writing_key(item: &Value, index: usize) -> String {
+fn row_key(section_id: &str, item: &Value, index: usize) -> String {
     item.get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| format!("how-you-write:{index}"), ToOwned::to_owned)
+        .map_or_else(|| format!("{section_id}:{index}"), ToOwned::to_owned)
+}
+
+fn writing_key(item: &Value, index: usize) -> String {
+    row_key("how-you-write", item, index)
+}
+
+fn with_optional_enabled(mut row: Value, item: &Value) -> Value {
+    if let Some(enabled) = item.get("enabled").and_then(Value::as_bool) {
+        row["enabled"] = json!(enabled);
+    }
+    row
+}
+
+fn active_writing_brief(store: &BrainStore) -> String {
+    let mut filtered = store.clone();
+    if let Some(writing) = filtered
+        .generated
+        .as_mut()
+        .and_then(|g| g.get_mut("writing"))
+        .and_then(Value::as_array_mut)
+    {
+        writing.retain(|item| item.get("enabled").and_then(Value::as_bool) != Some(false));
+    }
+    filtered.writing_brief()
 }
 
 fn row_obj(section_id: &str, index: usize, item: &Value, default_source: &str) -> Value {
-    let id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| format!("{section_id}:{index}"), ToOwned::to_owned);
+    let id = row_key(section_id, item, index);
     let label = item.get("label").and_then(Value::as_str).unwrap_or("");
     let value = item
         .as_str()
@@ -64,7 +84,10 @@ fn row_obj(section_id: &str, index: usize, item: &Value, default_source: &str) -
         .get("source")
         .and_then(Value::as_str)
         .unwrap_or(default_source);
-    json!({ "id": id, "label": label, "value": value, "source": source })
+    with_optional_enabled(
+        json!({ "id": id, "label": label, "value": value, "source": source }),
+        item,
+    )
 }
 
 fn recent_mail_rows(profile_dir: Option<&Path>) -> Vec<Value> {
@@ -121,7 +144,10 @@ pub fn persona_from(
                 .as_str()
                 .or_else(|| item.get("value").and_then(Value::as_str))
                 .unwrap_or("");
-            writing_rows.push(json!({ "id": id, "label": "", "value": value, "source": "auto" }));
+            writing_rows.push(with_optional_enabled(
+                json!({ "id": id, "label": "", "value": value, "source": "auto" }),
+                item,
+            ));
         }
     }
 
@@ -449,7 +475,15 @@ pub fn refresh_or_rebuild(
         .map(|(i, (id, email))| json!({ "id": format!("identity:email:{i}"), "accountId": id, "value": email }))
         .collect();
 
-    store.generated = Some(json!({
+    let mut latest = BrainStore::load(ai_dir);
+    let latest_attempt_ms = parse_iso_opt(latest.refresh_attempt_at.as_deref());
+    let our_attempt_ms = parse_iso_opt(store.refresh_attempt_at.as_deref());
+    if our_attempt_ms > latest_attempt_ms
+        || (latest.refresh_attempt_at.is_none() && store.refresh_attempt_at.is_some())
+    {
+        latest.refresh_attempt_at = store.refresh_attempt_at;
+    }
+    latest.generated = Some(json!({
         "ownerName": owner_name,
         "emailsAnalyzed": sample.len(),
         "updatedAt": updated_at,
@@ -465,8 +499,8 @@ pub fn refresh_or_rebuild(
             "Rebuilt a distilled persona from {sent_count} sent and {inbox_count} inbox messages."
         )
     };
-    store.push_activity(mode, &detail);
-    if let Err(err) = store.save(ai_dir) {
+    latest.push_activity(mode, &detail);
+    if let Err(err) = latest.save(ai_dir) {
         emit_job_failure(host, is_refresh, &err);
         return ok(json!({ "accepted": false, "mode": mode, "error": err }));
     }
@@ -551,22 +585,36 @@ pub fn set_writing_rule(
             break;
         }
     }
-    if !found_user {
-        if let Some(t) = next_text {
-            if let Some(gen_writing) = store
-                .generated
-                .as_mut()
-                .and_then(|g| g.get_mut("writing"))
-                .and_then(Value::as_array_mut)
-            {
-                for (i, item) in gen_writing.iter_mut().enumerate() {
-                    if writing_key(item, i) == item_id {
-                        if item.is_object() {
+    if !found_user && (next_text.is_some() || enabled.is_some()) {
+        if let Some(gen_writing) = store
+            .generated
+            .as_mut()
+            .and_then(|g| g.get_mut("writing"))
+            .and_then(Value::as_array_mut)
+        {
+            for (i, item) in gen_writing.iter_mut().enumerate() {
+                let key = writing_key(item, i);
+                if key == item_id {
+                    if item.is_object() {
+                        if let Some(t) = next_text {
                             item["value"] = json!(t);
-                        } else {
+                        }
+                        if let Some(en) = enabled {
+                            item["enabled"] = json!(en);
+                        }
+                    } else {
+                        let val = next_text.or_else(|| item.as_str()).unwrap_or("").to_owned();
+                        if let Some(en) = enabled {
+                            *item = json!({
+                                "id": key,
+                                "value": val,
+                                "enabled": en,
+                            });
+                        } else if let Some(t) = next_text {
                             *item = json!(t);
                         }
                     }
+                    break;
                 }
             }
         }
@@ -610,10 +658,7 @@ pub fn forget_or_delete_rule(
                 if let Some(rows) = sec.get_mut("rows").and_then(Value::as_array_mut) {
                     let mut idx = 0usize;
                     rows.retain(|item| {
-                        let id = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map_or_else(|| format!("{sec_id}:{idx}"), ToOwned::to_owned);
+                        let id = row_key(&sec_id, item, idx);
                         idx += 1;
                         id != item_id
                     });
@@ -835,12 +880,12 @@ pub fn fix_item(
                         let sec_id = sec["id"].as_str().unwrap_or("section").to_owned();
                         if let Some(rows) = sec.get_mut("rows").and_then(Value::as_array_mut) {
                             for (i, item) in rows.iter_mut().enumerate() {
-                                let id = item
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .map_or_else(|| format!("{sec_id}:{i}"), ToOwned::to_owned);
-                                if id == item_id {
-                                    item["value"] = json!(text);
+                                if row_key(&sec_id, item, i) == item_id {
+                                    if item.is_object() {
+                                        item["value"] = json!(text);
+                                    } else {
+                                        *item = json!(text);
+                                    }
                                     wrote = true;
                                     break;
                                 }
@@ -1376,7 +1421,7 @@ pub fn execute_skill(
         "instruction": clip_str(&skill.instruction, MAX_SKILL_INSTRUCTION),
         "movesAllowed": skill.moves,
         "categories": brain.categories,
-        "writingRules": brain.writing_brief(),
+        "writingRules": active_writing_brief(&brain),
         "notes": read_memory(ai_dir)["notes"],
         "person": person,
         "calendarNote": note,
@@ -1465,12 +1510,22 @@ pub fn execute_skill(
                         sched["lastError"] = json!("");
                     }
                 }
+            }
+            if let Err(e) = store.save(ai_dir) {
+                if scheduled {
+                    host.emit_event(
+                        "emailBrain:scheduleFired",
+                        json!({ "skillId": skill_id, "accepted": false, "error": e }),
+                    );
+                }
+                return Err(("ai-error".into(), e));
+            }
+            if scheduled {
                 host.emit_event(
                     "emailBrain:scheduleFired",
                     json!({ "skillId": skill_id, "accepted": true, "result": result }),
                 );
             }
-            let _ = store.save(ai_dir);
             Ok(result)
         }
         Err(err) => {
@@ -1489,12 +1544,23 @@ pub fn execute_skill(
                         sched["lastError"] = json!(clip_str(&err, 300));
                     }
                 }
+            }
+            if let Err(save_err) = store.save(ai_dir) {
+                let msg = format!("{err} (failed to save skill run: {save_err})");
+                if scheduled {
+                    host.emit_event(
+                        "emailBrain:scheduleFired",
+                        json!({ "skillId": skill_id, "accepted": false, "error": msg }),
+                    );
+                }
+                return Err(("ai-error".into(), msg));
+            }
+            if scheduled {
                 host.emit_event(
                     "emailBrain:scheduleFired",
                     json!({ "skillId": skill_id, "accepted": false, "error": err }),
                 );
             }
-            let _ = store.save(ai_dir);
             Ok(json!({
                 "accepted": false,
                 "skillId": skill_id,
@@ -2133,5 +2199,620 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    struct RecordingHost {
+        dir: std::path::PathBuf,
+        events: Vec<(String, Value)>,
+    }
+
+    impl RecordingHost {
+        fn new(dir: &Path) -> Self {
+            Self {
+                dir: dir.to_path_buf(),
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl SpokeHost for RecordingHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, channel: &str, payload: Value) {
+            self.events.push((channel.to_owned(), payload));
+        }
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    fn test_ai_cfg(port: u16) -> AiConfig {
+        AiConfig {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "synthetic-model".into(),
+            api_key: "synthetic-key".into(),
+            auth_mode: "api_key".into(),
+            chatgpt_model: String::new(),
+            chatgpt_endpoint: String::new(),
+        }
+    }
+
+    fn write_test_background_consent(dir: &Path, cfg: &AiConfig) {
+        let dest = format!("{}/chat/completions", cfg.base_url);
+        let fp_input = json!([
+            "scoped-ai-use-v1",
+            "api_key",
+            dest,
+            cfg.model,
+            "",
+            cfg.api_key
+        ])
+        .to_string();
+        let fp = crate::consent_client::sha256_hex(fp_input.as_bytes());
+        std::fs::write(
+            dir.join("ai-consent.json"),
+            json!({
+                "id": "grant-1",
+                "format": "ai-background-v1",
+                "background": true,
+                "manual": true,
+                "scopes": { "core": 1, "timeline": 1, "case": 1, "background": 1 },
+                "fingerprint": fp
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn seed_test_mailbox(dir: &Path) {
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid');
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 from_display_name TEXT, from_address TEXT
+             );
+             INSERT INTO messages (
+                 id, account_id, folder_path, uid, uid_validity, thread_id,
+                 subject, snippet, from_addr, to_json, date_iso, list_sort_ts,
+                 from_display_name, from_address
+             ) VALUES (
+                 'm-1', 'acct-1', 'INBOX', 1, 1, 'th-1',
+                 'Project timeline', 'Can we confirm Tuesday?', 'Sender <sender@example.invalid>',
+                 '[\"owner@example.invalid\"]', '2026-12-10T09:00:00Z', 1765357200000,
+                 'Sender', 'sender@example.invalid'
+             );",
+        )
+        .unwrap();
+    }
+
+    struct StubAiServer {
+        port: u16,
+        requests: Arc<Mutex<Vec<Value>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl StubAiServer {
+        fn start<F>(mut handler: F) -> Self
+        where
+            F: FnMut(&Value) -> (u16, String) + Send + 'static,
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let requests_c = Arc::clone(&requests);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !stop_c.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut raw = Vec::new();
+                            let mut buf = [0u8; 4096];
+                            let header_end = loop {
+                                let n = stream.read(&mut buf).unwrap_or(0);
+                                if n == 0 {
+                                    break None;
+                                }
+                                raw.extend_from_slice(&buf[..n]);
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break Some(pos + 4);
+                                }
+                            };
+                            let req_json = if let Some(h_end) = header_end {
+                                let hdr = String::from_utf8_lossy(&raw[..h_end]);
+                                let cl = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                while raw.len() < h_end + cl {
+                                    let n = stream.read(&mut buf).unwrap_or(0);
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    raw.extend_from_slice(&buf[..n]);
+                                }
+                                serde_json::from_slice::<Value>(&raw[h_end..]).unwrap_or(json!({}))
+                            } else {
+                                json!({})
+                            };
+                            requests_c.lock().unwrap().push(req_json.clone());
+                            let (status, body) = handler(&req_json);
+                            let reason = if status == 200 { "OK" } else { "Error" };
+                            let http = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(http.as_bytes());
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for StubAiServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn fix_item_and_forget_handle_string_and_empty_id_section_rows() {
+        let dir = TempDir::new().unwrap();
+        let store = BrainStore {
+            generated: Some(json!({
+                "ownerName": "Owner",
+                "updatedAt": "2026-12-10T09:00:00Z",
+                "sections": [{
+                    "id": "work-patterns",
+                    "title": "Work patterns",
+                    "rows": [
+                        "Sends brief updates",
+                        { "id": "", "label": "Hours", "value": "Morning" },
+                        { "id": "wp:keep", "label": "Cadence", "value": "Daily" }
+                    ]
+                }]
+            })),
+            ..Default::default()
+        };
+        store.save(dir.path()).unwrap();
+
+        let mut call_num = 0usize;
+        let server = StubAiServer::start(move |_| {
+            call_num += 1;
+            let reply = if call_num == 1 {
+                "Sends concise daily updates"
+            } else {
+                "Early mornings"
+            };
+            (
+                200,
+                json!({ "choices": [{ "message": { "content": reply } }] }).to_string(),
+            )
+        });
+        let cfg = test_ai_cfg(server.port);
+        let mut host = RecordingHost::new(dir.path());
+
+        let fix_str = fix_item(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "work-patterns:0", "value": "Sends brief updates", "prompt": "Tighten" }),
+        );
+        assert_eq!(fix_str["value"]["success"], json!(true));
+        assert_eq!(
+            fix_str["value"]["data"]["value"],
+            json!("Sends concise daily updates")
+        );
+
+        let fix_empty_id = fix_item(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "work-patterns:1", "value": "Morning", "prompt": "Clarify" }),
+        );
+        assert_eq!(fix_empty_id["value"]["success"], json!(true));
+        assert_eq!(
+            fix_empty_id["value"]["data"]["value"],
+            json!("Early mornings")
+        );
+
+        let after_fix = BrainStore::load(dir.path());
+        let rows = after_fix.generated.as_ref().unwrap()["sections"][0]["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows[0], json!("Sends concise daily updates"));
+        assert_eq!(rows[1]["value"], json!("Early mornings"));
+        assert_eq!(rows[1]["label"], json!("Hours"));
+
+        // Negative: stale value / missing itemId fails without calling the model or mutating store.
+        let reqs_before = server.requests.lock().unwrap().len();
+        let stale = fix_item(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "work-patterns:0", "value": "Outdated", "prompt": "Tighten" }),
+        );
+        assert_eq!(stale["value"]["success"], json!(false));
+        let missing = fix_item(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "work-patterns:99", "prompt": "Tighten" }),
+        );
+        assert_eq!(missing["value"]["success"], json!(false));
+        assert_eq!(server.requests.lock().unwrap().len(), reqs_before);
+
+        // Forget empty-id row via synthesized fallback id while preserving sibling rows.
+        let forgot = forget_or_delete_rule(
+            &mut host,
+            dir.path(),
+            "emailBrain:forgetItem",
+            &json!({ "itemId": "work-patterns:1" }),
+        );
+        assert_eq!(forgot["value"]["success"], json!(true));
+        let after_forget = BrainStore::load(dir.path());
+        let rows_after = after_forget.generated.as_ref().unwrap()["sections"][0]["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows_after.len(), 2);
+        assert_eq!(rows_after[0], json!("Sends concise daily updates"));
+        assert_eq!(rows_after[1]["id"], json!("wp:keep"));
+    }
+
+    #[test]
+    fn refresh_or_rebuild_preserves_concurrent_user_updates_across_completion() {
+        let dir = TempDir::new().unwrap();
+        seed_test_mailbox(dir.path());
+        let initial = BrainStore {
+            user_rules: vec![json!({ "id": "how-you-write:user:init", "value": "Initial rule" })],
+            ..Default::default()
+        };
+        initial.save(dir.path()).unwrap();
+
+        let dir_for_srv = dir.path().to_path_buf();
+        let server = StubAiServer::start(move |_| {
+            let mut concurrent_host = RecordingHost::new(&dir_for_srv);
+            let dummy_cfg = AiConfig {
+                base_url: String::new(),
+                model: String::new(),
+                api_key: String::new(),
+                auth_mode: "api_key".into(),
+                chatgpt_model: String::new(),
+                chatgpt_endpoint: String::new(),
+            };
+            let _ = set_writing_rule(
+                &mut concurrent_host,
+                &dir_for_srv,
+                &dir_for_srv,
+                &dummy_cfg,
+                &json!({ "itemId": "how-you-write:user:init", "text": "Updated initial rule" }),
+            );
+            let _ = add_writing_rule(
+                &mut concurrent_host,
+                &dir_for_srv,
+                &dir_for_srv,
+                &dummy_cfg,
+                &json!({ "text": "Concurrent added rule" }),
+            );
+            let _ = save_categories(
+                &dir_for_srv,
+                &json!({
+                    "categories": [
+                        { "id": "needs-you", "name": "Needs You", "description": "Updated concurrently", "collapseView": false }
+                    ]
+                }),
+            );
+            let content = json!({
+                "ownerName": "Owner",
+                "writing": ["Keep updates crisp"],
+                "sections": [{ "id": "work-patterns", "title": "Work patterns", "rows": ["Morning replies"] }],
+                "voiceQuotes": ["Thanks, Owner"]
+            })
+            .to_string();
+            (
+                200,
+                json!({ "choices": [{ "message": { "content": content } }] }).to_string(),
+            )
+        });
+        let cfg = test_ai_cfg(server.port);
+        write_test_background_consent(dir.path(), &cfg);
+        let mut host = RecordingHost::new(dir.path());
+
+        let res = refresh_or_rebuild(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({}),
+            "refresh",
+        );
+        assert_eq!(res["value"]["data"]["accepted"], json!(true));
+        assert_eq!(res["value"]["data"]["completed"], json!(true));
+
+        let saved = BrainStore::load(dir.path());
+        assert!(saved.refresh_attempt_at.is_some());
+        assert_eq!(
+            saved.generated.as_ref().unwrap()["ownerName"],
+            json!("Owner")
+        );
+        assert_eq!(saved.user_rules.len(), 2);
+        assert_eq!(saved.user_rules[0]["value"], json!("Updated initial rule"));
+        assert_eq!(saved.user_rules[1]["value"], json!("Concurrent added rule"));
+        assert_eq!(saved.categories[0].description, "Updated concurrently");
+
+        // Negative: if brain.json cannot be saved on write-back, report failure without emitting updated.
+        let fail_dir = TempDir::new().unwrap();
+        seed_test_mailbox(fail_dir.path());
+        let fail_path = fail_dir.path().to_path_buf();
+        let fail_server = StubAiServer::start(move |_| {
+            std::fs::create_dir_all(fail_path.join("brain.json")).unwrap();
+            let content = json!({
+                "ownerName": "Owner",
+                "writing": ["Keep updates crisp"],
+                "sections": [],
+                "voiceQuotes": []
+            })
+            .to_string();
+            (
+                200,
+                json!({ "choices": [{ "message": { "content": content } }] }).to_string(),
+            )
+        });
+        let fail_cfg = test_ai_cfg(fail_server.port);
+        let mut fail_host = RecordingHost::new(fail_dir.path());
+        let failed = refresh_or_rebuild(
+            &mut fail_host,
+            fail_dir.path(),
+            fail_dir.path(),
+            &fail_cfg,
+            &json!({ "source": "manual" }),
+            "refresh",
+        );
+        assert_eq!(failed["value"]["data"]["accepted"], json!(false));
+        assert!(failed["value"]["data"]["error"].as_str().is_some());
+        assert!(!fail_host
+            .events
+            .iter()
+            .any(|(ch, _)| ch == "emailBrain:updated"));
+    }
+
+    #[test]
+    fn set_writing_rule_toggles_enabled_on_generated_writing_and_skill_brief() {
+        let dir = TempDir::new().unwrap();
+        seed_test_mailbox(dir.path());
+        let store = BrainStore {
+            generated: Some(json!({
+                "ownerName": "Owner",
+                "writing": [
+                    "Keep replies short",
+                    { "id": "gen-w-1", "value": "Use bullet points" }
+                ],
+                "sections": []
+            })),
+            ..Default::default()
+        };
+        store.save(dir.path()).unwrap();
+
+        let server = StubAiServer::start(|_| {
+            let content = json!({
+                "title": "Morning Brief",
+                "summary": "All caught up.",
+                "sections": [],
+                "drafts": [],
+                "moves": [],
+                "followUps": []
+            })
+            .to_string();
+            (
+                200,
+                json!({ "choices": [{ "message": { "content": content } }] }).to_string(),
+            )
+        });
+        let cfg = test_ai_cfg(server.port);
+        let mut host = RecordingHost::new(dir.path());
+
+        let disabled = set_writing_rule(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "how-you-write:0", "enabled": false }),
+        );
+        assert_eq!(disabled["value"]["success"], json!(true));
+        let persisted = BrainStore::load(dir.path());
+        let gen_writing = persisted.generated.as_ref().unwrap()["writing"]
+            .as_array()
+            .unwrap();
+        assert_eq!(gen_writing[0]["value"], json!("Keep replies short"));
+        assert_eq!(gen_writing[0]["enabled"], json!(false));
+        let rows = disabled["value"]["data"]["persona"]["profile"]["sections"][0]["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows[0]["enabled"], json!(false));
+
+        // Negative: disabled generated.writing rule must NOT appear in execute_skill writingRules.
+        let run1 = execute_skill(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "skillId": "morning-brief" }),
+        )
+        .unwrap();
+        assert_eq!(run1["accepted"], json!(true));
+        {
+            let reqs = server.requests.lock().unwrap();
+            let user_json: Value =
+                serde_json::from_str(reqs[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let rules = user_json["writingRules"].as_str().unwrap();
+            assert!(!rules.contains("Keep replies short"));
+            assert!(rules.contains("- Use bullet points"));
+        }
+
+        // Positive: re-enable with updated text and verify active brief includes it again.
+        let reenabled = set_writing_rule(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "itemId": "how-you-write:0", "text": "Keep replies very short", "enabled": true }),
+        );
+        assert_eq!(reenabled["value"]["success"], json!(true));
+        let run2 = execute_skill(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "skillId": "morning-brief" }),
+        )
+        .unwrap();
+        assert_eq!(run2["accepted"], json!(true));
+        let reqs = server.requests.lock().unwrap();
+        let user_json2: Value =
+            serde_json::from_str(reqs[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let rules2 = user_json2["writingRules"].as_str().unwrap();
+        assert!(rules2.contains("- Keep replies very short"));
+        assert!(rules2.contains("- Use bullet points"));
+    }
+
+    #[test]
+    fn execute_skill_propagates_store_save_failure_without_returning_unpersisted_proposals() {
+        let dir = TempDir::new().unwrap();
+        seed_test_mailbox(dir.path());
+        let return_ok = Arc::new(AtomicBool::new(true));
+        let return_ok_c = Arc::clone(&return_ok);
+        let server = StubAiServer::start(move |_| {
+            if return_ok_c.load(Ordering::Relaxed) {
+                let content = json!({
+                    "title": "Organize Inbox",
+                    "summary": "Propose one move.",
+                    "sections": [],
+                    "drafts": [],
+                    "moves": [{ "messageId": "m-1", "labelName": "Needs You", "reason": "Asks for confirmation" }],
+                    "followUps": []
+                })
+                .to_string();
+                (
+                    200,
+                    json!({ "choices": [{ "message": { "content": content } }] }).to_string(),
+                )
+            } else {
+                (
+                    500,
+                    json!({ "error": { "message": "upstream failure" } }).to_string(),
+                )
+            }
+        });
+        let cfg = test_ai_cfg(server.port);
+        write_test_background_consent(dir.path(), &cfg);
+        // Force AgentStore::save to fail cleanly by making agent.json a directory.
+        std::fs::create_dir_all(dir.path().join("agent.json")).unwrap();
+
+        let mut host = RecordingHost::new(dir.path());
+        let failed_ok_branch = run_skill(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "skillId": "organize-inbox", "source": "schedule" }),
+        );
+        assert_eq!(failed_ok_branch["value"]["success"], json!(false));
+        assert_eq!(
+            failed_ok_branch["value"]["error"]["code"],
+            json!("ai-error")
+        );
+        assert!(!host
+            .events
+            .iter()
+            .any(|(ch, p)| ch == "emailBrain:scheduleFired" && p["accepted"] == json!(true)));
+
+        // Negative Err(err) branch also must propagate AgentStore::save failure.
+        return_ok.store(false, Ordering::Relaxed);
+        let failed_err_branch = run_skill(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "skillId": "organize-inbox", "source": "schedule" }),
+        );
+        assert_eq!(failed_err_branch["value"]["success"], json!(false));
+        assert_eq!(
+            failed_err_branch["value"]["error"]["code"],
+            json!("ai-error")
+        );
+
+        // Positive: once agent.json is writable, proposals persist and succeed.
+        std::fs::remove_dir_all(dir.path().join("agent.json")).unwrap();
+        return_ok.store(true, Ordering::Relaxed);
+        let succeeded = run_skill(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "skillId": "organize-inbox" }),
+        );
+        assert_eq!(succeeded["value"]["success"], json!(true));
+        assert_eq!(succeeded["value"]["data"]["accepted"], json!(true));
+        assert_eq!(
+            succeeded["value"]["data"]["proposals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(AgentStore::load(dir.path()).proposals.len(), 1);
     }
 }
