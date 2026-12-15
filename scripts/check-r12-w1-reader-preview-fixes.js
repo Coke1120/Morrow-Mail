@@ -2,7 +2,7 @@
 // 1. [P1] reader-links.js: external dialog.close() (e.g. notification dismissal) clears dialog ref & removes DOM node so trigger reopens cleanly
 // 2. [P1] receipt-pdf-preview.css: 3-row grid (auto auto minmax(0, 1fr)), #stage position: relative, .pdf-preview-controls styles (no collapse/overlap)
 // 3. [P2] pdf-preview.js (+ bundle): jumping via go(N) keeps scrollTop and pageInput anchored to N while earlier pages insert/resize in background (until manual user scroll)
-// 4. [P2/P3] reader-quote-fold.js: foldPlain strips leading/trailing blank lines (keeping non-empty indentation) without empty <p>; foldHtml checks element's own hidden style rather than ancestor checkVisibility()
+// 4. [P2/P3] reader-quote-fold.js: Thunderbird-style always-expanded blockquote.reader-quote-block[data-quote-depth] bars with prefix stripping, nested > stack, '-- ' signature & 4-space code exemption, and hidden quote skipping
 // 5. [P2] mail-html-sanitizer.js: (a) remoteImages=false removes blocked url() layers cleanly at top-level commas without dangling commas; (b) mailStyleRules->mailScopeSelector forwards scopedNames without double .mmail-mmail- / #mmail-mmail-
 // 6. [P2] reader-presentation.js: markDirectProse treats <img> and inline links/spans containing <img> as run breakpoints so images are not wrapped inside 68ch .reader-direct-prose
 // 7. [P3] reader-navigation.js: history.remove(entry) resets cursor=-1 on empty list and converges safely when removing index===cursor without out-of-bounds or promoting Forward to Back
@@ -332,31 +332,75 @@ async function testBug4ReaderQuoteFoldJsdom() {
     const ctx = dom.getInternalVMContext();
     vm.runInContext(fs.readFileSync(path.join(root, "renderer", "reader-quote-fold.js"), "utf8"), ctx);
 
-    // 4a. foldPlain with leading/trailing blank lines and 4-space indented code line
+    // 4a. stylePlain with leading/trailing blank lines and 4-space indented code line
     const plainText = "\n  \n> First quoted line\nReply line\n    > inner indented code\n\n\n    > code line stays unfolded\n> Second quote\n  \n";
     const plainRoot = document.getElementById("plain-body");
     const paragraphs = plainText.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
-    for (const part of paragraphs) {
+    for (const [idx, part] of paragraphs.entries()) {
       const p = document.createElement("p");
+      p.dataset.nodeId = `n${idx}`;
       p.textContent = part;
       plainRoot.appendChild(p);
     }
     window.morrowReaderQuoteFold.mount(plainRoot, plainText);
 
+    assert.equal(plainRoot.querySelectorAll("details.reader-quote-fold").length, 0, "no details.reader-quote-fold accordion created");
     const emptyPs = Array.from(plainRoot.querySelectorAll("p")).filter((p) => p.textContent === "");
-    assert.equal(emptyPs.length, 0, "foldPlain must not create empty <p> around <details>");
-    const foldedPlain = Array.from(plainRoot.querySelectorAll("details.reader-quote-fold"));
-    assert.equal(foldedPlain.length, 2, "both quote blocks fold into <details>");
-    assert.equal(foldedPlain[0].textContent, "> First quoted line");
-    assert.equal(foldedPlain[1].textContent, "> Second quote");
+    assert.equal(emptyPs.length, 0, "stylePlain must not create empty <p>");
+    const quotedPlain = Array.from(plainRoot.querySelectorAll("blockquote.reader-quote-block"));
+    assert.equal(quotedPlain.length, 2, "both quote blocks render as blockquote.reader-quote-block");
+    assert.deepEqual(quotedPlain.map((q) => q.dataset.quoteDepth), ["1", "1"]);
+    assert.deepEqual(quotedPlain.map((q) => q.textContent), ["First quoted line", "Second quote"]);
     const unfoldedPs = Array.from(plainRoot.querySelectorAll(":scope > p")).map((p) => p.textContent);
     assert.deepEqual(
       unfoldedPs,
       ["Reply line\n    > inner indented code", "> code line stays unfolded"],
-      "4-space indented code stays unfolded and non-first line indentation is preserved",
+      "4-space indented code stays unquoted and non-first line indentation is preserved",
     );
 
-    // Signature quote stays unfolded
+    // 4a-extra: multi-level >, >>, >>> continuous nesting, empty '>' spacer, and > >100ms guard
+    const nestedRoot = document.createElement("div");
+    nestedRoot.className = "body is-plain";
+    const nestedText = "> Level 1\n>> Level 2\n>>> Level 3\n> Back to 1\n\n>> Upper\n>\n>> Lower\n\n> >100ms\n> >_<\n>     kept indent";
+    for (const [idx, part] of nestedText.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean).entries()) {
+      const p = document.createElement("p");
+      p.dataset.nodeId = `n${idx}`;
+      p.textContent = part;
+      nestedRoot.appendChild(p);
+    }
+    window.morrowReaderQuoteFold.mount(nestedRoot, nestedText);
+    assert.equal(nestedRoot.querySelectorAll("details").length, 0);
+    assert.equal(
+      Array.from(nestedRoot.querySelectorAll("p")).filter((p) => p.textContent === "").length,
+      0,
+      "empty quote lines must use .reader-quote-spacer, never empty <p>",
+    );
+    const outerQuotes = Array.from(nestedRoot.querySelectorAll(":scope > blockquote.reader-quote-block"));
+    assert.equal(outerQuotes.length, 3, "three paragraphs produce three top-level outer quote blocks");
+    assert.deepEqual(outerQuotes.map((q) => q.dataset.quoteDepth), ["1", "1", "1"]);
+    const firstOuterChildren = Array.from(outerQuotes[0].children);
+    assert.equal(firstOuterChildren[0].tagName, "P");
+    assert.equal(firstOuterChildren[0].textContent, "Level 1");
+    assert.equal(firstOuterChildren[0].dataset.nodeId, "n0");
+    assert.equal(firstOuterChildren[1].tagName, "BLOCKQUOTE");
+    assert.equal(firstOuterChildren[1].dataset.quoteDepth, "2");
+    assert.equal(firstOuterChildren[1].querySelector('blockquote[data-quote-depth="3"]')?.textContent, "Level 3");
+    assert.equal(firstOuterChildren[2].tagName, "P");
+    assert.equal(firstOuterChildren[2].textContent, "Back to 1");
+    assert.equal(firstOuterChildren[2].hasAttribute("data-node-id"), false, "split segments must not duplicate data-node-id");
+
+    const spacerChildren = Array.from(outerQuotes[1].children);
+    assert.deepEqual(spacerChildren.map((el) => el.tagName), ["BLOCKQUOTE", "DIV", "BLOCKQUOTE"]);
+    assert.equal(spacerChildren[0].dataset.quoteDepth, "2");
+    assert.equal(spacerChildren[0].textContent, "Upper");
+    assert.equal(spacerChildren[1].className, "reader-quote-spacer");
+    assert.equal(spacerChildren[2].dataset.quoteDepth, "2");
+    assert.equal(spacerChildren[2].textContent, "Lower");
+
+    assert.equal(outerQuotes[2].querySelectorAll("blockquote").length, 0, "> >100ms and > >_< stay at depth 1");
+    assert.equal(outerQuotes[2].textContent, ">100ms\n>_<\n    kept indent");
+
+    // Signature quote stays unquoted
     const sigRoot = document.createElement("div");
     const sigText = "Hi\n\n-- \n> signature quote";
     for (const part of sigText.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean)) {
@@ -365,9 +409,9 @@ async function testBug4ReaderQuoteFoldJsdom() {
       sigRoot.appendChild(p);
     }
     window.morrowReaderQuoteFold.mount(sigRoot, sigText);
-    assert.equal(sigRoot.querySelectorAll("details").length, 0, "quotes after '-- ' signature marker stay unfolded");
+    assert.equal(sigRoot.querySelectorAll("details, .reader-quote-block").length, 0, "quotes after '-- ' signature marker stay unquoted");
 
-    // 4b. foldHtml inside hidden [data-mail-layout="window"] > #reader-area
+    // 4b. styleHtml inside hidden [data-mail-layout="window"] > #reader-area
     const htmlRoot = document.getElementById("html-body");
     htmlRoot.innerHTML = [
       "<blockquote>Visible quote inside hidden reader-area</blockquote>",
@@ -377,11 +421,26 @@ async function testBug4ReaderQuoteFoldJsdom() {
       "<blockquote hidden>Hidden attribute quote</blockquote>",
       '<div style="display:none"><blockquote>Nested inside hidden div inside body</blockquote></div>',
     ].join("");
-    // Note: in JSDOM checkVisibility might not exist, or might return false if polyfilled; exercise real logic
     window.morrowReaderQuoteFold.mount(htmlRoot, null);
-    const foldedHtml = Array.from(htmlRoot.querySelectorAll("details.reader-quote-fold"));
-    assert.equal(foldedHtml.length, 1, "only non-hidden blockquote inside hidden ancestor folds");
-    assert.equal(foldedHtml[0].querySelector("blockquote").textContent, "Visible quote inside hidden reader-area");
+    assert.equal(htmlRoot.querySelectorAll("details.reader-quote-fold").length, 0);
+    const markedHtml = Array.from(htmlRoot.querySelectorAll("blockquote.reader-quote-block"));
+    assert.equal(markedHtml.length, 1, "only non-hidden blockquote inside hidden reader-area gets marked");
+    assert.equal(markedHtml[0].dataset.quoteDepth, "1");
+    assert.equal(markedHtml[0].textContent, "Visible quote inside hidden reader-area");
+    const unmarkedHtml = Array.from(htmlRoot.querySelectorAll("blockquote:not(.reader-quote-block)"));
+    assert.equal(unmarkedHtml.length, 5, "all 5 hidden blockquotes remain unmarked");
+
+    // 4b-extra: 6-level nested HTML blockquotes cycle depth 1..5,1 and mark level 6 .reader-quote-deep without <details>
+    const sixRoot = document.createElement("div");
+    sixRoot.className = "body is-html";
+    sixRoot.innerHTML =
+      "<blockquote>L1<blockquote>L2<blockquote>L3<blockquote>L4<blockquote>L5<blockquote>L6</blockquote></blockquote></blockquote></blockquote></blockquote></blockquote>";
+    window.morrowReaderQuoteFold.mount(sixRoot, null);
+    assert.equal(sixRoot.querySelectorAll("details").length, 0);
+    const sixQuotes = Array.from(sixRoot.querySelectorAll("blockquote.reader-quote-block"));
+    assert.equal(sixQuotes.length, 6);
+    assert.deepEqual(sixQuotes.map((q) => q.dataset.quoteDepth), ["1", "2", "3", "4", "5", "1"]);
+    assert.deepEqual(sixQuotes.map((q) => q.classList.contains("reader-quote-deep")), [false, false, false, false, false, true]);
   } finally {
     dom.window.close();
   }
@@ -808,6 +867,31 @@ async function runCdpTests() {
             from: "sender2@example.test", to: ["me@imap.test"], bodyEpoch: 1, bodyComplete: true,
             textBody: "\\n  \\n> Quoted start\\nMiddle text\\n\\n\\n    > Indented code\\n> Quoted end\\n  \\n",
           },
+          "m-nested-html": {
+            id: "m-nested-html", accountId: "imap1", folderId: "INBOX", subject: "Nested HTML Quotes",
+            from: "corp@example.test", to: ["me@imap.test"], bodyEpoch: 1, bodyComplete: true,
+            htmlBody:
+              "<div>Top reply</div>" +
+              '<blockquote style="margin-left:40px;border-left:1px solid #ccc">' +
+                "<p>Level 1 quote</p>" +
+                '<blockquote style="margin-left:40px;border-left:1px solid #ccc">' +
+                  "<p>Level 2 quote</p>" +
+                  '<blockquote style="margin-left:40px;border-left:1px solid #ccc">' +
+                    "<p>Level 3 quote</p>" +
+                    '<blockquote style="margin-left:40px;border-left:1px solid #ccc">' +
+                      "<p>Enterprise Level 4 Body</p>" +
+                      '<p><a href="https://example.com/deep-quote">Deep Quote Link</a></p>' +
+                    "</blockquote>" +
+                  "</blockquote>" +
+                "</blockquote>" +
+              "</blockquote>",
+            textBody: "Fallback nested plain",
+          },
+          "m-nested-plain": {
+            id: "m-nested-plain", accountId: "imap1", folderId: "INBOX", subject: "Nested Plain Quotes",
+            from: "plain@example.test", to: ["me@imap.test"], bodyEpoch: 1, bodyComplete: true,
+            textBody: "> Level 1\\n>> Level 2\\n>>> Level 3\\n> Back to 1\\n\\n> >100ms",
+          },
         };
         window.morrow = {
           on(ch, fn) { listeners.set(ch, fn); },
@@ -819,7 +903,7 @@ async function runCdpTests() {
                 success: true,
                 data: [{
                   id: "imap1", email: "me@imap.test", platform: "imap", mailTransport: "imap", bodyEpoch: 1,
-                  folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox", total: 2 }], more: [] },
+                  folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox", total: Object.keys(window.__emails).length }], more: [] },
                 }],
               };
             }
@@ -914,8 +998,10 @@ async function runCdpTests() {
       );
       document.getElementById("reader").appendChild(hiddenPane);
       window.morrowReaderQuoteFold.mount(hiddenPane, null);
-      const winLayoutFoldCount = hiddenPane.querySelectorAll("details.reader-quote-fold").length;
-      const winLayoutFoldText = hiddenPane.querySelector("details.reader-quote-fold blockquote")?.textContent || "";
+      const winLayoutDetailsCount = hiddenPane.querySelectorAll("details.reader-quote-fold").length;
+      const winLayoutQuoteCount = hiddenPane.querySelectorAll("blockquote.reader-quote-block").length;
+      const winLayoutQuoteDepth = hiddenPane.querySelector("blockquote.reader-quote-block")?.dataset.quoteDepth || "";
+      const winLayoutQuoteText = hiddenPane.querySelector("blockquote.reader-quote-block")?.textContent || "";
       document.getElementById("shell").setAttribute("data-mail-layout", "bottom");
       hiddenPane.remove();
 
@@ -923,7 +1009,66 @@ async function runCdpTests() {
       await openMessage("m-plain", true);
       await new Promise(r => setTimeout(r, 60));
       const plainEmptyPs = [...document.querySelectorAll("#reader .body p")].filter(p => p.textContent === "").length;
-      const plainFolds = document.querySelectorAll("#reader .body details.reader-quote-fold").length;
+      const plainDetailsCount = document.querySelectorAll("#reader .body details.reader-quote-fold").length;
+      const plainQuoteNodes = [...document.querySelectorAll("#reader .body blockquote.reader-quote-block")];
+      const plainQuotes = plainQuoteNodes.length;
+      const plainQuoteTexts = plainQuoteNodes.map(q => q.textContent);
+      const plainLightBar = plainQuoteNodes[0] ? getComputedStyle(plainQuoteNodes[0]).borderLeftColor : "";
+      document.documentElement.setAttribute("data-theme", "dark");
+      const plainDarkBar = plainQuoteNodes[0] ? getComputedStyle(plainQuoteNodes[0]).borderLeftColor : "";
+      document.documentElement.setAttribute("data-theme", "light");
+
+      // Bug 4c in real Chromium: 4-level enterprise HTML blockquote stays expanded, indented <= 64px, searchable & link-listed
+      await openMessage("m-nested-html", true);
+      await new Promise(r => setTimeout(r, 60));
+      const htmlBodyEl = document.querySelector("#reader .body.is-html");
+      const nestedHtmlDetailsCount = htmlBodyEl.querySelectorAll("details.reader-quote-fold").length;
+      const nestedHtmlBlocks = [...htmlBodyEl.querySelectorAll("blockquote.reader-quote-block")];
+      const nestedHtmlDepths = nestedHtmlBlocks.map(q => q.dataset.quoteDepth);
+      const l4Block = nestedHtmlBlocks[3];
+      const l4Rect = l4Block ? l4Block.querySelector("p")?.getBoundingClientRect() : null;
+      const bodyContentLeft = htmlBodyEl.getBoundingClientRect().left + parseFloat(getComputedStyle(htmlBodyEl).paddingLeft || "0");
+      const l4Height = l4Rect ? Math.round(l4Rect.height) : 0;
+      const l4Indent = l4Rect ? Math.round(l4Rect.left - bodyContentLeft) : 999;
+      const htmlLightBars = nestedHtmlBlocks.map(q => getComputedStyle(q).borderLeftColor);
+      document.documentElement.setAttribute("data-theme", "dark");
+      const htmlDarkBars = nestedHtmlBlocks.map(q => getComputedStyle(q).borderLeftColor);
+      document.documentElement.setAttribute("data-theme", "light");
+
+      // reader-links & reader-find directly hit level-4 content
+      document.querySelector("#reader .reader-links-trigger")?.click();
+      const nestedLinks = [...document.querySelectorAll("#reader-links-dialog li code")].map(n => n.textContent);
+      document.querySelector("#reader-links-dialog header button")?.click();
+      await new Promise(r => setTimeout(r, 20));
+      const findTrigger = [...document.querySelectorAll("#reader button")].find(b => b.textContent === "Find in this email");
+      findTrigger?.click();
+      const findForm = document.querySelector("#reader form.reader-find");
+      const findInput = findForm?.querySelector("input");
+      if (findInput) {
+        findInput.value = "Enterprise Level 4 Body";
+        findInput.dispatchEvent(new Event("input", { bubbles: true }));
+        findForm.dispatchEvent(new Event("submit", { cancelable: true }));
+      }
+      const nestedFindStatus = findForm?.querySelector('[role="status"]')?.textContent || "";
+      findForm?.querySelectorAll("button")[2]?.click();
+
+      // Bug 4d in real Chromium: multi-level plain text >, >>, >>> continuous nesting & > >100ms guard
+      await openMessage("m-nested-plain", true);
+      await new Promise(r => setTimeout(r, 60));
+      const nestedPlainOuter = [...document.querySelectorAll("#reader .body.is-plain > blockquote.reader-quote-block")];
+      const nestedPlainOuterCount = nestedPlainOuter.length;
+      const nestedPlainFirstChildren = nestedPlainOuter[0]
+        ? [...nestedPlainOuter[0].children].map(el => el.tagName + ":" + (el.dataset?.quoteDepth || "") + ":" + el.textContent)
+        : [];
+      const nestedPlainGuardText = nestedPlainOuter[1]?.textContent || "";
+      const nestedPlainGuardNestedCount = nestedPlainOuter[1]?.querySelectorAll("blockquote").length ?? -1;
+      document.documentElement.setAttribute("data-theme", "dark");
+      const nestedPlainDarkBars = [
+        nestedPlainOuter[0],
+        nestedPlainOuter[0]?.querySelector('blockquote[data-quote-depth="2"]'),
+        nestedPlainOuter[0]?.querySelector('blockquote[data-quote-depth="3"]'),
+      ].map(el => (el ? getComputedStyle(el).borderLeftColor : ""));
+      document.documentElement.setAttribute("data-theme", "light");
 
       // Bug 7 in real Chromium
       const h = window.morrowReaderNavigation.history();
@@ -944,8 +1089,11 @@ async function runCdpTests() {
         firstOpen, openStateAfterDismiss, domCountAfterClose, secondOpen,
         bgComputed, scInfo,
         imgWidths, imgInDirectProse, linkedAInDirectProse, proseWidths,
-        winLayoutFoldCount, winLayoutFoldText,
-        plainEmptyPs, plainFolds,
+        winLayoutDetailsCount, winLayoutQuoteCount, winLayoutQuoteDepth, winLayoutQuoteText,
+        plainEmptyPs, plainDetailsCount, plainQuotes, plainQuoteTexts, plainLightBar, plainDarkBar,
+        nestedHtmlDetailsCount, nestedHtmlDepths, l4Height, l4Indent, htmlLightBars, htmlDarkBars,
+        nestedLinks, nestedFindStatus,
+        nestedPlainOuterCount, nestedPlainFirstChildren, nestedPlainGuardText, nestedPlainGuardNestedCount, nestedPlainDarkBars,
         navAfterRemoveMid,
         tableCountAfterTwice, tableCell,
       };
@@ -966,10 +1114,32 @@ async function runCdpTests() {
     assert.equal(mainRes.linkedAInDirectProse, false);
     assert.ok(mainRes.imgWidths.length === 2 && mainRes.imgWidths.every((w) => w >= 800), `Expected >=800px images, got ${JSON.stringify(mainRes.imgWidths)}`);
     assert.ok(mainRes.proseWidths.every((w) => w > 0 && w <= 680), `Expected 68ch prose widths <= 680px, got ${JSON.stringify(mainRes.proseWidths)}`);
-    assert.equal(mainRes.winLayoutFoldCount, 1);
-    assert.equal(mainRes.winLayoutFoldText, "Window layout quote");
+    assert.equal(mainRes.winLayoutDetailsCount, 0);
+    assert.equal(mainRes.winLayoutQuoteCount, 1);
+    assert.equal(mainRes.winLayoutQuoteDepth, "1");
+    assert.equal(mainRes.winLayoutQuoteText, "Window layout quote");
     assert.equal(mainRes.plainEmptyPs, 0);
-    assert.equal(mainRes.plainFolds, 2);
+    assert.equal(mainRes.plainDetailsCount, 0);
+    assert.equal(mainRes.plainQuotes, 2);
+    assert.deepEqual(mainRes.plainQuoteTexts, ["Quoted start", "Quoted end"]);
+    assert.equal(mainRes.plainLightBar, "rgb(43, 108, 176)");
+    assert.equal(mainRes.plainDarkBar, "rgb(99, 164, 235)");
+    assert.equal(mainRes.nestedHtmlDetailsCount, 0);
+    assert.deepEqual(mainRes.nestedHtmlDepths, ["1", "2", "3", "4"]);
+    assert.ok(mainRes.l4Height > 0, `Level 4 enterprise HTML quote must be visible immediately (height=${mainRes.l4Height})`);
+    assert.ok(mainRes.l4Indent >= 40 && mainRes.l4Indent <= 64, `Level 4 indent must stay compact <= 64px, got ${mainRes.l4Indent}`);
+    assert.deepEqual(mainRes.htmlLightBars, ["rgb(43, 108, 176)", "rgb(44, 122, 91)", "rgb(123, 79, 158)", "rgb(180, 83, 9)"]);
+    assert.deepEqual(mainRes.htmlDarkBars, ["rgb(43, 108, 176)", "rgb(44, 122, 91)", "rgb(123, 79, 158)", "rgb(180, 83, 9)"]);
+    assert.deepEqual(mainRes.nestedLinks, ["https://example.com/deep-quote"]);
+    assert.equal(mainRes.nestedFindStatus, "1 of 1");
+    assert.equal(mainRes.nestedPlainOuterCount, 2);
+    assert.equal(mainRes.nestedPlainFirstChildren.length, 3);
+    assert.equal(mainRes.nestedPlainFirstChildren[0], "P::Level 1");
+    assert.match(mainRes.nestedPlainFirstChildren[1], /^BLOCKQUOTE:2:/);
+    assert.equal(mainRes.nestedPlainFirstChildren[2], "P::Back to 1");
+    assert.equal(mainRes.nestedPlainGuardText, ">100ms");
+    assert.equal(mainRes.nestedPlainGuardNestedCount, 0);
+    assert.deepEqual(mainRes.nestedPlainDarkBars, ["rgb(99, 164, 235)", "rgb(123, 196, 158)", "rgb(183, 148, 230)"]);
     assert.deepEqual(mainRes.navAfterRemoveMid, { cur: "1", back: null, fwd: "3" });
     assert.equal(mainRes.tableCountAfterTwice, 1);
     assert.equal(mainRes.tableCell, "R2");
