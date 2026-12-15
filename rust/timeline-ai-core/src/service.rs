@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,19 +14,23 @@ use serde_json::{json, Value};
 
 use crate::crypto::{is_valid_uuid, new_uuid_v4, write_atomic_nofollow};
 use crate::db_store::{
-    account_by_id, delete_timeline, finish_job, get_timeline, inspect_search_tokens,
-    list_timelines, load_ai_status, message_by_id, namespace, open_timeline_db,
-    open_timeline_db_readonly, public_identity, save_timeline, search_messages, source_records,
-    start_job, thread_messages, AiEndpointConfig, MailRow,
+    accounts_by_ids_batch, delete_timeline, finish_job, get_timeline, inspect_search_tokens,
+    list_timelines, load_ai_status, lookup_public_identity, messages_by_ids_batch, migrate,
+    namespace, open_timeline_db_readonly, open_timeline_db_unmigrated, public_identity_key,
+    query_data_version, resolve_public_identities_batch, save_timeline, search_messages,
+    source_records, start_job, table_exists, thread_messages, verify_db_sidecars_and_path,
+    AccountRow, AiEndpointConfig, CachedSchema, MailRow,
 };
 use crate::export::{export_html, export_json, export_markdown, export_pdf_bytes};
 use crate::extract::{
-    build_case_request, build_request, hash_json, is_valid_iana_timezone, language_name,
-    limits_json, parse_model_json, plan_chunks, prepare_plan, reduce_repeated_quotes,
-    validate_candidates, validate_case_report, PreparedPlan, SourceItem, TimelineError,
-    CALLS_LIMIT, CAPTURE_BYTES, INPUT_BYTES, INPUT_TOKENS, JOB_MS, MESSAGES_LIMIT, OUTPUT_PER_CALL,
+    build_case_request, build_request, estimate_messages_tokens, estimate_str_tokens, hash_json,
+    is_valid_iana_timezone, language_name, limits_json, parse_model_json, plan_chunks,
+    prepare_plan, validate_candidates, validate_case_report, BudgetDetail, ChunkRow,
+    IncrementalQuoteDeduper, PreparedPlan, SourceItem, TimelineError, CALLS_LIMIT, CAPTURE_BYTES,
+    CHUNK_EST_INPUT_TOKENS, INPUT_BYTES, INPUT_TOKENS, JOB_MS, MESSAGES_LIMIT, OUTPUT_PER_CALL,
     OUTPUT_TOKENS, PROMPT_VERSION, REQUEST_BYTES, REQUEST_MS, SOURCE_BYTES, THREADS_LIMIT,
 };
+use crate::json_size;
 use crate::timeline::{case_evidence, date_evidence, merge_parts, sort_events, Candidate, Event};
 
 const MAX_MANIFESTS: usize = 8;
@@ -63,7 +67,9 @@ struct ManifestEntry {
     source_threads: Vec<Value>,
     case_scope: Option<Value>,
     options: Value,
-    blocked: Option<crate::extract::BudgetDetail>,
+    blocked: Option<BudgetDetail>,
+    plan: Option<Arc<PreparedPlan>>,
+    planned_sources_len: usize,
     snapshot_digest: String,
 }
 
@@ -87,6 +93,7 @@ fn now_iso_utc() -> String {
 
 struct ProfileTimelineState {
     session_nonce: String,
+    migrated_db_path: Option<PathBuf>,
     manifests: HashMap<String, ManifestEntry>,
     jobs: HashMap<String, ActiveJob>,
     pending_events: Arc<Mutex<Vec<Value>>>,
@@ -97,11 +104,35 @@ impl ProfileTimelineState {
         Ok(Self {
             session_nonce: new_uuid_v4()
                 .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?,
+            migrated_db_path: None,
             manifests: HashMap::new(),
             jobs: HashMap::new(),
             pending_events: Arc::new(Mutex::new(Vec::new())),
         })
     }
+}
+
+fn ensure_timeline_db_ready(
+    profile_dir: &Path,
+    st: &Arc<Mutex<ProfileTimelineState>>,
+) -> Result<Connection, TimelineError> {
+    let canon_db = verify_db_sidecars_and_path(profile_dir)?;
+    let conn = open_timeline_db_unmigrated(profile_dir)?;
+    let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_migrate = !table_exists(&conn, "timelines")
+        || (lock.jobs.is_empty() && lock.migrated_db_path.as_ref() != Some(&canon_db));
+    if needs_migrate {
+        migrate(&conn)?;
+        lock.migrated_db_path = Some(canon_db);
+    }
+    Ok(conn)
+}
+
+fn sources_content_len(sources: &[SourceItem]) -> usize {
+    sources
+        .iter()
+        .map(|s| s.extraction_text.as_ref().map_or(s.text.len(), String::len))
+        .sum()
 }
 
 fn state_for_profile(
@@ -405,29 +436,42 @@ fn parse_from_header(raw: &str) -> (String, Option<String>) {
     (trimmed.to_string(), None)
 }
 
-fn account_stamp(account: &crate::db_store::AccountRow) -> String {
+fn account_stamp(account: &AccountRow) -> String {
     hash_json(&json!([account.id, account.email, account.created_at]))
 }
 
-fn assert_manifest_live(conn: &Connection, entry: &ManifestEntry) -> Result<(), TimelineError> {
+fn assert_manifest_live_batch(
+    conn: &Connection,
+    schema: &CachedSchema,
+    entry: &ManifestEntry,
+) -> Result<(), TimelineError> {
     if Instant::now() > entry.expires_at {
         return Err(TimelineError::new(
             "timeline-manifest",
             "Timeline preparation expired. Review the selection again.",
         ));
     }
+    let acct_ids: Vec<&str> = entry
+        .account_stamps
+        .iter()
+        .map(|(id, _, _)| id.as_str())
+        .collect();
+    let accts = accounts_by_ids_batch(conn, schema, &acct_ids)?;
     for (acct_id, stamp, _) in &entry.account_stamps {
-        let acct = account_by_id(conn, acct_id)?
+        let acct = accts
+            .get(acct_id)
             .ok_or_else(|| TimelineError::new("timeline-source-changed", "Mailbox changed."))?;
-        if &account_stamp(&acct) != stamp {
+        if &account_stamp(acct) != stamp {
             return Err(TimelineError::new(
                 "timeline-source-changed",
                 "Mailbox changed.",
             ));
         }
     }
+    let msg_ids: Vec<&str> = entry.records.iter().map(|rec| rec.id.as_str()).collect();
+    let rows = messages_by_ids_batch(conn, schema, &msg_ids)?;
     for rec in &entry.records {
-        let row = message_by_id(conn, &rec.id)?.ok_or_else(|| {
+        let row = rows.get(&rec.id).ok_or_else(|| {
             TimelineError::new("timeline-source-changed", "Selected message changed.")
         })?;
         if row.account_id != rec.account_id || row.fingerprint() != rec.fingerprint {
@@ -438,6 +482,77 @@ fn assert_manifest_live(conn: &Connection, entry: &ManifestEntry) -> Result<(), 
         }
     }
     Ok(())
+}
+
+fn assert_manifest_live(conn: &Connection, entry: &ManifestEntry) -> Result<(), TimelineError> {
+    let schema = CachedSchema::load(conn);
+    assert_manifest_live_batch(conn, &schema, entry)
+}
+
+#[cfg(unix)]
+fn db_file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn db_file_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+struct LiveManifestGuard {
+    profile_dir: PathBuf,
+    canon_db: PathBuf,
+    ro_conn: Connection,
+    ro_schema: CachedSchema,
+    last_data_version: i64,
+    file_identity: Option<(u64, u64)>,
+}
+
+impl LiveManifestGuard {
+    fn new(profile_dir: &Path, entry: &ManifestEntry) -> Result<Self, TimelineError> {
+        let canon_db = verify_db_sidecars_and_path(profile_dir)?;
+        let file_identity = db_file_identity(&canon_db);
+        let ro_conn = open_timeline_db_readonly(profile_dir)?;
+        let ro_schema = CachedSchema::load(&ro_conn);
+        let last_data_version = query_data_version(&ro_conn)?;
+        assert_manifest_live_batch(&ro_conn, &ro_schema, entry)?;
+        Ok(Self {
+            profile_dir: profile_dir.to_path_buf(),
+            canon_db,
+            ro_conn,
+            ro_schema,
+            last_data_version,
+            file_identity,
+        })
+    }
+
+    fn check_live(&mut self, entry: &ManifestEntry) -> Result<(), TimelineError> {
+        if Instant::now() > entry.expires_at {
+            return Err(TimelineError::new(
+                "timeline-manifest",
+                "Timeline preparation expired. Review the selection again.",
+            ));
+        }
+        let cur_canon = verify_db_sidecars_and_path(&self.profile_dir)?;
+        let cur_id = db_file_identity(&cur_canon);
+        if cur_canon != self.canon_db || cur_id != self.file_identity {
+            self.ro_conn = open_timeline_db_readonly(&self.profile_dir)?;
+            self.ro_schema = CachedSchema::load(&self.ro_conn);
+            self.canon_db = cur_canon;
+            self.file_identity = cur_id;
+            self.last_data_version = query_data_version(&self.ro_conn)?;
+            return assert_manifest_live_batch(&self.ro_conn, &self.ro_schema, entry);
+        }
+        let cur_dv = query_data_version(&self.ro_conn)?;
+        if cur_dv != self.last_data_version {
+            assert_manifest_live_batch(&self.ro_conn, &self.ro_schema, entry)?;
+            self.last_data_version = cur_dv;
+        }
+        Ok(())
+    }
 }
 
 fn get_live_manifest<'a>(
@@ -469,9 +584,9 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?
         .to_path_buf();
-    let conn = open_timeline_db(&profile_dir)?;
-
     let st = state_for_profile(Some(&profile_dir))?;
+    let conn = ensure_timeline_db_ready(&profile_dir, &st)?;
+    let schema = CachedSchema::load(&conn);
     let secret_reader = |acct: &str| host.read_secret(acct);
     let session_nonce = {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -574,10 +689,15 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
     let sel = &obj["selection"];
     let mut seeds: Vec<(MailRow, bool)> = Vec::new();
     if let Some(ref_msgs) = sel.get("messages").and_then(Value::as_array) {
+        let seed_ids: Vec<&str> = ref_msgs
+            .iter()
+            .filter_map(|r| r["messageId"].as_str())
+            .collect();
+        let seed_map = messages_by_ids_batch(&conn, &schema, &seed_ids)?;
         for r in ref_msgs {
             let mid = r["messageId"].as_str().unwrap_or("");
             let acct = r["accountId"].as_str().unwrap_or("");
-            let row = message_by_id(&conn, mid)?.ok_or_else(|| {
+            let row = seed_map.get(mid).ok_or_else(|| {
                 TimelineError::new("timeline-source-changed", "Selected message not found.")
             })?;
             if row.account_id != acct {
@@ -586,7 +706,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
                     "Message account mismatch.",
                 ));
             }
-            seeds.push((row, false));
+            seeds.push((row.clone(), false));
         }
     }
 
@@ -615,6 +735,7 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
 
     let mut thread_keys = HashSet::new();
     let mut collected: HashMap<String, MailRow> = HashMap::new();
+    let mut search_hydrate_ids: Vec<String> = Vec::new();
     for (seed, from_search) in seeds {
         let tid = if seed.thread_id.is_empty() {
             seed.id.clone()
@@ -633,12 +754,10 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         }
         let thread_rows = if expand && !seed.thread_id.is_empty() {
             thread_messages(&conn, &seed.account_id, &seed.thread_id)?
-        } else if from_search {
-            match message_by_id(&conn, &seed.id)? {
-                Some(full) => vec![full],
-                None => vec![seed],
-            }
         } else {
+            if from_search {
+                search_hydrate_ids.push(seed.id.clone());
+            }
             vec![seed]
         };
         for r in thread_rows {
@@ -651,18 +770,49 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
             ));
         }
     }
+    if !search_hydrate_ids.is_empty() {
+        let hydrate_refs: Vec<&str> = search_hydrate_ids.iter().map(String::as_str).collect();
+        let hydrated = messages_by_ids_batch(&conn, &schema, &hydrate_refs)?;
+        for (id, full) in hydrated {
+            if collected.contains_key(&id) {
+                collected.insert(id, full);
+            }
+        }
+    }
 
     let rows = dedupe_rows(collected.into_values().collect());
-    let mut account_map: HashMap<String, crate::db_store::AccountRow> = HashMap::new();
-    let mut account_order: Vec<String> = Vec::new();
+    let row_id_refs: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    let fresh_rows = messages_by_ids_batch(&conn, &schema, &row_id_refs)?;
+    let mut ordered_rows: Vec<&MailRow> = Vec::with_capacity(rows.len());
+    let mut acct_id_refs: Vec<&str> = Vec::new();
+    let mut seen_accts: HashSet<&str> = HashSet::new();
+    for selected in &rows {
+        let row = fresh_rows.get(&selected.id).ok_or_else(|| {
+            TimelineError::new("timeline-source-changed", "Message changed during capture.")
+        })?;
+        ordered_rows.push(row);
+        if seen_accts.insert(row.account_id.as_str()) {
+            acct_id_refs.push(row.account_id.as_str());
+        }
+    }
+    let account_map = accounts_by_ids_batch(&conn, &schema, &acct_id_refs)?;
+    let mut account_order: Vec<String> = Vec::with_capacity(acct_id_refs.len());
+    for acct_id in acct_id_refs {
+        let acct = account_map
+            .get(acct_id)
+            .ok_or_else(|| TimelineError::new("timeline-source-changed", "Account changed."))?;
+        account_order.push(acct.id.clone());
+    }
+
     let mut source_thread_counts: HashMap<String, usize> = HashMap::new();
     let mut source_thread_order: Vec<String> = Vec::new();
-    let mut records = Vec::with_capacity(rows.len());
+    let mut records = Vec::with_capacity(ordered_rows.len());
     let mut sources = Vec::new();
     let mut omitted = Vec::new();
     let mut missing_bodies = 0usize;
     let mut invalid_metadata = 0usize;
-    let mut body_bytes = 0usize;
+    let mut raw_body_bytes = 0usize;
+    let mut effective_bytes = 0usize;
 
     let phase_map: HashMap<String, String> = sel
         .get("messages")
@@ -682,51 +832,41 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         })
         .unwrap_or_default();
 
-    for selected in &rows {
-        let row = message_by_id(&conn, &selected.id)?.ok_or_else(|| {
-            TimelineError::new("timeline-source-changed", "Message changed during capture.")
-        })?;
-        if !account_map.contains_key(&row.account_id) {
-            let acct = account_by_id(&conn, &row.account_id)?
-                .ok_or_else(|| TimelineError::new("timeline-source-changed", "Account changed."))?;
-            account_order.push(acct.id.clone());
-            account_map.insert(acct.id.clone(), acct);
-        }
+    struct ParsedCaptureMeta {
+        text: String,
+        to_list: Vec<Value>,
+        cc_list: Vec<Value>,
+        from_val: Value,
+        msg_kind: &'static str,
+        msg_ident: String,
+        ev_date_str: Option<String>,
+        date_source_str: String,
+        attachments: Vec<String>,
+    }
+    struct PreviewMeta {
+        subject: String,
+        from: Value,
+        occurred_at: Option<String>,
+        body_bytes: usize,
+    }
+
+    let mut parsed_rows: Vec<(&MailRow, &str, Option<ParsedCaptureMeta>)> =
+        Vec::with_capacity(ordered_rows.len());
+    let mut ident_reqs: Vec<(&AccountRow, &'static str, String)> =
+        Vec::with_capacity(ordered_rows.len() * 2);
+
+    for row in &ordered_rows {
         let acct = &account_map[&row.account_id];
         let raw_tid = if row.thread_id.is_empty() {
             row.id.as_str()
         } else {
             row.thread_id.as_str()
         };
-        let thread_pub_id = public_identity(&conn, acct, "thread", raw_tid)?;
-        if !source_thread_counts.contains_key(&thread_pub_id) {
-            source_thread_order.push(thread_pub_id.clone());
-        }
-        *source_thread_counts
-            .entry(thread_pub_id.clone())
-            .or_insert(0) += 1;
-
-        let phase = if mode == "case" {
-            Some(
-                phase_map
-                    .get(&row.id)
-                    .cloned()
-                    .unwrap_or_else(|| "main".into()),
-            )
-        } else {
-            None
-        };
-        records.push(RecordedRow {
-            id: row.id.clone(),
-            account_id: row.account_id.clone(),
-            thread_id: raw_tid.to_string(),
-            fingerprint: row.fingerprint(),
-            phase: phase.clone(),
-        });
+        ident_reqs.push((acct, "thread", raw_tid.to_string()));
         if context_only {
+            parsed_rows.push((row, raw_tid, None));
             continue;
         }
-
         let text = row.plain_text();
         let complete = row.body_complete == 1
             && !text.trim().is_empty()
@@ -734,26 +874,30 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         if !complete {
             missing_bodies += 1;
             omitted.push((row.account_id.clone(), row.id.clone()));
+            parsed_rows.push((row, raw_tid, None));
             continue;
         }
-
-        let to_list = match parse_mailboxes(&row.to_json) {
-            Ok(v) => v,
-            Err(_) => {
-                invalid_metadata += 1;
-                continue;
-            }
+        let Ok(to_list) = parse_mailboxes(&row.to_json) else {
+            invalid_metadata += 1;
+            parsed_rows.push((row, raw_tid, None));
+            continue;
         };
-        let cc_list = match parse_mailboxes(&row.cc_json) {
-            Ok(v) => v,
-            Err(_) => {
-                invalid_metadata += 1;
-                continue;
-            }
+        let Ok(cc_list) = parse_mailboxes(&row.cc_json) else {
+            invalid_metadata += 1;
+            parsed_rows.push((row, raw_tid, None));
+            continue;
         };
         if row.subject.chars().count() > 500 {
             invalid_metadata += 1;
+            parsed_rows.push((row, raw_tid, None));
             continue;
+        }
+        if text.len() > CAPTURE_BYTES * 4 {
+            return Err(TimelineError::budget(
+                "capture-bytes",
+                text.len(),
+                CAPTURE_BYTES,
+            ));
         }
 
         let (from_addr_fallback, parsed_name) = parse_from_header(&row.from_addr);
@@ -780,20 +924,18 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
                     && g.len() <= 512
                     && !g.chars().any(|c| c.is_whitespace() || c.is_control())
             });
-        let msg_pub_id = public_identity(
-            &conn,
-            acct,
-            if is_provider {
-                "provider-message"
-            } else {
-                "local-message"
-            },
-            if is_provider {
-                row.gmail_id.as_deref().unwrap_or("")
-            } else {
-                row.id.as_str()
-            },
-        )?;
+        let msg_kind = if is_provider {
+            "provider-message"
+        } else {
+            "local-message"
+        };
+        let msg_ident = if is_provider {
+            row.gmail_id.as_deref().unwrap_or("").to_string()
+        } else {
+            row.id.clone()
+        };
+        ident_reqs.push((acct, msg_kind, msg_ident.clone()));
+
         let ev_date = date_evidence(Some(row.date_iso.as_str()), row.date_source.as_deref());
         let date_source_str = match ev_date.date_source {
             crate::timeline::SourceDate::Header => "header",
@@ -802,7 +944,6 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
             crate::timeline::SourceDate::Unknown => "unknown",
         }
         .to_string();
-
         let attachments: Vec<String> = serde_json::from_str::<Vec<Value>>(&row.attachments_json)
             .unwrap_or_default()
             .into_iter()
@@ -814,50 +955,125 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
             .filter(|s| !s.is_empty())
             .collect();
 
-        body_bytes += text.len();
-        if body_bytes > CAPTURE_BYTES {
-            return Err(TimelineError::budget(
-                "capture-bytes",
-                body_bytes,
-                CAPTURE_BYTES,
-            ));
+        parsed_rows.push((
+            row,
+            raw_tid,
+            Some(ParsedCaptureMeta {
+                text,
+                to_list,
+                cc_list,
+                from_val,
+                msg_kind,
+                msg_ident,
+                ev_date_str: ev_date.date,
+                date_source_str,
+                attachments,
+            }),
+        ));
+    }
+
+    let ident_refs: Vec<(&AccountRow, &str, &str)> = ident_reqs
+        .iter()
+        .map(|(a, k, id)| (*a, *k, id.as_str()))
+        .collect();
+    let resolved_idents = resolve_public_identities_batch(&conn, &ident_refs)?;
+
+    let mut deduper = IncrementalQuoteDeduper::default();
+    let mut capture_blocked: Option<BudgetDetail> = None;
+    let mut preview_msgs: Vec<PreviewMeta> = Vec::new();
+
+    for (row, raw_tid, maybe_meta) in parsed_rows {
+        let acct = &account_map[&row.account_id];
+        let thread_key = public_identity_key(acct, "thread", raw_tid);
+        let thread_pub_id = resolved_idents
+            .get(&thread_key)
+            .cloned()
+            .ok_or_else(|| TimelineError::new("timeline-failed", "Identity query failed."))?;
+        if !source_thread_counts.contains_key(&thread_pub_id) {
+            source_thread_order.push(thread_pub_id.clone());
         }
+        *source_thread_counts
+            .entry(thread_pub_id.clone())
+            .or_insert(0) += 1;
+
+        let phase = if mode == "case" {
+            Some(
+                phase_map
+                    .get(&row.id)
+                    .cloned()
+                    .unwrap_or_else(|| "main".into()),
+            )
+        } else {
+            None
+        };
+        records.push(RecordedRow {
+            id: row.id.clone(),
+            account_id: row.account_id.clone(),
+            thread_id: raw_tid.to_string(),
+            fingerprint: row.fingerprint(),
+            phase: phase.clone(),
+        });
+
+        let Some(meta) = maybe_meta else {
+            continue;
+        };
+
+        raw_body_bytes = raw_body_bytes.saturating_add(meta.text.len());
+        preview_msgs.push(PreviewMeta {
+            subject: row.subject.clone(),
+            from: meta.from_val.clone(),
+            occurred_at: meta.ev_date_str.clone(),
+            body_bytes: meta.text.len(),
+        });
+        if capture_blocked.is_some() {
+            continue;
+        }
+
+        let msg_key = public_identity_key(acct, meta.msg_kind, &meta.msg_ident);
+        let msg_pub_id = resolved_idents
+            .get(&msg_key)
+            .cloned()
+            .ok_or_else(|| TimelineError::new("timeline-failed", "Identity query failed."))?;
+        let (extraction_text, repeated_quote_blocks) =
+            deduper.dedup_text(&thread_pub_id, meta.ev_date_str.as_deref(), &meta.text);
+        let kept_len = extraction_text
+            .as_ref()
+            .map_or(meta.text.len(), String::len);
+        effective_bytes = effective_bytes.saturating_add(kept_len);
 
         sources.push(SourceItem {
             event_id: new_uuid_v4()
                 .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?,
             source_thread_id: thread_pub_id,
             source_message_id: msg_pub_id,
-            occurred_at: ev_date.date,
-            date_source: date_source_str,
-            from: from_val,
-            to: to_list,
-            cc: cc_list,
+            occurred_at: meta.ev_date_str,
+            date_source: meta.date_source_str,
+            from: meta.from_val,
+            to: meta.to_list,
+            cc: meta.cc_list,
             via_alias: None,
-            attachments,
+            attachments: meta.attachments,
             phase,
             subject: row.subject.clone(),
-            text,
-            extraction_text: None,
-            repeated_quote_blocks: 0,
+            text: meta.text,
+            extraction_text,
+            repeated_quote_blocks,
         });
-    }
 
-    if body_bytes > SOURCE_BYTES {
-        sources = reduce_repeated_quotes(&sources);
-        let lit: usize = sources
-            .iter()
-            .map(|s| s.extraction_text.as_ref().map_or(s.text.len(), String::len))
-            .sum();
-        if lit > SOURCE_BYTES {
-            return Err(TimelineError::budget("source-bytes", lit, SOURCE_BYTES));
+        if effective_bytes > CAPTURE_BYTES {
+            capture_blocked = Some(BudgetDetail {
+                kind: "capture-bytes",
+                actual: effective_bytes,
+                limit: CAPTURE_BYTES,
+            });
         }
     }
 
+    let included_count = preview_msgs.len();
     let coverage = json!({
         "selected_message_count": rows.len(),
-        "included_message_count": sources.len(),
-        "omitted_message_count": rows.len().saturating_sub(sources.len()),
+        "included_message_count": included_count,
+        "omitted_message_count": rows.len().saturating_sub(included_count),
         "selection_truncated": false,
     });
     let source_threads: Vec<Value> = source_thread_order
@@ -891,15 +1107,59 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         "contact_emails": options_val.get("contactEmails").cloned().unwrap_or_else(|| json!([])),
     });
 
-    let mut plan: Option<PreparedPlan> = None;
-    let mut blocked: Option<crate::extract::BudgetDetail> = None;
-    if !context_only && !sources.is_empty() {
-        match prepare_plan(&sources, language, Some(&focus), mode == "case") {
-            Ok(p) => plan = Some(p),
-            Err(e) if e.budget.is_some() => blocked = e.budget,
-            Err(e) => return Err(e),
+    let mut plan: Option<Arc<PreparedPlan>> = None;
+    let mut blocked: Option<BudgetDetail> = capture_blocked;
+    if blocked.is_none() && effective_bytes > SOURCE_BYTES {
+        blocked = Some(BudgetDetail {
+            kind: "source-bytes",
+            actual: effective_bytes,
+            limit: SOURCE_BYTES,
+        });
+    } else if blocked.is_none() && !context_only && !sources.is_empty() {
+        let has_omitted_repeats = sources.iter().any(|s| s.repeated_quote_blocks > 0);
+        let dedup_res = prepare_plan(&sources, language, Some(&focus), mode == "case");
+        if raw_body_bytes <= SOURCE_BYTES && has_omitted_repeats {
+            let raw_sources: Vec<SourceItem> = sources
+                .iter()
+                .map(|s| {
+                    let mut raw = s.clone();
+                    raw.extraction_text = None;
+                    raw.repeated_quote_blocks = 0;
+                    raw
+                })
+                .collect();
+            let raw_res = prepare_plan(&raw_sources, language, Some(&focus), mode == "case");
+            match (dedup_res, raw_res) {
+                (Ok(dp), Ok(rp)) => {
+                    let use_dedup = dp.chunks.len() < rp.chunks.len()
+                        || (dp.chunks.len() == rp.chunks.len()
+                            && dp.estimated_input_bytes.saturating_add(64)
+                                <= rp.estimated_input_bytes);
+                    if use_dedup {
+                        plan = Some(Arc::new(dp));
+                    } else {
+                        sources = raw_sources;
+                        plan = Some(Arc::new(rp));
+                    }
+                }
+                (Ok(dp), Err(_)) => plan = Some(Arc::new(dp)),
+                (Err(e), Ok(rp)) if e.budget.is_some() => {
+                    sources = raw_sources;
+                    plan = Some(Arc::new(rp));
+                }
+                (Err(e), _) if e.budget.is_some() => blocked = e.budget,
+                (Err(e), _) => return Err(e),
+            }
+        } else {
+            match dedup_res {
+                Ok(p) => plan = Some(Arc::new(p)),
+                Err(e) if e.budget.is_some() => blocked = e.budget,
+                Err(e) => return Err(e),
+            }
         }
     }
+
+    let planned_sources_len = sources_content_len(&sources);
 
     let account_stamps: Vec<(String, String, String)> = account_order
         .iter()
@@ -969,6 +1229,8 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
         case_scope: case_scope.clone(),
         options: options_val,
         blocked: blocked.clone(),
+        plan: plan.clone(),
+        planned_sources_len,
         snapshot_digest,
     };
 
@@ -1052,15 +1314,24 @@ pub fn handle_prepare(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value
     });
 
     let processing = plan.as_ref().map(|p| p.processing.clone()).unwrap_or_else(|| {
+        let omitted_repeat_bytes: usize = sources
+            .iter()
+            .map(|s| {
+                s.text
+                    .len()
+                    .saturating_sub(s.extraction_text.as_ref().map_or(s.text.len(), String::len))
+            })
+            .sum();
         json!({
             "planned": false,
-            "sourceBytes": body_bytes,
+            "sourceBytes": raw_body_bytes,
+            "omittedRepeatBytes": omitted_repeat_bytes,
             "omittedRepeatBlocks": sources.iter().map(|s| s.repeated_quote_blocks).sum::<usize>(),
-            "messages": sources.iter().map(|s| json!({
-                "subject": s.subject,
-                "from": s.from,
-                "occurredAt": s.occurred_at,
-                "bodyBytes": s.text.len(),
+            "messages": preview_msgs.iter().map(|m| json!({
+                "subject": m.subject,
+                "from": m.from,
+                "occurredAt": m.occurred_at,
+                "bodyBytes": m.body_bytes,
             })).collect::<Vec<_>>(),
         })
     });
@@ -1104,7 +1375,7 @@ pub fn handle_check(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, 
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db(profile_dir)?;
+    let conn = open_timeline_db_readonly(profile_dir)?;
     let st = state_for_profile(Some(profile_dir))?;
     let lock = st.lock().unwrap_or_else(|e| e.into_inner());
     let _ = get_live_manifest(&conn, &lock.manifests, &tok)?;
@@ -1183,7 +1454,8 @@ pub fn handle_source(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db(profile_dir)?;
+    let conn = open_timeline_db_readonly(profile_dir)?;
+    let schema = CachedSchema::load(&conn);
     let st = state_for_profile(Some(profile_dir))?;
 
     let row = if let Some(tok_val) = obj.get("manifestToken") {
@@ -1212,9 +1484,11 @@ pub fn handle_source(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
                     .collect::<HashSet<(String, String)>>(),
             )
         };
-        let row = message_by_id(&conn, &mid)?.ok_or_else(|| {
-            TimelineError::new("timeline-source-changed", "Source message unavailable.")
-        })?;
+        let row = messages_by_ids_batch(&conn, &schema, &[mid.as_str()])?
+            .remove(&mid)
+            .ok_or_else(|| {
+                TimelineError::new("timeline-source-changed", "Source message unavailable.")
+            })?;
         let authorized = match root_acct.as_deref() {
             Some(root) if allowed_accounts.len() <= 1 => row.account_id == root,
             _ => {
@@ -1249,12 +1523,17 @@ pub fn handle_source(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
                 "Source message is not in this timeline.",
             ));
         }
+        let recs = source_records(&conn, &id)?;
+        let msg_ids: Vec<&str> = recs.iter().map(|(mid, _, _, _)| mid.as_str()).collect();
+        let acct_ids: Vec<&str> = recs.iter().map(|(_, aid, _, _)| aid.as_str()).collect();
+        let mut msg_map = messages_by_ids_batch(&conn, &schema, &msg_ids)?;
+        let acct_map = accounts_by_ids_batch(&conn, &schema, &acct_ids)?;
         let mut found: Option<MailRow> = None;
-        for (rec_msg_id, rec_acct_id, _, rec_fp) in source_records(&conn, &id)? {
-            let Some(candidate) = message_by_id(&conn, &rec_msg_id)? else {
+        for (rec_msg_id, rec_acct_id, _, rec_fp) in recs {
+            let Some(candidate) = msg_map.get(&rec_msg_id) else {
                 continue;
             };
-            let Some(acct) = account_by_id(&conn, &rec_acct_id)? else {
+            let Some(acct) = acct_map.get(&rec_acct_id) else {
                 continue;
             };
             if candidate.account_id != rec_acct_id || candidate.fingerprint() != rec_fp {
@@ -1262,9 +1541,9 @@ pub fn handle_source(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
             }
             let is_provider = candidate.draft_pending == 0
                 && candidate.gmail_id.as_deref().is_some_and(|g| !g.is_empty());
-            let pub_id = public_identity(
+            let Some(pub_id) = lookup_public_identity(
                 &conn,
-                &acct,
+                acct,
                 if is_provider {
                     "provider-message"
                 } else {
@@ -1275,9 +1554,12 @@ pub fn handle_source(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
                 } else {
                     candidate.id.as_str()
                 },
-            )?;
+            )?
+            else {
+                continue;
+            };
             if pub_id == src_id {
-                found = Some(candidate);
+                found = msg_map.remove(&rec_msg_id);
                 break;
             }
         }
@@ -1305,7 +1587,8 @@ pub fn handle_download(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db(profile_dir)?;
+    let conn = open_timeline_db_readonly(profile_dir)?;
+    let schema = CachedSchema::load(&conn);
     let st = state_for_profile(Some(profile_dir))?;
 
     let entry = {
@@ -1328,10 +1611,17 @@ pub fn handle_download(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         ));
     }
 
+    let acct_ids: Vec<&str> = entry
+        .account_stamps
+        .iter()
+        .map(|(id, _, _)| id.as_str())
+        .collect();
+    let accts = accounts_by_ids_batch(&conn, &schema, &acct_ids)?;
     for (acct_id, stamp, _) in &entry.account_stamps {
-        let acct = account_by_id(&conn, acct_id)?
+        let acct = accts
+            .get(acct_id)
             .ok_or_else(|| TimelineError::new("timeline-source-changed", "Mailbox changed."))?;
-        if &account_stamp(&acct) != stamp {
+        if &account_stamp(acct) != stamp {
             return Err(TimelineError::new(
                 "timeline-source-changed",
                 "Mailbox changed.",
@@ -1339,12 +1629,14 @@ pub fn handle_download(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         }
     }
 
+    let all_msg_ids: Vec<&str> = entry.records.iter().map(|r| r.id.as_str()).collect();
+    let msg_map = messages_by_ids_batch(&conn, &schema, &all_msg_ids)?;
     let omitted_ids: HashSet<&str> = entry.omitted.iter().map(|(_, mid)| mid.as_str()).collect();
     for rec in &entry.records {
         if omitted_ids.contains(rec.id.as_str()) {
             continue;
         }
-        let row = message_by_id(&conn, &rec.id)?.ok_or_else(|| {
+        let row = msg_map.get(&rec.id).ok_or_else(|| {
             TimelineError::new("timeline-source-changed", "Selected message changed.")
         })?;
         if row.account_id != rec.account_id || row.fingerprint() != rec.fingerprint {
@@ -1357,7 +1649,7 @@ pub fn handle_download(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
 
     let mut refreshed_records = entry.records.clone();
     for (acct_id, msg_id) in &entry.omitted {
-        let row = message_by_id(&conn, msg_id)?.ok_or_else(|| {
+        let row = msg_map.get(msg_id).ok_or_else(|| {
             TimelineError::new(
                 "timeline-source-changed",
                 "Message vanished during download.",
@@ -1432,9 +1724,9 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?
         .to_path_buf();
-    let conn = open_timeline_db(&profile_dir)?;
-    let secret_reader = |acct: &str| host.read_secret(acct);
     let st = state_for_profile(Some(&profile_dir))?;
+    let conn = ensure_timeline_db_ready(&profile_dir, &st)?;
+    let secret_reader = |acct: &str| host.read_secret(acct);
     let session_nonce = {
         let lock = st.lock().unwrap_or_else(|e| e.into_inner());
         lock.session_nonce.clone()
@@ -1447,7 +1739,7 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
         ));
     }
 
-    let (entry, ns, focus, plan, job_id, cancelled, notify, events_buf) = {
+    let (entry, ns, focus, total_chunks, job_id, cancelled, notify, events_buf) = {
         let mut lock = st.lock().unwrap_or_else(|e| e.into_inner());
         let active_entry = get_live_manifest(&conn, &lock.manifests, &tok)?;
         if active_entry.context_only
@@ -1500,7 +1792,19 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
             "contact_emails": active_entry.options.get("contactEmails").cloned().unwrap_or_else(|| json!([])),
         });
         let case_mode = active_entry.case_scope.is_some();
-        let plan = plan_chunks(&active_entry.sources, &lang, Some(&focus), case_mode)?;
+        let (cached_plan, total_chunks) = match active_entry.plan.as_ref() {
+            Some(p)
+                if sources_content_len(&active_entry.sources)
+                    == active_entry.planned_sources_len =>
+            {
+                (Some(Arc::clone(p)), p.chunks.len())
+            }
+            _ => {
+                let chunks = plan_chunks(&active_entry.sources, &lang, Some(&focus), case_mode)?;
+                let len = chunks.len();
+                (None, len)
+            }
+        };
 
         let job_id = new_uuid_v4()
             .map_err(|_| TimelineError::new("timeline-failed", "System CSPRNG unavailable."))?;
@@ -1510,6 +1814,9 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
             let m = lock.manifests.get_mut(&tok).expect("checked");
             m.consumed = true;
             m.expires_at = Instant::now() + Duration::from_millis(JOB_MS + 300_000);
+            if cached_plan.is_none() {
+                m.plan = None;
+            }
             m.clone()
         };
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1523,7 +1830,16 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
             },
         );
         let events_buf = Arc::clone(&lock.pending_events);
-        (cloned, ns, focus, plan, job_id, cancelled, notify, events_buf)
+        (
+            cloned,
+            ns,
+            focus,
+            total_chunks,
+            job_id,
+            cancelled,
+            notify,
+            events_buf,
+        )
     };
     let async_sink = host.async_event_sink();
     let start_gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1571,7 +1887,7 @@ pub fn handle_generate(host: &mut dyn SpokeHost, payload: &Value) -> Result<Valu
             "jobId": job_id,
             "phase": "extracting",
             "completed": 0,
-            "total": plan.len(),
+            "total": total_chunks,
             "calls": 0,
         }),
     );
@@ -1608,6 +1924,7 @@ struct ActiveJobGuard {
     async_sink: Option<AsyncEventSink>,
     events_buf: Arc<Mutex<Vec<Value>>>,
     calls: usize,
+    live_calls: Arc<AtomicUsize>,
     finished: bool,
 }
 
@@ -1618,7 +1935,7 @@ impl ActiveJobGuard {
         }
         self.finished = true;
         self.calls = calls;
-        if let Ok(conn) = open_timeline_db(&self.profile_dir) {
+        if let Ok(conn) = open_timeline_db_unmigrated(&self.profile_dir) {
             finish_job(&conn, &self.job_id, state_str, calls);
         }
         let mut lock = self.st.lock().unwrap_or_else(|e| e.into_inner());
@@ -1632,7 +1949,8 @@ impl ActiveJobGuard {
 impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
         if !self.finished {
-            self.finish("failed", self.calls);
+            let calls = self.calls.max(self.live_calls.load(Ordering::SeqCst));
+            self.finish("failed", calls);
             emit_timeline_progress_event(
                 self.async_sink.as_ref(),
                 &self.events_buf,
@@ -1640,11 +1958,434 @@ impl Drop for ActiveJobGuard {
                     "jobId": self.job_id,
                     "phase": "failed",
                     "code": "timeline-failed",
-                    "calls": self.calls,
+                    "calls": calls,
                 }),
             );
         }
     }
+}
+
+#[derive(Clone)]
+struct PartEntry {
+    summary: String,
+    open_actions: Vec<String>,
+    unclear: Vec<String>,
+}
+
+fn part_entry_json(p: &PartEntry) -> Value {
+    json!({
+        "summary": p.summary,
+        "open_actions": p.open_actions,
+        "unclear": p.unclear,
+    })
+}
+
+fn consolidation_request_fits(
+    source_id: &str,
+    parts: &[PartEntry],
+    language: &str,
+    focus: Option<&Value>,
+) -> Result<bool, TimelineError> {
+    let part_objs: Vec<Value> = parts.iter().map(part_entry_json).collect();
+    let cons_rows = vec![json!({
+        "source_token": source_id,
+        "text": serde_json::to_string(&part_objs).unwrap_or_else(|_| "[]".into()),
+    })];
+    let msgs = build_request(&cons_rows, language, focus, true, true, Some("schema"))?;
+    Ok(json_size(&msgs) <= REQUEST_BYTES
+        && estimate_messages_tokens(&msgs) <= CHUNK_EST_INPUT_TOKENS)
+}
+
+fn split_part_if_oversized(
+    part: PartEntry,
+    source_id: &str,
+    language: &str,
+    focus: Option<&Value>,
+    depth: usize,
+    out: &mut Vec<PartEntry>,
+) -> Result<(), TimelineError> {
+    if depth >= 5 {
+        out.push(part);
+        return Ok(());
+    }
+    let two = [part.clone(), part.clone()];
+    if consolidation_request_fits(source_id, &two, language, focus)? {
+        out.push(part);
+        return Ok(());
+    }
+    if part.open_actions.len() > 1 || part.unclear.len() > 1 {
+        let mut left = PartEntry {
+            summary: part.summary.clone(),
+            open_actions: Vec::new(),
+            unclear: Vec::new(),
+        };
+        let mut right = PartEntry {
+            summary: part.summary,
+            open_actions: Vec::new(),
+            unclear: Vec::new(),
+        };
+        if part.open_actions.len() >= part.unclear.len() {
+            let mid = part.open_actions.len() / 2;
+            left.open_actions = part.open_actions[..mid].to_vec();
+            right.open_actions = part.open_actions[mid..].to_vec();
+            left.unclear = part.unclear;
+        } else {
+            let mid = part.unclear.len() / 2;
+            left.unclear = part.unclear[..mid].to_vec();
+            right.unclear = part.unclear[mid..].to_vec();
+            left.open_actions = part.open_actions;
+        }
+        split_part_if_oversized(left, source_id, language, focus, depth + 1, out)?;
+        split_part_if_oversized(right, source_id, language, focus, depth + 1, out)?;
+        return Ok(());
+    }
+    out.push(part);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consolidate_source_parts(
+    rt: &tokio::runtime::Runtime,
+    client: &reqwest::Client,
+    ai_cfg: &AiEndpointConfig,
+    live_guard: &mut LiveManifestGuard,
+    entry: &ManifestEntry,
+    cancelled: &Arc<AtomicBool>,
+    notify: &Arc<tokio::sync::Notify>,
+    usage: &mut ExtractionUsage,
+    started: Instant,
+    source_id: &str,
+    parts: &[&Candidate],
+    language: &str,
+    focus: &Value,
+) -> Result<(String, Vec<String>, Vec<String>), TimelineError> {
+    let mut current: Vec<PartEntry> = parts
+        .iter()
+        .map(|p| PartEntry {
+            summary: p.summary.clone(),
+            open_actions: p.open_actions.clone(),
+            unclear: p.unclear.clone(),
+        })
+        .collect();
+    let expected = vec![source_id.to_string()];
+
+    for _level in 0..4 {
+        if current.len() <= 1 {
+            break;
+        }
+        if consolidation_request_fits(source_id, &current, language, Some(focus))? {
+            let part_objs: Vec<Value> = current.iter().map(part_entry_json).collect();
+            let cons_rows = vec![json!({
+                "source_token": source_id,
+                "text": serde_json::to_string(&part_objs).unwrap_or_else(|_| "[]".into()),
+            })];
+            let consolidated = rt.block_on(call_model_with_retry(
+                client,
+                ai_cfg,
+                live_guard,
+                entry,
+                cancelled,
+                notify,
+                usage,
+                started,
+                "consolidation",
+                |retry, cat| build_request(&cons_rows, language, Some(focus), true, retry, cat),
+                |parsed| validate_candidates(&parsed, &expected),
+            ))?;
+            let first = consolidated
+                .into_iter()
+                .next()
+                .ok_or_else(|| TimelineError::validation("consolidation", "reference", 2))?;
+            return Ok((first.summary, first.open_actions, first.unclear));
+        }
+
+        let mut expanded = Vec::with_capacity(current.len());
+        for p in current {
+            split_part_if_oversized(p, source_id, language, Some(focus), 0, &mut expanded)?;
+        }
+
+        let mut next_level = Vec::new();
+        let mut idx = 0usize;
+        while idx < expanded.len() {
+            let mut end = idx + 1;
+            while end < expanded.len()
+                && consolidation_request_fits(
+                    source_id,
+                    &expanded[idx..=end],
+                    language,
+                    Some(focus),
+                )?
+            {
+                end += 1;
+            }
+            if end - idx == 1 {
+                if idx + 1 < expanded.len() {
+                    return Err(TimelineError::budget(
+                        "consolidation-bytes",
+                        REQUEST_BYTES + 1,
+                        REQUEST_BYTES,
+                    ));
+                }
+                next_level.push(expanded[idx].clone());
+                break;
+            }
+            let part_objs: Vec<Value> = expanded[idx..end].iter().map(part_entry_json).collect();
+            let cons_rows = vec![json!({
+                "source_token": source_id,
+                "text": serde_json::to_string(&part_objs).unwrap_or_else(|_| "[]".into()),
+            })];
+            let consolidated = rt.block_on(call_model_with_retry(
+                client,
+                ai_cfg,
+                live_guard,
+                entry,
+                cancelled,
+                notify,
+                usage,
+                started,
+                "consolidation",
+                |retry, cat| build_request(&cons_rows, language, Some(focus), true, retry, cat),
+                |parsed| validate_candidates(&parsed, &expected),
+            ))?;
+            let first = consolidated
+                .into_iter()
+                .next()
+                .ok_or_else(|| TimelineError::validation("consolidation", "reference", 2))?;
+            next_level.push(PartEntry {
+                summary: first.summary,
+                open_actions: first.open_actions,
+                unclear: first.unclear,
+            });
+            idx = end;
+        }
+        current = next_level;
+    }
+
+    if current.len() == 1 {
+        let only = current.into_iter().next().expect("checked len == 1");
+        return Ok((only.summary, only.open_actions, only.unclear));
+    }
+    Err(TimelineError::new(
+        "timeline-consolidation",
+        "AI could not compact the long-message summaries within the run limits.",
+    ))
+}
+
+fn compact_case_event_row(event: &Event) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "source_message_ids".into(),
+        json!([event.source_message_id]),
+    );
+    obj.insert("phase".into(), Value::String(event.phase.clone()));
+    obj.insert("from".into(), event.from.clone());
+    obj.insert("mail_timestamp".into(), json!(event.occurred_at));
+    obj.insert("date_source".into(), json!(event.date_source));
+    obj.insert("summary".into(), Value::String(event.summary.clone()));
+    if !event.open_actions.is_empty() {
+        obj.insert("requests_for_review".into(), json!(event.open_actions));
+    }
+    if !event.unclear.is_empty() {
+        obj.insert("uncertainties".into(), json!(event.unclear));
+    }
+    Value::Object(obj)
+}
+
+fn case_batch_fits(rows: &[Value], lang_full: &str) -> bool {
+    let msgs = build_case_request(rows, lang_full, true, Some("schema"));
+    json_size(&msgs) <= REQUEST_BYTES && estimate_messages_tokens(&msgs) <= CHUNK_EST_INPUT_TOKENS
+}
+
+fn collect_cited_ids(reports: &[Value]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for report in reports {
+        for key in ["current_status", "follow_ups", "gaps", "dates"] {
+            if let Some(items) = report.get(key).and_then(Value::as_array) {
+                for item in items {
+                    if let Some(arr) = item.get("source_message_ids").and_then(Value::as_array) {
+                        for id in arr.iter().filter_map(Value::as_str) {
+                            ids.insert(id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_case_report(
+    rt: &tokio::runtime::Runtime,
+    client: &reqwest::Client,
+    ai_cfg: &AiEndpointConfig,
+    live_guard: &mut LiveManifestGuard,
+    entry: &ManifestEntry,
+    cancelled: &Arc<AtomicBool>,
+    notify: &Arc<tokio::sync::Notify>,
+    usage: &mut ExtractionUsage,
+    started: Instant,
+    events: &[Event],
+    source_texts: &HashMap<String, String>,
+    language: &str,
+    job_id: &str,
+    push_event: &impl Fn(Value),
+) -> Result<Value, TimelineError> {
+    let lang_full = language_name(language).unwrap_or("English");
+    let ev_rows = case_evidence(events);
+    let serialized_rows: Vec<Value> = ev_rows
+        .into_iter()
+        .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+        .collect();
+    if case_batch_fits(&serialized_rows, lang_full) {
+        let allowed_ids: HashSet<String> =
+            events.iter().map(|e| e.source_message_id.clone()).collect();
+        return rt.block_on(call_model_with_retry(
+            client,
+            ai_cfg,
+            live_guard,
+            entry,
+            cancelled,
+            notify,
+            usage,
+            started,
+            "case",
+            |retry, cat| Ok(build_case_request(&serialized_rows, lang_full, retry, cat)),
+            |parsed| validate_case_report(&parsed, &allowed_ids, Some(source_texts)),
+        ));
+    }
+
+    let mut leaf_batches: Vec<(Vec<Value>, HashSet<String>)> = Vec::new();
+    let mut cur_rows: Vec<Value> = Vec::new();
+    let mut cur_ids: HashSet<String> = HashSet::new();
+
+    for ev in events {
+        let compact = compact_case_event_row(ev);
+        if !case_batch_fits(std::slice::from_ref(&compact), lang_full) {
+            if !cur_rows.is_empty() {
+                leaf_batches.push((std::mem::take(&mut cur_rows), std::mem::take(&mut cur_ids)));
+            }
+            let single_ev_rows: Vec<Value> = case_evidence(std::slice::from_ref(ev))
+                .into_iter()
+                .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                .collect();
+            let mut sub_rows: Vec<Value> = Vec::new();
+            for row in single_ev_rows {
+                if !case_batch_fits(std::slice::from_ref(&row), lang_full) {
+                    return Err(TimelineError::budget(
+                        "consolidation-bytes",
+                        REQUEST_BYTES + 1,
+                        REQUEST_BYTES,
+                    ));
+                }
+                if !sub_rows.is_empty() {
+                    let mut test = sub_rows.clone();
+                    test.push(row.clone());
+                    if !case_batch_fits(&test, lang_full) {
+                        let mut ids = HashSet::new();
+                        ids.insert(ev.source_message_id.clone());
+                        leaf_batches.push((std::mem::take(&mut sub_rows), ids));
+                    }
+                }
+                sub_rows.push(row);
+            }
+            if !sub_rows.is_empty() {
+                let mut ids = HashSet::new();
+                ids.insert(ev.source_message_id.clone());
+                leaf_batches.push((sub_rows, ids));
+            }
+            continue;
+        }
+        if !cur_rows.is_empty() {
+            let mut test = cur_rows.clone();
+            test.push(compact.clone());
+            if !case_batch_fits(&test, lang_full) {
+                leaf_batches.push((std::mem::take(&mut cur_rows), std::mem::take(&mut cur_ids)));
+            }
+        }
+        cur_rows.push(compact);
+        cur_ids.insert(ev.source_message_id.clone());
+    }
+    if !cur_rows.is_empty() {
+        leaf_batches.push((cur_rows, cur_ids));
+    }
+
+    let mut partials: Vec<Value> = Vec::with_capacity(leaf_batches.len());
+    let total_leaves = leaf_batches.len();
+    for (b_idx, (batch_rows, batch_ids)) in leaf_batches.into_iter().enumerate() {
+        push_event(json!({
+            "jobId": job_id,
+            "phase": "merging",
+            "completed": b_idx,
+            "total": total_leaves,
+            "calls": usage.calls,
+        }));
+        let partial = rt.block_on(call_model_with_retry(
+            client,
+            ai_cfg,
+            live_guard,
+            entry,
+            cancelled,
+            notify,
+            usage,
+            started,
+            "case",
+            |retry, cat| Ok(build_case_request(&batch_rows, lang_full, retry, cat)),
+            |parsed| validate_case_report(&parsed, &batch_ids, Some(source_texts)),
+        ))?;
+        partials.push(partial);
+    }
+
+    for _round in 0..3 {
+        if partials.len() <= 1 {
+            break;
+        }
+        let mut next_partials: Vec<Value> = Vec::new();
+        let mut idx = 0usize;
+        while idx < partials.len() {
+            let mut end = idx + 1;
+            while end < partials.len() && case_batch_fits(&partials[idx..=end], lang_full) {
+                end += 1;
+            }
+            if end - idx == 1 {
+                if idx + 1 < partials.len() {
+                    return Err(TimelineError::budget(
+                        "consolidation-bytes",
+                        REQUEST_BYTES + 1,
+                        REQUEST_BYTES,
+                    ));
+                }
+                next_partials.push(partials[idx].clone());
+                break;
+            }
+            let group = &partials[idx..end];
+            let union_ids = collect_cited_ids(group);
+            let reduced = rt.block_on(call_model_with_retry(
+                client,
+                ai_cfg,
+                live_guard,
+                entry,
+                cancelled,
+                notify,
+                usage,
+                started,
+                "case",
+                |retry, cat| Ok(build_case_request(group, lang_full, retry, cat)),
+                |parsed| validate_case_report(&parsed, &union_ids, Some(source_texts)),
+            ))?;
+            next_partials.push(reduced);
+            idx = end;
+        }
+        partials = next_partials;
+    }
+
+    if partials.len() == 1 {
+        return Ok(partials.into_iter().next().expect("checked len == 1"));
+    }
+    Err(TimelineError::new(
+        "timeline-consolidation",
+        "Case synthesis did not converge within the run limits.",
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1663,6 +2404,7 @@ fn run_generation_worker(
     async_sink: Option<AsyncEventSink>,
     start_gate: Arc<(Mutex<bool>, Condvar)>,
 ) {
+    let live_calls = Arc::new(AtomicUsize::new(0));
     let mut job_guard = ActiveJobGuard {
         profile_dir: profile_dir.clone(),
         st: Arc::clone(&st),
@@ -1671,6 +2413,7 @@ fn run_generation_worker(
         async_sink: async_sink.clone(),
         events_buf: Arc::clone(&events_buf),
         calls: 0,
+        live_calls: Arc::clone(&live_calls),
         finished: false,
     };
 
@@ -1692,9 +2435,10 @@ fn run_generation_worker(
         }
     }
 
-    let push_event = |val: Value| emit_timeline_progress_event(async_sink.as_ref(), &events_buf, val);
+    let push_event =
+        |val: Value| emit_timeline_progress_event(async_sink.as_ref(), &events_buf, val);
 
-    let mut calls = 0usize;
+    let mut usage = ExtractionUsage::with_shared(Arc::clone(&live_calls));
     let outcome: Result<String, TimelineError> = (|| {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1707,8 +2451,23 @@ fn run_generation_worker(
 
         let language = entry.options["language"].as_str().unwrap_or("en");
         let case_mode = entry.case_scope.is_some();
-        let chunks = plan_chunks(&entry.sources, language, Some(&focus), case_mode)?;
-        let mut usage = ExtractionUsage::default();
+        let owned_chunks;
+        let chunks: &[Vec<ChunkRow>] = match entry.plan.as_ref() {
+            Some(p) if sources_content_len(&entry.sources) == entry.planned_sources_len => {
+                &p.chunks
+            }
+            _ => {
+                owned_chunks = Some(plan_chunks(
+                    &entry.sources,
+                    language,
+                    Some(&focus),
+                    case_mode,
+                )?);
+                owned_chunks.as_deref().unwrap_or(&[])
+            }
+        };
+
+        let mut live_guard = LiveManifestGuard::new(&profile_dir, &entry)?;
         let started = Instant::now();
 
         let source_texts: HashMap<String, String> = entry
@@ -1742,7 +2501,7 @@ fn run_generation_worker(
             let parsed = rt.block_on(call_model_with_retry(
                 &client,
                 &ai_cfg,
-                &profile_dir,
+                &mut live_guard,
                 &entry,
                 &cancelled,
                 &notify,
@@ -1773,38 +2532,21 @@ fn run_generation_worker(
                     "total": entry.sources.len(),
                     "calls": usage.calls,
                 }));
-                let part_objs: Vec<Value> = item
-                    .parts
-                    .iter()
-                    .map(|p| json!({ "summary": p.summary, "open_actions": p.open_actions, "unclear": p.unclear }))
-                    .collect();
-                let cons_rows = vec![json!({
-                    "source_token": src.source_message_id,
-                    "text": serde_json::to_string(&part_objs).unwrap_or_else(|_| "[]".into()),
-                })];
-                let expected = vec![src.source_message_id.clone()];
-                let consolidated = rt.block_on(call_model_with_retry(
+                (summary, open_actions, unclear) = consolidate_source_parts(
+                    &rt,
                     &client,
                     &ai_cfg,
-                    &profile_dir,
+                    &mut live_guard,
                     &entry,
                     &cancelled,
                     &notify,
                     &mut usage,
                     started,
-                    "consolidation",
-                    |retry, cat| {
-                        build_request(&cons_rows, language, Some(&focus), true, retry, cat)
-                    },
-                    |parsed| validate_candidates(&parsed, &expected),
-                ))?;
-                let first = consolidated
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| TimelineError::validation("consolidation", "reference", 2))?;
-                summary = first.summary;
-                open_actions = first.open_actions;
-                unclear = first.unclear;
+                    &src.source_message_id,
+                    &item.parts,
+                    language,
+                    &focus,
+                )?;
             }
 
             let ds = match src.date_source.as_str() {
@@ -1879,28 +2621,22 @@ fn run_generation_worker(
         });
 
         let case_report = if case_mode {
-            let ev_rows = case_evidence(&events);
-            let serialized_rows: Vec<Value> = ev_rows
-                .into_iter()
-                .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
-                .collect();
-            let lang_full = language_name(language).unwrap_or("English");
-            let allowed_ids: HashSet<String> =
-                events.iter().map(|e| e.source_message_id.clone()).collect();
-            let report = rt.block_on(call_model_with_retry(
+            Some(synthesize_case_report(
+                &rt,
                 &client,
                 &ai_cfg,
-                &profile_dir,
+                &mut live_guard,
                 &entry,
                 &cancelled,
                 &notify,
                 &mut usage,
                 started,
-                "case",
-                |retry, cat| Ok(build_case_request(&serialized_rows, lang_full, retry, cat)),
-                |parsed| validate_case_report(&parsed, &allowed_ids, Some(&source_texts)),
-            ))?;
-            Some(report)
+                &events,
+                &source_texts,
+                language,
+                &job_id,
+                &push_event,
+            )?)
         } else {
             None
         };
@@ -1926,8 +2662,9 @@ fn run_generation_worker(
             doc["case_report"] = report;
         }
 
-        let conn = open_timeline_db(&profile_dir)?;
-        assert_manifest_live(&conn, &entry)?;
+        let conn = open_timeline_db_unmigrated(&profile_dir)?;
+        let rw_schema = CachedSchema::load(&conn);
+        assert_manifest_live_batch(&conn, &rw_schema, &entry)?;
         let rec_tuples: Vec<(String, String, String, String)> = entry
             .records
             .iter()
@@ -1944,6 +2681,7 @@ fn run_generation_worker(
             "calls": usage.calls,
             "inputBytes": usage.input_bytes,
             "outputTokens": usage.output_tokens,
+            "effectiveInputTokens": usage.effective_input_tokens,
             "reportedInputTokens": usage.reported_input_tokens,
             "reportedOutputTokens": usage.reported_output_tokens,
         });
@@ -1955,10 +2693,10 @@ fn run_generation_worker(
             PROMPT_VERSION,
             &usage_val,
         )?;
-        calls = usage.calls;
         Ok(timeline_id)
     })();
 
+    let calls = usage.calls;
     let state_str = match &outcome {
         Ok(_) => "completed",
         Err(e) if e.code == "timeline-cancelled" => "cancelled",
@@ -2032,20 +2770,65 @@ async fn read_timeline_bounded_bytes(
     Ok(out)
 }
 
-#[derive(Default)]
+fn is_context_length_error(err_bytes: &[u8]) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "context_length_exceeded",
+        "string_above_max_length",
+        "maximum context length",
+        "prompt is too long",
+        "too many tokens",
+    ];
+    let matches_kw = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        KEYWORDS.iter().any(|kw| lower.contains(kw))
+    };
+    if let Ok(val) = serde_json::from_slice::<Value>(err_bytes) {
+        let err_obj = val.get("error").unwrap_or(&val);
+        for key in ["code", "type", "message"] {
+            if let Some(s) = err_obj.get(key).and_then(Value::as_str) {
+                if matches_kw(s) {
+                    return true;
+                }
+            }
+        }
+    }
+    matches_kw(&String::from_utf8_lossy(err_bytes))
+}
+
 struct ExtractionUsage {
     calls: usize,
+    shared_calls: Arc<AtomicUsize>,
     input_bytes: usize,
     output_tokens: usize,
+    effective_input_tokens: usize,
     reported_input_tokens: usize,
     reported_output_tokens: usize,
+}
+
+impl ExtractionUsage {
+    fn with_shared(shared_calls: Arc<AtomicUsize>) -> Self {
+        Self {
+            calls: 0,
+            shared_calls,
+            input_bytes: 0,
+            output_tokens: 0,
+            effective_input_tokens: 0,
+            reported_input_tokens: 0,
+            reported_output_tokens: 0,
+        }
+    }
+
+    fn record_call(&mut self) {
+        self.calls = self.calls.saturating_add(1);
+        self.shared_calls.store(self.calls, Ordering::SeqCst);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn call_model_with_retry<T>(
     client: &reqwest::Client,
     ai_cfg: &AiEndpointConfig,
-    profile_dir: &Path,
+    live_guard: &mut LiveManifestGuard,
     entry: &ManifestEntry,
     cancelled: &Arc<AtomicBool>,
     notify: &Arc<tokio::sync::Notify>,
@@ -2060,10 +2843,7 @@ async fn call_model_with_retry<T>(
         if cancelled.load(Ordering::SeqCst) {
             return Err(TimelineError::new("timeline-cancelled", "Cancelled."));
         }
-        {
-            let conn = open_timeline_db(profile_dir)?;
-            assert_manifest_live(&conn, entry)?;
-        }
+        live_guard.check_live(entry)?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         if elapsed_ms >= JOB_MS {
             return Err(TimelineError::budget(
@@ -2082,6 +2862,7 @@ async fn call_model_with_retry<T>(
 
         let messages = build_msgs(attempt > 0, retry_cat)?;
         let input_bytes = serde_json::to_vec(&messages).map_or(0, |b| b.len());
+        let est_req_input_tokens = estimate_messages_tokens(&messages);
         let output_limit = OUTPUT_PER_CALL.min(OUTPUT_TOKENS.saturating_sub(usage.output_tokens));
         if input_bytes > REQUEST_BYTES {
             let kind = if stage == "extraction" {
@@ -2099,6 +2880,16 @@ async fn call_model_with_retry<T>(
                 INPUT_BYTES,
             ));
         }
+        let next_est_input_tokens = usage
+            .effective_input_tokens
+            .saturating_add(est_req_input_tokens);
+        if next_est_input_tokens > INPUT_TOKENS {
+            return Err(TimelineError::budget(
+                "input-tokens",
+                next_est_input_tokens,
+                INPUT_TOKENS,
+            ));
+        }
         if output_limit < 512 {
             return Err(TimelineError::budget(
                 "output-tokens",
@@ -2106,7 +2897,7 @@ async fn call_model_with_retry<T>(
                 OUTPUT_TOKENS,
             ));
         }
-        usage.calls = usage.calls.saturating_add(1);
+        usage.record_call();
         usage.input_bytes = next_input_bytes;
 
         let is_chatgpt = ai_cfg.auth_mode == "chatgpt";
@@ -2165,6 +2956,19 @@ async fn call_model_with_retry<T>(
         };
 
         if !resp.status().is_success() {
+            if matches!(resp.status().as_u16(), 400 | 413 | 422) {
+                match read_timeline_bounded_bytes(resp, 8 * 1024, notify, cancelled).await {
+                    Err(e) if e.code == "timeline-cancelled" => return Err(e),
+                    Ok(err_bytes) if is_context_length_error(&err_bytes) => {
+                        return Err(TimelineError::budget(
+                            "input-tokens",
+                            usage.effective_input_tokens.max(INPUT_TOKENS + 1),
+                            INPUT_TOKENS,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
             return Err(TimelineError::new("timeline-failed", "AI request failed."));
         }
 
@@ -2222,11 +3026,15 @@ async fn call_model_with_retry<T>(
                 output_limit,
             ));
         }
-        usage.output_tokens = usage.output_tokens.saturating_add(if comp_toks > 0 {
+        let counted_output_tokens = if comp_toks > 0 {
             comp_toks
         } else {
-            output_limit
-        });
+            estimate_str_tokens(&text_owned).clamp(1, output_limit)
+        };
+        usage.output_tokens = usage.output_tokens.saturating_add(counted_output_tokens);
+        usage.effective_input_tokens = usage
+            .effective_input_tokens
+            .saturating_add(prompt_toks.max(est_req_input_tokens));
         usage.reported_input_tokens = usage.reported_input_tokens.saturating_add(prompt_toks);
         usage.reported_output_tokens = usage.reported_output_tokens.saturating_add(comp_toks);
         if usage.output_tokens > OUTPUT_TOKENS {
@@ -2236,10 +3044,10 @@ async fn call_model_with_retry<T>(
                 OUTPUT_TOKENS,
             ));
         }
-        if usage.reported_input_tokens > INPUT_TOKENS {
+        if usage.effective_input_tokens > INPUT_TOKENS {
             return Err(TimelineError::budget(
                 "input-tokens",
-                usage.reported_input_tokens,
+                usage.effective_input_tokens,
                 INPUT_TOKENS,
             ));
         }
@@ -2407,7 +3215,7 @@ pub fn handle_list(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, T
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db(profile_dir)?;
+    let conn = open_timeline_db_readonly(profile_dir)?;
     list_timelines(&conn)
 }
 
@@ -2421,7 +3229,7 @@ pub fn handle_get(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value, Ti
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db(profile_dir)?;
+    let conn = open_timeline_db_readonly(profile_dir)?;
     let (doc, rev) = get_timeline(&conn, &id)?;
     Ok(json!({ "document": doc, "revision": rev }))
 }
@@ -2436,7 +3244,8 @@ pub fn handle_delete(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db(profile_dir)?;
+    let st = state_for_profile(Some(profile_dir))?;
+    let conn = ensure_timeline_db_ready(profile_dir, &st)?;
     delete_timeline(&conn, &id)?;
     Ok(json!({ "deleted": true }))
 }
@@ -2485,7 +3294,7 @@ pub fn handle_export(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
     let profile_dir = host
         .profile_dir()
         .ok_or_else(|| TimelineError::new("timeline-failed", "Profile directory unavailable."))?;
-    let conn = open_timeline_db(profile_dir)?;
+    let conn = open_timeline_db_readonly(profile_dir)?;
     let (doc, current_rev) = get_timeline(&conn, &id)?;
     if current_rev != rev {
         return Err(TimelineError::new(
@@ -2557,8 +3366,33 @@ pub fn handle_export(host: &mut dyn SpokeHost, payload: &Value) -> Result<Value,
 }
 
 #[cfg(test)]
+pub(crate) struct TestLiveGuard {
+    guard: LiveManifestGuard,
+    entry: ManifestEntry,
+}
+
+#[cfg(test)]
+impl TestLiveGuard {
+    pub(crate) fn open(profile_dir: &Path, token: &str) -> Option<Self> {
+        let st = state_for_profile(Some(profile_dir)).ok()?;
+        let entry = st.lock().ok()?.manifests.get(token)?.clone();
+        let guard = LiveManifestGuard::new(profile_dir, &entry).ok()?;
+        Some(Self { guard, entry })
+    }
+
+    pub(crate) fn record_count(&self) -> usize {
+        self.entry.records.len()
+    }
+
+    pub(crate) fn check_live(&mut self) -> Result<(), TimelineError> {
+        self.guard.check_live(&self.entry)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db_store::open_timeline_db;
     use rusqlite::params;
     use std::sync::atomic::AtomicU64;
 
@@ -3522,6 +4356,7 @@ mod tests {
                 async_sink: None,
                 events_buf: events_bg,
                 calls: 2,
+                live_calls: Arc::new(AtomicUsize::new(0)),
                 finished: false,
             };
             panic!("simulated worker panic before finish");
@@ -3984,6 +4819,1288 @@ mod tests {
             }
         }
         assert!(hit_busy, "8 unconsumed live manifests must still trigger timeline-busy");
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    fn write_test_ai_json(profile: &Path, addr: std::net::SocketAddr) {
+        std::fs::write(
+            profile.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "api_key",
+                "baseUrl": format!("http://{addr}/v1"),
+                "model": "synthetic-model",
+                "apiKey": "sk-synthetic"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn create_test_mail_db(profile: &Path) -> Connection {
+        let conn = Connection::open(profile.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, created_at INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid', 1000);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 body_complete INTEGER NOT NULL DEFAULT 1, date_source TEXT,
+                 body_warning TEXT, draft_pending INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT, gmail_id TEXT
+             );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn spawn_http_test_server(
+        handler: impl Fn(usize, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicBool>,
+        Arc<AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_bg = Arc::clone(&req_count);
+        let handler = Arc::new(handler);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 32 * 1024];
+                        let header_end = loop {
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                break None;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        };
+                        let body_str = if let Some(h_end) = header_end {
+                            let hdr = String::from_utf8_lossy(&raw[..h_end]).to_string();
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            while raw.len() < h_end + cl {
+                                let n = stream.read(&mut buf).unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&buf[..n]);
+                            }
+                            String::from_utf8_lossy(&raw[h_end..raw.len().min(h_end + cl)])
+                                .into_owned()
+                        } else {
+                            String::new()
+                        };
+                        let seq = req_count_bg.fetch_add(1, Ordering::SeqCst);
+                        let (status, body) = handler(seq, &body_str);
+                        let status_line = match status {
+                            200 => "200 OK",
+                            400 => "400 Bad Request",
+                            413 => "413 Payload Too Large",
+                            _ => "500 Internal Server Error",
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        (addr, stop, req_count, handle)
+    }
+
+    fn wait_job_terminal(host: &mut SecretMapHost, job_id: &str) -> Value {
+        for _ in 0..400 {
+            let _ = handle_list(host, &json!({})).unwrap();
+            if let Some((_, ev)) = host.events.iter().rev().find(|(ch, ev)| {
+                ch == "timeline:progress"
+                    && ev.get("jobId").and_then(Value::as_str) == Some(job_id)
+                    && matches!(
+                        ev.get("phase").and_then(Value::as_str),
+                        Some("completed" | "failed" | "cancelled")
+                    )
+            }) {
+                return ev.clone();
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("timed out waiting for job {job_id}");
+    }
+
+    #[test]
+    fn slice_a_t1_cjk_token_precheck_and_4xx_context_length_mapping() {
+        let profile = TestProfile::new();
+        let (addr, stop, req_count, server) = spawn_http_test_server(|_seq, _body| {
+            (
+                400,
+                json!({
+                    "error": {
+                        "code": "context_length_exceeded",
+                        "message": "secret prompt snippet leaked inside error body"
+                    }
+                })
+                .to_string(),
+            )
+        });
+        write_test_ai_json(&profile.0, addr);
+
+        let conn = create_test_mail_db(&profile.0);
+        // ~342 KB Traditional Chinese across 30 messages (30 chunks <= 32, < 512 KB byte cap, > 128k tokens).
+        let cjk_chunk = "專案進度與審計確認事項：請於本週五前回覆最終版本。確認事項如下：";
+        let cjk_body = cjk_chunk.repeat(118);
+        for i in 0..30_i64 {
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+                 VALUES (?1, 'acct-1', 'INBOX', ?2, 1, 'th-cjk', ?3, 's', 'Alice <alice@example.invalid>', '[]', '[]', ?4, ?5, ?6, 1, 'header', 'Alice', 'alice@example.invalid')",
+                params![
+                    format!("m-cjk-{i:02}"),
+                    i + 1,
+                    format!("繁中討論 {i}"),
+                    format!("2026-06-01T10:{:02}:00Z", i),
+                    1_780_000_000_000_i64 + i * 1000,
+                    format!("第{i}封：{cjk_body}")
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+             VALUES ('m-400', 'acct-1', 'INBOX', 100, 1, 'th-400', '400 Test', 's', 'Bob <bob@example.invalid>', '[]', '[]', '2026-06-02T10:00:00Z', 1780100000000, 'Short body for 400 context length test.', 1, 'header', 'Bob', 'bob@example.invalid')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+
+        let prep_cjk = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-cjk-00" }], "expandThreads": true },
+                "options": { "title": "CJK Token Check", "language": "zh-Hant", "displayTimezone": "Asia/Hong_Kong" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(req_count.load(Ordering::SeqCst), 0);
+        assert_eq!(prep_cjk["processing"]["planned"], false);
+        assert_eq!(prep_cjk["budget"]["kind"], "input-tokens");
+        assert!(prep_cjk["budget"]["actual"].as_u64().unwrap() > INPUT_TOKENS as u64);
+        assert_eq!(prep_cjk["budget"]["limit"], INPUT_TOKENS);
+
+        let gen_err = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_cjk["manifestToken"],
+                "optionsDigest": prep_cjk["optionsDigest"],
+                "acceptPartial": true
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(gen_err.code, "timeline-budget");
+        assert_eq!(gen_err.budget.unwrap().kind, "input-tokens");
+        assert_eq!(req_count.load(Ordering::SeqCst), 0);
+
+        // Upstream 400 context_length_exceeded maps safely to timeline-budget(input-tokens) without leaking raw error text.
+        let prep_400 = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-400" }], "expandThreads": false },
+                "options": { "title": "400 Mapping", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let gen_400 = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_400["manifestToken"],
+                "optionsDigest": prep_400["optionsDigest"],
+                "acceptPartial": true
+            }),
+        )
+        .unwrap();
+        let job_id = gen_400["jobId"].as_str().unwrap().to_string();
+        let ev = wait_job_terminal(&mut host, &job_id);
+        assert_eq!(ev["phase"], "failed");
+        assert_eq!(ev["code"], "timeline-budget");
+        assert_eq!(ev["budget"]["kind"], "input-tokens");
+        assert!(ev["budget"]["actual"].as_u64().unwrap() > INPUT_TOKENS as u64);
+        assert_eq!(ev["calls"], 1);
+        let serialized_events = serde_json::to_string(&host.events).unwrap();
+        assert!(!serialized_events.contains("secret prompt snippet"));
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn slice_a_t2_omitted_usage_and_failure_calls_backfill() {
+        let profile = TestProfile::new();
+        let fail_on_3rd = Arc::new(AtomicBool::new(false));
+        let fail_flag = Arc::clone(&fail_on_3rd);
+        let per_run_seq = Arc::new(AtomicUsize::new(0));
+        let seq_ref = Arc::clone(&per_run_seq);
+
+        let (addr, stop, _req_count, server) = spawn_http_test_server(move |_global_seq, body| {
+            let call_idx = seq_ref.fetch_add(1, Ordering::SeqCst);
+            if fail_flag.load(Ordering::SeqCst) && call_idx >= 2 {
+                return (500, json!({ "error": "upstream unavailable" }).to_string());
+            }
+            let req: Value = serde_json::from_str(body).unwrap();
+            let rows: Vec<Value> =
+                serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let events: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "source_token": r["source_token"],
+                        "summary": format!("Processed {}", r["subject"].as_str().unwrap_or("")),
+                        "open_actions": [],
+                        "unclear": [],
+                    })
+                })
+                .collect();
+            // Intentionally omit "usage" field completely.
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "content": json!({ "events": events }).to_string() }
+                    }]
+                })
+                .to_string(),
+            )
+        });
+        write_test_ai_json(&profile.0, addr);
+
+        let conn = create_test_mail_db(&profile.0);
+        // 12 messages ~9 KB each -> 12 separate chunks (>8 chunks that used to burn 32,000 output tokens!).
+        let body_9k = "Milestone review details confirmed without changes. ".repeat(170);
+        for i in 0..12_i64 {
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+                 VALUES (?1, 'acct-1', 'INBOX', ?2, 1, 'th-nousage', ?3, 's', 'Alice <alice@example.invalid>', '[]', '[]', ?4, ?5, ?6, 1, 'header', 'Alice', 'alice@example.invalid')",
+                params![
+                    format!("m-nu-{i:02}"),
+                    i + 1,
+                    format!("NoUsage {i}"),
+                    format!("2026-06-01T10:{:02}:00Z", i),
+                    1_780_000_000_000_i64 + i * 1000,
+                    format!("Msg {i}: {body_9k}")
+                ],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+        let prep = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-nu-00" }], "expandThreads": true },
+                "options": { "title": "Omitted Usage", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(prep["chunks"], 12);
+        let gen = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep["manifestToken"],
+                "optionsDigest": prep["optionsDigest"],
+                "acceptPartial": false
+            }),
+        )
+        .unwrap();
+        let job1 = gen["jobId"].as_str().unwrap().to_string();
+        let ev1 = wait_job_terminal(&mut host, &job1);
+        assert_eq!(ev1["phase"], "completed", "job1={ev1}");
+        assert_eq!(ev1["calls"], 12);
+        let tid1 = ev1["timelineId"].as_str().unwrap();
+
+        let ro = open_timeline_db_readonly(&profile.0).unwrap();
+        let usage_str: String = ro
+            .query_row(
+                "SELECT usage_json FROM main.timelines WHERE id = ?1",
+                [tid1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let usage_val: Value = serde_json::from_str(&usage_str).unwrap();
+        let est_out = usage_val["outputTokens"].as_u64().unwrap();
+        assert!(est_out > 0 && est_out < 6_000, "usage={usage_val}");
+        assert_eq!(usage_val["reportedOutputTokens"], 0);
+        drop(ro);
+
+        // Failure after 3rd call must backfill timeline_jobs.calls == 3 and failed event calls == 3.
+        per_run_seq.store(0, Ordering::SeqCst);
+        fail_on_3rd.store(true, Ordering::SeqCst);
+        let prep2 = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-nu-00" }], "expandThreads": true },
+                "options": { "title": "Fail On 3rd", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let gen2 = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep2["manifestToken"],
+                "optionsDigest": prep2["optionsDigest"],
+                "acceptPartial": false
+            }),
+        )
+        .unwrap();
+        let job2 = gen2["jobId"].as_str().unwrap().to_string();
+        let ev2 = wait_job_terminal(&mut host, &job2);
+        assert_eq!(ev2["phase"], "failed", "job2={ev2}");
+        assert_eq!(ev2["calls"], 3);
+
+        let ro2 = open_timeline_db_readonly(&profile.0).unwrap();
+        let (db_state, db_calls): (String, i64) = ro2
+            .query_row(
+                "SELECT state, calls FROM main.timeline_jobs WHERE id = ?1",
+                [&job2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(db_state, "failed");
+        assert_eq!(db_calls, 3);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn slice_a_t3_case_and_multipart_hierarchical_map_reduce() {
+        let profile = TestProfile::new();
+        let max_req_bytes = Arc::new(AtomicUsize::new(0));
+        let max_req_ref = Arc::clone(&max_req_bytes);
+        let case_map_calls = Arc::new(AtomicUsize::new(0));
+        let case_map_ref = Arc::clone(&case_map_calls);
+        let case_reduce_calls = Arc::new(AtomicUsize::new(0));
+        let case_reduce_ref = Arc::clone(&case_reduce_calls);
+        let cons_calls = Arc::new(AtomicUsize::new(0));
+        let cons_ref = Arc::clone(&cons_calls);
+
+        let (addr, stop, _req_count, server) = spawn_http_test_server(move |_seq, body| {
+            let req: Value = serde_json::from_str(body).unwrap();
+            let msgs = req["messages"].as_array().unwrap();
+            let msg_bytes = json_size(msgs);
+            max_req_ref.fetch_max(msg_bytes, Ordering::SeqCst);
+            assert!(
+                msg_bytes <= REQUEST_BYTES,
+                "request messages exceeded REQUEST_BYTES: {msg_bytes}"
+            );
+            let sys = msgs[0]["content"].as_str().unwrap();
+            let user_rows: Vec<Value> =
+                serde_json::from_str(msgs[1]["content"].as_str().unwrap()).unwrap();
+
+            if sys.contains("Prepare a case overview") {
+                if user_rows[0].get("current_status").is_some() {
+                    case_reduce_ref.fetch_add(1, Ordering::SeqCst);
+                    assert!(user_rows.len() >= 2, "reduce batch must merge >=2 partials");
+                    let cited_id = user_rows[0]["current_status"][0]["source_message_ids"][0]
+                        .as_str()
+                        .unwrap();
+                    let report = json!({
+                        "current_status": [{ "text": "Merged status across batches", "uncertainty": "Remaining replies unverified", "source_message_ids": [cited_id] }],
+                        "follow_ups": [],
+                        "gaps": [],
+                        "dates": [{ "kind": "deadline", "date_text": "July 15 2026", "text": "Target milestone", "uncertainty": "Draft", "source_message_ids": [cited_id] }]
+                    });
+                    return (
+                        200,
+                        json!({
+                            "choices": [{ "finish_reason": "stop", "message": { "content": report.to_string() } }],
+                            "usage": { "prompt_tokens": 200, "completion_tokens": 120 }
+                        })
+                        .to_string(),
+                    );
+                }
+                case_map_ref.fetch_add(1, Ordering::SeqCst);
+                let cited_id = user_rows[0]["source_message_ids"][0].as_str().unwrap();
+                let report = json!({
+                    "current_status": [{ "text": "Batch milestone pending", "uncertainty": "Partial batch", "source_message_ids": [cited_id] }],
+                    "follow_ups": [],
+                    "gaps": [],
+                    "dates": [{ "kind": "deadline", "date_text": "July 15 2026", "text": "Due date", "uncertainty": "Tentative", "source_message_ids": [cited_id] }]
+                });
+                return (
+                    200,
+                    json!({
+                        "choices": [{ "finish_reason": "stop", "message": { "content": report.to_string() } }],
+                        "usage": { "prompt_tokens": 200, "completion_tokens": 100 }
+                    })
+                    .to_string(),
+                );
+            }
+
+            if sys.contains("Consolidation.") {
+                cons_ref.fetch_add(1, Ordering::SeqCst);
+                let tok = user_rows[0]["source_token"].as_str().unwrap();
+                let parts: Vec<Value> =
+                    serde_json::from_str(user_rows[0]["text"].as_str().unwrap()).unwrap();
+                assert!(
+                    parts.len() >= 2,
+                    "consolidation batch must combine >=2 parts"
+                );
+                let out = json!({
+                    "events": [{
+                        "source_token": tok,
+                        "summary": "Consolidated long email milestone update.",
+                        "open_actions": ["Review consolidated schedule"],
+                        "unclear": ["Confirm final signoff"],
+                    }]
+                });
+                return (
+                    200,
+                    json!({
+                        "choices": [{ "finish_reason": "stop", "message": { "content": out.to_string() } }],
+                        "usage": { "prompt_tokens": 180, "completion_tokens": 80 }
+                    })
+                    .to_string(),
+                );
+            }
+
+            let is_long_part = user_rows.len() == 1
+                && user_rows[0]["subject"].as_str() == Some("Long 16-Part Mail");
+            let events: Vec<Value> = user_rows
+                .iter()
+                .map(|r| {
+                    if is_long_part {
+                        json!({
+                            "source_token": r["source_token"],
+                            "summary": format!("Part {} detail: {}", r["source_token"], "A".repeat(360)),
+                            "open_actions": [
+                                format!("Action 1 for {} {}", r["source_token"], "B".repeat(90)),
+                                format!("Action 2 for {} {}", r["source_token"], "C".repeat(90)),
+                                format!("Action 3 for {} {}", r["source_token"], "D".repeat(90)),
+                                format!("Action 4 for {} {}", r["source_token"], "E".repeat(90)),
+                            ],
+                            "unclear": [format!("Unclear {} {}", r["source_token"], "F".repeat(80))],
+                        })
+                    } else {
+                        json!({
+                            "source_token": r["source_token"],
+                            "summary": "Requested delivery by July 15 2026 with dependencies.",
+                            "open_actions": [
+                                "Verify contract draft scope item one before July 15 2026",
+                                "Confirm budget approval signoff from finance lead",
+                                "Check compliance appendix formatting and signatures",
+                                "Schedule kickoff alignment call with engineering"
+                            ],
+                            "unclear": [
+                                "Whether external counsel reviewed clause 4",
+                                "Exact delivery hour on July 15 2026",
+                                "Backup approver during holiday week"
+                            ],
+                        })
+                    }
+                })
+                .collect();
+            (
+                200,
+                json!({
+                    "choices": [{ "finish_reason": "stop", "message": { "content": json!({ "events": events }).to_string() } }],
+                    "usage": { "prompt_tokens": 150, "completion_tokens": 140 }
+                })
+                .to_string(),
+            )
+        });
+        write_test_ai_json(&profile.0, addr);
+
+        let conn = create_test_mail_db(&profile.0);
+        let mut case_msgs = Vec::new();
+        for i in 0..50_i64 {
+            let id = format!("m-case-{i:02}");
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+                 VALUES (?1, 'acct-1', 'INBOX', ?2, 1, ?3, ?4, 's', 'Alice <alice@example.invalid>', '[]', '[]', ?5, ?6, ?7, 1, 'header', 'Alice', 'alice@example.invalid')",
+                params![
+                    id,
+                    i + 1,
+                    format!("th-case-{i:02}"),
+                    format!("Case item {i}"),
+                    format!("2026-06-01T10:{:02}:00Z", i),
+                    1_780_000_000_000_i64 + i * 1000,
+                    format!("Please finalize milestone {i} by July 15 2026.")
+                ],
+            )
+            .unwrap();
+            case_msgs.push(json!({ "accountId": "acct-1", "messageId": id, "phase": "main" }));
+        }
+        // Long email spanning 16 parts (~8.8 KB * 16 = ~140 KB).
+        let part_block = format!(
+            "{}\n",
+            "Detailed clause line for timeline extraction. ".repeat(180)
+        );
+        let long_16_body = part_block.repeat(16);
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+             VALUES ('m-long-16', 'acct-1', 'INBOX', 200, 1, 'th-long-16', 'Long 16-Part Mail', 's', 'Alice <alice@example.invalid>', '[]', '[]', '2026-06-02T10:00:00Z', 1780200000000, ?1, 1, 'header', 'Alice', 'alice@example.invalid')",
+            params![long_16_body],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+
+        // 1. Case mode 50 messages -> Map-Reduce tree
+        let ctx = handle_prepare(
+            &mut host,
+            &json!({
+                "contextOnly": true,
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-case-00" }], "expandThreads": false },
+                "options": { "title": "Case50", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let prep_case = handle_prepare(
+            &mut host,
+            &json!({
+                "manifestToken": ctx["manifestToken"],
+                "selection": { "messages": case_msgs, "expandThreads": false },
+                "options": { "title": "Case50", "language": "en", "displayTimezone": "UTC", "mode": "case" }
+            }),
+        )
+        .unwrap();
+        assert!(prep_case.get("budget").is_none(), "prep_case={prep_case}");
+        let gen_case = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_case["manifestToken"],
+                "optionsDigest": prep_case["optionsDigest"],
+                "acceptPartial": false,
+                "reviewed": true
+            }),
+        )
+        .unwrap();
+        let case_ev = wait_job_terminal(&mut host, gen_case["jobId"].as_str().unwrap());
+        assert_eq!(case_ev["phase"], "completed", "case_ev={case_ev}");
+        assert!(case_ev["calls"].as_u64().unwrap() <= CALLS_LIMIT as u64);
+        assert!(case_map_calls.load(Ordering::SeqCst) >= 2);
+        assert!(case_reduce_calls.load(Ordering::SeqCst) >= 1);
+        let got_case = handle_get(&mut host, &json!({ "id": case_ev["timelineId"] })).unwrap();
+        assert_eq!(got_case["document"]["events"].as_array().unwrap().len(), 50);
+        assert!(got_case["document"]["case_report"]["dates"][0]["date_text"] == "July 15 2026");
+
+        // 2. Single 16-part message -> Multi-level Consolidation tree
+        let prep_long = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-long-16" }], "expandThreads": false },
+                "options": { "title": "Long16", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        assert!(prep_long["chunks"].as_u64().unwrap() >= 15);
+        assert!(prep_long.get("budget").is_none(), "prep_long={prep_long}");
+        let gen_long = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_long["manifestToken"],
+                "optionsDigest": prep_long["optionsDigest"],
+                "acceptPartial": false
+            }),
+        )
+        .unwrap();
+        let long_ev = wait_job_terminal(&mut host, gen_long["jobId"].as_str().unwrap());
+        assert_eq!(long_ev["phase"], "completed", "long_ev={long_ev}");
+        assert!(long_ev["calls"].as_u64().unwrap() <= CALLS_LIMIT as u64);
+        assert!(cons_calls.load(Ordering::SeqCst) >= 2);
+        let got_long = handle_get(&mut host, &json!({ "id": long_ev["timelineId"] })).unwrap();
+        assert_eq!(
+            got_long["document"]["events"][0]["summary"],
+            "Consolidated long email milestone update."
+        );
+        assert!(max_req_bytes.load(Ordering::SeqCst) <= REQUEST_BYTES);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn slice_a_t4_dynamic_packing_and_blockquote_chain_dedup() {
+        let make_short_sources = |count: usize| -> Vec<SourceItem> {
+            (0..count)
+                .map(|i| SourceItem {
+                    event_id: format!("00000000-0000-4000-8000-{i:012}"),
+                    source_thread_id: "thr-short".into(),
+                    source_message_id: format!("11111111-1111-4111-8111-{i:012}"),
+                    occurred_at: Some(format!("2026-06-01T{:02}:{:02}:00Z", (i / 60) % 24, i % 60)),
+                    date_source: "header".into(),
+                    from: json!({ "address": "a@example.invalid", "name": "Alice" }),
+                    to: vec![],
+                    cc: vec![],
+                    via_alias: None,
+                    attachments: vec![],
+                    phase: None,
+                    subject: format!("Update {i}"),
+                    text: format!("Confirmed milestone #{i} status ok."),
+                    extraction_text: None,
+                    repeated_quote_blocks: 0,
+                })
+                .collect()
+        };
+
+        let chunks_500 = plan_chunks(&make_short_sources(500), "en", None, false).unwrap();
+        assert!(
+            chunks_500.len() <= 28,
+            "500 short messages packed into {} chunks (> 28)",
+            chunks_500.len()
+        );
+        let chunks_1000 = plan_chunks(&make_short_sources(1000), "en", None, false).unwrap();
+        assert!(
+            chunks_1000.len() <= 28,
+            "1000 short messages packed into {} chunks (> 28)",
+            chunks_1000.len()
+        );
+
+        // 60 nested HTML <blockquote> chain (> 1.2 MB raw plain text, < 50 KB newly written text).
+        let profile = TestProfile::new();
+        std::fs::write(
+            profile.0.join("ai.json"),
+            serde_json::to_vec(&json!({
+                "authMode": "api_key",
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "model": "synthetic-model",
+                "apiKey": "sk-synthetic"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let conn = create_test_mail_db(&profile.0);
+
+        let mut base_paras = String::new();
+        for l in 0..220 {
+            base_paras.push_str(&format!(
+                "<p>Clause {l:03}: Original agreement baseline line confirming delivery details.</p>"
+            ));
+        }
+        let mut cur_html = format!("<div>{base_paras}</div>");
+        for i in 0..60_i64 {
+            if i > 0 {
+                cur_html = format!(
+                    "<div><p>Reply {i:02}: Approved item {i:02} without edits.</p><blockquote>{cur_html}</blockquote></div>"
+                );
+            }
+            let plain = crate::extract::html_to_plain(&cur_html);
+            if i == 2 {
+                assert!(
+                    plain.contains("> > "),
+                    "expected depth-2 quote prefix in html_to_plain"
+                );
+            }
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, html_body, text_body, body_complete, date_source, from_display_name, from_address)
+                 VALUES (?1, 'acct-1', 'INBOX', ?2, 1, 'th-bq', 'Re: Agreement', 's', 'Alice <alice@example.invalid>', '[]', '[]', ?3, ?4, ?5, NULL, 1, 'header', 'Alice', 'alice@example.invalid')",
+                params![
+                    format!("m-bq-{i:02}"),
+                    i + 1,
+                    format!("2026-06-01T{:02}:{:02}:00Z", i / 60, i % 60),
+                    1_780_000_000_000_i64 + i * 60_000,
+                    cur_html
+                ],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+        let prep = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-bq-59" }], "expandThreads": true },
+                "options": { "title": "Blockquote Chain", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        assert!(
+            prep.get("budget").is_none(),
+            "unexpected budget block: {prep}"
+        );
+        assert_eq!(prep["processing"]["planned"], true);
+        let source_bytes = prep["processing"]["sourceBytes"].as_u64().unwrap();
+        let omitted_bytes = prep["processing"]["omittedRepeatBytes"].as_u64().unwrap();
+        assert!(
+            source_bytes > CAPTURE_BYTES as u64,
+            "source_bytes={source_bytes}"
+        );
+        assert!(prep["processing"]["omittedRepeatBlocks"].as_u64().unwrap() >= 59);
+        assert!(
+            omitted_bytes * 100 / source_bytes > 85,
+            "expected >85% dedup ratio, got {} / {}",
+            omitted_bytes,
+            source_bytes
+        );
+        assert!(prep["chunks"].as_u64().unwrap() <= CALLS_LIMIT as u64);
+
+        // Verify reduce_repeated_quotes handles 3-hop chain dedup cleanly without dropping middle hop.
+        let hop1 = "Original baseline content over 128 bytes: ".repeat(5);
+        let hop2 = format!("Second reply new body.\n> {hop1}");
+        let hop3 = format!("Third reply new body.\n> {}", hop2.replace('\n', "\n> "));
+        let chain = vec![
+            SourceItem {
+                event_id: "00000000-0000-4000-8000-000000000001".into(),
+                source_thread_id: "thr-chain".into(),
+                source_message_id: "11111111-1111-4111-8111-000000000001".into(),
+                occurred_at: Some("2026-06-01T00:00:00Z".into()),
+                date_source: "header".into(),
+                from: json!(null),
+                to: vec![],
+                cc: vec![],
+                via_alias: None,
+                attachments: vec![],
+                phase: None,
+                subject: "H1".into(),
+                text: hop1,
+                extraction_text: None,
+                repeated_quote_blocks: 0,
+            },
+            SourceItem {
+                event_id: "00000000-0000-4000-8000-000000000002".into(),
+                source_thread_id: "thr-chain".into(),
+                source_message_id: "11111111-1111-4111-8111-000000000002".into(),
+                occurred_at: Some("2026-06-01T01:00:00Z".into()),
+                date_source: "header".into(),
+                from: json!(null),
+                to: vec![],
+                cc: vec![],
+                via_alias: None,
+                attachments: vec![],
+                phase: None,
+                subject: "H2".into(),
+                text: hop2,
+                extraction_text: None,
+                repeated_quote_blocks: 0,
+            },
+            SourceItem {
+                event_id: "00000000-0000-4000-8000-000000000003".into(),
+                source_thread_id: "thr-chain".into(),
+                source_message_id: "11111111-1111-4111-8111-000000000003".into(),
+                occurred_at: Some("2026-06-01T02:00:00Z".into()),
+                date_source: "header".into(),
+                from: json!(null),
+                to: vec![],
+                cc: vec![],
+                via_alias: None,
+                attachments: vec![],
+                phase: None,
+                subject: "H3".into(),
+                text: hop3,
+                extraction_text: None,
+                repeated_quote_blocks: 0,
+            },
+        ];
+        let reduced = crate::extract::reduce_repeated_quotes(&chain);
+        assert_eq!(reduced[1].repeated_quote_blocks, 1);
+        assert_eq!(reduced[2].repeated_quote_blocks, 1);
+        assert_eq!(
+            reduced[2].extraction_text.as_deref(),
+            Some("Third reply new body.\n")
+        );
+    }
+
+    #[test]
+    fn slice_a_fix_near_16kb_batches_survive_schema_retry() {
+        // 1. Direct helper checks prove the 148-byte "schema" overhead boundary is reserved.
+        let focus_none = None;
+        let long_summary = "S".repeat(450);
+        let mut cons_parts = Vec::new();
+        loop {
+            let cand = PartEntry {
+                summary: long_summary.clone(),
+                open_actions: vec![format!(
+                    "Action item {:02} {}",
+                    cons_parts.len(),
+                    "A".repeat(120)
+                )],
+                unclear: vec![format!(
+                    "Unclear item {:02} {}",
+                    cons_parts.len(),
+                    "U".repeat(80)
+                )],
+            };
+            let mut next = cons_parts.clone();
+            next.push(cand);
+            let rows = vec![json!({
+                "source_token": "m-cons",
+                "text": serde_json::to_string(
+                    &next.iter().map(part_entry_json).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            })];
+            let schema_size = json_size(
+                &build_request(&rows, "en", focus_none, true, true, Some("schema")).unwrap(),
+            );
+            if schema_size > REQUEST_BYTES {
+                // Fine-tune the last part's summary length so the batch sits inside the 148 B window:
+                // <= REQUEST_BYTES under "incomplete" (None), > REQUEST_BYTES under Some("schema").
+                let edge_parts = (0..1000)
+                    .map(|len| {
+                        let mut cand_parts = cons_parts.clone();
+                        cand_parts.push(PartEntry {
+                            summary: "X".repeat(len),
+                            open_actions: vec![],
+                            unclear: vec![],
+                        });
+                        cand_parts
+                    })
+                    .find(|cand_parts| {
+                        let edge_rows = vec![json!({
+                            "source_token": "m-cons",
+                            "text": serde_json::to_string(
+                                &cand_parts.iter().map(part_entry_json).collect::<Vec<_>>(),
+                            )
+                            .unwrap(),
+                        })];
+                        let inc_sz = json_size(
+                            &build_request(&edge_rows, "en", focus_none, true, true, None).unwrap(),
+                        );
+                        let sch_sz = json_size(
+                            &build_request(
+                                &edge_rows,
+                                "en",
+                                focus_none,
+                                true,
+                                true,
+                                Some("schema"),
+                            )
+                            .unwrap(),
+                        );
+                        inc_sz <= REQUEST_BYTES && sch_sz > REQUEST_BYTES
+                    })
+                    .expect("expected 148 B consolidation boundary");
+                assert!(
+                    !consolidation_request_fits("m-cons", &edge_parts, "en", focus_none).unwrap(),
+                    "consolidation_request_fits must reject batch overflowing schema retry"
+                );
+                break;
+            }
+            cons_parts = next;
+        }
+        assert!(
+            consolidation_request_fits("m-cons", &cons_parts, "en", focus_none).unwrap(),
+            "fitting consolidation batch must pass"
+        );
+
+        let mut case_rows: Vec<Value> = Vec::new();
+        loop {
+            let mut next = case_rows.clone();
+            next.push(json!({
+                "source_message_ids": [format!("00000000-0000-4000-8000-{:012}", next.len())],
+                "phase": "main",
+                "from": { "address": "a@example.invalid", "name": "Alice" },
+                "mail_timestamp": "2026-06-01T10:00:00Z",
+                "date_source": "header",
+                "summary": format!("Milestone {} {}", next.len(), "C".repeat(380)),
+            }));
+            let sch_sz = json_size(&build_case_request(&next, "English", true, Some("schema")));
+            if sch_sz > REQUEST_BYTES {
+                let edge = (0..1000)
+                    .map(|len| {
+                        let mut cand = case_rows.clone();
+                        cand.push(json!({
+                            "source_message_ids": ["00000000-0000-4000-8000-999999999999"],
+                            "phase": "main",
+                            "from": { "address": "a@example.invalid", "name": "Alice" },
+                            "mail_timestamp": "2026-06-01T10:00:00Z",
+                            "date_source": "header",
+                            "summary": "Z".repeat(len),
+                        }));
+                        cand
+                    })
+                    .find(|cand| {
+                        let inc_sz = json_size(&build_case_request(cand, "English", true, None));
+                        let edge_sch =
+                            json_size(&build_case_request(cand, "English", true, Some("schema")));
+                        inc_sz <= REQUEST_BYTES && edge_sch > REQUEST_BYTES
+                    })
+                    .expect("expected 148 B case batch boundary");
+                assert!(
+                    !case_batch_fits(&edge, "English"),
+                    "case_batch_fits must reject batch overflowing schema retry"
+                );
+                break;
+            }
+            case_rows = next;
+        }
+        assert!(case_batch_fits(&case_rows, "English"));
+
+        // 2. End-to-end HTTP simulation: near-16 KB extraction, consolidation, and case batches
+        // all trigger a "schema" retry and succeed within REQUEST_BYTES.
+        let profile = TestProfile::new();
+        let ext_retry_bytes = Arc::new(AtomicUsize::new(0));
+        let ext_retry_ref = Arc::clone(&ext_retry_bytes);
+        let cons_retry_bytes = Arc::new(AtomicUsize::new(0));
+        let cons_retry_ref = Arc::clone(&cons_retry_bytes);
+        let case_retry_bytes = Arc::new(AtomicUsize::new(0));
+        let case_retry_ref = Arc::clone(&case_retry_bytes);
+        let ext_failed_once = Arc::new(AtomicBool::new(false));
+        let ext_flag = Arc::clone(&ext_failed_once);
+        let cons_failed_once = Arc::new(AtomicBool::new(false));
+        let cons_flag = Arc::clone(&cons_failed_once);
+        let case_failed_once = Arc::new(AtomicBool::new(false));
+        let case_flag = Arc::clone(&case_failed_once);
+
+        let (addr, stop, _req_count, server) = spawn_http_test_server(move |_seq, body| {
+            let req: Value = serde_json::from_str(body).unwrap();
+            let msgs = req["messages"].as_array().unwrap();
+            let msg_bytes = json_size(msgs);
+            assert!(
+                msg_bytes <= REQUEST_BYTES,
+                "request exceeded REQUEST_BYTES: {msg_bytes}"
+            );
+            let sys = msgs[0]["content"].as_str().unwrap();
+            let user_rows: Vec<Value> =
+                serde_json::from_str(msgs[1]["content"].as_str().unwrap()).unwrap();
+            let is_schema_retry = sys.contains("failed validation (schema)");
+
+            if sys.contains("Prepare a case overview") {
+                if !is_schema_retry && !case_flag.swap(true, Ordering::SeqCst) {
+                    return (
+                        200,
+                        json!({
+                            "choices": [{ "finish_reason": "stop", "message": { "content": json!({ "bad_case": true }).to_string() } }],
+                            "usage": { "prompt_tokens": 120, "completion_tokens": 20 }
+                        })
+                        .to_string(),
+                    );
+                }
+                if is_schema_retry {
+                    case_retry_ref.fetch_max(msg_bytes, Ordering::SeqCst);
+                }
+                let cited_id = if user_rows[0].get("current_status").is_some() {
+                    user_rows[0]["current_status"][0]["source_message_ids"][0]
+                        .as_str()
+                        .unwrap()
+                } else {
+                    user_rows[0]["source_message_ids"][0].as_str().unwrap()
+                };
+                let report = json!({
+                    "current_status": [{ "text": "Case batch completed cleanly.", "uncertainty": "Remaining replies unchecked.", "source_message_ids": [cited_id] }],
+                    "follow_ups": [],
+                    "gaps": [],
+                    "dates": []
+                });
+                return (
+                    200,
+                    json!({
+                        "choices": [{ "finish_reason": "stop", "message": { "content": report.to_string() } }],
+                        "usage": { "prompt_tokens": 180, "completion_tokens": 80 }
+                    })
+                    .to_string(),
+                );
+            }
+
+            if sys.contains("Consolidation.") {
+                if !is_schema_retry && !cons_flag.swap(true, Ordering::SeqCst) {
+                    return (
+                        200,
+                        json!({
+                            "choices": [{ "finish_reason": "stop", "message": { "content": json!({ "bad_cons": true }).to_string() } }],
+                            "usage": { "prompt_tokens": 120, "completion_tokens": 20 }
+                        })
+                        .to_string(),
+                    );
+                }
+                if is_schema_retry {
+                    cons_retry_ref.fetch_max(msg_bytes, Ordering::SeqCst);
+                }
+                let tok = user_rows[0]["source_token"].as_str().unwrap();
+                let out = json!({
+                    "events": [{
+                        "source_token": tok,
+                        "summary": "Consolidated milestone after schema retry.",
+                        "open_actions": ["Review consolidated milestone"],
+                        "unclear": ["Confirm final timestamp"]
+                    }]
+                });
+                return (
+                    200,
+                    json!({
+                        "choices": [{ "finish_reason": "stop", "message": { "content": out.to_string() } }],
+                        "usage": { "prompt_tokens": 150, "completion_tokens": 60 }
+                    })
+                    .to_string(),
+                );
+            }
+
+            // Extraction
+            let has_focus = msgs.len() > 2;
+            if has_focus && !is_schema_retry && !ext_flag.swap(true, Ordering::SeqCst) {
+                return (
+                    200,
+                    json!({
+                        "choices": [{ "finish_reason": "stop", "message": { "content": json!({ "bad_schema": true }).to_string() } }],
+                        "usage": { "prompt_tokens": 120, "completion_tokens": 20 }
+                    })
+                    .to_string(),
+                );
+            }
+            if has_focus && is_schema_retry {
+                ext_retry_ref.fetch_max(msg_bytes, Ordering::SeqCst);
+            }
+            let is_long = user_rows.len() == 1
+                && user_rows[0]["subject"].as_str() == Some("Long 16-Part Mail");
+            let events: Vec<Value> = user_rows
+                .iter()
+                .map(|r| {
+                    if is_long {
+                        json!({
+                            "source_token": r["source_token"],
+                            "summary": format!("Part {} {}", r["source_token"], "M".repeat(420)),
+                            "open_actions": [
+                                format!("Act1 {} {}", r["source_token"], "N".repeat(120)),
+                                format!("Act2 {} {}", r["source_token"], "O".repeat(120)),
+                                format!("Act3 {} {}", r["source_token"], "P".repeat(120)),
+                                format!("Act4 {} {}", r["source_token"], "Q".repeat(120)),
+                            ],
+                            "unclear": [format!("Unclear {} {}", r["source_token"], "R".repeat(90))],
+                        })
+                    } else {
+                        json!({
+                            "source_token": r["source_token"],
+                            "summary": format!("Case summary item: {}", "K".repeat(420)),
+                            "open_actions": [
+                                format!("Review action 1: {}", "L".repeat(150)),
+                                format!("Review action 2: {}", "M".repeat(150)),
+                            ],
+                            "unclear": [format!("Unclear point: {}", "N".repeat(150))],
+                        })
+                    }
+                })
+                .collect();
+            (
+                200,
+                json!({
+                    "choices": [{ "finish_reason": "stop", "message": { "content": json!({ "events": events }).to_string() } }],
+                    "usage": { "prompt_tokens": 160, "completion_tokens": 100 }
+                })
+                .to_string(),
+            )
+        });
+        write_test_ai_json(&profile.0, addr);
+
+        let conn = create_test_mail_db(&profile.0);
+        // Message 1: ~14 KB message paired with heavy focus so extraction chunk packing hits REQUEST_BYTES (16 KB).
+        let line_10 = "Item12345\n";
+        let ext_body = line_10.repeat(1_400);
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+             VALUES ('m-ext-16k', 'acct-1', 'INBOX', 1, 1, 'th-e16', 'Near 16KB Ext Mail', 's', 'Alice <alice@example.invalid>', '[]', '[]', '2026-06-01T09:00:00Z', 1780000000000, ?1, 1, 'header', 'Alice', 'alice@example.invalid')",
+            params![ext_body],
+        )
+        .unwrap();
+
+        // Message 2: ~135 KB across 16 chunks (no heavy focus, well under 128k token cap) -> near-16 KB consolidation batch.
+        let part_block = format!(
+            "{}\n",
+            "Detailed clause line for timeline extraction. ".repeat(180)
+        );
+        let long_16_body = part_block.repeat(16);
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+             VALUES ('m-long-16', 'acct-1', 'INBOX', 2, 1, 'th-l16', 'Long 16-Part Mail', 's', 'Alice <alice@example.invalid>', '[]', '[]', '2026-06-01T10:00:00Z', 1780000010000, ?1, 1, 'header', 'Alice', 'alice@example.invalid')",
+            params![long_16_body],
+        )
+        .unwrap();
+
+        // 25 short case messages producing 100 case_evidence rows (> 16 KB total) -> near-16 KB leaf batches.
+        let mut case_msgs = Vec::new();
+        for i in 0..25_i64 {
+            let id = format!("m-c25-{i:02}");
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+                 VALUES (?1, 'acct-1', 'INBOX', ?2, 1, ?3, ?4, 's', 'Alice <alice@example.invalid>', '[]', '[]', ?5, ?6, ?7, 1, 'header', 'Alice', 'alice@example.invalid')",
+                params![
+                    id,
+                    i + 10,
+                    format!("th-c25-{i:02}"),
+                    format!("Case item {i}"),
+                    format!("2026-06-02T10:{:02}:00Z", i),
+                    1_780_100_000_000_i64 + i * 1000,
+                    format!("Case message {i} review request confirmed.")
+                ],
+            )
+            .unwrap();
+            case_msgs.push(json!({ "accountId": "acct-1", "messageId": id, "phase": "main" }));
+        }
+        drop(conn);
+
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+
+        // Run A1: near-16 KB extraction with focus pushing empty_msgs to ~6.5 KB.
+        let focus_emails: Vec<String> = (0..25)
+            .map(|i| format!("reviewer-{i:02}-{}@example.invalid", "x".repeat(160)))
+            .collect();
+        let prep_ext = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-ext-16k" }], "expandThreads": false },
+                "options": {
+                    "title": "Near16KB Ext",
+                    "language": "en",
+                    "displayTimezone": "UTC",
+                    "keywords": "budget deadline milestone ".repeat(35),
+                    "contactEmails": focus_emails,
+                }
+            }),
+        )
+        .unwrap();
+        assert!(prep_ext.get("budget").is_none(), "prep_ext={prep_ext}");
+        let gen_ext = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_ext["manifestToken"],
+                "optionsDigest": prep_ext["optionsDigest"],
+                "acceptPartial": false
+            }),
+        )
+        .unwrap();
+        let ev_ext = wait_job_terminal(&mut host, gen_ext["jobId"].as_str().unwrap());
+        assert_eq!(ev_ext["phase"], "completed", "ev_ext={ev_ext}");
+        assert!(
+            ext_retry_bytes.load(Ordering::SeqCst) > 15_852
+                && ext_retry_bytes.load(Ordering::SeqCst) <= REQUEST_BYTES,
+            "expected extraction schema retry in (15852..=16000], got {}",
+            ext_retry_bytes.load(Ordering::SeqCst)
+        );
+
+        // Run A2: near-16 KB consolidation batch across 16 parts.
+        let prep_cons = handle_prepare(
+            &mut host,
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-long-16" }], "expandThreads": false },
+                "options": {
+                    "title": "Near16KB Cons",
+                    "language": "en",
+                    "displayTimezone": "UTC",
+                }
+            }),
+        )
+        .unwrap();
+        assert!(prep_cons.get("budget").is_none(), "prep_cons={prep_cons}");
+        let gen_cons = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_cons["manifestToken"],
+                "optionsDigest": prep_cons["optionsDigest"],
+                "acceptPartial": false
+            }),
+        )
+        .unwrap();
+        let ev_cons = wait_job_terminal(&mut host, gen_cons["jobId"].as_str().unwrap());
+        assert_eq!(ev_cons["phase"], "completed", "ev_cons={ev_cons}");
+        assert!(
+            cons_retry_bytes.load(Ordering::SeqCst) > 15_000
+                && cons_retry_bytes.load(Ordering::SeqCst) <= REQUEST_BYTES,
+            "expected near-16 KB consolidation schema retry <= 16000, got {}",
+            cons_retry_bytes.load(Ordering::SeqCst)
+        );
+
+        // Run B: near-16 KB case batch schema retry.
+        let ctx = handle_prepare(
+            &mut host,
+            &json!({
+                "contextOnly": true,
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-c25-00" }], "expandThreads": false },
+                "options": { "title": "Near16KB Case", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let prep_case = handle_prepare(
+            &mut host,
+            &json!({
+                "manifestToken": ctx["manifestToken"],
+                "selection": { "messages": case_msgs, "expandThreads": false },
+                "options": { "title": "Near16KB Case", "language": "en", "displayTimezone": "UTC", "mode": "case" }
+            }),
+        )
+        .unwrap();
+        assert!(prep_case.get("budget").is_none(), "prep_case={prep_case}");
+        let gen_case = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_case["manifestToken"],
+                "optionsDigest": prep_case["optionsDigest"],
+                "acceptPartial": false,
+                "reviewed": true
+            }),
+        )
+        .unwrap();
+        let ev_case = wait_job_terminal(&mut host, gen_case["jobId"].as_str().unwrap());
+        assert_eq!(ev_case["phase"], "completed", "ev_case={ev_case}");
+        assert!(
+            case_retry_bytes.load(Ordering::SeqCst) > 14_500
+                && case_retry_bytes.load(Ordering::SeqCst) <= REQUEST_BYTES,
+            "expected near-16 KB case schema retry <= 16000, got {}",
+            case_retry_bytes.load(Ordering::SeqCst)
+        );
 
         stop.store(true, Ordering::SeqCst);
         let _ = server.join();

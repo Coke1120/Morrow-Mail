@@ -1,7 +1,9 @@
 use morrow_ipc_dispatcher::{domain::error_envelope, spoke::SpokeHost, Window};
 use serde_json::{json, Value};
 
-use crate::db_store::{message_by_id, open_timeline_db_readonly, source_records};
+use crate::db_store::{
+    messages_by_ids_batch, open_timeline_db_readonly, source_records, table_exists, CachedSchema,
+};
 use crate::extract::TimelineError;
 use crate::service;
 use std::collections::{HashMap, VecDeque};
@@ -138,12 +140,10 @@ fn reader_prepare_selection_matches(
     }
     if scoped && !msg_ids.is_empty() {
         let conn = open_timeline_db_readonly(profile_dir)?;
-        for mid in msg_ids {
-            if let Some(row) = message_by_id(&conn, mid)? {
-                if row.account_id != seed_acc {
-                    return Ok(false);
-                }
-            }
+        let schema = CachedSchema::load(&conn);
+        let found = messages_by_ids_batch(&conn, &schema, &msg_ids)?;
+        if found.values().any(|row| row.account_id != seed_acc) {
+            return Ok(false);
         }
     }
     Ok(scoped)
@@ -312,16 +312,33 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
                 }
             } else if channel == "timeline:list" {
                 if let Some(items) = data.as_array_mut() {
-                    let mut filtered = Vec::with_capacity(items.len());
-                    for item in items.drain(..) {
-                        let tid = item.get("id").and_then(Value::as_str).unwrap_or("");
-                        match timeline_belongs_to_account(&profile_dir, tid, &seed_acc) {
-                            Ok(true) => filtered.push(item),
-                            Ok(false) => {}
-                            Err(err) => return Some(timeline_error_reply(channel, err)),
+                    let conn = open_timeline_db_readonly(&profile_dir);
+                    match conn {
+                        Ok(conn) if table_exists(&conn, "timeline_sources") => {
+                            let mut filtered = Vec::with_capacity(items.len());
+                            for item in items.drain(..) {
+                                let tid = item.get("id").and_then(Value::as_str).unwrap_or("");
+                                if tid.is_empty() {
+                                    continue;
+                                }
+                                match source_records(&conn, tid) {
+                                    Ok(records)
+                                        if !records.is_empty()
+                                            && records
+                                                .iter()
+                                                .all(|(_, acct_id, _, _)| acct_id == &seed_acc) =>
+                                    {
+                                        filtered.push(item);
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => return Some(timeline_error_reply(channel, err)),
+                                }
+                            }
+                            *items = filtered;
                         }
+                        Ok(_) => items.clear(),
+                        Err(err) => return Some(timeline_error_reply(channel, err)),
                     }
-                    *items = filtered;
                 }
             }
             Ok(data)
@@ -351,7 +368,10 @@ fn timeline_error_reply(channel: &str, err: TimelineError) -> Value {
                 json!({ "stage": v.stage, "category": v.category, "attempts": v.attempts }),
             );
         }
-        if matches!(channel, "timeline:prepare" | "timeline:generate") {
+        if matches!(
+            channel,
+            "timeline:prepare" | "timeline:generate" | "timeline:download"
+        ) {
             err_obj.insert("calls".into(), json!(0));
         }
     }
@@ -1330,6 +1350,234 @@ mod tests {
         .unwrap();
         assert_eq!(r_cancel["value"]["data"]["cancelled"], true);
         let _ = wait_until_terminal(&mut main_host, &r_job);
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn slice_a_t5_batch_db_data_version_liveness_and_reader_batch_calls() {
+        let profile = TempProfile::new("t5-batch-dv");
+        let (addr, stop) = spawn_mock_model_server(|body| {
+            let req: Value = serde_json::from_str(body).unwrap();
+            let user_rows: Vec<Value> =
+                serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let events: Vec<Value> = user_rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "source_token": r["source_token"],
+                        "summary": "Entry completed",
+                        "open_actions": [],
+                        "unclear": [],
+                    })
+                })
+                .collect();
+            (
+                json!({ "events": events }).to_string(),
+                Duration::from_millis(300),
+            )
+        });
+        seed_mail_db(profile.path(), addr);
+
+        {
+            let mut db = Connection::open(profile.path().join("mail.sqlite")).unwrap();
+            db.execute(
+                "INSERT INTO accounts VALUES ('acct-2', 'other@example.invalid', 2000)",
+                [],
+            )
+            .unwrap();
+            let tx = db.transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO messages (id, account_id, folder_path, thread_id, subject, from_addr, from_address, from_display_name, to_json, cc_json, date_iso, date_source, text_body, html_body, body_complete, body_warning, attachments_json)
+                         VALUES (?1, 'acct-1', 'INBOX', 'thr-1k', ?2, 'Ada <ada@example.invalid>', 'ada@example.invalid', 'Ada', '[]', '[]', ?3, 'header', ?4, NULL, 1, NULL, '[]')",
+                    )
+                    .unwrap();
+                for i in 0..1000_i64 {
+                    stmt.execute(params![
+                        format!("m-1k-{i:04}"),
+                        format!("Short {i}"),
+                        format!("2026-07-10T{:02}:{:02}:00Z", (i / 60) % 24, i % 60),
+                        format!("Short body #{i} confirmed ok.")
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, thread_id, subject, from_addr, from_address, from_display_name, to_json, cc_json, date_iso, date_source, text_body, html_body, body_complete, body_warning, attachments_json)
+                 VALUES ('m-spoof-300', 'acct-2', 'INBOX', 'thr-s', 'Spoof', 'b@ex.invalid', 'b@ex.invalid', 'B', '[]', '[]', '2026-07-11T00:00:00Z', 'header', 'Secret', NULL, 1, NULL, '[]')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 1. Batched reader_prepare_selection_matches rejects spoofed acct-2 message at index 299 (>250 batch boundary) with calls == 0.
+        struct ReaderHost {
+            profile: PathBuf,
+        }
+        impl SpokeHost for ReaderHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.profile)
+            }
+            fn window(&self) -> Window {
+                Window::Reader
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+        struct BoundReader {
+            inner: ReaderHost,
+            seed: Value,
+        }
+        impl SpokeHost for BoundReader {
+            fn profile_dir(&self) -> Option<&Path> {
+                self.inner.profile_dir()
+            }
+            fn window(&self) -> Window {
+                Window::Reader
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                Some(&self.seed)
+            }
+            fn emit_event(&mut self, channel: &str, payload: Value) {
+                self.inner.emit_event(channel, payload)
+            }
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                self.inner.read_secret(account)
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.inner.write_secret(account, secret_json)
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                self.inner.delete_secret(account)
+            }
+            fn diagnostics_note(&mut self, stage: &str, message: &str) {
+                self.inner.diagnostics_note(stage, message)
+            }
+        }
+        let mut reader = BoundReader {
+            inner: ReaderHost {
+                profile: profile.path().to_path_buf(),
+            },
+            seed: json!({ "accountId": "acct-1", "messageId": "m-1k-0000" }),
+        };
+        let mut spoof_sel: Vec<Value> = (0..299)
+            .map(|i| json!({ "accountId": "acct-1", "messageId": format!("m-1k-{i:04}") }))
+            .collect();
+        spoof_sel.push(json!({ "accountId": "acct-1", "messageId": "m-spoof-300" }));
+        let spoof_res = dispatch(
+            &mut reader,
+            "timeline:prepare",
+            &json!({
+                "selection": { "messages": spoof_sel, "expandThreads": false },
+                "options": { "title": "Spoof 300", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(spoof_res["value"]["success"], false);
+        assert_eq!(spoof_res["value"]["error"]["code"], "invalid");
+        assert_eq!(spoof_res["value"]["error"]["calls"], 0);
+
+        // 2. 1,000-message LiveManifestGuard 32x liveness check < 50 ms + external mutation caught immediately.
+        let mut main_host = StubHost::new(profile.path().to_path_buf());
+        let prep_1k = dispatch(
+            &mut main_host,
+            "timeline:prepare",
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-1k-0000" }], "expandThreads": true },
+                "options": { "title": "1K Liveness", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(prep_1k["value"]["success"], true, "{prep_1k}");
+        let tok_1k = prep_1k["value"]["data"]["manifestToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut guard = service::TestLiveGuard::open(profile.path(), &tok_1k).unwrap();
+        assert_eq!(guard.record_count(), 1000);
+
+        let t0 = Instant::now();
+        for _ in 0..32 {
+            guard.check_live().unwrap();
+        }
+        let check32_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            check32_ms < 50.0,
+            "expected 32x PRAGMA data_version liveness check < 50 ms on 1,000 messages, got {check32_ms:.2} ms"
+        );
+
+        let ext_conn = Connection::open(profile.path().join("mail.sqlite")).unwrap();
+        ext_conn
+            .execute(
+                "UPDATE messages SET text_body = 'Tampered externally!' WHERE id = 'm-1k-0999'",
+                [],
+            )
+            .unwrap();
+        drop(ext_conn);
+        let changed_err = guard.check_live().unwrap_err();
+        assert_eq!(changed_err.code, "timeline-source-changed");
+
+        // 3. Running job state is NOT overwritten to 'interrupted' during timeline:list / timeline:check polling.
+        let prep_run = dispatch(
+            &mut main_host,
+            "timeline:prepare",
+            &json!({
+                "selection": { "messages": [{ "accountId": "acct-1", "messageId": "m-1" }], "expandThreads": false },
+                "options": { "title": "Running State Check", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let tok_run = prep_run["value"]["data"]["manifestToken"].as_str().unwrap();
+        let dig_run = prep_run["value"]["data"]["optionsDigest"].as_str().unwrap();
+        let gen_run = dispatch(
+            &mut main_host,
+            "timeline:generate",
+            &json!({ "manifestToken": tok_run, "optionsDigest": dig_run, "acceptPartial": false }),
+        )
+        .unwrap();
+        let job_id = gen_run["value"]["data"]["jobId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Poll timeline:list and timeline:check while worker is sleeping 300 ms.
+        let _ = dispatch(&mut main_host, "timeline:list", &json!({})).unwrap();
+        let _ = dispatch(
+            &mut main_host,
+            "timeline:check",
+            &json!({ "manifestToken": tok_run }),
+        )
+        .unwrap();
+        let ro_check = open_timeline_db_readonly(profile.path()).unwrap();
+        let in_flight_state: String = ro_check
+            .query_row(
+                "SELECT state FROM main.timeline_jobs WHERE id = ?1",
+                [&job_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            in_flight_state, "running",
+            "timeline_jobs.state must remain 'running' while active"
+        );
+        drop(ro_check);
+
+        let terminal = wait_until_terminal(&mut main_host, &job_id);
+        assert_eq!(terminal["phase"], "completed");
         stop.store(true, Ordering::SeqCst);
     }
 }
