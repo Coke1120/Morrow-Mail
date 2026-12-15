@@ -1,16 +1,19 @@
 use std::{collections::HashSet, time::Duration};
 
+use chrono::NaiveDate;
+use jiff::tz::TimeZone;
 use reqwest::Client;
 use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::{
-    dates::{format_iso_ms, parse_ecmascript_date},
+    dates::{format_iso_ms, parse_ecmascript_date, parse_ecmascript_date_in_tz},
     oauth::{block_on, read_bounded_response, ApiError, BoundedBodyError, Provider, TokenSession},
 };
 
 pub const GOOGLE_CALENDAR_ROOT: &str = "https://www.googleapis.com/calendar/v3";
 pub const GRAPH_CALENDAR_ROOT: &str = "https://graph.microsoft.com/v1.0/me";
+const GRAPH_UTC_TIMEZONE_HEADER: (&str, &str) = ("Prefer", "outlook.timezone=\"UTC\"");
 pub const MAX_PAGES: usize = 5;
 pub const MAX_EVENTS: usize = 500;
 pub const MAX_AVAILABILITY_CALENDARS: usize = 500;
@@ -359,27 +362,33 @@ fn collapse_blank_lines(input: &str) -> String {
     out
 }
 
-fn zoned_date_time(value: &str, time_zone: &str, all_day: bool) -> String {
+fn is_utc_time_zone(time_zone: &str) -> bool {
+    let tz = time_zone.trim();
+    tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("Etc/UTC")
+}
+
+fn zoned_date_time(value: &str, time_zone: &str, all_day: bool) -> Option<String> {
     let raw = value.trim();
     if raw.is_empty() {
-        return String::new();
+        return None;
     }
     if all_day {
-        return raw.chars().take(10).collect();
+        return parse_all_day_ymd(raw);
     }
     if raw.ends_with(['z', 'Z']) || has_numeric_offset(raw) {
-        return raw.to_owned();
+        return parse_ecmascript_date_in_tz(raw, &TimeZone::UTC).map(|_| raw.to_owned());
     }
-    if time_zone.eq_ignore_ascii_case("UTC") {
+    if is_utc_time_zone(time_zone) {
         let stem = raw.trim_end_matches('0');
         let trimmed = if stem.len() < raw.len() {
             stem.strip_suffix('.').unwrap_or(raw)
         } else {
             raw
         };
-        return format!("{trimmed}Z");
+        let utc_iso = format!("{trimmed}Z");
+        return parse_ecmascript_date_in_tz(&utc_iso, &TimeZone::UTC).map(|_| utc_iso);
     }
-    raw.to_owned()
+    None
 }
 
 fn has_numeric_offset(value: &str) -> bool {
@@ -562,6 +571,13 @@ pub fn normalize_graph_event(item: &Value, calendar_id: &str) -> Option<Value> {
     let desc_chars = full_desc.chars().count();
     let desc_preview: String = full_desc.chars().take(8000).collect();
 
+    let start = zoned_date_time(raw_start, start_zone, all_day)?;
+    let end = if raw_end.trim().is_empty() {
+        String::new()
+    } else {
+        zoned_date_time(raw_end, end_zone, all_day)?
+    };
+
     let mut map = Map::new();
     map.insert("id".to_owned(), json!(id));
     map.insert(
@@ -569,18 +585,8 @@ pub fn normalize_graph_event(item: &Value, calendar_id: &str) -> Option<Value> {
         json!(safe_id(Some(&Value::String(calendar_id.to_owned())))),
     );
     normalize_event_title(item.get("subject"), &mut map);
-    map.insert(
-        "start".to_owned(),
-        json!(zoned_date_time(raw_start, start_zone, all_day)),
-    );
-    map.insert(
-        "end".to_owned(),
-        json!(if raw_end.is_empty() {
-            String::new()
-        } else {
-            zoned_date_time(raw_end, end_zone, all_day)
-        }),
-    );
+    map.insert("start".to_owned(), json!(start));
+    map.insert("end".to_owned(), json!(end));
     map.insert("allDay".to_owned(), json!(all_day));
     if item["showAs"] == "free" {
         map.insert("blocksAvailability".to_owned(), json!(false));
@@ -1120,7 +1126,14 @@ fn list_graph_events(
         if pages > MAX_PAGES || !seen.insert(next.clone()) {
             break;
         }
-        let json = api_json(http, &next, "GET", token, &[], None)?;
+        let json = api_json(
+            http,
+            &next,
+            "GET",
+            token,
+            &[GRAPH_UTC_TIMEZONE_HEADER],
+            None,
+        )?;
         let Some(items) = json.get("value").and_then(Value::as_array) else {
             return Err(ApiError::new("provider", "Outlook did not return events."));
         };
@@ -1270,15 +1283,37 @@ pub fn list_events_for_ids(
     })
 }
 
+fn parse_all_day_ymd(value: &str) -> Option<String> {
+    let raw = value.trim();
+    if raw.len() < 10 {
+        return None;
+    }
+    let valid_prefix =
+        raw.len() == 10 || matches!(raw.as_bytes().get(10), Some(b'T' | b't' | b' '));
+    let ymd: String = raw.chars().take(10).collect();
+    (valid_prefix && is_valid_ymd(&ymd)).then_some(ymd)
+}
+
 fn is_valid_ymd(s: &str) -> bool {
     let bytes = s.as_bytes();
-    bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
             .iter()
             .enumerate()
             .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (
+        s[..4].parse::<i32>(),
+        s[5..7].parse::<u32>(),
+        s[8..10].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    NaiveDate::from_ymd_opt(year, month, day).is_some()
 }
 
 pub fn write_event_body(draft: &Value, updating: bool) -> Result<Map<String, Value>, ApiError> {
@@ -1319,21 +1354,27 @@ pub fn write_event_body(draft: &Value, updating: bool) -> Result<Map<String, Val
 
     let all_day = obj.and_then(|m| m.get("allDay")) == Some(&Value::Bool(true));
     if all_day {
-        let start: String = obj
+        let Some(start) = obj
             .and_then(|m| m.get("start"))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .take(10)
-            .collect();
-        let end: String = obj
+            .and_then(parse_all_day_ymd)
+        else {
+            return Err(ApiError::new(
+                "invalid",
+                "Pick a start date and a later end date.",
+            ));
+        };
+        let Some(end) = obj
             .and_then(|m| m.get("end"))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .take(10)
-            .collect();
-        if !is_valid_ymd(&start) || !is_valid_ymd(&end) || end <= start {
+            .and_then(parse_all_day_ymd)
+        else {
+            return Err(ApiError::new(
+                "invalid",
+                "Pick a start date and a later end date.",
+            ));
+        };
+        if end <= start {
             return Err(ApiError::new(
                 "invalid",
                 "Pick a start date and a later end date.",
@@ -1415,7 +1456,14 @@ fn send_event(
                     obj.insert("transactionId".to_owned(), op_id.clone());
                 }
             }
-            let json = api_json(http, url, method, token, headers, Some(&payload))?;
+            let mut req_headers = headers.to_vec();
+            if !req_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("prefer"))
+            {
+                req_headers.push(GRAPH_UTC_TIMEZONE_HEADER);
+            }
+            let json = api_json(http, url, method, token, &req_headers, Some(&payload))?;
             normalize_graph_event(&json, calendar_id).ok_or_else(|| {
                 ApiError::new(
                     "provider",
@@ -1714,5 +1762,532 @@ mod tests {
         assert_eq!(err.code, "provider");
         assert!(err.message.contains("oversized"));
         handle.join().unwrap();
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedHttpRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+    }
+
+    fn spawn_test_http<F>(
+        expected_requests: usize,
+        handler: F,
+    ) -> (String, std::thread::JoinHandle<Vec<RecordedHttpRequest>>)
+    where
+        F: Fn(&str, &str, &str, &str) -> (u16, String) + Send + 'static,
+    {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let base_for_thread = base.clone();
+        let handle = std::thread::spawn(move || {
+            let mut recorded = Vec::with_capacity(expected_requests);
+            for _ in 0..expected_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdrs.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let end = header_end.unwrap_or(buf.len());
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let body = String::from_utf8_lossy(&buf[end..]).into_owned();
+                let mut lines = head.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_owned();
+                let path = parts.next().unwrap_or("/").to_owned();
+                let mut headers = Vec::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+                    }
+                }
+                recorded.push(RecordedHttpRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    headers,
+                });
+                let (status, resp_body) = handler(&base_for_thread, &method, &path, &body);
+                let reason = if status == 200 { "OK" } else { "Error" };
+                let raw = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+            }
+            recorded
+        });
+        (base, handle)
+    }
+
+    fn header_value<'a>(req: &'a RecordedHttpRequest, name: &str) -> Option<&'a str> {
+        req.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn zoned_date_time_and_normalize_graph_event_require_utc_or_explicit_offset() {
+        // Positive: Graph UTC responses normalize trailing fractional zeros and append Z.
+        assert_eq!(
+            zoned_date_time("2026-05-01T10:00:00.0000000", "UTC", false),
+            Some("2026-05-01T10:00:00Z".to_owned())
+        );
+        assert_eq!(
+            zoned_date_time("2026-05-01T10:00:00.2500000", "Etc/UTC", false),
+            Some("2026-05-01T10:00:00.2500000Z".to_owned())
+        );
+        // Positive: Explicit Z or numeric offset stays intact and is unambiguous across timezones.
+        assert_eq!(
+            zoned_date_time("2026-05-01T10:00:00-07:00", "Pacific Standard Time", false),
+            Some("2026-05-01T10:00:00-07:00".to_owned())
+        );
+        assert_eq!(
+            zoned_date_time("2026-05-01T10:00:00Z", "Pacific Standard Time", false),
+            Some("2026-05-01T10:00:00Z".to_owned())
+        );
+
+        let utc_event = normalize_graph_event(
+            &json!({
+                "id": "ev-utc",
+                "subject": "UTC Sync",
+                "isAllDay": false,
+                "start": { "dateTime": "2026-05-01T17:00:00.0000000", "timeZone": "UTC" },
+                "end": { "dateTime": "2026-05-01T18:00:00.0000000", "timeZone": "UTC" },
+            }),
+            "cal-1",
+        )
+        .expect("UTC Graph event must normalize");
+        assert_eq!(utc_event["start"], "2026-05-01T17:00:00Z");
+        assert_eq!(utc_event["end"], "2026-05-01T18:00:00Z");
+        let ny = TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let hkt = TimeZone::posix("HKT-8").unwrap();
+        assert_eq!(
+            parse_ecmascript_date_in_tz(utc_event["start"].as_str().unwrap(), &ny),
+            parse_ecmascript_date_in_tz(utc_event["start"].as_str().unwrap(), &hkt)
+        );
+
+        // Positive: All-day Graph event preserves civil dates even with non-UTC display timezone.
+        let all_day = normalize_graph_event(
+            &json!({
+                "id": "ev-allday",
+                "subject": "Holiday",
+                "isAllDay": true,
+                "start": { "dateTime": "2026-05-01T00:00:00.0000000", "timeZone": "Pacific Standard Time" },
+                "end": { "dateTime": "2026-05-02T00:00:00.0000000", "timeZone": "Pacific Standard Time" },
+            }),
+            "cal-1",
+        )
+        .expect("all-day Graph event must preserve civil dates");
+        assert_eq!(all_day["start"], "2026-05-01");
+        assert_eq!(all_day["end"], "2026-05-02");
+
+        // Negative: Non-UTC or empty timeZone without an offset must be rejected rather than leaking naive local times.
+        assert_eq!(
+            zoned_date_time(
+                "2026-05-01T10:00:00.0000000",
+                "Pacific Standard Time",
+                false
+            ),
+            None
+        );
+        assert_eq!(zoned_date_time("2026-05-01T10:00:00", "", false), None);
+        assert_eq!(
+            zoned_date_time("2026-05-01T10:00:00+99:99", "UTC", false),
+            None
+        );
+        assert!(normalize_graph_event(
+            &json!({
+                "id": "ev-pst-naive",
+                "subject": "PST",
+                "isAllDay": false,
+                "start": { "dateTime": "2026-05-01T10:00:00.0000000", "timeZone": "Pacific Standard Time" },
+                "end": { "dateTime": "2026-05-01T11:00:00.0000000", "timeZone": "Pacific Standard Time" },
+            }),
+            "cal-1",
+        )
+        .is_none());
+        assert!(normalize_graph_event(
+            &json!({
+                "id": "ev-end-naive",
+                "subject": "Mixed",
+                "isAllDay": false,
+                "start": { "dateTime": "2026-05-01T10:00:00.0000000", "timeZone": "UTC" },
+                "end": { "dateTime": "2026-05-01T11:00:00.0000000", "timeZone": "Pacific Standard Time" },
+            }),
+            "cal-1",
+        )
+        .is_none());
+        assert!(normalize_graph_event(
+            &json!({
+                "id": "ev-bad-allday",
+                "subject": "Bad date",
+                "isAllDay": true,
+                "start": { "dateTime": "2026-02-30T00:00:00.0000000", "timeZone": "UTC" },
+                "end": { "dateTime": "2026-03-01T00:00:00.0000000", "timeZone": "UTC" },
+            }),
+            "cal-1",
+        )
+        .is_none());
+
+        // Regression check: Google Calendar normalization remains unchanged.
+        let google_ev = normalize_google_event(
+            &json!({
+                "id": "g-1",
+                "summary": "Google Meet",
+                "start": { "dateTime": "2026-05-01T10:00:00-07:00" },
+                "end": { "dateTime": "2026-05-01T11:00:00-07:00" },
+            }),
+            "primary",
+        )
+        .expect("Google event must still normalize");
+        assert_eq!(google_ev["start"], "2026-05-01T10:00:00-07:00");
+        assert_eq!(google_ev["end"], "2026-05-01T11:00:00-07:00");
+    }
+
+    #[test]
+    fn graph_list_and_write_requests_send_prefer_utc_and_flag_naive_non_utc_responses() {
+        let (base, handle) = spawn_test_http(8, |base_url, method, path, body| {
+            if method == "GET" && path.starts_with("/graph/calendars/primary/calendarView?") {
+                return (
+                    200,
+                    json!({
+                        "value": [{
+                            "id": "ms-1",
+                            "subject": "Page 1",
+                            "isAllDay": false,
+                            "start": { "dateTime": "2026-05-01T10:00:00.0000000", "timeZone": "UTC" },
+                            "end": { "dateTime": "2026-05-01T11:00:00.0000000", "timeZone": "UTC" },
+                        }],
+                        "@odata.nextLink": format!("{base_url}/graph/page2"),
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/graph/page2" {
+                return (
+                    200,
+                    json!({
+                        "value": [
+                            {
+                                "id": "ms-2-valid",
+                                "subject": "Page 2 OK",
+                                "isAllDay": false,
+                                "start": { "dateTime": "2026-05-02T10:00:00.0000000", "timeZone": "UTC" },
+                                "end": { "dateTime": "2026-05-02T11:00:00.0000000", "timeZone": "UTC" },
+                            },
+                            {
+                                "id": "ms-3-bad-tz",
+                                "subject": "Page 2 Naive PST",
+                                "isAllDay": false,
+                                "start": { "dateTime": "2026-05-02T12:00:00.0000000", "timeZone": "Pacific Standard Time" },
+                                "end": { "dateTime": "2026-05-02T13:00:00.0000000", "timeZone": "Pacific Standard Time" },
+                            }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && path == "/graph/calendars/primary/events" {
+                return (
+                    200,
+                    json!({
+                        "id": "ms-created",
+                        "subject": "Created",
+                        "isAllDay": false,
+                        "start": { "dateTime": "2026-05-03T10:00:00.0000000", "timeZone": "UTC" },
+                        "end": { "dateTime": "2026-05-03T11:00:00.0000000", "timeZone": "UTC" },
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/graph/calendars/primary/events/ms-created" {
+                return (
+                    200,
+                    json!({
+                        "id": "ms-created",
+                        "@odata.etag": "W/\"etag-ms-1\"",
+                        "isOnlineMeeting": false,
+                        "body": { "contentType": "Text", "content": "Old" },
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" && path == "/graph/calendars/primary/events/ms-created" {
+                return (
+                    200,
+                    json!({
+                        "id": "ms-created",
+                        "subject": "Updated",
+                        "isAllDay": false,
+                        "start": { "dateTime": "2026-05-03T12:00:00.0000000", "timeZone": "UTC" },
+                        "end": { "dateTime": "2026-05-03T13:00:00.0000000", "timeZone": "UTC" },
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && path == "/graph/calendars/bad-tz/events" {
+                return (
+                    200,
+                    json!({
+                        "id": "ms-bad-created",
+                        "subject": "Bad TZ",
+                        "isAllDay": false,
+                        "start": { "dateTime": "2026-05-03T12:00:00.0000000", "timeZone": "Pacific Standard Time" },
+                        "end": { "dateTime": "2026-05-03T13:00:00.0000000", "timeZone": "Pacific Standard Time" },
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path.starts_with("/google/calendars/primary/events?") {
+                return (
+                    200,
+                    json!({
+                        "items": [{
+                            "id": "g-ok",
+                            "summary": "Google OK",
+                            "start": { "dateTime": "2026-05-01T10:00:00Z" },
+                            "end": { "dateTime": "2026-05-01T11:00:00Z" },
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && path == "/google/calendars/primary/events" {
+                let parsed: Value = serde_json::from_str(body).unwrap();
+                return (
+                    200,
+                    json!({
+                        "id": "g-created",
+                        "summary": parsed["summary"],
+                        "start": parsed["start"],
+                        "end": parsed["end"],
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_owned())
+        });
+
+        let http = build_http_client().unwrap();
+        let endpoints = CalendarEndpoints {
+            google_root: format!("{base}/google"),
+            graph_root: format!("{base}/graph"),
+            graph_next_origin: Some(base),
+        };
+        let mut tok = StaticToken;
+        let cal_ids = vec!["primary".to_owned()];
+
+        let listed = list_events_for_ids(
+            &http,
+            &endpoints,
+            Provider::Microsoft,
+            &mut tok,
+            &cal_ids,
+            "2026-05-01T00:00:00Z",
+            "2026-05-31T23:59:59Z",
+        )
+        .unwrap();
+        assert_eq!(listed.events.len(), 2);
+        assert_eq!(listed.events[0]["start"], "2026-05-01T10:00:00Z");
+        assert_eq!(listed.events[1]["start"], "2026-05-02T10:00:00Z");
+        assert_eq!(listed.incomplete_calendar_ids, vec!["primary".to_owned()]);
+
+        let created = create_event(
+            &http,
+            &endpoints,
+            Provider::Microsoft,
+            &mut tok,
+            "primary",
+            &json!({
+                "title": "Created",
+                "start": "2026-05-03T10:00:00Z",
+                "end": "2026-05-03T11:00:00Z",
+                "allDay": false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(created["start"], "2026-05-03T10:00:00Z");
+
+        let updated = update_event(
+            &http,
+            &endpoints,
+            Provider::Microsoft,
+            &mut tok,
+            "primary",
+            "ms-created",
+            &json!({
+                "title": "Updated",
+                "description": "New",
+                "descriptionBase": "Old",
+                "start": "2026-05-03T12:00:00Z",
+                "end": "2026-05-03T13:00:00Z",
+                "allDay": false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(updated["start"], "2026-05-03T12:00:00Z");
+
+        let bad_create = create_event(
+            &http,
+            &endpoints,
+            Provider::Microsoft,
+            &mut tok,
+            "bad-tz",
+            &json!({
+                "title": "Bad TZ",
+                "start": "2026-05-03T12:00:00Z",
+                "end": "2026-05-03T13:00:00Z",
+                "allDay": false,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_create.code, "provider");
+
+        let google_listed = list_events_for_ids(
+            &http,
+            &endpoints,
+            Provider::Google,
+            &mut tok,
+            &cal_ids,
+            "2026-05-01T00:00:00Z",
+            "2026-05-31T23:59:59Z",
+        )
+        .unwrap();
+        assert_eq!(google_listed.events.len(), 1);
+        assert!(google_listed.incomplete_calendar_ids.is_empty());
+
+        let google_created = create_event(
+            &http,
+            &endpoints,
+            Provider::Google,
+            &mut tok,
+            "primary",
+            &json!({
+                "title": "Google Created",
+                "start": "2026-05-04T10:00:00Z",
+                "end": "2026-05-04T11:00:00Z",
+                "allDay": false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(google_created["start"], "2026-05-04T10:00:00.000Z");
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 8);
+        for idx in [0usize, 1, 2, 4, 5] {
+            let graph_req = &requests[idx];
+            assert_eq!(
+                header_value(graph_req, "prefer"),
+                Some("outlook.timezone=\"UTC\""),
+                "Graph request {} {} must send Prefer: outlook.timezone=\"UTC\"",
+                graph_req.method,
+                graph_req.path
+            );
+        }
+        assert_eq!(
+            header_value(&requests[4], "if-match"),
+            Some("W/\"etag-ms-1\""),
+            "PATCH update must preserve If-Match alongside Prefer"
+        );
+        for google_req in &requests[6..8] {
+            assert_eq!(
+                header_value(google_req, "prefer"),
+                None,
+                "Google Calendar request {} {} must not send Outlook Prefer header",
+                google_req.method,
+                google_req.path
+            );
+        }
+    }
+
+    #[test]
+    fn write_event_body_validates_real_all_day_calendar_dates() {
+        // Positive: leap-year Feb 29 (4-year and 400-year rules) and month-end dates pass.
+        for (start, end) in [
+            ("2024-02-29", "2024-03-01"),
+            ("2000-02-29", "2000-03-01"),
+            ("2026-04-30", "2026-05-01"),
+            ("2026-03-31", "2026-04-01"),
+        ] {
+            let body = write_event_body(
+                &json!({
+                    "title": "All-day",
+                    "allDay": true,
+                    "start": start,
+                    "end": end,
+                }),
+                false,
+            )
+            .unwrap_or_else(|e| panic!("expected {start}..{end} to succeed: {e:?}"));
+            assert_eq!(body["start"], start);
+            assert_eq!(body["end"], end);
+            assert_eq!(body["allDay"], true);
+        }
+
+        // Negative: impossible calendar dates and non-leap Feb 29 fail for both start and end.
+        for (start, end) in [
+            ("2026-02-30", "2026-03-02"),
+            ("2026-02-31", "2026-03-02"),
+            ("2025-02-29", "2025-03-01"),
+            ("1900-02-29", "1900-03-01"),
+            ("2100-02-29", "2100-03-01"),
+            ("2026-04-31", "2026-05-02"),
+            ("2026-02-28", "2026-02-30"),
+            ("2025-02-28", "2025-02-29"),
+            ("2026-04-30", "2026-04-31"),
+            ("2026-00-10", "2026-01-02"),
+            ("2026-13-01", "2026-13-02"),
+            ("2026-01-00", "2026-01-02"),
+            ("2026-01-32", "2026-02-01"),
+            ("2026-05-02", "2026-05-02"),
+        ] {
+            for updating in [false, true] {
+                let err = write_event_body(
+                    &json!({
+                        "title": "Invalid all-day",
+                        "allDay": true,
+                        "start": start,
+                        "end": end,
+                    }),
+                    updating,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    err.code, "invalid",
+                    "expected invalid error for {start}..{end} (updating={updating})"
+                );
+            }
+        }
     }
 }
