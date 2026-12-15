@@ -68,6 +68,16 @@ fn device(name: &str) -> bool {
     })
 }
 
+fn fit_clipped_base(base: &str, ext: &str, max_units: usize) -> String {
+    let mut clipped = format!("{}{ext}", clip(base, max_units));
+    clipped.truncate(clipped.trim_end_matches([' ', '.']).len());
+    if clipped.is_empty() {
+        "attachment".into()
+    } else {
+        clipped
+    }
+}
+
 fn clip(text: &str, units: usize) -> &str {
     let mut used = 0;
     let mut byte_end = 0;
@@ -112,17 +122,13 @@ fn export_name(raw: &str, used: &mut HashSet<String>, next: &mut HashMap<String,
         } else {
             ""
         };
-        base = format!(
-            "{}{ext}",
-            clip(&base, NAME_UNITS - ext.encode_utf16().count())
-        );
-        base.truncate(base.trim_end_matches([' ', '.']).len());
-        if base.is_empty() {
-            base = "attachment".into();
-        }
-        if device(&base) {
-            base.insert(0, '_');
-        }
+        let room = NAME_UNITS.saturating_sub(ext.encode_utf16().count());
+        let candidate = fit_clipped_base(&base, ext, room);
+        base = if device(&candidate) {
+            format!("_{}", fit_clipped_base(&base, ext, room.saturating_sub(1)))
+        } else {
+            candidate
+        };
     }
     let key = base.to_lowercase();
     if used.insert(key.clone()) {
@@ -371,5 +377,55 @@ mod tests {
         assert!(second.encode_utf16().count() <= NAME_UNITS);
 
         assert_eq!(clip("😀.txt", 1), "");
+    }
+
+    #[test]
+    fn clipped_windows_device_name_stays_within_utf16_limit() {
+        let mut used = HashSet::new();
+        let mut next = HashMap::new();
+
+        for raw in [
+            format!("CON{}a.txt", " ".repeat(115)),
+            format!("LPT¹{}a.txt", " ".repeat(112)),
+            format!("CON{}😀.txt", " ".repeat(112)),
+        ] {
+            let out = export_name(&raw, &mut used, &mut next);
+            assert!(
+                out.encode_utf16().count() <= NAME_UNITS,
+                "{out} exceeded {NAME_UNITS} UTF-16 units ({})",
+                out.encode_utf16().count()
+            );
+            assert!(!device(&out), "still device name: {out}");
+            assert!(out.starts_with('_'), "expected '_' prefix: {out}");
+            assert!(!out.contains('\u{fffd}'));
+        }
+
+        let mut dup_used = HashSet::new();
+        let mut dup_next = HashMap::new();
+        let dup_raw = format!("CON{}a.txt", " ".repeat(115));
+        let first_dup = export_name(&dup_raw, &mut dup_used, &mut dup_next);
+        assert_eq!(first_dup.encode_utf16().count(), NAME_UNITS);
+        let dup = export_name(&dup_raw, &mut dup_used, &mut dup_next);
+        assert!(dup.encode_utf16().count() <= NAME_UNITS);
+        assert!(dup.ends_with("-2.txt"));
+        assert!(!device(&dup));
+
+        // Negative: non-device long name does not get prefixed
+        let normal = export_name(&format!("{}a.txt", "b".repeat(120)), &mut used, &mut next);
+        assert!(!normal.starts_with('_'));
+        assert_eq!(normal.encode_utf16().count(), NAME_UNITS);
+    }
+
+    #[test]
+    fn import_rejects_raw_windows_device_entry_name() {
+        let mut buf = Vec::new();
+        let mut writer = ZipWriter::new(Cursor::new(&mut buf));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("CON.txt", options).unwrap();
+        writer.write_all(b"x").unwrap();
+        writer.finish().unwrap();
+
+        let mut out = Vec::new();
+        assert!(matches!(import(&buf[..], &mut out), Err(Error::Invalid)));
     }
 }
