@@ -8,7 +8,7 @@ use std::{
 
 use morrow_desktop_runtime::{
     live_core::{
-        async_ipc::{is_slow_spoke_channel, SpokePool},
+        async_ipc::{is_ai_lane_spoke_channel, is_slow_spoke_channel, SpokePool},
         is_allowed_readable_file, scan_startup_recovery, ClipboardOutput, ExternalUrlOutput,
         LiveCore, MailNotificationRequest, MemorySandboxSecrets, NotificationDelivery,
         PlatformEffects, RecoveryScan,
@@ -1028,7 +1028,8 @@ impl LiveProfile {
         on_complete: impl FnOnce(Value) + Send + 'static,
     ) -> Result<(), &'static str> {
         let live_bg = self.clone();
-        pool.spawn(move || {
+        let ai_lane = is_ai_lane_spoke_channel(key.window(), &body);
+        pool.spawn_on_lane(ai_lane, move || {
             let reply =
                 live_bg.reply_for_key_with_shell_save_auth(key, &body, shell_save_authorized);
             on_complete(reply);
