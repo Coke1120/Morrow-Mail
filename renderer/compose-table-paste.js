@@ -14,9 +14,11 @@
 
     const input = text.replace(/\r\n?/g, "\n");
     const rows = [];
+    const pendingBlankRows = [];
     let cells = [];
     let value = "";
     let quoted = false;
+    let rowQuoted = false;
     let start = true;
     let cellCount = 0;
     for (let i = 0; i <= input.length; i += 1) {
@@ -30,9 +32,25 @@
         else value += char;
       } else if (char === '"' && start) {
         quoted = true;
+        rowQuoted = true;
         start = false;
       } else if (char === "\t" || char === "\n" || char === undefined) {
-        if (char === undefined && start && !cells.length && input.endsWith("\n")) break;
+        if (char === undefined && start && !cells.length && rows.length) break;
+        if (char !== "\t") {
+          const isBlankTailLine = rows.length > 0 && !cells.length && !rowQuoted && !value.trim();
+          if (isBlankTailLine) {
+            if (char === "\n") pendingBlankRows.push(value);
+            value = "";
+            start = true;
+            continue;
+          }
+          for (const blank of pendingBlankRows) {
+            cellCount += 1;
+            if (cellCount > MAX_CELLS || rows.length + 1 > MAX_ROWS) return { error: tooLarge };
+            rows.push([blank]);
+          }
+          pendingBlankRows.length = 0;
+        }
         cells.push(value);
         cellCount += 1;
         if (cells.length > MAX_COLUMNS || cellCount > MAX_CELLS) return { error: tooLarge };
@@ -41,6 +59,7 @@
         if (char !== "\t") {
           rows.push(cells);
           cells = [];
+          rowQuoted = false;
           if (rows.length > MAX_ROWS) return { error: tooLarge };
         }
       } else {
