@@ -2801,7 +2801,7 @@ fn validate_search_query(val: Option<&Value>) -> Result<String, Failure> {
     let Some(raw) = val.and_then(Value::as_str) else {
         return Err(Failure::from("INVALID_REQUEST"));
     };
-    if raw.is_empty() || raw.len() > 256 {
+    if raw.is_empty() || raw.chars().count() > 256 {
         return Err(Failure::from("INVALID_REQUEST"));
     }
     if raw.chars().any(|c| matches!(c, ':' | '"' | '“' | '”')) {
@@ -5048,5 +5048,109 @@ mod tests {
         assert_eq!(cc_reply.data["message"]["toTruncated"], true);
         assert_eq!(cc_reply.data["message"]["attachmentsTruncated"], true);
         assert_eq!(cc_reply.data["body"]["text"], "Hello");
+    }
+
+    #[tokio::test]
+    async fn search_query_uses_unicode_scalar_count_for_256_char_limit() {
+        let cjk_100 = format!(
+            "{} {} {} {}",
+            "測".repeat(24),
+            "試".repeat(24),
+            "郵".repeat(24),
+            "件".repeat(25)
+        );
+        assert_eq!(cjk_100.chars().count(), 100);
+        assert!(cjk_100.len() > 256);
+        assert_eq!(
+            validate_search_query(Some(&json!(cjk_100))).unwrap(),
+            cjk_100
+        );
+
+        let cjk_256 = format!(
+            "{} {} {} {}",
+            "測".repeat(63),
+            "試".repeat(63),
+            "郵".repeat(63),
+            "件".repeat(64)
+        );
+        assert_eq!(cjk_256.chars().count(), 256);
+        assert!(cjk_256.len() > 256);
+        assert_eq!(
+            validate_search_query(Some(&json!(cjk_256))).unwrap(),
+            cjk_256
+        );
+
+        let emoji_256 = format!("mail {}", "😀".repeat(251));
+        assert_eq!(emoji_256.chars().count(), 256);
+        assert_eq!(
+            validate_search_query(Some(&json!(emoji_256))).unwrap(),
+            emoji_256
+        );
+
+        let cjk_257 = format!(
+            "{} {} {} {}",
+            "測".repeat(63),
+            "試".repeat(64),
+            "郵".repeat(63),
+            "件".repeat(64)
+        );
+        assert_eq!(cjk_257.chars().count(), 257);
+        assert_eq!(
+            validate_search_query(Some(&json!(cjk_257)))
+                .unwrap_err()
+                .code,
+            "INVALID_REQUEST"
+        );
+
+        let emoji_257 = format!("mail {}", "😀".repeat(252));
+        assert_eq!(emoji_257.chars().count(), 257);
+        assert_eq!(
+            validate_search_query(Some(&json!(emoji_257)))
+                .unwrap_err()
+                .code,
+            "INVALID_REQUEST"
+        );
+
+        let dir = TempDir::new("search-cjk-parity");
+        let ops: Arc<dyn HostMailOps> = Arc::new(MockMailOps::default());
+        let backend = LiveBackend::new(dir.0.clone(), ops);
+        let grant = Grant {
+            client_id: "client-cjk".to_owned(),
+            installation_id: "install-1".to_owned(),
+            verifier: [0u8; 32],
+            revision: 1,
+            expires_at: None,
+            account_ids: vec!["acct-1".to_owned()],
+            capabilities: vec!["mail.headers.read".to_owned()],
+        };
+        let ok = backend
+            .execute(
+                grant.clone(),
+                Call {
+                    request_id: Some("77777777-7777-4777-8777-777777777777".to_owned()),
+                    operation: "mail.search_cached".to_owned(),
+                    params: json!({ "accountId": "acct-1", "query": cjk_256, "limit": 5 }),
+                },
+            )
+            .await;
+        assert!(
+            ok.is_ok(),
+            "256 CJK query failed: {:?}",
+            ok.err().map(|e| e.code)
+        );
+
+        let err = backend
+            .execute(
+                grant,
+                Call {
+                    request_id: Some("88888888-8888-4888-8888-888888888888".to_owned()),
+                    operation: "mail.search_cached".to_owned(),
+                    params: json!({ "accountId": "acct-1", "query": cjk_257, "limit": 5 }),
+                },
+            )
+            .await
+            .err()
+            .expect("257 CJK query must be rejected");
+        assert_eq!(err.code, "INVALID_REQUEST");
     }
 }
