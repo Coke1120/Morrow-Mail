@@ -930,25 +930,35 @@ async function runW23Checks() {
         vm.runInContext(fs.readFileSync(path.join(root, 'timeline.js'), 'utf8'), tlCtx);
         let resolveGenerate, rejectGenerate, resolveCancel, rejectCancel, rejectNextPrepare, progressCb;
         let failNextGenerate = false, failNextPrepare = false, failNextCancel = false, cancelCalls = 0;
+        const prepareCalls = [];
         const tl = tlWin.morrowTimeline.mount({
           document: tlDoc,
           openDialog: id => tlDoc.getElementById(id).showModal(),
           closeDialog: id => tlDoc.getElementById(id).close(),
           api: {
             on(ch, fn) { if (ch === 'timeline:progress') progressCb = fn; },
-            invoke(ch) {
+            invoke(ch, payload) {
               if (ch === 'timeline:prepare') {
                 if (failNextPrepare) {
                   failNextPrepare = false;
                   return new Promise((_res, rej) => { rejectNextPrepare = rej; });
                 }
+                const msg = payload?.selection?.messages?.[0] || {};
+                if (!payload?.contextOnly) prepareCalls.push(msg.messageId || '');
+                const acc = msg.accountId || 'a1';
                 return Promise.resolve({
                   success: true,
                   data: {
-                    manifestToken: 'tok', optionsDigest: 'dig', allowed: true, accounts: ['a@fixture.invalid'], threads: 1,
+                    manifestToken: 'tok', optionsDigest: 'dig', allowed: true, accounts: [acc === 'a1' ? 'a@fixture.invalid' : `${acc}@fixture.invalid`], threads: 1,
                     coverage: { selected_message_count: 1, included_message_count: 1, omitted_message_count: 0 },
                     limits: { calls: 1, outputTokens: 100, jobMs: 60000, inputBytes: 1000, sourceBytes: 1000 },
                   },
+                });
+              }
+              if (ch === 'timeline:source') {
+                return Promise.resolve({
+                  success: true,
+                  data: { subject: 'Account 1 Secret', from: 'a1@fixture.invalid', to: [], cc: [], date: '2026-12-16T00:00:00Z', dateSource: 'Header', complete: true, text: 'Secret body from a1' },
                 });
               }
               if (ch === 'timeline:check' || ch === 'timeline:list') return Promise.resolve({ success: true, data: ch === 'timeline:list' ? [] : {} });
@@ -987,6 +997,16 @@ async function runW23Checks() {
 
         // Opening while active job is running (non-cancelling) shows busy state and keeps form hidden
         await progressCb({ jobId: 'job-1', phase: 'cancelled', code: 'timeline-cancelled', calls: 0 });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, false, 'cancelled progress restores hidden form after close+reopen');
+        assert.equal(tlDoc.getElementById('timeline-generate').disabled, false, 'cancelled progress initializes reopened m2');
+        assert.match(tlDoc.getElementById('timeline-thread-scope').textContent, /a@fixture\.invalid/);
+        assert.equal(tlDoc.getElementById('timeline-case-title').value, 'Second');
+        assert.equal(tlDoc.getElementById('timeline-source-content').textContent, '');
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /Generation cancelled.*No AI request was started/);
+        tlDoc.getElementById('timeline-mode').value = 'case';
+        tlDoc.getElementById('timeline-mode').dispatchEvent(new tlWin.Event('change'));
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(tlDoc.getElementById('timeline-case').hidden, false);
         tlDoc.getElementById('timeline-close').click();
         await tl.open({ id: 'm3', accountId: 'a1', subject: 'Third' });
         assert.equal(tlDoc.getElementById('timeline-form').hidden, false);
@@ -998,6 +1018,16 @@ async function runW23Checks() {
         assert.equal(tlDoc.getElementById('timeline-form').hidden, true);
         rejectGenerate(Object.assign(new Error('Timeline operation failed'), { code: 'timeline-busy' }));
         await new Promise(r => setTimeout(r, 5));
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, false, 'rejected generate restores hidden form after close+reopen');
+        assert.equal(tlDoc.getElementById('timeline-generate').disabled, false, 'rejected generate initializes reopened m4');
+        assert.match(tlDoc.getElementById('timeline-thread-scope').textContent, /a@fixture\.invalid/);
+        assert.equal(tlDoc.getElementById('timeline-case-title').value, 'Fourth');
+        assert.equal(tlDoc.getElementById('timeline-source-content').textContent, '');
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /Generation cancelled.*No AI request was started/);
+        tlDoc.getElementById('timeline-mode').value = 'case';
+        tlDoc.getElementById('timeline-mode').dispatchEvent(new tlWin.Event('change'));
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(tlDoc.getElementById('timeline-case').hidden, false);
         tlDoc.getElementById('timeline-close').click();
         await tl.open({ id: 'm5', accountId: 'a1', subject: 'Fifth' });
         assert.equal(tlDoc.getElementById('timeline-form').hidden, false, 'flags reset cleanly after rejected stale generate');
@@ -1051,6 +1081,76 @@ async function runW23Checks() {
         await new Promise(r => setTimeout(r, 5));
         assert.equal(cancelCalls, cancelCountBefore + 1, 'stale prepare reject must not fall through to duplicate cancel()');
         await progressCb({ jobId: 'job-9', phase: 'cancelled', code: 'timeline-cancelled', calls: 0 });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, false);
+
+        // R14-W3a: failed progress after close+reopen initializes reopened email, wipes #timeline-source-content, and close-before-settlement never triggers open()
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm10', accountId: 'a1', subject: 'Tenth' });
+        tlDoc.getElementById('timeline-mode').value = 'case';
+        tlDoc.getElementById('timeline-mode').dispatchEvent(new tlWin.Event('change'));
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(tlDoc.getElementById('timeline-selection').children.length, 1);
+        tlDoc.querySelector('#timeline-selection .timeline-source-button').click();
+        await new Promise(r => setTimeout(r, 5));
+        assert.match(tlDoc.getElementById('timeline-source-content').textContent, /Secret body from a1/);
+        tlDoc.getElementById('timeline-mode').value = 'thread';
+        tlDoc.getElementById('timeline-mode').dispatchEvent(new tlWin.Event('change'));
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        resolveGenerate({ success: true, data: { jobId: 'job-10' } });
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm11', accountId: 'a2', subject: 'Account 2' });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, true);
+        assert.equal(tlDoc.getElementById('timeline-selection').children.length, 0);
+        assert.equal(tlDoc.getElementById('timeline-source-content').textContent, '');
+        resolveCancel({ success: true, data: {} });
+        await progressCb({ jobId: 'job-10', phase: 'failed', code: 'timeline-validation', calls: 1 });
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, false);
+        assert.equal(tlDoc.getElementById('timeline-generate').disabled, false);
+        assert.match(tlDoc.getElementById('timeline-thread-scope').textContent, /a2@fixture\.invalid/);
+        assert.equal(tlDoc.getElementById('timeline-case-title').value, 'Account 2');
+        assert.equal(tlDoc.getElementById('timeline-source-content').textContent, '');
+        assert.equal(tlDoc.getElementById('timeline-selection').children.length, 0);
+        assert.match(tlDoc.getElementById('timeline-status').textContent, /AI output failed validation.*1 AI request was attempted/);
+        tlDoc.getElementById('timeline-mode').value = 'case';
+        tlDoc.getElementById('timeline-mode').dispatchEvent(new tlWin.Event('change'));
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(tlDoc.getElementById('timeline-case').hidden, false);
+        assert.match(tlDoc.getElementById('timeline-case-scope').textContent, /a2@fixture\.invalid/);
+        tlDoc.getElementById('timeline-close').click();
+
+        // Closing again before cancellation settles must not trigger open() or expose zombie form
+        await tl.open({ id: 'm13', accountId: 'a1', subject: 'Before Cancel Close' });
+        tlDoc.getElementById('timeline-form').dispatchEvent(new tlWin.Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise(r => setTimeout(r, 5));
+        resolveGenerate({ success: true, data: { jobId: 'job-13' } });
+        await new Promise(r => setTimeout(r, 5));
+        tlDoc.getElementById('timeline-close').click();
+        await tl.open({ id: 'm14', accountId: 'a2', subject: 'Closed Before Settlement' });
+        tlDoc.getElementById('timeline-close').click();
+        resolveCancel({ success: true, data: {} });
+        await progressCb({ jobId: 'job-13', phase: 'cancelled', code: 'timeline-cancelled', calls: 0 });
+        assert.equal(tlDoc.getElementById('timeline-dialog').open, false);
+        assert.equal(tlDoc.getElementById('timeline-form').hidden, true);
+        assert.equal(prepareCalls.includes('m14'), false);
+
+        failNextPrepare = true;
+        const pOpen12 = tl.open({ id: 'm12', accountId: 'a2', subject: 'Account 2 Failed Open' });
+        await new Promise(r => setTimeout(r, 5));
+        rejectNextPrepare(Object.assign(new Error('Timeline operation failed'), { code: 'ai-consent-required' }));
+        await pOpen12;
+        failNextPrepare = true;
+        tlDoc.getElementById('timeline-mode').value = 'case';
+        tlDoc.getElementById('timeline-mode').dispatchEvent(new tlWin.Event('change'));
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(tlDoc.getElementById('timeline-selection').children.length, 0);
+        assert.equal(tlDoc.getElementById('timeline-candidates').children.length, 0);
+        rejectNextPrepare(Object.assign(new Error('Timeline operation failed'), { code: 'ai-consent-required' }));
+        await new Promise(r => setTimeout(r, 5));
+        assert.equal(tlDoc.getElementById('timeline-selection').children.length, 0);
+        assert.equal(tlDoc.getElementById('timeline-candidates').children.length, 0);
       } finally {
         tlDom.window.close();
       }
