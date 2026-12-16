@@ -11172,6 +11172,9 @@ where
             Ok(v) => v,
             Err(se) => {
                 if matches!(se.code, "needs_auth" | "auth") {
+                    if let Ok(db) = open_mail_db(host.profile_dir()) {
+                        set_auth_error(&db, &account.id, Some(REAUTH_PROMPT));
+                    }
                     if let Some(first) = targets.into_iter().next() {
                         outcomes.push(BodyBatchItemOutcome {
                             email_id: first.email_id,
@@ -11244,10 +11247,8 @@ where
                 }
             }
             Err(ConnectImapErr::Auth) => {
-                if account.auth_kind == "oauth2" {
-                    if let Ok(db) = open_mail_db(host.profile_dir()) {
-                        set_auth_error(&db, &account.id, Some(REAUTH_PROMPT));
-                    }
+                if let Ok(db) = open_mail_db(host.profile_dir()) {
+                    set_auth_error(&db, &account.id, Some(REAUTH_PROMPT));
                 }
                 if let Some(first) = targets.into_iter().next() {
                     outcomes.push(BodyBatchItemOutcome {
@@ -30474,6 +30475,12 @@ mod tests {
         assert_eq!(out_1.len(), 2, "must yield before 3rd item: {out_1:?}");
         assert!(out_1.iter().all(|o| o.status == BodyBatchStatus::Completed));
         assert_eq!(connections.load(Ordering::SeqCst), 1);
+        let logout_deadline_1 = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while commands.lock().unwrap().iter().filter(|c| *c == "LOGOUT").count() < 1
+            && std::time::Instant::now() < logout_deadline_1
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         {
             let cmds = commands.lock().unwrap();
             assert_eq!(cmds.iter().filter(|c| c.starts_with("LOGIN")).count(), 1);
@@ -30529,6 +30536,12 @@ mod tests {
         assert_eq!(out_2.len(), 3);
         assert!(out_2.iter().all(|o| o.status == BodyBatchStatus::Completed));
         assert_eq!(connections.load(Ordering::SeqCst), 2);
+        let logout_deadline_2 = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while commands.lock().unwrap().iter().filter(|c| *c == "LOGOUT").count() < 1
+            && std::time::Instant::now() < logout_deadline_2
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         {
             let cmds = commands.lock().unwrap();
             assert_eq!(cmds.iter().filter(|c| c.starts_with("LOGIN")).count(), 1);

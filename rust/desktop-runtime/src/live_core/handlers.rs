@@ -1140,6 +1140,19 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             json!({ "value": Value::Null })
         }
         _ => {
+            let payload_remove_id = if channel == "mail:removeAccount" {
+                payload["accountId"]
+                    .as_str()
+                    .or_else(|| payload["id"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            let _bg_removal_guard = payload_remove_id
+                .as_deref()
+                .map(|id| begin_bg_account_removal(core, id));
             let reply = dispatch_spoke(core, WindowKey::Main, channel, payload)
                 .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
             if matches!(
@@ -1155,6 +1168,11 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             {
                 let acct_id_opt = payload["accountId"]
                     .as_str()
+                    .or_else(|| {
+                        (channel == "mail:removeAccount")
+                            .then(|| payload["id"].as_str())
+                            .flatten()
+                    })
                     .or_else(|| reply["value"]["data"]["account"]["id"].as_str())
                     .or_else(|| reply["value"]["data"]["id"].as_str())
                     .map(str::trim)
@@ -1162,6 +1180,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                     .map(str::to_owned);
                 if channel == "mail:removeAccount" {
                     if let Some(ref removed_id) = acct_id_opt {
+                        bump_bg_account_cancellation(core, removed_id);
                         cleanup_removed_account_notification_and_sync_state(core, removed_id);
                     }
                 } else if matches!(
@@ -1290,20 +1309,80 @@ fn sync_scope_labels_and_prev<E: PlatformEffects>(
     (account_label, folder_label, last_success)
 }
 
-fn store_and_broadcast_sync_status<E: PlatformEffects>(core: &LiveCore<E>, status: &Value) {
-    let account_id = status["accountId"].as_str().unwrap_or("").trim();
+fn mail_account_exists<E: PlatformEffects>(core: &LiveCore<E>, account_id: &str) -> bool {
+    !account_id.is_empty()
+        && core.with_optional_mail_db(|cached_opt| {
+            cached_opt.is_some_and(|c| {
+                morrow_mail_engine::storage::account_by_id(&c.conn, account_id).is_some()
+            })
+        })
+}
+
+fn purge_removed_account_sync_state(state: &mut super::LiveState, account_id: &str) {
+    state.sync_states.retain(|(acct, _), _| acct != account_id);
+    if state
+        .last_sync_key
+        .as_ref()
+        .is_some_and(|(acct, _)| acct == account_id)
+    {
+        state.last_sync_key = None;
+    }
+    if state
+        .active_scope
+        .as_ref()
+        .is_some_and(|(acct, _)| acct == account_id)
+    {
+        state.active_scope = None;
+    }
+    state.bg_accounts.remove(account_id);
+}
+
+fn purge_removed_account_sync_memory<E: PlatformEffects>(core: &LiveCore<E>, account_id: &str) {
+    if account_id.is_empty() || account_id == "*" {
+        return;
+    }
+    core.with_state(|state| purge_removed_account_sync_state(state, account_id));
+}
+
+fn store_and_broadcast_sync_status_checked<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    status: &Value,
+    account_id: &str,
+    sync_gen: Option<u64>,
+) -> bool {
+    let is_cancelled = || sync_gen.is_some_and(|gen| is_bg_account_cancelled(core, account_id, gen));
+    if is_cancelled() {
+        purge_removed_account_sync_memory(core, account_id);
+        return false;
+    }
+    let status_account_id = status["accountId"].as_str().unwrap_or("").trim();
     let folder_id = status["folderId"].as_str().unwrap_or("").trim();
-    if !account_id.is_empty() {
-        let key = sync_scope_key(account_id, folder_id);
-        core.with_state(|state| {
+    if !status_account_id.is_empty() {
+        let key = sync_scope_key(status_account_id, folder_id);
+        let stored = core.with_state(|state| {
+            if is_cancelled() {
+                purge_removed_account_sync_state(state, account_id);
+                return false;
+            }
             state.sync_states.insert(key.clone(), status.clone());
             state.last_sync_key = Some(key);
+            true
         });
+        if !stored {
+            return false;
+        }
+    }
+    if is_cancelled() {
+        purge_removed_account_sync_memory(core, account_id);
+        return false;
     }
     core.with_session(|session| {
-        let _ = session.broadcast("mail:syncStatus", status.clone());
+        if !is_cancelled() {
+            let _ = session.broadcast("mail:syncStatus", status.clone());
+        }
     });
     core.notify_event_wake();
+    true
 }
 
 fn handle_get_incomplete_body_target_live<E: PlatformEffects>(
@@ -1381,13 +1460,15 @@ fn build_body_progress_snapshot<E: PlatformEffects>(core: &LiveCore<E>) -> Value
             let accounts: Vec<BodyAccount> = db_accounts
                 .iter()
                 .map(|(id, needs_connection)| {
-                    let paused_until = state.bg_accounts.get(id).map_or(0, |bg| {
+                    let bg_opt = state.bg_accounts.get(id);
+                    let paused_until = bg_opt.map_or(0, |bg| {
                         i64::try_from(bg.paused_until_ms).unwrap_or(i64::MAX)
                     });
                     BodyAccount {
                         id: id.clone(),
                         generation: 0,
-                        needs_connection: *needs_connection,
+                        needs_connection: *needs_connection
+                            || bg_opt.is_some_and(|bg| bg.needs_auth),
                         paused_until,
                         busy: busy_accounts.contains(id.as_str()),
                     }
@@ -1455,12 +1536,30 @@ fn execute_sync_scope<E: PlatformEffects>(
     payload: &Value,
     is_background: bool,
 ) -> Value {
+    let is_single_account = !account_id.is_empty() && account_id != "*";
+    let sync_gen = is_single_account.then(|| bg_account_generation(core, account_id));
+    let is_removed = || {
+        sync_gen.is_some_and(|gen| is_bg_account_cancelled(core, account_id, gen))
+    };
+    let removed_reply = || {
+        purge_removed_account_sync_memory(core, account_id);
+        morrow_mail_engine::storage::fail(
+            "not-found",
+            "Choose a connected account before syncing.",
+        )
+    };
+    if is_single_account && (is_removed() || !mail_account_exists(core, account_id)) {
+        return removed_reply();
+    }
     let (account_label, folder_label, prev_success) = if !account_id.is_empty() {
         sync_scope_labels_and_prev(core, account_id, folder_id)
     } else {
         (String::new(), folder_id.to_owned(), None)
     };
     if !account_id.is_empty() {
+        if is_removed() {
+            return removed_reply();
+        }
         let now = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
         let syncing = json!({
             "accountId": account_id,
@@ -1472,11 +1571,17 @@ fn execute_sync_scope<E: PlatformEffects>(
             "lastSuccessAt": prev_success,
             "updatedAt": now,
         });
-        store_and_broadcast_sync_status(core, &syncing);
+        if !store_and_broadcast_sync_status_checked(core, &syncing, account_id, sync_gen) {
+            return removed_reply();
+        }
     }
 
     let mut reply = dispatch_spoke(core, WindowKey::Main, "mail:listFromNetwork", payload)
         .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
+
+    if is_single_account && (is_removed() || !mail_account_exists(core, account_id)) {
+        return removed_reply();
+    }
 
     let arrivals: Vec<morrow_mail_engine::transport::InboxArrival> = reply["value"]["data"]
         .as_object_mut()
@@ -1502,24 +1607,28 @@ fn execute_sync_scope<E: PlatformEffects>(
                     let until =
                         now_u64.saturating_add(morrow_mail_engine::idle::RATE_LIMIT_PAUSE_MS);
                     core.with_state(|state| {
-                        let bg = state.bg_accounts.entry(account_id.to_owned()).or_default();
-                        bg.healthy = false;
-                        bg.paused_until_ms = until;
+                        if !is_removed() {
+                            let bg = state.bg_accounts.entry(account_id.to_owned()).or_default();
+                            bg.healthy = false;
+                            bg.paused_until_ms = until;
+                        }
                     });
                     Some(i64::try_from(until).unwrap_or(i64::MAX))
                 } else {
                     core.with_state(|state| {
-                        let bg = state.bg_accounts.entry(account_id.to_owned()).or_default();
-                        bg.healthy = false;
-                        if err_code == "needs_auth" {
-                            bg.needs_auth = true;
-                        } else {
-                            bg.consecutive_failures = bg.consecutive_failures.saturating_add(1);
-                            bg.backoff_until_ms = now_u64.saturating_add(
-                                morrow_mail_engine::idle::transient_backoff_ms(
-                                    bg.consecutive_failures,
-                                ),
-                            );
+                        if !is_removed() {
+                            let bg = state.bg_accounts.entry(account_id.to_owned()).or_default();
+                            bg.healthy = false;
+                            if err_code == "needs_auth" {
+                                bg.needs_auth = true;
+                            } else {
+                                bg.consecutive_failures = bg.consecutive_failures.saturating_add(1);
+                                bg.backoff_until_ms = now_u64.saturating_add(
+                                    morrow_mail_engine::idle::transient_backoff_ms(
+                                        bg.consecutive_failures,
+                                    ),
+                                );
+                            }
                         }
                     });
                     None
@@ -1558,6 +1667,9 @@ fn execute_sync_scope<E: PlatformEffects>(
                     .or(prev_success)
                     .or_else(|| morrow_mail_engine::transport::is_online().then_some(now));
                 let was_needs_auth = core.with_state(|state| {
+                    if is_removed() {
+                        return false;
+                    }
                     let bg = state.bg_accounts.entry(account_id.to_owned()).or_default();
                     let prev = bg.needs_auth;
                     bg.healthy = true;
@@ -1569,7 +1681,7 @@ fn execute_sync_scope<E: PlatformEffects>(
                     bg.next_body_fill_at_ms = 0;
                     prev
                 });
-                if was_needs_auth {
+                if was_needs_auth && !is_removed() {
                     core.notify_action_wake();
                 }
                 json!({
@@ -1582,36 +1694,60 @@ fn execute_sync_scope<E: PlatformEffects>(
                     "updatedAt": sync_in["updatedAt"].as_i64().unwrap_or(now),
                 })
             };
+            if is_removed() {
+                return removed_reply();
+            }
             if let Some(data_obj) = reply["value"]["data"].as_object_mut() {
                 data_obj.insert("sync".into(), sync_obj.clone());
             }
-            store_and_broadcast_sync_status(core, &sync_obj);
+            if !store_and_broadcast_sync_status_checked(core, &sync_obj, account_id, sync_gen) {
+                return removed_reply();
+            }
         }
 
+        if is_removed() {
+            return removed_reply();
+        }
         if !arrivals.is_empty() {
             process_inbox_arrival_notifications(core, &arrivals);
         }
 
+        if is_removed() {
+            return removed_reply();
+        }
         // dispatch_spoke has dropped mail-engine's RW db, closed DbCache, and completed fts_sync.
         if let Ok(accounts) =
             core.with_mail_db(|cached| db::handle_list_accounts_with_db(&cached.conn))
         {
+            if is_removed() {
+                return removed_reply();
+            }
             core.with_session(|session| {
-                let _ = session.broadcast(
-                    "mail:accountsUpdated",
-                    json!({ "source": "server", "accounts": accounts }),
-                );
+                if !is_removed() {
+                    let _ = session.broadcast(
+                        "mail:accountsUpdated",
+                        json!({ "source": "server", "accounts": accounts }),
+                    );
+                }
             });
         }
-        if !account_id.is_empty() {
+        if !account_id.is_empty() && !is_removed() {
             core.with_session(|session| {
-                let _ = session.broadcast(
-                    "mail:emailsUpdated",
-                    json!({ "accountId": account_id, "folderId": folder_id }),
-                );
+                if !is_removed() {
+                    let _ = session.broadcast(
+                        "mail:emailsUpdated",
+                        json!({ "accountId": account_id, "folderId": folder_id }),
+                    );
+                }
             });
+        }
+        if is_removed() {
+            return removed_reply();
         }
         let body_snap = build_body_progress_snapshot(core);
+        if is_removed() {
+            return removed_reply();
+        }
         core.with_session(|session| {
             let _ = session.broadcast("mail:bodySyncStatus", body_snap);
         });
@@ -1638,9 +1774,11 @@ fn execute_sync_scope<E: PlatformEffects>(
         let err_status = if rate_limited {
             let until = now_u64.saturating_add(morrow_mail_engine::idle::RATE_LIMIT_PAUSE_MS);
             core.with_state(|state| {
-                let bg = state.bg_accounts.entry(account_id.to_owned()).or_default();
-                bg.healthy = false;
-                bg.paused_until_ms = until;
+                if !is_removed() {
+                    let bg = state.bg_accounts.entry(account_id.to_owned()).or_default();
+                    bg.healthy = false;
+                    bg.paused_until_ms = until;
+                }
             });
             json!({
                 "accountId": account_id,
@@ -1656,15 +1794,17 @@ fn execute_sync_scope<E: PlatformEffects>(
             })
         } else {
             core.with_state(|state| {
-                let bg = state.bg_accounts.entry(account_id.to_owned()).or_default();
-                bg.healthy = false;
-                if err_code == "needs_auth" {
-                    bg.needs_auth = true;
-                } else {
-                    bg.consecutive_failures = bg.consecutive_failures.saturating_add(1);
-                    bg.backoff_until_ms = now_u64.saturating_add(
-                        morrow_mail_engine::idle::transient_backoff_ms(bg.consecutive_failures),
-                    );
+                if !is_removed() {
+                    let bg = state.bg_accounts.entry(account_id.to_owned()).or_default();
+                    bg.healthy = false;
+                    if err_code == "needs_auth" {
+                        bg.needs_auth = true;
+                    } else {
+                        bg.consecutive_failures = bg.consecutive_failures.saturating_add(1);
+                        bg.backoff_until_ms = now_u64.saturating_add(
+                            morrow_mail_engine::idle::transient_backoff_ms(bg.consecutive_failures),
+                        );
+                    }
                 }
             });
             json!({
@@ -1679,8 +1819,16 @@ fn execute_sync_scope<E: PlatformEffects>(
                 "updatedAt": now,
             })
         };
-        store_and_broadcast_sync_status(core, &err_status);
+        if !store_and_broadcast_sync_status_checked(core, &err_status, account_id, sync_gen) {
+            return removed_reply();
+        }
+        if is_removed() {
+            return removed_reply();
+        }
         let body_snap = build_body_progress_snapshot(core);
+        if is_removed() {
+            return removed_reply();
+        }
         core.with_session(|session| {
             let _ = session.broadcast("mail:bodySyncStatus", body_snap);
         });
@@ -1802,6 +1950,35 @@ fn handle_open_email_live<E: PlatformEffects>(
 
     const ON_DEMAND_MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
     let _user_permit = core.sync_coordinator.acquire_user(&target_acct);
+    core.close_cached_db();
+    let recheck_res = core
+        .with_mail_db(|cached| db::handle_open_email_with_db(&cached.conn, payload, allow_thread));
+    let Ok(fresh_resp) = recheck_res else {
+        return core.wrap_result(recheck_res);
+    };
+    cached_resp = fresh_resp;
+    let fresh_body_complete = cached_resp["email"]["bodyComplete"].as_bool() != Some(false);
+    let fresh_draft_pending = cached_resp["email"]["draftPending"].as_bool() == Some(true);
+    let fresh_acct_id = cached_resp["email"]["accountId"]
+        .as_str()
+        .unwrap_or(&acct_id);
+    let fresh_needs_reply_headers =
+        if !cache_only && fresh_body_complete && !retry && !fresh_draft_pending {
+            core.with_mail_db(|cached| {
+                Ok(!db::email_has_reply_headers(
+                    &cached.conn,
+                    fresh_acct_id,
+                    &email_id,
+                ))
+            })
+            .unwrap_or(false)
+        } else {
+            false
+        };
+    if fresh_body_complete && !retry && !fresh_needs_reply_headers {
+        return core.wrap_result(Ok(cached_resp));
+    }
+
     let token = core.with_state(|state| state.body_progress.queue(target_acct.clone(), "open", 0));
     core.with_state(|state| state.body_progress.start(token));
     let start_snap = build_body_progress_snapshot(core);
@@ -1878,6 +2055,14 @@ fn handle_open_email_live<E: PlatformEffects>(
                 .unwrap_or("Full message download failed.")
                 .to_owned();
             let err_code = err["value"]["error"]["code"].as_str().unwrap_or("");
+            if err_code != "email-gone" && !retry {
+                core.close_cached_db();
+                if let Ok(fresh_resp) = core.with_mail_db(|cached| {
+                    db::handle_open_email_with_db(&cached.conn, payload, allow_thread)
+                }) {
+                    cached_resp = fresh_resp;
+                }
+            }
             let has_preview = !cached_resp["email"]["textBody"]
                 .as_str()
                 .unwrap_or("")
@@ -1889,7 +2074,14 @@ fn handle_open_email_live<E: PlatformEffects>(
                     .trim()
                     .is_empty();
             if has_preview && err_code != "email-gone" && !retry {
-                cached_resp["email"]["bodyWarning"] = json!(err_msg);
+                if cached_resp["email"]["bodyWarning"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                {
+                    cached_resp["email"]["bodyWarning"] = json!(err_msg);
+                }
                 return core.wrap_result(Ok(cached_resp));
             }
             core.with_state(|state| state.live_reads += 1);
@@ -5739,6 +5931,87 @@ const BG_BODY_BATCH_DELAY_LOOPBACK_MS: u64 = 25;
 const BG_BODY_TRANSIENT_COOLDOWN_MS: u64 = 60_000;
 const BG_BODY_FAILURE_CACHE_CAP: usize = 512;
 
+#[derive(Default)]
+struct BgAccountCancelState {
+    generation: u64,
+    removing: usize,
+}
+
+static BG_ACCOUNT_CANCELS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(usize, String), BgAccountCancelState>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+struct BgAccountRemovalGuard {
+    key: (usize, String),
+}
+
+impl Drop for BgAccountRemovalGuard {
+    fn drop(&mut self) {
+        let mut map = BG_ACCOUNT_CANCELS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = map.get_mut(&self.key) {
+            entry.removing = entry.removing.saturating_sub(1);
+        }
+    }
+}
+
+fn bg_account_cancel_key<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    account_id: &str,
+) -> (usize, String) {
+    (
+        std::sync::Arc::as_ptr(&core.state) as usize,
+        account_id.to_owned(),
+    )
+}
+
+fn begin_bg_account_removal<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    account_id: &str,
+) -> BgAccountRemovalGuard {
+    let key = bg_account_cancel_key(core, account_id);
+    {
+        let mut map = BG_ACCOUNT_CANCELS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = map.entry(key.clone()).or_default();
+        entry.generation = entry.generation.saturating_add(1);
+        entry.removing = entry.removing.saturating_add(1);
+    }
+    BgAccountRemovalGuard { key }
+}
+
+fn bump_bg_account_cancellation<E: PlatformEffects>(core: &LiveCore<E>, account_id: &str) {
+    let key = bg_account_cancel_key(core, account_id);
+    let mut map = BG_ACCOUNT_CANCELS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let entry = map.entry(key).or_default();
+    entry.generation = entry.generation.saturating_add(1);
+}
+
+fn bg_account_generation<E: PlatformEffects>(core: &LiveCore<E>, account_id: &str) -> u64 {
+    let key = bg_account_cancel_key(core, account_id);
+    let map = BG_ACCOUNT_CANCELS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.get(&key).map_or(0, |entry| entry.generation)
+}
+
+fn is_bg_account_cancelled<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    account_id: &str,
+    started_gen: u64,
+) -> bool {
+    let key = bg_account_cancel_key(core, account_id);
+    let map = BG_ACCOUNT_CANCELS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.get(&key)
+        .is_some_and(|entry| entry.removing > 0 || entry.generation != started_gen)
+}
+
 fn prune_and_insert_transient_body_failure(
     map: &mut HashMap<String, u64>,
     email_id: String,
@@ -5768,8 +6041,14 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
     account_id: &str,
     open_folder: Option<&str>,
     should_yield: &F,
+    started_gen: u64,
 ) {
     let now_body_ms = now_epoch_ms();
+    let is_cancelled = || is_bg_account_cancelled(core, account_id, started_gen);
+    let effective_yield = || should_yield() || is_cancelled();
+    if is_cancelled() {
+        return;
+    }
     let overrides = TestLoopbackEndpoints::from_env();
     let is_loopback_gmail = overrides
         .gmail_port
@@ -5792,39 +6071,65 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
         .unwrap_or_else(|| i64::try_from(now_body_ms).unwrap_or(i64::MAX));
 
     let cooldown_map = core.with_state(|state| {
-        let entry = state.bg_accounts.entry(account_id.to_owned()).or_default();
+        let Some(entry) = state.bg_accounts.get_mut(account_id) else {
+            return HashMap::new();
+        };
         entry
             .transient_body_failures
             .retain(|_, ts| *ts > now_body_ms);
         entry.transient_body_failures.clone()
     });
 
-    let selection = core.with_optional_mail_db(|cached_opt| {
+    let (account_exists, selection) = core.with_optional_mail_db(|cached_opt| {
         cached_opt.map_or_else(
-            || db::BackgroundBodyCandidateSelection {
-                candidates: Vec::new(),
-                has_more_eligible: false,
-                earliest_cooldown_until_ms: None,
-            },
-            |c| {
-                db::select_background_body_candidates(
-                    &c.conn,
-                    &db::BackgroundBodyCandidateQuery {
-                        account_id,
-                        open_folder,
-                        horizon_days,
-                        horizon_now_ms,
-                        cooldown_now_ms: now_body_ms,
-                        cooldown_map: &cooldown_map,
-                        max_batch: BG_BODY_BATCH_MAX,
+            || {
+                (
+                    false,
+                    db::BackgroundBodyCandidateSelection {
+                        candidates: Vec::new(),
+                        has_more_eligible: false,
+                        earliest_cooldown_until_ms: None,
                     },
                 )
+            },
+            |c| {
+                let exists =
+                    morrow_mail_engine::storage::account_by_id(&c.conn, account_id).is_some();
+                let sel = if exists {
+                    db::select_background_body_candidates(
+                        &c.conn,
+                        &db::BackgroundBodyCandidateQuery {
+                            account_id,
+                            open_folder,
+                            horizon_days,
+                            horizon_now_ms,
+                            cooldown_now_ms: now_body_ms,
+                            cooldown_map: &cooldown_map,
+                            max_batch: BG_BODY_BATCH_MAX,
+                        },
+                    )
+                } else {
+                    db::BackgroundBodyCandidateSelection {
+                        candidates: Vec::new(),
+                        has_more_eligible: false,
+                        earliest_cooldown_until_ms: None,
+                    }
+                };
+                (exists, sel)
             },
         )
     });
 
+    if !account_exists || is_cancelled() {
+        return;
+    }
+
     if selection.candidates.is_empty() {
         core.with_state(|state| {
+            if is_cancelled() {
+                state.bg_accounts.remove(account_id);
+                return;
+            }
             let entry = state.bg_accounts.entry(account_id.to_owned()).or_default();
             let cd = selection.earliest_cooldown_until_ms.or_else(|| {
                 earliest_active_body_cooldown_ms(&entry.transient_body_failures, now_body_ms)
@@ -5840,8 +6145,12 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
         return;
     }
 
-    if should_yield() {
+    if effective_yield() {
         core.with_state(|state| {
+            if is_cancelled() {
+                state.bg_accounts.remove(account_id);
+                return;
+            }
             let entry = state.bg_accounts.entry(account_id.to_owned()).or_default();
             entry.body_caught_up = false;
             entry.next_body_fill_at_ms = now_body_ms.saturating_add(batch_delay_ms);
@@ -5857,7 +6166,9 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
     core.with_state(|state| state.body_progress.start(token));
     let start_snap = build_body_progress_snapshot(core);
     core.with_session(|session| {
-        let _ = session.broadcast("mail:bodySyncStatus", start_snap);
+        if !is_cancelled() {
+            let _ = session.broadcast("mail:bodySyncStatus", start_snap);
+        }
     });
     core.notify_event_wake();
     core.close_cached_db();
@@ -5872,13 +6183,34 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
     let mut host = CoreSpokeHost::new(core, WindowKey::Main);
     let batch_res =
         fetch_full_email_bodies_batch(&mut host, account_id, &selection.candidates, opts, || {
-            should_yield()
+            effective_yield()
         });
     core.close_cached_db();
 
     let finished_ms = now_epoch_ms();
     let now_i64 = i64::try_from(finished_ms).unwrap_or(i64::MAX);
+    let account_still_active = !is_cancelled()
+        && core.with_optional_mail_db(|cached_opt| {
+            cached_opt.is_some_and(|c| {
+                morrow_mail_engine::storage::account_by_id(&c.conn, account_id).is_some()
+            })
+        });
+    if !account_still_active {
+        core.with_state(|state| {
+            state
+                .body_progress
+                .finish(token, "", None, now_i64, |_, _, _| false);
+            state.bg_accounts.remove(account_id);
+        });
+        let done_snap = build_body_progress_snapshot(core);
+        core.with_session(|session| {
+            let _ = session.broadcast("mail:bodySyncStatus", done_snap);
+        });
+        core.notify_event_wake();
+        return;
+    }
 
+    let mut broadcast_accounts_updated = false;
     match batch_res {
         Ok(outcomes) => {
             let mut completed_ids = Vec::new();
@@ -5910,9 +6242,16 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
                 }
             }
 
-            if !completed_ids.is_empty() {
+            if hit_needs_auth {
+                broadcast_accounts_updated = true;
+            }
+
+            if !completed_ids.is_empty() && !is_cancelled() {
                 index_completed_bodies_fts(core, &completed_ids);
                 core.with_session(|session| {
+                    if is_cancelled() {
+                        return;
+                    }
                     for email_id in &completed_ids {
                         let _ = session.broadcast(
                             "mail:bodyUpdated",
@@ -5929,17 +6268,18 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
                 });
             }
 
-            let incomplete_valid = last_incomplete.as_ref().is_some_and(|identity| {
-                core.with_optional_mail_db(|cached_opt| {
-                    cached_opt.is_some_and(|c| {
-                        db::validate_incomplete_body_identity(&c.conn, account_id, identity)
+            let incomplete_valid = !is_cancelled()
+                && last_incomplete.as_ref().is_some_and(|identity| {
+                    core.with_optional_mail_db(|cached_opt| {
+                        cached_opt.is_some_and(|c| {
+                            db::validate_incomplete_body_identity(&c.conn, account_id, identity)
+                        })
                     })
-                })
-            });
+                });
             let (finish_tag, finish_identity): (&str, Option<BodyIdentity>) = if hit_rate_limit {
                 ("rate-limit", None)
             } else if hit_needs_auth {
-                ("download-failed", None)
+                ("", None)
             } else if let Some(id) = last_incomplete {
                 ("incomplete", incomplete_valid.then_some(id))
             } else if had_source_limit && completed_ids.is_empty() && transient_ids.is_empty() {
@@ -5957,8 +6297,15 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
             };
 
             let preempted_or_stopped_early = outcome_count < selection.candidates.len();
-            let yielded_after = should_yield();
+            let yielded_after = effective_yield();
             core.with_state(|state| {
+                if is_cancelled() {
+                    state
+                        .body_progress
+                        .finish(token, "", None, now_i64, |_, _, _| false);
+                    state.bg_accounts.remove(account_id);
+                    return;
+                }
                 let entry = state.bg_accounts.entry(account_id.to_owned()).or_default();
                 for id in transient_ids.into_iter().chain(gone_or_changed_ids) {
                     prune_and_insert_transient_body_failure(
@@ -6008,15 +6355,25 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
                 err_code,
                 "needs_auth" | "auth" | "scope_missing" | "google_client_changed"
             );
+            if needs_auth {
+                broadcast_accounts_updated = true;
+            }
             let offline = err_code == "offline";
             let finish_tag = if rate_limited {
                 "rate-limit"
-            } else if offline {
+            } else if offline || needs_auth {
                 ""
             } else {
                 "download-failed"
             };
             core.with_state(|state| {
+                if is_cancelled() {
+                    state
+                        .body_progress
+                        .finish(token, "", None, now_i64, |_, _, _| false);
+                    state.bg_accounts.remove(account_id);
+                    return;
+                }
                 let entry = state.bg_accounts.entry(account_id.to_owned()).or_default();
                 if rate_limited {
                     entry.healthy = false;
@@ -6039,6 +6396,21 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
                 state
                     .body_progress
                     .finish(token, finish_tag, None, now_i64, |_, _, _| false);
+            });
+        }
+    }
+
+    if broadcast_accounts_updated && !is_cancelled() {
+        if let Ok(accounts) =
+            core.with_mail_db(|cached| db::handle_list_accounts_with_db(&cached.conn))
+        {
+            core.with_session(|session| {
+                if !is_cancelled() {
+                    let _ = session.broadcast(
+                        "mail:accountsUpdated",
+                        json!({ "source": "server", "accounts": accounts }),
+                    );
+                }
             });
         }
     }
@@ -6078,6 +6450,7 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
     let mut next_wake_ms: Option<u64> = None;
 
     for acct in accounts {
+        let bg_gen = bg_account_generation(core, &acct.id);
         let should_yield = || {
             let stopped_inner = core
                 .bg_sync_wake
@@ -6091,6 +6464,7 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
                 || core.foreground_mail_activity.load(Ordering::SeqCst) > 0
                 || core.sync_coordinator.has_user_waiting(&acct.id)
                 || core.sync_coordinator.has_user_waiting("*")
+                || is_bg_account_cancelled(core, &acct.id, bg_gen)
         };
         let stopped = core
             .bg_sync_wake
@@ -6100,6 +6474,10 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
             .unwrap_or(true);
         if stopped || !morrow_mail_engine::transport::is_online() {
             break;
+        }
+        if is_bg_account_cancelled(core, &acct.id, bg_gen) || !mail_account_exists(core, &acct.id) {
+            purge_removed_account_sync_memory(core, &acct.id);
+            continue;
         }
         let bg_snapshot = core.with_state(|state| state.bg_accounts.get(&acct.id).cloned());
         let bg = bg_snapshot.unwrap_or_default();
@@ -6147,6 +6525,10 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
             next_wake_ms = Some(next_wake_ms.map_or(soon, |cur| cur.min(soon)));
             continue;
         };
+        if is_bg_account_cancelled(core, &acct.id, bg_gen) || !mail_account_exists(core, &acct.id) {
+            purge_removed_account_sync_memory(core, &acct.id);
+            continue;
+        }
 
         let open_folder = active_scope
             .as_ref()
@@ -6167,8 +6549,10 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
                     }
                 }
                 core.with_state(|state| {
-                    if let Some(entry) = state.bg_accounts.get_mut(&acct.id) {
-                        entry.idle_requested_inbox = false;
+                    if !is_bg_account_cancelled(core, &acct.id, bg_gen) {
+                        if let Some(entry) = state.bg_accounts.get_mut(&acct.id) {
+                            entry.idle_requested_inbox = false;
+                        }
                     }
                 });
             }
@@ -6177,7 +6561,7 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
             let tick_budget = Duration::from_millis(morrow_mail_engine::idle::TICK_BUDGET_MS);
             let mut visited = 0usize;
             for folder in &order {
-                if should_yield() {
+                if should_yield() || !mail_account_exists(core, &acct.id) {
                     break;
                 }
                 let elapsed = tick_start.elapsed();
@@ -6212,16 +6596,31 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
             } else {
                 (bg.folder_cursor + visited) % acct.folders.len()
             };
+            let still_exists = !is_bg_account_cancelled(core, &acct.id, bg_gen)
+                && mail_account_exists(core, &acct.id);
             core.with_state(|state| {
+                if !still_exists || is_bg_account_cancelled(core, &acct.id, bg_gen) {
+                    purge_removed_account_sync_state(state, &acct.id);
+                    return;
+                }
                 let entry = state.bg_accounts.entry(acct.id.clone()).or_default();
                 entry.last_poll_at_ms = after_folder_ms;
                 entry.folder_cursor = next_cursor;
             });
         }
 
+        if is_bg_account_cancelled(core, &acct.id, bg_gen) || !mail_account_exists(core, &acct.id) {
+            purge_removed_account_sync_memory(core, &acct.id);
+            continue;
+        }
+
         if !had_error {
             let body_check_ms = now_epoch_ms();
             let can_run_body_fill = core.with_state(|state| {
+                if is_bg_account_cancelled(core, &acct.id, bg_gen) {
+                    state.bg_accounts.remove(&acct.id);
+                    return false;
+                }
                 let entry = state.bg_accounts.entry(acct.id.clone()).or_default();
                 !entry.needs_auth
                     && entry.paused_until_ms <= body_check_ms
@@ -6230,12 +6629,18 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
                     && body_check_ms >= entry.next_body_fill_at_ms
             });
             if can_run_body_fill && !should_yield() {
-                run_background_body_fill_batch(core, &acct.id, open_folder, &should_yield);
+                run_background_body_fill_batch(core, &acct.id, open_folder, &should_yield, bg_gen);
             }
         }
 
+        let still_exists_after = !is_bg_account_cancelled(core, &acct.id, bg_gen)
+            && mail_account_exists(core, &acct.id);
         let finished_ms = now_epoch_ms();
         let next_at = core.with_state(|state| {
+            if !still_exists_after || is_bg_account_cancelled(core, &acct.id, bg_gen) {
+                purge_removed_account_sync_state(state, &acct.id);
+                return None;
+            }
             let entry = state.bg_accounts.entry(acct.id.clone()).or_default();
             if entry.needs_auth {
                 None
@@ -6429,12 +6834,16 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
         prepare_imap_idle_target, run_imap_inbox_idle_once, ImapIdleStopReason,
     };
 
+    let idle_gen = bg_account_generation(&core, &account_id);
     let mut session = Session::default();
     let mut failures: u32 = 0;
     let mut pause_until_ms: u64 = 0;
     let mut oauth_auth_retried = false;
 
-    while !task_cancel.is_cancelled() && !core.idle_cancel.is_cancelled() {
+    while !task_cancel.is_cancelled()
+        && !core.idle_cancel.is_cancelled()
+        && !is_bg_account_cancelled(&core, &account_id, idle_gen)
+    {
         if !morrow_mail_engine::transport::is_online()
             || core.admit_unless_quiescent().is_err()
         {
@@ -6488,11 +6897,15 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                         oauth_auth_retried = false;
                         session.resumed();
                         core.with_state(|state| {
-                            let bg = state.bg_accounts.entry(account_id.clone()).or_default();
-                            bg.healthy = true;
-                            bg.idle_requested_inbox = true;
+                            if !is_bg_account_cancelled(&core, &account_id, idle_gen) {
+                                let bg = state.bg_accounts.entry(account_id.clone()).or_default();
+                                bg.healthy = true;
+                                bg.idle_requested_inbox = true;
+                            }
                         });
-                        core.notify_bg_sync_wake();
+                        if !is_bg_account_cancelled(&core, &account_id, idle_gen) {
+                            core.notify_bg_sync_wake();
+                        }
                     }
                     ImapIdleStopReason::RenewTimeout => {
                         failures = 0;
@@ -6501,8 +6914,10 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                         session.request_renewal();
                         let _ = session.idle_finished(false, started_ms, now_epoch_ms());
                         core.with_state(|state| {
-                            let bg = state.bg_accounts.entry(account_id.clone()).or_default();
-                            bg.healthy = true;
+                            if !is_bg_account_cancelled(&core, &account_id, idle_gen) {
+                                let bg = state.bg_accounts.entry(account_id.clone()).or_default();
+                                bg.healthy = true;
+                            }
                         });
                     }
                     ImapIdleStopReason::Unsupported => {
@@ -6527,9 +6942,11 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                             pause_until_ms = now_epoch_ms().saturating_add(auth_retry_delay_ms);
                         } else {
                             core.with_state(|state| {
-                                let bg = state.bg_accounts.entry(account_id.clone()).or_default();
-                                bg.needs_auth = true;
-                                bg.healthy = false;
+                                if !is_bg_account_cancelled(&core, &account_id, idle_gen) {
+                                    let bg = state.bg_accounts.entry(account_id.clone()).or_default();
+                                    bg.needs_auth = true;
+                                    bg.healthy = false;
+                                }
                             });
                             break;
                         }
@@ -6539,9 +6956,11 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                             .saturating_add(morrow_mail_engine::idle::RATE_LIMIT_PAUSE_MS);
                         pause_until_ms = until;
                         core.with_state(|state| {
-                            let bg = state.bg_accounts.entry(account_id.clone()).or_default();
-                            bg.paused_until_ms = until;
-                            bg.healthy = false;
+                            if !is_bg_account_cancelled(&core, &account_id, idle_gen) {
+                                let bg = state.bg_accounts.entry(account_id.clone()).or_default();
+                                bg.paused_until_ms = until;
+                                bg.healthy = false;
+                            }
                         });
                     }
                     ImapIdleStopReason::TransientError(_) => {
@@ -6549,8 +6968,10 @@ async fn run_account_idle_task_with_retry_delay_ms<E: PlatformEffects>(
                         let backoff = morrow_mail_engine::idle::transient_backoff_ms(failures);
                         pause_until_ms = now_epoch_ms().saturating_add(backoff);
                         core.with_state(|state| {
-                            let bg = state.bg_accounts.entry(account_id.clone()).or_default();
-                            bg.healthy = false;
+                            if !is_bg_account_cancelled(&core, &account_id, idle_gen) {
+                                let bg = state.bg_accounts.entry(account_id.clone()).or_default();
+                                bg.healthy = false;
+                            }
                         });
                     }
                 }
@@ -11877,12 +12298,24 @@ mod bg_body_2_tests {
 
     struct BgTestEffects {
         secrets: super::super::MemorySandboxSecrets,
+        notifications_supported: bool,
+        shown_notifications: Vec<MailNotificationRequest>,
     }
 
     impl BgTestEffects {
         fn new() -> Self {
             Self {
                 secrets: super::super::MemorySandboxSecrets::default(),
+                notifications_supported: false,
+                shown_notifications: Vec::new(),
+            }
+        }
+
+        fn with_notifications() -> Self {
+            Self {
+                secrets: super::super::MemorySandboxSecrets::default(),
+                notifications_supported: true,
+                shown_notifications: Vec::new(),
             }
         }
     }
@@ -11936,6 +12369,19 @@ mod bg_body_2_tests {
         }
         fn secrets_status(&self) -> Value {
             json!({ "mode": "memory" })
+        }
+        fn mail_notifications_supported(&self) -> bool {
+            self.notifications_supported
+        }
+        fn show_mail_notification(
+            &mut self,
+            request: &MailNotificationRequest,
+        ) -> Result<NotificationDelivery, String> {
+            if !self.notifications_supported {
+                return Ok(NotificationDelivery::Unsupported);
+            }
+            self.shown_notifications.push(request.clone());
+            Ok(NotificationDelivery::Recorded)
         }
     }
 
@@ -13100,6 +13546,1009 @@ mod bg_body_2_tests {
                 .unwrap();
             assert_eq!(after_gone_complete, 1);
         }
+
+        drop(_guard);
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14_w1b_open_email_skips_duplicate_fetch_when_bg_completed_while_waiting_permit() {
+        let dir = fresh_temp_dir("morrow-r14-w1b-bug1");
+        let mut effects = BgTestEffects::new();
+        effects.write_secret("acct-im", "pw").unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+
+        let now_ms = i64::try_from(now_epoch_ms()).unwrap();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('acct-im', 'a@ex.test', 'a@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity)
+                 VALUES ('acct-im', 'INBOX', 'Inbox', 'inbox', 77);",
+            )
+            .unwrap();
+            insert_msg(&db, "m-race", "acct-im", "INBOX", 10, now_ms, (0, 0, 0));
+        }
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let gate_pair = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gp = Arc::clone(&gate_pair);
+        let pause_first = Arc::new(AtomicBool::new(true));
+        let pf = Arc::clone(&pause_first);
+        let body_fetch_count = Arc::new(AtomicUsize::new(0));
+        let bfc = Arc::clone(&body_fetch_count);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                let _ = s.flush();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = s.write_all(
+                            format!(
+                                "* 1 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH ") && upper.contains("RFC822.SIZE)") {
+                        let _ = s.write_all(format!("{tag} OK SIZE\r\n").as_bytes());
+                    } else if upper.starts_with("UID FETCH ") && upper.contains("BODY.PEEK[]") {
+                        bfc.fetch_add(1, Ordering::SeqCst);
+                        if pf.swap(false, Ordering::SeqCst) {
+                            let (lk, cv) = &*gp;
+                            let mut g = lk.lock().unwrap();
+                            g.0 = true;
+                            cv.notify_all();
+                            while !g.1 {
+                                g = cv.wait(g).unwrap();
+                            }
+                        }
+                        let raw = b"From: a@ex.test\r\nSubject: Race\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nRace body 10";
+                        send_imap_fetch_response(&mut s, tag, 10, raw);
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        let _ = s.flush();
+                        break;
+                    }
+                    let _ = s.flush();
+                    line.clear();
+                }
+            }
+        });
+
+        let _guard = LoopbackGuard::set(&json!({ "imapPort": port }));
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+        core.with_state(|s| {
+            let bg = s.bg_accounts.entry("acct-im".to_owned()).or_default();
+            bg.healthy = true;
+            bg.last_poll_at_ms = now_epoch_ms();
+        });
+
+        let bg_core = core.clone_without_scheduler();
+        let bg_handle = std::thread::spawn(move || run_background_sync_tick(&bg_core));
+        {
+            let (lk, cv) = &*gate_pair;
+            let mut g = lk.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        let fg_core = core.clone_without_scheduler();
+        let fg_handle = std::thread::spawn(move || {
+            fg_core.reply(
+                Window::Main,
+                &json!({
+                    "channel": "mail:openEmail",
+                    "payload": { "accountId": "acct-im", "emailId": "m-race" }
+                }),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !core.sync_coordinator.has_user_waiting("acct-im")
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(core.sync_coordinator.has_user_waiting("acct-im"));
+
+        {
+            let (lk, cv) = &*gate_pair;
+            let mut g = lk.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        let _ = bg_handle.join().unwrap();
+        let fg_reply = fg_handle.join().unwrap();
+
+        assert_eq!(fg_reply["value"]["success"], true, "{fg_reply}");
+        assert_eq!(fg_reply["value"]["data"]["email"]["bodyComplete"], true);
+        assert!(
+            fg_reply["value"]["data"]["email"]["textBody"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Race body 10"),
+            "{fg_reply}"
+        );
+        assert_eq!(
+            body_fetch_count.load(Ordering::SeqCst),
+            1,
+            "foreground openEmail must reuse SQLite body completed by background without duplicate fetch"
+        );
+
+        drop(_guard);
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14_w1b_open_email_malformed_no_preview_returns_persisted_partial_body() {
+        let dir = fresh_temp_dir("morrow-r14-w1b-bug2");
+        let mut effects = BgTestEffects::new();
+        effects.write_secret("acct-im", "pw").unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+
+        let now_ms = i64::try_from(now_epoch_ms()).unwrap();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('acct-im', 'a@ex.test', 'a@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity)
+                 VALUES ('acct-im', 'INBOX', 'Inbox', 'inbox', 77);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, text_body, html_body, is_draft, draft_pending, body_complete, body_retry_blocked)
+                 VALUES ('m-mal-noprev', 'acct-im', 'INBOX', 11, 77, 't11', 'Malformed No Preview', '', 'a@ex.test', '[]', '2026-12-15T10:00:00Z', 1000, '', NULL, 0, 0, 0, 0);",
+            )
+            .unwrap();
+            let _ = now_ms;
+        }
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                let _ = s.flush();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = s.write_all(
+                            format!(
+                                "* 1 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH ") && upper.contains("BODY.PEEK[]") {
+                        let raw = b"From: a@ex.test\r\nSubject: Malformed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m1\"\r\n\r\n--m1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPartial malformed body kept\r\n--m1\r\nContent-Type: multipart/alternative\r\n\r\nmissing nested boundary\r\n--m1--\r\n";
+                        send_imap_fetch_response(&mut s, tag, 11, raw);
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        let _ = s.flush();
+                        break;
+                    }
+                    let _ = s.flush();
+                    line.clear();
+                }
+            }
+        });
+
+        let _guard = LoopbackGuard::set(&json!({ "imapPort": port }));
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+        let reply = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:openEmail",
+                "payload": { "accountId": "acct-im", "emailId": "m-mal-noprev" }
+            }),
+        );
+        assert_eq!(reply["value"]["success"], true, "{reply}");
+        assert_eq!(reply["value"]["data"]["email"]["bodyComplete"], false);
+        assert_eq!(reply["value"]["data"]["email"]["hasBody"], true);
+        assert!(
+            reply["value"]["data"]["email"]["textBody"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Partial malformed body kept"),
+            "{reply}"
+        );
+        assert!(
+            !reply["value"]["data"]["email"]["bodyWarning"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .is_empty(),
+            "{reply}"
+        );
+
+        let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+        let retry_blocked: i64 = db
+            .query_row(
+                "SELECT body_retry_blocked FROM messages WHERE id = 'm-mal-noprev'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retry_blocked, 1);
+
+        drop(_guard);
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14_w1b_remove_account_cancels_inflight_bg_body_fill_without_resurrection_or_broadcast() {
+        let dir = fresh_temp_dir("morrow-r14-w1b-bug3");
+        let mut effects = BgTestEffects::new();
+        effects.write_secret("acct-del", "pw").unwrap();
+        effects.write_secret("acct-keep", "pw").unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+
+        let now_ms = i64::try_from(now_epoch_ms()).unwrap();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('acct-del', 'del@ex.test', 'del@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap'),
+                        ('acct-keep', 'keep@ex.test', 'keep@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity)
+                 VALUES ('acct-del', 'INBOX', 'Inbox', 'inbox', 77),
+                        ('acct-keep', 'INBOX', 'Inbox', 'inbox', 78);",
+            )
+            .unwrap();
+            insert_msg(&db, "m-del-1", "acct-del", "INBOX", 10, now_ms + 200, (0, 0, 0));
+            insert_msg(&db, "m-del-2", "acct-del", "INBOX", 11, now_ms + 100, (0, 0, 0));
+        }
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let gate_pair = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gp = Arc::clone(&gate_pair);
+        let fetched_uids = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let fetched_srv = Arc::clone(&fetched_uids);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                let _ = s.flush();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = s.write_all(
+                            format!(
+                                "* 2 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH ") && upper.contains("RFC822.SIZE)") {
+                        let _ = s.write_all(format!("{tag} OK SIZE\r\n").as_bytes());
+                    } else if upper.starts_with("UID FETCH ") && upper.contains("BODY.PEEK[]") {
+                        let uid: i64 = upper
+                            .strip_prefix("UID FETCH ")
+                            .and_then(|rest| rest.split_whitespace().next())
+                            .and_then(|tok| tok.parse().ok())
+                            .unwrap_or(0);
+                        fetched_srv.lock().unwrap().push(uid);
+                        if uid == 10 {
+                            let (lk, cv) = &*gp;
+                            let mut g = lk.lock().unwrap();
+                            g.0 = true;
+                            cv.notify_all();
+                            while !g.1 {
+                                g = cv.wait(g).unwrap();
+                            }
+                        }
+                        let raw = format!(
+                            "From: del@ex.test\r\nSubject: Del {uid}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDel body {uid}"
+                        );
+                        send_imap_fetch_response(&mut s, tag, uid, raw.as_bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        let _ = s.flush();
+                        break;
+                    }
+                    let _ = s.flush();
+                    line.clear();
+                }
+            }
+        });
+
+        let _guard = LoopbackGuard::set(&json!({ "imapPort": port }));
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "operation": "subscribe", "channel": "mail:bodyUpdated" }),
+        );
+        let poll_ts = now_epoch_ms();
+        core.with_state(|s| {
+            let del = s.bg_accounts.entry("acct-del".to_owned()).or_default();
+            del.healthy = true;
+            del.last_poll_at_ms = poll_ts;
+            let keep = s.bg_accounts.entry("acct-keep".to_owned()).or_default();
+            keep.healthy = true;
+            keep.last_poll_at_ms = poll_ts;
+            keep.body_caught_up = true;
+        });
+
+        let bg_core = core.clone_without_scheduler();
+        let bg_handle = std::thread::spawn(move || run_background_sync_tick(&bg_core));
+        {
+            let (lk, cv) = &*gate_pair;
+            let mut g = lk.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        let rm = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acct-del" } }),
+        );
+        assert_eq!(rm["value"]["success"], true, "{rm}");
+
+        {
+            let (lk, cv) = &*gate_pair;
+            let mut g = lk.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        let _ = bg_handle.join().unwrap();
+
+        assert!(
+            !core.with_state(|s| s.bg_accounts.contains_key("acct-del")),
+            "removed account must not be resurrected in bg_accounts"
+        );
+        assert!(
+            !fetched_uids.lock().unwrap().contains(&11),
+            "in-flight batch must yield and skip remaining messages after removeAccount: {:?}",
+            *fetched_uids.lock().unwrap()
+        );
+        let drained = core.drain_all_events();
+        let leaked_body_update = drained
+            .into_iter()
+            .flat_map(|(_, evs)| evs)
+            .any(|ev| {
+                ev["channel"] == "mail:bodyUpdated" && ev["payload"]["accountId"] == "acct-del"
+            });
+        assert!(
+            !leaked_body_update,
+            "removed account must not emit mail:bodyUpdated"
+        );
+        let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+        assert!(morrow_mail_engine::storage::account_by_id(&db, "acct-keep").is_some());
+        assert!(morrow_mail_engine::storage::account_by_id(&db, "acct-del").is_none());
+
+        drop(_guard);
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14_w1b_password_imap_auth_fail_in_bg_body_fill_persists_auth_error_and_paused_status() {
+        let dir = fresh_temp_dir("morrow-r14-w1b-bug4");
+        let mut effects = BgTestEffects::new();
+        effects.write_secret("acct-pw", "bad-pw").unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+
+        let now_ms = i64::try_from(now_epoch_ms()).unwrap();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('acct-pw', 'pw@ex.test', 'pw@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity)
+                 VALUES ('acct-pw', 'INBOX', 'Inbox', 'inbox', 77);",
+            )
+            .unwrap();
+            insert_msg(&db, "m-pw", "acct-pw", "INBOX", 10, now_ms, (0, 0, 0));
+        }
+
+        let imap_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        imap_listener.set_nonblocking(true).unwrap();
+        let smtp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let smtp_port = smtp_listener.local_addr().unwrap().port();
+        smtp_listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_imap = Arc::clone(&stop);
+        let stop_smtp = Arc::clone(&stop);
+        let allow_auth = Arc::new(AtomicBool::new(false));
+        let allow_imap = Arc::clone(&allow_auth);
+        let allow_smtp = Arc::clone(&allow_auth);
+        let login_attempts = Arc::new(AtomicUsize::new(0));
+        let login_srv = Arc::clone(&login_attempts);
+
+        let imap_srv = std::thread::spawn(move || {
+            while !stop_imap.load(Ordering::SeqCst) {
+                let Ok((s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let allow_imap = Arc::clone(&allow_imap);
+                let login_srv = Arc::clone(&login_srv);
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    s.set_nonblocking(false).unwrap();
+                    let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                    let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                    let _ = s.flush();
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let cmd = line.trim_end_matches(['\r', '\n']);
+                        let mut parts = cmd.splitn(2, ' ');
+                        let tag = parts.next().unwrap_or("");
+                        let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                        if upper.starts_with("LOGIN ") {
+                            login_srv.fetch_add(1, Ordering::SeqCst);
+                            if allow_imap.load(Ordering::SeqCst) {
+                                let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                            } else {
+                                let _ = s.write_all(
+                                    format!("{tag} NO [AUTHENTICATIONFAILED] Bad credentials\r\n")
+                                        .as_bytes(),
+                                );
+                                let _ = s.flush();
+                                break;
+                            }
+                        } else if upper.starts_with("LIST ") {
+                            let _ = s.write_all(
+                                format!(
+                                    "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.starts_with("SELECT ") {
+                            let _ = s.write_all(
+                                format!(
+                                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.starts_with("UID SEARCH ") {
+                            let _ = s.write_all(
+                                format!("* SEARCH 10\r\n{tag} OK SEARCH\r\n").as_bytes(),
+                            );
+                        } else if upper.starts_with("UID FETCH ") && upper.contains("RFC822.SIZE)") {
+                            let _ = s.write_all(format!("{tag} OK SIZE\r\n").as_bytes());
+                        } else if upper.starts_with("UID FETCH ") && upper.contains("BODY.PEEK[]") {
+                            let raw = b"From: pw@ex.test\r\nSubject: Recovered\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nRecovered body";
+                            send_imap_fetch_response(&mut s, tag, 10, raw);
+                        } else if upper.starts_with("UID FETCH ") {
+                            let _ = s.write_all(format!("{tag} OK FETCH\r\n").as_bytes());
+                        } else if upper == "LOGOUT" {
+                            let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                            let _ = s.flush();
+                            break;
+                        } else {
+                            let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                        }
+                        let _ = s.flush();
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let smtp_srv = std::thread::spawn(move || {
+            while !stop_smtp.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = smtp_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"220 smtp.ex.test ready\r\n");
+                let _ = s.flush();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let upper = line.trim().to_ascii_uppercase();
+                    if upper.starts_with("EHLO ") {
+                        let _ = s.write_all(b"250-smtp.ex.test\r\n250 AUTH PLAIN\r\n");
+                    } else if upper.starts_with("AUTH PLAIN ") {
+                        if allow_smtp.load(Ordering::SeqCst) {
+                            let _ = s.write_all(b"235 Authentication successful\r\n");
+                        } else {
+                            let _ = s.write_all(b"535 Authentication failed\r\n");
+                        }
+                    } else if upper == "QUIT" {
+                        let _ = s.write_all(b"221 bye\r\n");
+                        let _ = s.flush();
+                        break;
+                    }
+                    let _ = s.flush();
+                    line.clear();
+                }
+            }
+        });
+
+        let _guard = LoopbackGuard::set(&json!({ "imapPort": imap_port, "smtpPort": smtp_port }));
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "operation": "subscribe", "channel": "mail:accountsUpdated" }),
+        );
+        core.with_state(|s| {
+            let bg = s.bg_accounts.entry("acct-pw".to_owned()).or_default();
+            bg.healthy = true;
+            bg.last_poll_at_ms = now_epoch_ms();
+        });
+
+        let _ = run_background_sync_tick(&core);
+        let drained = core.drain_all_events();
+
+        assert!(
+            core.with_state(|s| s.bg_accounts["acct-pw"].needs_auth),
+            "password auth failure must set bg_accounts.needs_auth"
+        );
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            let auth_err: Option<String> = db
+                .query_row(
+                    "SELECT auth_error FROM accounts WHERE id = 'acct-pw'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                auth_err.as_deref().is_some_and(|s| !s.is_empty()),
+                "password IMAP ConnectImapErr::Auth must persist accounts.auth_error, got {auth_err:?}"
+            );
+        }
+
+        let status_reply = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:getBodySyncStatus", "payload": {} }),
+        );
+        let row = &status_reply["value"]["data"]["accounts"][0];
+        assert_eq!(row["accountId"], "acct-pw");
+        assert_eq!(row["state"], "paused", "{row}");
+        assert_eq!(row["reason"], "connection", "{row}");
+
+        let saw_reauth_event = drained.into_iter().flat_map(|(_, evs)| evs).any(|ev| {
+            ev["channel"] == "mail:accountsUpdated"
+                && ev["payload"]["accounts"]
+                    .as_array()
+                    .is_some_and(|accts| {
+                        accts
+                            .iter()
+                            .any(|a| a["id"] == "acct-pw" && a["needsReauth"] == true)
+                    })
+        });
+        assert!(
+            saw_reauth_event,
+            "password IMAP auth failure must broadcast mail:accountsUpdated with needsReauth=true"
+        );
+
+        let logins_after_fail = login_attempts.load(Ordering::SeqCst);
+        let _ = run_background_sync_tick(&core);
+        assert_eq!(
+            login_attempts.load(Ordering::SeqCst),
+            logins_after_fail,
+            "paused needs_auth account must not hammer server on subsequent ticks"
+        );
+
+        // Reconnect via mail:connectImapSmtp clears auth_error & bg.needs_auth and resumes body fill.
+        allow_auth.store(true, Ordering::SeqCst);
+        let reconnect = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:connectImapSmtp",
+                "payload": {
+                    "expectedAccountId": "acct-pw",
+                    "email": "pw@ex.test",
+                    "username": "pw@ex.test",
+                    "password": "good-pw",
+                    "profile": "custom",
+                    "custom": {
+                        "imap": { "host": "127.0.0.1", "port": imap_port, "tls": false },
+                        "smtp": { "host": "127.0.0.1", "port": smtp_port, "tls": false }
+                    }
+                }
+            }),
+        );
+        assert_eq!(reconnect["value"]["success"], true, "{reconnect}");
+        assert!(!core.with_state(|s| s.bg_accounts["acct-pw"].needs_auth));
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            let auth_err: Option<String> = db
+                .query_row(
+                    "SELECT auth_error FROM accounts WHERE id = 'acct-pw'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(auth_err, None);
+        }
+        core.with_state(|s| {
+            let bg = s.bg_accounts.entry("acct-pw".to_owned()).or_default();
+            bg.last_poll_at_ms = now_epoch_ms();
+        });
+        let _ = run_background_sync_tick(&core);
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            let complete: i64 = db
+                .query_row(
+                    "SELECT body_complete FROM messages WHERE id = 'm-pw'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(complete, 1);
+        }
+
+        drop(_guard);
+        stop.store(true, Ordering::SeqCst);
+        imap_srv.join().unwrap();
+        smtp_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14_w1b_multi_account_bg_sync_tick_does_not_resurrect_removed_second_account() {
+        let dir = fresh_temp_dir("morrow-r14-w1b-multi-del");
+        let mut effects = BgTestEffects::new();
+        effects.write_secret("acct-1", "pw1").unwrap();
+        effects.write_secret("acct-2", "pw2").unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+
+        let now_ms = i64::try_from(now_epoch_ms()).unwrap();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, created_at, auth_kind, mail_transport)
+                 VALUES ('acct-1', 'one@ex.test', 'one@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 1000, 'password', 'imap'),
+                        ('acct-2', 'two@ex.test', 'two@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 2000, 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity)
+                 VALUES ('acct-1', 'INBOX', 'Inbox', 'inbox', 77),
+                        ('acct-2', 'INBOX', 'Inbox', 'inbox', 78);",
+            )
+            .unwrap();
+            insert_msg(&db, "m-1", "acct-1", "INBOX", 10, now_ms + 100, (0, 0, 0));
+        }
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let gate_pair = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gp = Arc::clone(&gate_pair);
+        let saw_acct2_login = Arc::new(AtomicBool::new(false));
+        let saw_acct2_srv = Arc::clone(&saw_acct2_login);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                let _ = s.flush();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let body = parts.next().unwrap_or("");
+                    let upper = body.to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        if body.contains("two@ex.test") {
+                            saw_acct2_srv.store(true, Ordering::SeqCst);
+                        }
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = s.write_all(
+                            format!(
+                                "* 1 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID FETCH ") && upper.contains("RFC822.SIZE)") {
+                        let _ = s.write_all(format!("{tag} OK SIZE\r\n").as_bytes());
+                    } else if upper.starts_with("UID FETCH ") && upper.contains("BODY.PEEK[]") {
+                        let (lk, cv) = &*gp;
+                        let mut g = lk.lock().unwrap();
+                        g.0 = true;
+                        cv.notify_all();
+                        while !g.1 {
+                            g = cv.wait(g).unwrap();
+                        }
+                        let raw = b"From: one@ex.test\r\nSubject: One\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody one";
+                        send_imap_fetch_response(&mut s, tag, 10, raw);
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        let _ = s.flush();
+                        break;
+                    }
+                    let _ = s.flush();
+                    line.clear();
+                }
+            }
+        });
+
+        let _guard = LoopbackGuard::set(&json!({ "imapPort": port }));
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+        let poll_ts = now_epoch_ms();
+        core.with_state(|s| {
+            let one = s.bg_accounts.entry("acct-1".to_owned()).or_default();
+            one.healthy = true;
+            one.last_poll_at_ms = poll_ts;
+            let two = s.bg_accounts.entry("acct-2".to_owned()).or_default();
+            two.healthy = true;
+            two.last_poll_at_ms = poll_ts;
+        });
+
+        let bg_core = core.clone_without_scheduler();
+        let bg_handle = std::thread::spawn(move || run_background_sync_tick(&bg_core));
+        {
+            let (lk, cv) = &*gate_pair;
+            let mut g = lk.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        let rm = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acct-2" } }),
+        );
+        assert_eq!(rm["value"]["success"], true, "{rm}");
+
+        {
+            let (lk, cv) = &*gate_pair;
+            let mut g = lk.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        let _ = bg_handle.join().unwrap();
+
+        assert!(
+            !saw_acct2_login.load(Ordering::SeqCst),
+            "must not sync or connect IMAP for second account removed before tick reached it"
+        );
+        assert!(
+            !core.with_state(|s| s.bg_accounts.contains_key("acct-2")),
+            "removed second account must not be resurrected in bg_accounts"
+        );
+        assert!(
+            !core.with_state(|s| s.sync_states.keys().any(|(a, _)| a == "acct-2")),
+            "removed second account must not be resurrected in sync_states"
+        );
+        assert!(core.with_state(|s| s.bg_accounts.contains_key("acct-1")));
+
+        drop(_guard);
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14_w1b_execute_sync_scope_skips_state_notifications_and_broadcast_when_removed_inflight() {
+        let dir = fresh_temp_dir("morrow-r14-w1b-exec-scope-del");
+        let mut effects = BgTestEffects::with_notifications();
+        effects.write_secret("acct-del", "pw").unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+
+        let now_ms = i64::try_from(now_epoch_ms()).unwrap();
+        let imap_date = jiff::Timestamp::now()
+            .strftime("%d-%b-%Y %H:%M:%S +0000")
+            .to_string();
+        {
+            let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('acct-del', 'del@ex.test', 'del@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity, uid_cursor, initial_sync_done)
+                 VALUES ('acct-del', 'INBOX', 'Inbox', 'inbox', 77, 10, 1);",
+            )
+            .unwrap();
+            insert_msg(&db, "m-old", "acct-del", "INBOX", 10, now_ms - 60_000, (1, 1, 0));
+        }
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let gate_pair = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gp = Arc::clone(&gate_pair);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = StdBufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                let _ = s.flush();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = cmd.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if upper.starts_with("LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = s.write_all(
+                            format!(
+                                "* 2 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID SEARCH ") {
+                        let _ = s.write_all(format!("* SEARCH 11\r\n{tag} OK SEARCH\r\n").as_bytes());
+                    } else if upper.starts_with("UID FETCH ") {
+                        {
+                            let (lk, cv) = &*gp;
+                            let mut g = lk.lock().unwrap();
+                            g.0 = true;
+                            cv.notify_all();
+                            while !g.1 {
+                                g = cv.wait(g).unwrap();
+                            }
+                        }
+                        let hdr = b"From: Alice <alice@ex.test>\r\nSubject: New Arrival\r\nMessage-ID: <m11@ex.test>\r\n\r\n";
+                        let txt = b"Hello world";
+                        let item = format!(
+                            "* 2 FETCH (UID 11 FLAGS () INTERNALDATE \"{imap_date}\" RFC822.SIZE 128 BODY[HEADER] {{{}}}\r\n{} BODY[TEXT]<0> {{{}}}\r\n{})\r\n{tag} OK FETCH\r\n",
+                            hdr.len(),
+                            std::str::from_utf8(hdr).unwrap(),
+                            txt.len(),
+                            std::str::from_utf8(txt).unwrap(),
+                        );
+                        let _ = s.write_all(item.as_bytes());
+                    } else if upper.starts_with("LIST ") {
+                        let _ = s.write_all(
+                            format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n")
+                                .as_bytes(),
+                        );
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        let _ = s.flush();
+                        break;
+                    }
+                    let _ = s.flush();
+                    line.clear();
+                }
+            }
+        });
+
+        let _guard = LoopbackGuard::set(&json!({ "imapPort": port }));
+        let core = LiveCore::new(dir.clone(), effects).unwrap();
+        core.with_state(|s| {
+            s.notification_gate_since_ms = 0;
+        });
+        for ch in ["mail:syncStatus", "mail:emailsUpdated"] {
+            let _ = core.reply(
+                Window::Main,
+                &json!({ "operation": "subscribe", "channel": ch }),
+            );
+        }
+
+        let sync_core = core.clone_without_scheduler();
+        let sync_handle = std::thread::spawn(move || {
+            let payload = json!({
+                "accountId": "acct-del",
+                "folderId": "INBOX",
+                "limit": 100,
+                "offset": 0,
+                "background": true,
+            });
+            execute_sync_scope(&sync_core, "acct-del", "INBOX", &payload, true)
+        });
+        {
+            let (lk, cv) = &*gate_pair;
+            let mut g = lk.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        let rm = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acct-del" } }),
+        );
+        assert_eq!(rm["value"]["success"], true, "{rm}");
+        let _ = core.drain_all_events();
+
+        {
+            let (lk, cv) = &*gate_pair;
+            let mut g = lk.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        let sync_reply = sync_handle.join().unwrap();
+        assert_eq!(sync_reply["value"]["success"], false, "{sync_reply}");
+
+        assert!(
+            !core.with_state(|s| s.sync_states.keys().any(|(a, _)| a == "acct-del")),
+            "removed account must not remain in sync_states after in-flight execute_sync_scope"
+        );
+        assert!(
+            !core.with_state(|s| s.bg_accounts.contains_key("acct-del")),
+            "removed account must not remain in bg_accounts after in-flight execute_sync_scope"
+        );
+        assert!(
+            core.with_effects(|e| e.shown_notifications.is_empty()),
+            "removed account must not trigger desktop arrival notifications"
+        );
+
+        let events: Vec<Value> = core
+            .drain_all_events()
+            .into_iter()
+            .flat_map(|(_, evs)| evs)
+            .collect();
+        assert!(
+            !events.iter().any(|ev| {
+                ev["channel"] == "mail:emailsUpdated" && ev["payload"]["accountId"] == "acct-del"
+            }),
+            "removed account must not broadcast mail:emailsUpdated: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|ev| {
+                ev["channel"] == "mail:syncStatus" && ev["payload"]["accountId"] == "acct-del"
+            }),
+            "removed account must not broadcast mail:syncStatus after removal: {events:?}"
+        );
 
         drop(_guard);
         stop.store(true, Ordering::SeqCst);
