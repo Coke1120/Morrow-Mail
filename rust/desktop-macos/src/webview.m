@@ -1381,6 +1381,51 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
         && [frame.request.URL isEqual:entry] && [webView.URL isEqual:entry];
 }
 
+- (NSURL *)validatedExternalBrowserURL:(NSString *)rawUrl {
+    if (![rawUrl isKindOfClass:NSString.class] || !rawUrl.length || rawUrl.length > 4096) {
+        return nil;
+    }
+    NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for (NSUInteger i = 0; i < rawUrl.length; i++) {
+        unichar ch = [rawUrl characterAtIndex:i];
+        if (ch <= 0x1F || ch == 0x7F || [whitespace characterIsMember:ch]) {
+            return nil;
+        }
+    }
+    NSURL *nsUrl = [NSURL URLWithString:rawUrl];
+    if (!nsUrl || ![nsUrl.scheme.lowercaseString isEqualToString:@"https"]
+        || !nsUrl.host.length || nsUrl.user || nsUrl.password) {
+        return nil;
+    }
+    return nsUrl;
+}
+
+- (void)openExternalBrowserURLString:(NSString *)rawUrl {
+    if (self.smoke.length) return;
+    NSURL *nsUrl = [self validatedExternalBrowserURL:rawUrl];
+    if (!nsUrl) return;
+    NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+    config.activates = YES;
+    config.promptsUserIfNeeded = YES;
+    [NSWorkspace.sharedWorkspace openURL:nsUrl
+                           configuration:config
+                       completionHandler:^(NSRunningApplication *app, NSError *error) {
+        if (error || !app) {
+            if (error) {
+                fprintf(stderr, "openExternalUrl failed (%s:%ld)\n",
+                    error.domain.UTF8String ?: "unknown", (long)error.code);
+            }
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (app.isHidden) {
+                [app unhide];
+            }
+            [app activateWithOptions:NSApplicationActivateAllWindows];
+        });
+    }];
+}
+
 - (void)openExternalLinkURL:(NSURL *)url {
     NSString *raw = url.absoluteString ?: @"";
     if (!raw.length) return;
@@ -2010,11 +2055,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 NSString *rawUrl = [dict[@"url"] isKindOfClass:NSString.class] ? dict[@"url"] : nil;
                 if (rawUrl.length && !self.smoke.length) {
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        NSURL *nsUrl = [NSURL URLWithString:rawUrl];
-                        if (nsUrl && [nsUrl.scheme.lowercaseString isEqualToString:@"https"]
-                            && nsUrl.host.length && !nsUrl.user && !nsUrl.password) {
-                            [NSWorkspace.sharedWorkspace openURL:nsUrl];
-                        }
+                        [self openExternalBrowserURLString:rawUrl];
                     });
                 }
                 continue;
@@ -2362,6 +2403,35 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 @"pdfBlockedWithSheet": pdfBlockedWithSheet ? @YES : @NO,
                 @"readerBlockedByPdfSheet": readerBlockedByPdfSheet ? @YES : @NO,
                 @"pdfAllowedWithoutSheet": pdfAllowedWithoutSheet ? @YES : @NO,
+            }, nil);
+            return;
+        }
+        if (main && [action isEqual:@"verifyExternalBrowserUrlGuard"]) {
+            NSURL *googleUrl = [self validatedExternalBrowserURL:@"https://accounts.google.com/o/oauth2/v2/auth?client_id=1&redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fapi%2Foauth%2Fgoogle%2Fcallback"];
+            NSURL *ipv6Url = [self validatedExternalBrowserURL:@"https://[2001:db8::1]:8443/auth"];
+            NSString *oversized = [@"https://accounts.google.com/" stringByPaddingToLength:4100 withString:@"a" startingAtIndex:0];
+            BOOL rejectedAll = YES;
+            for (id bad in @[
+                @"",
+                @"http://accounts.google.com/auth",
+                @"http://127.0.0.1:4321/callback",
+                @"javascript:alert(1)",
+                @"file:///Applications/Google%20Chrome.app",
+                @"https://user:pass@accounts.google.com/auth",
+                @"https://user@accounts.google.com/auth",
+                @"https://accounts.google.com/a b",
+                @"https://accounts.google.com/a\nb",
+                oversized,
+            ]) {
+                if ([self validatedExternalBrowserURL:bad] != nil) {
+                    rejectedAll = NO;
+                }
+            }
+            reply(@{
+                @"ok": (googleUrl != nil && ipv6Url != nil && rejectedAll) ? @YES : @NO,
+                @"googleOk": googleUrl != nil ? @YES : @NO,
+                @"ipv6Ok": ipv6Url != nil ? @YES : @NO,
+                @"rejectedAll": rejectedAll ? @YES : @NO,
             }, nil);
             return;
         }

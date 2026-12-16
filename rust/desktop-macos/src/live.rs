@@ -769,12 +769,14 @@ impl LiveProfile {
 
     #[cfg(test)]
     pub fn new_native_pipe_for_test(directory: PathBuf) -> io::Result<Self> {
-        let effects = MacOsEffects::new_with_options_and_memory(
+        let mut effects = MacOsEffects::new_with_options_and_memory(
             ProfileMode::DefaultUser,
             false,
             false,
             &directory,
         );
+        // Never touch the real macOS Keychain during unit tests.
+        effects.secrets = MacOsSecrets::Memory(MemorySandboxSecrets::default());
         Ok(Self {
             core: LiveCore::new(directory, effects)?,
         })

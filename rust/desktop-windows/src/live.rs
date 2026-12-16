@@ -79,6 +79,46 @@ impl ExternalUrlSink for MemoryExternalUrlSink {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct DispatchedExternalUrlSink {
+    ui_thread_id: std::thread::ThreadId,
+    direct_open: Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
+    dispatch_to_ui: Box<dyn Fn(String) -> Result<(), String> + Send + Sync>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl DispatchedExternalUrlSink {
+    pub fn new(
+        ui_thread_id: std::thread::ThreadId,
+        direct_open: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+        dispatch_to_ui: impl Fn(String) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            ui_thread_id,
+            direct_open: Box::new(direct_open),
+            dispatch_to_ui: Box::new(dispatch_to_ui),
+        }
+    }
+}
+
+impl ExternalUrlSink for DispatchedExternalUrlSink {
+    fn open_url(&mut self, url: &str) -> Result<(), String> {
+        let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
+        if !validated.starts_with("https://") {
+            return Err("Native Windows browser only opens https:// URLs".to_owned());
+        }
+        if std::thread::current().id() == self.ui_thread_id {
+            (self.direct_open)(validated)
+        } else {
+            (self.dispatch_to_ui)(validated.to_owned())
+        }
+    }
+
+    fn is_native(&self) -> bool {
+        true
+    }
+}
+
 pub trait NotificationSink {
     fn is_supported(&self) -> bool;
     fn show(&mut self, request: &MailNotificationRequest) -> Result<NotificationDelivery, String>;
@@ -1265,6 +1305,99 @@ mod tests {
             effects.open_external_url("https://auth.openai.com/oauth/authorize"),
             Ok(ExternalUrlOutput::Launched)
         );
+    }
+
+    #[test]
+    fn windows_dispatched_external_url_sink_routes_worker_calls_to_ui_and_keeps_ui_direct() {
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let ui_id = std::thread::current().id();
+        let direct_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ui_dispatched_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let direct_log = Arc::clone(&direct_urls);
+        let (tx, rx) = mpsc::channel::<(String, mpsc::Sender<Result<(), String>>)>();
+
+        let mut sink = DispatchedExternalUrlSink::new(
+            ui_id,
+            move |url| {
+                direct_log.lock().unwrap().push(url.to_owned());
+                Ok(())
+            },
+            move |url| {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                tx.send((url, reply_tx))
+                    .map_err(|_| "UI loop closed".to_owned())?;
+                reply_rx.recv().map_err(|_| "UI reply dropped".to_owned())?
+            },
+        );
+
+        // UI thread calls must run directly without hopping to the event loop.
+        assert!(sink.is_native());
+        assert_eq!(
+            sink.open_url("https://github.com/Coke1120/Morrow-Mail/releases"),
+            Ok(())
+        );
+        assert_eq!(
+            *direct_urls.lock().unwrap(),
+            vec!["https://github.com/Coke1120/Morrow-Mail/releases"]
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Non-https and userinfo URLs fail closed before dispatching.
+        assert!(sink.open_url("http://127.0.0.1:4321/callback").is_err());
+        assert!(sink
+            .open_url("https://user:pass@accounts.google.com/auth")
+            .is_err());
+
+        // Background SpokePool worker calls must hop onto the UI thread and return its result.
+        let sink_cell = Arc::new(Mutex::new(sink));
+        let worker_sink = Arc::clone(&sink_cell);
+        let worker = std::thread::spawn(move || {
+            worker_sink
+                .lock()
+                .unwrap()
+                .open_url("https://accounts.google.com/o/oauth2/v2/auth?client_id=1")
+        });
+
+        let (received_url, reply_tx) = rx.recv().unwrap();
+        ui_dispatched_urls
+            .lock()
+            .unwrap()
+            .push(received_url.clone());
+        assert_eq!(
+            received_url,
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=1"
+        );
+        reply_tx.send(Ok(())).unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(()));
+
+        // Failure on the UI thread propagates fail-closed to the OAuth caller.
+        let worker_sink = Arc::clone(&sink_cell);
+        let worker_fail = std::thread::spawn(move || {
+            worker_sink
+                .lock()
+                .unwrap()
+                .open_url("https://accounts.google.com/o/oauth2/v2/auth?client_id=2")
+        });
+        let (_url, fail_tx) = rx.recv().unwrap();
+        fail_tx
+            .send(Err("Could not open external browser".to_owned()))
+            .unwrap();
+        assert_eq!(
+            worker_fail.join().unwrap(),
+            Err("Could not open external browser".to_owned())
+        );
+
+        // Closed event loop fails closed immediately.
+        drop(rx);
+        let worker_sink = Arc::clone(&sink_cell);
+        let worker_closed = std::thread::spawn(move || {
+            worker_sink
+                .lock()
+                .unwrap()
+                .open_url("https://accounts.google.com/o/oauth2/v2/auth?client_id=3")
+        });
+        assert!(worker_closed.join().unwrap().is_err());
     }
 
     #[test]
