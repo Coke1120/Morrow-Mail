@@ -464,6 +464,43 @@ async function run() {
     releaseToggle(false);
     await Promise.all([interruptedRevoke, resumePromise]);
 
+    // Stale toggle settling after resume() must not prematurely resolve a newer toggle's refreshConsent() waiter.
+    const staleGrant = raceDoc.getElementById("ai-automatic-background").fire("click");
+    const releaseStaleGrant = releaseToggle;
+    let staleWaiterDone = false;
+    const staleWaiter = raceMount.refreshConsent().then(() => { staleWaiterDone = true; });
+    await flush();
+    assert.equal(staleWaiterDone, false);
+    const resumeSupersede = raceMount.resume();
+    await staleWaiter;
+    assert.equal(staleWaiterDone, true);
+    await resumeSupersede;
+    consentStatusCount = 0;
+    const secondGrant = raceDoc.getElementById("ai-automatic-background").fire("click");
+    const releaseSecondGrant = releaseToggle;
+    let resolveSecondTrailing;
+    releaseRefresh = { promise: new Promise(resolve => { resolveSecondTrailing = resolve; }) };
+    let secondWaiterDone = false;
+    const secondWaiter = raceMount.refreshConsent().then(() => { secondWaiterDone = true; });
+    await flush();
+    assert.equal(secondWaiterDone, false);
+    releaseStaleGrant(true);
+    await staleGrant;
+    await flush();
+    assert.equal(secondWaiterDone, false, "delayed stale toggle must not unlock newer toggle waiter");
+    assert.equal(consentStatusCount, 0);
+    releaseSecondGrant(true);
+    await flush();
+    assert.equal(consentStatusCount, 1);
+    assert.equal(secondWaiterDone, false, "newer toggle waiter must wait for trailing refresh");
+    resolveSecondTrailing({ ready: true, background: true, token: "t3-refreshed" });
+    await Promise.all([secondGrant, secondWaiter]);
+    assert.equal(secondWaiterDone, true);
+    assert.equal(raceDoc.getElementById("ai-automatic-badge").textContent, "On");
+    const resetManual = raceDoc.getElementById("ai-automatic-manual").fire("click");
+    releaseToggle(false);
+    await resetManual;
+
     const disposedGrant = raceDoc.getElementById("ai-automatic-background").fire("click");
     let disposeWaiterDone = false;
     const disposeWaiter = raceMount.refreshConsent().then(() => { disposeWaiterDone = true; });

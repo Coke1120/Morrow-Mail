@@ -71,11 +71,17 @@
   let consentWaiters = [], activeConsentRefresh = null;
   let connectionDirty = false, connectionSaving = false;
 
-  function settleConsentWaiters() {
+  function settleConsentWaiters(targetRevision = null) {
     if (!consentWaiters.length) return;
-    const waiters = consentWaiters;
-    consentWaiters = [];
-    for (const resolve of waiters) resolve();
+    const pending = [];
+    const matched = [];
+    for (const waiter of consentWaiters) {
+      if (targetRevision === null || waiter.revision === targetRevision) matched.push(waiter);
+      else pending.push(waiter);
+    }
+    if (!matched.length) return;
+    consentWaiters = pending;
+    for (const waiter of matched) waiter.resolve();
   }
   function clearHighlight() {
     clearTimeout(highlightTimer);
@@ -114,7 +120,7 @@
     if (disposed) return;
     if (consentBusy) {
       consentRefreshPending = true;
-      return new Promise(resolve => { consentWaiters.push(resolve); });
+      return new Promise(resolve => { consentWaiters.push({ resolve, revision: consentRevision }); });
     }
     const session = consentSession;
     const revision = ++consentRevision;
@@ -176,14 +182,15 @@
       try {
         if (!disposed && revision === consentRevision) {
           consentBusy = false;
-          consentControls();
           if (consentRefreshPending) {
             consentRefreshPending = false;
             await refreshConsent();
+          } else {
+            consentControls();
           }
         }
       } finally {
-        settleConsentWaiters();
+        settleConsentWaiters(revision);
       }
     }
   }
