@@ -398,6 +398,7 @@ let signatureDeleteToken = 0;
 let activeSignatureDeleteToken = 0;
 let searchReturnOutbox = false;
 let scheduledGen = 0;
+let scheduledDialogGen = 0;
 let scheduledPending = null;
 let scheduledRequestKey = "";
 let scheduledDirty = false;
@@ -15742,10 +15743,10 @@ function rememberSelection(preferredId) {
     const unavailable = source && !accounts.some(account => account.id === source.accountId);
     if (previous === state.accountId && wasAggregate === state.allInbox && !unavailable) return;
     readerHistory?.reset();
-    invalidateReaderOpen();
+    const wasBusy = invalidateReaderOpenWasBusy();
     state.email = null;
     state.thread = [];
-    if (state.view === "mail") renderReader(false);
+    if (state.view === "mail" || wasBusy) renderReader(false);
   };
   const accounts = mailAccounts();
   if (!state.accounts.length) {
@@ -18800,7 +18801,7 @@ async function selectAggregateMail(view, historyContext = null) {
   clearSearchDateRange();
   const navigation = ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
-  invalidateReaderOpen();
+  const wasBusy = invalidateReaderOpenWasBusy();
   if (!staying) {
     state.email = null;
     state.thread = [];
@@ -18825,7 +18826,7 @@ async function selectAggregateMail(view, historyContext = null) {
   if (state.view === "folders") paintProviderPage();
   syncRemove();
   if (historyContext) restoreReaderHistoryFilters(historyContext);
-  if (!staying || state.email) renderReader(false);
+  if (!staying || state.email || wasBusy) renderReader(false);
   if (!undoOpIds && !sendTimer) showStatus("");
   await loadList(false, historyContext?.offset, historyContext ? { cacheOnly: true, restoreOffset: true } : undefined);
   if (navigation === mailboxNavigationGen && state.allInbox && (!wasAllInbox || wasOutbox || snoozedMode !== "all" || snoozeDirty)) {
@@ -18990,7 +18991,8 @@ async function restoreReaderHistoryEntry(entry, notice = "") {
     && (state.allInbox ? aggregateMailView() : "") === entry.aggregate;
   const sameView = ownsView() && entry.scope === currentMailListScope() && state.listOffset === entry.offset
     && currentListFilter() === entry.listFilter && JSON.stringify(state.listSort) === JSON.stringify(entry.listSort);
-  invalidateReaderOpen();
+  const wasBusy = invalidateReaderOpenWasBusy();
+  if (sameView && wasBusy) renderReader(false);
   let navigation = mailboxNavigationGen, generation = openGen, listGeneration = listGen;
   const current = () => navigation === mailboxNavigationGen && generation === openGen && listGeneration === listGen && ownsView();
   try {
@@ -19120,6 +19122,15 @@ function invalidateReaderOpen() {
   pendingOpenBody = false;
   const previews = new Set(activeBodyTargets().filter(target => target.peek).map(target => target.identity.key));
   for (const key of bodyNotices.keys()) if (!previews.has(key)) bodyNotices.delete(key);
+}
+
+function invalidateReaderOpenWasBusy() {
+  const pane = typeof $ === "function" ? $("reader") : null;
+  const busy = !!(pendingOpenBody
+    || pane?.getAttribute?.("aria-busy") === "true"
+    || pane?.querySelector?.(":scope > .body-pending"));
+  invalidateReaderOpen();
+  return busy;
 }
 
 function abandonOpen(emailId, message) {
@@ -19365,7 +19376,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   }
   const openedUnread = !!(known && known.unread);
   if (known && known.outbox) {
-    invalidateReaderOpen();
+    if (invalidateReaderOpenWasBusy()) renderReader(false);
     const generation = ++openGen;
     const rows = await call("mail:listScheduled", { id: known.id, accountId: known.accountId });
     if (generation !== openGen || !state.outbox) return;
@@ -23964,6 +23975,7 @@ async function readScheduled(request) {
   const gen = scheduledGen += 1;
   setButtonBusy("scheduled-refresh", true, "is-fetching");
   const showDialogSpinner = !!(request.includeRows && !request.outbox && $("scheduled-dialog")?.open && !scheduledRecords.length);
+  const dialogGen = showDialogSpinner ? (scheduledDialogGen += 1) : 0;
   if (showDialogSpinner) setScheduledLoading(true);
   try {
     const data = await call("mail:listScheduled", { summary: true, ...request, limit: 200 });
@@ -24042,7 +24054,7 @@ async function readScheduled(request) {
     item.appendChild(retry);
     $("scheduled").appendChild(item);
   } finally {
-    if (showDialogSpinner && gen === scheduledGen) setScheduledLoading(false);
+    if (showDialogSpinner && dialogGen === scheduledDialogGen) setScheduledLoading(false);
     setButtonBusy("scheduled-refresh", false, "is-fetching");
   }
 }
@@ -29159,6 +29171,11 @@ async function loadInboxRules() {
   let data;
   try {
     data = await call("mail:listInboxRules", { accountId: account.id });
+    if (gen !== inboxRulesGen || account.id !== inboxRulesAccountId) return;
+    if (!data || data.accountId !== account.id) throw new Error("Rules did not match the selected mailbox. Reload before editing.");
+    inboxRulesState = data.loading ? { ...data, loading: false } : data;
+    paintInboxRules();
+    if (!inboxRuleBaseline) inboxRuleBaseline = JSON.stringify(inboxRuleFieldsFromForm());
   } catch (error) {
     if (gen === inboxRulesGen && account.id === inboxRulesAccountId) {
       inboxRulesState = { ...inboxRulesState, loading: false, message: error instanceof Error ? error.message : String(error) };
@@ -29166,11 +29183,6 @@ async function loadInboxRules() {
     }
     throw error;
   }
-  if (gen !== inboxRulesGen || account.id !== inboxRulesAccountId) return;
-  if (!data || data.accountId !== account.id) throw new Error("Rules did not match the selected mailbox. Reload before editing.");
-  inboxRulesState = data;
-  paintInboxRules();
-  if (!inboxRuleBaseline) inboxRuleBaseline = JSON.stringify(inboxRuleFieldsFromForm());
 }
 
 async function submitInboxRule(event) {
@@ -33458,6 +33470,7 @@ function showPrimary(view, id) {
   if (view === "agent" || view === "brain") refreshAiSetupState();
   const swap = state.view !== view;
   if (swap) {
+    if (state.view === "templates") window.morrowMailTemplates?.cancelPending?.();
     cancelCrossMailboxMoveOnNavigation();
     cancelNextUnread();
   }
@@ -37025,6 +37038,10 @@ function wire() {
   $("compose-view-scheduled").addEventListener("click", () => showScheduled());
   $("scheduled-refresh").addEventListener("click", () => loadScheduled());
   $("scheduled-close").addEventListener("click", () => closeDialog("scheduled-dialog"));
+  $("scheduled-dialog").addEventListener("close", () => {
+    scheduledDialogGen += 1;
+    setScheduledLoading(false);
+  });
   $("mail-ooo-open").addEventListener("click", () => guard(showMailVacation));
   $("mail-ooo-close").addEventListener("click", () => closeDialog("mail-ooo-dialog"));
   $("mail-ooo-manage").addEventListener("click", () => manageMailVacation());
