@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.10": [
+      "Prevent background body sync from duplicating foreground message opens or reviving removed accounts, surface IMAP password authentication prompts during body sync, and return saved partial previews cleanly when malformed message parts are encountered.",
+      "Keep Thunderbird-style colored quote bars distinct under Light and Dark High Contrast themes, sanitize HTML dir and CSS direction cleanly for RTL messages without leftover physical borders, and size Case-mode Timeline AI map-reduce calls accurately by message content.",
+      "Bring the external browser to the foreground when connecting or reconnecting Google accounts on macOS and Windows, and keep AI Settings Automatic processing controls locked safely while unsaved connection edits or consent updates are pending.",
+      "Clear loading spinners in Templates, Inbox Rules, Scheduled Mail, and Reader views, isolate Timeline Case lists across accounts and restore cancelled forms on reopen, cancel orphaned translation windows cleanly, preserve Agent and Brain statuses after closing Settings, guard busy dialogs against accidental Escape dismissal, and stabilize macOS automated live-smoke checks.",
+    ],
     "2.3.9": [
       "Prevent background body sync from duplicating foreground message opens or reviving removed accounts, surface IMAP password authentication prompts during body sync, and return saved partial previews cleanly when malformed message parts are encountered.",
       "Keep Thunderbird-style colored quote bars distinct under Light and Dark High Contrast themes, sanitize HTML dir and CSS direction cleanly for RTL messages without leftover physical borders, and size Case-mode Timeline AI map-reduce calls accurately by message content.",

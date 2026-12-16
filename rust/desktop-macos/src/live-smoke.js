@@ -5,7 +5,67 @@ const wait = async (predicate, message, steps = 240) => {
     if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 50));
   }
-  throw new Error(message);
+  const text = typeof message === "function" ? message() : message;
+  throw new Error(text);
+};
+const nextPaint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+const currentOverlayHost = () => {
+  const modals = [...document.querySelectorAll("dialog[open]")].sort(
+    (a, b) => Number(a.style?.getPropertyValue("--wk-modal-z") || 0) - Number(b.style?.getPropertyValue("--wk-modal-z") || 0),
+  );
+  return modals.at(-1) ?? document.body;
+};
+const settleAnimations = async (el) => {
+  if (!el) return;
+  await wait(
+    () => !(el.getAnimations?.() || []).some(a => a.playState === "running"),
+    `Animations did not settle on #${el.id || "element"}`,
+    60,
+  );
+  await nextPaint();
+};
+const assertSmokeTargetVisible = (el, label) => {
+  assert(!el.closest?.("[inert]"), `${label} is inside an inert subtree`);
+  const rect = el.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  assert(rect.width > 0 && rect.height > 0, `${label} has zero bounds`);
+  const hit = document.elementFromPoint(cx, cy);
+  assert(hit && el.contains(hit), `${label} obscured at (${cx}, ${cy}) by ${hit?.tagName}#${hit?.id}`);
+  return { x: cx, y: cy };
+};
+const clickInjectedSmokeTarget = async (el, label, onVerified) => {
+  let clicked = false;
+  el.addEventListener("click", () => { clicked = true; });
+  const mountAndMeasure = async () => {
+    const host = currentOverlayHost();
+    await settleAnimations(host);
+    if (el.parentElement !== host) host.appendChild(el);
+    await nextPaint();
+    return assertSmokeTargetVisible(el, label);
+  };
+  try {
+    const point = await mountAndMeasure();
+    const clickRes = await morrow.invoke("live:smokeWindowAction", {
+      action: "smokeClickPoint",
+      x: point.x,
+      y: point.y,
+    });
+    assert(clickRes?.ok === true, `smokeClickPoint failed for ${label}: ${JSON.stringify(clickRes)}`);
+    await wait(() => clicked, `${label} did not receive DOM click`, 40).catch(async () => {
+      const retryPoint = await mountAndMeasure();
+      const retryRes = await morrow.invoke("live:smokeWindowAction", {
+        action: "smokeClickPoint",
+        x: retryPoint.x,
+        y: retryPoint.y,
+      });
+      assert(retryRes?.ok === true, `smokeClickPoint retry failed for ${label}: ${JSON.stringify(retryRes)}`);
+      await wait(() => clicked, `${label} did not receive DOM click after retry`, 40);
+    });
+    if (onVerified) await onVerified();
+  } finally {
+    el.remove();
+  }
 };
 const rejection = (channel, payload) => morrow.invoke(channel, payload).then(
   () => "", error => error.message,
@@ -141,16 +201,33 @@ if (location.search === "?role=compose") {
   morrow.on("compose:requestClose", () => {
     morrow.allowComposeClose();
   });
+  const settleComposeAttachReady = async () => {
+    await settleAnimations(document.getElementById("compose"));
+    document.getElementById("compose-attach")?.scrollIntoView({ block: "center", inline: "center" });
+    await nextPaint();
+  };
   if (seed?.subject === "Live Compose Upload") {
+    await settleComposeAttachReady();
     await morrow.setComposeTitle("Live Compose Upload Ready");
-    await wait(
-      () => document.querySelectorAll("#compose-attachments li").length === 1,
-      () => `Compose #compose-attach did not attach file (err=${document.querySelector("#compose-attach-error")?.textContent || ""})`,
-      120,
-    );
+    await wait(() => {
+      const err = document.querySelector("#compose-attach-error")?.textContent?.trim() || "";
+      const pending = typeof composeFilesPending === "function" ? composeFilesPending() : false;
+      const files = document.querySelectorAll("#compose-attachments li.compose-file");
+      if (!pending && err) {
+        throw new Error(`Unexpected compose attach error: ${err}`);
+      }
+      return !pending
+        && document.querySelectorAll("#compose-attachments li").length === 1
+        && files.length === 1
+        && !!files[0].querySelector(".name")?.textContent;
+    }, () => {
+      const err = document.querySelector("#compose-attach-error")?.textContent?.trim() || "";
+      const html = document.querySelector("#compose-attachments")?.innerHTML || "";
+      return `Compose #compose-attach did not attach file (err=${err}, list=${html})`;
+    }, 120);
     const errText = document.querySelector("#compose-attach-error")?.textContent?.trim() || "";
     assert(!errText, `Unexpected compose attach error: ${errText}`);
-    const attachedName = document.querySelector("#compose-attachments .name")?.textContent || "";
+    const attachedName = document.querySelector("#compose-attachments li.compose-file .name")?.textContent || "";
     assert(attachedName === "README.md", `Expected README.md in #compose-attachments, got ${attachedName}`);
     const attachedMeta = state.composeAttachments?.[0];
     assert(attachedMeta?.storageUrl?.startsWith("local:") && attachedMeta.size > 0,
@@ -205,6 +282,7 @@ if (location.search === "?role=compose") {
     await morrow.setComposeTitle("Live Compose Upload Passed");
     return "Live Compose Upload passed";
   }
+  await settleComposeAttachReady();
   await morrow.setComposeTitle("Live Compose Ready");
   return "Live Compose passed";
 }
@@ -377,9 +455,10 @@ const composeAttachRect = await morrow.invoke("live:smokeWindowAction", { action
 assert(composeAttachRect?.ok === true && Number.isFinite(composeAttachRect.x) && Number.isFinite(composeAttachRect.y),
   `Failed to query #compose-attach rect in standalone Compose window: ${JSON.stringify(composeAttachRect)}`);
 await morrow.invoke("live:smokeWindowAction", { action: "queueOpenPanel", cancelled: true });
-await morrow.invoke("live:smokeWindowAction", {
+const composeClickRes = await morrow.invoke("live:smokeWindowAction", {
   action: "smokeClickPoint", target: "compose", composeId: composeWin.id, x: composeAttachRect.x, y: composeAttachRect.y,
 });
+assert(composeClickRes?.ok === true, `Standalone Compose smokeClickPoint failed: ${JSON.stringify(composeClickRes)}`);
 await wait(async () => ((await morrow.invoke("live:smokeWindowAction", { action: "receiptState" })).openPanelCount || 0) === composePanelsBefore + 1,
   "Standalone Compose #compose-attach click did not invoke WKUIDelegate runOpenPanelWithParameters", 80);
 await morrow.invoke("compose:smokeWindow", { id: composeWin.id, close: true });
@@ -400,9 +479,10 @@ if (accounts.data?.some(a => a.label === "Synthetic Compose Attach")) {
   assert(upRect?.ok === true && Number.isFinite(upRect.x) && Number.isFinite(upRect.y),
     `Failed to query #compose-attach rect in Compose Upload window: ${JSON.stringify(upRect)}`);
   await morrow.invoke("live:smokeWindowAction", { action: "queueOpenPanel", sampleReadme: true });
-  await morrow.invoke("live:smokeWindowAction", {
+  const upClickRes = await morrow.invoke("live:smokeWindowAction", {
     action: "smokeClickPoint", target: "compose", composeId: upWin.id, x: upRect.x, y: upRect.y,
   });
+  assert(upClickRes?.ok === true, `Compose Upload smokeClickPoint failed: ${JSON.stringify(upClickRes)}`);
   await wait(async () => (await morrow.invoke("compose:smokeWindow", { id: upWin.id })) === "Live Compose Upload Passed — Morrow Mail",
     "Standalone Compose window file attach + 25 MiB Uint8Array upload did not complete", 240);
   await morrow.invoke("compose:smokeWindow", { id: upWin.id, close: true });
@@ -517,19 +597,22 @@ assert(window.confirm("Cancel W1-B action?") === false, "window.confirm did not 
 
 openDialog("compose");
 await wait(() => $("compose")?.open === true, "Compose dialog did not open for file input test", 40);
-await new Promise(resolve => setTimeout(resolve, 250));
+await settleAnimations($("compose"));
 const openPanelsBefore = (await morrow.invoke("live:smokeWindowAction", { action: "receiptState" })).openPanelCount || 0;
 await morrow.invoke("live:smokeWindowAction", { action: "queueOpenPanel", cancelled: true });
 const attachBtn = $("compose-attach");
 attachBtn.scrollIntoView({ block: "center", inline: "center" });
-const attachRect = attachBtn.getBoundingClientRect();
-await morrow.invoke("live:smokeWindowAction", {
+await nextPaint();
+const attachPoint = assertSmokeTargetVisible(attachBtn, "#compose-attach");
+const attachClickRes = await morrow.invoke("live:smokeWindowAction", {
   action: "smokeClickPoint",
-  x: attachRect.left + attachRect.width / 2,
-  y: attachRect.top + attachRect.height / 2,
+  x: attachPoint.x,
+  y: attachPoint.y,
 });
+assert(attachClickRes?.ok === true, `Main #compose-attach smokeClickPoint failed: ${JSON.stringify(attachClickRes)}`);
 await wait(async () => ((await morrow.invoke("live:smokeWindowAction", { action: "receiptState" })).openPanelCount || 0) === openPanelsBefore + 1,
   "Attach files button click did not invoke WKUIDelegate runOpenPanelWithParameters", 60);
+await nextPaint();
 await new Promise(resolve => setTimeout(resolve, 100));
 assert($("compose")?.open === true, "<input type='file'> cancel closed <dialog id='compose'>");
 
@@ -537,35 +620,41 @@ const probeFileInput = document.createElement("input");
 probeFileInput.type = "file";
 probeFileInput.style.cssText = "position:fixed;left:16px;top:16px;width:160px;height:40px;z-index:999999;opacity:0.01;";
 $("compose").appendChild(probeFileInput);
-const probeRect = probeFileInput.getBoundingClientRect();
+await nextPaint();
+const probePoint = assertSmokeTargetVisible(probeFileInput, "probeFileInput");
 await morrow.invoke("live:smokeWindowAction", { action: "queueOpenPanel", sampleReadme: true });
-await morrow.invoke("live:smokeWindowAction", {
+const probeClickRes = await morrow.invoke("live:smokeWindowAction", {
   action: "smokeClickPoint",
-  x: probeRect.left + probeRect.width / 2,
-  y: probeRect.top + probeRect.height / 2,
+  x: probePoint.x,
+  y: probePoint.y,
 });
+assert(probeClickRes?.ok === true, `probeFileInput smokeClickPoint failed: ${JSON.stringify(probeClickRes)}`);
 await wait(() => (probeFileInput.files?.length || 0) === 1, "runOpenPanelWithParameters did not attach README.md", 60);
 assert(probeFileInput.files[0].name === "README.md", "Attached sample filename mismatch");
 probeFileInput.remove();
 closeDialog("compose");
-await wait(() => $("compose")?.open === false, "Compose dialog did not close cleanly", 40);
+await wait(
+  () => $("compose")?.open === false
+    && $("compose")?.dataset.closing !== "1"
+    && !$("compose")?.dataset?.wkModal
+    && document.querySelectorAll(".wk-dialog-backdrop").length === document.querySelectorAll('dialog[open][data-wk-modal="1"]').length,
+  () => `Compose dialog did not close cleanly (open=${$("compose")?.open}, closing=${$("compose")?.dataset?.closing}, backdrops=${document.querySelectorAll(".wk-dialog-backdrop").length}, openDialogs=${[...document.querySelectorAll("dialog[open]")].map(d => d.id).join(",")})`,
+  60,
+);
+await nextPaint();
 
-const overlayHost = document.querySelector("dialog[open]") ?? document.body;
 const extUrlsBefore = await morrow.invoke("live:smokeWindowAction", { action: "readExternalUrls" });
 const extLink = document.createElement("a");
 extLink.href = "https://example.com/w1b-external";
 extLink.target = "_blank";
 extLink.textContent = "External";
 extLink.style.cssText = "display:block;position:fixed;left:16px;top:16px;width:160px;height:40px;z-index:999999;background:#fff;";
-overlayHost.appendChild(extLink);
-const extRect = extLink.getBoundingClientRect();
-await morrow.invoke("live:smokeWindowAction", {
-  action: "smokeClickPoint",
-  x: extRect.left + extRect.width / 2,
-  y: extRect.top + extRect.height / 2,
+await clickInjectedSmokeTarget(extLink, "external target=_blank link", async () => {
+  await wait(async () => {
+    const urls = await morrow.invoke("live:smokeWindowAction", { action: "readExternalUrls" });
+    return Array.isArray(urls) && urls.includes("https://example.com/w1b-external");
+  }, "External target=_blank link did not route through OpenExternalLink", 60);
 });
-await new Promise(resolve => setTimeout(resolve, 120));
-extLink.remove();
 
 const popupBtn = document.createElement("button");
 popupBtn.type = "button";
@@ -574,38 +663,27 @@ popupBtn.style.cssText = "display:block;position:fixed;left:16px;top:16px;width:
 popupBtn.addEventListener("click", () => {
   window.open("https://example.com/w1b-popup", "_blank");
 });
-overlayHost.appendChild(popupBtn);
-const popupRect = popupBtn.getBoundingClientRect();
-await morrow.invoke("live:smokeWindowAction", {
-  action: "smokeClickPoint",
-  x: popupRect.left + popupRect.width / 2,
-  y: popupRect.top + popupRect.height / 2,
+await clickInjectedSmokeTarget(popupBtn, "window.open popup button", async () => {
+  await wait(async () => {
+    const urls = await morrow.invoke("live:smokeWindowAction", { action: "readExternalUrls" });
+    return Array.isArray(urls) && urls.includes("https://example.com/w1b-popup");
+  }, "External window.open link did not route through OpenExternalLink", 60);
 });
-await new Promise(resolve => setTimeout(resolve, 120));
-popupBtn.remove();
 
 const badExtLink = document.createElement("a");
 badExtLink.href = "http://evil.invalid/w1b-blocked";
 badExtLink.target = "_blank";
 badExtLink.textContent = "Blocked External";
 badExtLink.style.cssText = "display:block;position:fixed;left:16px;top:16px;width:160px;height:40px;z-index:999999;background:#fff;";
-overlayHost.appendChild(badExtLink);
-const badRect = badExtLink.getBoundingClientRect();
-await morrow.invoke("live:smokeWindowAction", {
-  action: "smokeClickPoint",
-  x: badRect.left + badRect.width / 2,
-  y: badRect.top + badRect.height / 2,
+await clickInjectedSmokeTarget(badExtLink, "blocked external link", async () => {
+  await nextPaint();
+  await new Promise(resolve => setTimeout(resolve, 100));
 });
-await new Promise(resolve => setTimeout(resolve, 120));
-badExtLink.remove();
-await wait(async () => {
-  const urls = await morrow.invoke("live:smokeWindowAction", { action: "readExternalUrls" });
-  return Array.isArray(urls)
-    && urls.includes("https://example.com/w1b-external")
-    && urls.includes("https://example.com/w1b-popup");
-}, "External target=_blank / window.open links did not route through OpenExternalLink", 60);
 const extUrlsAfter = await morrow.invoke("live:smokeWindowAction", { action: "readExternalUrls" });
-assert(extUrlsAfter.length === extUrlsBefore.length + 2 && !extUrlsAfter.some(u => u.includes("evil.invalid")),
+assert(extUrlsAfter.length === extUrlsBefore.length + 2
+  && extUrlsAfter.includes("https://example.com/w1b-external")
+  && extUrlsAfter.includes("https://example.com/w1b-popup")
+  && !extUrlsAfter.some(u => u.includes("evil.invalid")),
   `Unexpected external URL list: ${JSON.stringify(extUrlsAfter)}`);
 assert(location.href === "morrow://local/renderer/index.html", "External link navigated main WKWebView");
 
@@ -879,7 +957,8 @@ editor.spellcheck = false;
 editor.setAttribute("autocorrect", "off");
 editor.setAttribute("autocapitalize", "off");
 editor.setAttribute("autocomplete", "off");
-(document.querySelector("dialog[open]") ?? document.body).appendChild(editor);
+await settleAnimations(currentOverlayHost());
+currentOverlayHost().appendChild(editor);
 editor.focus();
 await wait(() => document.activeElement === editor,
   `Shortcut smoke textarea did not focus (active=${document.activeElement?.tagName}#${document.activeElement?.id}, inert=${document.body.inert}, display=${getComputedStyle(editor).display}, vis=${getComputedStyle(editor).visibility})`, 40);
