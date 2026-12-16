@@ -286,23 +286,17 @@
       node("timeline-history").hidden = !rows.length;
       buttons();
     }
-    async function open(email) {
-      if (!email?.id || !email.accountId) return;
-      openDialog("timeline-dialog");
-      if (working || starting || jobId) {
-        if (!stored && (!source || starting || jobId)) node("timeline-form").hidden = true;
-        status(cancelling || cancelRequested
-          ? "Cancelling the previous timeline operation. Wait for cancellation to finish."
-          : errorText["timeline-busy"]);
-        buttons();
-        return;
-      }
-      const current = ++serial;
-      sourceToken = null;
-      source = { messages: [{ accountId: email.accountId, messageId: email.id }], expandThreads: true };
-      origin = { source, accountId: email.accountId, email };
-      selected = new Map(); candidates = []; searchSerial++; evidenceSerial++;
+    function clearCaseSelection() {
+      selected = new Map();
+      candidates = [];
+      node("timeline-selection").replaceChildren();
+      node("timeline-candidates").replaceChildren();
+    }
+    function resetFormUi() {
+      clearCaseSelection();
       node("timeline-processing").hidden = true;
+      node("timeline-processing-counts").textContent = "";
+      node("timeline-processing-sources").replaceChildren();
       node("timeline-mode").value = "thread";
       node("timeline-thread-scope").hidden = false;
       accountScope();
@@ -313,15 +307,44 @@
       node("timeline-search-status").textContent = "";
       node("timeline-source").hidden = true;
       node("timeline-description").textContent = "Use this message and its downloaded thread. No older mail is fetched.";
+      node("timeline-case-title").value = "";
+      node("timeline-keywords").value = "";
+      node("timeline-contacts").value = "";
+      node("timeline-partial").checked = false;
+      node("timeline-partial-choice").hidden = true;
+      node("timeline-history").open = false;
+    }
+    async function open(email) {
+      if (!email?.id || !email.accountId) return;
+      openDialog("timeline-dialog");
+      if (working || starting || jobId) {
+        if (!stored && (!source || starting || jobId)) {
+          node("timeline-form").hidden = true;
+          if (!source) {
+            origin = null;
+            defaults = null;
+            prepared = null;
+            preparationFailed = false;
+            resetFormUi();
+          }
+        }
+        status(cancelling || cancelRequested
+          ? "Cancelling the previous timeline operation. Wait for cancellation to finish."
+          : errorText["timeline-busy"]);
+        buttons();
+        return;
+      }
+      const current = ++serial;
+      sourceToken = null;
+      source = { messages: [{ accountId: email.accountId, messageId: email.id }], expandThreads: true };
+      origin = { source, accountId: email.accountId, email };
+      searchSerial++; evidenceSerial++;
+      resetFormUi();
       defaults = { title: String(email.subject || "").replace(/[\x00-\x1f\x7f\u2028\u2029]/g, " ").trim().slice(0, 500) || "Email timeline",
         language: language(), displayTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" };
       node("timeline-case-title").value = defaults.title;
       prepared = null; preparationFailed = false;
-      node("timeline-keywords").value = "";
       node("timeline-contacts").value = contacts(email).join("\n");
-      node("timeline-partial").checked = false;
-      node("timeline-partial-choice").hidden = true;
-      node("timeline-history").open = false;
       renderResult(null);
       working = true; buttons(); status("Checking downloaded mail and AI permission. No AI request is made.");
       try {
@@ -449,11 +472,17 @@
       if (starting && !jobId) { earlyProgress = value; return; }
       if (!jobId || value.jobId !== jobId) return;
       if (["completed", "failed", "cancelled"].includes(value.phase)) {
-        jobId = null; prepared = null; cancelRequested = false; cancelling = false; setBusyOverlay(""); buttons();
+        jobId = null; prepared = null; cancelRequested = false; cancelling = false; setBusyOverlay("");
         if (value.phase === "completed") {
-          if (dialog.open) { await load(value.timelineId); await savedList(); }
+          buttons();
+          if (dialog.open) {
+            try { await load(value.timelineId); await savedList(); }
+            catch (error) { if (!stored) node("timeline-form").hidden = false; throw error; }
+          }
         } else {
           if (["timeline-source-changed", "timeline-manifest"].includes(value.code)) node("timeline-processing").hidden = true;
+          if (!stored) node("timeline-form").hidden = false;
+          buttons();
           report({ code: value.code || "timeline-cancelled", budget: value.budget, calls: value.calls, validation: value.validation });
         }
       } else if (!cancelling && !cancelRequested) {
@@ -477,6 +506,7 @@
       invalidateCase();
       if (caseMode()) {
         working = true; buttons();
+        if (!sourceToken) clearCaseSelection();
         try {
           if (!sourceToken) {
             const value = await invoke("timeline:prepare", { contextOnly: true,
@@ -489,7 +519,7 @@
             accountScope(value.accounts);
           }
           paintSelection(); status("Search variants and choose Main / Background sources, then review the selected mail. No AI request is made.");
-        } catch (error) { if (serial === current) { sourceToken = null; preparationFailed = true; accountScope(); report({ ...error, calls: 0 }); } }
+        } catch (error) { if (serial === current) { sourceToken = null; preparationFailed = true; accountScope(); clearCaseSelection(); report({ ...error, calls: 0 }); } }
         finally { if (serial === current) { working = false; buttons(); } }
         return;
       }
@@ -536,7 +566,7 @@
         if (serial === current || submitted) {
           working = false;
           starting = false;
-          if (!jobId) { cancelRequested = false; cancelling = false; earlyProgress = null; setBusyOverlay(""); }
+          if (!jobId) { cancelRequested = false; cancelling = false; earlyProgress = null; setBusyOverlay(""); if (!stored) node("timeline-form").hidden = false; }
           buttons();
         }
       }
