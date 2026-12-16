@@ -591,6 +591,90 @@ async function testBug5SanitizerJsdom() {
     assert.equal(recvCard.className, "mmail-mmail-card");
     assert.equal(recvCard.id, "mmail-mmail-hdr");
     assert.equal(recvCard.style.getPropertyValue("color"), "rgb(1, 2, 3)");
+
+    // R14 T1: Strict HTML dir whitelist (ltr/rtl/auto) + negative injection controls + CSS direction-only guard
+    const dirHost = document.createElement("div");
+    const dirHtml = '<body dir="RTL"><div dir="ltr"><blockquote dir="Auto">שלום</blockquote></div></body>';
+    s.append(dirHost, dirHtml, "received");
+    assert.equal(dirHost.querySelector("[data-mail-body]")?.getAttribute("dir"), "rtl");
+    assert.equal(dirHost.querySelector("[data-mail-body] > div")?.getAttribute("dir"), "ltr");
+    assert.equal(dirHost.querySelector("blockquote")?.getAttribute("dir"), "auto");
+
+    for (const roundTripPolicy of ["editor-readback", "saved-compose"]) {
+      const rtHtml = s.serialize(dirHtml, roundTripPolicy);
+      const rtDom = document.createElement("div");
+      rtDom.innerHTML = rtHtml;
+      assert.equal(rtDom.querySelector("[data-mail-body]")?.getAttribute("dir"), "rtl", `${roundTripPolicy} preserves body dir=rtl`);
+      assert.equal(rtDom.querySelector("[data-mail-body] > div")?.getAttribute("dir"), "ltr", `${roundTripPolicy} preserves div dir=ltr`);
+      assert.equal(rtDom.querySelector("blockquote")?.getAttribute("dir"), "auto", `${roundTripPolicy} preserves blockquote dir=auto`);
+    }
+
+    const badDirHost = document.createElement("div");
+    s.append(
+      badDirHost,
+      '<p id="b1" dir="rtl; color:red">1</p>' +
+        '<p id="b2" dir="javascript:alert(1)">2</p>' +
+        '<p id="b3" dir=\'rtl" onclick="evil()\'>3</p>' +
+        '<p id="b4" dir="inherit">4</p>' +
+        '<p id="b5" dir="">5</p>' +
+        '<br dir="rtl"><hr dir="rtl"><img src="https://example.com/a.png" dir="rtl" alt="pic">' +
+        '<p id="c1" style="direction: evil; unicode-bidi: bidi-override; writing-mode: vertical-rl">bad-css</p>' +
+        '<p id="c2" style="direction: rtl">good-css</p>',
+      "received",
+      { remoteImages: true },
+    );
+    for (const id of ["mmail-b1", "mmail-b2", "mmail-b3", "mmail-b4", "mmail-b5"]) {
+      assert.equal(badDirHost.querySelector(`#${id}`)?.getAttribute("dir"), null, `rejected invalid dir on #${id}`);
+    }
+    assert.equal(badDirHost.querySelector("br")?.getAttribute("dir"), null, "<br> must not receive dir");
+    assert.equal(badDirHost.querySelector("hr")?.getAttribute("dir"), null, "<hr> must not receive dir");
+    assert.equal(badDirHost.querySelector("img")?.getAttribute("dir"), null, "<img> must not receive dir");
+    const c1 = badDirHost.querySelector("#mmail-c1");
+    assert.equal(c1?.style.getPropertyValue("direction"), "", "invalid CSS direction is rejected");
+    assert.equal(c1?.style.getPropertyValue("unicode-bidi"), "", "unicode-bidi remains blocked");
+    assert.equal(c1?.style.getPropertyValue("writing-mode"), "", "writing-mode remains blocked");
+    assert.equal(badDirHost.querySelector("#mmail-c2")?.style.getPropertyValue("direction"), "rtl", "valid CSS direction:rtl is kept");
+
+    const preParsedDoc = document.implementation.createHTMLDocument("");
+    preParsedDoc.body.setAttribute("dir", "rtl");
+    preParsedDoc.body.innerHTML = "<p>x</p>";
+    const preParsedTarget = document.createElement("div");
+    s.append(preParsedTarget, preParsedDoc.body, "received");
+    assert.equal(preParsedTarget.getAttribute("dir"), null, "applyBodyAttributes must not pollute host container dir");
+
+    // R14 T2: 4-pass cascade preserved while stripping DOM inline !important privilege
+    setCalls.length = 0;
+    const cascadeHost = document.createElement("div");
+    s.append(
+      cascadeHost,
+      '<style>p { color: rgb(10, 20, 30) !important; margin: 12px; }</style>' +
+        '<p style="color: rgb(99, 88, 77); margin: 4px;">t</p>',
+      "received",
+    );
+    const pCascade = cascadeHost.querySelector("p");
+    assert.equal(pCascade.style.getPropertyValue("color"), "rgb(10, 20, 30)");
+    assert.equal(pCascade.style.getPropertyValue("margin"), "4px");
+    for (let i = 0; i < pCascade.style.length; i += 1) {
+      const prop = pCascade.style.item(i);
+      assert.equal(pCascade.style.getPropertyPriority(prop), "", `no DOM !important allowed on ${prop}`);
+    }
+
+    const inlineImpHost = document.createElement("div");
+    s.append(
+      inlineImpHost,
+      '<style>p { color: rgb(10, 20, 30) !important; }</style>' +
+        '<p style="color: rgb(1, 2, 3) !important;">t</p>',
+      "received",
+    );
+    const pInlineImp = inlineImpHost.querySelector("p");
+    assert.equal(pInlineImp.style.getPropertyValue("color"), "rgb(1, 2, 3)");
+    assert.equal(pInlineImp.style.getPropertyPriority("color"), "");
+
+    const edEl = document.createElement("div");
+    s.applyEditorStyle(edEl, "color: rgb(5, 6, 7) !important; font-weight: 700;");
+    assert.equal(edEl.style.getPropertyValue("color"), "rgb(5, 6, 7)");
+    assert.equal(edEl.style.getPropertyPriority("color"), "");
+    assert.equal(edEl.style.getPropertyValue("font-weight"), "700");
   } finally {
     dom.window.close();
   }
@@ -950,6 +1034,24 @@ async function runCdpTests() {
             from: "plain@example.test", to: ["me@imap.test"], bodyEpoch: 1, bodyComplete: true,
             textBody: "> Level 1\\n>> Level 2\\n>>> Level 3\\n> Back to 1\\n\\n> >100ms",
           },
+          "m-five-quote": {
+            id: "m-five-quote", accountId: "imap1", folderId: "INBOX", subject: "Five Level Quote",
+            from: "hc@example.test", to: ["me@imap.test"], bodyEpoch: 1, bodyComplete: true,
+            htmlBody: "<blockquote>L1<blockquote>L2<blockquote>L3<blockquote>L4<blockquote>L5</blockquote></blockquote></blockquote></blockquote></blockquote>",
+            textBody: "L1..L5",
+          },
+          "m-important-ltr": {
+            id: "m-important-ltr", accountId: "imap1", folderId: "INBOX", subject: "Important LTR Quote",
+            from: "ltr@example.test", to: ["me@imap.test"], bodyEpoch: 1, bodyComplete: true,
+            htmlBody: '<blockquote style="border: 3px solid rgb(204, 204, 204) !important; margin: 30px !important; padding: 20px !important; border-radius: 8px !important;">LTR quote</blockquote>',
+            textBody: "LTR quote",
+          },
+          "m-important-rtl": {
+            id: "m-important-rtl", accountId: "imap1", folderId: "INBOX", subject: "Important RTL Quote",
+            from: "rtl@example.test", to: ["me@imap.test"], bodyEpoch: 1, bodyComplete: true,
+            htmlBody: '<div dir="rtl"><blockquote style="border-left: 3px solid rgb(204, 204, 204) !important; margin: 30px !important; padding: 20px !important;">اقتباس</blockquote></div>',
+            textBody: "اقتباس",
+          },
         };
         window.morrow = {
           on(ch, fn) { listeners.set(ch, fn); },
@@ -1143,6 +1245,57 @@ async function runCdpTests() {
       const tableCell = dp.querySelector("tbody td")?.textContent || "";
       window.morrowAttachmentDataPreview.clear();
 
+      // R14 T3: Dark/Light + HighContrast 5-level quote bars keep distinct palette
+      await openMessage("m-five-quote", true);
+      await new Promise(r => setTimeout(r, 60));
+      const contrastBtn = document.querySelector("#reader .reader-contrast");
+      if (contrastBtn && contrastBtn.getAttribute("aria-pressed") !== "true") contrastBtn.click();
+      await new Promise(r => setTimeout(r, 30));
+      const fiveBody = document.querySelector("#reader .body.is-html");
+      const fiveBlocks = [...fiveBody.querySelectorAll("blockquote.reader-quote-block")];
+      const hcLightBg = getComputedStyle(fiveBody).backgroundColor;
+      const hcLightBars = fiveBlocks.map(q => getComputedStyle(q).borderLeftColor);
+      document.documentElement.setAttribute("data-theme", "dark");
+      const hcDarkBg = getComputedStyle(fiveBody).backgroundColor;
+      const hcDarkBars = fiveBlocks.map(q => getComputedStyle(q).borderLeftColor);
+      if (contrastBtn && contrastBtn.getAttribute("aria-pressed") === "true") contrastBtn.click();
+      await new Promise(r => setTimeout(r, 30));
+      const offDarkBg = getComputedStyle(fiveBody).backgroundColor;
+      const offDarkBars = fiveBlocks.map(q => getComputedStyle(q).borderLeftColor);
+      document.documentElement.setAttribute("data-theme", "light");
+
+      // R14 T4: Sender !important override protection & RTL logical border-left cleanup
+      await openMessage("m-important-ltr", true);
+      await new Promise(r => setTimeout(r, 60));
+      const ltrQ = document.querySelector("#reader .body.is-html blockquote.reader-quote-block");
+      const ltrStyle = getComputedStyle(ltrQ);
+      const ltrMetrics = {
+        borderLeftWidth: ltrStyle.borderLeftWidth,
+        borderLeftColor: ltrStyle.borderLeftColor,
+        borderRightWidth: ltrStyle.borderRightWidth,
+        borderTopWidth: ltrStyle.borderTopWidth,
+        borderBottomWidth: ltrStyle.borderBottomWidth,
+        marginLeft: ltrStyle.marginLeft,
+        paddingLeft: ltrStyle.paddingLeft,
+        paddingRight: ltrStyle.paddingRight,
+        borderTopLeftRadius: ltrStyle.borderTopLeftRadius,
+      };
+
+      await openMessage("m-important-rtl", true);
+      await new Promise(r => setTimeout(r, 60));
+      const rtlQ = document.querySelector("#reader .body.is-html blockquote.reader-quote-block");
+      const rtlStyle = getComputedStyle(rtlQ);
+      const rtlMetrics = {
+        direction: rtlStyle.direction,
+        borderRightWidth: rtlStyle.borderRightWidth,
+        borderRightColor: rtlStyle.borderRightColor,
+        borderLeftWidth: rtlStyle.borderLeftWidth,
+        marginLeft: rtlStyle.marginLeft,
+        marginRight: rtlStyle.marginRight,
+        paddingRight: rtlStyle.paddingRight,
+        paddingLeft: rtlStyle.paddingLeft,
+      };
+
       return {
         firstOpen, openStateAfterDismiss, domCountAfterClose, secondOpen,
         bgComputed, scInfo,
@@ -1154,6 +1307,8 @@ async function runCdpTests() {
         nestedPlainOuterCount, nestedPlainFirstChildren, nestedPlainGuardText, nestedPlainGuardNestedCount, nestedPlainDarkBars,
         navAfterRemoveMid,
         tableCountAfterTwice, tableCell,
+        hcLightBg, hcLightBars, hcDarkBg, hcDarkBars, offDarkBg, offDarkBars,
+        ltrMetrics, rtlMetrics,
       };
     })()`);
 
@@ -1201,6 +1356,33 @@ async function runCdpTests() {
     assert.deepEqual(mainRes.navAfterRemoveMid, { cur: "1", back: null, fwd: "3" });
     assert.equal(mainRes.tableCountAfterTwice, 1);
     assert.equal(mainRes.tableCell, "R2");
+    assert.equal(mainRes.hcLightBg, "rgb(255, 255, 255)");
+    assert.deepEqual(mainRes.hcLightBars, ["rgb(43, 108, 176)", "rgb(44, 122, 91)", "rgb(123, 79, 158)", "rgb(180, 83, 9)", "rgb(159, 58, 86)"]);
+    assert.equal(mainRes.hcDarkBg, "rgb(17, 17, 17)");
+    assert.deepEqual(mainRes.hcDarkBars, ["rgb(99, 164, 235)", "rgb(123, 196, 158)", "rgb(183, 148, 230)", "rgb(229, 164, 84)", "rgb(229, 133, 159)"]);
+    assert.equal(mainRes.offDarkBg, "rgb(255, 255, 255)");
+    assert.deepEqual(mainRes.offDarkBars, ["rgb(43, 108, 176)", "rgb(44, 122, 91)", "rgb(123, 79, 158)", "rgb(180, 83, 9)", "rgb(159, 58, 86)"]);
+    assert.deepEqual(mainRes.ltrMetrics, {
+      borderLeftWidth: "2px",
+      borderLeftColor: "rgb(43, 108, 176)",
+      borderRightWidth: "0px",
+      borderTopWidth: "0px",
+      borderBottomWidth: "0px",
+      marginLeft: "0px",
+      paddingLeft: "10px",
+      paddingRight: "0px",
+      borderTopLeftRadius: "0px",
+    });
+    assert.deepEqual(mainRes.rtlMetrics, {
+      direction: "rtl",
+      borderRightWidth: "2px",
+      borderRightColor: "rgb(43, 108, 176)",
+      borderLeftWidth: "0px",
+      marginLeft: "0px",
+      marginRight: "0px",
+      paddingRight: "10px",
+      paddingLeft: "0px",
+    });
 
     // Part 2: receipt-pdf-preview.html in live Chromium (Bugs 2 & 3 with real pdf-preview.bundle.js!)
     await cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: s1.identifier });

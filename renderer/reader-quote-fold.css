@@ -6,7 +6,7 @@
   --reader-quote-5: #9f3a56;
 }
 
-:root[data-theme="dark"] .body.is-plain {
+:root[data-theme="dark"] :is(.body.is-plain, .body.reader-high-contrast) {
   --reader-quote-1: #63a4eb;
   --reader-quote-2: #7bc49e;
   --reader-quote-3: #b794e6;
@@ -16,14 +16,17 @@
 
 .body .reader-quote-block {
   --reader-quote-bar: var(--reader-quote-1);
-  box-sizing: border-box;
-  min-inline-size: 0;
-  max-inline-size: 100%;
+  box-sizing: border-box !important;
+  min-inline-size: 0 !important;
+  max-inline-size: 100% !important;
   margin-block: 0.45em !important;
   margin-inline: 0 !important;
   padding-block: 0.08em !important;
   padding-inline: 10px 0 !important;
+  border-block: 0 !important;
+  border-inline-end: 0 !important;
   border-inline-start: 2px solid var(--reader-quote-bar) !important;
+  border-radius: 0 !important;
 }
 
 .body .reader-quote-block[data-quote-depth="1"] { --reader-quote-bar: var(--reader-quote-1); }
@@ -34,6 +37,10 @@
 
 .body .reader-quote-block.reader-quote-deep {
   padding-inline-start: 4px !important;
+}
+
+#reader .reader-high-contrast .reader-quote-block {
+  border-inline-start-color: var(--reader-quote-bar) !important;
 }
 
 .body .reader-quote-block > :first-child { margin-block-start: 0; }

@@ -18,6 +18,11 @@
   // active URLs stay out. Style attributes are renamed before the HTML parser sees
   // them, then declarations are applied through CSSOM. style-src stays 'self'.
   const MAIL_ALIGN = new Set("left right center justify top middle bottom baseline absbottom absmiddle texttop".split(" "));
+  const MAIL_DIR = new Set(["ltr", "rtl", "auto"]);
+  function mailDir(value) {
+    const token = String(value || "").trim().toLowerCase();
+    return MAIL_DIR.has(token) ? token : "";
+  }
   const MAIL_CSS_PROPS = new Set(("color background background-color background-image background-repeat background-position background-size " +
     "font font-family font-size font-weight font-style font-variant line-height letter-spacing word-spacing word-break overflow-wrap " +
     "text-align text-decoration text-transform text-indent white-space vertical-align " +
@@ -254,6 +259,7 @@
     if (name === "display" && !/^(block|inline|inline-block|inline-table|table|table-row|table-cell|table-row-group|table-header-group|table-footer-group|none|flex|inline-flex|list-item)$/i.test(value)) return "";
     if ((name === "overflow" || name === "overflow-x" || name === "overflow-y") && !/^(visible|hidden|auto|scroll)$/i.test(value)) return "";
     if (name === "white-space" && !/^(normal|nowrap|pre-line)$/i.test(value)) return "";
+    if (name === "direction" && !/^(ltr|rtl)$/i.test(value)) return "";
     return value;
   }
 
@@ -275,19 +281,19 @@
     return { normal, important };
   }
 
-  function mailSetParsedCss(el, decls, important) {
+  function mailSetParsedCss(el, decls) {
     if (!decls.length || !el || !el.style || typeof el.style.setProperty !== "function") return;
-    const priority = important ? "important" : "";
     for (let i = 0; i < decls.length; i++) {
       const pair = decls[i];
-      try { el.style.setProperty(pair[0], pair[1], priority); } catch { /* ignore a rejected declaration */ }
+      try { el.style.setProperty(pair[0], pair[1], ""); } catch { /* ignore a rejected declaration */ }
     }
   }
 
-  function mailApplyCss(el, css, imagesOn, wantImportant) {
+  function mailApplyCss(el, css, imagesOn) {
     if (!el || !el.style || typeof el.style.setProperty !== "function") return;
     const parsed = mailParseCssDecls(css, imagesOn);
-    mailSetParsedCss(el, wantImportant ? parsed.important : parsed.normal, wantImportant);
+    mailSetParsedCss(el, parsed.normal);
+    mailSetParsedCss(el, parsed.important);
   }
 
   function mailMediaMatches(selector) {
@@ -367,6 +373,8 @@
       }
     }
     if (tag === "blockquote" && source.getAttribute("type") === "cite") el.setAttribute("type", "cite");
+    const dir = tag !== "br" && tag !== "hr" ? mailDir(source.getAttribute("dir")) : "";
+    if (dir) mailSet(el, "dir", dir);
     const klass = mailScopeClass(source.getAttribute("class"), scopedNames);
     if (klass) mailSet(el, "class", klass);
     const id = mailScopeToken(source.getAttribute("id"), scopedNames);
@@ -807,7 +815,7 @@
         if (rule.parsed.important.length && rule.matchedNodes === undefined) rule.matchedNodes = nodes;
         const count = typeof nodes.length === "number" ? nodes.length : nodes.size;
         if (!count || !chargeBudget(rawLen * count, false)) continue;
-        for (const node of nodes) mailSetParsedCss(node, decls, important);
+        for (const node of nodes) mailSetParsedCss(node, decls);
       }
     };
     const importantInlines = [];
@@ -816,13 +824,13 @@
       const len = item.css.length;
       if (!chargeBudget(len, true)) break;
       const parsed = mailParseCssDecls(item.css, imagesOn);
-      if (parsed.normal.length) mailSetParsedCss(item.el, parsed.normal, false);
+      if (parsed.normal.length) mailSetParsedCss(item.el, parsed.normal);
       if (parsed.important.length) importantInlines.push({ el: item.el, decls: parsed.important, len });
     }
     applySheet(true);
     for (const item of importantInlines) {
       if (!chargeBudget(item.len, true)) break;
-      mailSetParsedCss(item.el, item.decls, true);
+      mailSetParsedCss(item.el, item.decls);
     }
     return {
       formattingLimited,
@@ -847,6 +855,6 @@
 
   window.morrowMailSanitizer = Object.freeze({
     append, parse, serialize, lastSerializeReport, parkStyles: parkMailStyleAttributes, inlineStyle: mailInlineStyle,
-    color: mailColor, href: mailHref, applyEditorStyle: (element, css) => mailApplyCss(element, css, false, false),
+    color: mailColor, href: mailHref, applyEditorStyle: (element, css) => mailApplyCss(element, css, false),
   });
 })();
