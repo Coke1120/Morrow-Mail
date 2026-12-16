@@ -58,7 +58,24 @@
     if (focus) $("template-title").focus();
   }
 
+  function clearPending(list = $("templates-list"), resetMailbox = true) {
+    if (list) list.replaceChildren();
+    if ($("templates-status")?.textContent === "Loading templates…") status("templates-status");
+    if (resetMailbox) pageMailbox = undefined;
+  }
+
+  function cancelPending() {
+    const list = $("templates-list");
+    if (!list?.querySelector(":scope > .body-pending")) return;
+    pageRequest += 1;
+    clearPending(list, true);
+  }
+
   async function refresh(force = false, selectId = "", focus = false) {
+    if (state.view !== "templates") {
+      cancelPending();
+      return;
+    }
     const account = activeMailbox();
     const accountId = account?.id || "";
     if (!force && accountId === pageMailbox) return;
@@ -84,7 +101,10 @@
     const current = () => request === pageRequest && state.view === "templates" && activeMailbox()?.id === accountId;
     try {
       const rows = await call("mail:listTemplates", { accountId });
-      if (!current()) return;
+      if (!current()) {
+        if (request === pageRequest) clearPending(list, true);
+        return;
+      }
       list.replaceChildren();
       for (const row of rows) {
         const item = document.createElement("li");
@@ -109,6 +129,8 @@
       if (current()) {
         list.replaceChildren();
         status("templates-status", error.message, true);
+      } else if (request === pageRequest) {
+        clearPending(list, true);
       }
     }
   }
@@ -369,5 +391,5 @@
     });
   }
 
-  window.morrowMailTemplates = { refresh, reload, wirePage, wireCompose, syncComposeButton, closePicker };
+  window.morrowMailTemplates = { refresh, reload, wirePage, wireCompose, syncComposeButton, closePicker, cancelPending };
 })();
