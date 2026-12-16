@@ -67,9 +67,16 @@
   const processingStatus = $("ai-automatic-status");
   let snapshot = {}, busy = false, cancelling = false, timer = null, highlightTimer = null, selectedModel = "";
   let disposed = false, actionRevision = 0, statusRevision = 0, modelRevision = 0;
-  let permission = null, consentNote = "", consentRevision = 0, consentBusy = false, consentLoading = false, consentRefreshPending = false;
+  let permission = null, consentNote = "", consentRevision = 0, consentSession = 0, consentBusy = false, consentLoading = false, consentRefreshPending = false;
+  let consentWaiters = [], activeConsentRefresh = null;
   let connectionDirty = false, connectionSaving = false;
 
+  function settleConsentWaiters() {
+    if (!consentWaiters.length) return;
+    const waiters = consentWaiters;
+    consentWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
   function clearHighlight() {
     clearTimeout(highlightTimer);
     highlightTimer = null;
@@ -78,7 +85,7 @@
   function consentControls() {
     const isBg = !!permission?.background;
     const locked = disposed || consentBusy || consentLoading || !permission?.ready ||
-      (!isBg && (connectionDirty || connectionSaving));
+      connectionDirty || connectionSaving;
     processing.value = isBg ? "automatic" : "manual";
     processing.disabled = locked;
     manualBtn.setAttribute("aria-pressed", String(!isBg));
@@ -86,12 +93,14 @@
     manualBtn.classList.toggle("is-active", !isBg);
     bgBtn.classList.toggle("is-active", isBg);
     manualBtn.disabled = locked;
-    bgBtn.disabled = locked || (!isBg && (connectionDirty || connectionSaving));
+    bgBtn.disabled = locked;
     badge.textContent = isBg ? "On" : "Off";
     badge.dataset.state = isBg ? "on" : "off";
     card.dataset.state = isBg ? "on" : "off";
-    if (!consentBusy && !consentLoading && !consentNote && permission?.ready && !isBg && connectionDirty) {
-      processingStatus.textContent = "Save your AI connection changes before turning on Run background AI.";
+    if (!consentBusy && !consentLoading && !consentNote && permission?.ready && connectionDirty) {
+      processingStatus.textContent = isBg
+        ? "Save your AI connection changes before changing Automatic processing."
+        : "Save your AI connection changes before turning on Run background AI.";
     } else {
       processingStatus.textContent = consentNote;
     }
@@ -103,33 +112,45 @@
   }
   async function refreshConsent() {
     if (disposed) return;
-    if (consentBusy) { consentRefreshPending = true; return; }
+    if (consentBusy) {
+      consentRefreshPending = true;
+      return new Promise(resolve => { consentWaiters.push(resolve); });
+    }
+    const session = consentSession;
     const revision = ++consentRevision;
     consentLoading = true;
     consentControls();
-    try {
-      const result = await invoke("host:aiConsentStatus");
-      if (!disposed && revision === consentRevision) {
-        permission = result;
-        consentNote = result?.ready ? "" : result?.blocker || "Save an AI connection first.";
+    const run = (async () => {
+      try {
+        const result = await invoke("host:aiConsentStatus");
+        if (!disposed && revision === consentRevision) {
+          permission = result;
+          consentNote = result?.ready ? "" : result?.blocker || "Save an AI connection first.";
+        }
+      } catch (error) {
+        if (!disposed && revision === consentRevision) {
+          permission = null;
+          consentNote = error.message || "Could not load automatic processing.";
+        }
+      } finally {
+        if (activeConsentRefresh === run) activeConsentRefresh = null;
+        if (!disposed && revision === consentRevision) {
+          consentLoading = false;
+          consentControls();
+        }
       }
-    } catch (error) {
-      if (!disposed && revision === consentRevision) {
-        permission = null;
-        consentNote = error.message || "Could not load automatic processing.";
-      }
-    } finally {
-      if (!disposed && revision === consentRevision) {
-        consentLoading = false;
-        consentControls();
-      }
+    })();
+    activeConsentRefresh = run;
+    await run;
+    while (!disposed && session === consentSession && activeConsentRefresh && activeConsentRefresh !== run) {
+      await activeConsentRefresh;
     }
   }
   async function applyAutomaticChoice(nextValue) {
     const enable = nextValue === "automatic";
     const isBg = !!permission?.background;
     if (disposed || consentBusy || consentLoading || !permission?.ready ||
-        enable === isBg || (enable && (connectionDirty || connectionSaving))) {
+        enable === isBg || connectionDirty || connectionSaving) {
       consentControls();
       return;
     }
@@ -152,10 +173,17 @@
         consentNote = error.message || "Could not save automatic processing.";
       }
     } finally {
-      if (!disposed && revision === consentRevision) {
-        consentBusy = false;
-        consentControls();
-        if (consentRefreshPending) { consentRefreshPending = false; await refreshConsent(); }
+      try {
+        if (!disposed && revision === consentRevision) {
+          consentBusy = false;
+          consentControls();
+          if (consentRefreshPending) {
+            consentRefreshPending = false;
+            await refreshConsent();
+          }
+        }
+      } finally {
+        settleConsentWaiters();
       }
     }
   }
@@ -332,7 +360,8 @@
   $("chatgpt-resume").addEventListener("click", () => action("host:chatgptResumeUsage"));
   async function resume() {
     disposed = false;
-    consentRevision++; consentBusy = false; consentLoading = false; consentRefreshPending = false;
+    consentSession++; consentRevision++; consentBusy = false; consentLoading = false; consentRefreshPending = false;
+    activeConsentRefresh = null; settleConsentWaiters();
     permission = null; consentNote = ""; clearHighlight(); consentControls();
     const owner = ++actionRevision; statusRevision++; modelRevision++;
     busy = false; cancelling = false;
@@ -372,7 +401,8 @@
     dispose: () => {
       disposed = true;
       actionRevision++; statusRevision++; modelRevision++;
-      consentRevision++; consentBusy = false; consentLoading = false; consentRefreshPending = false; permission = null;
+      consentSession++; consentRevision++; consentBusy = false; consentLoading = false; consentRefreshPending = false;
+      activeConsentRefresh = null; settleConsentWaiters(); permission = null;
       consentNote = "";
       clearHighlight();
       consentControls();
