@@ -693,21 +693,20 @@ fn tree_reduce_calls(count: usize) -> usize {
     if count <= 1 {
         return 0;
     }
-    if count <= 5 {
-        return 1;
-    }
+    // Each reduce batch fits ~3-4 partial reports inside REQUEST_BYTES (16 KB);
+    // avoid a <=5 shortcut so 5 partials reserve multi-round reduction calls.
     let groups = count.div_ceil(4);
     groups.saturating_add(tree_reduce_calls(groups))
 }
 
-fn est_case_calls_for_count(count: usize) -> usize {
+pub(crate) fn est_case_calls_for_count(count: usize) -> usize {
     if count == 0 {
         return 0;
     }
-    if count <= 20 {
-        return 1;
-    }
-    let leaves = count.div_ceil(30);
+    // synthesize_case_report packs compact_case_event_row payloads (~2.3-2.8 KB each with
+    // summary + open_actions + unclear) into ~14 KB leaves (~5 events/leaf) and reduces
+    // leaves hierarchically. Keep a smooth single model across 0..=20, 21..=30, and >30.
+    let leaves = count.div_ceil(5);
     leaves.saturating_add(tree_reduce_calls(leaves))
 }
 
@@ -1595,7 +1594,17 @@ mod tests {
     }
 
     #[test]
-    fn plan_chunks_case_mode_reports_call_count_and_respects_661_limit() {
+    fn plan_chunks_case_mode_reports_call_count_and_respects_call_limit() {
+        let sources_111: Vec<SourceItem> = (0..111)
+            .map(|i| make_source(i, format!("Short case body {i}")))
+            .collect();
+        let err_111 = plan_chunks(&sources_111, "en", None, true).unwrap_err();
+        assert_eq!(err_111.code, "timeline-budget");
+        let b_111 = err_111.budget.unwrap();
+        assert_eq!(b_111.kind, "call-count");
+        assert_eq!(b_111.actual, CALLS_LIMIT + 1);
+        assert_eq!(b_111.limit, CALLS_LIMIT);
+
         let sources_661: Vec<SourceItem> = (0..661)
             .map(|i| make_source(i, format!("Short case body {i}")))
             .collect();
@@ -1603,10 +1612,10 @@ mod tests {
         assert_eq!(err_661.code, "timeline-budget");
         let b_661 = err_661.budget.unwrap();
         assert_eq!(b_661.kind, "call-count");
-        assert_eq!(b_661.actual, CALLS_LIMIT + 1);
+        assert!(b_661.actual > CALLS_LIMIT);
         assert_eq!(b_661.limit, CALLS_LIMIT);
 
-        // Trigger the in-loop overflow check in case_mode (e.g. 50 sources splitting into 50 chunks; case_reserve = 6).
+        // Trigger the in-loop overflow check in case_mode (50 sources splitting into 50 chunks; case_reserve = 14).
         let big_body = "Milestone clause line confirming deliverable details. ".repeat(180);
         let sources_50_big: Vec<SourceItem> = (0..50)
             .map(|i| make_source(i, format!("Msg {i}: {big_body}")))
@@ -1625,6 +1634,67 @@ mod tests {
         assert_eq!(b_thread_loop.kind, "chunk-count");
         assert_eq!(b_thread_loop.actual, CALLS_LIMIT + 1);
         assert_eq!(b_thread_loop.limit, CALLS_LIMIT);
+    }
+
+    #[test]
+    fn est_case_calls_for_count_covers_all_intervals_monotonically() {
+        assert_eq!(est_case_calls_for_count(0), 0);
+        assert_eq!(est_case_calls_for_count(1), 1);
+        assert_eq!(est_case_calls_for_count(5), 1);
+        assert_eq!(est_case_calls_for_count(10), 3);
+        assert_eq!(est_case_calls_for_count(20), 5);
+        assert_eq!(est_case_calls_for_count(21), 8);
+        assert_eq!(est_case_calls_for_count(25), 8);
+        assert_eq!(est_case_calls_for_count(30), 9);
+        assert_eq!(est_case_calls_for_count(31), 10);
+        assert_eq!(est_case_calls_for_count(50), 14);
+        assert_eq!(est_case_calls_for_count(110), 31);
+        assert_eq!(est_case_calls_for_count(111), CALLS_LIMIT);
+
+        for n in 0..=120 {
+            assert!(
+                est_case_calls_for_count(n) <= est_case_calls_for_count(n + 1),
+                "case call estimate dropped at {n} -> {}",
+                n + 1
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_plan_25_case_messages_prevents_call_count_and_token_underestimation() {
+        // 1. 25 single-chunk messages (25 extraction chunks) + 8 reserved case calls => 33 > CALLS_LIMIT.
+        let big_single_chunk = "Unique clause detail for single-chunk extraction.\n".repeat(190);
+        let sources_25_big: Vec<SourceItem> = (0..25)
+            .map(|i| make_source(i, format!("Msg {i}: {big_single_chunk}")))
+            .collect();
+        let err_calls = prepare_plan(&sources_25_big, "en", None, true).unwrap_err();
+        assert_eq!(err_calls.code, "timeline-budget");
+        let b_calls = err_calls.budget.unwrap();
+        assert_eq!(b_calls.kind, "call-count");
+        assert_eq!(b_calls.actual, CALLS_LIMIT + 1);
+        assert_eq!(b_calls.limit, CALLS_LIMIT);
+
+        // 2. 25 CJK messages packing into <25 chunks (~18-20 chunks) with high extraction tokens:
+        //    8 reserved case calls * 3,500 input tokens * 1.15 pushes total above INPUT_TOKENS.
+        let cjk_body = "合約條款確認與付款期限審查明細紀錄。\n".repeat(95);
+        let sources_25_cjk: Vec<SourceItem> = (0..25)
+            .map(|i| make_source(i, format!("案號{i}: {cjk_body}")))
+            .collect();
+        let err_tokens = prepare_plan(&sources_25_cjk, "zh-Hant", None, true).unwrap_err();
+        assert_eq!(err_tokens.code, "timeline-budget");
+        let b_tokens = err_tokens.budget.unwrap();
+        assert_eq!(b_tokens.kind, "input-tokens");
+        assert!(b_tokens.actual > INPUT_TOKENS);
+        assert_eq!(b_tokens.limit, INPUT_TOKENS);
+
+        // 3. 25 moderate messages packing into <=10 chunks still pass prepare_plan with 8 reserved case calls.
+        let mod_body = "Deliverable schedule and review notes.\n".repeat(40);
+        let sources_25_ok: Vec<SourceItem> = (0..25)
+            .map(|i| make_source(i, format!("Mod {i}: {mod_body}")))
+            .collect();
+        let ok_plan = prepare_plan(&sources_25_ok, "en", None, true).unwrap();
+        assert!(ok_plan.chunks.len() <= 10);
+        assert!(ok_plan.chunks.len() + est_case_calls_for_count(25) <= CALLS_LIMIT);
     }
 
     #[test]
