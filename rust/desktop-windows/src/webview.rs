@@ -694,6 +694,7 @@ impl ClipboardSink for WindowsClipboardSink {
 }
 
 fn start_windows_external_url_op(url: &str) -> Result<ExternalUrlWaitFn, String> {
+    use std::future::IntoFuture as _;
     use windows::core::HSTRING;
     use windows::Foundation::Uri;
     use windows::System::Launcher;
@@ -702,14 +703,11 @@ fn start_windows_external_url_op(url: &str) -> Result<ExternalUrlWaitFn, String>
         return Err("Native Windows browser only opens https:// URLs".to_owned());
     }
     let uri = Uri::CreateUri(&HSTRING::from(url)).map_err(|err| err.to_string())?;
-    // Initiate LaunchUriAsync on the Win32 STA UI thread; never call .join() on the UI COM pump.
+    // Initiate LaunchUriAsync on the Win32 STA UI thread; await completion off-thread with a bounded timeout.
     let op = Launcher::LaunchUriAsync(&uri).map_err(|err| err.to_string())?;
+    let fut = op.into_future();
     Ok(Box::new(move || {
-        let launched = op.join().map_err(|err| err.to_string())?;
-        if !launched {
-            return Err("Could not open external browser".to_owned());
-        }
-        Ok(())
+        crate::live::wait_bool_future_with_timeout(fut, Duration::from_secs(10))
     }))
 }
 

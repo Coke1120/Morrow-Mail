@@ -1404,6 +1404,13 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     if (self.smoke.length) return;
     NSURL *nsUrl = [self validatedExternalBrowserURL:rawUrl];
     if (!nsUrl) return;
+    if (@available(macOS 14.0, *)) {
+        NSURL *appUrl = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:nsUrl];
+        NSString *bundleId = appUrl ? [NSBundle bundleWithURL:appUrl].bundleIdentifier : nil;
+        if (bundleId.length) {
+            [NSApp yieldActivationToApplicationWithBundleIdentifier:bundleId];
+        }
+    }
     NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
     config.activates = YES;
     config.promptsUserIfNeeded = YES;
@@ -1421,7 +1428,13 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
             if (app.isHidden) {
                 [app unhide];
             }
-            [app activateWithOptions:NSApplicationActivateAllWindows];
+            if (@available(macOS 14.0, *)) {
+                [NSApp yieldActivationToApplication:app];
+                [app activateFromApplication:NSRunningApplication.currentApplication
+                                     options:NSApplicationActivateAllWindows];
+            } else {
+                [app activateWithOptions:NSApplicationActivateAllWindows];
+            }
         });
     }];
 }

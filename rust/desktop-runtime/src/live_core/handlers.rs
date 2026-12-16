@@ -178,8 +178,7 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
 
     fn open_external_url(&mut self, url: &str) -> Result<(), String> {
         let validated = validate_external_url(url)?;
-        self.core
-            .with_effects(|effects| effects.open_external_url(validated).map(|_| ()))
+        self.core.open_external_url(validated).map(|_| ())
     }
 
     fn probe_https_get(
@@ -1080,16 +1079,14 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                                 }
                             })
                     } else {
-                        validate_external_url(OFFICIAL_RELEASES_URL).and_then(|url| {
-                            core.with_effects(|effects| effects.open_external_url(url).map(|_| ()))
-                        })
+                        validate_external_url(OFFICIAL_RELEASES_URL)
+                            .and_then(|url| core.open_external_url(url).map(|_| ()))
                     }
                     #[cfg(not(all(target_os = "macos", not(test))))]
                     {
                         let _ = staged_zip;
-                        validate_external_url(OFFICIAL_RELEASES_URL).and_then(|url| {
-                            core.with_effects(|effects| effects.open_external_url(url).map(|_| ()))
-                        })
+                        validate_external_url(OFFICIAL_RELEASES_URL)
+                            .and_then(|url| core.open_external_url(url).map(|_| ()))
                     }
                 };
                 core.with_state(|state| {

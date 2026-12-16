@@ -2,16 +2,21 @@
 
 use std::{
     fs::{self, File, OpenOptions},
+    future::Future,
     io,
     path::{Component, Path, PathBuf},
+    pin::Pin,
+    sync::{mpsc, Arc},
+    task::{Context, Poll, Wake, Waker},
+    time::{Duration, Instant},
 };
 
 use morrow_desktop_runtime::{
     live_core::{
         async_ipc::{is_ai_lane_spoke_channel, is_slow_spoke_channel, SpokePool},
-        is_allowed_readable_file, scan_startup_recovery, ClipboardOutput, ExternalUrlOutput,
-        LiveCore, MailNotificationRequest, MemorySandboxSecrets, NotificationDelivery,
-        PlatformEffects, RecoveryScan,
+        is_allowed_readable_file, scan_startup_recovery, ClipboardOutput, ExternalUrlDispatch,
+        ExternalUrlOutput, LiveCore, MailNotificationRequest, MemorySandboxSecrets,
+        NotificationDelivery, PlatformEffects, RecoveryScan,
     },
     paths::{
         resolve as resolve_runtime_paths, select_default_user_data_dir, Environment, Platform,
@@ -55,6 +60,13 @@ impl ClipboardSink for MemoryClipboardSink {
 
 pub trait ExternalUrlSink {
     fn open_url(&mut self, url: &str) -> Result<(), String>;
+    fn prepare_open_url(
+        &mut self,
+        url: &str,
+    ) -> Result<Option<Box<dyn FnOnce() -> Result<(), String> + Send>>, String> {
+        self.open_url(url)?;
+        Ok(None)
+    }
     fn is_native(&self) -> bool {
         false
     }
@@ -83,7 +95,7 @@ impl ExternalUrlSink for MemoryExternalUrlSink {
 pub struct DispatchedExternalUrlSink {
     ui_thread_id: std::thread::ThreadId,
     direct_open: Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
-    dispatch_to_ui: Box<dyn Fn(String) -> Result<(), String> + Send + Sync>,
+    dispatch_to_ui: Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -96,26 +108,75 @@ impl DispatchedExternalUrlSink {
         Self {
             ui_thread_id,
             direct_open: Box::new(direct_open),
-            dispatch_to_ui: Box::new(dispatch_to_ui),
+            dispatch_to_ui: Arc::new(dispatch_to_ui),
         }
     }
 }
 
 impl ExternalUrlSink for DispatchedExternalUrlSink {
     fn open_url(&mut self, url: &str) -> Result<(), String> {
+        match self.prepare_open_url(url)? {
+            None => Ok(()),
+            Some(run) => run(),
+        }
+    }
+
+    fn prepare_open_url(
+        &mut self,
+        url: &str,
+    ) -> Result<Option<Box<dyn FnOnce() -> Result<(), String> + Send>>, String> {
         let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
         if !validated.starts_with("https://") {
             return Err("Native Windows browser only opens https:// URLs".to_owned());
         }
         if std::thread::current().id() == self.ui_thread_id {
-            (self.direct_open)(validated)
+            (self.direct_open)(validated)?;
+            Ok(None)
         } else {
-            (self.dispatch_to_ui)(validated.to_owned())
+            let dispatch = Arc::clone(&self.dispatch_to_ui);
+            let target = validated.to_owned();
+            Ok(Some(Box::new(move || dispatch(target))))
         }
     }
 
     fn is_native(&self) -> bool {
         true
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn wait_bool_future_with_timeout<E: std::fmt::Display>(
+    mut fut: impl Future<Output = Result<bool, E>> + Unpin,
+    timeout: Duration,
+) -> Result<(), String> {
+    struct ChannelWake(mpsc::SyncSender<()>);
+
+    impl Wake for ChannelWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.try_send(());
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let _ = self.0.try_send(());
+        }
+    }
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let waker = Waker::from(Arc::new(ChannelWake(tx)));
+    let mut cx = Context::from_waker(&waker);
+    let deadline = Instant::now() + timeout;
+    loop {
+        match Pin::new(&mut fut).poll(&mut cx) {
+            Poll::Ready(Ok(true)) => return Ok(()),
+            Poll::Ready(Ok(false)) => return Err("Could not open external browser".to_owned()),
+            Poll::Ready(Err(err)) => return Err(err.to_string()),
+            Poll::Pending => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || rx.recv_timeout(remaining).is_err() {
+                    return Err("Could not open external browser".to_owned());
+                }
+            }
+        }
     }
 }
 
@@ -302,12 +363,25 @@ impl PlatformEffects for WindowsEffects {
     }
 
     fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String> {
+        match self.prepare_open_external_url(url)? {
+            ExternalUrlDispatch::Output(output) => Ok(output),
+            ExternalUrlDispatch::Deferred(run) => run(),
+        }
+    }
+
+    fn prepare_open_external_url(&mut self, url: &str) -> Result<ExternalUrlDispatch, String> {
         let validated = morrow_ipc_dispatcher::spoke::validate_external_url(url)?;
-        self.external_urls.open_url(validated)?;
-        if self.external_urls.is_native() {
-            Ok(ExternalUrlOutput::Launched)
+        let output = if self.external_urls.is_native() {
+            ExternalUrlOutput::Launched
         } else {
-            Ok(ExternalUrlOutput::Recorded)
+            ExternalUrlOutput::Recorded
+        };
+        match self.external_urls.prepare_open_url(validated)? {
+            None => Ok(ExternalUrlDispatch::Output(output)),
+            Some(run) => Ok(ExternalUrlDispatch::Deferred(Box::new(move || {
+                run()?;
+                Ok(output)
+            }))),
         }
     }
 
@@ -944,6 +1018,11 @@ impl LiveProfile {
     }
 
     #[cfg(test)]
+    pub fn open_external_url_for_test(&self, url: &str) -> Result<ExternalUrlOutput, String> {
+        self.core.open_external_url(url)
+    }
+
+    #[cfg(test)]
     pub fn smoke_external_urls(&self) -> Vec<String> {
         self.core.smoke_external_urls()
     }
@@ -1398,6 +1477,132 @@ mod tests {
                 .open_url("https://accounts.google.com/o/oauth2/v2/auth?client_id=3")
         });
         assert!(worker_closed.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn windows_open_external_url_releases_effects_lock_before_ui_dispatch_preventing_abba_deadlock()
+    {
+        use std::sync::{mpsc, Arc};
+
+        let dir = temp_profile();
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);",
+        )
+        .unwrap();
+
+        let live = Arc::new(
+            LiveProfile::new_default_memory_for_test(dir.path().to_owned(), false).unwrap(),
+        );
+        let (tx, rx) = mpsc::channel::<(String, mpsc::Sender<Result<(), String>>)>();
+        live.set_external_url_sink(Box::new(DispatchedExternalUrlSink::new(
+            std::thread::current().id(),
+            |_| Ok(()),
+            move |url| {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                tx.send((url, reply_tx))
+                    .map_err(|_| "Could not open external browser".to_owned())?;
+                reply_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|_| "Could not open external browser".to_owned())?
+            },
+        )));
+
+        let worker_live = Arc::clone(&live);
+        let worker = std::thread::spawn(move || {
+            worker_live.open_external_url_for_test(
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id=abba",
+            )
+        });
+
+        let (dispatched_url, reply_tx) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            dispatched_url,
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=abba"
+        );
+        // Synchronous UI handler queued ahead of OpenExternalUrl must acquire LiveCore.effects without AB-BA deadlock.
+        let lock_acquired_on_ui = live
+            .core
+            .with_effects(|effects| effects.smoke_external_urls().is_empty());
+        assert!(lock_acquired_on_ui);
+
+        reply_tx.send(Ok(())).unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(ExternalUrlOutput::Launched));
+
+        // Fail-closed error propagation also works without holding LiveCore.effects.
+        let worker_fail_live = Arc::clone(&live);
+        let worker_fail = std::thread::spawn(move || {
+            worker_fail_live.open_external_url_for_test("https://auth.openai.com/oauth/authorize")
+        });
+        let (_url, fail_tx) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = live
+            .core
+            .with_effects(|effects| effects.smoke_external_urls().len());
+        drop(fail_tx);
+        assert!(worker_fail.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn windows_wait_bool_future_with_timeout_bounds_pending_and_handles_results() {
+        struct PendingForever;
+        impl Future for PendingForever {
+            type Output = Result<bool, String>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Pending
+            }
+        }
+        struct ReadyValue(Option<Result<bool, String>>);
+        impl Future for ReadyValue {
+            type Output = Result<bool, String>;
+            fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Ready(self.0.take().unwrap())
+            }
+        }
+        struct AsyncWakeValue(Arc<std::sync::Mutex<Option<Result<bool, String>>>>);
+        impl Future for AsyncWakeValue {
+            type Output = Result<bool, String>;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if let Some(res) = self.0.lock().unwrap().take() {
+                    return Poll::Ready(res);
+                }
+                let state = Arc::clone(&self.0);
+                let waker = cx.waker().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(10));
+                    *state.lock().unwrap() = Some(Ok(true));
+                    waker.wake();
+                });
+                Poll::Pending
+            }
+        }
+
+        let start = Instant::now();
+        let timed_out = wait_bool_future_with_timeout(PendingForever, Duration::from_millis(25));
+        assert_eq!(timed_out, Err("Could not open external browser".to_owned()));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        assert_eq!(
+            wait_bool_future_with_timeout(ReadyValue(Some(Ok(true))), Duration::from_millis(50)),
+            Ok(())
+        );
+        assert_eq!(
+            wait_bool_future_with_timeout(ReadyValue(Some(Ok(false))), Duration::from_millis(50)),
+            Err("Could not open external browser".to_owned())
+        );
+        assert_eq!(
+            wait_bool_future_with_timeout(
+                ReadyValue(Some(Err("launch failed".to_owned()))),
+                Duration::from_millis(50)
+            ),
+            Err("launch failed".to_owned())
+        );
+        assert_eq!(
+            wait_bool_future_with_timeout(
+                AsyncWakeValue(Arc::new(std::sync::Mutex::new(None))),
+                Duration::from_secs(1)
+            ),
+            Ok(())
+        );
     }
 
     #[test]
