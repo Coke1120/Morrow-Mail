@@ -698,6 +698,9 @@ assert(openFail?.success === false && openFail.error?.code === "invalid",
 const shellGuards = await morrow.invoke("live:smokeWindowAction", { action: "verifyAttachmentShellGuards" });
 assert(shellGuards?.ok === true, `macOS shell attachment guard check failed: ${JSON.stringify(shellGuards)}`);
 
+const extUrlGuards = await morrow.invoke("live:smokeWindowAction", { action: "verifyExternalBrowserUrlGuard" });
+assert(extUrlGuards?.ok === true, `macOS external browser URL guard check failed: ${JSON.stringify(extUrlGuards)}`);
+
 const sheetGuard = await morrow.invoke("live:smokeWindowAction", { action: "testSheetCloseGuard" });
 assert(sheetGuard?.ok === true, `macOS reader/pdf attachedSheet close guard failed: ${JSON.stringify(sheetGuard)}`);
 
