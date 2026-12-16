@@ -7086,7 +7086,8 @@ mod tests {
                     })
                     .to_string(),
                 )
-            });
+            },
+        );
         write_test_ai_json(&profile.0, addr);
 
         let conn = create_test_mail_db(&profile.0);
@@ -7813,6 +7814,301 @@ mod tests {
             cache.get("k-1").is_some(),
             "recently read entry must remain"
         );
+
+        stop_concurrent_http_test_server(addr, &stop, server);
+    }
+
+    #[test]
+    fn r14_w2b_case_25_messages_prepare_and_synthesize_budget_consistency() {
+        let profile = TestProfile::new();
+        let case_calls = Arc::new(AtomicUsize::new(0));
+        let case_ref = Arc::clone(&case_calls);
+
+        let (addr, stop, req_count, _max_inflight, server) = spawn_concurrent_http_test_server(
+            move |_seq, body| {
+                let req: Value = serde_json::from_str(body).unwrap();
+                let msgs = req["messages"].as_array().unwrap();
+                let sys = msgs[0]["content"].as_str().unwrap();
+                let user_rows: Vec<Value> =
+                    serde_json::from_str(msgs[1]["content"].as_str().unwrap()).unwrap();
+
+                if sys.contains("Prepare a case overview") {
+                    case_ref.fetch_add(1, Ordering::SeqCst);
+                    let cited_id = if user_rows[0].get("current_status").is_some() {
+                        user_rows[0]["current_status"][0]["source_message_ids"][0]
+                            .as_str()
+                            .unwrap()
+                    } else {
+                        user_rows[0]["source_message_ids"][0].as_str().unwrap()
+                    };
+                    let report = json!({
+                        "current_status": [{ "text": "Batch case status synthesized.", "uncertainty": "Remaining messages pending.", "source_message_ids": [cited_id] }],
+                        "follow_ups": [],
+                        "gaps": [],
+                        "dates": []
+                    });
+                    return (
+                        200,
+                        json!({
+                            "choices": [{ "finish_reason": "stop", "message": { "content": report.to_string() } }],
+                            "usage": { "prompt_tokens": 2200, "completion_tokens": 120 }
+                        })
+                        .to_string(),
+                    );
+                }
+
+                let events: Vec<Value> = user_rows
+                    .iter()
+                    .map(|r| {
+                        let tok = r["source_token"].as_str().unwrap_or("");
+                        let is_short = r["text"].as_str().is_some_and(|t| t.len() < 200);
+                        if is_short {
+                            return json!({
+                                "source_token": tok,
+                                "summary": format!("Short update {tok} confirmed."),
+                                "open_actions": [format!("Confirm schedule {tok}")],
+                                "unclear": [],
+                            });
+                        }
+                        let actions: Vec<String> = (0..6)
+                            .map(|k| format!("Action {tok}-{k}: {}", "A".repeat(200)))
+                            .collect();
+                        json!({
+                            "source_token": tok,
+                            "summary": format!("Summary {tok}: {}", "S".repeat(380)),
+                            "open_actions": actions,
+                            "unclear": [
+                                format!("Unclear 1 {tok}: {}", "U".repeat(120)),
+                                format!("Unclear 2 {tok}: {}", "V".repeat(120)),
+                            ],
+                        })
+                    })
+                    .collect();
+                (
+                    200,
+                    json!({
+                        "choices": [{ "finish_reason": "stop", "message": { "content": json!({ "events": events }).to_string() } }],
+                        "usage": { "prompt_tokens": 1800, "completion_tokens": 450 }
+                    })
+                    .to_string(),
+                )
+            },
+        );
+        write_test_ai_json(&profile.0, addr);
+
+        let conn = create_test_mail_db(&profile.0);
+        let big_single = "Unique clause detail for single-chunk extraction.\n".repeat(190);
+        let cjk_mid = "合約條款確認與付款期限審查明細紀錄。\n".repeat(95);
+        let mod_body = "Deliverable schedule and review notes.\n".repeat(45);
+
+        let mut big_sel = Vec::new();
+        let mut cjk_sel = Vec::new();
+        let mut mod_sel = Vec::new();
+        let mut short_100_sel = Vec::new();
+        for i in 0..25_i64 {
+            let big_id = format!("m-w2b-big-{i:02}");
+            let cjk_id = format!("m-w2b-cjk-{i:02}");
+            let mod_id = format!("m-w2b-mod-{i:02}");
+            for (uid_off, id, body) in [
+                (100, &big_id, format!("Big {i}: {big_single}")),
+                (200, &cjk_id, format!("案號{i}: {cjk_mid}")),
+                (300, &mod_id, format!("Mod {i}: {mod_body}")),
+            ] {
+                conn.execute(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+                     VALUES (?1, 'acct-1', 'INBOX', ?2, 1, ?3, ?4, 's', 'Alice <alice@example.invalid>', '[]', '[]', ?5, ?6, ?7, 1, 'header', 'Alice', 'alice@example.invalid')",
+                    params![
+                        id,
+                        uid_off + i,
+                        format!("th-{id}"),
+                        format!("Subj {id}"),
+                        format!("2026-06-03T10:{:02}:00Z", i),
+                        1_780_200_000_000_i64 + i * 1000,
+                        body
+                    ],
+                )
+                .unwrap();
+            }
+            big_sel.push(json!({ "accountId": "acct-1", "messageId": big_id, "phase": "main" }));
+            cjk_sel.push(json!({ "accountId": "acct-1", "messageId": cjk_id, "phase": "main" }));
+            mod_sel.push(json!({ "accountId": "acct-1", "messageId": mod_id, "phase": "main" }));
+        }
+        for i in 0..100_i64 {
+            let sid = format!("m-w2b-short-{i:03}");
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, cc_json, date_iso, list_sort_ts, text_body, body_complete, date_source, from_display_name, from_address)
+                 VALUES (?1, 'acct-1', 'INBOX', ?2, 1, ?3, ?4, 's', 'Alice <alice@example.invalid>', '[]', '[]', ?5, ?6, ?7, 1, 'header', 'Alice', 'alice@example.invalid')",
+                params![
+                    sid,
+                    400 + i,
+                    format!("th-{sid}"),
+                    format!("Short {i}"),
+                    format!("2026-06-04T{:02}:{:02}:00Z", i / 60, i % 60),
+                    1_780_300_000_000_i64 + i * 1000,
+                    format!("Short update {i}: confirm Friday invoice approval and reply if schedule changed.")
+                ],
+            )
+            .unwrap();
+            short_100_sel.push(json!({ "accountId": "acct-1", "messageId": sid, "phase": "main" }));
+        }
+        drop(conn);
+
+        let mut host = SecretMapHost {
+            profile: profile.0.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+        let ctx = handle_prepare(
+            &mut host,
+            &json!({
+                "contextOnly": true,
+                "selection": { "messages": [mod_sel[0].clone()], "expandThreads": false },
+                "options": { "title": "W2bCtx", "language": "en", "displayTimezone": "UTC" }
+            }),
+        )
+        .unwrap();
+        let ctx_tok = ctx["manifestToken"].clone();
+
+        // 1. Over-call-count 25-msg case is rejected cleanly at prepare (0 AI calls).
+        let prep_calls = handle_prepare(
+            &mut host,
+            &json!({
+                "manifestToken": ctx_tok,
+                "selection": { "messages": big_sel, "expandThreads": false },
+                "options": { "title": "W2bCalls", "language": "en", "displayTimezone": "UTC", "mode": "case" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            prep_calls["processing"]["planned"], false,
+            "prep_calls={prep_calls}"
+        );
+        assert_eq!(prep_calls["budget"]["kind"], "call-count");
+        assert_eq!(prep_calls["budget"]["actual"], CALLS_LIMIT + 1);
+        let gen_calls_err = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_calls["manifestToken"],
+                "optionsDigest": prep_calls["optionsDigest"],
+                "acceptPartial": true,
+                "reviewed": true
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(gen_calls_err.code, "timeline-budget");
+        assert_eq!(req_count.load(Ordering::SeqCst), 0);
+
+        // 2. Over-token 25-msg CJK case is rejected cleanly at prepare (0 AI calls).
+        let prep_tokens = handle_prepare(
+            &mut host,
+            &json!({
+                "manifestToken": prep_calls["manifestToken"],
+                "selection": { "messages": cjk_sel, "expandThreads": false },
+                "options": { "title": "W2bTokens", "language": "zh-Hant", "displayTimezone": "UTC", "mode": "case" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            prep_tokens["processing"]["planned"], false,
+            "prep_tokens={prep_tokens}"
+        );
+        assert_eq!(prep_tokens["budget"]["kind"], "input-tokens");
+        let gen_tok_err = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_tokens["manifestToken"],
+                "optionsDigest": prep_tokens["optionsDigest"],
+                "acceptPartial": true,
+                "reviewed": true
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(gen_tok_err.code, "timeline-budget");
+        assert_eq!(req_count.load(Ordering::SeqCst), 0);
+
+        // 3. Passing 25-msg case runs Map-Reduce (5 leaves + 1 reduce = 6 case calls <= 6 reserved) to completion.
+        let prep_ok = handle_prepare(
+            &mut host,
+            &json!({
+                "manifestToken": prep_tokens["manifestToken"],
+                "selection": { "messages": mod_sel, "expandThreads": false },
+                "options": { "title": "W2bOk", "language": "en", "displayTimezone": "UTC", "mode": "case" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(prep_ok["processing"]["planned"], true, "prep_ok={prep_ok}");
+        assert!(prep_ok.get("budget").is_none());
+        let reserved_case = {
+            let st = state_for_profile(Some(&profile.0)).unwrap();
+            let lock = st.lock().unwrap();
+            let entry = lock
+                .manifests
+                .get(prep_ok["manifestToken"].as_str().unwrap())
+                .unwrap();
+            crate::extract::est_case_calls_for_sources(&entry.sources)
+        };
+        let gen_ok = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_ok["manifestToken"],
+                "optionsDigest": prep_ok["optionsDigest"],
+                "acceptPartial": false,
+                "reviewed": true
+            }),
+        )
+        .unwrap();
+        let ev_ok = wait_job_terminal(&mut host, gen_ok["jobId"].as_str().unwrap());
+        assert_eq!(ev_ok["phase"], "completed", "ev_ok={ev_ok}");
+        let actual_case = case_calls.load(Ordering::SeqCst);
+        assert!(
+            (4..=reserved_case).contains(&actual_case),
+            "expected actual case calls in 4..={reserved_case}, got {actual_case}"
+        );
+        assert!(ev_ok["calls"].as_u64().unwrap() <= CALLS_LIMIT as u64);
+
+        // 4. 100 short messages in Case mode preserve high capacity (no false call/token rejection).
+        case_calls.store(0, Ordering::SeqCst);
+        let prep_short = handle_prepare(
+            &mut host,
+            &json!({
+                "manifestToken": prep_ok["manifestToken"],
+                "selection": { "messages": short_100_sel, "expandThreads": false },
+                "options": { "title": "W2bShort100", "language": "en", "displayTimezone": "UTC", "mode": "case" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            prep_short["processing"]["planned"], true,
+            "prep_short={prep_short}"
+        );
+        assert!(prep_short.get("budget").is_none());
+        let reserved_short = {
+            let st = state_for_profile(Some(&profile.0)).unwrap();
+            let lock = st.lock().unwrap();
+            let entry = lock
+                .manifests
+                .get(prep_short["manifestToken"].as_str().unwrap())
+                .unwrap();
+            crate::extract::est_case_calls_for_sources(&entry.sources)
+        };
+        assert!(
+            reserved_short <= 6,
+            "expected <=6 case calls for 100 short messages, got {reserved_short}"
+        );
+        let gen_short = handle_generate(
+            &mut host,
+            &json!({
+                "manifestToken": prep_short["manifestToken"],
+                "optionsDigest": prep_short["optionsDigest"],
+                "acceptPartial": false,
+                "reviewed": true
+            }),
+        )
+        .unwrap();
+        let ev_short = wait_job_terminal(&mut host, gen_short["jobId"].as_str().unwrap());
+        assert_eq!(ev_short["phase"], "completed", "ev_short={ev_short}");
+        assert!(case_calls.load(Ordering::SeqCst) <= reserved_short);
+        assert!(ev_short["calls"].as_u64().unwrap() <= 12);
 
         stop_concurrent_http_test_server(addr, &stop, server);
     }
