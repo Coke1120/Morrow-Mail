@@ -1080,9 +1080,10 @@ async function runW23Checks() {
         tlDoc.getElementById('timeline-close').click();
 
         failNextPrepare = true;
-        await tl.open({ id: 'm12', accountId: 'a2', subject: 'Account 2 Failed Open' });
-        rejectNextPrepare(Object.assign(new Error('Timeline operation failed'), { code: 'ai-consent-required' }));
+        const pOpen12 = tl.open({ id: 'm12', accountId: 'a2', subject: 'Account 2 Failed Open' });
         await new Promise(r => setTimeout(r, 5));
+        rejectNextPrepare(Object.assign(new Error('Timeline operation failed'), { code: 'ai-consent-required' }));
+        await pOpen12;
         failNextPrepare = true;
         tlDoc.getElementById('timeline-mode').value = 'case';
         tlDoc.getElementById('timeline-mode').dispatchEvent(new tlWin.Event('change'));
