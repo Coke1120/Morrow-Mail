@@ -35,6 +35,7 @@ function createScenarioHarness() {
   return `(() => {
     const state = {
       progressCb: null,
+      prepareCalls: [],
       failOpenPrepare: false,
       holdCasePrepare: false,
       failCasePrepare: false,
@@ -103,6 +104,7 @@ function createScenarioHarness() {
             return { success: false, error: { code: "ai-consent-required", calls: 0 } };
           }
           const msg = p.selection?.messages?.[0] || {};
+          state.prepareCalls.push(msg.messageId || "");
           const acc = msg.accountId || "acc-a";
           return {
             success: true,
@@ -155,6 +157,21 @@ function createScenarioHarness() {
           const doc = state.savedDocs[p.id];
           if (!doc) return { success: false, error: { code: "timeline-not-found" } };
           return { success: true, data: doc };
+        }
+        if (ch === "timeline:source") {
+          return {
+            success: true,
+            data: {
+              subject: "Account A Secret Source",
+              from: "a@acc-a.test",
+              to: [],
+              cc: [],
+              date: "2026-12-16T00:00:00Z",
+              dateSource: "Header Date",
+              complete: true,
+              text: "Confidential Account A cached body",
+            },
+          };
         }
         if (ch === "timeline:generate") {
           if (state.holdGenerate) {
@@ -234,6 +251,9 @@ async function runAssertions(evalPage) {
     document.getElementById("timeline-mode").value = "case";
     document.getElementById("timeline-mode").dispatchEvent(new Event("change"));
     await wait(20);
+    document.querySelector("#timeline-selection .timeline-source-button").click();
+    await wait(20);
+    const accASourceBeforeClose = document.getElementById("timeline-source-content").textContent;
     document.getElementById("timeline-search").value = "secret";
     document.getElementById("timeline-search-button").click();
     await wait(20);
@@ -249,24 +269,43 @@ async function runAssertions(evalPage) {
     await wait(260);
 
     await tl.open({ id: "msg-b2", accountId: "acc-b", subject: "Account B Reopen", from: "b@acc-b.test" });
-    const hiddenWhileCancelling = document.getElementById("timeline-form").hidden;
+    const blockedWhileCancelling = {
+      formHidden: document.getElementById("timeline-form").hidden,
+      sourceHidden: document.getElementById("timeline-source").hidden,
+      sourceContentText: document.getElementById("timeline-source-content").textContent,
+    };
     state.cancelHolders.shift().resolve({ success: true, data: {} });
     await wait(10);
     await state.progressCb({ jobId: "job-cancel-1", phase: "cancelled", code: "timeline-cancelled", calls: 0 });
     await wait(20);
     const afterCancelProgress = {
       formHidden: document.getElementById("timeline-form").hidden,
+      generateDisabled: document.getElementById("timeline-generate").disabled,
       busyHidden: document.getElementById("timeline-busy").hidden,
       cancelHidden: document.getElementById("timeline-cancel").hidden,
       selCount: document.getElementById("timeline-selection").children.length,
       candCount: document.getElementById("timeline-candidates").children.length,
       keywordsVal: document.getElementById("timeline-keywords").value,
+      threadScope: document.getElementById("timeline-thread-scope").textContent,
+      caseTitle: document.getElementById("timeline-case-title").value,
+      sourceHidden: document.getElementById("timeline-source").hidden,
+      sourceContentLen: document.getElementById("timeline-source-content").children.length,
+      sourceContentText: document.getElementById("timeline-source-content").textContent,
       status: document.getElementById("timeline-status").textContent,
+    };
+    document.getElementById("timeline-mode").value = "case";
+    document.getElementById("timeline-mode").dispatchEvent(new Event("change"));
+    await wait(20);
+    const afterCancelCaseSwitch = {
+      caseHidden: document.getElementById("timeline-case").hidden,
+      selCount: document.getElementById("timeline-selection").children.length,
+      caseScope: document.getElementById("timeline-case-scope").textContent,
+      caseText: document.getElementById("timeline-case").textContent,
     };
     document.getElementById("timeline-close").click();
     await wait(260);
 
-    // --- Bug 2b: Close & reopen during starting -> progress phase=failed must restore #timeline-form.hidden = false ---
+    // --- Bug 2b: Close & reopen during starting -> progress phase=failed must initialize reopened email ---
     await tl.open({ id: "msg-b3", accountId: "acc-b", subject: "Reopen Failed", from: "b@acc-b.test" });
     document.getElementById("timeline-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await wait(20);
@@ -283,14 +322,25 @@ async function runAssertions(evalPage) {
     await wait(20);
     const afterFailProgress = {
       formHidden: document.getElementById("timeline-form").hidden,
+      generateDisabled: document.getElementById("timeline-generate").disabled,
       busyHidden: document.getElementById("timeline-busy").hidden,
       cancelHidden: document.getElementById("timeline-cancel").hidden,
+      threadScope: document.getElementById("timeline-thread-scope").textContent,
+      caseTitle: document.getElementById("timeline-case-title").value,
+      sourceContentText: document.getElementById("timeline-source-content").textContent,
       status: document.getElementById("timeline-status").textContent,
+    };
+    document.getElementById("timeline-mode").value = "case";
+    document.getElementById("timeline-mode").dispatchEvent(new Event("change"));
+    await wait(20);
+    const afterFailCaseSwitch = {
+      caseHidden: document.getElementById("timeline-case").hidden,
+      caseText: document.getElementById("timeline-case").textContent,
     };
     document.getElementById("timeline-close").click();
     await wait(260);
 
-    // --- Bug 2c: Close & reopen during starting -> timeline:generate rejects before jobId -> must restore #timeline-form.hidden = false ---
+    // --- Bug 2c: Close & reopen during starting -> timeline:generate rejects before jobId -> must initialize reopened email ---
     await tl.open({ id: "msg-b5", accountId: "acc-b", subject: "Generate Reject", from: "b@acc-b.test" });
     document.getElementById("timeline-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await wait(20);
@@ -302,11 +352,83 @@ async function runAssertions(evalPage) {
     await wait(20);
     const afterGenerateReject = {
       formHidden: document.getElementById("timeline-form").hidden,
+      generateDisabled: document.getElementById("timeline-generate").disabled,
       busyHidden: document.getElementById("timeline-busy").hidden,
       cancelHidden: document.getElementById("timeline-cancel").hidden,
+      threadScope: document.getElementById("timeline-thread-scope").textContent,
+      caseTitle: document.getElementById("timeline-case-title").value,
+      sourceContentText: document.getElementById("timeline-source-content").textContent,
+      status: document.getElementById("timeline-status").textContent,
+    };
+    document.getElementById("timeline-mode").value = "case";
+    document.getElementById("timeline-mode").dispatchEvent(new Event("change"));
+    await wait(20);
+    const afterRejectCaseSwitch = {
+      caseHidden: document.getElementById("timeline-case").hidden,
+      caseText: document.getElementById("timeline-case").textContent,
     };
     document.getElementById("timeline-close").click();
     await wait(260);
+
+    // --- Bug 2e: Close & reopen -> completed progress whose load() fails must initialize reopened email ---
+    await tl.open({ id: "msg-b9a", accountId: "acc-a", subject: "Completed Load Fail Seed", from: "a@acc-a.test" });
+    document.getElementById("timeline-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await wait(20);
+    state.generateHolders.shift().resolve({ success: true, data: { jobId: "job-load-fail-1" } });
+    await wait(20);
+    document.getElementById("timeline-close").click();
+    await wait(260);
+    await tl.open({ id: "msg-b9", accountId: "acc-b", subject: "Completed Load Fail Reopen", from: "b@acc-b.test" });
+    state.cancelHolders.shift().resolve({ success: true, data: {} });
+    await wait(10);
+    await state.progressCb({ jobId: "job-load-fail-1", phase: "completed", timelineId: "tl-missing" });
+    await wait(20);
+    const afterCompletedLoadFail = {
+      formHidden: document.getElementById("timeline-form").hidden,
+      generateDisabled: document.getElementById("timeline-generate").disabled,
+      threadScope: document.getElementById("timeline-thread-scope").textContent,
+      caseTitle: document.getElementById("timeline-case-title").value,
+      status: document.getElementById("timeline-status").textContent,
+    };
+    document.getElementById("timeline-close").click();
+    await wait(260);
+
+    // --- Bug 2f: Closing dialog again before cancelled or generate-reject settles must not trigger open() or unhide zombie form ---
+    await tl.open({ id: "msg-b10a", accountId: "acc-a", subject: "Close Before Cancel", from: "a@acc-a.test" });
+    document.getElementById("timeline-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await wait(20);
+    state.generateHolders.shift().resolve({ success: true, data: { jobId: "job-close-again-1" } });
+    await wait(20);
+    document.getElementById("timeline-close").click();
+    await wait(260);
+    await tl.open({ id: "msg-b10", accountId: "acc-b", subject: "Reopen Then Close Before Cancel", from: "b@acc-b.test" });
+    document.getElementById("timeline-close").click();
+    await wait(260);
+    state.cancelHolders.shift().resolve({ success: true, data: {} });
+    await wait(10);
+    await state.progressCb({ jobId: "job-close-again-1", phase: "cancelled", code: "timeline-cancelled", calls: 0 });
+    await wait(20);
+    const afterCloseBeforeCancel = {
+      dialogOpen: document.getElementById("timeline-dialog").open,
+      formHidden: document.getElementById("timeline-form").hidden,
+      preparedB10: state.prepareCalls.includes("msg-b10"),
+    };
+
+    await tl.open({ id: "msg-b11a", accountId: "acc-a", subject: "Close Before Reject", from: "a@acc-a.test" });
+    document.getElementById("timeline-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await wait(20);
+    document.getElementById("timeline-close").click();
+    await wait(260);
+    await tl.open({ id: "msg-b11", accountId: "acc-b", subject: "Reopen Then Close Before Reject", from: "b@acc-b.test" });
+    document.getElementById("timeline-close").click();
+    await wait(260);
+    state.generateHolders.shift().reject(Object.assign(new Error("Timeline operation failed"), { code: "timeline-busy" }));
+    await wait(20);
+    const afterCloseBeforeReject = {
+      dialogOpen: document.getElementById("timeline-dialog").open,
+      formHidden: document.getElementById("timeline-form").hidden,
+      preparedB11: state.prepareCalls.includes("msg-b11"),
+    };
 
     // --- Bug 2d: Displayed saved timeline result (stored) must keep #timeline-form.hidden = true ---
     state.holdGenerate = false;
@@ -348,12 +470,19 @@ async function runAssertions(evalPage) {
       afterOpenB,
       duringCasePrepareB,
       afterCaseFailB,
-      hiddenWhileCancelling,
+      accASourceBeforeClose,
+      blockedWhileCancelling,
       afterCancelProgress,
+      afterCancelCaseSwitch,
       hiddenWhileStarting,
       afterFailProgress,
+      afterFailCaseSwitch,
       hiddenBeforeReject,
       afterGenerateReject,
+      afterRejectCaseSwitch,
+      afterCompletedLoadFail,
+      afterCloseBeforeCancel,
+      afterCloseBeforeReject,
       savedResultOpen,
       savedAfterStale,
       completedResultOpen,
@@ -362,6 +491,7 @@ async function runAssertions(evalPage) {
 
   assert.equal(res.accASelBeforeClose, 1);
   assert.equal(res.accACandBeforeClose, 1);
+  assert.match(res.accASourceBeforeClose, /Confidential Account A cached body/);
   assert.equal(res.afterOpenB.selCount, 0, "open() must clear #timeline-selection DOM");
   assert.equal(res.afterOpenB.candCount, 0, "open() must clear #timeline-candidates DOM");
   assert.equal(res.duringCasePrepareB.caseHidden, false);
@@ -372,24 +502,64 @@ async function runAssertions(evalPage) {
   assert.equal(res.afterCaseFailB.candCount, 0, "failed Case prepare must leave #timeline-candidates empty");
   assert.doesNotMatch(res.afterCaseFailB.caseText, /Account A/);
 
-  assert.equal(res.hiddenWhileCancelling, true);
+  assert.equal(res.blockedWhileCancelling.formHidden, true);
+  assert.equal(res.blockedWhileCancelling.sourceHidden, true);
+  assert.equal(res.blockedWhileCancelling.sourceContentText, "", "blocked cross-account open must clear #timeline-source-content DOM");
   assert.equal(res.afterCancelProgress.formHidden, false, "cancelled progress after close+reopen must restore #timeline-form");
+  assert.equal(res.afterCancelProgress.generateDisabled, false, "cancelled progress after close+reopen must initialize reopened email so #timeline-generate is enabled");
   assert.equal(res.afterCancelProgress.busyHidden, true);
   assert.equal(res.afterCancelProgress.cancelHidden, true);
   assert.equal(res.afterCancelProgress.selCount, 0, "restored form after cross-account reopen must not leak prior selection DOM");
   assert.equal(res.afterCancelProgress.candCount, 0, "restored form after cross-account reopen must not leak prior candidate DOM");
   assert.equal(res.afterCancelProgress.keywordsVal, "", "restored form after close+reopen must not leak prior keywords");
-  assert.match(res.afterCancelProgress.status, /Generation cancelled/);
+  assert.match(res.afterCancelProgress.threadScope, /acc-b@example\.test/);
+  assert.equal(res.afterCancelProgress.caseTitle, "Account B Reopen");
+  assert.equal(res.afterCancelProgress.sourceHidden, true);
+  assert.equal(res.afterCancelProgress.sourceContentLen, 0);
+  assert.equal(res.afterCancelProgress.sourceContentText, "");
+  assert.match(res.afterCancelProgress.status, /Generation cancelled.*No AI request was started/);
+  assert.equal(res.afterCancelCaseSwitch.caseHidden, false, "switching #timeline-mode to case after cancelled settlement must show #timeline-case");
+  assert.equal(res.afterCancelCaseSwitch.selCount, 1);
+  assert.match(res.afterCancelCaseSwitch.caseScope, /acc-b@example\.test/);
+  assert.match(res.afterCancelCaseSwitch.caseText, /Account B Message/);
+  assert.doesNotMatch(res.afterCancelCaseSwitch.caseText, /Account A/);
 
   assert.equal(res.hiddenWhileStarting, true);
   assert.equal(res.afterFailProgress.formHidden, false, "failed progress after close+reopen must restore #timeline-form");
+  assert.equal(res.afterFailProgress.generateDisabled, false, "failed progress after close+reopen must enable #timeline-generate");
   assert.equal(res.afterFailProgress.busyHidden, true);
   assert.equal(res.afterFailProgress.cancelHidden, true);
+  assert.match(res.afterFailProgress.threadScope, /acc-b@example\.test/);
+  assert.equal(res.afterFailProgress.caseTitle, "Blocked Starting");
+  assert.equal(res.afterFailProgress.sourceContentText, "");
+  assert.match(res.afterFailProgress.status, /AI output failed validation.*1 AI request was attempted/);
+  assert.equal(res.afterFailCaseSwitch.caseHidden, false, "switching #timeline-mode to case after failed settlement must show #timeline-case");
+  assert.doesNotMatch(res.afterFailCaseSwitch.caseText, /Account A/);
 
   assert.equal(res.hiddenBeforeReject, true);
   assert.equal(res.afterGenerateReject.formHidden, false, "rejected generate after close+reopen must restore #timeline-form");
+  assert.equal(res.afterGenerateReject.generateDisabled, false, "rejected generate after close+reopen must enable #timeline-generate");
   assert.equal(res.afterGenerateReject.busyHidden, true);
   assert.equal(res.afterGenerateReject.cancelHidden, true);
+  assert.match(res.afterGenerateReject.threadScope, /acc-b@example\.test/);
+  assert.equal(res.afterGenerateReject.caseTitle, "Blocked Before Reject");
+  assert.equal(res.afterGenerateReject.sourceContentText, "");
+  assert.match(res.afterGenerateReject.status, /Generation cancelled.*No AI request was started/);
+  assert.equal(res.afterRejectCaseSwitch.caseHidden, false, "switching #timeline-mode to case after generate-reject settlement must show #timeline-case");
+  assert.doesNotMatch(res.afterRejectCaseSwitch.caseText, /Account A/);
+
+  assert.equal(res.afterCompletedLoadFail.formHidden, false);
+  assert.equal(res.afterCompletedLoadFail.generateDisabled, false);
+  assert.match(res.afterCompletedLoadFail.threadScope, /acc-b@example\.test/);
+  assert.equal(res.afterCompletedLoadFail.caseTitle, "Completed Load Fail Reopen");
+  assert.match(res.afterCompletedLoadFail.status, /saved timeline is no longer available/i);
+
+  assert.equal(res.afterCloseBeforeCancel.dialogOpen, false);
+  assert.equal(res.afterCloseBeforeCancel.formHidden, true, "closing dialog again before cancel settlement must not expose zombie form");
+  assert.equal(res.afterCloseBeforeCancel.preparedB10, false, "closing dialog again before cancel settlement must not trigger open()");
+  assert.equal(res.afterCloseBeforeReject.dialogOpen, false);
+  assert.equal(res.afterCloseBeforeReject.formHidden, true, "closing dialog again before generate reject must not expose zombie form");
+  assert.equal(res.afterCloseBeforeReject.preparedB11, false, "closing dialog again before generate reject must not trigger open()");
 
   assert.equal(res.savedResultOpen.formHidden, true);
   assert.equal(res.savedResultOpen.exportsHidden, false);

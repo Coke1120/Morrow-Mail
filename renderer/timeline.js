@@ -19,6 +19,7 @@
     let source = null, defaults = null, prepared = null, jobId = null, stored = null, serial = 0, listSerial = 0;
     let working = false, starting = false, earlyProgress = null, cancelRequested = false, cancelling = false, preparationFailed = false;
     let origin = null, selected = new Map(), candidates = [], searchSerial = 0, evidenceSerial = 0, sourceTrigger = null;
+    let pendingEmail = null;
     const caseMode = () => node("timeline-mode").value === "case";
     function createCenterLoader(labelText) {
       const pending = document.createElement("div");
@@ -92,6 +93,7 @@
         ? ` ${error.calls} AI request${error.calls === 1 ? " was" : "s were"} attempted. Data may already have reached the saved provider and cannot be recalled. Retrying sends the reviewed mail again.`
         : " No AI request was started for this attempt.";
       status(text);
+      return text;
     }
     function element(tag, text, className) {
       const value = document.createElement(tag);
@@ -306,6 +308,7 @@
       node("timeline-search").value = "";
       node("timeline-search-status").textContent = "";
       node("timeline-source").hidden = true;
+      node("timeline-source-content").replaceChildren();
       node("timeline-description").textContent = "Use this message and its downloaded thread. No older mail is fetched.";
       node("timeline-case-title").value = "";
       node("timeline-keywords").value = "";
@@ -314,13 +317,24 @@
       node("timeline-partial-choice").hidden = true;
       node("timeline-history").open = false;
     }
-    async function open(email) {
+    async function settleFormAfterStop(priorNotice = "") {
+      if (dialog.open && !stored && !source && pendingEmail) {
+        const next = pendingEmail;
+        pendingEmail = null;
+        await open(next, priorNotice);
+        return true;
+      }
+      if (!stored && source) node("timeline-form").hidden = false;
+      return false;
+    }
+    async function open(email, priorNotice = "") {
       if (!email?.id || !email.accountId) return;
       openDialog("timeline-dialog");
       if (working || starting || jobId) {
         if (!stored && (!source || starting || jobId)) {
           node("timeline-form").hidden = true;
           if (!source) {
+            pendingEmail = email;
             origin = null;
             defaults = null;
             prepared = null;
@@ -334,6 +348,7 @@
         buttons();
         return;
       }
+      pendingEmail = null;
       const current = ++serial;
       sourceToken = null;
       source = { messages: [{ accountId: email.accountId, messageId: email.id }], expandThreads: true };
@@ -346,22 +361,35 @@
       prepared = null; preparationFailed = false;
       node("timeline-contacts").value = contacts(email).join("\n");
       renderResult(null);
-      working = true; buttons(); status("Checking downloaded mail and AI permission. No AI request is made.");
+      const noticePrefix = priorNotice ? `${priorNotice} ` : "";
+      const withNotice = text => `${noticePrefix}${text}`;
+      working = true; buttons(); status(withNotice("Checking downloaded mail and AI permission. No AI request is made."));
       try {
         const value = await prepare(current);
         if (value) {
           origin.seedMessages = value.messages || [{ messageId: email.id, accountId: email.accountId, subject: email.subject, from: email.from, date: email.date, complete: true, phase: "main" }];
           selected = new Map(origin.seedMessages.map(mail => [mail.messageId, { ...mail, phase: "main" }]));
         }
-        if (value?.allowed && !value.budget && value.coverage.included_message_count) status("Choose Generate to send these downloaded messages and your focus to the saved AI destination.");
-      } catch (error) { if (serial === current) report({ ...error, calls: 0 }); }
+        if (value?.allowed && !value.budget && value.coverage.included_message_count) status(withNotice("Choose Generate to send these downloaded messages and your focus to the saved AI destination."));
+        else if (value && priorNotice && serial === current) status(withNotice(node("timeline-status").textContent));
+      } catch (error) {
+        if (serial === current) {
+          const text = report({ ...error, calls: 0 });
+          if (priorNotice) status(withNotice(text));
+        }
+      }
       finally { if (serial === current) { working = false; buttons(); if (dialog.open) node("timeline-keywords").focus(); } }
-      if (serial === current) await savedList().catch(report);
+      if (serial === current) await savedList().catch(error => {
+        if (serial !== current) return;
+        const text = report(error);
+        if (priorNotice) status(withNotice(text));
+      });
     }
     function address(value) { return value ? `${value.name ? `${value.name} ` : ""}<${value.address}>` : "Unknown sender"; }
     function renderResult(value) {
       evidenceSerial++; node("timeline-source").hidden = true; node("timeline-source-content").replaceChildren();
       stored = value;
+      if (stored) pendingEmail = null;
       node("timeline-form").hidden = !!stored;
       node("timeline-export-confirm").checked = false;
       node("timeline-exports").hidden = !stored;
@@ -455,7 +483,7 @@
       catch (error) { cancelling = false; buttons(); throw error; }
     }
     function dismissed() {
-      serial++; prepared = null; source = null; sourceToken = null; listSerial++;
+      serial++; prepared = null; source = null; sourceToken = null; pendingEmail = null; listSerial++;
       searchSerial++; evidenceSerial++; node("timeline-source").hidden = true;
       setBusyOverlay("");
       const searchBtn = node("timeline-search-button");
@@ -476,14 +504,22 @@
         if (value.phase === "completed") {
           buttons();
           if (dialog.open) {
-            try { await load(value.timelineId); await savedList(); }
-            catch (error) { if (!stored) node("timeline-form").hidden = false; throw error; }
+            const expected = serial + 1;
+            try {
+              await load(value.timelineId);
+              if (serial <= expected) await savedList();
+            } catch (error) {
+              if (serial > expected) return;
+              const priorNotice = report(error);
+              const reopened = await settleFormAfterStop(priorNotice);
+              if (!reopened) buttons();
+            }
           }
         } else {
           if (["timeline-source-changed", "timeline-manifest"].includes(value.code)) node("timeline-processing").hidden = true;
-          if (!stored) node("timeline-form").hidden = false;
-          buttons();
-          report({ code: value.code || "timeline-cancelled", budget: value.budget, calls: value.calls, validation: value.validation });
+          const priorNotice = report({ code: value.code || "timeline-cancelled", budget: value.budget, calls: value.calls, validation: value.validation });
+          const reopened = await settleFormAfterStop(priorNotice);
+          if (!reopened) buttons();
         }
       } else if (!cancelling && !cancelRequested) {
         const phaseLabel = value.phase === "merging" ? "Consolidating validated summaries" : "Extracting downloaded messages";
@@ -547,6 +583,7 @@
       if (node("timeline-generate").disabled) return;
       const current = ++serial;
       let submitted = false;
+      let settleNotice = "";
       working = true; buttons(); status("Preparing downloaded messages…"); setBusyOverlay("Preparing downloaded messages…");
       try {
         const value = caseMode() ? prepared : await prepare(current);
@@ -559,18 +596,30 @@
         jobId = result.jobId;
         if (serial === current) { status("Starting timeline extraction…"); setBusyOverlay("Starting timeline extraction…"); }
       } catch (error) {
-        if (serial === current) { setBusyOverlay(""); report({ ...error, calls: 0 }); }
-        else if (submitted && dialog.open && !jobId) { setBusyOverlay(""); report(cancelRequested ? { code: "timeline-cancelled", calls: 0 } : { ...error, calls: 0 }); }
+        if (serial === current) { setBusyOverlay(""); settleNotice = report({ ...error, calls: 0 }); }
+        else if (submitted && dialog.open && !jobId) { setBusyOverlay(""); settleNotice = report(cancelRequested ? { code: "timeline-cancelled", calls: 0 } : { ...error, calls: 0 }); }
       }
       finally {
         if (serial === current || submitted) {
           working = false;
           starting = false;
-          if (!jobId) { cancelRequested = false; cancelling = false; earlyProgress = null; setBusyOverlay(""); if (!stored) node("timeline-form").hidden = false; }
+          if (!jobId) {
+            if (submitted && !settleNotice && cancelRequested && dialog.open) settleNotice = report({ code: "timeline-cancelled", calls: 0 });
+            cancelRequested = false;
+            cancelling = false;
+            earlyProgress = null;
+            setBusyOverlay("");
+            if (!submitted && !stored && source) node("timeline-form").hidden = false;
+          }
           buttons();
         }
       }
       if (!submitted) return;
+      if (!jobId) {
+        const reopened = await settleFormAfterStop(settleNotice);
+        if (!reopened) buttons();
+        return;
+      }
       const pendingProgress = earlyProgress;
       earlyProgress = null;
       if (pendingProgress) await progress(pendingProgress).catch(err => { if (serial === current) report(err); });
