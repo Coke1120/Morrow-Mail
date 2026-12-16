@@ -189,7 +189,7 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
     event.preventDefault();
     if (saveRequest) cancelSave();
     else if (!busy) dismiss();
-  });
+  }, true);
   return {
     add(email, file) {
       if (dialog.open) return;
