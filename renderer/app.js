@@ -398,6 +398,7 @@ let signatureDeleteToken = 0;
 let activeSignatureDeleteToken = 0;
 let searchReturnOutbox = false;
 let scheduledGen = 0;
+let scheduledDialogGen = 0;
 let scheduledPending = null;
 let scheduledRequestKey = "";
 let scheduledDirty = false;
@@ -816,6 +817,16 @@ function mboxJobFinished(job) {
   return !!job && !job.running && (job.status === "completed" || job.status === "completed_with_errors");
 }
 
+function handleMboxImportCancel(event) {
+  if (mboxReview) mboxReview.openingDestination = null;
+  if (mboxReview?.job?.running || mboxReview?.starting) {
+    event.preventDefault();
+    if (mboxReview?.job?.running) guard(closeMboxImport);
+    return true;
+  }
+  return false;
+}
+
 async function openMboxImport(folderId, format = "mbox") {
   await loadLocalFolders();
   const dialog = $("mbox-import");
@@ -847,10 +858,7 @@ async function openMboxImport(folderId, format = "mbox") {
       const discarded = await call("mail:mboxDiscard", { jobId: job.id, confirmed: true });
       if (mboxJobSelected(current, job)) { current.job = discarded; paintMboxImport(); }
     }));
-    dialog.addEventListener("cancel", event => {
-      if (mboxReview) mboxReview.openingDestination = null;
-      if (mboxReview?.job?.running) { event.preventDefault(); guard(closeMboxImport); }
-    });
+    dialog.addEventListener("cancel", handleMboxImportCancel, true);
     dialog.addEventListener("close", () => {
       if (dialog.open) return;
       const current = mboxReview; if (!current) return;
@@ -1485,6 +1493,21 @@ function paintLocalTransferFolders() {
   captureTransferFolderChoice(session);
 }
 
+function handleLocalTransferCancel(event) {
+  if (localTransfer?.running) {
+    cancelCrossMailboxMoveIntent(
+      localTransfer,
+      "Stop requested. Remaining Gmail Trash actions are cancelled; destination copies stay. A started request cannot be recalled."
+    );
+    event.preventDefault();
+    localTransfer.stop = true;
+    $("local-transfer-status").textContent = "Stopping after the current message. A started upload or server move cannot be recalled.";
+    return true;
+  }
+  cancelCrossMailboxMoveIntent(localTransfer);
+  return false;
+}
+
 async function openLocalTransfer(messages, mode) {
   if (localTransfer?.running) { showStatus("Finish the current transfer before opening another review.", true); return; }
   const generation = ++localTransferOpenGeneration, trigger = document.activeElement;
@@ -1533,10 +1556,7 @@ async function openLocalTransfer(messages, mode) {
         closeDialog("local-transfer");
       }
     });
-    dialog.addEventListener("cancel", event => {
-      cancelCrossMailboxMoveIntent(localTransfer);
-      if (localTransfer?.running) { event.preventDefault(); localTransfer.stop = true; $("local-transfer-status").textContent = "Stopping after the current message. A started upload or server move cannot be recalled."; }
-    });
+    dialog.addEventListener("cancel", handleLocalTransferCancel, true);
     dialog.addEventListener("close", () => {
       // A native close event can arrive after this dialog has reopened.
       // It belongs to the older session and cannot retire the new review.
@@ -12931,9 +12951,11 @@ function onTranslateEvent(event) {
 function stopTranslate() {
   const current = state.translate;
   if (!current || !current.pending) return;
+  current.cancelled = true;
   current.pending = false;
   current.error = current.error || "Translation cancelled.";
   call("mail:translateCancel", { reqId: current.reqId }).catch(() => {});
+  if (current.windowOpen) reportTranslation(current.reqId, current.error);
 }
 
 function reportTranslation(reqId, message) {
@@ -12980,28 +13002,44 @@ async function startTranslate(email) {
     openError: "",
     windowOpen: false,
     pending: true,
+    cancelled: false,
     current: 0,
     total: nodes.length,
   };
   state.translate = view;
   paintTranslation();
+  let windowOpened = false;
   try {
     await openTranslationWindow(view);
-    if (state.translate === view) view.windowOpen = true;
+    windowOpened = true;
+    if (state.translate === view && !view.cancelled) view.windowOpen = true;
   } catch (error) {
-    if (state.translate !== view) return;
+    if (state.translate !== view || view.cancelled) return;
     view.openError = error instanceof Error ? error.message : String(error);
   }
+  if (state.translate !== view || view.cancelled) {
+    view.pending = false;
+    view.error = view.error || "Translation cancelled.";
+    if (windowOpened) reportTranslation(reqId, view.error);
+    return;
+  }
   paintTranslation();
-  if (state.translate !== view) return;
   try {
     const startPayload = { reqId, targetLanguage: code, nodes };
     if (email && typeof email.accountId === "string" && email.accountId) {
       startPayload.accountId = email.accountId;
     }
     await call("mail:translateStart", startPayload);
+    if (state.translate !== view || view.cancelled) {
+      call("mail:translateCancel", { reqId }).catch(() => {});
+      if (windowOpened) reportTranslation(reqId, view.error || "Translation cancelled.");
+      return;
+    }
   } catch (error) {
-    if (state.translate !== view) return;
+    if (state.translate !== view || view.cancelled) {
+      if (windowOpened) reportTranslation(reqId, view.error || "Translation cancelled.");
+      return;
+    }
     const message = error instanceof Error ? error.message : String(error);
     view.pending = false;
     view.error = message;
@@ -13014,10 +13052,12 @@ async function cancelTranslate() {
   const current = state.translate;
   if (!current || !current.pending) return;
   const reqId = current.reqId;
+  current.cancelled = true;
   current.pending = false;
   current.error = "Translation cancelled.";
   paintTranslation();
   await call("mail:translateCancel", { reqId });
+  if (current.windowOpen) reportTranslation(reqId, current.error);
 }
 
 function threadCalendarTime(iso, now) {
@@ -15742,10 +15782,10 @@ function rememberSelection(preferredId) {
     const unavailable = source && !accounts.some(account => account.id === source.accountId);
     if (previous === state.accountId && wasAggregate === state.allInbox && !unavailable) return;
     readerHistory?.reset();
-    invalidateReaderOpen();
+    const wasBusy = invalidateReaderOpenWasBusy();
     state.email = null;
     state.thread = [];
-    if (state.view === "mail") renderReader(false);
+    if (state.view === "mail" || wasBusy) renderReader(false);
   };
   const accounts = mailAccounts();
   if (!state.accounts.length) {
@@ -18800,7 +18840,7 @@ async function selectAggregateMail(view, historyContext = null) {
   clearSearchDateRange();
   const navigation = ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
-  invalidateReaderOpen();
+  const wasBusy = invalidateReaderOpenWasBusy();
   if (!staying) {
     state.email = null;
     state.thread = [];
@@ -18825,7 +18865,7 @@ async function selectAggregateMail(view, historyContext = null) {
   if (state.view === "folders") paintProviderPage();
   syncRemove();
   if (historyContext) restoreReaderHistoryFilters(historyContext);
-  if (!staying || state.email) renderReader(false);
+  if (!staying || state.email || wasBusy) renderReader(false);
   if (!undoOpIds && !sendTimer) showStatus("");
   await loadList(false, historyContext?.offset, historyContext ? { cacheOnly: true, restoreOffset: true } : undefined);
   if (navigation === mailboxNavigationGen && state.allInbox && (!wasAllInbox || wasOutbox || snoozedMode !== "all" || snoozeDirty)) {
@@ -18990,7 +19030,8 @@ async function restoreReaderHistoryEntry(entry, notice = "") {
     && (state.allInbox ? aggregateMailView() : "") === entry.aggregate;
   const sameView = ownsView() && entry.scope === currentMailListScope() && state.listOffset === entry.offset
     && currentListFilter() === entry.listFilter && JSON.stringify(state.listSort) === JSON.stringify(entry.listSort);
-  invalidateReaderOpen();
+  const wasBusy = invalidateReaderOpenWasBusy();
+  if (sameView && wasBusy) renderReader(false);
   let navigation = mailboxNavigationGen, generation = openGen, listGeneration = listGen;
   const current = () => navigation === mailboxNavigationGen && generation === openGen && listGeneration === listGen && ownsView();
   try {
@@ -19120,6 +19161,15 @@ function invalidateReaderOpen() {
   pendingOpenBody = false;
   const previews = new Set(activeBodyTargets().filter(target => target.peek).map(target => target.identity.key));
   for (const key of bodyNotices.keys()) if (!previews.has(key)) bodyNotices.delete(key);
+}
+
+function invalidateReaderOpenWasBusy() {
+  const pane = typeof $ === "function" ? $("reader") : null;
+  const busy = !!(pendingOpenBody
+    || pane?.getAttribute?.("aria-busy") === "true"
+    || pane?.querySelector?.(":scope > .body-pending"));
+  invalidateReaderOpen();
+  return busy;
 }
 
 function abandonOpen(emailId, message) {
@@ -19365,7 +19415,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   }
   const openedUnread = !!(known && known.unread);
   if (known && known.outbox) {
-    invalidateReaderOpen();
+    if (invalidateReaderOpenWasBusy()) renderReader(false);
     const generation = ++openGen;
     const rows = await call("mail:listScheduled", { id: known.id, accountId: known.accountId });
     if (generation !== openGen || !state.outbox) return;
@@ -23964,6 +24014,7 @@ async function readScheduled(request) {
   const gen = scheduledGen += 1;
   setButtonBusy("scheduled-refresh", true, "is-fetching");
   const showDialogSpinner = !!(request.includeRows && !request.outbox && $("scheduled-dialog")?.open && !scheduledRecords.length);
+  const dialogGen = showDialogSpinner ? (scheduledDialogGen += 1) : 0;
   if (showDialogSpinner) setScheduledLoading(true);
   try {
     const data = await call("mail:listScheduled", { summary: true, ...request, limit: 200 });
@@ -24042,7 +24093,7 @@ async function readScheduled(request) {
     item.appendChild(retry);
     $("scheduled").appendChild(item);
   } finally {
-    if (showDialogSpinner && gen === scheduledGen) setScheduledLoading(false);
+    if (showDialogSpinner && dialogGen === scheduledDialogGen) setScheduledLoading(false);
     setButtonBusy("scheduled-refresh", false, "is-fetching");
   }
 }
@@ -26685,7 +26736,7 @@ function repaintClockSurfaces() {
   if (state.view === "log" && $("log-lines")) filterSupportLog();
   if ($("mail-ooo")) paintMailVacation();
   if (brainIsOpen() && $("brain-status")) paintBrain(brainSnapshot, brainView);
-  if (state.view === "agent" && agentPaintPayload && $("agent-status")) paintAgent(agentPaintPayload, "");
+  if (state.view === "agent" && agentPaintPayload && $("agent-status") && !agentChatBusy) paintAgent(agentPaintPayload, "");
 }
 
 async function toggleAccountFolders(accountId) {
@@ -29159,6 +29210,11 @@ async function loadInboxRules() {
   let data;
   try {
     data = await call("mail:listInboxRules", { accountId: account.id });
+    if (gen !== inboxRulesGen || account.id !== inboxRulesAccountId) return;
+    if (!data || data.accountId !== account.id) throw new Error("Rules did not match the selected mailbox. Reload before editing.");
+    inboxRulesState = data.loading ? { ...data, loading: false } : data;
+    paintInboxRules();
+    if (!inboxRuleBaseline) inboxRuleBaseline = JSON.stringify(inboxRuleFieldsFromForm());
   } catch (error) {
     if (gen === inboxRulesGen && account.id === inboxRulesAccountId) {
       inboxRulesState = { ...inboxRulesState, loading: false, message: error instanceof Error ? error.message : String(error) };
@@ -29166,11 +29222,6 @@ async function loadInboxRules() {
     }
     throw error;
   }
-  if (gen !== inboxRulesGen || account.id !== inboxRulesAccountId) return;
-  if (!data || data.accountId !== account.id) throw new Error("Rules did not match the selected mailbox. Reload before editing.");
-  inboxRulesState = data;
-  paintInboxRules();
-  if (!inboxRuleBaseline) inboxRuleBaseline = JSON.stringify(inboxRuleFieldsFromForm());
 }
 
 async function submitInboxRule(event) {
@@ -29849,7 +29900,7 @@ async function submitBrainRule(event) {
     else await call("emailBrain:addWritingRule", { text });
     brainEditId = "";
     $("brain-rule").value = "";
-    brainView = { ...brainView, error: "", accepted: null };
+    brainView = { ...brainView, error: "", reason: "", errorCode: "", accepted: null };
     await loadBrain();
   } catch (error) {
     brainView = { ...brainView, error: error instanceof Error ? error.message : String(error) };
@@ -29863,7 +29914,7 @@ async function deleteBrainRule(itemId) {
     brainEditId = "";
     $("brain-rule").value = "";
   }
-  brainView = { ...brainView, error: "", accepted: null };
+  brainView = { ...brainView, error: "", reason: "", errorCode: "", accepted: null };
   await loadBrain();
 }
 
@@ -29872,12 +29923,14 @@ async function requestBrainJob(channels, mode, params) {
   const rebuild = $("brain-rebuild");
   if (refresh) refresh.disabled = true;
   if (rebuild) rebuild.disabled = true;
-  brainView = { ...brainView, error: "", fixing: false };
+  brainView = { ...brainView, error: "", reason: "", errorCode: "", fixing: false };
   try {
     let accepted = false;
     let cached = false;
     let runningMode = mode;
     let lastError = "";
+    let lastReason = "";
+    let lastErrorCode = "";
     const list = Array.isArray(channels) && channels.length ? channels : [];
     for (const channel of list) {
       const result = await call(channel, params || {});
@@ -29885,6 +29938,8 @@ async function requestBrainJob(channels, mode, params) {
       cached = !!(result && result.cached);
       if (result && result.mode) runningMode = result.mode;
       if (result && typeof result.error === "string" && result.error.trim()) lastError = result.error.trim();
+      if (result && typeof result.reason === "string" && result.reason.trim()) lastReason = result.reason.trim();
+      if (result && typeof result.errorCode === "string" && result.errorCode.trim()) lastErrorCode = result.errorCode.trim();
       if (accepted) break;
     }
     brainView = {
@@ -29893,11 +29948,15 @@ async function requestBrainJob(channels, mode, params) {
       refreshing: accepted && !cached && runningMode !== "rebuild",
       rebuilding: accepted && !cached && runningMode === "rebuild",
       percent: accepted && !cached ? 15 : null,
+      reason: accepted ? "" : lastReason,
+      errorCode: accepted ? "" : lastErrorCode,
       error: accepted ? "" : lastError,
     };
   } catch (error) {
     brainView = {
       ...brainView,
+      reason: "",
+      errorCode: "",
       error: error instanceof Error ? error.message : String(error),
       refreshing: false,
       rebuilding: false,
@@ -29919,7 +29978,7 @@ async function rebuildBrain() {
 async function fixBrainItem(row) {
   if (brainFixBusy || !row || !row.id) return;
   brainFixBusy = true;
-  brainView = { ...brainView, fixing: true, error: "", accepted: null };
+  brainView = { ...brainView, fixing: true, error: "", reason: "", errorCode: "", accepted: null };
   if (brainIsOpen()) paintBrain(brainSnapshot, brainView);
   try {
     const noteEl = $("brain-fix-note");
@@ -29931,7 +29990,7 @@ async function fixBrainItem(row) {
       prompt: note || "Rewrite this profile row. Keep it short.",
     });
     if (noteEl) noteEl.value = "";
-    brainView = { ...brainView, fixing: false, error: "", accepted: null };
+    brainView = { ...brainView, fixing: false, error: "", reason: "", errorCode: "", accepted: null };
     await loadBrain();
   } catch (error) {
     brainView = { ...brainView, fixing: false, error: error instanceof Error ? error.message : String(error) };
@@ -29951,7 +30010,7 @@ async function forgetBrainItem(row) {
       brainEditId = "";
       $("brain-rule").value = "";
     }
-    brainView = { ...brainView, error: "", accepted: null, fixing: false };
+    brainView = { ...brainView, error: "", reason: "", errorCode: "", accepted: null, fixing: false };
     await loadBrain();
   } catch (error) {
     brainView = { ...brainView, error: error instanceof Error ? error.message : String(error) };
@@ -29965,6 +30024,8 @@ function onBrainRefreshState(payload) {
   brainView = {
     ...brainView,
     refreshing: data.refreshing === true,
+    reason: data.error ? (data.reason ? String(data.reason) : "") : "",
+    errorCode: data.error ? (data.errorCode ? String(data.errorCode) : "") : "",
     error: data.error ? String(data.error) : "",
   };
   if (brainIsOpen()) paintBrain(brainSnapshot, brainView);
@@ -29978,6 +30039,8 @@ function onBrainRebuildState(payload) {
     rebuilding: data.rebuilding === true,
     phase: typeof data.phase === "string" ? data.phase : "",
     percent: typeof data.percent === "number" ? data.percent : null,
+    reason: data.error ? (data.reason ? String(data.reason) : "") : "",
+    errorCode: data.error ? (data.errorCode ? String(data.errorCode) : "") : "",
     error: data.error ? String(data.error) : "",
   };
   if (brainIsOpen()) paintBrain(brainSnapshot, brainView);
@@ -30661,6 +30724,76 @@ async function refreshAiSetupState() {
   }
 }
 let aiAutoFocusRevision = 0;
+
+function clearStaleAgentConsentPayload() {
+  if (!agentPaintPayload || !isAutomaticProcessingPrompt(agentPaintPayload, agentPaintPayload.error)) return false;
+  agentPaintPayload = {
+    ...agentPaintPayload,
+    ...(agentPaintPayload.accepted === false ? { accepted: true } : {}),
+    ...(agentPaintPayload.reason === "consent_required" ? { reason: "", stale: false } : {}),
+    ...(agentPaintPayload.errorCode === "ai-consent-required" ? { errorCode: "" } : {}),
+    ...(isAutomaticProcessingPrompt(agentPaintPayload, agentPaintPayload.error) ? { error: "" } : {}),
+  };
+  return true;
+}
+
+function clearStaleConsentPromptsAfterSettings() {
+  const agentStatusText = $("agent-status")?.textContent;
+  const agentConsent = state.view === "agent" && (
+    isAutomaticProcessingPrompt(agentPaintPayload, agentStatusText)
+    || isAutomaticProcessingPrompt(null, $("agent-skill-status")?.textContent)
+  );
+  const brainConsent = state.view === "brain" && (
+    isAutomaticProcessingPrompt(brainView, brainView?.error)
+    || isAutomaticProcessingPrompt(null, $("brain-status")?.textContent)
+    || isAutomaticProcessingPrompt(null, $("brain-skill-status")?.textContent)
+    || isAutomaticProcessingPrompt(null, $("brain-skill-dialog-status")?.textContent)
+  );
+  if (!agentConsent && !brainConsent) return;
+  if (!api || typeof api.invoke !== "function") return;
+  api.invoke("host:aiConsentStatus").then((consent) => {
+    if (!consent?.background) return;
+    if (state.view === "agent") {
+      const prevError = agentPaintPayload && typeof agentPaintPayload.error === "string" ? agentPaintPayload.error : "";
+      const hadPayloadConsent = clearStaleAgentConsentPayload();
+      const status = $("agent-status");
+      if (status && (isAutomaticProcessingPrompt(null, status.textContent)
+        || (hadPayloadConsent && prevError && status.textContent === prevError))) {
+        status.textContent = "";
+        status.classList.remove("error");
+        syncAutomaticProcessingButton("agent-open-ai-settings", false);
+      } else if (agentChatBusy) {
+        syncAutomaticProcessingButton("agent-open-ai-settings", false);
+      }
+      if (isAutomaticProcessingPrompt(null, $("agent-skill-status")?.textContent)) {
+        setAgentSkillStatus("", false);
+      }
+    }
+    if (state.view === "brain") {
+      if (isAutomaticProcessingPrompt(brainView, brainView?.error) || isAutomaticProcessingPrompt(null, $("brain-status")?.textContent)) {
+        brainView = {
+          ...brainView,
+          ...(brainView.accepted === false ? { accepted: null } : {}),
+          reason: "",
+          errorCode: "",
+          error: "",
+        };
+        if (brainIsOpen() && $("brain-status")) paintBrain(brainSnapshot, brainView);
+        else if ($("brain-status") && isAutomaticProcessingPrompt(null, $("brain-status").textContent)) {
+          $("brain-status").textContent = "";
+          $("brain-status").classList.remove("error");
+        }
+      }
+      for (const id of ["brain-skill-status", "brain-skill-dialog-status"]) {
+        const node = $(id);
+        if (node && isAutomaticProcessingPrompt(null, node.textContent)) {
+          node.textContent = "";
+          node.classList.remove("error");
+        }
+      }
+    }
+  }).catch(() => {});
+}
 
 function isAutomaticProcessingPrompt(payload, text) {
   if (payload && (payload.reason === "consent_required" || payload.errorCode === "ai-consent-required")) return true;
@@ -33291,6 +33424,15 @@ function setAgentBusy(busy) {
   syncAgentPageBusy();
 }
 
+function resetAgentBusyStatus() {
+  const status = $("agent-status");
+  if (status) {
+    status.textContent = "Working…";
+    status.classList.remove("error");
+  }
+  syncAutomaticProcessingButton("agent-open-ai-settings", false);
+}
+
 async function sendAgentText(text, skillId) {
   const trimmed = String(text || "").trim();
   if (!trimmed || agentChatBusy) return;
@@ -33298,12 +33440,7 @@ async function sendAgentText(text, skillId) {
   setAgentBusy(true);
   const input = $("agent-input");
   if (input && input.value.trim() === trimmed) input.value = "";
-  const status = $("agent-status");
-  if (status) {
-    status.textContent = "Working…";
-    status.classList.remove("error");
-  }
-  syncAutomaticProcessingButton("agent-open-ai-settings", false);
+  resetAgentBusyStatus();
   try {
     const memoryVersion = agentMemoryVersion;
     const request = agentChatRequest(trimmed);
@@ -33400,6 +33537,7 @@ async function loadAgent(options) {
 async function runTriage() {
   if (agentChatBusy) return;
   setAgentBusy(true);
+  resetAgentBusyStatus();
   try {
     const data = await call("nativeAgent:triage");
     paintAgent(data, "");
@@ -33458,6 +33596,7 @@ function showPrimary(view, id) {
   if (view === "agent" || view === "brain") refreshAiSetupState();
   const swap = state.view !== view;
   if (swap) {
+    if (state.view === "templates") window.morrowMailTemplates?.cancelPending?.();
     cancelCrossMailboxMoveOnNavigation();
     cancelNextUnread();
   }
@@ -36693,8 +36832,10 @@ function wire() {
   wireAgentTodoView();
   for (const dialog of document.querySelectorAll("dialog")) {
     dialog.addEventListener("cancel", (event) => {
-      if (event.target !== dialog) return;
+      if (event.target !== dialog || event.defaultPrevented) return;
       if (dialog.id === "template-edit" || dialog.id === "compose-template-picker") return;
+      if (dialog.id === "mbox-import" && !dialog.dataset.wired && handleMboxImportCancel(event)) return;
+      if (dialog.id === "local-transfer" && !dialog.dataset.wired && handleLocalTransferCancel(event)) return;
       if (dialog.id === "compose-preview") {
         event.preventDefault();
         cancelComposePreview();
@@ -37025,6 +37166,10 @@ function wire() {
   $("compose-view-scheduled").addEventListener("click", () => showScheduled());
   $("scheduled-refresh").addEventListener("click", () => loadScheduled());
   $("scheduled-close").addEventListener("click", () => closeDialog("scheduled-dialog"));
+  $("scheduled-dialog").addEventListener("close", () => {
+    scheduledDialogGen += 1;
+    setScheduledLoading(false);
+  });
   $("mail-ooo-open").addEventListener("click", () => guard(showMailVacation));
   $("mail-ooo-close").addEventListener("click", () => closeDialog("mail-ooo-dialog"));
   $("mail-ooo-manage").addEventListener("click", () => manageMailVacation());
@@ -37231,14 +37376,8 @@ function wire() {
     }
     if (state.view === "agent") {
       if (!agentChatBusy) loadAgent({ overlay: false }).catch(() => {});
-      if (isAutomaticProcessingPrompt(null, $("agent-skill-status")?.textContent)) {
-        api.invoke("host:aiConsentStatus").then((consent) => {
-          if (consent?.background && isAutomaticProcessingPrompt(null, $("agent-skill-status")?.textContent)) {
-            setAgentSkillStatus("", false);
-          }
-        }).catch(() => {});
-      }
     }
+    clearStaleConsentPromptsAfterSettings();
   });
   for (const id of ["pref-schedule-hours", "pref-schedule-minutes"]) {
     $(id).addEventListener("change", () => {

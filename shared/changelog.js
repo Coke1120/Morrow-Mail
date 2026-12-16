@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.9": [
+      "Prevent background body sync from duplicating foreground message opens or reviving removed accounts, surface IMAP password authentication prompts during body sync, and return saved partial previews cleanly when malformed message parts are encountered.",
+      "Keep Thunderbird-style colored quote bars distinct under Light and Dark High Contrast themes, sanitize HTML dir and CSS direction cleanly for RTL messages without leftover physical borders, and size Case-mode Timeline AI map-reduce calls accurately by message content.",
+      "Bring the external browser to the foreground when connecting or reconnecting Google accounts on macOS and Windows, and keep AI Settings Automatic processing controls locked safely while unsaved connection edits or consent updates are pending.",
+      "Clear loading spinners in Templates, Inbox Rules, Scheduled Mail, and Reader views, isolate Timeline Case lists across accounts and restore cancelled forms on reopen, cancel orphaned translation windows cleanly, preserve Agent and Brain statuses after closing Settings, and guard busy dialogs against accidental Escape dismissal.",
+    ],
     "2.3.8": [
       "Harden security and reliability across mail, calendar, attachments, updater, secrets, search, and AI: block legacy DPAPI credential resurrection with tombstones, fail closed on updater pre-swap cleanup and Google OAuth loading, enforce loopback TLS, Graph UTC all-day dates, O365 scope guards, strict IMAP FETCH/Sieve/MIME/RFC 2231/RFC 6532 parsing, UTF-16-safe search prefixes and ZIP names, recipient header-injection guards, and quoted-@ spam-block rules.",
       "Replace quote fold accordions with always-expanded Thunderbird-style colored quote bars across HTML and plain-text messages, and speed up Reader translation and Timeline AI analysis with bounded parallel translation, an in-memory translation cache, incremental delta updates, and parallelized extraction and map-reduce.",

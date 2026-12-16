@@ -2342,6 +2342,147 @@ mod tests {
     }
 
     #[test]
+    fn serve_loop_flushes_mail_add_account_open_external_url_before_oauth_callback() {
+        use std::sync::mpsc;
+
+        struct ChannelWriter {
+            tx: mpsc::Sender<String>,
+            pending: Vec<u8>,
+        }
+        impl Write for ChannelWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(buf);
+                while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                    let s = String::from_utf8_lossy(&line).into_owned();
+                    self.tx
+                        .send(s)
+                        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-dev-profile-")
+            .tempdir()
+            .unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                label TEXT,
+                profile TEXT,
+                auth_kind TEXT NOT NULL DEFAULT 'oauth2',
+                mail_transport TEXT NOT NULL DEFAULT 'gmail_api',
+                auth_error TEXT
+             );
+             INSERT INTO accounts (id, email, label, profile, auth_kind, mail_transport, auth_error)
+             VALUES ('acc-1', 'a@gmail.com', 'A', 'gmail', 'oauth2', 'gmail_api', 'Sign-in required');",
+        )
+        .unwrap();
+        drop(db);
+        fs::write(
+            dir.path().join("google-oauth.json"),
+            r#"{"installed":{"client_id":"demo.apps.googleusercontent.com","client_secret":"demo-secret"}}"#,
+        )
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let shared_out: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(ChannelWriter {
+                tx,
+                pending: Vec::new(),
+            })));
+        let mut live = LiveProfile::new_native_pipe_for_test(dir.path().to_path_buf()).unwrap();
+        live.attach_host_pipe(Arc::clone(&shared_out));
+        let mut backend = BackendRef::Live(&mut live);
+        let mut compose = ComposeWindows::default();
+        let mut translate = TranslateWindows::default();
+        let mut quit_guard = QuitGuard::default();
+        let mut pending_startup_receipt = None;
+        let spoke_pool = SpokePool::new(2);
+        let mut ctx = DispatchCtx {
+            backend: &mut backend,
+            compose: &mut compose,
+            translate: &mut translate,
+            quit_guard: &mut quit_guard,
+            pending_startup_receipt: &mut pending_startup_receipt,
+            spoke_pool: &spoke_pool,
+            output: &shared_out,
+            smoke: false,
+            shell_save_authorized: false,
+        };
+
+        let req = json!({
+            "operation": "invoke",
+            "channel": "mail:addAccount",
+            "payload": { "provider": "google", "expectedAccountId": "acc-1" }
+        });
+        assert!(
+            try_dispatch_window(Window::Main, WindowKey::Main, &req, Some(77), &mut ctx).is_none()
+        );
+
+        // The openExternalUrl sideband frame must arrive immediately while mail:addAccount waits on loopback.
+        let sideband_line = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let sideband: Value = serde_json::from_str(sideband_line.trim()).unwrap();
+        assert_eq!(sideband["hostAction"], "openExternalUrl");
+        let auth_url = sideband["url"].as_str().unwrap();
+        assert!(
+            auth_url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"),
+            "Unexpected OAuth authorize URL: {auth_url}"
+        );
+
+        // Cancel OAuth and send an HTTP loopback denial with the matching state so wait_for_code returns immediately.
+        let cancel_req = json!({
+            "operation": "invoke",
+            "channel": "mail:cancelOAuth",
+            "payload": {}
+        });
+        let _ = try_dispatch_window(
+            Window::Main,
+            WindowKey::Main,
+            &cancel_req,
+            Some(78),
+            &mut ctx,
+        );
+        let port: u16 = auth_url
+            .split("redirect_uri=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .and_then(|ru| ru.split("%3A").last())
+            .and_then(|after_port| after_port.split("%2F").next())
+            .and_then(|s| s.parse().ok())
+            .expect("loopback redirect port in auth_url");
+        let state = auth_url
+            .split("&state=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .expect("OAuth state in auth_url");
+        let mut sock = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        write!(
+            sock,
+            "GET /api/oauth/google/callback?error=access_denied&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        sock.flush().unwrap();
+        drop(sock);
+
+        let reply = loop {
+            let line = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let msg: Value = serde_json::from_str(line.trim()).unwrap();
+            if msg["requestId"] == 77 {
+                break msg;
+            }
+        };
+        assert_eq!(reply["value"]["success"], false);
+    }
+
+    #[test]
     fn serve_loop_preserves_request_id_and_handles_concurrent_slow_and_fast_requests() {
         use std::sync::mpsc;
 

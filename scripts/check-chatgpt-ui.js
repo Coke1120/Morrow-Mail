@@ -185,6 +185,26 @@ async function run() {
   assert.equal(permission.background, true, "Save AI must re-grant Run background AI when Model/URL/Key change on the same auth mode");
   assert.equal($("ai-automatic-processing").value, "automatic");
   assert.match($("ai-status").textContent, /Run background AI/);
+  // Dirty connection while background=true must lock controls and show save-first hint.
+  $("ai-model").value = "grok-dirty-check";
+  ui.run("paintAiDirty()");
+  assert.equal($("ai-automatic-badge").textContent, "On");
+  assert.equal($("ai-automatic-processing").value, "automatic");
+  assert.equal($("ai-automatic-processing").disabled, true);
+  assert.equal($("ai-automatic-manual").disabled, true);
+  assert.equal($("ai-automatic-background").disabled, true);
+  assert.match($("ai-automatic-status").textContent, /Save your AI connection changes before changing Automatic processing/);
+  const callsBeforeBlockedRevoke = calls.length;
+  $("ai-automatic-processing").value = "manual";
+  await $("ai-automatic-processing").fire("change");
+  assert.equal(calls.length, callsBeforeBlockedRevoke, "dirty connection blocks revoking background AI");
+  assert.equal($("ai-automatic-processing").value, "automatic");
+  await ui.run("saveAiSettings()");
+  assert.equal(config.model, "grok-dirty-check");
+  assert.equal(permission.background, true);
+  assert.equal($("ai-automatic-manual").disabled, false);
+  assert.equal($("ai-automatic-background").disabled, false);
+  assert.equal($("ai-automatic-status").textContent, "");
   $("ai-automatic-processing").value = "manual";
   await $("ai-automatic-processing").fire("change");
   assert.equal($("ai-automatic-processing").value, "manual");
@@ -358,6 +378,139 @@ async function run() {
       assert.equal(raceDoc.getElementById("model").value, "user-new-model");
       assert.equal(raceDoc.getElementById("status").textContent, scenario === "edit-only" ? "Unsaved changes. Save to apply them." : "Saved.");
     }
+  }
+
+  // Regression: refreshConsent() while consentBusy awaits toggle + trailing refresh without deadlock on resume/dispose.
+  {
+    const raceDoc = documentFor(setup);
+    let releaseToggle;
+    let releaseRefresh;
+    let consentStatusCount = 0;
+    let consentState = { ready: true, background: true, token: "t1" };
+    const raceCtx = vm.createContext({ document: raceDoc, window: {}, setTimeout: () => 1, clearTimeout() {} });
+    vm.runInContext(component, raceCtx);
+    const raceMount = raceCtx.window.morrowChatgptSettings.mount({
+      container: raceDoc.getElementById("ai-account-settings"),
+      consentContainer: raceDoc.getElementById("ai-data-settings"),
+      invoke: async (ch) => {
+        if (ch === "host:chatgptStatus") return { connected: false, accounts: [], activeId: "" };
+        if (ch === "host:aiConsentStatus") {
+          consentStatusCount++;
+          if (releaseRefresh) {
+            const p = releaseRefresh.promise;
+            releaseRefresh = null;
+            return await p;
+          }
+          return { ...consentState };
+        }
+        if (ch === "host:aiConsentRevoke" || ch === "host:aiConsentGrant") {
+          return await new Promise(resolve => {
+            releaseToggle = (nextBg) => {
+              consentState = { ready: true, background: nextBg, token: nextBg ? "t3" : "t2" };
+              resolve({ ...consentState });
+            };
+          });
+        }
+        return {};
+      },
+    });
+    await raceMount.load({ authMode: "api_key" });
+    consentStatusCount = 0;
+    const flush = () => new Promise(done => setImmediate(done));
+    // Start revoke so consentBusy === true, then call refreshConsent() twice.
+    const revokePromise = raceDoc.getElementById("ai-automatic-manual").fire("click");
+    let p1Done = false, p2Done = false;
+    let resolveTrailing;
+    releaseRefresh = { promise: new Promise(resolve => { resolveTrailing = resolve; }) };
+    const p1 = raceMount.refreshConsent().then(() => { p1Done = true; });
+    const p2 = raceMount.refreshConsent().then(() => { p2Done = true; });
+    await flush();
+    assert.equal(p1Done, false, "refreshConsent() must wait while consent toggle is in flight");
+    assert.equal(p2Done, false);
+    releaseToggle(false);
+    await flush();
+    assert.equal(consentStatusCount, 1, "trailing consent status refresh starts once after toggle settles");
+    assert.equal(p1Done, false, "refreshConsent() must still wait until trailing status refresh finishes");
+    assert.equal(p2Done, false);
+    resolveTrailing({ ready: true, background: false, token: "t2-refreshed" });
+    await Promise.all([revokePromise, p1, p2]);
+    assert.equal(p1Done, true);
+    assert.equal(p2Done, true);
+    assert.equal(raceDoc.getElementById("ai-automatic-badge").textContent, "Off");
+    assert.equal(raceDoc.getElementById("ai-automatic-background").disabled, false);
+
+    // Dirty connection while background === true locks controls via ai-setup bridge too, and unlock restores cleanly.
+    const grantPromise = raceDoc.getElementById("ai-automatic-background").fire("click");
+    releaseToggle(true);
+    await grantPromise;
+    assert.equal(raceDoc.getElementById("ai-automatic-badge").textContent, "On");
+    raceMount.setConnectionState({ dirty: true, saving: false });
+    assert.equal(raceDoc.getElementById("ai-automatic-manual").disabled, true);
+    assert.equal(raceDoc.getElementById("ai-automatic-background").disabled, true);
+    assert.match(raceDoc.getElementById("ai-automatic-status").textContent, /Save your AI connection changes before changing Automatic processing/);
+    raceMount.setConnectionState({ dirty: false, saving: false });
+    assert.equal(raceDoc.getElementById("ai-automatic-manual").disabled, false);
+    assert.equal(raceDoc.getElementById("ai-automatic-status").textContent, "");
+
+    // Interrupting consentBusy via resume() or dispose() must settle waiting refreshConsent() without deadlock.
+    const interruptedRevoke = raceDoc.getElementById("ai-automatic-manual").fire("click");
+    let resumeWaiterDone = false;
+    const resumeWaiter = raceMount.refreshConsent().then(() => { resumeWaiterDone = true; });
+    await flush();
+    assert.equal(resumeWaiterDone, false);
+    const resumePromise = raceMount.resume();
+    await resumeWaiter;
+    assert.equal(resumeWaiterDone, true, "resume() must settle superseded refreshConsent() waiter");
+    releaseToggle(false);
+    await Promise.all([interruptedRevoke, resumePromise]);
+
+    // Stale toggle settling after resume() must not prematurely resolve a newer toggle's refreshConsent() waiter.
+    const staleGrant = raceDoc.getElementById("ai-automatic-background").fire("click");
+    const releaseStaleGrant = releaseToggle;
+    let staleWaiterDone = false;
+    const staleWaiter = raceMount.refreshConsent().then(() => { staleWaiterDone = true; });
+    await flush();
+    assert.equal(staleWaiterDone, false);
+    const resumeSupersede = raceMount.resume();
+    await staleWaiter;
+    assert.equal(staleWaiterDone, true);
+    await resumeSupersede;
+    consentStatusCount = 0;
+    const secondGrant = raceDoc.getElementById("ai-automatic-background").fire("click");
+    const releaseSecondGrant = releaseToggle;
+    let resolveSecondTrailing;
+    releaseRefresh = { promise: new Promise(resolve => { resolveSecondTrailing = resolve; }) };
+    let secondWaiterDone = false;
+    const secondWaiter = raceMount.refreshConsent().then(() => { secondWaiterDone = true; });
+    await flush();
+    assert.equal(secondWaiterDone, false);
+    releaseStaleGrant(true);
+    await staleGrant;
+    await flush();
+    assert.equal(secondWaiterDone, false, "delayed stale toggle must not unlock newer toggle waiter");
+    assert.equal(consentStatusCount, 0);
+    releaseSecondGrant(true);
+    await flush();
+    assert.equal(consentStatusCount, 1);
+    assert.equal(secondWaiterDone, false, "newer toggle waiter must wait for trailing refresh");
+    resolveSecondTrailing({ ready: true, background: true, token: "t3-refreshed" });
+    await Promise.all([secondGrant, secondWaiter]);
+    assert.equal(secondWaiterDone, true);
+    assert.equal(raceDoc.getElementById("ai-automatic-badge").textContent, "On");
+    const resetManual = raceDoc.getElementById("ai-automatic-manual").fire("click");
+    releaseToggle(false);
+    await resetManual;
+
+    const disposedGrant = raceDoc.getElementById("ai-automatic-background").fire("click");
+    let disposeWaiterDone = false;
+    const disposeWaiter = raceMount.refreshConsent().then(() => { disposeWaiterDone = true; });
+    await flush();
+    assert.equal(disposeWaiterDone, false);
+    raceMount.dispose();
+    await disposeWaiter;
+    assert.equal(disposeWaiterDone, true, "dispose() must settle waiting refreshConsent() without deadlock");
+    releaseToggle(true);
+    await disposedGrant;
   }
 
   ui.context.window.addEventListener = () => {};

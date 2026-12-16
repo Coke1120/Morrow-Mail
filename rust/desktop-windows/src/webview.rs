@@ -6,9 +6,9 @@ use crate::{
     fixture_ipc::{admit, max_payload_bytes},
     live::{
         clear_pending_install_commit, dispatch_windows_install_commit,
-        reconcile_windows_install_recovery, windows_wait_pid_arg, ClipboardSink, ExternalUrlSink,
-        LiveProfile, NotificationSink, ProtocolRegistrar, VerifiedWindowsInstaller,
-        Win32InstallRegistry, WindowKind, LOCAL_LINK_UNAVAILABLE,
+        reconcile_windows_install_recovery, windows_wait_pid_arg, ClipboardSink,
+        DispatchedExternalUrlSink, LiveProfile, NotificationSink, ProtocolRegistrar,
+        VerifiedWindowsInstaller, Win32InstallRegistry, WindowKind, LOCAL_LINK_UNAVAILABLE,
     },
     native_shell::{
         apply_dialog_outcome, dialog_error_envelope, native_dialog_spec, normalize_clean_path,
@@ -371,9 +371,15 @@ enum HostEvent {
     ReceiptRenderProbeError(u64, String),
     #[allow(dead_code)]
     NotificationClicked(String),
+    OpenExternalUrl {
+        url: String,
+        reply: std::sync::mpsc::Sender<Result<ExternalUrlWaitFn, String>>,
+    },
     SecondInstance(Vec<String>),
     RequestMainQuit,
 }
+
+type ExternalUrlWaitFn = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 #[derive(Default)]
 struct QuitGuard {
@@ -687,26 +693,43 @@ impl ClipboardSink for WindowsClipboardSink {
     }
 }
 
-struct WindowsExternalUrlSink;
+fn start_windows_external_url_op(url: &str) -> Result<ExternalUrlWaitFn, String> {
+    use std::future::IntoFuture as _;
+    use windows::core::HSTRING;
+    use windows::Foundation::Uri;
+    use windows::System::Launcher;
 
-impl ExternalUrlSink for WindowsExternalUrlSink {
-    fn open_url(&mut self, url: &str) -> Result<(), String> {
-        use windows::core::HSTRING;
-        use windows::Foundation::Uri;
-        use windows::System::Launcher;
-
-        if !url.starts_with("https://") {
-            return Err("Native Windows browser only opens https:// URLs".to_owned());
-        }
-        let uri = Uri::CreateUri(&HSTRING::from(url)).map_err(|err| err.to_string())?;
-        // Fire-and-forget on the Win32 STA UI thread; never call .get() and block the COM pump.
-        let _op = Launcher::LaunchUriAsync(&uri).map_err(|err| err.to_string())?;
-        Ok(())
+    if !url.starts_with("https://") {
+        return Err("Native Windows browser only opens https:// URLs".to_owned());
     }
+    let uri = Uri::CreateUri(&HSTRING::from(url)).map_err(|err| err.to_string())?;
+    // Initiate LaunchUriAsync on the Win32 STA UI thread; await completion off-thread with a bounded timeout.
+    let op = Launcher::LaunchUriAsync(&uri).map_err(|err| err.to_string())?;
+    let fut = op.into_future();
+    Ok(Box::new(move || {
+        crate::live::wait_bool_future_with_timeout(fut, Duration::from_secs(10))
+    }))
+}
 
-    fn is_native(&self) -> bool {
-        true
-    }
+fn windows_external_url_sink(proxy: EventLoopProxy<HostEvent>) -> DispatchedExternalUrlSink {
+    DispatchedExternalUrlSink::new(
+        std::thread::current().id(),
+        // Direct UI-thread calls (e.g. host:updateManual) start LaunchUriAsync without blocking the COM pump.
+        |url| start_windows_external_url_op(url).map(|_| ()),
+        move |url| {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            proxy
+                .send_event(HostEvent::OpenExternalUrl {
+                    url,
+                    reply: reply_tx,
+                })
+                .map_err(|_| "Could not open external browser".to_owned())?;
+            let wait_fn = reply_rx
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|_| "Could not open external browser".to_owned())??;
+            wait_fn()
+        },
+    )
 }
 
 struct WindowsNotificationSink;
@@ -1980,7 +2003,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(err) => eprintln!("Windows update recovery check warning: {err}"),
             }
             live.set_clipboard_sink(Box::new(WindowsClipboardSink));
-            live.set_external_url_sink(Box::new(WindowsExternalUrlSink));
+            live.set_external_url_sink(Box::new(windows_external_url_sink(proxy.clone())));
             live.set_notification_sink(Box::new(WindowsNotificationSink));
             if packaged {
                 live.set_protocol_registrar(Box::new(WindowsProtocolRegistrar::new(
@@ -3506,6 +3529,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &mut result,
                     control,
                 );
+            }
+            Event::UserEvent(HostEvent::OpenExternalUrl { url, reply }) => {
+                let _ = reply.send(start_windows_external_url_op(&url));
             }
             _ => {}
         }

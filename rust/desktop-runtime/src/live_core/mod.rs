@@ -203,6 +203,11 @@ impl Drop for ForegroundActivityGuard {
     }
 }
 
+pub enum ExternalUrlDispatch {
+    Output(ExternalUrlOutput),
+    Deferred(Box<dyn FnOnce() -> Result<ExternalUrlOutput, String> + Send>),
+}
+
 pub trait PlatformEffects: Send + 'static {
     fn platform_tag(&self) -> &'static str;
     fn update_nonce_prefix(&self) -> &'static str;
@@ -210,6 +215,9 @@ pub trait PlatformEffects: Send + 'static {
     fn write_clipboard(&mut self, text: &str) -> Result<ClipboardOutput, String>;
     fn smoke_clipboard_text(&self) -> Option<&str>;
     fn open_external_url(&mut self, url: &str) -> Result<ExternalUrlOutput, String>;
+    fn prepare_open_external_url(&mut self, url: &str) -> Result<ExternalUrlDispatch, String> {
+        self.open_external_url(url).map(ExternalUrlDispatch::Output)
+    }
     fn smoke_external_urls(&self) -> &[String];
     fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf>;
     fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File>;
@@ -1270,6 +1278,15 @@ impl<E: PlatformEffects> LiveCore<E> {
             Err(poisoned) => poisoned.into_inner(),
         };
         f(&mut guard)
+    }
+
+    pub fn open_external_url(&self, url: &str) -> Result<ExternalUrlOutput, String> {
+        // Release LiveCore.effects before running deferred UI-thread dispatch so concurrent UI handlers cannot AB-BA deadlock.
+        let dispatch = self.with_effects(|effects| effects.prepare_open_external_url(url))?;
+        match dispatch {
+            ExternalUrlDispatch::Output(output) => Ok(output),
+            ExternalUrlDispatch::Deferred(run) => run(),
+        }
     }
 
     pub(crate) fn with_state<R>(&self, f: impl FnOnce(&mut LiveState) -> R) -> R {
