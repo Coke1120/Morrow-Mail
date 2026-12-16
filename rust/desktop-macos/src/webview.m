@@ -308,6 +308,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 @property(nonatomic) NSUInteger smokeSecondaryClosedCount;
 @property(nonatomic) NSUInteger smokeOpenPanelCount;
 @property(nonatomic) NSUInteger smokePrintCount;
+@property(nonatomic) NSInteger smokeEventNumber;
 @property(nonatomic) BOOL smokeReaderClosedViaScript;
 @property(nonatomic) BOOL receiptPreparing;
 @property(nonatomic, strong) NSDictionary *smokeLastShellAction;
@@ -1083,6 +1084,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     [self cascadeSecondaryWindow:compose.window];
     self.composeWindows[info[@"id"]] = compose;
     [compose.window makeKeyAndOrderFront:nil];
+    if (self.smoke.length) [compose.window orderFrontRegardless];
     [compose.view loadRequest:[NSURLRequest requestWithURL:self.composeEntry]];
 }
 
@@ -1100,6 +1102,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
     [self cascadeSecondaryWindow:window];
     self.translateWindows[info[@"id"]] = window;
     [window makeKeyAndOrderFront:nil];
+    if (self.smoke.length) [window orderFrontRegardless];
     [view loadRequest:[NSURLRequest requestWithURL:self.translateEntry]];
 }
 
@@ -2557,7 +2560,11 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 "if (!btn || btn.disabled) return null;"
                 "btn.scrollIntoView({ block: 'center', inline: 'center' });"
                 "const r = btn.getBoundingClientRect();"
-                "return { x: r.left + r.width / 2, y: r.top + r.height / 2 };"
+                "const x = r.left + r.width / 2;"
+                "const y = r.top + r.height / 2;"
+                "const hit = document.elementFromPoint(x, y);"
+                "if (!(r.width > 0 && r.height > 0) || !hit || !btn.contains(hit)) return null;"
+                "return { x, y };"
                 "})()";
             [targetView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
                 if (error || ![result isKindOfClass:NSDictionary.class]) {
@@ -2581,64 +2588,122 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 targetWin = compose.window;
                 targetView = compose.view;
             }
-            if (!targetWin || !targetView) {
+            if (!targetWin || !targetView || ![self entryForView:targetView]) {
                 reply(@NO, nil);
                 return;
             }
             CGFloat cx = [payload[@"x"] doubleValue];
             CGFloat cy = [payload[@"y"] doubleValue];
-            CGFloat viewY = targetView.isFlipped ? cy : (targetView.bounds.size.height - cy);
-            NSPoint viewPt = NSMakePoint(cx, viewY);
+            if (!isfinite(cx) || !isfinite(cy)) {
+                reply(@NO, nil);
+                return;
+            }
+            if (self.smoke.length) {
+                [targetWin makeKeyAndOrderFront:nil];
+                [targetWin orderFrontRegardless];
+            }
+            [targetWin displayIfNeeded];
+            CGFloat zoom = targetView.pageZoom > 0 ? targetView.pageZoom : 1.0;
+            CGFloat ptX = cx * zoom;
+            CGFloat ptY = cy * zoom;
+            CGFloat viewX = targetView.bounds.origin.x + ptX;
+            CGFloat viewY = targetView.isFlipped
+                ? (targetView.bounds.origin.y + ptY)
+                : (targetView.bounds.origin.y + targetView.bounds.size.height - ptY);
+            NSPoint viewPt = NSMakePoint(viewX, viewY);
             NSPoint winPt = [targetView convertPoint:viewPt toView:nil];
             NSView *superview = targetView.superview ?: targetView;
             NSPoint superPt = [targetView convertPoint:viewPt toView:superview];
             NSView *hitView = [targetView hitTest:superPt] ?: targetView;
             NSString *hitName = NSStringFromClass(hitView.class) ?: @"";
-            NSInteger winNum = targetWin.windowNumber;
-            NSTimeInterval t0 = NSProcessInfo.processInfo.systemUptime;
+            __weak MorrowWebView *weakSelf = self;
+            __weak NSWindow *weakWin = targetWin;
+            __weak WKWebView *weakView = targetView;
+            __weak NSView *weakHit = hitView;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [targetWin makeFirstResponder:hitView];
+                MorrowWebView *strongSelf = weakSelf;
+                NSWindow *win = weakWin;
+                WKWebView *view = weakView;
+                NSView *hit = weakHit;
+                if (!strongSelf || !win || !view || !hit || ![strongSelf entryForView:view]) {
+                    reply(@{@"ok": @NO, @"error": @"Target window closed before click"}, nil);
+                    return;
+                }
+                if (strongSelf.smoke.length) {
+                    [win makeKeyAndOrderFront:nil];
+                    [win orderFrontRegardless];
+                }
+                if (win.firstResponder != hit) {
+                    [win makeFirstResponder:hit];
+                }
+                NSInteger winNum = win.windowNumber;
+                NSTimeInterval moveTs = NSProcessInfo.processInfo.systemUptime;
+                NSInteger moveNum = ++strongSelf.smokeEventNumber;
                 NSEvent *moved = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
                                                     location:winPt
                                                modifierFlags:0
-                                                   timestamp:t0
+                                                   timestamp:moveTs
                                                 windowNumber:winNum
                                                      context:nil
-                                                 eventNumber:1
+                                                 eventNumber:moveNum
                                                   clickCount:0
                                                     pressure:0.0];
-                [hitView mouseMoved:moved];
-                NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
-                                                   location:winPt
-                                              modifierFlags:0
-                                                  timestamp:t0 + 0.005
-                                               windowNumber:winNum
-                                                    context:nil
-                                                eventNumber:2
-                                                 clickCount:1
-                                                   pressure:1.0];
-                [hitView mouseDown:down];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-                    NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
-                                                     location:winPt
-                                                modifierFlags:0
-                                                    timestamp:NSProcessInfo.processInfo.systemUptime
-                                                 windowNumber:winNum
-                                                      context:nil
-                                                  eventNumber:3
-                                                   clickCount:1
-                                                     pressure:0.0];
-                    [hitView mouseUp:up];
+                [hit mouseMoved:moved];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    MorrowWebView *s2 = weakSelf;
+                    NSWindow *w2 = weakWin;
+                    WKWebView *v2 = weakView;
+                    NSView *h2 = weakHit;
+                    if (!s2 || !w2 || !v2 || !h2 || ![s2 entryForView:v2]) {
+                        reply(@{@"ok": @NO, @"error": @"Target window closed before mouseDown"}, nil);
+                        return;
+                    }
+                    NSInteger wNum2 = w2.windowNumber;
+                    NSTimeInterval downTs = NSProcessInfo.processInfo.systemUptime;
+                    NSInteger downNum = ++s2.smokeEventNumber;
+                    NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                       location:winPt
+                                                  modifierFlags:0
+                                                      timestamp:downTs
+                                                   windowNumber:wNum2
+                                                        context:nil
+                                                    eventNumber:downNum
+                                                     clickCount:1
+                                                       pressure:1.0];
+                    [h2 mouseDown:down];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                        MorrowWebView *s3 = weakSelf;
+                        NSWindow *w3 = weakWin;
+                        WKWebView *v3 = weakView;
+                        NSView *h3 = weakHit;
+                        if (!s3 || !w3 || !v3 || !h3 || ![s3 entryForView:v3]) {
+                            reply(@{@"ok": @NO, @"error": @"Target window closed before mouseUp"}, nil);
+                            return;
+                        }
+                        NSInteger wNum3 = w3.windowNumber;
+                        NSTimeInterval upTs = NSProcessInfo.processInfo.systemUptime;
+                        NSInteger upNum = ++s3.smokeEventNumber;
+                        NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                                         location:winPt
+                                                    modifierFlags:0
+                                                        timestamp:upTs
+                                                     windowNumber:wNum3
+                                                          context:nil
+                                                      eventNumber:upNum
+                                                       clickCount:1
+                                                         pressure:0.0];
+                        [h3 mouseUp:up];
+                        reply(@{
+                            @"ok": @YES,
+                            @"hitView": hitName,
+                            @"flipped": @(v3.isFlipped),
+                            @"winX": @(winPt.x),
+                            @"winY": @(winPt.y),
+                            @"isKey": @(w3.isKeyWindow),
+                        }, nil);
+                    });
                 });
             });
-            reply(@{
-                @"ok": @YES,
-                @"hitView": hitName,
-                @"flipped": @(targetView.isFlipped),
-                @"winX": @(winPt.x),
-                @"winY": @(winPt.y),
-                @"isKey": @(targetWin.isKeyWindow),
-            }, nil);
             return;
         }
         if (main && [action isEqual:@"secondaryClosedCount"]) {
