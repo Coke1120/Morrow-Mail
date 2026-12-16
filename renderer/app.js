@@ -12951,6 +12951,7 @@ function onTranslateEvent(event) {
 function stopTranslate() {
   const current = state.translate;
   if (!current || !current.pending) return;
+  current.cancelled = true;
   current.pending = false;
   current.error = current.error || "Translation cancelled.";
   call("mail:translateCancel", { reqId: current.reqId }).catch(() => {});
@@ -13001,6 +13002,7 @@ async function startTranslate(email) {
     openError: "",
     windowOpen: false,
     pending: true,
+    cancelled: false,
     current: 0,
     total: nodes.length,
   };
@@ -13010,12 +13012,12 @@ async function startTranslate(email) {
   try {
     await openTranslationWindow(view);
     windowOpened = true;
-    if (state.translate === view && view.pending) view.windowOpen = true;
+    if (state.translate === view && !view.cancelled) view.windowOpen = true;
   } catch (error) {
-    if (state.translate !== view || !view.pending) return;
+    if (state.translate !== view || view.cancelled) return;
     view.openError = error instanceof Error ? error.message : String(error);
   }
-  if (state.translate !== view || !view.pending) {
+  if (state.translate !== view || view.cancelled) {
     view.pending = false;
     view.error = view.error || "Translation cancelled.";
     if (windowOpened) reportTranslation(reqId, view.error);
@@ -13028,13 +13030,13 @@ async function startTranslate(email) {
       startPayload.accountId = email.accountId;
     }
     await call("mail:translateStart", startPayload);
-    if (state.translate !== view || !view.pending) {
+    if (state.translate !== view || view.cancelled) {
       call("mail:translateCancel", { reqId }).catch(() => {});
       if (windowOpened) reportTranslation(reqId, view.error || "Translation cancelled.");
       return;
     }
   } catch (error) {
-    if (state.translate !== view || !view.pending) {
+    if (state.translate !== view || view.cancelled) {
       if (windowOpened) reportTranslation(reqId, view.error || "Translation cancelled.");
       return;
     }
@@ -13050,6 +13052,7 @@ async function cancelTranslate() {
   const current = state.translate;
   if (!current || !current.pending) return;
   const reqId = current.reqId;
+  current.cancelled = true;
   current.pending = false;
   current.error = "Translation cancelled.";
   paintTranslation();

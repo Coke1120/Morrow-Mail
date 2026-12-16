@@ -213,6 +213,41 @@ async function testBug1TranslateWindowOrphanOnSwitch() {
       if (state.translate.texts.n0) {
         throw new Error("Stale reqId event must not overwrite active translation");
       }
+
+      // 1e. Fast/cached translate emits node + done before mail:translateStart Promise settles -> must NOT call mail:translateCancel or reportTranslation cancelled
+      let resolveFastStart;
+      const prevCall = call;
+      call = async (ch, payload) => {
+        if (ch === "mail:translateStart") {
+          window.__trLog.starts.push(payload);
+          return new Promise((resolve) => { resolveFastStart = resolve; });
+        }
+        return prevCall(ch, payload);
+      };
+      const emailFast = { id: "m-fast", accountId: "a1", subject: "Fast", textBody: "Hello Fast" };
+      state.email = emailFast;
+      renderReader(false);
+      const pFast = startTranslate(emailFast);
+      const reqIdFast = globalThis.__trLog.openResolvers[0].reqId;
+      globalThis.__trLog.openResolvers.shift().resolve({ ok: true, id: 4 });
+      await new Promise((r) => setTimeout(r, 0));
+      if (!resolveFastStart) {
+        throw new Error("Expected pending mail:translateStart before early done event");
+      }
+      onTranslateEvent({ reqId: reqIdFast, type: "node", nodeId: "n0", status: "success", translatedText: "你好快譯" });
+      onTranslateEvent({ reqId: reqIdFast, type: "done" });
+      resolveFastStart({ success: true });
+      await pFast;
+      call = prevCall;
+      if (globalThis.__trLog.cancels.some((c) => c.reqId === reqIdFast)) {
+        throw new Error("Fast/cached done before mail:translateStart must not call mail:translateCancel");
+      }
+      if (globalThis.__trLog.reports.some((r) => r.reqId === reqIdFast)) {
+        throw new Error("Fast/cached done before mail:translateStart must not report Translation cancelled");
+      }
+      if (!state.translate || state.translate.cancelled || state.translate.pending || state.translate.error || state.translate.texts.n0 !== "你好快譯") {
+        throw new Error("Fast/cached translation state was corrupted: " + JSON.stringify(state.translate));
+      }
     })()`);
 
     // Verify the child translate window transitions out of "Translating... 0/1" when fed the reported update
@@ -673,7 +708,7 @@ async function runCdpTests() {
     await cdp("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
     await cdp("Page.addScriptToEvaluateOnNewDocument", {
       source: `(() => {
-        window.__hold = { trOpen: [], trReports: [], trStarts: [], slCancel: [], mboxCancel: [], triage: [], prefs: [] };
+        window.__hold = { trOpen: [], trReports: [], trStarts: [], trCancels: [], trStartWaiters: null, slCancel: [], mboxCancel: [], triage: [], prefs: [] };
         window.__bgConsent = false;
         window.morrow = {
           on() {},
@@ -706,8 +741,14 @@ async function runCdpTests() {
             if (ch === "mail:mboxJobs") return { success: true, data: [{ id: "job-1", format: "mbox", status: "importing", running: true, files: [{ name: "archive.mbox", size: 100 }], totalBytes: 100, consumedBytes: 20, phaseBytes: 10, detail: "Importing", destination: "local-folder:archive", errors: [] }] };
             if (ch === "mail:mboxStatus") return { success: true, data: { id: "job-1", format: "mbox", status: "importing", running: true, files: [{ name: "archive.mbox", size: 100 }], totalBytes: 100, consumedBytes: 20, phaseBytes: 10, detail: "Importing", destination: "local-folder:archive", errors: [] } };
             if (ch === "mail:mboxCancel") { window.__hold.mboxCancel.push(p); return { success: true, data: { id: "job-1", format: "mbox", status: "importing", running: true, files: [{ name: "archive.mbox", size: 100 }], totalBytes: 100, consumedBytes: 20, phaseBytes: 10, detail: "Stopping", destination: "local-folder:archive", errors: [] } }; }
-            if (ch === "mail:translateStart") { window.__hold.trStarts.push(p); return { success: true }; }
-            if (ch === "mail:translateCancel") return { success: true, cancelled: true };
+            if (ch === "mail:translateStart") {
+              window.__hold.trStarts.push(p);
+              if (window.__hold.trStartWaiters) {
+                return new Promise((resolve) => { window.__hold.trStartWaiters.push(resolve); });
+              }
+              return { success: true };
+            }
+            if (ch === "mail:translateCancel") { window.__hold.trCancels.push(p); return { success: true, cancelled: true }; }
             if (ch === "nativeAgent:triage") return new Promise((resolve) => { window.__hold.triage.push(resolve); });
             if (ch === "nativeAgent:home:todosCached") return { success: true, data: { accepted: false, reason: "consent_required", error: "Automatic processing is off. Choose Run background AI under Automatic processing in Settings -> AI." } };
             if (ch === "nativeAgent:history") return { success: true, data: { runs: [] } };
@@ -807,6 +848,28 @@ async function runCdpTests() {
       window.__hold.trOpen.shift().resolve({ ok: true, id: 1 });
       await pTr;
 
+      // #1286 fast/cached done arriving before mail:translateStart settles
+      window.__hold.trStartWaiters = [];
+      const pTrFast = startTranslate(eB);
+      const fastReqId = window.__hold.trOpen[0].seed.reqId;
+      window.__hold.trOpen.shift().resolve({ ok: true, id: 2 });
+      const fastWaitDeadline = Date.now() + 2000;
+      while (!window.__hold.trStartWaiters.length) {
+        if (Date.now() > fastWaitDeadline) throw new Error("CDP: mail:translateStart did not become in-flight");
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      onTranslateEvent({ reqId: fastReqId, type: "node", nodeId: "n0", status: "success", translatedText: "Fast Beta" });
+      onTranslateEvent({ reqId: fastReqId, type: "done" });
+      window.__hold.trStartWaiters.shift()({ success: true });
+      window.__hold.trStartWaiters = null;
+      await pTrFast;
+      const fastState = {
+        text: state.translate?.texts?.n0 || "",
+        error: state.translate?.error || "",
+        pending: !!state.translate?.pending,
+        cancelled: !!state.translate?.cancelled,
+      };
+
       // #1292 Agent + Brain
       showPrimary("agent", "agent-panel");
       paintAgent({ accepted: false, reason: "consent_required", errorCode: "ai-consent-required", error: "Automatic processing is off. Choose Run background AI under Automatic processing in Settings -> AI." }, "");
@@ -832,7 +895,10 @@ async function runCdpTests() {
 
       return {
         trReports: window.__hold.trReports,
+        trCancels: window.__hold.trCancels,
         trReqId,
+        fastReqId,
+        fastState,
         trStartsLen: window.__hold.trStarts.length,
         triageBeforeClose,
         triageAfterClose,
@@ -843,8 +909,14 @@ async function runCdpTests() {
       };
     })()`);
 
-    assert.equal(cdpFlow.trStartsLen, 0);
+    assert.equal(cdpFlow.trStartsLen, 1);
     assert.ok(cdpFlow.trReports.some((r) => r.reqId === cdpFlow.trReqId && r.type === "error" && /cancelled/i.test(r.message)));
+    assert.equal(cdpFlow.trCancels.some((c) => c.reqId === cdpFlow.fastReqId), false);
+    assert.equal(cdpFlow.trReports.some((r) => r.reqId === cdpFlow.fastReqId), false);
+    assert.equal(cdpFlow.fastState.text, "Fast Beta");
+    assert.equal(cdpFlow.fastState.error, "");
+    assert.equal(cdpFlow.fastState.pending, false);
+    assert.equal(cdpFlow.fastState.cancelled, false);
     assert.equal(cdpFlow.triageBeforeClose, "Working…");
     assert.equal(cdpFlow.triageAfterClose, "Working…");
     assert.equal(cdpFlow.openAiHiddenAfterClose, true);
