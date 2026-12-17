@@ -24,6 +24,7 @@ use crate::zip_pack::{self, ZipPart};
 use crate::{Error, FILE_BYTES};
 
 pub const ATTACHMENT_CAP: usize = 25 * 1024 * 1024;
+pub const LOCAL_ACCOUNT_ID: &str = "__morrow_local__";
 const MAX_UPLOAD_BYTES: usize = 64 * crate::MIB;
 const MAX_UPLOAD_ENTRIES: usize = 64;
 const READER_BASE_URL: &str = "morrow://renderer/index.html";
@@ -90,7 +91,7 @@ fn next_uuid_like() -> String {
     )
 }
 
-fn check_cancelled_after_write(
+pub fn check_cancelled_after_write(
     guard: &RequestGuard,
     written_path: &Path,
     identity: &crate::saved_location::FileIdentity,
@@ -324,10 +325,16 @@ impl SaveListSession {
     }
 }
 
+struct RequestSlot {
+    cancelled: Arc<AtomicBool>,
+    owner_thread: Option<std::thread::ThreadId>,
+    adopted: bool,
+}
+
 struct WindowRuntime {
     saved_locations: SavedLocations,
     last_reader_seed_key: Option<String>,
-    requests: HashMap<String, Arc<AtomicBool>>,
+    requests: HashMap<String, RequestSlot>,
     save_session: Option<SaveListSession>,
 }
 
@@ -342,17 +349,92 @@ impl WindowRuntime {
     }
 }
 
-struct RequestGuard {
+pub struct PreflightRequest {
     runtime: Arc<Mutex<ProfileRuntime>>,
     role: WindowRole,
     request_id: String,
     cancelled: Arc<AtomicBool>,
+}
+
+impl PreflightRequest {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn cancelled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+}
+
+impl Drop for PreflightRequest {
+    fn drop(&mut self) {
+        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let win = rt.window_mut(self.role);
+        win.requests.remove(&self.request_id);
+    }
+}
+
+pub fn begin_preflight_request(
+    host: &dyn SpokeHost,
+    payload: &Value,
+) -> Result<Option<PreflightRequest>, Error> {
+    let Some(role) = WindowRole::from_window(host.window()) else {
+        return Ok(None);
+    };
+    let Some(req_val) = payload.get("requestId").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(request_id) = requests::request_id(req_val)?.map(ToOwned::to_owned) else {
+        return Ok(None);
+    };
+    let runtime = runtime_for_profile(host.profile_dir());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let win = rt.window_mut(role);
+        if win.requests.contains_key(&request_id) || win.requests.len() >= MAX_ACTIVE_REQUESTS {
+            return Err(err(
+                "attachment",
+                "This attachment request is already running, or too many requests are open.",
+            ));
+        }
+        win.requests.insert(
+            request_id.clone(),
+            RequestSlot {
+                cancelled: Arc::clone(&cancelled),
+                owner_thread: Some(std::thread::current().id()),
+                adopted: false,
+            },
+        );
+    }
+    Ok(Some(PreflightRequest {
+        runtime,
+        role,
+        request_id,
+        cancelled,
+    }))
+}
+
+pub struct RequestGuard {
+    runtime: Arc<Mutex<ProfileRuntime>>,
+    role: WindowRole,
+    request_id: String,
+    cancelled: Arc<AtomicBool>,
+    owns_slot: bool,
     account_id: Option<String>,
     last_phase: Option<String>,
+    last_step_index: Option<u64>,
     last_progress_ms: f64,
 }
 
 impl RequestGuard {
+    pub fn acquire_for_host(host: &dyn SpokeHost, payload: &Value) -> Result<Self, Error> {
+        let role = WindowRole::from_window(host.window())
+            .ok_or_else(|| err("invalid", "Unsupported window for attachment action."))?;
+        let rt = runtime_for_profile(host.profile_dir());
+        Self::acquire(rt, role, payload)
+    }
+
     fn acquire(
         runtime: Arc<Mutex<ProfileRuntime>>,
         role: WindowRole,
@@ -365,35 +447,60 @@ impl RequestGuard {
         let request_id = requests::request_id(&req_id_val)?
             .map(ToOwned::to_owned)
             .unwrap_or_else(next_uuid_like);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        {
+        let cur_thread = std::thread::current().id();
+        let (cancelled, owns_slot) = {
             let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
             let win = rt.window_mut(role);
-            if win.requests.contains_key(&request_id) || win.requests.len() >= MAX_ACTIVE_REQUESTS {
+            if let Some(existing) = win.requests.get_mut(&request_id) {
+                if existing.owner_thread == Some(cur_thread) && !existing.adopted {
+                    existing.adopted = true;
+                    (Arc::clone(&existing.cancelled), false)
+                } else {
+                    return Err(err(
+                        "attachment",
+                        "This attachment request is already running, or too many requests are open.",
+                    ));
+                }
+            } else if win.requests.len() >= MAX_ACTIVE_REQUESTS {
                 return Err(err(
                     "attachment",
                     "This attachment request is already running, or too many requests are open.",
                 ));
+            } else {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                win.requests.insert(
+                    request_id.clone(),
+                    RequestSlot {
+                        cancelled: Arc::clone(&cancelled),
+                        owner_thread: None,
+                        adopted: true,
+                    },
+                );
+                (cancelled, true)
             }
-            win.requests
-                .insert(request_id.clone(), Arc::clone(&cancelled));
-        }
+        };
         Ok(Self {
             runtime,
             role,
             request_id,
             cancelled,
+            owns_slot,
             account_id: None,
             last_phase: None,
+            last_step_index: None,
             last_progress_ms: 0.0,
         })
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub fn cancelled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    fn check_cancelled(&self) -> Result<(), Error> {
+    pub fn check_cancelled(&self) -> Result<(), Error> {
         if self.is_cancelled() {
             Err(err("cancelled", "cancelled"))
         } else {
@@ -401,15 +508,23 @@ impl RequestGuard {
         }
     }
 
-    fn emit_progress(&mut self, host: &mut dyn SpokeHost, phase: &str, extra: Value) {
+    pub fn emit_progress(&mut self, host: &mut dyn SpokeHost, phase: &str, extra: Value) {
         if self.is_cancelled() {
             return;
         }
+        let step_index = extra.get("index").and_then(Value::as_u64);
+        let step_total = extra
+            .get("total")
+            .or_else(|| extra.get("count"))
+            .and_then(Value::as_u64);
         let now = now_ms();
-        if self.last_phase.as_deref() == Some(phase) && now - self.last_progress_ms < 100.0 {
+        let same_step = self.last_phase.as_deref() == Some(phase)
+            && (step_index == self.last_step_index || step_total.is_some_and(|t| t > 64));
+        if same_step && now - self.last_progress_ms < 100.0 {
             return;
         }
         self.last_phase = Some(phase.to_string());
+        self.last_step_index = step_index;
         self.last_progress_ms = now;
         let mut obj = serde_json::Map::new();
         obj.insert("requestId".into(), Value::String(self.request_id.clone()));
@@ -425,9 +540,11 @@ impl RequestGuard {
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        let win = rt.window_mut(self.role);
-        win.requests.remove(&self.request_id);
+        if self.owns_slot {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let win = rt.window_mut(self.role);
+            win.requests.remove(&self.request_id);
+        }
         let _ = &self.account_id;
     }
 }
@@ -1703,13 +1820,42 @@ pub fn handle_download_attachments_zip(
         .ok_or_else(|| err("invalid", "Invalid ZIP filename."))?;
 
     let mut budget = TransferBudget::default();
-    let mut parts = Vec::with_capacity(files.len());
-    for file in &files {
+    let total = files.len();
+    let mut parts = Vec::with_capacity(total);
+    for (index, file) in files.iter().enumerate() {
         guard.check_cancelled()?;
+        guard.emit_progress(
+            host,
+            "downloading",
+            json!({ "index": index, "count": total, "total": total }),
+        );
         let size_val = file.get("size").unwrap_or(&Value::Null);
         let limit = budget.read_limit(size_val)?;
-        let data = resolve_file_bytes(&rt, Some(&c), &snap, file, limit, false)?;
+        let part_key = cache::part_key(&snap.snapshot_key, file.get("id"));
+        let was_cached = {
+            let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+            lock.cache.hit(&part_key, now_epoch_ms()).is_some()
+        };
+        let data = resolve_file_bytes(&rt, Some(&c), &snap, file, limit, false).map_err(|e| {
+            if e.code == "too-large" {
+                budget.map_read_too_large(size_val)
+            } else {
+                e
+            }
+        })?;
         budget.charge(data.len())?;
+        guard.check_cancelled()?;
+        guard.emit_progress(
+            host,
+            "ready",
+            json!({
+                "index": index,
+                "count": total,
+                "total": total,
+                "loaded": data.len(),
+                "cached": was_cached,
+            }),
+        );
         let name = file
             .get("filename")
             .and_then(Value::as_str)
@@ -1719,18 +1865,36 @@ pub fn handle_download_attachments_zip(
         parts.push(ZipPart { name, data });
     }
 
-    guard.emit_progress(host, "packing", json!({ "total": parts.len() }));
+    guard.emit_progress(
+        host,
+        "packing",
+        json!({ "index": 0, "count": total, "total": total }),
+    );
+    let cancel_flag = guard.cancelled_flag();
     let archive_bytes = zip_pack::pack_parts(
         &parts,
-        || guard.is_cancelled(),
-        |done, total| {
-            let _ = (done, total);
+        || cancel_flag.load(Ordering::SeqCst),
+        |done, pack_total| {
+            let step_idx = done.min(pack_total.saturating_sub(1));
+            guard.emit_progress(
+                host,
+                "packing",
+                json!({ "index": step_idx, "count": pack_total, "total": pack_total }),
+            );
         },
     )?;
 
-    guard.emit_progress(host, "waitingToSave", json!({}));
+    guard.emit_progress(
+        host,
+        "waitingToSave",
+        json!({ "index": total.saturating_sub(1), "count": total, "total": total }),
+    );
     guard.check_cancelled()?;
-    guard.emit_progress(host, "writing", json!({}));
+    guard.emit_progress(
+        host,
+        "writing",
+        json!({ "index": total.saturating_sub(1), "count": total, "total": total }),
+    );
     guard.check_cancelled()?;
     let (written_path, identity, created_new) =
         fs_nofollow::write_file_nofollow_tracking_create(parent, leaf, &archive_bytes, false)?;
@@ -1916,6 +2080,49 @@ pub fn handle_attachment_save_list(
     }
 }
 
+fn local_message_snapshot(
+    host: &dyn SpokeHost,
+    email_id: &str,
+) -> Result<Option<MessageSnapshot>, Error> {
+    let raw = host
+        .load_local_archive_message(email_id)
+        .map_err(|(code, _message)| match code.as_str() {
+            "cancelled" => Error::new("cancelled", "cancelled"),
+            "invalid" => Error::new("invalid", "Invalid request"),
+            _ => Error::new(
+                "local_archive",
+                "That local attachment is no longer available.",
+            ),
+        })?;
+    let Some(meta) = raw else {
+        return Ok(None);
+    };
+    let folder_path = meta["folderId"].as_str().unwrap_or("").to_owned();
+    let subject = meta["subject"].as_str().unwrap_or("").to_owned();
+    let from_addr = meta["from"].as_str().unwrap_or("").to_owned();
+    let date_iso = meta["date"].as_str().unwrap_or("").to_owned();
+    let attachments = meta
+        .get("attachments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let snapshot_key = meta["snapshotKey"].as_str().unwrap_or("").to_owned();
+    Ok(Some(MessageSnapshot {
+        row_json: json!({
+            "id": email_id,
+            "account_id": LOCAL_ACCOUNT_ID,
+            "folder_path": folder_path,
+        }),
+        account_id: LOCAL_ACCOUNT_ID.to_owned(),
+        folder_path,
+        subject,
+        from_addr,
+        date_iso,
+        attachments,
+        snapshot_key,
+    }))
+}
+
 fn capture_save_list_entry(host: &dyn SpokeHost, payload: &Value) -> Result<SaveListEntry, Error> {
     check_reader_seed_scope(host, payload)?;
     let unavailable = || {
@@ -1948,8 +2155,14 @@ fn capture_save_list_entry(host: &dyn SpokeHost, payload: &Value) -> Result<Save
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    let c = open_mail_readonly(host.profile_dir())?.ok_or_else(unavailable)?;
-    let snap = load_message_snapshot(&c, Some(account_id), email_id)?.ok_or_else(unavailable)?;
+    let snap = if account_id == LOCAL_ACCOUNT_ID {
+        local_message_snapshot(host, email_id)
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?
+    } else {
+        let c = open_mail_readonly(host.profile_dir())?.ok_or_else(unavailable)?;
+        load_message_snapshot(&c, Some(account_id), email_id)?.ok_or_else(unavailable)?
+    };
     if !folder_id.is_empty() && snap.folder_path != folder_id {
         return Err(unavailable());
     }
@@ -2000,12 +2213,20 @@ fn capture_save_list_entry(host: &dyn SpokeHost, payload: &Value) -> Result<Save
     })
 }
 
-fn verify_entry_current(conn: Option<&Connection>, entry: &SaveListEntry) -> bool {
-    let Some(c) = conn else {
-        return false;
-    };
-    let Ok(Some(snap)) = load_message_snapshot(c, Some(&entry.account_id), &entry.email_id) else {
-        return false;
+fn verify_entry_current(host: &dyn SpokeHost, conn: Option<&Connection>, entry: &SaveListEntry) -> bool {
+    let snap = if entry.account_id == LOCAL_ACCOUNT_ID {
+        let Ok(Some(snap)) = local_message_snapshot(host, &entry.email_id) else {
+            return false;
+        };
+        snap
+    } else {
+        let Some(c) = conn else {
+            return false;
+        };
+        let Ok(Some(snap)) = load_message_snapshot(c, Some(&entry.account_id), &entry.email_id) else {
+            return false;
+        };
+        snap
     };
     if snap.folder_path != entry.folder_id || snap.snapshot_key != entry.snapshot_fingerprint {
         return false;
@@ -2036,12 +2257,34 @@ fn save_list_add(
     Ok(json!({ "items": session.display_list() }))
 }
 
+fn open_mail_readonly_if_needed(
+    profile_dir: Option<&Path>,
+    entries: &[SaveListEntry],
+) -> Result<Option<Connection>, Error> {
+    if entries.iter().any(|e| e.account_id != LOCAL_ACCOUNT_ID) {
+        open_mail_readonly(profile_dir)
+    } else {
+        Ok(None)
+    }
+}
+
 fn save_list_retry(
     host: &dyn SpokeHost,
     rt: &Arc<Mutex<ProfileRuntime>>,
     role: WindowRole,
 ) -> Result<Value, Error> {
-    let conn = open_mail_readonly(host.profile_dir())?;
+    let has_remote = {
+        let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        lock.windows
+            .get(&role)
+            .and_then(|w| w.save_session.as_ref())
+            .is_some_and(|s| s.entries.iter().any(|e| e.account_id != LOCAL_ACCOUNT_ID))
+    };
+    let conn = if has_remote {
+        open_mail_readonly(host.profile_dir())?
+    } else {
+        None
+    };
     let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
     let session = lock
         .window_mut(role)
@@ -2058,7 +2301,7 @@ fn save_list_retry(
     let mut unavailable = 0usize;
     let mut keep = Vec::with_capacity(session.entries.len());
     for entry in session.entries.drain(..) {
-        if verify_entry_current(conn.as_ref(), &entry) {
+        if verify_entry_current(host, conn.as_ref(), &entry) {
             keep.push(entry);
         } else {
             unavailable += 1;
@@ -2078,13 +2321,13 @@ fn save_list_retry(
 }
 
 fn save_list_prepare(
-    _host: &mut dyn SpokeHost,
+    host: &mut dyn SpokeHost,
     rt: &Arc<Mutex<ProfileRuntime>>,
     role: WindowRole,
     payload: &Value,
 ) -> Result<Value, Error> {
     let _guard = RequestGuard::acquire(Arc::clone(rt), role, payload)?;
-    let snapshot_sources: Vec<Value> = {
+    let has_remote = {
         let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
         let session = lock
             .window_mut(role)
@@ -2099,18 +2342,7 @@ fn save_list_prepare(
         }
         session.review = None;
         session.busy = true;
-        session
-            .entries
-            .iter()
-            .map(|e| {
-                json!({
-                    "accountId": e.account_id,
-                    "emailId": e.email_id,
-                    "attachmentId": e.attachment_id,
-                    "filename": e.filename,
-                })
-            })
-            .collect()
+        session.entries.iter().any(|e| e.account_id != LOCAL_ACCOUNT_ID)
     };
 
     let result = (|| -> Result<Value, Error> {
@@ -2128,6 +2360,57 @@ fn save_list_prepare(
                     "Choose a folder and at least one attachment.",
                 )
             })?;
+
+        let mail_conn = if has_remote {
+            open_mail_readonly(host.profile_dir())?
+        } else {
+            None
+        };
+        let snapshot_sources: Vec<Value> = {
+            let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+            let win = lock.window_mut(role);
+            let session = win
+                .save_session
+                .as_mut()
+                .ok_or_else(|| err("invalid-review", "Review session closed."))?;
+            let mut unavailable = 0usize;
+            let mut keep = Vec::with_capacity(session.entries.len());
+            for entry in session.entries.drain(..) {
+                if verify_entry_current(host, mail_conn.as_ref(), &entry) {
+                    keep.push(entry);
+                } else {
+                    unavailable += 1;
+                }
+            }
+            session.entries = keep;
+            session.entry_index.clear();
+            for (idx, item) in session.entries.iter().enumerate() {
+                session.entry_index.insert(item.id.clone(), idx);
+            }
+            if unavailable > 0 {
+                let items = session.display_list();
+                if session.entries.is_empty() {
+                    win.save_session = None;
+                }
+                return Ok(json!({
+                    "items": items,
+                    "unavailable": unavailable,
+                }));
+            }
+            session
+                .entries
+                .iter()
+                .map(|e| {
+                    json!({
+                        "accountId": e.account_id,
+                        "emailId": e.email_id,
+                        "attachmentId": e.attachment_id,
+                        "filename": e.filename,
+                    })
+                })
+                .collect()
+        };
+
         let dir_path = Path::new(dir_str);
         let (real_dir, dir_entry) = fs_nofollow::inspect_regular_dir(dir_path)?;
         let real_str = real_dir.to_string_lossy().into_owned();
@@ -2250,7 +2533,7 @@ fn save_list_save(
         plan
     };
 
-    let conn = open_mail_readonly(host.profile_dir());
+    let conn = open_mail_readonly_if_needed(host.profile_dir(), &plan.sources);
     let mut budget = TransferBudget::default();
     let mut outcomes = Vec::with_capacity(plan.sources.len());
     let mut keep_ids = HashSet::new();
@@ -2273,48 +2556,77 @@ fn save_list_save(
                     "The source attachment changed or is unavailable.",
                 )
             })?;
-            if !verify_entry_current(c.as_ref(), entry) {
+            if !verify_entry_current(host, c.as_ref(), entry) {
                 return Err(err(
                     "source-unavailable",
                     "The source attachment changed or is unavailable.",
                 ));
             }
-            let c_ref = c.as_ref().ok_or_else(|| {
-                err(
-                    "source-unavailable",
-                    "The source attachment changed or is unavailable.",
+            let size_val = entry.size.map(|s| json!(s)).unwrap_or(Value::Null);
+            let max_bytes = budget.read_limit(&size_val)?;
+            let data = if entry.account_id == LOCAL_ACCOUNT_ID {
+                host.read_local_archive_attachment(
+                    &entry.email_id,
+                    &entry.attachment_id,
+                    max_bytes,
                 )
-            })?;
-            let snap = load_message_snapshot(c_ref, Some(&entry.account_id), &entry.email_id)?
+                .map_err(|(code, _msg)| {
+                    if code == "too-large" {
+                        budget.map_read_too_large(&size_val)
+                    } else if code == "cancelled" {
+                        err("cancelled", "cancelled")
+                    } else if code == "not-found" || code == "not_found" || code == "local_archive" {
+                        err(
+                            "source-unavailable",
+                            "The source attachment changed or is unavailable.",
+                        )
+                    } else {
+                        err("write-failed", "Could not read local attachment.")
+                    }
+                })?
+            } else {
+                let c_ref = c.as_ref().ok_or_else(|| {
+                    err(
+                        "source-unavailable",
+                        "The source attachment changed or is unavailable.",
+                    )
+                })?;
+                let snap = load_message_snapshot(c_ref, Some(&entry.account_id), &entry.email_id)?
+                    .ok_or_else(|| {
+                        err(
+                            "source-unavailable",
+                            "The source attachment changed or is unavailable.",
+                        )
+                    })?;
+                let sel = json!({ "accountId": entry.account_id, "emailId": entry.email_id, "attachmentId": entry.attachment_id });
+                let files = requests::select(
+                    &sel,
+                    &Value::String(entry.account_id.clone()),
+                    &snap.attachments,
+                    false,
+                )?
                 .ok_or_else(|| {
                     err(
                         "source-unavailable",
                         "The source attachment changed or is unavailable.",
                     )
                 })?;
-            let sel = json!({ "accountId": entry.account_id, "emailId": entry.email_id, "attachmentId": entry.attachment_id });
-            let files = requests::select(
-                &sel,
-                &Value::String(entry.account_id.clone()),
-                &snap.attachments,
-                false,
-            )?
-            .ok_or_else(|| {
-                err(
-                    "source-unavailable",
-                    "The source attachment changed or is unavailable.",
-                )
-            })?;
-            let file_val = files.first().ok_or_else(|| {
-                err(
-                    "source-unavailable",
-                    "The source attachment changed or is unavailable.",
-                )
-            })?;
-
-            let size_val = entry.size.map(|s| json!(s)).unwrap_or(Value::Null);
-            let max_bytes = budget.read_limit(&size_val)?;
-            let data = resolve_file_bytes(rt, Some(c_ref), &snap, file_val, max_bytes, false)?;
+                let file_val = files.first().ok_or_else(|| {
+                    err(
+                        "source-unavailable",
+                        "The source attachment changed or is unavailable.",
+                    )
+                })?;
+                resolve_file_bytes(rt, Some(c_ref), &snap, file_val, max_bytes, false).map_err(
+                    |e| {
+                        if e.code == "too-large" {
+                            budget.map_read_too_large(&size_val)
+                        } else {
+                            e
+                        }
+                    },
+                )?
+            };
             budget.charge(data.len())?;
 
             guard.check_cancelled()?;
@@ -2358,6 +2670,7 @@ fn save_list_save(
                         | "destination-changed"
                         | "too-large"
                         | "write-failed"
+                        | "cancelled"
                 );
                 if retry_eligible {
                     keep_ids.insert(entry.id.clone());
@@ -2365,6 +2678,7 @@ fn save_list_save(
                 let mut row = entry.display.clone();
                 row["filename"] = Value::String(planned_file.filename.clone());
                 row["status"] = Value::String(status.into());
+                row["message"] = Value::String(e.message.into());
                 row["cleanupFailed"] = Value::Bool(false);
                 row["retryable"] = Value::Bool(retry_eligible);
                 outcomes.push(row);
@@ -2394,20 +2708,20 @@ pub fn handle_cancel_attachment_request(
     host: &mut dyn SpokeHost,
     payload: &Value,
 ) -> Result<Value, Error> {
-    let Some(role) = WindowRole::from_window(host.window()) else {
-        return Ok(Value::Bool(false));
-    };
-    let Some(req_id) = payload.get("requestId").and_then(Value::as_str) else {
-        return Ok(Value::Bool(false));
-    };
+    let role = WindowRole::from_window(host.window())
+        .ok_or_else(|| err("invalid", "Unsupported window for attachment cancellation."))?;
+    let req_val = payload.get("requestId").unwrap_or(&Value::Null);
+    let req_id = requests::request_id(req_val)
+        .map_err(|e| err("invalid", e.message))?
+        .ok_or_else(|| err("invalid", "A valid attachment request id is required."))?;
     let rt = runtime_for_profile(host.profile_dir());
     let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
     let found = lock
         .windows
         .get(&role)
         .and_then(|win| win.requests.get(req_id))
-        .is_some_and(|flag| {
-            flag.store(true, Ordering::SeqCst);
+        .is_some_and(|slot| {
+            slot.cancelled.store(true, Ordering::SeqCst);
             true
         });
     Ok(Value::Bool(found))
@@ -2536,9 +2850,14 @@ pub(crate) fn insert_test_request_slot(
     let rt = runtime_for_profile(Some(profile_dir));
     let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
     let flag = Arc::new(AtomicBool::new(false));
-    lock.window_mut(role)
-        .requests
-        .insert(request_id.to_string(), Arc::clone(&flag));
+    lock.window_mut(role).requests.insert(
+        request_id.to_string(),
+        RequestSlot {
+            cancelled: Arc::clone(&flag),
+            owner_thread: None,
+            adopted: true,
+        },
+    );
     flag
 }
 
@@ -3213,5 +3532,273 @@ mod tests {
             .unwrap_err();
         assert_eq!(swap_err.code, "cancelled");
         assert_eq!(fs::read(&swapped_path).unwrap(), b"replacement-file");
+    }
+
+    #[test]
+    fn r15_zip_emits_per_file_and_packing_progress_with_count_index_total() {
+        struct ProgressCaptureHost {
+            profile: PathBuf,
+            events: Vec<(String, Value)>,
+        }
+        impl SpokeHost for ProgressCaptureHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                Some(&self.profile)
+            }
+            fn window(&self) -> Window {
+                Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, channel: &str, payload: Value) {
+                self.events.push((channel.to_owned(), payload));
+            }
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let dir = TempDirGuard::new("r15-zip-progress");
+        seed_download_cancel_db(&dir.0);
+        let dest = dir.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let real_dest = fs::canonicalize(&dest).unwrap();
+        let zip_target = real_dest.join("bundle.zip");
+
+        let mut host = ProgressCaptureHost {
+            profile: dir.0.clone(),
+            events: Vec::new(),
+        };
+        let res = handle_download_attachments_zip(
+            &mut host,
+            &json!({
+                "requestId": "req-zip-prog",
+                "accountId": "acct-1",
+                "emailId": "msg-1",
+                "attachmentIds": ["att-1", "att-2"],
+                "targetPath": &zip_target,
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["path"], zip_target.to_string_lossy().as_ref());
+
+        let prog: Vec<&Value> = host
+            .events
+            .iter()
+            .filter(|(ch, _)| ch == "mail:attachmentProgress")
+            .map(|(_, p)| p)
+            .collect();
+        let packing: Vec<&Value> = prog
+            .iter()
+            .copied()
+            .filter(|p| p["phase"] == "packing")
+            .collect();
+        assert!(
+            !packing.is_empty(),
+            "expected packing progress events, got: {prog:?}"
+        );
+        assert!(
+            packing
+                .iter()
+                .all(|p| p["count"] == 2 && p["total"] == 2 && p["index"].is_u64()),
+            "packing events must include count/total/index: {packing:?}"
+        );
+        let max_pack_index = packing
+            .iter()
+            .filter_map(|p| p["index"].as_u64())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_pack_index, 1,
+            "expected packing progress to advance to final 0-based index 1: {packing:?}"
+        );
+        let downloading: Vec<&Value> = prog
+            .iter()
+            .copied()
+            .filter(|p| p["phase"] == "downloading")
+            .collect();
+        assert!(
+            downloading
+                .iter()
+                .any(|p| p["index"] == 0 && p["count"] == 2 && p["total"] == 2)
+                && downloading
+                    .iter()
+                    .any(|p| p["index"] == 1 && p["count"] == 2 && p["total"] == 2),
+            "expected per-file downloading progress with index/count/total: {prog:?}"
+        );
+    }
+
+    #[test]
+    fn r15_save_list_prepare_checks_verify_entry_current_and_cancelled_is_retryable() {
+        let dir = TempDirGuard::new("r15-save-list-ux4");
+        let db = Connection::open(dir.0.join("mail.sqlite")).unwrap();
+        let att1 = json!([
+            { "id": "att-1", "filename": "one.txt", "mimeType": "text/plain", "size": 3, "storageUrl": "local:b1" }
+        ])
+        .to_string();
+        let att2 = json!([
+            { "id": "att-2", "filename": "two.txt", "mimeType": "text/plain", "size": 3, "storageUrl": "local:b2" }
+        ])
+        .to_string();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 1000, 'password', 'imap', 0, 'ada', 'imap.invalid', 993, 1);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, attachments_json TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-1', 'acct-1', 'INBOX', 'S1', 'Ada <ada@example.invalid>', '2026-07-10T10:00:00Z', ?1)",
+            [att1],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-2', 'acct-1', 'INBOX', 'S2', 'Ada <ada@example.invalid>', '2026-07-10T11:00:00Z', ?1)",
+            [att2],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b1', 'one.txt', 'text/plain', ?1), ('b2', 'two.txt', 'text/plain', ?2)",
+            [b"one".as_slice(), b"two".as_slice()],
+        )
+        .unwrap();
+
+        let dest = dir.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let mut host = OpenTestHost {
+            profile: dir.0.clone(),
+        };
+
+        handle_attachment_save_list(
+            &mut host,
+            &json!({
+                "action": "add",
+                "accountId": "acct-1",
+                "emailId": "msg-1",
+                "attachmentId": "att-1",
+                "folderId": "INBOX",
+                "filename": "one.txt",
+            }),
+        )
+        .unwrap();
+        handle_attachment_save_list(
+            &mut host,
+            &json!({
+                "action": "add",
+                "accountId": "acct-1",
+                "emailId": "msg-2",
+                "attachmentId": "att-2",
+                "folderId": "INBOX",
+                "filename": "two.txt",
+            }),
+        )
+        .unwrap();
+
+        // Stale msg-1 before prepare -> prepare returns items + unavailable=1 instead of reviewId!
+        db.execute(
+            "UPDATE messages SET folder_path = 'Archive' WHERE id = 'msg-1'",
+            [],
+        )
+        .unwrap();
+        let prep_stale = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "prepare", "directory": &dest }),
+        )
+        .unwrap();
+        assert_eq!(prep_stale["unavailable"], 1, "expected unavailable=1: {prep_stale}");
+        assert_eq!(
+            prep_stale["items"].as_array().unwrap().len(),
+            1,
+            "expected remaining valid item list: {prep_stale}"
+        );
+        assert!(prep_stale.get("reviewId").is_none());
+
+        // Prepare remaining valid entry, then cancel before save completes -> status=cancelled & retryable=true
+        let prep_ok = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "prepare", "directory": &dest }),
+        )
+        .unwrap();
+        let review_id = prep_ok["reviewId"].as_str().unwrap().to_owned();
+        let pre = begin_preflight_request(&host, &json!({ "requestId": "req-sl-cancel" }))
+            .unwrap()
+            .unwrap();
+        pre.cancelled_flag().store(true, Ordering::SeqCst);
+        let save_cancelled = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "save", "reviewId": review_id, "requestId": "req-sl-cancel" }),
+        )
+        .unwrap();
+        drop(pre);
+        assert_eq!(save_cancelled["files"][0]["status"], "cancelled");
+        assert_eq!(save_cancelled["files"][0]["retryable"], true);
+        assert!(!dest.join("two.txt").exists());
+
+        // Retry after cancellation keeps two.txt and saves it cleanly
+        let retried = handle_attachment_save_list(&mut host, &json!({ "action": "retry" })).unwrap();
+        assert_eq!(retried["unavailable"], 0);
+        assert_eq!(retried["items"].as_array().unwrap().len(), 1);
+        let prep_retry = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "prepare", "directory": &dest }),
+        )
+        .unwrap();
+        let saved_retry = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "save", "reviewId": prep_retry["reviewId"].as_str().unwrap() }),
+        )
+        .unwrap();
+        assert_eq!(saved_retry["files"][0]["status"], "saved");
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), b"two");
+    }
+
+    #[test]
+    fn r15_transfer_budget_and_save_list_distinguish_single_file_vs_combined_128_mib() {
+        let mut budget = TransferBudget::default();
+        let single_err = budget.read_limit(&json!(FILE_BYTES + 1)).unwrap_err();
+        assert_eq!(single_err.code, "too-large");
+        assert!(
+            single_err.message.contains("64 MiB") && !single_err.message.contains("128 MiB"),
+            "single-file limit message should mention 64 MiB: {}",
+            single_err.message
+        );
+
+        assert_eq!(budget.read_limit(&json!(64 * crate::MIB)).unwrap(), 64 * crate::MIB);
+        budget.charge(64 * crate::MIB).unwrap();
+        assert_eq!(budget.read_limit(&json!(60 * crate::MIB)).unwrap(), 64 * crate::MIB);
+        budget.charge(60 * crate::MIB).unwrap();
+
+        let combined_err = budget.read_limit(&json!(10 * crate::MIB)).unwrap_err();
+        assert_eq!(combined_err.code, "too-large");
+        assert!(
+            combined_err.message.contains("128 MiB")
+                && combined_err.message.to_ascii_lowercase().contains("combined"),
+            "combined budget error must distinguish combined 128 MiB limit: {}",
+            combined_err.message
+        );
+    }
+
+    #[test]
+    fn r15_cancel_attachment_request_rejects_invalid_and_reports_false_for_unknown() {
+        let dir = TempDirGuard::new("r15-cancel-status");
+        let mut host = OpenTestHost {
+            profile: dir.0.clone(),
+        };
+        let missing_id = handle_cancel_attachment_request(&mut host, &json!({})).unwrap_err();
+        assert_eq!(missing_id.code, "invalid");
+        let bad_id = handle_cancel_attachment_request(&mut host, &json!({ "requestId": "../bad" }))
+            .unwrap_err();
+        assert_eq!(bad_id.code, "invalid");
+        let unknown =
+            handle_cancel_attachment_request(&mut host, &json!({ "requestId": "req-unknown" }))
+                .unwrap();
+        assert_eq!(unknown, Value::Bool(false));
     }
 }

@@ -49,6 +49,7 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "compose:pullSeed"
                     | "compose:setTitle"
                     | "compose:smokeWindow"
+                    | "mail:cancelAttachmentRequest"
             )
         }
         Window::Reader => {
@@ -80,6 +81,7 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "mail:moveToFolder"
                     | "mail:snoozeThread"
                     | "mail:unsnoozeThread"
+                    | "mail:cancelAttachmentRequest"
             )
         }
         Window::Main => {
@@ -145,6 +147,7 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "mail:undoRemoval"
                     | "mail:snoozeThread"
                     | "mail:unsnoozeThread"
+                    | "mail:cancelAttachmentRequest"
             )
         }
     }

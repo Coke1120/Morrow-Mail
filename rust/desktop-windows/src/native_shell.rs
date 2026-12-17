@@ -955,6 +955,7 @@ pub enum DialogSlot {
 pub struct ActiveDialogEntry {
     pub token: u64,
     pub owner_hwnd: isize,
+    pub request_id: Option<String>,
     pub cancel_requested: Arc<AtomicBool>,
     pub finished: Arc<AtomicBool>,
     pub handle: Option<JoinHandle<()>>,
@@ -1023,6 +1024,28 @@ impl ActiveDialogTracker {
             let _ = cancel_hwnd(entry.owner_hwnd);
         }
         true
+    }
+
+    pub fn cancel_by_request_id(
+        &mut self,
+        request_id: &str,
+        mut cancel_hwnd: impl FnMut(isize) -> bool,
+    ) -> bool {
+        let target = request_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let mut matched = false;
+        for entry in self.entries.values() {
+            if entry.request_id.as_deref() == Some(target) {
+                entry.cancel_requested.store(true, Ordering::Release);
+                if !entry.finished.load(Ordering::Acquire) {
+                    let _ = cancel_hwnd(entry.owner_hwnd);
+                }
+                matched = true;
+            }
+        }
+        matched
     }
 
     pub fn cancel_all(&mut self, mut cancel_hwnd: impl FnMut(isize) -> bool) -> bool {
@@ -1461,6 +1484,7 @@ mod tests {
             ActiveDialogEntry {
                 token: 1,
                 owner_hwnd: 0x1234,
+                request_id: Some("req-dlg-1".to_owned()),
                 cancel_requested: Arc::clone(&cancel_req),
                 finished: Arc::clone(&finished),
                 handle: Some(handle),
@@ -1491,6 +1515,7 @@ mod tests {
             ActiveDialogEntry {
                 token: 2,
                 owner_hwnd: 0x5678,
+                request_id: None,
                 cancel_requested: cancel_main,
                 finished: finished_main,
                 handle: Some(handle_main),
@@ -1498,5 +1523,49 @@ mod tests {
         );
         tracker.reclaim_finished(DialogSlot::Main);
         assert!(!tracker.is_slot_occupied(DialogSlot::Main));
+    }
+
+    #[test]
+    fn r15_active_dialog_tracker_cancels_by_request_id() {
+        let mut tracker = ActiveDialogTracker::default();
+        let cancel_req = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel_req);
+        let finished_bg = Arc::clone(&finished);
+        let handle = std::thread::spawn(move || {
+            while !cancel_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            finished_bg.store(true, Ordering::Release);
+        });
+        tracker.insert(
+            DialogSlot::Main,
+            ActiveDialogEntry {
+                token: 9,
+                owner_hwnd: 0x9999,
+                request_id: Some("req-win-dlg".to_owned()),
+                cancel_requested: Arc::clone(&cancel_req),
+                finished,
+                handle: Some(handle),
+            },
+        );
+
+        let mut cancelled_hwnds = Vec::new();
+        assert!(!tracker.cancel_by_request_id("req-other", |hwnd| {
+            cancelled_hwnds.push(hwnd);
+            true
+        }));
+        assert!(cancelled_hwnds.is_empty());
+
+        assert!(tracker.cancel_by_request_id("req-win-dlg", |hwnd| {
+            cancelled_hwnds.push(hwnd);
+            true
+        }));
+        assert_eq!(cancelled_hwnds, vec![0x9999]);
+        assert!(cancel_req.load(Ordering::Acquire));
+        assert_eq!(
+            tracker.cleanup_on_exit(|_| true, || {}, Duration::from_secs(1)),
+            1
+        );
     }
 }

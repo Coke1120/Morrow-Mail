@@ -1,4 +1,7 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{atomic::AtomicBool, Arc},
+};
 
 use serde_json::Value;
 
@@ -35,6 +38,32 @@ pub trait SpokeHost {
 
     fn list_accounts(&self) -> Result<Value, String> {
         Err("Account listing unavailable in stub host".to_owned())
+    }
+
+    fn active_request_cancellation(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    fn load_local_archive_message(
+        &self,
+        _email_id: &str,
+    ) -> Result<Option<Value>, (String, String)> {
+        Err((
+            "local_archive".to_owned(),
+            "Local archive is unavailable in stub host.".to_owned(),
+        ))
+    }
+
+    fn read_local_archive_attachment(
+        &self,
+        _email_id: &str,
+        _attachment_id: &str,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, (String, String)> {
+        Err((
+            "local_archive".to_owned(),
+            "Local archive is unavailable in stub host.".to_owned(),
+        ))
     }
 
     fn open_external_url(&mut self, _url: &str) -> Result<(), String> {

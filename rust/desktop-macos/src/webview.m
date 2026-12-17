@@ -305,6 +305,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
 @property(nonatomic, copy) NSString *smokeLastConfirmMessage;
 @property(nonatomic, strong) NSMutableArray *smokeOpenPanelQueue;
 @property(nonatomic, strong) NSMutableArray *smokeNativePanelQueue;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *activeSavePanels;
 @property(nonatomic) NSUInteger smokeSecondaryClosedCount;
 @property(nonatomic) NSUInteger smokeOpenPanelCount;
 @property(nonatomic) NSUInteger smokePrintCount;
@@ -333,6 +334,7 @@ static BOOL payloadHasCancelledFlag(NSDictionary *payload) {
         _smokeConfirmQueue = [NSMutableArray new];
         _smokeOpenPanelQueue = [NSMutableArray new];
         _smokeNativePanelQueue = [NSMutableArray new];
+        _activeSavePanels = [NSMutableDictionary new];
     }
     return self;
 }
@@ -2975,6 +2977,20 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     if ([pending.channel isEqualToString:@"mail:revealSavedAttachment"] && payloadDict) {
         pending.revealToken = [payloadDict[@"token"] isKindOfClass:NSString.class] ? payloadDict[@"token"] : nil;
     }
+    if ((main || reader || pdf) && invoke && [pending.channel isEqualToString:@"mail:cancelAttachmentRequest"] && payloadDict) {
+        NSString *cancelReqId = [payloadDict[@"requestId"] isKindOfClass:NSString.class] ? payloadDict[@"requestId"] : nil;
+        if (cancelReqId.length && self.activeSavePanels[cancelReqId]) {
+            NSMutableDictionary *activeEntry = self.activeSavePanels[cancelReqId];
+            activeEntry[@"cancelled"] = @YES;
+            id activePanel = activeEntry[@"panel"];
+            [self.activeSavePanels removeObjectForKey:cancelReqId];
+            if ([activePanel respondsToSelector:@selector(cancel:)]) {
+                [activePanel cancel:nil];
+            }
+            reply(@{ @"success": @YES, @"data": @YES }, nil);
+            return;
+        }
+    }
 
     BOOL canUsePanel = invoke && (!self.smoke.length || (self.liveSmoke && self.smokeNativePanelQueue.count > 0));
     if (canUsePanel && [channel isKindOfClass:NSString.class]) {
@@ -3098,6 +3114,8 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             }
 
             NSWindow *sheetWindow = originView.window;
+            NSString *panelReqId = [p[@"requestId"] isKindOfClass:NSString.class] ? p[@"requestId"] : nil;
+            __weak typeof(self) weakSelf = self;
             if (isOpenMulti || isOpenJson || isOpenDir) {
                 NSOpenPanel *panel = [NSOpenPanel openPanel];
                 panel.resolvesAliases = NO;
@@ -3108,8 +3126,17 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 if (isOpenJson) {
                     panel.allowedFileTypes = @[@"json"];
                 }
+                NSMutableDictionary *panelEntry = nil;
+                if (isOpenDir && panelReqId.length) {
+                    panelEntry = [@{ @"panel": panel, @"cancelled": @NO } mutableCopy];
+                    self.activeSavePanels[panelReqId] = panelEntry;
+                }
                 void (^onOpen)(NSModalResponse) = ^(NSModalResponse resp) {
-                    if (resp != NSModalResponseOK) {
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
+                    if (strongSelf && panelReqId.length && strongSelf.activeSavePanels[panelReqId] == panelEntry) {
+                        [strongSelf.activeSavePanels removeObjectForKey:panelReqId];
+                    }
+                    if (resp != NSModalResponseOK || [panelEntry[@"cancelled"] isEqual:@YES]) {
                         nextPayload[@"cancelled"] = @YES;
                         dispatchWithPayload(nextPayload, nil);
                         return;
@@ -3166,8 +3193,17 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             } else if (isSaveDebugLog) {
                 panel.nameFieldStringValue = sanitizePanelFilename(p[@"filename"], @"morrow-debug-log.txt");
             }
+            NSMutableDictionary *panelEntry = nil;
+            if ((isSaveAttachment || isSaveZip) && panelReqId.length) {
+                panelEntry = [@{ @"panel": panel, @"cancelled": @NO } mutableCopy];
+                self.activeSavePanels[panelReqId] = panelEntry;
+            }
             void (^onSave)(NSModalResponse) = ^(NSModalResponse resp) {
-                if (resp != NSModalResponseOK) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf && panelReqId.length && strongSelf.activeSavePanels[panelReqId] == panelEntry) {
+                    [strongSelf.activeSavePanels removeObjectForKey:panelReqId];
+                }
+                if (resp != NSModalResponseOK || [panelEntry[@"cancelled"] isEqual:@YES]) {
                     if (!isSaveTimeline) {
                         nextPayload[@"cancelled"] = @YES;
                     }

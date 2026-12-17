@@ -228,7 +228,7 @@ function selectionKey({ accountId, emailId, attachmentId }) {
 
 function createAttachmentSaveSessions({ capture, chooseFolder, requests }) {
   const sessions = new WeakMap();
-  const retryable = new Set(["collision", "source-unavailable", "destination-changed", "too-large", "write-failed"]);
+  const retryable = new Set(["collision", "cancelled", "source-unavailable", "destination-changed", "too-large", "write-failed"]);
 
   function open(owner) {
     const entries = new Map();
