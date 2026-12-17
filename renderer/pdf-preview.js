@@ -643,14 +643,19 @@ async function renderPdfPages(options) {
     if (settled) return;
 
     // Fake-worker promises can settle in microtasks; yield to input between batches.
+    // Admit page slots progressively without eagerly extracting text for every page;
+    // Find extracts and caches page text on demand.
     void (async () => {
       for (let pageNumber = 2; pageNumber <= total; pageNumber += 1) {
         if (pageNumber % 8 === 2) await new Promise((resolve) => setTimeout(resolve, 0));
         if (settled || (signal && signal.aborted)) return;
-        await readText(await getEntry(pageNumber));
+        await getEntry(pageNumber);
       }
     })();
   } catch (error) {
+    pages.replaceChildren();
+    pages.classList?.remove("is-revealed");
+    pages.hidden = true;
     shutdown();
     throw error;
   } finally {

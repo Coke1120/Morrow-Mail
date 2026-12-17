@@ -541,11 +541,11 @@ async function testPdfFind(useBundle) {
       promise: Promise.resolve({
         numPages: 12,
         async getPage(number) {
-          requestedPages.push(number);
           return {
             rotate: 0,
             getViewport: ({ scale }) => ({ width: 595 * scale, height: 842 * scale }),
             getTextContent: () => {
+              requestedPages.push(number);
               if (number === 1) return Promise.resolve({ items: [{ str: "Page 1", hasEOL: false }] });
               return new Promise(resolve => pendingResolvers.push(() => resolve({ items: [{ str: `Page ${number} match`, hasEOL: false }] })));
             },

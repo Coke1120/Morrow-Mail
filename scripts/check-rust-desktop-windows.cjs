@@ -126,10 +126,11 @@ async function checkPreload() {
   const preloadSrc = fs.readFileSync(path.join(fixture, "src/preload.js"), "utf8");
   const largeChannels = [...preloadSrc.matchAll(/const LARGE_PAYLOAD_CHANNELS = new Set\(\[([\s\S]*?)\]\);/g)]
     .flatMap(m => [...m[1].matchAll(/"([^"]+)"/g)].map(x => x[1]));
-  assert.equal(largeChannels.length, 61, "Expected 61 LARGE_PAYLOAD_CHANNELS matching ipc-dispatcher");
+  assert.equal(largeChannels.length, 66, "Expected 66 LARGE_PAYLOAD_CHANNELS matching ipc-dispatcher");
   for (const expectedReal of [
     "mail:markReadBatch", "mail:toggleStarBatch", "mail:archiveBatch", "mail:deleteBatch",
     "mail:moveLocalMessage", "mail:moveToFolder", "mail:reviewForwardOriginals", "mail:stageForwardOriginals",
+    "mail:attachmentSaveList", "mail:downloadAttachment", "mail:fetchAttachmentBytes", "mail:previewAttachmentData", "mail:openAttachmentExternally",
     "mail:undoRemoval", "mail:restoreScheduled", "mail:importGoogleOauth", "host:getDebugLog", "reader:privateChecklist",
     "emailBrain:saveComposeSettings", "emailBrain:addWritingRule", "emailBrain:setWritingRule", "emailBrain:addCategoryViaPrompt",
     "morrow:configSetSidebarCollapsedFolders", "timeline:prepare",

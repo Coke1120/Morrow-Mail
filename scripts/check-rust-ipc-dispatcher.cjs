@@ -297,6 +297,11 @@ async function check(decide) {
     "morrow:configSetSidebarCollapsedFolders",
     "timeline:prepare",
     "reader:privateChecklist",
+    "mail:attachmentSaveList",
+    "mail:downloadAttachment",
+    "mail:fetchAttachmentBytes",
+    "mail:previewAttachmentData",
+    "mail:openAttachmentExternally",
     "mail:uploadAttachment",
   ]) {
     const cap = await decide({ request: "inspectMaxPayload", channel: largeCh });
