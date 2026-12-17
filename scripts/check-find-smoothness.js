@@ -658,6 +658,8 @@ async function testReaderFindStickyChrome() {
   const dom = new JSDOM(`<!doctype html><html><body>
     <article id="reader">
       <div class="reader-actions"><div class="reader-summary-actions"></div></div>
+      <h2>Long subject</h2>
+      <div class="meta">To: many recipients</div>
       <div><div id="body" class="body"><p>First match line</p></div></div>
     </article>
   </body></html>`, { url: "https://fixture.invalid", runScripts: "outside-only", pretendToBeVisual: true });
@@ -666,6 +668,18 @@ async function testReaderFindStickyChrome() {
     const { document } = window;
     createHighlightPolyfill(window);
     const raf = makeManualRaf(window);
+    const focusCalls = [];
+    const realFocus = window.HTMLElement.prototype.focus;
+    window.HTMLElement.prototype.focus = function focusProbe(options) {
+      focusCalls.push({ tag: this.tagName, type: this.type || "", options: options || null });
+      return realFocus.call(this, options);
+    };
+    let resizeCb = null;
+    window.ResizeObserver = class {
+      constructor(cb) { resizeCb = cb; }
+      observe() {}
+      disconnect() {}
+    };
     window.HTMLElement.prototype.scrollIntoView = () => {};
     window.HTMLElement.prototype.getClientRects = () => [{ top: 200, bottom: 220, height: 20 }];
     window.Range.prototype.getClientRects = () => [{ top: 200, bottom: 220, height: 20 }];
@@ -686,7 +700,20 @@ async function testReaderFindStickyChrome() {
     controls.querySelector("button").click();
     const form = reader.querySelector(":scope > form.reader-find");
     assert.ok(form && !form.hidden, "reader-find mounts directly under #reader so sticky left:0 spans full scrollport");
+    assert.equal(form.previousElementSibling, bar, "reader-find mounts directly after .reader-actions even when tall headers precede #body");
+    assert.equal(focusCalls.at(-1)?.tag, "INPUT");
+    assert.equal(focusCalls.at(-1)?.options?.preventScroll, true, "opening reader-find focuses input with preventScroll:true");
+    assert.equal(reader.scrollTop, 100, "opening reader-find preserves scrolled position");
+
+    let panelHeight = 52;
+    form.getBoundingClientRect = () => ({ top: 50, bottom: 50 + panelHeight, height: panelHeight });
+    resizeCb();
+    assert.equal(form.style.getPropertyValue("--reader-find-height"), "52px", "overlay height cancels flow shift");
+    panelHeight = 40;
     form.getBoundingClientRect = () => ({ top: 50, bottom: 90, height: 40 });
+    resizeCb();
+    assert.equal(form.style.getPropertyValue("--reader-find-height"), "40px");
+
     const input = form.querySelector('input[type="search"]');
     input.value = "First";
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
@@ -694,7 +721,8 @@ async function testReaderFindStickyChrome() {
     // Sticky chrome = 50 + 40 = 90px -> visible center in [90, 300] is 195; match center = 210 -> scrollTop += 15 -> 115.
     assert.equal(reader.scrollTop, 115, "reveal centers match in visible viewport below sticky action and find bars");
     form.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-    assert.deepEqual(syncEvents, ["open", "closed"]);
+    assert.equal(form.style.getPropertyValue("--reader-find-height"), "");
+    assert.deepEqual(syncEvents.filter((v, i, arr) => i === 0 || arr[i - 1] !== v), ["open", "closed"]);
   } finally {
     dom.window.close();
   }

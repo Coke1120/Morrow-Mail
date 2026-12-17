@@ -965,6 +965,14 @@ async function verifyStickyReaderActions(page, initialize) {
         date: '2026-12-17T00:00:00Z', unread: false, bodyComplete: true,
         htmlBody: `<div>${paras}</div>`, textBody: 'Plain fallback', threadId: 't-s1',
       },
+      tallHeaders: {
+        id: 'sticky-tall', accountId: 'a', folderId: 'INBOX', subject: 'Long mail with many recipients',
+        from: 'Alice <alice@fixture.invalid>',
+        to: Array.from({ length: 24 }, (_, i) => `to${i}@fixture.invalid`),
+        cc: Array.from({ length: 24 }, (_, i) => `cc${i}@fixture.invalid`),
+        date: '2026-12-17T00:00:00Z', unread: false, bodyComplete: true,
+        htmlBody: `<div>${paras}</div>`, textBody: 'Plain fallback', threadId: 't-s-tall',
+      },
       draft: {
         id: 'sticky-d1', accountId: 'a', folderId: 'Drafts', isDraft: true, subject: 'Long draft',
         from: 'Me <a@fixture.invalid>', to: ['bob@fixture.invalid'],
@@ -1004,6 +1012,54 @@ async function verifyStickyReaderActions(page, initialize) {
     assert.equal(probe.hitInBar, true, `${kind} sticky hit-test`);
     assert.equal(probe.opaque, true, `${kind} opaque bg`);
     assert.ok(probe.scrollPad >= probe.barH, `${kind} scroll-padding-top`);
+  }
+
+  // Cmd/Ctrl+F from scrolled short-header & tall-header mails preserves scrollTop and body position (0px jump on open/close)
+  const findShortcut = process.platform === 'darwin' ? 'Meta+KeyF' : 'Control+KeyF';
+  for (const kind of ['normal', 'tallHeaders']) {
+    await page.evaluate(k => {
+      state.accountId = 'a';
+      state.folderId = 'INBOX';
+      state.email = __stickyFixtures[k];
+      delete document.getElementById('shell').dataset.mailLayout;
+      renderReader(false);
+      $('reader').scrollTop = 480;
+    }, kind);
+    await page.waitForTimeout(220);
+    const beforeOpen = await page.evaluate(() => {
+      const r = $('reader'), p = r.querySelectorAll('.body p')[20];
+      return { scrollTop: r.scrollTop, pTop: p.getBoundingClientRect().top };
+    });
+    await page.locator('#reader h2').click();
+    await page.evaluate(() => { $('reader').scrollTop = 480; });
+    await page.keyboard.press(findShortcut);
+    await page.waitForTimeout(180);
+    const afterOpen = await page.evaluate(() => {
+      const r = $('reader'), bar = r.querySelector(':scope > .reader-actions'), find = r.querySelector('form.reader-find');
+      const p = r.querySelectorAll('.body p')[20];
+      const br = bar.getBoundingClientRect(), fr = find?.getBoundingClientRect();
+      return {
+        scrollTop: r.scrollTop,
+        pTop: p.getBoundingClientRect().top,
+        focusedInput: document.activeElement === find?.querySelector('input[type="search"]'),
+        barPinned: Math.abs(br.top - r.getBoundingClientRect().top) <= 1,
+        findBelowBar: !!fr && fr.top >= br.bottom - 1 && fr.top <= br.bottom + 2,
+      };
+    });
+    assert.equal(afterOpen.focusedInput, true, `${kind} Cmd/Ctrl+F focuses find input`);
+    assert.equal(afterOpen.scrollTop, beforeOpen.scrollTop, `${kind} Cmd/Ctrl+F must not jump scrollTop`);
+    assert.ok(Math.abs(afterOpen.pTop - beforeOpen.pTop) < 1, `${kind} opening find must not shift body (${beforeOpen.pTop} -> ${afterOpen.pTop})`);
+    assert.equal(afterOpen.barPinned && afterOpen.findBelowBar, true, `${kind} find stacks right below sticky bar`);
+
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(40);
+    const afterClose = await page.evaluate(() => {
+      const r = $('reader'), p = r.querySelectorAll('.body p')[20];
+      return { scrollTop: r.scrollTop, pTop: p.getBoundingClientRect().top, open: !!r.querySelector('form.reader-find:not([hidden])') };
+    });
+    assert.equal(afterClose.open, false, `${kind} Escape closes find`);
+    assert.equal(afterClose.scrollTop, beforeOpen.scrollTop, `${kind} closing find preserves scrollTop`);
+    assert.ok(Math.abs(afterClose.pTop - beforeOpen.pTop) < 1, `${kind} closing find must not shift body (${beforeOpen.pTop} -> ${afterClose.pTop})`);
   }
 
   // Bottom layout + Reader Find stacking + horizontal scroll + menus while scrolled
@@ -1099,6 +1155,35 @@ async function verifyStickyReaderActions(page, initialize) {
         pinned: Math.abs(bar.getBoundingClientRect().top - r.getBoundingClientRect().top) <= 1,
       };
     });
+    const popBefore = await pop.evaluate(() => ({
+      scrollTop: $('reader').scrollTop,
+      pTop: $('reader').querySelectorAll('.body p')[20].getBoundingClientRect().top,
+    }));
+    await pop.locator('#reader h2').click();
+    await pop.evaluate(() => { $('reader').scrollTop = 360; });
+    await pop.keyboard.press(findShortcut);
+    await pop.waitForTimeout(180);
+    const popOpen = await pop.evaluate(() => {
+      const r = $('reader'), bar = r.querySelector(':scope > .reader-actions'), find = r.querySelector('form.reader-find');
+      const br = bar.getBoundingClientRect(), fr = find?.getBoundingClientRect();
+      return {
+        scrollTop: r.scrollTop,
+        pTop: r.querySelectorAll('.body p')[20].getBoundingClientRect().top,
+        focusedInput: document.activeElement === find?.querySelector('input[type="search"]'),
+        findBelowBar: !!fr && fr.top >= br.bottom - 1 && fr.top <= br.bottom + 2,
+      };
+    });
+    assert.equal(popOpen.focusedInput && popOpen.findBelowBar, true, `popout find open: ${JSON.stringify(popOpen)}`);
+    assert.equal(popOpen.scrollTop, popBefore.scrollTop, 'popout Cmd/Ctrl+F preserves scrollTop');
+    assert.ok(Math.abs(popOpen.pTop - popBefore.pTop) < 1, 'popout opening find must not shift body');
+    await pop.keyboard.press('Escape');
+    await pop.waitForTimeout(40);
+    const popClose = await pop.evaluate(() => ({
+      scrollTop: $('reader').scrollTop,
+      pTop: $('reader').querySelectorAll('.body p')[20].getBoundingClientRect().top,
+    }));
+    assert.equal(popClose.scrollTop, popBefore.scrollTop, 'popout closing find preserves scrollTop');
+    assert.ok(Math.abs(popClose.pTop - popBefore.pTop) < 1, 'popout closing find must not shift body');
   } finally {
     await pop.close();
   }

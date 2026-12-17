@@ -204,6 +204,7 @@
 
     let root, savedFocus, index, total = 0, offsets = [], selected = 0, paintedFrom = -1;
     let pendingFrame = 0, pendingSearch = false, pendingShow = false, pendingInvalidate = false;
+    let panelObserver = null;
     const scheduleFrame = typeof win.requestAnimationFrame === "function"
       ? fn => win.requestAnimationFrame(fn)
       : fn => win.setTimeout(fn, 0);
@@ -276,10 +277,25 @@
       const pane = node?.closest?.("#reader");
       if (pane) win.morrowReaderSticky?.sync?.(pane);
     }
+    function syncPanelHeight() {
+      if (panel.hidden || !panel.isConnected) {
+        panel.style.removeProperty("--reader-find-height");
+        return;
+      }
+      const rectHeight = panel.getBoundingClientRect?.().height;
+      const height = Number.isFinite(rectHeight) && rectHeight > 0
+        ? rectHeight
+        : (Number.isFinite(panel.offsetHeight) && panel.offsetHeight > 0 ? panel.offsetHeight : 0);
+      if (height > 0) panel.style.setProperty("--reader-find-height", `${height}px`);
+      else panel.style.removeProperty("--reader-find-height");
+    }
     function close(restoreFocus = false) {
       const pane = panel.closest?.("#reader");
       cancelSearch();
+      panelObserver?.disconnect();
+      panelObserver = null;
       panel.hidden = true;
+      panel.style.removeProperty("--reader-find-height");
       panel.remove();
       syncStickyPane(pane);
       input.value = "";
@@ -327,11 +343,31 @@
           });
           savedFocus = focusTarget;
         }
-        if (!panel.isConnected || panel.parentNode !== mountTarget.parentNode) mountTarget.before(panel);
+        const pane = mountTarget.closest?.("#reader, .reader");
+        const stickyActions = pane?.querySelector?.(":scope > .reader-actions");
+        if (stickyActions && stickyActions.parentNode === pane) {
+          if (panel.parentNode !== pane || panel.previousElementSibling !== stickyActions) {
+            stickyActions.after(panel);
+          }
+        } else if (pane && pane === mountTarget.parentNode) {
+          if (panel.parentNode !== pane || panel !== pane.firstElementChild) {
+            pane.prepend(panel);
+          }
+        } else if (!panel.isConnected || panel.parentNode !== mountTarget.parentNode) {
+          mountTarget.before(panel);
+        }
         panel.hidden = false;
+        syncPanelHeight();
+        if (!panelObserver && typeof win.ResizeObserver === "function") {
+          panelObserver = new win.ResizeObserver(() => {
+            syncPanelHeight();
+            syncStickyPane(panel);
+          });
+          panelObserver.observe(panel);
+        }
         syncStickyPane(panel);
         paint(false);
-        input.focus();
+        input.focus({ preventScroll: true });
         input.select();
         return true;
       },
