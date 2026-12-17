@@ -204,8 +204,9 @@ async function limitsAndFailures() {
   const laterRender = fixture(); laterRender.controls.total = 2; await laterRender.render();
   await until(() => laterRender.pages.childNodes.length === 2);
   laterRender.controls.failPaint = true; laterRender.observers[0].emit(laterRender.pages.childNodes[1], true);
-  await until(() => descendants(laterRender.pages, "attachment-preview-page-error").length === 1);
-  assert.equal(laterRender.pages.childNodes[1].getAttribute("aria-label"), "Page 2 of 2");
+  await until(() => descendants(laterRender.pages, "attachment-preview-page-error").length === 1
+    && /Synthetic page 2/.test(laterRender.pages.childNodes[1].textContent));
+  assert.match(laterRender.pages.childNodes[1].textContent, /Synthetic page 2/);
   laterRender.controls.failPaint = false;
   laterRender.observers[0].emit(laterRender.pages.childNodes[1], false); laterRender.observers[0].emit(laterRender.pages.childNodes[1], true);
   await until(() => descendants(laterRender.pages, "attachment-preview-page-error").length === 0); laterRender.controller.abort();

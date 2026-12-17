@@ -193,6 +193,7 @@ function mountPdfPreviewControls({ stage, total, entries, getEntry, readText, qu
       entry.visible = true;
       entry.dropped = false;
       await queuePaint(entry);
+      if (!isClosed() && !entry.dropped) void readText(entry);
     }
     if (isClosed() || id !== navigationId) return;
     if (anchoredNavigationId === id) {
@@ -592,7 +593,9 @@ async function renderPdfPages(options) {
         if (record.isIntersecting) {
           entry.visible = true;
           entry.dropped = false;
-          queuePaint(entry);
+          queuePaint(entry).then(() => {
+            if (!settled && !entry.dropped) void readText(entry);
+          });
         } else {
           entry.visible = false;
           entry.dropped = true;
@@ -653,9 +656,11 @@ async function renderPdfPages(options) {
       }
     })();
   } catch (error) {
-    pages.replaceChildren();
-    pages.classList?.remove("is-revealed");
-    pages.hidden = true;
+    if (!settled && !(signal && signal.aborted)) {
+      pages.replaceChildren();
+      pages.classList?.remove("is-revealed");
+      pages.hidden = true;
+    }
     shutdown();
     throw error;
   } finally {

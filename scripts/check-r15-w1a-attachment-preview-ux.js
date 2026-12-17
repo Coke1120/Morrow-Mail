@@ -180,14 +180,16 @@ async function testSaveZipFiltersNullIdAndPassesSubjectFilename() {
       await saveAttachmentsZip({ id: "m3", accountId: "acct-1", subject: "CON" }, [{ id: "att-4", filename: "d.pdf" }]);
       await saveAttachmentsZip({ id: "m4", accountId: "acct-1", subject: "A".repeat(120) }, [{ id: "att-5", filename: "e.pdf" }]);
       await saveAttachmentsZip({ id: "m5", accountId: "acct-1", subject: "Only No ID" }, [{ filename: "no-id.png" }]);
+      await saveAttachmentsZip({ id: "m6", accountId: "acct-1", subject: "CON.2026" }, [{ id: "att-6", filename: "f.pdf" }]);
     })()`, ctx);
 
-    assert.equal(calls.length, 4, "all-missing-id email should not invoke ZIP download");
+    assert.equal(calls.length, 5, "all-missing-id email should not invoke ZIP download");
     assert.deepEqual([...calls[0].payload.attachmentIds], ["att-1", "att-2"], "null/empty attachment IDs must be filtered out");
     assert.equal(calls[0].payload.filename, "Q4 Report Final.zip");
     assert.equal(calls[1].payload.filename, "attachments.zip");
     assert.equal(calls[2].payload.filename, "attachments.zip");
     assert.equal(calls[3].payload.filename, "A".repeat(80) + ".zip");
+    assert.equal(calls[4].payload.filename, "attachments.zip");
   } finally {
     dom.window.close();
   }
@@ -773,10 +775,248 @@ async function runCdp() {
   }
 }
 
+async function testPeekMultiImageNextPreservesIsPeek() {
+  const { dom, window, document, ctx } = createIndexDom();
+  try {
+    let openResolve;
+    installMockMorrow(window, async (channel, payload) => {
+      if (channel === "mail:fetchAttachmentBytes") {
+        return { success: true, data: Uint8Array.from([137, 80, 78, 71]) };
+      }
+      if (channel === "mail:openEmail") {
+        return new Promise((resolve) => {
+          openResolve = () => resolve({
+            success: true,
+            data: { email: { id: payload.emailId, accountId: payload.accountId || "acct-1", folderId: "INBOX", bodyEpoch: 0, textBody: "Next", attachments: [] }, thread: [] },
+          });
+        });
+      }
+      return { success: true, data: true };
+    });
+    bootAppInContext(ctx, window);
+    const dialog = document.getElementById("attachment-preview");
+    const stage = document.getElementById("attachment-preview-stage");
+    const img = document.getElementById("attachment-preview-image");
+    const nextBtn = dialog.querySelector("[data-image-next]");
+    const countEl = dialog.querySelector("[data-image-count]");
+    Object.defineProperty(stage, "clientWidth", { value: 400, configurable: true });
+    Object.defineProperty(stage, "clientHeight", { value: 400, configurable: true });
+    Object.defineProperty(img, "naturalWidth", { value: 400, configurable: true });
+    Object.defineProperty(img, "naturalHeight", { value: 300, configurable: true });
+    img.decode = async () => {};
+    img.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300 });
+    stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 400 });
+
+    await vm.runInContext(`(async () => {
+      const readerMsg = { id: "reader-img-msg", accountId: "acct-1", folderId: "INBOX", bodyEpoch: 0, textBody: "Reader", attachments: [] };
+      const peekMsg = {
+        id: "peek-img-msg", accountId: "acct-1", folderId: "INBOX", bodyEpoch: 0, textBody: "Peek",
+        attachments: [
+          { id: "p-img-1", filename: "one.png", mimeType: "image/png" },
+          { id: "p-img-2", filename: "two.png", mimeType: "image/png" },
+        ],
+      };
+      state.email = readerMsg;
+      state.emails = [readerMsg];
+      renderReader(false);
+      peekEmail = peekMsg;
+      openDialog("agent-peek");
+      paintPeek(peekMsg);
+      document.querySelector("#agent-peek-body .attachment-name").click();
+    })()`, ctx);
+    await until(() => dialog.open && countEl.textContent.includes("Image 1 of 2"));
+    assert.equal(vm.runInContext("attachmentPreviewFromPeek", ctx), true);
+
+    nextBtn.click();
+    await until(() => countEl.textContent.includes("Image 2 of 2") && vm.runInContext("attachmentPreviewFileId", ctx) === "p-img-2");
+    assert.equal(vm.runInContext("attachmentPreviewFromPeek", ctx), true, "Next image from Peek must retain attachmentPreviewFromPeek=true");
+
+    // Main Reader redraw / openMessage must NOT close Peek image 2 preview.
+    vm.runInContext(`
+      renderReader(false);
+      paintReaderPending({ id: "reader-next", accountId: "acct-1", subject: "Next" });
+    `, ctx);
+    const opening = vm.runInContext(`openMessage("reader-next")`, ctx);
+    assert.equal(dialog.open, true, "Main Reader navigation must not close Peek multi-image preview after Next");
+    openResolve();
+    await opening;
+
+    // Switching Peek to another email closes Peek image 2 preview.
+    vm.runInContext(`
+      peekEmail = { id: "peek-other", accountId: "acct-1", folderId: "INBOX", bodyEpoch: 0, textBody: "Other", attachments: [] };
+      paintPeek(peekEmail);
+    `, ctx);
+    assert.equal(dialog.open, false, "paintPeek on another email closes Peek multi-image preview after Next");
+
+    // Reopen Peek image 1 -> Next -> image 2, then invalidatePeek closes it.
+    await vm.runInContext(`(async () => {
+      const peekMsg = {
+        id: "peek-img-msg-2", accountId: "acct-1", folderId: "INBOX", bodyEpoch: 0, textBody: "Peek 2",
+        attachments: [
+          { id: "p2-img-1", filename: "a.png", mimeType: "image/png" },
+          { id: "p2-img-2", filename: "b.png", mimeType: "image/png" },
+        ],
+      };
+      peekEmail = peekMsg;
+      paintPeek(peekMsg);
+      document.querySelector("#agent-peek-body .attachment-name").click();
+    })()`, ctx);
+    await until(() => dialog.open && countEl.textContent.includes("Image 1 of 2"));
+    nextBtn.click();
+    await until(() => countEl.textContent.includes("Image 2 of 2") && vm.runInContext("attachmentPreviewFileId", ctx) === "p2-img-2");
+    vm.runInContext("invalidatePeek()", ctx);
+    assert.equal(dialog.open, false, "invalidatePeek closes Peek multi-image preview after Next");
+  } finally {
+    dom.window.close();
+  }
+}
+
+async function testAbortedPdfLateRejectionDoesNotClearNewPdf() {
+  const { dom, window, document, ctx } = createIndexDom();
+  try {
+    const pages = document.getElementById("attachment-preview-pages");
+    const stage = document.getElementById("attachment-preview-stage");
+    Object.defineProperty(pages, "clientWidth", { value: 640, configurable: true });
+    window.getComputedStyle = () => ({ paddingLeft: "0", paddingRight: "0" });
+    window.HTMLCanvasElement.prototype.getContext = () => new Proxy(
+      { save() {}, restore() {}, scale() {}, getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }) },
+      { get: (t, k) => (k in t ? t[k] : () => {}) },
+    );
+
+    let rejectFirst;
+    let call = 0;
+    const getDocument = () => {
+      call += 1;
+      if (call === 1) {
+        return {
+          destroyed: false,
+          destroy: () => Promise.resolve(),
+          promise: new Promise((_, reject) => { rejectFirst = reject; }),
+        };
+      }
+      return {
+        destroyed: false,
+        destroy: () => Promise.resolve(),
+        promise: Promise.resolve({
+          numPages: 1,
+          async getPage() {
+            return {
+              rotate: 0,
+              getViewport: ({ scale }) => ({ width: 595 * scale, height: 842 * scale }),
+              getTextContent: async () => ({ items: [{ str: "New PDF", hasEOL: false }] }),
+              render: () => ({ promise: Promise.resolve(), cancel() {} }),
+              cleanup() {},
+            };
+          },
+        }),
+      };
+    };
+    Object.assign(ctx, { getDocument, PDFWorker: class {}, WorkerMessageHandler: {} });
+    vm.runInContext(stripModuleImports(fs.readFileSync(path.join(root, "renderer", "pdf-preview.js"), "utf8")), ctx, { filename: "pdf-preview.js" });
+
+    const c1 = new AbortController();
+    const firstRender = window.morrowPdf.render({ data: Uint8Array.of(1), pages, stage, signal: c1.signal });
+    await tick(10);
+    c1.abort();
+
+    const c2 = new AbortController();
+    pages.hidden = false;
+    await window.morrowPdf.render({
+      data: Uint8Array.of(2),
+      pages,
+      stage,
+      signal: c2.signal,
+      onFirstPage: () => { pages.classList.add("is-revealed"); },
+    });
+    assert.equal(pages.hidden, false);
+    assert.equal(pages.children.length, 1);
+    assert.equal(pages.classList.contains("is-revealed"), true);
+
+    rejectFirst(new Error("late aborted failure"));
+    await assert.rejects(firstRender, /late aborted failure/);
+    assert.equal(pages.hidden, false, "late rejection from aborted PDF must not hide active PDF");
+    assert.equal(pages.children.length, 1, "late rejection from aborted PDF must not clear active PDF slots");
+    assert.equal(pages.classList.contains("is-revealed"), true, "late rejection from aborted PDF must not remove is-revealed");
+    c2.abort();
+  } finally {
+    dom.window.close();
+  }
+}
+
+async function testVisiblePdfPageExtractsSrTextOnDemand() {
+  const { dom, window, document, ctx } = createIndexDom();
+  try {
+    const pages = document.getElementById("attachment-preview-pages");
+    const stage = document.getElementById("attachment-preview-stage");
+    Object.defineProperty(pages, "clientWidth", { value: 640, configurable: true });
+    window.getComputedStyle = () => ({ paddingLeft: "0", paddingRight: "0" });
+    window.HTMLCanvasElement.prototype.getContext = () => new Proxy(
+      { save() {}, restore() {}, scale() {}, getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }) },
+      { get: (t, k) => (k in t ? t[k] : () => {}) },
+    );
+    const observers = [];
+    window.IntersectionObserver = class {
+      constructor(cb) { this.cb = cb; observers.push(this); }
+      observe() {}
+      disconnect() {}
+      emit(target, isIntersecting) { this.cb([{ target, isIntersecting }]); }
+    };
+
+    const extracted = [];
+    const getDocument = () => ({
+      destroyed: false,
+      destroy: () => Promise.resolve(),
+      promise: Promise.resolve({
+        numPages: 3,
+        async getPage(number) {
+          return {
+            rotate: 0,
+            getViewport: ({ scale }) => ({ width: 595 * scale, height: 842 * scale }),
+            getTextContent: async () => {
+              extracted.push(number);
+              return { items: [{ str: `Visible Page ${number}`, hasEOL: false }] };
+            },
+            render: () => ({ promise: Promise.resolve(), cancel() {} }),
+            cleanup() {},
+          };
+        },
+      }),
+    });
+    Object.assign(ctx, { getDocument, PDFWorker: class {}, WorkerMessageHandler: {} });
+    vm.runInContext(stripModuleImports(fs.readFileSync(path.join(root, "renderer", "pdf-preview.js"), "utf8")), ctx, { filename: "pdf-preview.js" });
+
+    const controller = new AbortController();
+    await window.morrowPdf.render({ data: Uint8Array.of(1), pages, stage, signal: controller.signal });
+    await until(() => pages.children.length === 3, 4000, "3 slots admitted");
+    await tick(15);
+    assert.deepEqual(extracted, [1], "offscreen pages stay unextracted initially");
+    assert.equal(pages.children[1].textContent, "");
+    assert.equal(pages.children[2].textContent, "");
+
+    observers[0].emit(pages.children[1], true);
+    await until(() => /Visible Page 2/.test(pages.children[1].textContent), 4000, "intersecting page 2 extracts SR text");
+    assert.deepEqual(extracted, [1, 2], "offscreen page 3 remains unextracted");
+    assert.equal(pages.children[2].textContent, "");
+
+    const navForm = document.querySelector(".pdf-preview-controls form");
+    const pageInput = navForm.querySelector('input[type="text"], input:not([type]), input[aria-label*="Page" i]') || navForm.querySelector("input");
+    pageInput.value = "3";
+    navForm.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    await until(() => /Visible Page 3/.test(pages.children[2].textContent), 4000, "go(3) extracts SR text for jumped-to page");
+    assert.deepEqual(extracted, [1, 2, 3]);
+    controller.abort();
+  } finally {
+    dom.window.close();
+  }
+}
+
 async function run() {
   await testSaveZipFiltersNullIdAndPassesSubjectFilename();
   await testPdfFailureClearsAndHidesPages();
   await testPdfSyncAndPeekIsolation();
+  await testPeekMultiImageNextPreservesIsPeek();
+  await testAbortedPdfLateRejectionDoesNotClearNewPdf();
+  await testVisiblePdfPageExtractsSrTextOnDemand();
   await testWindowsPreloadLargeAttachmentChannels();
   await testPdfLazyTextExtraction();
   await testImageZoomShortcutsOnOpen();
@@ -789,6 +1029,9 @@ module.exports = {
   testSaveZipFiltersNullIdAndPassesSubjectFilename,
   testPdfFailureClearsAndHidesPages,
   testPdfSyncAndPeekIsolation,
+  testPeekMultiImageNextPreservesIsPeek,
+  testAbortedPdfLateRejectionDoesNotClearNewPdf,
+  testVisiblePdfPageExtractsSrTextOnDemand,
   testWindowsPreloadLargeAttachmentChannels,
   testPdfLazyTextExtraction,
   testImageZoomShortcutsOnOpen,

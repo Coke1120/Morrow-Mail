@@ -13410,7 +13410,8 @@ function zipSaveFilename(subject) {
   let base = "attachments";
   if (cleaned && cleaned !== "." && cleaned !== "..") {
     const clipped = Array.from(cleaned).slice(0, 80).join("").replace(/[. ]+$/g, "").trim();
-    if (clipped && clipped !== "." && clipped !== ".." && !ZIP_RESERVED_DEVICE_RE.test(clipped)) {
+    const stem = clipped.split(".")[0].replace(/ +$/g, "");
+    if (clipped && clipped !== "." && clipped !== ".." && !ZIP_RESERVED_DEVICE_RE.test(stem)) {
       base = clipped;
     }
   }
@@ -13884,7 +13885,10 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   if (isImage) {
     const imageKind = candidate => window.morrowAttachedMessage?.matches(candidate) ? "" : attachmentPreviewKind(candidate);
     imageAttachmentPreview ||= window.morrowImagePreview?.create($("attachment-preview"), imageKind,
-      (message, image, imageOwner) => attachmentAction(() => previewAttachment(message, image, null, null, { imageOwner })));
+      (message, image, imageOwner) => {
+        const isPeek = attachmentPreviewFromPeek;
+        return attachmentAction(() => previewAttachment(message, image, null, null, { imageOwner, isPeek }));
+      });
     imageAttachmentPreview?.show(email, file, source?.imageOwner || (() => email));
   }
   const current = () => gen === attachmentPreviewToken
