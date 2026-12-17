@@ -126,7 +126,7 @@ async function semanticsAndRetry() {
   const text = descendants(first, "sr")[0], canvas = descendants(first, "attachment-preview-page")[0];
   assert.equal(canvas.getAttribute("aria-hidden"), "true");
   assert.equal(text.textContent, "Synthetic page 1\n<script>inert</script>"); assert.equal(text.childNodes.length, 0, "PDF text never becomes HTML");
-  assert.match(second.textContent, /Synthetic page 2/, "offscreen pages expose text before painting");
+  assert.equal(second.textContent, "", "offscreen pages defer text extraction until Find");
   const observer = f.observers[0]; observer.emit(first, false); assert.match(text.textContent, /Synthetic page 1/, "bitmap eviction retains semantics");
   observer.emit(first, true); await until(() => f.paints.length === 2);
   f.controls.failPaint = true; f.resize(700);
@@ -172,7 +172,8 @@ async function longDocument() {
   const progressive = fixture(); progressive.controls.total = 18; await progressive.render();
   await until(() => progressive.pages.childNodes.length === 18);
   assert.equal(descendants(progressive.pages, "sr").length, 18);
-  assert.match(progressive.pages.childNodes[17].textContent, /Synthetic page 18/); progressive.controller.abort();
+  assert.equal(progressive.pages.childNodes[17].getAttribute("aria-label"), "Page 18 of 18");
+  assert.equal(progressive.pages.childNodes[17].textContent, ""); progressive.controller.abort();
 }
 
 async function limitsAndFailures() {
@@ -199,11 +200,12 @@ async function limitsAndFailures() {
   later.controls.getPage = number => { if (number === 2) throw Error("page failure"); };
   await later.render(); await until(() => later.pages.childNodes.length === 3);
   assert.match(later.pages.childNodes[1].textContent, /This page could not be previewed/);
-  assert.match(later.pages.childNodes[2].textContent, /Synthetic page 3/, "page retrieval failure does not stop later pages"); later.controller.abort();
+  assert.equal(later.pages.childNodes[2].getAttribute("aria-label"), "Page 3 of 3", "page retrieval failure does not stop later pages"); later.controller.abort();
   const laterRender = fixture(); laterRender.controls.total = 2; await laterRender.render();
   await until(() => laterRender.pages.childNodes.length === 2);
   laterRender.controls.failPaint = true; laterRender.observers[0].emit(laterRender.pages.childNodes[1], true);
-  await until(() => descendants(laterRender.pages, "attachment-preview-page-error").length === 1);
+  await until(() => descendants(laterRender.pages, "attachment-preview-page-error").length === 1
+    && /Synthetic page 2/.test(laterRender.pages.childNodes[1].textContent));
   assert.match(laterRender.pages.childNodes[1].textContent, /Synthetic page 2/);
   laterRender.controls.failPaint = false;
   laterRender.observers[0].emit(laterRender.pages.childNodes[1], false); laterRender.observers[0].emit(laterRender.pages.childNodes[1], true);
@@ -431,7 +433,7 @@ async function resumedDraftPdfPreview() {
   const fetchIds = () => calls.filter(call => call.channel === "mail:fetchAttachmentBytes").map(call => call.params.attachmentId);
   async function inspect(index, amount) {
     previews()[index].click();
-    await until(() => f.pages.childNodes[1]?.textContent.includes(amount));
+    await until(() => f.pages.childNodes[0]?.textContent.includes(amount) && f.pages.childNodes.length === 2);
     assert.equal(f.node("attachment-preview-arrange").hidden, true);
     ui.run("paintComposeAttachments(); closeAttachmentPreview()");
     assert.equal(f.document.activeElement, previews()[index]);
