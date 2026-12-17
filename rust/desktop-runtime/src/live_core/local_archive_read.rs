@@ -1,20 +1,25 @@
 use std::{
     cmp::Ordering,
     collections::HashSet,
+    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{atomic::Ordering as AtomicOrdering, OnceLock},
     time::Duration,
 };
 
 use morrow_attachment_store::{
-    eml_preview, filename, fs_nofollow, preview, requests, save_list::TransferBudget, store,
-    zip_pack, FILE_BYTES,
+    eml_preview, filename, fs_nofollow, preview, requests,
+    save_list::TransferBudget,
+    saved_location::FileIdentity,
+    store, zip_pack, FILE_BYTES,
 };
+use morrow_ipc_dispatcher::spoke::SpokeHost;
 use regex::Regex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 use super::{db, error_envelope, fts_sync, PlatformEffects, LOCAL_FOLDERS_DB};
@@ -187,7 +192,7 @@ pub(crate) fn build_search_excerpt(text: &str, needles: &[&str], max_chars: usiz
     out
 }
 
-fn open_local_archive_readonly(
+pub(crate) fn open_local_archive_readonly(
     effects: &dyn PlatformEffects,
     directory: &Path,
 ) -> Result<Option<Connection>, Value> {
@@ -1529,18 +1534,161 @@ fn resolve_local_save_target(payload: &Value, default_filename: &str) -> Result<
     Err(error_envelope("cancelled", "cancelled"))
 }
 
-pub(crate) fn handle_local_fetch_attachment_bytes(
+pub(crate) fn load_local_save_list_message(
     effects: &dyn PlatformEffects,
     directory: &Path,
+    email_id: &str,
+) -> Result<Option<Value>, Value> {
+    let Some(conn) = open_local_archive_readonly(effects, directory)? else {
+        return Ok(None);
+    };
+    let row: Option<(String, String)> = conn
+        .prepare_cached("SELECT folder_id, info FROM main.messages WHERE id COLLATE BINARY = ?1")
+        .map_err(|_| error_envelope("local_archive", "Local message query failed."))?
+        .query_row([email_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(|_| error_envelope("local_archive", "Local message query failed."))?;
+    let Some((folder_id, info_json)) = row else {
+        return Ok(None);
+    };
+    let info: Map<String, Value> = serde_json::from_str(&info_json).map_err(|_| {
+        error_envelope(
+            "local_archive",
+            "Local message metadata verification failed.",
+        )
+    })?;
+    let subject = info_str(&info, "subject").to_owned();
+    let from = {
+        let primary = info_str(&info, "from");
+        if primary.is_empty() {
+            info_str(&info, "fromAddress").to_owned()
+        } else {
+            primary.to_owned()
+        }
+    };
+    let date = {
+        let primary = info_str(&info, "date");
+        if primary.is_empty() {
+            info_str(&info, "dateIso").to_owned()
+        } else {
+            primary.to_owned()
+        }
+    };
+    let attachments = info
+        .get("attachments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(folder_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(subject.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(from.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(date.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(serde_json::to_string(&attachments).unwrap_or_default().as_bytes());
+    let digest = hasher.finalize();
+    let mut snapshot_key = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut snapshot_key, "{byte:02x}");
+    }
+    Ok(Some(json!({
+        "folderId": folder_id,
+        "subject": subject,
+        "from": from,
+        "date": date,
+        "attachments": attachments,
+        "snapshotKey": snapshot_key,
+    })))
+}
+
+pub(crate) fn read_local_attachment_blob_for_save_list(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    email_id: &str,
+    attachment_id: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Value> {
+    let conn = open_local_archive_readonly(effects, directory)?
+        .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
+    read_local_attachment_blob(&conn, email_id, attachment_id, max_bytes)
+}
+
+pub(crate) struct LocalRequestSession<'a> {
+    host: &'a mut dyn SpokeHost,
+    guard: &'a mut store::RequestGuard,
+}
+
+impl LocalRequestSession<'_> {
+    fn check_cancelled(&self) -> Result<(), Value> {
+        self.guard.check_cancelled().map_err(map_att_err)
+    }
+
+    fn emit_progress(&mut self, phase: &str, extra: Value) {
+        self.guard.emit_progress(self.host, phase, extra);
+    }
+
+    fn check_cancelled_after_write(
+        &self,
+        written_path: &Path,
+        identity: &FileIdentity,
+        created_new: bool,
+    ) -> Result<(), Value> {
+        store::check_cancelled_after_write(self.guard, written_path, identity, created_new)
+            .map_err(map_att_err)
+    }
+}
+
+pub(crate) fn dispatch_local_attachment_with_host(
+    host: &mut dyn SpokeHost,
+    conn_opt: Option<&Connection>,
+    channel: &str,
     payload: &Value,
 ) -> Result<Value, Value> {
+    let mut guard = store::RequestGuard::acquire_for_host(host, payload).map_err(map_att_err)?;
+    let mut session = LocalRequestSession {
+        host,
+        guard: &mut guard,
+    };
+    match channel {
+        "mail:fetchAttachmentBytes" => {
+            handle_local_fetch_attachment_bytes_inner(Some(&mut session), conn_opt, payload)
+        }
+        "mail:downloadAttachment" => {
+            handle_local_download_attachment_inner(Some(&mut session), conn_opt, payload)
+        }
+        "mail:downloadAttachmentsZip" => {
+            handle_local_download_attachments_zip_inner(Some(&mut session), conn_opt, payload)
+        }
+        "mail:openAttachmentExternally" => {
+            handle_local_open_attachment_externally_inner(Some(&mut session), conn_opt, payload)
+        }
+        _ => handle_local_preview_attached_message_inner(Some(&mut session), conn_opt, payload),
+    }
+}
+
+fn check_session_cancelled(session: &Option<&mut LocalRequestSession<'_>>) -> Result<(), Value> {
+    if let Some(s) = session.as_deref() {
+        s.check_cancelled()?;
+    }
+    Ok(())
+}
+
+fn handle_local_fetch_attachment_bytes_inner(
+    session: Option<&mut LocalRequestSession<'_>>,
+    conn_opt: Option<&Connection>,
+    payload: &Value,
+) -> Result<Value, Value> {
+    check_session_cancelled(&session)?;
     let email_id = requests::message_id(payload)
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let conn = open_local_archive_readonly(effects, directory)?
+    let conn = conn_opt
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let src = load_local_message_attachments(&conn, email_id)?;
+    let src = load_local_message_attachments(conn, email_id)?;
     let files = requests::select(
         payload,
         &Value::String(LOCAL_ACCOUNT_ID.to_owned()),
@@ -1557,7 +1705,8 @@ pub(crate) fn handle_local_fetch_attachment_bytes(
         .get("maxBytes")
         .and_then(Value::as_u64)
         .map_or(FILE_BYTES, |v| (v as usize).min(FILE_BYTES));
-    let bytes = read_local_attachment_blob(&conn, email_id, att_id, max_bytes)?;
+    let bytes = read_local_attachment_blob(conn, email_id, att_id, max_bytes)?;
+    check_session_cancelled(&session)?;
     Ok(json!({ "type": "Buffer", "data": bytes }))
 }
 
@@ -1623,11 +1772,12 @@ pub(crate) fn handle_local_preview_attachment_data(
     db::preview_attachment_bytes(effective_filename, meta_mime, &bytes, false)
 }
 
-pub(crate) fn handle_local_preview_attached_message(
-    effects: &dyn PlatformEffects,
-    directory: &Path,
+fn handle_local_preview_attached_message_inner(
+    session: Option<&mut LocalRequestSession<'_>>,
+    conn_opt: Option<&Connection>,
     payload: &Value,
 ) -> Result<Value, Value> {
+    check_session_cancelled(&session)?;
     if payload.get("attachmentId").is_none_or(Value::is_null) {
         return Err(error_envelope(
             "invalid",
@@ -1638,9 +1788,9 @@ pub(crate) fn handle_local_preview_attached_message(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let conn = open_local_archive_readonly(effects, directory)?
+    let conn = conn_opt
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let src = load_local_message_attachments(&conn, email_id)?;
+    let src = load_local_message_attachments(conn, email_id)?;
     let files = requests::select(
         payload,
         &Value::String(LOCAL_ACCOUNT_ID.to_owned()),
@@ -1665,7 +1815,7 @@ pub(crate) fn handle_local_preview_attached_message(
         }
     }
     let att_id = selected.get("id").and_then(Value::as_str).unwrap_or("");
-    let raw = read_local_attachment_blob(&conn, email_id, att_id, eml_preview::MAX_BYTES).map_err(
+    let raw = read_local_attachment_blob(conn, email_id, att_id, eml_preview::MAX_BYTES).map_err(
         |e| {
             if e["error"]["code"].as_str() == Some("too-large") {
                 let err = eml_preview::too_large();
@@ -1675,21 +1825,33 @@ pub(crate) fn handle_local_preview_attached_message(
             }
         },
     )?;
+    check_session_cancelled(&session)?;
     eml_preview::parse(&raw).map_err(map_att_err)
 }
 
+#[cfg(test)]
 pub(crate) fn handle_local_download_attachment(
     effects: &dyn PlatformEffects,
     directory: &Path,
     payload: &Value,
 ) -> Result<Value, Value> {
+    let conn = open_local_archive_readonly(effects, directory)?;
+    handle_local_download_attachment_inner(None, conn.as_ref(), payload)
+}
+
+fn handle_local_download_attachment_inner(
+    mut session: Option<&mut LocalRequestSession<'_>>,
+    conn_opt: Option<&Connection>,
+    payload: &Value,
+) -> Result<Value, Value> {
+    check_session_cancelled(&session)?;
     let email_id = requests::message_id(payload)
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let conn = open_local_archive_readonly(effects, directory)?
+    let conn = conn_opt
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let src = load_local_message_attachments(&conn, email_id)?;
+    let src = load_local_message_attachments(conn, email_id)?;
     let files = requests::select(
         payload,
         &Value::String(LOCAL_ACCOUNT_ID.to_owned()),
@@ -1739,6 +1901,9 @@ pub(crate) fn handle_local_download_attachment(
         None
     };
 
+    if let Some(s) = session.as_deref_mut() {
+        s.emit_progress("choosing", json!({}));
+    }
     if payload.get("canceled").and_then(Value::as_bool) == Some(true)
         || payload.get("cancelled").and_then(Value::as_bool) == Some(true)
     {
@@ -1760,8 +1925,22 @@ pub(crate) fn handle_local_download_attachment(
         ));
     }
 
+    check_session_cancelled(&session)?;
+    if let Some(s) = session.as_deref_mut() {
+        s.emit_progress(
+            "downloading",
+            json!({ "index": 0, "count": 1, "total": 1 }),
+        );
+    }
     let att_id = selected.get("id").and_then(Value::as_str).unwrap_or("");
-    let bytes = read_local_attachment_blob(&conn, email_id, att_id, FILE_BYTES)?;
+    let bytes = read_local_attachment_blob(conn, email_id, att_id, FILE_BYTES)?;
+    check_session_cancelled(&session)?;
+    if let Some(s) = session.as_deref_mut() {
+        s.emit_progress(
+            "ready",
+            json!({ "index": 0, "count": 1, "total": 1, "loaded": bytes.len(), "cached": false }),
+        );
+    }
     let parent = target_path
         .parent()
         .ok_or_else(|| error_envelope("invalid", "Choose an absolute file destination."))?;
@@ -1769,32 +1948,55 @@ pub(crate) fn handle_local_download_attachment(
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| error_envelope("invalid", "Invalid destination filename."))?;
-    let (written_path, _) = fs_nofollow::write_file_nofollow(parent, leaf, &bytes, has_rename)
-        .map_err(|e| {
-            if has_rename && e.code == "EEXIST" {
-                error_envelope(
-                    "name-taken",
-                    "That name is already taken. The existing file was kept. Choose another name.",
-                )
-            } else {
-                map_att_err(e)
-            }
-        })?;
+    if let Some(s) = session.as_deref_mut() {
+        s.emit_progress(
+            "waitingToSave",
+            json!({ "index": 0, "count": 1, "total": 1 }),
+        );
+        s.emit_progress("writing", json!({ "index": 0, "count": 1, "total": 1 }));
+    }
+    check_session_cancelled(&session)?;
+    let (written_path, identity, created_new) =
+        fs_nofollow::write_file_nofollow_tracking_create(parent, leaf, &bytes, has_rename)
+            .map_err(|e| {
+                if has_rename && e.code == "EEXIST" {
+                    error_envelope(
+                        "name-taken",
+                        "That name is already taken. The existing file was kept. Choose another name.",
+                    )
+                } else {
+                    map_att_err(e)
+                }
+            })?;
+    if let Some(s) = session.as_deref() {
+        s.check_cancelled_after_write(&written_path, &identity, created_new)?;
+    }
     Ok(json!({ "path": written_path }))
 }
 
+#[cfg(test)]
 pub(crate) fn handle_local_download_attachments_zip(
     effects: &dyn PlatformEffects,
     directory: &Path,
     payload: &Value,
 ) -> Result<Value, Value> {
+    let conn = open_local_archive_readonly(effects, directory)?;
+    handle_local_download_attachments_zip_inner(None, conn.as_ref(), payload)
+}
+
+fn handle_local_download_attachments_zip_inner(
+    mut session: Option<&mut LocalRequestSession<'_>>,
+    conn_opt: Option<&Connection>,
+    payload: &Value,
+) -> Result<Value, Value> {
+    check_session_cancelled(&session)?;
     let email_id = requests::message_id(payload)
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let conn = open_local_archive_readonly(effects, directory)?
+    let conn = conn_opt
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let src = load_local_message_attachments(&conn, email_id)?;
+    let src = load_local_message_attachments(conn, email_id)?;
     let files = requests::select(
         payload,
         &Value::String(LOCAL_ACCOUNT_ID.to_owned()),
@@ -1808,6 +2010,9 @@ pub(crate) fn handle_local_download_attachments_zip(
             "not-found",
             "That attachment is no longer available.",
         ));
+    }
+    if let Some(s) = session.as_deref_mut() {
+        s.emit_progress("choosing", json!({}));
     }
     if payload.get("canceled").and_then(Value::as_bool) == Some(true)
         || payload.get("cancelled").and_then(Value::as_bool) == Some(true)
@@ -1831,13 +2036,40 @@ pub(crate) fn handle_local_download_attachments_zip(
         .ok_or_else(|| error_envelope("invalid", "Invalid ZIP filename."))?;
 
     let mut budget = TransferBudget::default();
-    let mut parts = Vec::with_capacity(files.len());
-    for file in &files {
+    let total = files.len();
+    let mut parts = Vec::with_capacity(total);
+    for (index, file) in files.iter().enumerate() {
+        check_session_cancelled(&session)?;
+        if let Some(s) = session.as_deref_mut() {
+            s.emit_progress(
+                "downloading",
+                json!({ "index": index, "count": total, "total": total }),
+            );
+        }
         let size_val = file.get("size").unwrap_or(&Value::Null);
         let limit = budget.read_limit(size_val).map_err(map_att_err)?;
         let att_id = file.get("id").and_then(Value::as_str).unwrap_or("");
-        let data = read_local_attachment_blob(&conn, email_id, att_id, limit)?;
+        let data = read_local_attachment_blob(conn, email_id, att_id, limit).map_err(|e| {
+            if e["error"]["code"].as_str() == Some("too-large") {
+                map_att_err(budget.map_read_too_large(size_val))
+            } else {
+                e
+            }
+        })?;
         budget.charge(data.len()).map_err(map_att_err)?;
+        check_session_cancelled(&session)?;
+        if let Some(s) = session.as_deref_mut() {
+            s.emit_progress(
+                "ready",
+                json!({
+                    "index": index,
+                    "count": total,
+                    "total": total,
+                    "loaded": data.len(),
+                    "cached": false,
+                }),
+            );
+        }
         let name = file
             .get("filename")
             .and_then(Value::as_str)
@@ -1846,24 +2078,80 @@ pub(crate) fn handle_local_download_attachments_zip(
             .to_owned();
         parts.push(zip_pack::ZipPart { name, data });
     }
-    let archive_bytes = zip_pack::pack_parts(&parts, || false, |_, _| {}).map_err(map_att_err)?;
-    let (written_path, _) = fs_nofollow::write_file_nofollow(parent, leaf, &archive_bytes, false)
-        .map_err(map_att_err)?;
+
+    if let Some(s) = session.as_deref_mut() {
+        s.emit_progress(
+            "packing",
+            json!({ "index": 0, "count": total, "total": total }),
+        );
+    }
+    let archive_bytes = if let Some(s) = session.as_deref_mut() {
+        let cancel_flag = s.guard.cancelled_flag();
+        let host = &mut *s.host;
+        let guard = &mut *s.guard;
+        zip_pack::pack_parts(
+            &parts,
+            || cancel_flag.load(AtomicOrdering::SeqCst),
+            |done, pack_total| {
+                let step_idx = done.min(pack_total.saturating_sub(1));
+                guard.emit_progress(
+                    host,
+                    "packing",
+                    json!({ "index": step_idx, "count": pack_total, "total": pack_total }),
+                );
+            },
+        )
+        .map_err(map_att_err)?
+    } else {
+        zip_pack::pack_parts(&parts, || false, |_, _| {}).map_err(map_att_err)?
+    };
+
+    if let Some(s) = session.as_deref_mut() {
+        s.emit_progress(
+            "waitingToSave",
+            json!({ "index": total.saturating_sub(1), "count": total, "total": total }),
+        );
+    }
+    check_session_cancelled(&session)?;
+    if let Some(s) = session.as_deref_mut() {
+        s.emit_progress(
+            "writing",
+            json!({ "index": total.saturating_sub(1), "count": total, "total": total }),
+        );
+    }
+    check_session_cancelled(&session)?;
+    let (written_path, identity, created_new) =
+        fs_nofollow::write_file_nofollow_tracking_create(parent, leaf, &archive_bytes, false)
+            .map_err(map_att_err)?;
+    if let Some(s) = session.as_deref() {
+        s.check_cancelled_after_write(&written_path, &identity, created_new)?;
+    }
     Ok(json!({ "path": written_path }))
 }
 
+#[cfg(test)]
 pub(crate) fn handle_local_open_attachment_externally(
     effects: &dyn PlatformEffects,
     directory: &Path,
     payload: &Value,
 ) -> Result<Value, Value> {
+    let conn = open_local_archive_readonly(effects, directory)?;
+    handle_local_open_attachment_externally_inner(None, conn.as_ref(), payload)
+}
+
+fn handle_local_open_attachment_externally_inner(
+    mut session: Option<&mut LocalRequestSession<'_>>,
+    conn_opt: Option<&Connection>,
+    payload: &Value,
+) -> Result<Value, Value> {
+    check_session_cancelled(&session)?;
     let email_id = requests::message_id(payload)
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let conn = open_local_archive_readonly(effects, directory)?
+    let conn = conn_opt
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let src = load_local_message_attachments(&conn, email_id)?;
+    let src = load_local_message_attachments(conn, email_id)?;
     let files = requests::select(
         payload,
         &Value::String(LOCAL_ACCOUNT_ID.to_owned()),
@@ -1881,16 +2169,30 @@ pub(crate) fn handle_local_open_attachment_externally(
         .or_else(|| selected.get("filename").and_then(Value::as_str))
         .filter(|s| !s.is_empty())
         .unwrap_or("attachment");
+    if let Some(s) = session.as_deref_mut() {
+        s.emit_progress(
+            "downloading",
+            json!({ "index": 0, "count": 1, "total": 1 }),
+        );
+    }
     let att_id = selected.get("id").and_then(Value::as_str).unwrap_or("");
-    let bytes = read_local_attachment_blob(&conn, email_id, att_id, FILE_BYTES)?;
+    let bytes = read_local_attachment_blob(conn, email_id, att_id, FILE_BYTES)?;
+    check_session_cancelled(&session)?;
+    if let Some(s) = session.as_deref_mut() {
+        s.emit_progress("opening", json!({ "index": 0, "count": 1, "total": 1 }));
+    }
 
     let base_tmp = std::env::temp_dir().join("morrow-mail-attachments");
     let clean_dir = fs_nofollow::create_private_dir_nofollow(&base_tmp).map_err(map_att_err)?;
     let safe_suffix = store::external_open_safe_suffix(raw_name);
     let nonce = super::now_epoch_ms();
     let leaf = format!("{nonce}-{safe_suffix}");
-    let (written_path, _) =
-        fs_nofollow::write_file_nofollow(&clean_dir, &leaf, &bytes, true).map_err(map_att_err)?;
+    let (written_path, identity, created_new) =
+        fs_nofollow::write_file_nofollow_tracking_create(&clean_dir, &leaf, &bytes, true)
+            .map_err(map_att_err)?;
+    if let Some(s) = session.as_deref() {
+        s.check_cancelled_after_write(&written_path, &identity, created_new)?;
+    }
     Ok(json!({ "path": written_path }))
 }
 

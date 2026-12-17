@@ -2704,9 +2704,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 spec,
                 outcome,
             }) => {
-                if let Some(slot) = dialog_slot(source) {
-                    let _ = active_dialogs.complete(slot, token);
-                }
+                let was_cancelled = dialog_slot(source)
+                    .and_then(|slot| active_dialogs.complete(slot, token))
+                    .is_some_and(|entry| entry.cancel_requested.load(Ordering::Acquire));
+                let outcome = if was_cancelled {
+                    NativeDialogOutcome::Cancelled
+                } else {
+                    outcome
+                };
                 let still_open = match source {
                     Source::Main => !pending_main_exit,
                     Source::Reader(gen_id) => {
@@ -3046,6 +3051,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     .is_some_and(|r| r.window.is_visible() && !r.window.is_minimized())
                             {
                                 json!({ "value": { "ok": false, "message": LOCAL_LINK_UNAVAILABLE } })
+                            } else if op_name == "invoke"
+                                && channel == "mail:cancelAttachmentRequest"
+                                && dialog_slot(source).is_some_and(|slot| {
+                                    request
+                                        .pointer("/payload/requestId")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .is_some_and(|req_id| {
+                                            active_dialogs.cancel_by_request_id(
+                                                slot,
+                                                req_id,
+                                                crate::os_dialogs_ffi::cancel_owned_dialog,
+                                            )
+                                        })
+                                })
+                            {
+                                json!({ "value": { "success": true, "data": true } })
                             } else if let Some(spec) = native_dialog_spec(
                                 source.window(),
                                 op_name,
@@ -3172,11 +3195,27 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 },
                                             ) {
                                                 Ok(handle) => {
+                                                    let dialog_request_id = matches!(
+                                                        channel,
+                                                        "mail:downloadAttachment"
+                                                            | "mail:downloadAttachmentsZip"
+                                                            | "mail:attachmentSaveList"
+                                                    )
+                                                    .then(|| {
+                                                        request
+                                                            .pointer("/payload/requestId")
+                                                            .and_then(Value::as_str)
+                                                            .map(str::trim)
+                                                            .filter(|s| !s.is_empty())
+                                                            .map(str::to_owned)
+                                                    })
+                                                    .flatten();
                                                     active_dialogs.insert(
                                                         slot,
                                                         ActiveDialogEntry {
                                                             token,
                                                             owner_hwnd,
+                                                            request_id: dialog_request_id,
                                                             cancel_requested,
                                                             finished,
                                                             handle: Some(handle),

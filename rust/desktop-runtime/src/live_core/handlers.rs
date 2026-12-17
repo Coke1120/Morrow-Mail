@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     slice,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -26,9 +26,9 @@ use morrow_ipc_dispatcher::{
     Window,
 };
 use morrow_mail_engine::transport::{
-    ensure_attachment_bytes_cached, fetch_full_email_bodies_batch,
-    fetch_raw_message_for_unsubscribe, grant_rules, is_online, sync_saved_draft_remote,
-    BodyBatchStatus, BodyFetchOptions, TestLoopbackEndpoints,
+    ensure_attachment_bytes_cached, ensure_attachment_bytes_cached_cancellable,
+    fetch_full_email_bodies_batch, fetch_raw_message_for_unsubscribe, grant_rules, is_online,
+    sync_saved_draft_remote, BodyBatchStatus, BodyFetchOptions, TestLoopbackEndpoints,
 };
 use morrow_mail_protocol_parse::unsubscribe::{SourceRecord, StoredMetadata, UnsubscribeError};
 use morrow_receipt_pdf::local_link;
@@ -56,6 +56,7 @@ pub(super) struct CoreSpokeHost<'a, E: PlatformEffects> {
     pub(super) window_key: WindowKey,
     pub(super) reader_seed: Option<Value>,
     pub(super) timeline_export_shell_authorized: bool,
+    pub(super) cancellation: Option<Arc<AtomicBool>>,
 }
 
 impl<'a, E: PlatformEffects> CoreSpokeHost<'a, E> {
@@ -66,6 +67,7 @@ impl<'a, E: PlatformEffects> CoreSpokeHost<'a, E> {
             window_key,
             reader_seed,
             timeline_export_shell_authorized: false,
+            cancellation: None,
         }
     }
 }
@@ -188,6 +190,66 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
         max_bytes: usize,
     ) -> HttpsProbeTransport {
         probe_https_get_impl(endpoint, timeout_ms, max_bytes)
+    }
+
+    fn active_request_cancellation(&self) -> Option<Arc<AtomicBool>> {
+        self.cancellation.clone()
+    }
+
+    fn load_local_archive_message(
+        &self,
+        email_id: &str,
+    ) -> Result<Option<Value>, (String, String)> {
+        self.core
+            .with_effects(|effects| {
+                local_archive_read::load_local_save_list_message(
+                    effects,
+                    &self.core.directory,
+                    email_id,
+                )
+            })
+            .map_err(|env| {
+                (
+                    env["error"]["code"]
+                        .as_str()
+                        .unwrap_or("local_archive")
+                        .to_owned(),
+                    env["error"]["message"]
+                        .as_str()
+                        .unwrap_or("Local archive unavailable.")
+                        .to_owned(),
+                )
+            })
+    }
+
+    fn read_local_archive_attachment(
+        &self,
+        email_id: &str,
+        attachment_id: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, (String, String)> {
+        self.core
+            .with_effects(|effects| {
+                local_archive_read::read_local_attachment_blob_for_save_list(
+                    effects,
+                    &self.core.directory,
+                    email_id,
+                    attachment_id,
+                    max_bytes,
+                )
+            })
+            .map_err(|env| {
+                (
+                    env["error"]["code"]
+                        .as_str()
+                        .unwrap_or("local_archive")
+                        .to_owned(),
+                    env["error"]["message"]
+                        .as_str()
+                        .unwrap_or("Could not read local attachment.")
+                        .to_owned(),
+                )
+            })
     }
 }
 
@@ -2283,6 +2345,33 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
     let mut host = CoreSpokeHost::new(core, window_key);
     host.timeline_export_shell_authorized =
         shell_save_authorized && window == Window::Reader && channel == "timeline:export";
+    let _preflight_guard = if matches!(
+        channel,
+        "mail:fetchAttachmentBytes"
+            | "mail:downloadAttachment"
+            | "mail:downloadAttachmentsZip"
+            | "mail:openAttachmentExternally"
+            | "mail:previewAttachedMessage"
+            | "mail:prepareForward"
+            | "mail:prepareDraft"
+            | "mail:attachmentSaveList"
+    ) {
+        match morrow_attachment_store::store::begin_preflight_request(&host, payload) {
+            Ok(Some(pre)) => {
+                host.cancellation = Some(pre.cancelled_flag());
+                Some(pre)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                return Some(
+                    host.core
+                        .wrap_result(Err(error_envelope(err.code, err.message))),
+                );
+            }
+        }
+    } else {
+        None
+    };
     let reply = if window == Window::Main && channel == "mail:transferToLocal" {
         let mut transport = LiveCoreTransferTransport { core, window_key };
         let res = morrow_mbox_archive::ipc::dispatch_transfer_to_local_with_transport(
@@ -2405,6 +2494,16 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
         res
     } else {
         prefetch_remote_attachments_if_needed(&mut host, channel, payload);
+        if host
+            .cancellation
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Some(
+                host.core
+                    .wrap_result(Err(error_envelope("cancelled", "cancelled"))),
+            );
+        }
         let agent_policy_dispatch: SpokeDispatch = if core.live_sqlite {
             morrow_agent_policy::ipc::dispatch
         } else {
@@ -2786,35 +2885,18 @@ fn dispatch_local_attachment_spoke<E: PlatformEffects>(
     ) {
         return None;
     }
-    let res = host.core.with_effects(|effects| match channel {
-        "mail:fetchAttachmentBytes" => local_archive_read::handle_local_fetch_attachment_bytes(
-            effects,
-            &host.core.directory,
-            payload,
-        ),
-        "mail:downloadAttachment" => local_archive_read::handle_local_download_attachment(
-            effects,
-            &host.core.directory,
-            payload,
-        ),
-        "mail:downloadAttachmentsZip" => local_archive_read::handle_local_download_attachments_zip(
-            effects,
-            &host.core.directory,
-            payload,
-        ),
-        "mail:openAttachmentExternally" => {
-            local_archive_read::handle_local_open_attachment_externally(
-                effects,
-                &host.core.directory,
-                payload,
-            )
-        }
-        _ => local_archive_read::handle_local_preview_attached_message(
-            effects,
-            &host.core.directory,
-            payload,
-        ),
-    });
+    let conn_opt = match host.core.with_effects(|effects| {
+        local_archive_read::open_local_archive_readonly(effects, &host.core.directory)
+    }) {
+        Ok(c) => c,
+        Err(e) => return Some(host.core.wrap_result(Err(e))),
+    };
+    let res = local_archive_read::dispatch_local_attachment_with_host(
+        host,
+        conn_opt.as_ref(),
+        channel,
+        payload,
+    );
     host.core.with_state(|state| state.live_reads += 1);
     Some(host.core.wrap_result(res))
 }
@@ -2824,6 +2906,11 @@ fn prefetch_remote_attachments_if_needed<E: PlatformEffects>(
     channel: &str,
     payload: &Value,
 ) {
+    if payload.get("cancelled").and_then(Value::as_bool) == Some(true)
+        || payload.get("canceled").and_then(Value::as_bool) == Some(true)
+    {
+        return;
+    }
     let should_prefetch = matches!(
         channel,
         "mail:fetchAttachmentBytes"
@@ -2837,7 +2924,11 @@ fn prefetch_remote_attachments_if_needed<E: PlatformEffects>(
         && payload.get("strictLocal").is_none())
         || (channel == "mail:attachmentSaveList"
             && payload.get("action").and_then(Value::as_str) == Some("add"));
-    if !should_prefetch || !host.core.live_sqlite || !is_online() {
+    if !should_prefetch
+        || !host.core.live_sqlite
+        || !is_online()
+        || payload_targets_local_archive(host.window(), host.reader_seed(), payload)
+    {
         return;
     }
     let email_id = payload
@@ -2912,7 +3003,14 @@ fn prefetch_remote_attachments_if_needed<E: PlatformEffects>(
         });
     let _fg_guard = host.core.enter_foreground_mail_activity();
     host.core.close_cached_db();
-    let _ = ensure_attachment_bytes_cached(host, acct_id, email_id, att_ids.as_deref());
+    let cancel_flag = host.cancellation.clone();
+    let _ = ensure_attachment_bytes_cached_cancellable(
+        host,
+        acct_id,
+        email_id,
+        att_ids.as_deref(),
+        cancel_flag.as_ref(),
+    );
 }
 
 fn dispatch_unsubscribe_live<E: PlatformEffects>(
@@ -14550,6 +14648,556 @@ mod bg_body_2_tests {
         drop(_guard);
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r15_local_folders_save_list_and_cancellable_remote_prefetch_and_local_zip() {
+        let dir = fresh_temp_dir("morrow-r15-local-sl");
+        let mut effects = BgTestEffects::new();
+        effects
+            .write_secret("imap-cancel", &json!({ "password": "pw" }).to_string())
+            .unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        let core = LiveCore::new_with_settlement(dir.clone(), effects, true).unwrap();
+
+        // Seed local-folders.sqlite only (no mail.sqlite records needed for __morrow_local__).
+        {
+            let ldb = Connection::open(dir.join(super::super::LOCAL_FOLDERS_DB)).unwrap();
+            ldb.execute_batch(
+                "PRAGMA user_version = 1;
+                 CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, system INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);
+                 INSERT INTO folders VALUES ('local-folder:trash', 'Trash', NULL, 1);
+                 CREATE TABLE messages (
+                   id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL, info_sha TEXT NOT NULL,
+                   body TEXT NOT NULL, body_sha TEXT NOT NULL, raw BLOB NOT NULL, raw_sha TEXT NOT NULL,
+                   raw_size INTEGER NOT NULL, unread INTEGER NOT NULL, starred INTEGER NOT NULL,
+                   sort_ts INTEGER NOT NULL, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE attachments (
+                   message_id TEXT NOT NULL, id TEXT NOT NULL, data BLOB NOT NULL, sha TEXT NOT NULL,
+                   PRIMARY KEY(message_id, id)
+                 );",
+            )
+            .unwrap();
+            let info_str = json!({
+                "subject": "Local Save List Msg",
+                "from": "Local Sender <local@example.invalid>",
+                "date": "2026-12-16T08:00:00Z",
+                "attachments": [
+                    { "id": "loc-a1", "filename": "local-report.txt", "mimeType": "text/plain", "size": 11 },
+                    { "id": "loc-a2", "filename": "local-notes.txt", "mimeType": "text/plain", "size": 10 }
+                ],
+                "hasAttachments": true,
+                "hasBody": true,
+                "bodyComplete": true
+            })
+            .to_string();
+            let body_str = json!({ "textBody": "Local body", "htmlBody": "<p>Local</p>" }).to_string();
+            let raw = b"From: local@example.invalid\r\n\r\nRaw\r\n";
+            ldb.execute(
+                "INSERT INTO messages (id, folder_id, info, info_sha, body, body_sha, raw, raw_sha, raw_size, unread, starred, sort_ts, created_at)
+                 VALUES ('local-message:sl-1', 'local-folder:archive', ?1, 'info-sha-1', ?2, 'body-sha-1', ?3, 'raw-sha-1', ?4, 0, 0, 1000, 1000)",
+                rusqlite::params![&info_str, &body_str, raw.as_slice(), raw.len() as i64],
+            )
+            .unwrap();
+            ldb.execute(
+                "INSERT INTO attachments VALUES ('local-message:sl-1', 'loc-a1', ?1, 'sha1'), ('local-message:sl-1', 'loc-a2', ?2, 'sha2')",
+                rusqlite::params![b"hello local".as_slice(), b"more bytes".as_slice()],
+            )
+            .unwrap();
+        }
+
+        // 1. Local Folders mail:attachmentSaveList (add -> prepare -> save) works in Main & Reader!
+        let add_local = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:attachmentSaveList",
+                "payload": {
+                    "action": "add",
+                    "accountId": "__morrow_local__",
+                    "emailId": "local-message:sl-1",
+                    "attachmentId": "loc-a1",
+                    "folderId": "local-folder:archive",
+                    "filename": "local-report.txt",
+                }
+            }),
+        );
+        assert_eq!(add_local["value"]["success"], true, "local add failed: {add_local}");
+        assert_eq!(add_local["value"]["data"]["items"].as_array().unwrap().len(), 1);
+
+        let dest = dir.join("local-sl-dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let prep_local = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:attachmentSaveList",
+                "payload": { "action": "prepare", "directory": &dest }
+            }),
+        );
+        assert_eq!(prep_local["value"]["success"], true, "{prep_local}");
+        let review_id = prep_local["value"]["data"]["reviewId"].as_str().unwrap().to_owned();
+        let saved_local = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:attachmentSaveList",
+                "payload": { "action": "save", "reviewId": review_id, "requestId": "req-loc-sl-save" }
+            }),
+        );
+        assert_eq!(saved_local["value"]["success"], true, "{saved_local}");
+        assert_eq!(saved_local["value"]["data"]["files"][0]["status"], "saved");
+        assert_eq!(
+            std::fs::read(dest.join("local-report.txt")).unwrap(),
+            b"hello local"
+        );
+
+        // Window::Reader scoped Local Folders save-list add (and mismatch rejection).
+        core.with_state(|s| {
+            s.reader_seed = Some(json!({
+                "accountId": "__morrow_local__",
+                "messageId": "local-message:sl-1",
+            }));
+        });
+        let reader_add = core.reply(
+            Window::Reader,
+            &json!({
+                "channel": "mail:attachmentSaveList",
+                "payload": {
+                    "action": "add",
+                    "accountId": "__morrow_local__",
+                    "emailId": "local-message:sl-1",
+                    "attachmentId": "loc-a2",
+                    "folderId": "local-folder:archive",
+                    "filename": "local-notes.txt",
+                }
+            }),
+        );
+        assert_eq!(reader_add["value"]["success"], true, "reader local add failed: {reader_add}");
+        let reader_mismatch = core.reply(
+            Window::Reader,
+            &json!({
+                "channel": "mail:attachmentSaveList",
+                "payload": {
+                    "action": "add",
+                    "accountId": "__morrow_local__",
+                    "emailId": "local-message:other",
+                    "attachmentId": "loc-a2",
+                }
+            }),
+        );
+        assert_eq!(reader_mismatch["value"]["success"], false, "mismatched reader message must fail: {reader_mismatch}");
+        let _ = core.reply(
+            Window::Reader,
+            &json!({ "channel": "mail:attachmentSaveList", "payload": { "action": "clear" } }),
+        );
+
+        // 2. Local Folders mail:downloadAttachmentsZip emits progress with count/index/total and supports cancel!
+        let _ = core.reply(
+            Window::Main,
+            &json!({ "operation": "subscribe", "channel": "mail:attachmentProgress" }),
+        );
+        let zip_out = dest.join("local-bundle.zip");
+        let zip_ok = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:downloadAttachmentsZip",
+                "payload": {
+                    "requestId": "req-loc-zip-ok",
+                    "accountId": "__morrow_local__",
+                    "emailId": "local-message:sl-1",
+                    "attachmentIds": ["loc-a1", "loc-a2"],
+                    "targetPath": &zip_out,
+                }
+            }),
+        );
+        assert_eq!(zip_ok["value"]["success"], true, "{zip_ok}");
+        let zip_events: Vec<&Value> = zip_ok["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["channel"] == "mail:attachmentProgress")
+            .map(|e| &e["payload"])
+            .collect();
+        assert!(
+            zip_events
+                .iter()
+                .any(|p| p["phase"] == "packing" && p["count"] == 2 && p["total"] == 2 && p["index"].is_u64()),
+            "local zip must emit packing progress with count/total/index: {zip_events:?}"
+        );
+        let fetched_local = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:fetchAttachmentBytes",
+                "payload": {
+                    "requestId": "req-loc-fetch",
+                    "accountId": "__morrow_local__",
+                    "emailId": "local-message:sl-1",
+                    "attachmentId": "loc-a1",
+                }
+            }),
+        );
+        assert_eq!(fetched_local["value"]["success"], true, "{fetched_local}");
+
+        // 3. fast IPC channel check: mail:cancelAttachmentRequest bypasses slow SpokePool!
+        assert!(
+            !super::super::async_ipc::is_slow_spoke_channel(
+                Window::Main,
+                &json!({ "channel": "mail:cancelAttachmentRequest" })
+            ),
+            "cancelAttachmentRequest must bypass slow SpokePool"
+        );
+
+        // 4. Remote prefetch cancellation: slow IMAP server pauses until mail:cancelAttachmentRequest arrives!
+        {
+            let mdb = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            mdb.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('imap-cancel', 'u@ex.test', 'u@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity)
+                 VALUES ('imap-cancel', 'INBOX', 'Inbox', 'inbox', 1);",
+            ).unwrap();
+            let atts = json!([
+                { "id": "2", "partId": "2", "filename": "slow.bin", "mimeType": "application/octet-stream", "size": 100 }
+            ]).to_string();
+            mdb.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, has_body, body_complete, text_body, html_body, attachments_json, has_attachments)
+                 VALUES ('m-slow', 'imap-cancel', 'INBOX', 10, 1, 't-slow', 'Slow Att', 'Snip', 'a@ex', '[]', '2026-12-16T08:00:00Z', 1000, 1, 1, 'Body', '<p>Body</p>', ?1, 1)",
+                [&atts],
+            ).unwrap();
+        }
+
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_srv = Arc::clone(&gate);
+        let stop_imap = Arc::new(AtomicBool::new(false));
+        let stop_imap_srv = Arc::clone(&stop_imap);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let imap_port = listener.local_addr().unwrap().port();
+        let srv_thread = std::thread::spawn(move || {
+            while !stop_imap_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.write_all(b"* OK Ready\r\n");
+                let mut reader = StdBufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim().to_owned();
+                    line.clear();
+                    let tag = trimmed.split_whitespace().next().unwrap_or("");
+                    if trimmed.contains("LOGIN ") || trimmed.contains("AUTHENTICATE ") {
+                        let _ = stream.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if trimmed.contains("SELECT ") {
+                        let _ = stream.write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n");
+                        let _ = stream.write_all(format!("{tag} OK SELECT\r\n").as_bytes());
+                    } else if trimmed.contains("UID FETCH ") {
+                        {
+                            let (lk, cv) = &*gate_srv;
+                            let mut g = lk.lock().unwrap();
+                            g.0 = true;
+                            cv.notify_all();
+                            while !g.1 {
+                                let (ng, res) = cv.wait_timeout(g, Duration::from_millis(50)).unwrap();
+                                g = ng;
+                                if res.timed_out() && stop_imap_srv.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    } else if trimmed.contains("LOGOUT") {
+                        let _ = stream.write_all(format!("{tag} OK BYE\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = stream.write_all(format!("{tag} OK\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let _lp = LoopbackGuard::set(&json!({ "imapPort": imap_port }));
+        morrow_mail_engine::transport::set_online(true);
+
+        let dl_core = core.clone_without_scheduler();
+        let dl_target = dest.join("slow.bin");
+        let dl_target_clone = dl_target.clone();
+        let dl_handle = std::thread::spawn(move || {
+            dl_core.reply(
+                Window::Main,
+                &json!({
+                    "channel": "mail:downloadAttachment",
+                    "payload": {
+                        "requestId": "req-prefetch-cancel",
+                        "accountId": "imap-cancel",
+                        "emailId": "m-slow",
+                        "attachmentId": "2",
+                        "targetPath": &dl_target_clone,
+                    }
+                }),
+            )
+        });
+
+        {
+            let (lk, cv) = &*gate;
+            let mut g = lk.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        let cancel_res = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:cancelAttachmentRequest",
+                "payload": { "requestId": "req-prefetch-cancel" }
+            }),
+        );
+        assert_eq!(
+            cancel_res["value"]["data"], true,
+            "cancel during remote prefetch must find active requestId and return true: {cancel_res}"
+        );
+
+        let dl_reply = dl_handle.join().unwrap();
+        assert_eq!(dl_reply["value"]["success"], false, "{dl_reply}");
+        assert_eq!(dl_reply["value"]["error"]["code"], "cancelled", "{dl_reply}");
+        assert!(!dl_target.exists());
+
+        // Release server thread cleanly
+        {
+            let (lk, cv) = &*gate;
+            let mut g = lk.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        stop_imap.store(true, Ordering::SeqCst);
+        srv_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r15_cancelled_attachment_save_skips_remote_prefetch() {
+        struct GoogleOauthEnvReset(Option<String>);
+        impl Drop for GoogleOauthEnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("MORROW_GOOGLE_OAUTH_JSON", v),
+                    None => std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON"),
+                }
+            }
+        }
+
+        let dir = fresh_temp_dir("morrow-r15-cancelled-prefetch");
+        let mut effects = BgTestEffects::new();
+        effects
+            .write_secret("imap-cancelled", &json!({ "password": "pw" }).to_string())
+            .unwrap();
+        effects
+            .write_secret(
+                "g-cancelled",
+                &json!({
+                    "provider": "google",
+                    "purpose": "imap",
+                    "googleClientId": "cid-test.apps.googleusercontent.com",
+                    "accessToken": "tok-r15-cancel",
+                    "refreshToken": "ref-r15-cancel",
+                    "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                    "expiresAtMs": 9_999_999_999i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        let core = LiveCore::new_with_settlement(dir.clone(), effects, true).unwrap();
+        core.with_state(|state| {
+            for acct in ["imap-cancelled", "g-cancelled"] {
+                state
+                    .bg_accounts
+                    .entry(acct.to_owned())
+                    .or_default()
+                    .paused_until_ms = u64::MAX / 2;
+            }
+        });
+
+        {
+            let mdb = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            mdb.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('imap-cancelled', 'u@ex.test', 'u@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity)
+                 VALUES ('imap-cancelled', 'INBOX', 'Inbox', 'inbox', 1);
+                 INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at, gmail_generation, display_name, send_as_json)
+                 VALUES ('g-cancelled', 'g@gmail.com', 'g@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', 'oauth2', 'gmail_api', 1000, 1, 'G', '{\"email\":\"g@gmail.com\"}');
+                 INSERT INTO folders (account_id, path, name, well_known, provider_id)
+                 VALUES ('g-cancelled', 'INBOX', 'Inbox', 'inbox', 'INBOX');",
+            )
+            .unwrap();
+            let imap_atts = json!([
+                { "id": "2", "partId": "2", "filename": "slow.bin", "mimeType": "application/octet-stream", "size": 5 }
+            ])
+            .to_string();
+            mdb.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, has_body, body_complete, text_body, html_body, attachments_json, has_attachments)
+                 VALUES ('m-imap', 'imap-cancelled', 'INBOX', 10, 1, 't-imap', 'IMAP Att', 'Snip', 'a@ex', '[]', '2026-12-16T08:00:00Z', 1000, 1, 1, 'Body', '<p>Body</p>', ?1, 1)",
+                [&imap_atts],
+            )
+            .unwrap();
+            let gmail_atts = json!([
+                { "id": "p-att", "attachmentId": "p-att", "providerAttachmentId": "G-ATT", "filename": "g.pdf", "mimeType": "application/pdf", "size": 5 }
+            ])
+            .to_string();
+            mdb.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, gmail_id, has_body, body_complete, text_body, html_body, attachments_json, has_attachments)
+                 VALUES ('m-gmail', 'g-cancelled', 'INBOX', 1, 1, 't-gmail', 'Gmail Att', 'Snip', 'sender@example.com', '[]', '2026-12-16T08:00:00Z', 1000, 'gm-att', 1, 1, 'Body', '<p>Body</p>', ?1, 1)",
+                [&gmail_atts],
+            )
+            .unwrap();
+        }
+
+        let imap_hits = Arc::new(AtomicUsize::new(0));
+        let imap_hits_srv = Arc::clone(&imap_hits);
+        let stop_imap = Arc::new(AtomicBool::new(false));
+        let stop_imap_srv = Arc::clone(&stop_imap);
+        let imap_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        imap_listener.set_nonblocking(true).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let imap_thread = std::thread::spawn(move || {
+            while !stop_imap_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                imap_hits_srv.fetch_add(1, Ordering::SeqCst);
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.write_all(b"* OK Ready\r\n");
+                let mut reader = StdBufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim().to_owned();
+                    line.clear();
+                    let tag = trimmed.split_whitespace().next().unwrap_or("");
+                    if trimmed.contains("SELECT ") {
+                        let _ = stream.write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n");
+                        let _ = stream.write_all(format!("{tag} OK SELECT\r\n").as_bytes());
+                    } else if trimmed.contains("UID FETCH ") {
+                        let _ = stream.write_all(b"* 1 FETCH (UID 10 BODY[2] {5}\r\nhello)\r\n");
+                        let _ = stream.write_all(format!("{tag} OK FETCH\r\n").as_bytes());
+                    } else if trimmed.contains("LOGOUT") {
+                        let _ = stream.write_all(format!("{tag} OK BYE\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = stream.write_all(format!("{tag} OK\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let gm_hits = Arc::new(AtomicUsize::new(0));
+        let gm_hits_srv = Arc::clone(&gm_hits);
+        let stop_gm = Arc::new(AtomicBool::new(false));
+        let stop_gm_srv = Arc::clone(&stop_gm);
+        let gm_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gm_listener.set_nonblocking(true).unwrap();
+        let gm_port = gm_listener.local_addr().unwrap().port();
+        let gm_thread = std::thread::spawn(move || {
+            while !stop_gm_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = gm_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                gm_hits_srv.fetch_add(1, Ordering::SeqCst);
+                s.set_nonblocking(false).unwrap();
+                let mut tmp = [0u8; 4096];
+                let _ = std::io::Read::read(&mut s, &mut tmp);
+                let body = json!({ "data": "aGVsbG8", "size": 5 }).to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let _lp = LoopbackGuard::set(&json!({
+            "imapPort": imap_port,
+            "gmailPort": gm_port,
+            "nowMs": 60_000
+        }));
+        let _oauth_env = GoogleOauthEnvReset(std::env::var("MORROW_GOOGLE_OAUTH_JSON").ok());
+        std::env::set_var(
+            "MORROW_GOOGLE_OAUTH_JSON",
+            json!({ "installed": { "client_id": "cid-test.apps.googleusercontent.com", "client_secret": "csec-test" } }).to_string(),
+        );
+
+        let cases = [
+            (
+                "mail:downloadAttachment",
+                json!({
+                    "accountId": "imap-cancelled",
+                    "emailId": "m-imap",
+                    "attachmentId": "2",
+                    "cancelled": true,
+                }),
+            ),
+            (
+                "mail:downloadAttachmentsZip",
+                json!({
+                    "accountId": "imap-cancelled",
+                    "emailId": "m-imap",
+                    "attachmentIds": ["2"],
+                    "canceled": true,
+                }),
+            ),
+            (
+                "mail:downloadAttachment",
+                json!({
+                    "accountId": "g-cancelled",
+                    "emailId": "m-gmail",
+                    "attachmentId": "p-att",
+                    "cancelled": true,
+                }),
+            ),
+            (
+                "mail:downloadAttachmentsZip",
+                json!({
+                    "accountId": "g-cancelled",
+                    "emailId": "m-gmail",
+                    "attachmentIds": ["p-att"],
+                    "canceled": true,
+                }),
+            ),
+        ];
+
+        for (channel, payload) in cases {
+            let reply = core.reply(
+                Window::Main,
+                &json!({ "channel": channel, "payload": payload }),
+            );
+            assert_eq!(reply["value"]["success"], false, "{channel}: {reply}");
+            assert_eq!(
+                reply["value"]["error"]["code"], "cancelled",
+                "{channel}: {reply}"
+            );
+        }
+        assert_eq!(
+            imap_hits.load(Ordering::SeqCst),
+            0,
+            "cancelled attachment save must not trigger IMAP prefetch"
+        );
+        assert_eq!(
+            gm_hits.load(Ordering::SeqCst),
+            0,
+            "cancelled attachment save must not trigger Gmail prefetch"
+        );
+
+        stop_imap.store(true, Ordering::SeqCst);
+        stop_gm.store(true, Ordering::SeqCst);
+        imap_thread.join().unwrap();
+        gm_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
