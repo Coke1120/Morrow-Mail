@@ -1926,7 +1926,7 @@ assert.ok(!fs.readFileSync(path.join(root, "renderer/reader-navigation.js"), "ut
   assert.ok(stickyBlock.includes("position: sticky") && stickyBlock.includes("top: 0") && stickyBlock.includes("left: 0"), "reader-actions must stick to top/left");
   assert.ok(stickyBlock.includes("background: var(--paper)"), "reader-actions must use opaque paper background");
   assert.ok(css.includes("scroll-padding-top: var(--reader-scroll-padding-top"), "#reader must expose scroll-padding-top");
-  assert.ok(css.includes(".reader-actions,\n  .reader-find {\n    background: Canvas;"), "forced-colors must keep opaque Canvas sticky headers");
+  assert.ok(/\.reader-actions,\r?\n  \.reader-find \{\r?\n    background: Canvas;/.test(css), "forced-colors must keep opaque Canvas sticky headers");
   const findCss = fs.readFileSync(path.join(root, "renderer/reader-find.css"), "utf8");
   assert.ok(findCss.includes("top: var(--reader-actions-height, 0px)") && findCss.includes("left: 0"), "reader-find must stack below sticky reader-actions");
   const posDom = new (require("jsdom").JSDOM)('<article id="reader"><div class="reader-actions"></div><div><div class="body" aria-label="Message body"><p>Hello</p></div></div></article>', { pretendToBeVisual: true });
