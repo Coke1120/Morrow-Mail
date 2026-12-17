@@ -2906,6 +2906,11 @@ fn prefetch_remote_attachments_if_needed<E: PlatformEffects>(
     channel: &str,
     payload: &Value,
 ) {
+    if payload.get("cancelled").and_then(Value::as_bool) == Some(true)
+        || payload.get("canceled").and_then(Value::as_bool) == Some(true)
+    {
+        return;
+    }
     let should_prefetch = matches!(
         channel,
         "mail:fetchAttachmentBytes"
@@ -14969,6 +14974,230 @@ mod bg_body_2_tests {
         }
         stop_imap.store(true, Ordering::SeqCst);
         srv_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r15_cancelled_attachment_save_skips_remote_prefetch() {
+        struct GoogleOauthEnvReset(Option<String>);
+        impl Drop for GoogleOauthEnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("MORROW_GOOGLE_OAUTH_JSON", v),
+                    None => std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON"),
+                }
+            }
+        }
+
+        let dir = fresh_temp_dir("morrow-r15-cancelled-prefetch");
+        let mut effects = BgTestEffects::new();
+        effects
+            .write_secret("imap-cancelled", &json!({ "password": "pw" }).to_string())
+            .unwrap();
+        effects
+            .write_secret(
+                "g-cancelled",
+                &json!({
+                    "provider": "google",
+                    "purpose": "imap",
+                    "googleClientId": "cid-test.apps.googleusercontent.com",
+                    "accessToken": "tok-r15-cancel",
+                    "refreshToken": "ref-r15-cancel",
+                    "grantedScopes": "openid email https://www.googleapis.com/auth/gmail.modify",
+                    "expiresAtMs": 9_999_999_999i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        let core = LiveCore::new_with_settlement(dir.clone(), effects, true).unwrap();
+        core.with_state(|state| {
+            for acct in ["imap-cancelled", "g-cancelled"] {
+                state
+                    .bg_accounts
+                    .entry(acct.to_owned())
+                    .or_default()
+                    .paused_until_ms = u64::MAX / 2;
+            }
+        });
+
+        {
+            let mdb = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
+            mdb.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
+                 VALUES ('imap-cancelled', 'u@ex.test', 'u@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity)
+                 VALUES ('imap-cancelled', 'INBOX', 'Inbox', 'inbox', 1);
+                 INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at, gmail_generation, display_name, send_as_json)
+                 VALUES ('g-cancelled', 'g@gmail.com', 'g@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', 'oauth2', 'gmail_api', 1000, 1, 'G', '{\"email\":\"g@gmail.com\"}');
+                 INSERT INTO folders (account_id, path, name, well_known, provider_id)
+                 VALUES ('g-cancelled', 'INBOX', 'Inbox', 'inbox', 'INBOX');",
+            )
+            .unwrap();
+            let imap_atts = json!([
+                { "id": "2", "partId": "2", "filename": "slow.bin", "mimeType": "application/octet-stream", "size": 5 }
+            ])
+            .to_string();
+            mdb.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, has_body, body_complete, text_body, html_body, attachments_json, has_attachments)
+                 VALUES ('m-imap', 'imap-cancelled', 'INBOX', 10, 1, 't-imap', 'IMAP Att', 'Snip', 'a@ex', '[]', '2026-12-16T08:00:00Z', 1000, 1, 1, 'Body', '<p>Body</p>', ?1, 1)",
+                [&imap_atts],
+            )
+            .unwrap();
+            let gmail_atts = json!([
+                { "id": "p-att", "attachmentId": "p-att", "providerAttachmentId": "G-ATT", "filename": "g.pdf", "mimeType": "application/pdf", "size": 5 }
+            ])
+            .to_string();
+            mdb.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, gmail_id, has_body, body_complete, text_body, html_body, attachments_json, has_attachments)
+                 VALUES ('m-gmail', 'g-cancelled', 'INBOX', 1, 1, 't-gmail', 'Gmail Att', 'Snip', 'sender@example.com', '[]', '2026-12-16T08:00:00Z', 1000, 'gm-att', 1, 1, 'Body', '<p>Body</p>', ?1, 1)",
+                [&gmail_atts],
+            )
+            .unwrap();
+        }
+
+        let imap_hits = Arc::new(AtomicUsize::new(0));
+        let imap_hits_srv = Arc::clone(&imap_hits);
+        let stop_imap = Arc::new(AtomicBool::new(false));
+        let stop_imap_srv = Arc::clone(&stop_imap);
+        let imap_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        imap_listener.set_nonblocking(true).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let imap_thread = std::thread::spawn(move || {
+            while !stop_imap_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                imap_hits_srv.fetch_add(1, Ordering::SeqCst);
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.write_all(b"* OK Ready\r\n");
+                let mut reader = StdBufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim().to_owned();
+                    line.clear();
+                    let tag = trimmed.split_whitespace().next().unwrap_or("");
+                    if trimmed.contains("SELECT ") {
+                        let _ = stream.write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n");
+                        let _ = stream.write_all(format!("{tag} OK SELECT\r\n").as_bytes());
+                    } else if trimmed.contains("UID FETCH ") {
+                        let _ = stream.write_all(b"* 1 FETCH (UID 10 BODY[2] {5}\r\nhello)\r\n");
+                        let _ = stream.write_all(format!("{tag} OK FETCH\r\n").as_bytes());
+                    } else if trimmed.contains("LOGOUT") {
+                        let _ = stream.write_all(format!("{tag} OK BYE\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = stream.write_all(format!("{tag} OK\r\n").as_bytes());
+                    }
+                }
+            }
+        });
+
+        let gm_hits = Arc::new(AtomicUsize::new(0));
+        let gm_hits_srv = Arc::clone(&gm_hits);
+        let stop_gm = Arc::new(AtomicBool::new(false));
+        let stop_gm_srv = Arc::clone(&stop_gm);
+        let gm_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gm_listener.set_nonblocking(true).unwrap();
+        let gm_port = gm_listener.local_addr().unwrap().port();
+        let gm_thread = std::thread::spawn(move || {
+            while !stop_gm_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = gm_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                gm_hits_srv.fetch_add(1, Ordering::SeqCst);
+                s.set_nonblocking(false).unwrap();
+                let mut tmp = [0u8; 4096];
+                let _ = std::io::Read::read(&mut s, &mut tmp);
+                let body = json!({ "data": "aGVsbG8", "size": 5 }).to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let _lp = LoopbackGuard::set(&json!({
+            "imapPort": imap_port,
+            "gmailPort": gm_port,
+            "nowMs": 60_000
+        }));
+        let _oauth_env = GoogleOauthEnvReset(std::env::var("MORROW_GOOGLE_OAUTH_JSON").ok());
+        std::env::set_var(
+            "MORROW_GOOGLE_OAUTH_JSON",
+            json!({ "installed": { "client_id": "cid-test.apps.googleusercontent.com", "client_secret": "csec-test" } }).to_string(),
+        );
+
+        let cases = [
+            (
+                "mail:downloadAttachment",
+                json!({
+                    "accountId": "imap-cancelled",
+                    "emailId": "m-imap",
+                    "attachmentId": "2",
+                    "cancelled": true,
+                }),
+            ),
+            (
+                "mail:downloadAttachmentsZip",
+                json!({
+                    "accountId": "imap-cancelled",
+                    "emailId": "m-imap",
+                    "attachmentIds": ["2"],
+                    "canceled": true,
+                }),
+            ),
+            (
+                "mail:downloadAttachment",
+                json!({
+                    "accountId": "g-cancelled",
+                    "emailId": "m-gmail",
+                    "attachmentId": "p-att",
+                    "cancelled": true,
+                }),
+            ),
+            (
+                "mail:downloadAttachmentsZip",
+                json!({
+                    "accountId": "g-cancelled",
+                    "emailId": "m-gmail",
+                    "attachmentIds": ["p-att"],
+                    "canceled": true,
+                }),
+            ),
+        ];
+
+        for (channel, payload) in cases {
+            let reply = core.reply(
+                Window::Main,
+                &json!({ "channel": channel, "payload": payload }),
+            );
+            assert_eq!(reply["value"]["success"], false, "{channel}: {reply}");
+            assert_eq!(
+                reply["value"]["error"]["code"], "cancelled",
+                "{channel}: {reply}"
+            );
+        }
+        assert_eq!(
+            imap_hits.load(Ordering::SeqCst),
+            0,
+            "cancelled attachment save must not trigger IMAP prefetch"
+        );
+        assert_eq!(
+            gm_hits.load(Ordering::SeqCst),
+            0,
+            "cancelled attachment save must not trigger Gmail prefetch"
+        );
+
+        stop_imap.store(true, Ordering::SeqCst);
+        stop_gm.store(true, Ordering::SeqCst);
+        imap_thread.join().unwrap();
+        gm_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

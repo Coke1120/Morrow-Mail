@@ -1028,6 +1028,7 @@ impl ActiveDialogTracker {
 
     pub fn cancel_by_request_id(
         &mut self,
+        slot: DialogSlot,
         request_id: &str,
         mut cancel_hwnd: impl FnMut(isize) -> bool,
     ) -> bool {
@@ -1035,17 +1036,17 @@ impl ActiveDialogTracker {
         if target.is_empty() {
             return false;
         }
-        let mut matched = false;
-        for entry in self.entries.values() {
-            if entry.request_id.as_deref() == Some(target) {
-                entry.cancel_requested.store(true, Ordering::Release);
-                if !entry.finished.load(Ordering::Acquire) {
-                    let _ = cancel_hwnd(entry.owner_hwnd);
-                }
-                matched = true;
-            }
+        let Some(entry) = self.entries.get(&slot) else {
+            return false;
+        };
+        if entry.request_id.as_deref() != Some(target) {
+            return false;
         }
-        matched
+        entry.cancel_requested.store(true, Ordering::Release);
+        if !entry.finished.load(Ordering::Acquire) {
+            let _ = cancel_hwnd(entry.owner_hwnd);
+        }
+        true
     }
 
     pub fn cancel_all(&mut self, mut cancel_hwnd: impl FnMut(isize) -> bool) -> bool {
@@ -1551,13 +1552,19 @@ mod tests {
         );
 
         let mut cancelled_hwnds = Vec::new();
-        assert!(!tracker.cancel_by_request_id("req-other", |hwnd| {
+        assert!(!tracker.cancel_by_request_id(DialogSlot::Main, "req-other", |hwnd| {
             cancelled_hwnds.push(hwnd);
             true
         }));
         assert!(cancelled_hwnds.is_empty());
 
-        assert!(tracker.cancel_by_request_id("req-win-dlg", |hwnd| {
+        assert!(!tracker.cancel_by_request_id(DialogSlot::Reader, "req-win-dlg", |hwnd| {
+            cancelled_hwnds.push(hwnd);
+            true
+        }));
+        assert!(cancelled_hwnds.is_empty());
+
+        assert!(tracker.cancel_by_request_id(DialogSlot::Main, "req-win-dlg", |hwnd| {
             cancelled_hwnds.push(hwnd);
             true
         }));
@@ -1566,6 +1573,70 @@ mod tests {
         assert_eq!(
             tracker.cleanup_on_exit(|_| true, || {}, Duration::from_secs(1)),
             1
+        );
+    }
+
+    #[test]
+    fn r15_active_dialog_tracker_isolates_cancel_by_dialog_slot() {
+        let mut tracker = ActiveDialogTracker::default();
+        let spawn_stub = || {
+            let cancel_req = Arc::new(AtomicBool::new(false));
+            let finished = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel_req);
+            let finished_bg = Arc::clone(&finished);
+            let handle = std::thread::spawn(move || {
+                while !cancel_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                finished_bg.store(true, Ordering::Release);
+            });
+            (cancel_req, finished, handle)
+        };
+
+        let (main_cancel, main_finished, main_handle) = spawn_stub();
+        let (reader_cancel, reader_finished, reader_handle) = spawn_stub();
+
+        tracker.insert(
+            DialogSlot::Main,
+            ActiveDialogEntry {
+                token: 1,
+                owner_hwnd: 0x1111,
+                request_id: Some("req-shared".to_owned()),
+                cancel_requested: Arc::clone(&main_cancel),
+                finished: main_finished,
+                handle: Some(main_handle),
+            },
+        );
+        tracker.insert(
+            DialogSlot::Reader,
+            ActiveDialogEntry {
+                token: 2,
+                owner_hwnd: 0x2222,
+                request_id: Some("req-shared".to_owned()),
+                cancel_requested: Arc::clone(&reader_cancel),
+                finished: reader_finished,
+                handle: Some(reader_handle),
+            },
+        );
+
+        let mut cancelled_hwnds = Vec::new();
+        assert!(tracker.cancel_by_request_id(DialogSlot::Main, "req-shared", |hwnd| {
+            cancelled_hwnds.push(hwnd);
+            true
+        }));
+        assert_eq!(cancelled_hwnds, vec![0x1111]);
+        assert!(main_cancel.load(Ordering::Acquire));
+        assert!(!reader_cancel.load(Ordering::Acquire));
+
+        assert!(tracker.cancel_by_request_id(DialogSlot::Reader, "req-shared", |hwnd| {
+            cancelled_hwnds.push(hwnd);
+            true
+        }));
+        assert_eq!(cancelled_hwnds, vec![0x1111, 0x2222]);
+        assert!(reader_cancel.load(Ordering::Acquire));
+        assert_eq!(
+            tracker.cleanup_on_exit(|_| true, || {}, Duration::from_secs(1)),
+            2
         );
     }
 }

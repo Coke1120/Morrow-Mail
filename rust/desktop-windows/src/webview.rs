@@ -3053,17 +3053,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 json!({ "value": { "ok": false, "message": LOCAL_LINK_UNAVAILABLE } })
                             } else if op_name == "invoke"
                                 && channel == "mail:cancelAttachmentRequest"
-                                && request
-                                    .pointer("/payload/requestId")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .is_some_and(|req_id| {
-                                        active_dialogs.cancel_by_request_id(
-                                            req_id,
-                                            crate::os_dialogs_ffi::cancel_owned_dialog,
-                                        )
-                                    })
+                                && dialog_slot(source).is_some_and(|slot| {
+                                    request
+                                        .pointer("/payload/requestId")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .is_some_and(|req_id| {
+                                            active_dialogs.cancel_by_request_id(
+                                                slot,
+                                                req_id,
+                                                crate::os_dialogs_ffi::cancel_owned_dialog,
+                                            )
+                                        })
+                                })
                             {
                                 json!({ "value": { "success": true, "data": true } })
                             } else if let Some(spec) = native_dialog_spec(
@@ -3192,12 +3195,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 },
                                             ) {
                                                 Ok(handle) => {
-                                                    let dialog_request_id = request
-                                                        .pointer("/payload/requestId")
-                                                        .and_then(Value::as_str)
-                                                        .map(str::trim)
-                                                        .filter(|s| !s.is_empty())
-                                                        .map(str::to_owned);
+                                                    let dialog_request_id = matches!(
+                                                        channel,
+                                                        "mail:downloadAttachment"
+                                                            | "mail:downloadAttachmentsZip"
+                                                            | "mail:attachmentSaveList"
+                                                    )
+                                                    .then(|| {
+                                                        request
+                                                            .pointer("/payload/requestId")
+                                                            .and_then(Value::as_str)
+                                                            .map(str::trim)
+                                                            .filter(|s| !s.is_empty())
+                                                            .map(str::to_owned)
+                                                    })
+                                                    .flatten();
                                                     active_dialogs.insert(
                                                         slot,
                                                         ActiveDialogEntry {
