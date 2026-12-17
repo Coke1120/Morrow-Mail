@@ -1,13 +1,17 @@
 .reader-find {
   position: sticky;
-  top: 0;
-  z-index: 1;
+  top: var(--reader-actions-height, 0px);
+  left: 0;
+  z-index: 2;
+  width: 100%;
+  max-width: 100%;
   background: var(--paper);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: .4rem;
-  padding-block: .4rem;
+  padding: .4rem 12px;
+  border-bottom: 1px solid var(--line);
 }
 
 .reader-find[hidden] {
