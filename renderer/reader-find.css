@@ -5,6 +5,8 @@
   z-index: 2;
   width: 100%;
   max-width: 100%;
+  margin: 0;
+  margin-bottom: calc(-1 * var(--reader-find-height, 0px));
   background: var(--paper);
   display: flex;
   flex-wrap: wrap;
