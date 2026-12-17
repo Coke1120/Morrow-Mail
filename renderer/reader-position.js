@@ -85,8 +85,15 @@
     return match;
   }
 
+  function stickyTopHeight(reader) {
+    const bar = reader.querySelector?.(":scope > .reader-actions");
+    if (!bar || bar.hidden) return 0;
+    const height = bar.getBoundingClientRect?.().height || bar.offsetHeight || 0;
+    return Number.isFinite(height) && height > 0 ? height : 0;
+  }
+
   function topOf(reader) {
-    return reader.getBoundingClientRect().top + reader.clientTop;
+    return reader.getBoundingClientRect().top + reader.clientTop + stickyTopHeight(reader);
   }
 
   function capture(reader) {
@@ -94,7 +101,8 @@
     const candidates = paragraphs(reader);
     if (!candidates) return {};
     const readerBox = reader.getBoundingClientRect();
-    const top = readerBox.top + reader.clientTop, bottom = top + reader.clientHeight;
+    const bottom = readerBox.top + reader.clientTop + reader.clientHeight;
+    const top = Math.min(bottom, topOf(reader));
     const left = readerBox.left + reader.clientLeft, right = left + reader.clientWidth;
     const viewport = { top, bottom, left, right };
     for (const element of candidates) {
@@ -119,7 +127,9 @@
     status.className = "hint reader-position-status";
     status.setAttribute("role", "status");
     status.textContent = "The previous reading position could not be found. Showing the start of the message.";
-    reader.prepend(status);
+    const bar = reader.querySelector?.(":scope > .reader-actions");
+    if (bar) bar.after(status);
+    else reader.prepend(status);
     reader.scrollTop = 0;
   }
 

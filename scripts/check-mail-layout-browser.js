@@ -104,9 +104,11 @@ const root=path.join(__dirname,'..'),output=process.env.MORROW_UI_OUTPUT||path.j
   const dateStarChips = await verifyDateStarChips(page);
   const compactHeader = await verifyCompactShellHeader(page, initialize);
   const fetchDropdownAndMotion = await verifyFetchDropdownAndMotion(page, initialize);
+  const stickyReader = await verifyStickyReaderActions(page, initialize);
   await page.evaluate(()=>showFeatures());assert.match(await page.locator('#features-catalog').textContent(),/Drag headers to reorder columns independently of sorting/);
   assert.match(await page.locator('#features-catalog').textContent(),/View, beside Search mail in the message list toolbar/);
-  assert.deepEqual(errors,[]);console.log(JSON.stringify({result:'passed',url,title:await page.title(),checks:'drag, sort, reload persistence, keyboard/dialog/reset, aligned cells, aggregate flags and live counts, shared mailbox chips, whole All Mail card top corners with negative control, right/bottom/window layouts, splitter keyboard and pointer, selection/search/scroll retention, double-click and keyboard popout, narrow/mobile/light/dark/reduced-motion, rendered Features, status flags, visibility menu/restart, Sync stacking with negative control, hidden-column keyboard order, visible notification popout, compact shell header & alignment, fetch dropdown vs view button stacking & mutual exclusion, button/fetching/reduced-motion animation, axe',outerCorners,columns,dateStarChips,compactHeader,fetchDropdownAndMotion,output}));
+  assert.match(await page.locator('#features-catalog').textContent(),/stays pinned at the top while scrolling/);
+  assert.deepEqual(errors,[]);console.log(JSON.stringify({result:'passed',url,title:await page.title(),checks:'drag, sort, reload persistence, keyboard/dialog/reset, aligned cells, aggregate flags and live counts, shared mailbox chips, whole All Mail card top corners with negative control, right/bottom/window layouts, splitter keyboard and pointer, selection/search/scroll retention, double-click and keyboard popout, narrow/mobile/light/dark/reduced-motion, rendered Features, status flags, visibility menu/restart, Sync stacking with negative control, hidden-column keyboard order, visible notification popout, compact shell header & alignment, fetch dropdown vs view button stacking & mutual exclusion, button/fetching/reduced-motion animation, sticky reader actions + find + popout + horizontal scroll, axe',outerCorners,columns,dateStarChips,compactHeader,fetchDropdownAndMotion,stickyReader,output}));
  }finally{await browser.close();server.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
 
@@ -941,4 +943,165 @@ async function verifyFetchDropdownAndMotion(page, initialize) {
  await page.evaluate(() => finishLocalSync('done', null, { accountId: 'a', folderId: 'INBOX' }));
 
  return { checkedCases, mutualExclusion: true, syncingStyle, pulsed, reducedMotionRespected: true };
+}
+
+async function verifyStickyReaderActions(page, initialize) {
+  await page.reload();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await initialize();
+  await page.evaluate(async () => {
+    await saveMailView({ layout: 'right', listHeight: 320 });
+    state.accounts.push({
+      id: 'local', email: 'Local Folders', name: 'Local Folders', platform: 'local', isLocal: true,
+      folders: { primary: [{ id: 'local-folder:inbox', name: 'Local Inbox', wellKnownName: 'inbox' }], more: [] },
+    });
+    const paras = Array.from({ length: 60 }, (_, i) =>
+      `<p>Paragraph ${i}: sticky needle-${i} <a href="https://example.test/${i}" target="_blank">Link ${i}</a></p>`
+    ).join('');
+    globalThis.__stickyFixtures = {
+      normal: {
+        id: 'sticky-1', accountId: 'a', folderId: 'INBOX', subject: 'Long mail',
+        from: 'Alice <alice@fixture.invalid>', to: ['a@fixture.invalid'],
+        date: '2026-12-17T00:00:00Z', unread: false, bodyComplete: true,
+        htmlBody: `<div>${paras}</div>`, textBody: 'Plain fallback', threadId: 't-s1',
+      },
+      draft: {
+        id: 'sticky-d1', accountId: 'a', folderId: 'Drafts', isDraft: true, subject: 'Long draft',
+        from: 'Me <a@fixture.invalid>', to: ['bob@fixture.invalid'],
+        date: '2026-12-17T00:00:00Z', unread: false, bodyComplete: true,
+        htmlBody: `<div>${paras}</div>`, textBody: 'Plain draft', threadId: 't-s2',
+      },
+      local: {
+        id: 'sticky-l1', accountId: 'local', folderId: 'local-folder:inbox', isLocal: true, subject: 'Long local',
+        from: 'Local <local@fixture.invalid>', to: ['a@fixture.invalid'],
+        date: '2026-12-17T00:00:00Z', unread: false, bodyComplete: true,
+        htmlBody: `<div>${paras}</div>`, textBody: 'Plain local', threadId: 't-s3',
+      },
+    };
+  });
+  for (const kind of ['normal', 'draft', 'local']) {
+    await page.evaluate(k => {
+      state.accountId = __stickyFixtures[k].accountId;
+      state.folderId = __stickyFixtures[k].folderId;
+      state.email = __stickyFixtures[k];
+      renderReader(false);
+    }, kind);
+    await page.waitForTimeout(30);
+    const probe = await page.evaluate(() => {
+      const r = $('reader'), bar = r.querySelector(':scope > .reader-actions');
+      r.scrollTop = 450;
+      const rr = r.getBoundingClientRect(), br = bar.getBoundingClientRect();
+      const hit = document.elementFromPoint(br.left + 20, br.top + br.height / 2);
+      return {
+        pinned: Math.abs(br.top - rr.top) <= 1,
+        hitInBar: bar.contains(hit),
+        opaque: getComputedStyle(bar).backgroundColor !== 'rgba(0, 0, 0, 0)',
+        scrollPad: parseFloat(getComputedStyle(r).scrollPaddingTop),
+        barH: br.height,
+      };
+    });
+    assert.equal(probe.pinned, true, `${kind} sticky top`);
+    assert.equal(probe.hitInBar, true, `${kind} sticky hit-test`);
+    assert.equal(probe.opaque, true, `${kind} opaque bg`);
+    assert.ok(probe.scrollPad >= probe.barH, `${kind} scroll-padding-top`);
+  }
+
+  // Bottom layout + Reader Find stacking + horizontal scroll + menus while scrolled
+  await page.evaluate(() => {
+    state.accountId = 'a';
+    state.folderId = 'INBOX';
+    state.email = __stickyFixtures.normal;
+    document.getElementById('shell').dataset.mailLayout = 'bottom';
+    document.documentElement.style.setProperty('--mail-list-height', '340px');
+    renderReader(false);
+  });
+  await page.locator('#compact-reader-view-open').click();
+  await page.locator('#compact-reader-view button', { hasText: 'Find in this email' }).click();
+  await page.locator('form.reader-find input').fill('needle-55');
+  await page.locator('form.reader-find input').press('Enter');
+  await page.waitForFunction(() => {
+    const form = document.querySelector('form.reader-find');
+    return form?.querySelector('[role="status"]')?.textContent === '1 of 1'
+      && getComputedStyle(form).transform === 'none';
+  });
+  const bottomFind = await page.evaluate(() => {
+    const r = $('reader'), bar = r.querySelector(':scope > .reader-actions'), find = r.querySelector('form.reader-find');
+    const rr = r.getBoundingClientRect(), br = bar.getBoundingClientRect(), fr = find.getBoundingClientRect();
+    const match = [...r.querySelectorAll('.body p')].find(p => p.textContent.includes('needle-55')).getBoundingClientRect();
+    const hit = document.elementFromPoint(fr.left + 32, fr.top + fr.height / 2);
+    return {
+      barPinned: Math.abs(br.top - rr.top) <= 1,
+      findBelowBar: fr.top >= br.bottom - 1 && fr.top <= br.bottom + 2,
+      hitFind: find.contains(hit),
+      matchBelowFind: match.top >= fr.bottom - 1 && match.bottom <= rr.bottom + 1,
+      rrTop: rr.top, brBottom: br.bottom, frTop: fr.top, scrollTop: r.scrollTop,
+    };
+  });
+  assert.equal(bottomFind.barPinned && bottomFind.findBelowBar && bottomFind.hitFind && bottomFind.matchBelowFind, true, JSON.stringify(bottomFind));
+
+  await page.evaluate(() => {
+    delete document.getElementById('shell').dataset.mailLayout;
+    const r = $('reader');
+    r.querySelector('.body').style.minWidth = '1200px';
+    r.scrollTop = 420;
+    r.scrollLeft = 200;
+  });
+  const horiz = await page.evaluate(() => {
+    const r = $('reader'), bar = r.querySelector(':scope > .reader-actions'), find = r.querySelector('form.reader-find');
+    const rr = r.getBoundingClientRect(), br = bar.getBoundingClientRect(), fr = find.getBoundingClientRect();
+    return {
+      scrolledX: r.scrollLeft > 0 && r.scrollWidth > r.clientWidth,
+      barLeftPinned: Math.abs(br.left - rr.left) <= 1 && br.right <= rr.right + 1,
+      findLeftPinned: Math.abs(fr.left - rr.left) <= 1 && fr.right <= rr.right + 1,
+    };
+  });
+  assert.deepEqual(horiz, { scrolledX: true, barLeftPinned: true, findLeftPinned: true });
+
+  await page.locator('#compact-reader-more-open').click();
+  await page.locator('#compact-reader-more [data-action="organize"]').click();
+  const orgVisible = await page.evaluate(() => {
+    const menu = document.getElementById('organize-menu');
+    const mr = menu.getBoundingClientRect();
+    return !menu.hidden && menu.contains(document.elementFromPoint(mr.left + mr.width / 2, mr.top + 16));
+  });
+  assert.equal(orgVisible, true);
+  await page.keyboard.press('Escape');
+
+  await page.evaluate(() => applyShellTheme(document.documentElement, 'dark', '#193C34'));
+  await page.emulateMedia({ forcedColors: 'active' });
+  const forcedOpaque = await page.evaluate(() => getComputedStyle(document.querySelector('#reader > .reader-actions')).backgroundColor !== 'rgba(0, 0, 0, 0)');
+  assert.equal(forcedOpaque, true);
+  await page.emulateMedia({ forcedColors: 'none', media: 'print' });
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('#reader > .reader-actions')).display), 'none');
+  await page.emulateMedia({ media: 'screen' });
+  await page.evaluate(() => applyShellTheme(document.documentElement, 'light', '#193C34'));
+
+  // Standalone popout reader window (?role=reader)
+  const pop = await page.context().browser().newPage({ viewport: { width: 960, height: 720 } });
+  let popCheck;
+  try {
+    await pop.addInitScript(() => { window.morrow = { on() {}, invoke: async () => null }; });
+    await pop.goto(page.url().split('?')[0] + '?role=reader');
+    await pop.evaluate(() => {
+      document.documentElement.dataset.window = 'reader';
+      const paras = Array.from({ length: 50 }, (_, i) => `<p>Popout paragraph ${i}</p>`).join('');
+      state.accounts = [{ id: 'a', email: 'a@fixture.invalid', platform: 'imap', folders: { primary: [{ id: 'INBOX', name: 'Inbox', wellKnownName: 'inbox' }], more: [] } }];
+      state.accountId = 'a';
+      state.email = { id: 'pop-1', accountId: 'a', folderId: 'INBOX', subject: 'Popout mail', from: 'Alice <alice@fixture.invalid>', to: ['a@fixture.invalid'], date: '2026-12-17T00:00:00Z', bodyComplete: true, htmlBody: `<div>${paras}</div>`, threadId: 't-pop' };
+      renderReader(false);
+      const r = $('reader');
+      r.scrollTop = 360;
+    });
+    popCheck = await pop.evaluate(() => {
+      const r = $('reader'), bar = r.querySelector(':scope > .reader-actions');
+      return {
+        hasClose: !!bar.querySelector('[data-action="close-reader"]'),
+        pinned: Math.abs(bar.getBoundingClientRect().top - r.getBoundingClientRect().top) <= 1,
+      };
+    });
+  } finally {
+    await pop.close();
+  }
+  assert.deepEqual(popCheck, { hasClose: true, pinned: true });
+  return { layouts: ['right', 'bottom', 'popout'], kinds: ['normal', 'draft', 'local'], horizScroll: true, printHidden: true };
 }

@@ -12271,6 +12271,47 @@ function renderUnsubscribe(pane, email) {
   paintUnsubscribeStatus(key);
 }
 
+const readerStickyObservers = new WeakMap();
+
+function measureStickyHeight(node) {
+  if (!node || node.hidden || !node.isConnected) return 0;
+  const height = node.getBoundingClientRect?.().height;
+  if (Number.isFinite(height) && height > 0) return Math.ceil(height);
+  return Number.isFinite(node.offsetHeight) && node.offsetHeight > 0 ? Math.ceil(node.offsetHeight) : 0;
+}
+
+function syncReaderStickyMetrics(pane) {
+  if (!pane || !pane.style) return;
+  const bar = typeof pane.querySelector === "function" ? pane.querySelector(":scope > .reader-actions:not([hidden])") : null;
+  const findBar = typeof pane.querySelector === "function" ? pane.querySelector("form.reader-find:not([hidden])") : null;
+  const actionsHeight = measureStickyHeight(bar);
+  const findHeight = measureStickyHeight(findBar);
+  if (actionsHeight > 0) pane.style.setProperty("--reader-actions-height", `${actionsHeight}px`);
+  else pane.style.removeProperty("--reader-actions-height");
+  const stickyTotal = actionsHeight + findHeight;
+  if (stickyTotal > 0) pane.style.setProperty("--reader-scroll-padding-top", `${stickyTotal + 8}px`);
+  else pane.style.removeProperty("--reader-scroll-padding-top");
+  if (typeof ResizeObserver !== "function") return;
+  let stateEntry = readerStickyObservers.get(pane);
+  if (!stateEntry) {
+    stateEntry = {
+      bar: null,
+      findBar: null,
+      observer: new ResizeObserver(() => syncReaderStickyMetrics(pane)),
+    };
+    readerStickyObservers.set(pane, stateEntry);
+  }
+  if (stateEntry.bar !== bar || stateEntry.findBar !== findBar) {
+    stateEntry.observer.disconnect();
+    stateEntry.bar = bar;
+    stateEntry.findBar = findBar;
+    if (bar) stateEntry.observer.observe(bar);
+    if (findBar) stateEntry.observer.observe(findBar);
+  }
+}
+
+if (typeof window !== "undefined") window.morrowReaderSticky = { sync: syncReaderStickyMetrics };
+
 function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   if (messageSummary && !summaryMatches(state.email)) {
     clearMessageSummary();
@@ -12363,6 +12404,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     }
     if (isReaderWindow()) pane.appendChild(readerCloseBar());
     pane.appendChild(wrap);
+    syncReaderStickyMetrics(pane);
     revealReaderContent(true);
     return;
   }
@@ -12377,6 +12419,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     if (isReaderWindow()) pane.appendChild(readerCloseBar());
     pane.append(heading, readerFromLine(email), error);
     pane.appendChild(bodyRetryButton(email));
+    syncReaderStickyMetrics(pane);
     revealReaderContent(false);
     if (focus) {
       heading.tabIndex = -1;
@@ -12386,6 +12429,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   }
   if (email.outbox) {
     renderOutboxReader(pane, email, focus);
+    syncReaderStickyMetrics(pane);
     revealReaderContent(false);
     return;
   }
@@ -12425,6 +12469,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   renderRemoteGate(pane, email);
   renderBody(pane, email);
   window.morrowCompactMail?.mountReader(pane);
+  syncReaderStickyMetrics(pane);
   window.morrowReaderPosition?.restore(pane, position);
   revealReaderContent(false);
   if (focus) {
@@ -19400,6 +19445,7 @@ function paintReaderPending(email) {
   const heading = document.createElement("h2");
   heading.textContent = (email && email.subject) || "(no subject)";
   pane.append(heading, readerFromLine(email), pending);
+  syncReaderStickyMetrics(pane);
 }
 
 async function openMessage(emailId, focus, full = false, keepUnread = false, navigation = null) {
@@ -23597,6 +23643,7 @@ function showReaderOpenError(message, emailId, accountId = state.accountId) {
   error.textContent = message || "That message could not be opened.";
   pane.append(readerCloseBar(), heading, error);
   if (emailId) pane.appendChild(bodyRetryButton({ id: emailId, accountId: accountId || state.accountId }));
+  syncReaderStickyMetrics(pane);
 }
 
 async function loadReaderWindowSeed(seed) {

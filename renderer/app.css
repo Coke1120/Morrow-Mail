@@ -3724,6 +3724,23 @@ nav.rail { overflow: visible; }
   box-shadow: var(--shadow-card);
 }
 
+#reader {
+  scroll-padding-top: var(--reader-scroll-padding-top, 0px);
+}
+
+#reader:has(> .reader-actions:not([hidden])) {
+  --reader-actions-height: 48px;
+  --reader-scroll-padding-top: 56px;
+}
+
+#reader:has(.reader-find:not([hidden])) {
+  --reader-scroll-padding-top: 56px;
+}
+
+#reader:has(> .reader-actions:not([hidden])):has(.reader-find:not([hidden])) {
+  --reader-scroll-padding-top: 108px;
+}
+
 nav h2,
 button.account {
   margin: 10px 0 2px;
@@ -4775,13 +4792,22 @@ button.attachment-name:hover { text-decoration: underline; }
 .empty-read .empty { padding: 0; }
 
 .reader-actions {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 3;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 2px;
+  flex: none;
+  align-self: flex-start;
+  width: 100%;
+  max-width: 100%;
   margin: 0;
   padding: 10px 12px 8px;
   border-bottom: 1px solid var(--line);
+  background: var(--paper);
 }
 
 .reader-history-nav {
@@ -6835,6 +6861,11 @@ textarea { min-height: 140px; resize: vertical; }
   #side-mail #compose-open:focus-visible { outline-color: Highlight; }
   .sidebar-mail-actions > button.ghost { color: ButtonText; border-color: ButtonText; }
   .sidebar-mail-actions > button:focus-visible { outline-color: Highlight; }
+  .reader-actions,
+  .reader-find {
+    background: Canvas;
+    border-bottom-color: CanvasText;
+  }
 }
 @media (max-height: 600px) {
   #log-panel { padding: 12px 16px; }
