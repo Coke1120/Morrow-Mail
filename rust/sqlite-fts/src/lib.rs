@@ -600,4 +600,98 @@ mod tests {
         assert_eq!(run_search("\u{E000}"), vec!["msg-pua"]);
         assert_eq!(run_search("\u{D7FF}\u{10FFFF}"), vec!["msg-max-trail"]);
     }
+
+    #[test]
+    fn cjk_two_term_search_uses_message_fts_covering_index() {
+        use rusqlite::{params_from_iter, Connection};
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL,
+                 date_iso TEXT NOT NULL,
+                 date_source TEXT NOT NULL,
+                 from_addr TEXT NOT NULL,
+                 from_display_name TEXT NOT NULL,
+                 subject TEXT NOT NULL
+             );
+             CREATE TABLE message_fts (
+                 term TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 field TEXT NOT NULL,
+                 PRIMARY KEY (term, message_id, field)
+             );
+             CREATE INDEX message_fts_message ON message_fts(message_id, term, field);
+             INSERT INTO accounts (id) VALUES ('acc-1');",
+        )
+        .unwrap();
+
+        let docs = [
+            ("m-hit", "香港季度財務 報表摘要", 200_i64),
+            ("m-only-1", "香港季度財務 會議記錄", 150_i64),
+            ("m-only-2", "年度 報表摘要", 100_i64),
+        ];
+        for (id, subject, ts) in docs {
+            db.execute(
+                "INSERT INTO messages (id, account_id, list_sort_ts, date_iso, date_source, from_addr, from_display_name, subject)
+                 VALUES (?, 'acc-1', ?, '2026-07-01T00:00:00Z', 'header', '', '', ?)",
+                (id, ts, subject),
+            )
+            .unwrap();
+            for term in index_terms_with_cjk_substrings(subject) {
+                db.execute(
+                    "INSERT OR IGNORE INTO message_fts (term, message_id, field) VALUES (?, ?, 'subject')",
+                    (term, id),
+                )
+                .unwrap();
+            }
+        }
+
+        let query = build_query(
+            &Search {
+                query: "財務 報表",
+                ..Search::default()
+            },
+            |sql, bindings| {
+                db.query_row(sql, params_from_iter(bindings), |row| {
+                    row.get::<_, i64>(0).map(|n| n as u64)
+                })
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        let plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", query.sql))
+            .unwrap()
+            .query_map(params_from_iter(&query.bindings), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("COVERING INDEX message_fts_message")),
+            "expected covering index message_fts_message in plan: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains("SCAN message_fts") || line.contains("SCAN f")),
+            "unexpected scan on message_fts: {plan:?}"
+        );
+
+        let hits: Vec<String> = db
+            .prepare(&query.sql)
+            .unwrap()
+            .query_map(params_from_iter(&query.bindings), |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(hits, vec!["m-hit"]);
+    }
 }
