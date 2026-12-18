@@ -3798,7 +3798,7 @@ mod tests {
         assert_eq!(sanitize_upload_filename(r"..\"), "attachment");
         assert_eq!(sanitize_upload_filename(r"a/b\..\"), "attachment");
         assert_eq!(
-            sanitize_upload_filename(r"C:\Users\bob\report.pdf"),
+            sanitize_upload_filename(r"C:\picked\nested\report.pdf"),
             "report.pdf"
         );
         assert_eq!(
