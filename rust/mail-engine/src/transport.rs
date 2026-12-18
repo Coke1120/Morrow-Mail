@@ -2675,7 +2675,10 @@ pub fn cancel_oauth(host: &mut dyn SpokeHost) -> Value {
         let mut changed = false;
         for row in crate::storage::list_accounts(&db) {
             if row.auth_kind == "oauth2" && !was_oauth_committed(&row.id) {
-                let missing = host.read_secret(&row.id).ok().flatten().is_none();
+                let missing = match host.read_secret(&row.id) {
+                    Ok(None) => true,
+                    Ok(Some(_)) | Err(_) => false,
+                };
                 if missing && row.auth_error.as_deref().is_none_or(str::is_empty) {
                     set_auth_error(
                         &db,
@@ -3017,6 +3020,7 @@ impl SyncError {
         let code = match raw_code {
             "needs_auth" => "needs_auth",
             "provider_unavailable" => "provider_unavailable",
+            "keychain" => "keychain",
             "scope_missing" => "scope_missing",
             "oauth_not_ready" => "oauth_not_ready",
             "google_client_changed" => "google_client_changed",
@@ -3262,19 +3266,30 @@ fn refresh_oauth_token_locked_inner(
     let _refresh_guard = slot_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(latest_raw) = host.read_secret(key).ok().flatten() else {
-        let account_gone = if let Some(conn) = db {
-            account_by_id(conn, &account.id).is_none()
-        } else if let Ok(conn) = open_mail_db(host.profile_dir()) {
-            account_by_id(&conn, &account.id).is_none()
-        } else {
-            false
-        };
-        if account_gone {
-            return Err(fail("account_removed", "This mailbox was removed."));
+    let latest_raw = match host.read_secret(key) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => {
+            let account_gone = if let Some(conn) = db {
+                account_by_id(conn, &account.id).is_none()
+            } else if let Ok(conn) = open_mail_db(host.profile_dir()) {
+                account_by_id(&conn, &account.id).is_none()
+            } else {
+                false
+            };
+            if account_gone {
+                return Err(fail("account_removed", "This mailbox was removed."));
+            }
+            mark_auth_error(db);
+            return Err(fail("needs_auth", REAUTH_PROMPT));
         }
-        mark_auth_error(db);
-        return Err(fail("needs_auth", REAUTH_PROMPT));
+        Err(_) => {
+            return Err(fail_with(
+                "keychain",
+                "Saved credentials are temporarily unavailable. Try again shortly.",
+                0,
+                true,
+            ));
+        }
     };
     let Ok(latest_blob) = serde_json::from_str::<StoredGrantBlob>(&latest_raw) else {
         mark_auth_error(db);
@@ -16370,7 +16385,7 @@ fn publish_gmail_mail_actions(
             Ok(updated) => blob = updated,
             Err(err_val) => {
                 let se = SyncError::from_error_value(&err_val);
-                if matches!(se.code, "provider_unavailable" | "needs_auth") {
+                if matches!(se.code, "provider_unavailable" | "needs_auth" | "keychain") {
                     return defer_all(se.code, &se.message);
                 }
                 return fail_all(se.code, &se.message);
@@ -16549,7 +16564,8 @@ fn publish_gmail_mail_actions(
                         }
                         Err(err_val) => {
                             let se = SyncError::from_error_value(&err_val);
-                            if matches!(se.code, "provider_unavailable" | "needs_auth") {
+                            if matches!(se.code, "provider_unavailable" | "needs_auth" | "keychain")
+                            {
                                 break RemoteActionOutcome::Deferred {
                                     code: se.code,
                                     message: se.message,
@@ -16681,17 +16697,18 @@ fn publish_imap_mail_actions(
             Ok(v) => v,
             Err(se) => {
                 for a in valid_actions {
-                    let out = if matches!(se.code, "provider_unavailable" | "needs_auth") {
-                        RemoteActionOutcome::Deferred {
-                            code: se.code,
-                            message: se.message.clone(),
-                        }
-                    } else {
-                        RemoteActionOutcome::Failed {
-                            code: se.code,
-                            message: se.message.clone(),
-                        }
-                    };
+                    let out =
+                        if matches!(se.code, "provider_unavailable" | "needs_auth" | "keychain") {
+                            RemoteActionOutcome::Deferred {
+                                code: se.code,
+                                message: se.message.clone(),
+                            }
+                        } else {
+                            RemoteActionOutcome::Failed {
+                                code: se.code,
+                                message: se.message.clone(),
+                            }
+                        };
                     results.push((a.action_id.clone(), out));
                 }
                 return results;
@@ -31359,6 +31376,306 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         gm_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_w1_refresh_oauth_transient_read_secret_error_preserves_grant_and_auth_error() {
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
+        let dir = std::env::temp_dir().join(format!("morrow-r17-w1-refresh-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"r17-cid.apps.googleusercontent.com","client_secret":"sec"}}"#,
+        )
+        .unwrap();
+
+        let db = init_test_mail_db(&dir);
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+             VALUES ('acct-r17-r1', 'r17@gmail.com', 'r17@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', NULL, 1000, 'R17', NULL, 'oauth2', 'gmail_api', 1)",
+            [],
+        )
+        .unwrap();
+        let account = account_by_id(&db, "acct-r17-r1").unwrap();
+
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let token_port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let token_hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&token_hits);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_req_raw(&mut tcp);
+                write_http_json_raw(
+                    &mut tcp,
+                    200,
+                    r#"{"access_token":"at-renewed","refresh_token":"rt-renewed","expires_in":3600}"#,
+                );
+            }
+        });
+
+        struct TransientSecretHost {
+            dir: std::path::PathBuf,
+            secrets: HashMap<String, String>,
+            read_error: Option<String>,
+        }
+        impl morrow_ipc_dispatcher::spoke::SpokeHost for TransientSecretHost {
+            fn profile_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _ch: &str, _payload: Value) {}
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                if let Some(ref err) = self.read_error {
+                    return Err(err.clone());
+                }
+                Ok(self.secrets.get(account).cloned())
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.secrets
+                    .insert(account.to_owned(), secret_json.to_owned());
+                Ok(())
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                Ok(self.secrets.remove(account).is_some())
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let expired_blob = StoredGrantBlob {
+            provider: "google".to_owned(),
+            purpose: "imap".to_owned(),
+            refresh_token: "rt-keep".to_owned(),
+            access_token: "at-keep".to_owned(),
+            expires_at: 1,
+            expires_at_ms: 1,
+            granted_scopes: "openid email https://www.googleapis.com/auth/gmail.modify".to_owned(),
+            requested_scopes: "openid email https://www.googleapis.com/auth/gmail.modify"
+                .to_owned(),
+            google_client_id: Some("r17-cid.apps.googleusercontent.com".to_owned()),
+        };
+        let mut host = TransientSecretHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([(
+                "acct-r17-r1".to_owned(),
+                serde_json::to_string(&expired_blob).unwrap(),
+            )]),
+            read_error: Some("secure_storage_timeout".to_owned()),
+        };
+        let overrides = TestLoopbackEndpoints {
+            token_port: Some(token_port),
+            now_ms: Some(1_000_000),
+            ..Default::default()
+        };
+
+        // 1. Transient read_secret Err must return a retryable error, keep grant intact, and leave auth_error NULL.
+        let transient_err = ensure_fresh_oauth_token_with_session(
+            &mut host,
+            &db,
+            &account,
+            "acct-r17-r1",
+            &expired_blob,
+            &overrides,
+            None,
+        )
+        .err()
+        .expect("transient read_secret Err must fail refresh");
+        assert_ne!(transient_err["value"]["error"]["code"], "needs_auth");
+        assert_eq!(transient_err["value"]["error"]["code"], "keychain");
+        assert_eq!(transient_err["value"]["error"]["retryable"], true);
+        assert_eq!(SyncError::from_error_value(&transient_err).code, "keychain");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 0);
+
+        let auth_err_after_transient: Option<String> = db
+            .query_row(
+                "SELECT auth_error FROM accounts WHERE id = 'acct-r17-r1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(auth_err_after_transient, None);
+        let preserved_grant: StoredGrantBlob =
+            serde_json::from_str(host.secrets.get("acct-r17-r1").unwrap()).unwrap();
+        assert_eq!(preserved_grant.refresh_token, "rt-keep");
+
+        // 2. Once secure storage recovers, retry succeeds using the preserved grant.
+        host.read_error = None;
+        let renewed = ensure_fresh_oauth_token_with_session(
+            &mut host,
+            &db,
+            &account,
+            "acct-r17-r1",
+            &expired_blob,
+            &overrides,
+            None,
+        )
+        .expect("retry after secure storage recovery must succeed");
+        assert_eq!(renewed.access_token, "at-renewed");
+        assert_eq!(renewed.refresh_token, "rt-renewed");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Truly absent secret (Ok(None)) still marks auth_error and returns needs_auth.
+        host.secrets.remove("acct-r17-r1");
+        let missing_err = ensure_fresh_oauth_token_with_session(
+            &mut host,
+            &db,
+            &account,
+            "acct-r17-r1",
+            &expired_blob,
+            &overrides,
+            None,
+        )
+        .err()
+        .expect("absent secret Ok(None) must fail with needs_auth");
+        assert_eq!(missing_err["value"]["error"]["code"], "needs_auth");
+        assert_eq!(missing_err["value"]["error"]["retryable"], false);
+        let auth_err_after_missing: Option<String> = db
+            .query_row(
+                "SELECT auth_error FROM accounts WHERE id = 'acct-r17-r1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(auth_err_after_missing.is_some());
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_w1_cancel_oauth_transient_read_secret_error_does_not_mark_auth_error() {
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
+        let dir = std::env::temp_dir().join(format!("morrow-r17-w1-cancel-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = init_test_mail_db(&dir);
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+             VALUES
+             ('acct-r17-cancel-err', 'err@gmail.com', 'err@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', NULL, 1000, 'Err', NULL, 'oauth2', 'gmail_api', 1),
+             ('acct-r17-cancel-ok', 'ok@gmail.com', 'ok@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', NULL, 1001, 'Ok', NULL, 'oauth2', 'gmail_api', 1);",
+        )
+        .unwrap();
+
+        struct CancelSecretHost {
+            dir: std::path::PathBuf,
+            secrets: HashMap<String, Result<Option<String>, String>>,
+            events: Vec<(String, Value)>,
+        }
+        impl morrow_ipc_dispatcher::spoke::SpokeHost for CancelSecretHost {
+            fn profile_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, ch: &str, payload: Value) {
+                self.events.push((ch.to_owned(), payload));
+            }
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                match self.secrets.get(account) {
+                    Some(res) => res.clone(),
+                    None => Ok(None),
+                }
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.secrets
+                    .insert(account.to_owned(), Ok(Some(secret_json.to_owned())));
+                Ok(())
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                Ok(self.secrets.remove(account).is_some())
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let mut host = CancelSecretHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([
+                (
+                    "acct-r17-cancel-err".to_owned(),
+                    Err("secure_storage_unavailable".to_owned()),
+                ),
+                (
+                    "acct-r17-cancel-ok".to_owned(),
+                    Ok(Some(r#"{"refreshToken":"rt-ok"}"#.to_owned())),
+                ),
+            ]),
+            events: Vec::new(),
+        };
+
+        let res1 = cancel_oauth(&mut host);
+        assert_eq!(res1["value"]["success"], true);
+        assert_eq!(res1["value"]["data"]["canceled"], true);
+        assert!(host.events.is_empty());
+
+        let err_acct_ae: Option<String> = db
+            .query_row(
+                "SELECT auth_error FROM accounts WHERE id = 'acct-r17-cancel-err'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ok_acct_ae: Option<String> = db
+            .query_row(
+                "SELECT auth_error FROM accounts WHERE id = 'acct-r17-cancel-ok'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(err_acct_ae, None);
+        assert_eq!(ok_acct_ae, None);
+
+        // Truly missing secret (Ok(None)) still sets auth_error and emits accountsUpdated,
+        // while the transient-error account remains untouched.
+        db.execute(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, label, auth_kind, mail_transport, gmail_generation)
+             VALUES ('acct-r17-cancel-missing', 'missing@gmail.com', 'missing@gmail.com', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, '/', NULL, 1002, 'Missing', NULL, 'oauth2', 'gmail_api', 1)",
+            [],
+        )
+        .unwrap();
+        let res2 = cancel_oauth(&mut host);
+        assert_eq!(res2["value"]["data"]["canceled"], true);
+        assert_eq!(host.events.len(), 1);
+        assert_eq!(host.events[0].0, "mail:accountsUpdated");
+
+        let missing_acct_ae: Option<String> = db
+            .query_row(
+                "SELECT auth_error FROM accounts WHERE id = 'acct-r17-cancel-missing'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let err_acct_ae_after: Option<String> = db
+            .query_row(
+                "SELECT auth_error FROM accounts WHERE id = 'acct-r17-cancel-err'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(missing_acct_ae.is_some());
+        assert_eq!(err_acct_ae_after, None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
