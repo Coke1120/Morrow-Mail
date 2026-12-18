@@ -129,6 +129,7 @@ const syntax = [
   "scripts/check-rules-context.js",
   "scripts/check-r10-w1-s2-ui-fixes.js",
   "scripts/check-r15-w1a-attachment-preview-ux.js",
+  "scripts/check-r16-w3-calendar-fixes.js",
 ];
 for (const file of syntax) {
   const result = spawnSync(process.execPath, ["--check", path.join(root, file)], { stdio: "inherit" });
@@ -2898,6 +2899,7 @@ const providerUi = loadFunctions(appJs, [
   "dayKey",
   "eventDay",
   "eventCoversDay",
+  "eventCoversMonth",
   "eventsOnDay",
   "clockLabel",
   "formatEventWhen",
@@ -4375,6 +4377,15 @@ assert.deepStrictEqual(providerUi.agendaEvents([
   { id: "b", start: "2026-10-04T10:00:00Z" },
   { id: "a", start: "2026-10-03", allDay: true },
 ]).map((event) => event.id), ["a", "b"]);
+assert.strictEqual(providerUi.calendarView({
+  api: true,
+  calendars: [{ id: "cal-1" }],
+  events: [{ id: "nov30", start: "2026-11-30", end: "2026-12-01", allDay: true }],
+}, 2026, 11).status, "No events this month.");
+assert.deepStrictEqual(providerUi.agendaEvents([
+  { id: "nov30", start: "2026-11-30", end: "2026-12-01", allDay: true },
+  { id: "dec1", start: "2026-12-01", allDay: true },
+], 2026, 11).map((event) => event.id), ["dec1"]);
 assert.match(providerUi.agendaLine({
   title: "Offsite",
   start: "2026-10-03",
