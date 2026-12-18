@@ -31,8 +31,15 @@
   --rail-w: 52px;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-icon-spring: cubic-bezier(0.22, 1.18, 0.36, 1);
+  --motion-press: 80ms;
   --motion-fast: 140ms;
   --motion-med: 180ms;
+  --motion-holdover: 180ms;
+  --control-pill-hover: var(--hover);
+  --control-pill-holdover: color-mix(in srgb, var(--selected) 72%, var(--hover));
+  --sidebar-pill-hover: rgba(255, 255, 255, 0.11);
+  --sidebar-pill-holdover: rgba(255, 255, 255, 0.17);
 }
 
 html[data-nav="expanded"] {
@@ -61,6 +68,8 @@ html[data-nav="expanded"] {
   --star: #f6c445;
   --shadow-card: 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 8px 24px rgba(0, 0, 0, 0.35);
   --shadow-pop: 0 20px 60px rgba(0, 0, 0, 0.55);
+  --control-pill-hover: rgba(255, 255, 255, 0.07);
+  --control-pill-holdover: rgba(185, 213, 173, 0.15);
 }
 
 * { box-sizing: border-box; }
@@ -187,7 +196,7 @@ html[data-nav="collapsed"] .rail-name {
   background: rgba(255, 255, 255, 0.08);
   color: rgba(255, 255, 255, 0.88);
   cursor: pointer;
-  transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
+  transition: background-color var(--motion-holdover) var(--ease-out), color var(--motion-holdover) var(--ease-out), box-shadow var(--motion-holdover) var(--ease-out), scale 160ms var(--ease-out);
 }
 
 .rail-btn.nav-item {
@@ -256,8 +265,9 @@ html[data-nav="expanded"] .nav-toggle .chev-left { display: block; }
 
 .rail-btn:hover,
 .rail-btn:focus-visible {
-  background: rgba(255, 255, 255, 0.18);
+  background: var(--sidebar-pill-holdover);
   color: #fff;
+  transition-duration: var(--motion-fast);
 }
 
 .rail-btn[aria-current="page"] {
@@ -350,19 +360,20 @@ header {
 
 button, input, select, textarea { font: inherit; color: inherit; }
 
-button {
+button, .btn {
   cursor: pointer;
   transition:
-    transform var(--motion-fast) var(--ease-out),
-    scale var(--motion-fast) var(--ease-out),
-    background-color var(--motion-fast) var(--ease-out),
-    border-color var(--motion-fast) var(--ease-out),
-    color var(--motion-fast) var(--ease-out),
-    box-shadow var(--motion-fast) var(--ease-out),
-    opacity var(--motion-fast) var(--ease-out);
+    transform 160ms var(--ease-out),
+    scale 160ms var(--ease-out),
+    background-color var(--motion-holdover) var(--ease-out),
+    border-color var(--motion-holdover) var(--ease-out),
+    color var(--motion-holdover) var(--ease-out),
+    box-shadow var(--motion-holdover) var(--ease-out),
+    opacity var(--motion-holdover) var(--ease-out);
 }
 
-button.primary {
+button.primary,
+.btn.primary {
   border: 0;
   border-radius: 8px;
   background: var(--accent);
@@ -370,7 +381,8 @@ button.primary {
   font-weight: 600;
 }
 
-button.ghost {
+button.ghost,
+.btn:not(.primary) {
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--paper);
@@ -388,7 +400,8 @@ header button.ghost {
   font-weight: 500;
 }
 
-header button.ghost:hover { background: rgba(255, 255, 255, 0.1); }
+header button.ghost:hover,
+header button.ghost:focus-visible { background: var(--sidebar-pill-hover); }
 
 button:disabled { opacity: 0.55; cursor: default; }
 
@@ -835,7 +848,7 @@ button.is-syncing svg { animation: sync-spin 0.9s linear infinite; }
   color: var(--ink-mid);
   font-size: 13px;
   font-weight: 600;
-  transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
+  transition: background-color var(--motion-holdover) var(--ease-out), color var(--motion-holdover) var(--ease-out), border-color var(--motion-holdover) var(--ease-out), box-shadow var(--motion-holdover) var(--ease-out), scale 160ms var(--ease-out);
 }
 
 .features-tabs button[aria-selected="true"] {
@@ -1089,7 +1102,7 @@ button.is-syncing svg { animation: sync-spin 0.9s linear infinite; }
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
+  transition: background-color var(--motion-holdover) var(--ease-out), color var(--motion-holdover) var(--ease-out), border-color var(--motion-holdover) var(--ease-out), box-shadow var(--motion-holdover) var(--ease-out), scale 160ms var(--ease-out);
 }
 
 .section-nav button:hover,
@@ -1442,7 +1455,7 @@ button.is-syncing svg { animation: sync-spin 0.9s linear infinite; }
   color: var(--ink-mid);
   font-size: 13px;
   font-weight: 600;
-  transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
+  transition: background-color var(--motion-holdover) var(--ease-out), color var(--motion-holdover) var(--ease-out), border-color var(--motion-holdover) var(--ease-out), box-shadow var(--motion-holdover) var(--ease-out), scale 160ms var(--ease-out);
 }
 
 .brain-tabs button[aria-selected="true"] {
@@ -2608,7 +2621,7 @@ button.agent-action:disabled { opacity: 0.55; }
   border-radius: 999px;
   background: transparent;
   color: var(--ink-mid);
-  transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
+  transition: background-color var(--motion-holdover) var(--ease-out), color var(--motion-holdover) var(--ease-out), border-color var(--motion-holdover) var(--ease-out), box-shadow var(--motion-holdover) var(--ease-out), scale 160ms var(--ease-out);
 }
 
 .agent-view-switch button svg { display: block; flex: none; }
@@ -3761,7 +3774,11 @@ button.account {
 button.account { display: block; width: 100%; border-radius: 6px; }
 button.account .folder-twist-mark { margin-right: 4px; vertical-align: middle; }
 
-button.account:hover { background: rgba(255, 255, 255, 0.1); }
+button.account:hover,
+button.account:focus-visible {
+  background: var(--sidebar-pill-hover);
+  transition-duration: var(--motion-fast);
+}
 
 button.account.mailbox-account {
   display: flex;
@@ -3803,7 +3820,8 @@ button.all-inbox {
 
 button.all-inbox:hover,
 button.all-inbox:focus-visible {
-  background: transparent;
+  background: var(--sidebar-pill-hover);
+  transition-duration: var(--motion-fast);
 }
 
 button.all-inbox .name {
@@ -3835,7 +3853,7 @@ button.chip {
   color: var(--ink-mid);
   font-size: 11px;
   font-weight: 500;
-  transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
+  transition: background-color var(--motion-holdover) var(--ease-out), color var(--motion-holdover) var(--ease-out), border-color var(--motion-holdover) var(--ease-out), box-shadow var(--motion-holdover) var(--ease-out), scale 160ms var(--ease-out);
 }
 
 button.chip[aria-current="true"],
@@ -4003,7 +4021,11 @@ button.folder {
   color: #fff;
 }
 
-button.folder:hover { background: rgba(255, 255, 255, 0.1); }
+button.folder:hover,
+button.folder:focus-visible {
+  background: var(--sidebar-pill-hover);
+  transition-duration: var(--motion-fast);
+}
 
 #folders [data-nav-key]:focus-visible {
   outline: 2px solid #b9d5ad;
@@ -4020,7 +4042,14 @@ button.folder .folder-label {
   min-width: 0;
 }
 
-.folder-icon { flex: none; width: 1.25em; text-align: center; opacity: 0.92; }
+.folder-icon {
+  display: inline-block;
+  flex: none;
+  width: 1.25em;
+  text-align: center;
+  opacity: 0.92;
+  transition: scale 160ms var(--ease-out), translate 160ms var(--ease-out), opacity var(--motion-holdover) var(--ease-out);
+}
 
 button.folder .name {
   flex: 1 1 auto;
@@ -4100,7 +4129,11 @@ button.account.favorites-section-heading .name {
   color: #fff;
 }
 
-button.favorite-folder:hover { background: rgba(255, 255, 255, 0.1); }
+button.favorite-folder:not(.is-unavailable):hover,
+button.favorite-folder:not(.is-unavailable):focus-visible {
+  background: var(--sidebar-pill-hover);
+  transition-duration: var(--motion-fast);
+}
 button.favorite-folder[aria-current="true"] { background: rgba(255, 255, 255, 0.16); }
 button.favorite-folder.is-unavailable {
   color: rgba(255, 255, 255, 0.62);
@@ -7817,113 +7850,302 @@ dialog[data-wk-modal="1"] {
   }
 }
 
-button svg {
-  transition: transform var(--motion-fast) var(--ease-spring), scale var(--motion-fast) var(--ease-spring), translate var(--motion-fast) var(--ease-spring);
+button svg,
+.btn svg {
+  transition:
+    transform 160ms var(--ease-out),
+    scale 160ms var(--ease-out),
+    translate 160ms var(--ease-out),
+    rotate 160ms var(--ease-out),
+    color var(--motion-holdover) var(--ease-out);
 }
 
-button.primary:hover:not(:disabled) {
+#reader .body :is(button, a, svg),
+#compose-editor :is(button, a, svg) {
+  transition: none;
+}
+
+/* OpenBot-style stationary pill surfaces: fast 140ms enter, 180ms holdover settle, 0px container jump. */
+:is(
+  button.primary,
+  .btn.primary,
+  button.ghost,
+  .btn:not(.primary),
+  button.chip,
+  .rail-btn,
+  .compact-trigger,
+  .select-visible,
+  .selection-action,
+  .folder-collapse-all,
+  .local-folder-action,
+  .folder-filter-clear,
+  #provider-filter-clear,
+  button.managed-folder-name,
+  .row-action,
+  button.favorite-unpin,
+  button.folder-twist,
+  .features-tabs button,
+  .section-nav button,
+  .agent-view-switch button,
+  .agent-tabs button,
+  .brain-tab,
+  #agent-skill-chips button,
+  .reader-actions button,
+  .reader-actions .icon-btn,
+  #reader .reader-history-btn,
+  .reader-find button,
+  .attachment-zip,
+  .attachment-toggle,
+  #attachment-reveal-location,
+  #reader-save-list-open,
+  .compose-format button,
+  .compose-format .compose-color,
+  #compose button.field-toggle,
+  #compose-quote-toggle,
+  #compose-quote-collapse,
+  .recipient-chip-remove,
+  .compose-ai-modes button,
+  .compose-suggestions .suggest-list button,
+  .compose-translate-context,
+  .calendar-bar .icon-btn,
+  .mini-bar .icon-btn,
+  .calendar-search-clear,
+  .mail-view-menu button,
+  .mail-column-menu button,
+  .organize-menu button.menuitem,
+  .recipient-suggest button,
+  #status-chip,
+  #side-mail #compose-open
+):is(:hover, :focus-visible):not(:disabled):not([aria-disabled="true"]) {
+  transition-duration: var(--motion-fast);
+}
+
+button.primary:hover:not(:disabled):not([aria-disabled="true"]),
+.btn.primary:hover:not(:disabled):not([aria-disabled="true"]),
+button.primary:focus-visible:not(:disabled):not([aria-disabled="true"]),
+.btn.primary:focus-visible:not(:disabled):not([aria-disabled="true"]) {
   background-color: color-mix(in srgb, var(--accent) 88%, #fff);
-  translate: 0 -1px;
-  box-shadow: 0 3px 10px rgba(16, 40, 34, 0.22);
+  box-shadow: 0 2px 8px rgba(16, 40, 34, 0.2);
 }
 
-:root[data-theme="dark"] button.primary:hover:not(:disabled) {
+:root[data-theme="dark"] button.primary:hover:not(:disabled):not([aria-disabled="true"]),
+:root[data-theme="dark"] .btn.primary:hover:not(:disabled):not([aria-disabled="true"]),
+:root[data-theme="dark"] button.primary:focus-visible:not(:disabled):not([aria-disabled="true"]),
+:root[data-theme="dark"] .btn.primary:focus-visible:not(:disabled):not([aria-disabled="true"]) {
   background-color: color-mix(in srgb, var(--accent) 82%, #b9d5ad);
 }
 
-button.primary:active:not(:disabled),
-#side-mail #compose-open:active:not(:disabled) {
-  translate: 0 0;
+button.primary:active:not(:disabled):not([aria-disabled="true"]),
+.btn.primary:active:not(:disabled):not([aria-disabled="true"]),
+#side-mail #compose-open:active:not(:disabled):not([aria-disabled="true"]) {
   box-shadow: 0 1px 3px rgba(16, 40, 34, 0.16);
-  transition-duration: 70ms;
+  transition-duration: var(--motion-press);
 }
 
-:root:not([data-motion-js]) button.primary:active:not(:disabled),
-:root:not([data-motion-js]) #side-mail #compose-open:active:not(:disabled) {
-  scale: 0.96;
+:root:not([data-motion-js]) button.primary:active:not(:disabled):not([aria-disabled="true"]),
+:root:not([data-motion-js]) .btn.primary:active:not(:disabled):not([aria-disabled="true"]),
+:root:not([data-motion-js]) #side-mail #compose-open:active:not(:disabled):not([aria-disabled="true"]) {
+  scale: 0.965;
 }
 
-#side-mail #compose-open:hover:not(:disabled) {
-  translate: 0 -1px;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16), 0 8px 18px rgba(0, 0, 0, 0.16);
+#side-mail #compose-open:hover:not(:disabled):not([aria-disabled="true"]),
+#side-mail #compose-open:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+  background-color: color-mix(in srgb, var(--accent) 8%, #fff);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16), 0 6px 14px rgba(0, 0, 0, 0.14);
 }
 
-#side-mail #compose-open:hover:not(:disabled) svg {
-  translate: 1px -1px;
-  scale: 1.06;
+button.ghost:hover:not(:disabled):not([aria-disabled="true"]),
+button.ghost:focus-visible:not(:disabled):not([aria-disabled="true"]),
+.btn:not(.primary):hover:not(:disabled):not([aria-disabled="true"]),
+.btn:not(.primary):focus-visible:not(:disabled):not([aria-disabled="true"]),
+button.chip:hover:not(:disabled):not([aria-disabled="true"]):not([aria-current="true"]):not([aria-pressed="true"]),
+button.chip:focus-visible:not(:disabled):not([aria-disabled="true"]):not([aria-current="true"]):not([aria-pressed="true"]),
+.select-visible:hover:not(:disabled):not([aria-disabled="true"]),
+.select-visible:focus-visible:not(:disabled):not([aria-disabled="true"]),
+button.managed-folder-name:hover:not(:disabled):not([aria-disabled="true"]),
+button.managed-folder-name:focus-visible:not(:disabled):not([aria-disabled="true"]),
+.calendar-search-clear:hover:not(:disabled):not([aria-disabled="true"]),
+.calendar-search-clear:focus-visible:not(:disabled):not([aria-disabled="true"]),
+.recipient-chip-remove:hover:not(:disabled):not([aria-disabled="true"]),
+.recipient-chip-remove:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+  background-color: var(--control-pill-hover);
 }
 
-button.ghost:hover:not(:disabled) {
-  background-color: var(--hover);
+button.ghost:hover:not(:disabled):not([aria-disabled="true"]),
+.btn:not(.primary):hover:not(:disabled):not([aria-disabled="true"]) {
   border-color: color-mix(in srgb, var(--accent-ink) 28%, var(--line));
 }
 
-:is(button.ghost, button.chip, .compact-trigger, .folder-collapse-all, .local-folder-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .attachment-zip):hover:not(:disabled) {
-  translate: 0 -1px;
-}
-
-:is(button.ghost, .compact-trigger, button.chip, #agent-skill-chips button, .section-nav button, .attachment-zip):hover:not(:disabled) {
+:is(button.ghost, .btn:not(.primary), .compact-trigger, button.chip, #agent-skill-chips button, .section-nav button, .attachment-zip):hover:not(:disabled):not([aria-disabled="true"]) {
   box-shadow: 0 1px 4px rgba(16, 40, 34, 0.08);
 }
 
-.sidebar-mail-actions > button.ghost:hover:not(:disabled),
-header button.ghost:hover:not(:disabled),
-#notice button.ghost:hover:not(:disabled) {
-  background-color: rgba(255, 255, 255, 0.14);
-  border-color: rgba(255, 255, 255, 0.45);
+.sidebar-mail-actions > button.ghost:hover:not(:disabled):not([aria-disabled="true"]),
+.sidebar-mail-actions > button.ghost:focus-visible:not(:disabled):not([aria-disabled="true"]),
+header button.ghost:hover:not(:disabled):not([aria-disabled="true"]),
+header button.ghost:focus-visible:not(:disabled):not([aria-disabled="true"]),
+#notice button.ghost:hover:not(:disabled):not([aria-disabled="true"]),
+#notice button.ghost:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+  background-color: var(--sidebar-pill-hover);
+  border-color: rgba(255, 255, 255, 0.42);
 }
 
-.rail-btn:hover:not(:disabled) {
-  translate: 0 -1px;
+/* Popup / popover holdover state: isolated from tree aria-expanded rows (folder/account/folder-twist). */
+button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]):not(.folder):not(.account):not(.folder-twist):not(.favorite-folder) {
+  background-color: var(--control-pill-holdover);
+  border-color: color-mix(in srgb, var(--accent-ink) 34%, var(--line));
+  color: var(--accent-ink);
+  transition-duration: var(--motion-fast);
 }
 
-.rail-btn:hover:not(:disabled) svg,
-#mail-view-open:hover:not(:disabled) svg,
-#compact-filters-open:hover:not(:disabled) svg,
-#compact-search-open:hover:not(:disabled) svg,
-#scheduled-open:hover:not(:disabled) svg,
-#mail-ooo-open:hover:not(:disabled) svg,
-.folder-collapse-all:hover:not(:disabled) svg,
-.local-folder-action:hover:not(:disabled) svg {
-  scale: 1.08;
+:is(.rail, .side, header, #notice) button:is([aria-haspopup], [popovertarget], #status-chip)[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]):not(.folder):not(.account):not(.folder-twist):not(.favorite-folder) {
+  background-color: var(--sidebar-pill-holdover);
+  border-color: rgba(255, 255, 255, 0.42);
+  color: #fff;
 }
 
-#refresh:not(:disabled):not(.is-syncing):not(.is-fetching):hover svg,
-#mail-ooo-refresh:not(:disabled):not(.is-fetching):hover svg,
-#brain-compose-refresh:not(:disabled):not(.is-fetching):hover svg {
-  rotate: 35deg;
-  scale: 1.06;
+button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-syncing):not(.is-fetching):not(.is-loading):not(.folder):not(.account):not(.folder-twist):not(.favorite-folder) svg {
+  scale: 1.03;
+  transition: scale var(--motion-fast) var(--ease-icon-spring), translate var(--motion-fast) var(--ease-out), rotate var(--motion-fast) var(--ease-out);
 }
 
-#reader .reader-history-btn[data-action="reader-back"]:not(:disabled):hover svg {
-  translate: -1.5px 0;
+/* Fine-pointer restrained inner icon micro-motion (never moves outer button box). */
+@media (hover: hover) and (pointer: fine) {
+  :is(
+    .rail-btn,
+    button.icon-label,
+    .icon-btn,
+    .btn,
+    .compact-trigger,
+    .selection-action,
+    .reader-actions button,
+    .reader-actions .icon-btn,
+    .compose-format button,
+    .compose-format .compose-color:not(:has(input:disabled)),
+    .folder-collapse-all,
+    .local-folder-action,
+    button.managed-folder-name,
+    .calendar-bar .icon-btn,
+    .mini-bar .icon-btn,
+    .calendar-search-clear,
+    .attachment-zip,
+    .attachment-toggle,
+    #attachment-reveal-location,
+    #reader-save-list-open,
+    .reader-find button,
+    #status-chip,
+    #notice button.ghost,
+    header button.ghost,
+    .sidebar-mail-actions > button.ghost,
+    #list-prev,
+    #list-next,
+    #list-sync-more,
+    #next-unread,
+    #calendar-prev,
+    #calendar-next
+  ):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching):hover svg {
+    scale: 1.045;
+    transition: scale var(--motion-fast) var(--ease-icon-spring), translate var(--motion-fast) var(--ease-out), rotate var(--motion-fast) var(--ease-out);
+  }
+
+  :is(.row-action, .folder-filter-clear, button.favorite-unpin, .recipient-chip-remove):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching):hover svg {
+    scale: 1.06;
+    transition: scale var(--motion-fast) var(--ease-icon-spring), translate var(--motion-fast) var(--ease-out), rotate var(--motion-fast) var(--ease-out);
+  }
+
+  body:not(.is-folder-drag) button.folder:not(:disabled):not([aria-disabled="true"]):not(.dragging-folder):hover .folder-icon,
+  body:not(.is-folder-drag) button.favorite-folder:not(:disabled):not([aria-disabled="true"]):not(.is-unavailable):not(.dragging-folder):hover .folder-icon {
+    opacity: 1;
+    scale: 1.05;
+    translate: 1px 0;
+    transition: scale var(--motion-fast) var(--ease-icon-spring), translate var(--motion-fast) var(--ease-out), opacity var(--motion-fast) var(--ease-out);
+  }
+
+  #reader .reader-history-btn[data-action="reader-back"]:not(:disabled):not([aria-disabled="true"]):hover svg,
+  #list-prev:not(:disabled):not([aria-disabled="true"]):hover svg,
+  #calendar-prev:not(:disabled):not([aria-disabled="true"]):hover svg,
+  [data-image-previous]:not(:disabled):not([aria-disabled="true"]):hover svg {
+    translate: -1.5px 0;
+    scale: 1.03;
+  }
+
+  #reader .reader-history-btn[data-action="reader-forward"]:not(:disabled):not([aria-disabled="true"]):hover svg,
+  #list-next:not(:disabled):not([aria-disabled="true"]):hover svg,
+  #calendar-next:not(:disabled):not([aria-disabled="true"]):hover svg,
+  [data-image-next]:not(:disabled):not([aria-disabled="true"]):hover svg {
+    translate: 1.5px 0;
+    scale: 1.03;
+  }
+
+  #nav-collapse:not(:disabled):hover svg.chev-right {
+    translate: 1px 0;
+  }
+
+  html[data-nav="expanded"] #nav-collapse:not(:disabled):hover svg.chev-left {
+    translate: -1px 0;
+  }
+
+  [data-action="reply"]:not(:disabled):not([aria-disabled="true"]):hover svg,
+  [data-action="reply-all"]:not(:disabled):not([aria-disabled="true"]):hover svg {
+    translate: -1px 0;
+    scale: 1.045;
+  }
+
+  [data-action="forward"]:not(:disabled):not([aria-disabled="true"]):hover svg {
+    translate: 1px 0;
+    scale: 1.045;
+  }
+
+  [data-action="open-in-new-window"]:not(:disabled):not([aria-disabled="true"]):hover svg {
+    translate: 1px -1px;
+    scale: 1.045;
+  }
+
+  [data-action="star"]:not(:disabled):not([aria-disabled="true"]):hover svg,
+  #selection-star:not(:disabled):not([aria-disabled="true"]):hover svg {
+    scale: 1.08;
+  }
+
+  #side-mail #compose-open:not(:disabled):not([aria-disabled="true"]):hover svg {
+    translate: 0.5px -0.5px;
+    scale: 1.045;
+  }
+
+  :is(#refresh, #mail-ooo-refresh, #brain-compose-refresh, #blocked-senders-refresh, #log-refresh):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-syncing):not(.is-fetching):not(.is-loading):hover svg {
+    rotate: 24deg;
+    scale: 1.045;
+  }
 }
 
-#reader .reader-history-btn[data-action="reader-forward"]:not(:disabled):hover svg {
-  translate: 1.5px 0;
+/* Never leak button/icon hover motion into mail HTML bodies or compose rich text. */
+#reader .body :is(button, a, svg),
+#compose-editor :is(button, a, svg) {
+  scale: none;
+  translate: none;
+  rotate: none;
 }
 
-:is(button.ghost, button.chip, .rail-btn, .compact-trigger, .folder-collapse-all, .local-folder-action, .select-visible, .selection-action, .agent-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-ai-modes button, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .reader-actions .icon-btn, #reader .reader-history-btn, .attachment-zip, .attachment-toggle, #status-chip, #compose button.field-toggle, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle):active:not(:disabled) {
-  translate: 0 0;
-  transition-duration: 70ms;
+body:not(.is-folder-drag) :is(button.folder, button.favorite-folder:not(.is-unavailable), button.account):active:not(:disabled):not([aria-disabled="true"]):not(.dragging-folder) {
+  scale: 0.988;
+  transition-duration: var(--motion-press);
 }
 
-:root:not([data-motion-js]) :is(button.ghost, button.chip, .rail-btn, .compact-trigger, .folder-collapse-all, .local-folder-action, .select-visible, .selection-action, .agent-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-ai-modes button, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .reader-actions .icon-btn, #reader .reader-history-btn, .attachment-zip, .attachment-toggle, #status-chip, #compose button.field-toggle, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle):active:not(:disabled) {
-  scale: 0.95;
+:is(button.ghost, .btn:not(.primary), button.chip, .rail-btn, .compact-trigger, .folder-collapse-all, .local-folder-action, .select-visible, .selection-action, .agent-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-ai-modes button, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .reader-actions .icon-btn, #reader .reader-history-btn, .attachment-zip, .attachment-toggle, #status-chip, #compose button.field-toggle, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle):active:not(:disabled):not([aria-disabled="true"]) {
+  transition-duration: var(--motion-press);
 }
 
-:is(.row-action, .folder-filter-clear, button.folder-twist, button.favorite-unpin, .recipient-chip-remove):hover:not(:disabled) {
-  scale: 1.08;
+:root:not([data-motion-js]) :is(button.ghost, .btn:not(.primary), button.chip, .rail-btn, .compact-trigger, .folder-collapse-all, .local-folder-action, .select-visible, .selection-action, .agent-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-ai-modes button, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .reader-actions .icon-btn, #reader .reader-history-btn, .attachment-zip, .attachment-toggle, #status-chip, #compose button.field-toggle, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle):active:not(:disabled):not([aria-disabled="true"]) {
+  scale: 0.965;
 }
 
-:root:not([data-motion-js]) :is(.row-action, .folder-filter-clear, button.folder-twist, button.favorite-unpin, .recipient-chip-remove):active:not(:disabled) {
-  scale: 0.9;
-  transition-duration: 70ms;
+:root:not([data-motion-js]) :is(.row-action, .folder-filter-clear, button.folder-twist, button.favorite-unpin, .recipient-chip-remove):active:not(:disabled):not([aria-disabled="true"]) {
+  scale: 0.94;
+  transition-duration: var(--motion-press);
 }
 
-:root:not([data-motion-js]) :is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button, .compose-translate-context):active:not(:disabled) {
-  scale: 0.98;
-  transition-duration: 70ms;
+:root:not([data-motion-js]) :is(.mail-view-menu button, .mail-column-menu button, .organize-menu button.menuitem, .recipient-suggest button, #reader .compact-menu button, .compose-translate-context):active:not(:disabled):not([aria-disabled="true"]) {
+  scale: 0.982;
+  transition-duration: var(--motion-press);
 }
 
 :root:not([data-motion-js]) button.is-btn-activated:not(:disabled) {
@@ -8080,7 +8302,10 @@ button:is(.is-syncing, .is-fetching) svg {
 
 @media (prefers-reduced-motion: reduce) {
   button,
+  .btn,
   button svg,
+  .btn svg,
+  .folder-icon,
   .rail-btn,
   button.chip,
   .features-tabs button,
@@ -8143,23 +8368,80 @@ button:is(.is-syncing, .is-fetching) svg {
   }
 
   button,
+  .btn,
   button:hover,
-  button:active {
+  .btn:hover,
+  button:active,
+  .btn:active {
     transform: none !important;
     translate: none !important;
     scale: none !important;
   }
 
-  button svg {
+  button svg,
+  .btn svg,
+  .folder-icon {
     scale: none !important;
     translate: none !important;
     rotate: none !important;
+  }
+
+  button.folder-twist[aria-expanded="false"] svg,
+  [aria-expanded="false"] > .folder-twist-mark svg,
+  .folder-twist-mark[data-open="false"] svg {
+    transform: rotate(-90deg);
   }
 
   .row-actions {
     opacity: 1;
     transform: translateY(-50%);
   }
+}
+
+:root[data-reduced-motion="1"] :is(
+  button,
+  .btn,
+  button svg,
+  .btn svg,
+  .folder-icon,
+  .rail-btn,
+  button.chip,
+  .features-tabs button,
+  .section-nav button,
+  .brain-tabs button,
+  .agent-view-switch button,
+  button.folder-twist svg,
+  .folder-twist-mark svg,
+  .selection-bar,
+  .row-actions,
+  .row-opening-spin,
+  .page-busy,
+  .fold-loading,
+  .fold-loading-spin,
+  .stage-busy
+) {
+  animation: none !important;
+  transition: none !important;
+}
+
+:root[data-reduced-motion="1"] :is(button, .btn, button:hover, .btn:hover, button:active, .btn:active) {
+  transform: none !important;
+  translate: none !important;
+  scale: none !important;
+}
+
+:root[data-reduced-motion="1"] :is(button svg, .btn svg, .folder-icon) {
+  scale: none !important;
+  translate: none !important;
+  rotate: none !important;
+}
+
+:root[data-reduced-motion="1"] :is(
+  button.folder-twist[aria-expanded="false"] svg,
+  [aria-expanded="false"] > .folder-twist-mark svg,
+  .folder-twist-mark[data-open="false"] svg
+) {
+  transform: rotate(-90deg);
 }
 
 @media print {

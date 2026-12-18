@@ -1,4 +1,21 @@
-.compact-trigger { white-space: nowrap; height: 28px; padding: 0 7px; font-size: 12px; gap: 4px; }
+.compact-trigger {
+  white-space: nowrap;
+  height: 28px;
+  padding: 0 7px;
+  font-size: 12px;
+  gap: 4px;
+}
+.compact-trigger:hover:not(:disabled):not([aria-disabled="true"]),
+.compact-trigger:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+  background-color: var(--control-pill-hover);
+  transition-duration: var(--motion-fast);
+}
+.compact-trigger[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]) {
+  background-color: var(--control-pill-holdover);
+  border-color: color-mix(in srgb, var(--accent-ink) 34%, var(--line));
+  color: var(--accent-ink);
+  transition-duration: var(--motion-fast);
+}
 .compact-menu {
   position: fixed;
   inset: auto;
@@ -81,7 +98,12 @@
   margin: 0;
   max-width: none;
 }
-#reader .compact-menu button { width: 100%; text-align: start; justify-content: flex-start; }
+#reader .compact-menu button { width: 100%; text-align: start; justify-content: flex-start; border-radius: 6px; }
+#reader .compact-menu button:hover:not(:disabled):not([aria-disabled="true"]),
+#reader .compact-menu button:focus-visible:not(:disabled):not([aria-disabled="true"]) {
+  background-color: var(--control-pill-hover);
+  transition-duration: var(--motion-fast);
+}
 #reader button[data-action="reader-conversation-files"][hidden] { display: none; }
 #reader .compact-menu select { width: 100%; }
 .compact-delete { padding-top: 6px; border-top: 1px solid var(--line); }

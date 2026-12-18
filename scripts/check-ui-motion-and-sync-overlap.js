@@ -3,12 +3,34 @@
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const path = require("node:path");
 const vm = require("node:vm");
 const { JSDOM } = require("jsdom");
 
 const root = path.resolve(__dirname, "..");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+function resolvePlaywright() {
+  for (const candidate of [process.env.MORROW_PLAYWRIGHT_MODULE, "playwright"].filter(Boolean)) {
+    try {
+      return require(candidate);
+    } catch { /* try next */ }
+  }
+  return null;
+}
+
+function resolveChromiumExecutable() {
+  for (const candidate of [
+    process.env.MORROW_CHROMIUM,
+    process.env.CHROMIUM_PATH,
+    "/usr/bin/chromium",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ].filter(Boolean)) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
 
 function createShellFixture({ reducedMotion = false } = {}) {
   const rendererRoot = path.join(root, "renderer");
@@ -95,6 +117,31 @@ function checkStylesheetContracts() {
   assert.match(css, /\.selection-bar\s*\{[^}]*transition:/);
   assert.match(css, /#notice\s*\{[^}]*transition:/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.fold-loading[\s\S]*\.stage-busy[\s\S]*animation:\s*none !important/);
+
+  // UI-HOVER-HOLDOVER-1 static contracts: zero transition:all, zero hover translate: 0 -1px, GPU/paint-only button/icon transitions, bundle sync.
+  const compactCss = fs.readFileSync(path.join(root, "renderer/compact-mail.css"), "utf8");
+  for (const [name, sheet] of [["app.css", css], ["compact-mail.css", compactCss]]) {
+    assert.equal(/transition\s*:\s*all\b/i.test(sheet), false, `${name} must never use transition: all`);
+    assert.equal(/translate\s*:\s*0\s+-1px\b/i.test(sheet), false, `${name} must not shift buttons by translate: 0 -1px on hover`);
+  }
+  for (const block of css.match(/(?:^|\n)[^{}]*(?:button|\.rail-btn|\.btn|\.folder-icon)[^{]*\{[^}]*\}/g) || []) {
+    const transMatch = block.match(/transition\s*:\s*([^;]+);/i);
+    if (!transMatch) continue;
+    assert.equal(
+      /\b(?:width|height|padding|margin|border-width|top|left)\b/i.test(transMatch[1]),
+      false,
+      `Button/icon transition must stay GPU/paint-only: ${transMatch[1]}`,
+    );
+  }
+  assert.match(css, /--motion-holdover:\s*180ms;/);
+  assert.match(css, /--ease-icon-spring:\s*cubic-bezier\(0\.22,\s*1\.18,\s*0\.36,\s*1\);/);
+  assert.match(css, /:root\[data-reduced-motion="1"\]/);
+  const motionSrc = fs.readFileSync(path.join(root, "renderer/motion-ui.js"), "utf8");
+  const motionBundle = fs.readFileSync(path.join(root, "renderer/motion.bundle.js"), "utf8");
+  for (const [label, pattern] of [["reducedMotion", /reducedMotion/], ["0.965", /(?:^|[^\d.])0?\.965\b/], ["0.982", /(?:^|[^\d.])0?\.982\b/]]) {
+    assert.match(motionSrc, pattern, `motion-ui.js missing ${label}`);
+    assert.match(motionBundle, pattern, `motion.bundle.js out of sync (missing ${label})`);
+  }
 }
 
 async function run() {
@@ -197,6 +244,19 @@ async function run() {
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(viewOpen.classList.contains("is-btn-activated"), false, "Reduced motion suppresses new button pulses");
     f.run("closeMailViewMenu()");
+
+    // App-level data-reduced-motion="1" toggle also short-circuits morrowMotion.reduced() and button pulses.
+    f.setReducedMotion(false);
+    assert.equal(f.window.morrowMotion.reduced(), false);
+    doc.documentElement.dataset.reducedMotion = "1";
+    assert.equal(f.window.morrowMotion.reduced(), true, "data-reduced-motion=1 must enable reduced()");
+    viewOpen.click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(viewOpen.classList.contains("is-btn-activated"), false, "data-reduced-motion=1 suppresses button pulse");
+    assert.equal(viewOpen.dataset.motion, undefined, "data-reduced-motion=1 starts no WAAPI token");
+    f.run("closeMailViewMenu()");
+    delete doc.documentElement.dataset.reducedMotion;
+    assert.equal(f.window.morrowMotion.reduced(), false);
 
     // 3. Busy / fetching states across async refresh, AI fetch/test, OOO, log, scheduled, and Agent.
     let resolvePending;
@@ -442,9 +502,382 @@ async function run() {
     f.window.morrowMotion.fadePane = origFade;
     f.window.morrowMotion.menuIn = origMenuIn;
 
+    await checkHoverHoldoverCdp();
     console.log("ui-motion-and-sync-overlap-ok");
   } finally {
     f.close();
+  }
+}
+
+async function checkHoverHoldoverCdp() {
+  const pw = resolvePlaywright();
+  if (!pw) return;
+  const rendererRoot = path.join(root, "renderer");
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+    if (pathname === "/favicon.ico") return res.writeHead(204).end();
+    const rel = pathname.replace(/^\/+/, "");
+    const target = path.resolve(root, rel);
+    if (!target.startsWith(root + path.sep) || !fs.existsSync(target)) return res.writeHead(404).end();
+    let body = fs.readFileSync(target);
+    if (target === path.join(rendererRoot, "app.js")) {
+      body = body.toString("utf8").replace(/boot\(\)\.catch\([^\n]+\);\s*$/, "");
+    }
+    const ext = path.extname(target);
+    const type = ext === ".js" ? "text/javascript; charset=utf-8"
+      : ext === ".css" ? "text/css; charset=utf-8"
+      : ext === ".html" ? "text/html; charset=utf-8"
+      : ext === ".svg" ? "image/svg+xml"
+      : "application/octet-stream";
+    res.setHeader("Content-Type", type);
+    res.end(body);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const executablePath = resolveChromiumExecutable();
+  const browser = await pw.chromium.launch({
+    ...(executablePath ? { executablePath } : {}),
+    headless: true,
+    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+  });
+
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 960 },
+      reducedMotion: "no-preference",
+      hasTouch: false,
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+    page.on("console", (m) => { if (m.type() === "error") errors.push(`console.error: ${m.text()}`); });
+    await page.addInitScript(() => {
+      window.__clsTotal = 0;
+      if (typeof PerformanceObserver === "function") {
+        try {
+          new PerformanceObserver((list) => {
+            for (const entry of list.getEntries()) {
+              if (!entry.hadRecentInput) window.__clsTotal += entry.value;
+            }
+          }).observe({ type: "layout-shift", buffered: true });
+        } catch { /* ignore unsupported */ }
+      }
+      window.morrow = {
+        on() { return () => {}; },
+        invoke: async (channel, value) => (channel === "morrow:configSetSidebarCollapsedFolders" ? value : null),
+      };
+    });
+
+    await page.goto(`${baseUrl}/renderer/index.html`);
+    await page.waitForFunction(() => typeof wire === "function" && typeof window.morrowMotion === "object");
+
+    await page.evaluate(async () => {
+      wire();
+      document.documentElement.style.setProperty("--list", "420px");
+      document.documentElement.style.setProperty("--folders", "240px");
+      state.view = "mail";
+      state.accountId = "a";
+      state.folderId = "INBOX";
+      state.listSyncDone = true;
+      state.accounts = [{
+        id: "a",
+        email: "alpha@fixture.invalid",
+        name: "Alpha",
+        platform: "imap",
+        folders: {
+          primary: [
+            { id: "INBOX", name: "Inbox", wellKnownName: "inbox", unreadCount: 2 },
+            { id: "PROJECTS", name: "Projects", path: "Projects" },
+            { id: "PROJECTS/SUB", name: "Subproject", path: "Projects/Subproject", parentId: "PROJECTS" },
+            { id: "ARCHIVE", name: "Archive", wellKnownName: "archive" },
+            { id: "ARCHIVE/2026", name: "2026", path: "Archive/2026", parentId: "ARCHIVE" },
+          ],
+          more: [],
+        },
+      }];
+      state.prefs.collapsedFolders = { a: ["ARCHIVE"] };
+      state.favoriteFolders = [{ accountId: "a", folderId: "PROJECTS", name: "Projects" }];
+      state.emails = [
+        { id: "m1", accountId: "a", folderId: "INBOX", from: "alice@fixture.invalid", to: ["alpha@fixture.invalid"], subject: "Hover motion test", date: "2026-12-19T00:00:00Z", unread: true, snippet: "Synthetic preview" },
+        { id: "m2", accountId: "a", folderId: "INBOX", from: "bob@fixture.invalid", to: ["alpha@fixture.invalid"], subject: "Second row", date: "2026-12-18T00:00:00Z", unread: false, snippet: "Second row preview" },
+      ];
+      state.listTotal = 2;
+      state.email = { ...state.emails[0], textBody: "Body text", htmlBody: '<p>Hello <a href="https://example.invalid">link</a></p>', bodyComplete: true };
+      call = async (ch) => {
+        if (ch === "mail:openEmail") return { email: state.email, threadMessages: [] };
+        if (ch === "mail:listFromCache") return { emails: state.emails, total: 2, initialSyncDone: true };
+        return [];
+      };
+      renderAccounts();
+      renderList();
+      renderReader(false);
+    });
+    await page.waitForTimeout(260);
+    await page.mouse.move(10, 10);
+
+    // Helper to assert C1 rest + hover invariants on a target selector and its inner icon selector.
+    async function checkC1Target(btnSel, iconSel, expectedScale, expectedTranslate) {
+      await page.mouse.move(10, 10);
+      await page.waitForTimeout(220);
+      const rest = await page.locator(btnSel).first().evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { duration: cs.transitionDuration, property: cs.transitionProperty };
+      });
+      assert.ok(rest.duration.includes("0.18s"), `${btnSel} rest transitionDuration must include 0.18s (got ${rest.duration})`);
+      assert.equal(/\b(width|height|padding|margin|border-width|top|left|all)\b/.test(rest.property), false, `${btnSel} transitionProperty must be GPU/paint-only (got ${rest.property})`);
+
+      await page.locator(btnSel).first().hover();
+      await page.waitForTimeout(200);
+      const hovered = await page.locator(btnSel).first().evaluate((el, icSel) => {
+        const cs = getComputedStyle(el);
+        const icon = el.querySelector(icSel);
+        const ics = icon ? getComputedStyle(icon) : null;
+        return {
+          transform: cs.transform,
+          translate: cs.translate,
+          duration: cs.transitionDuration,
+          iconFound: !!icon,
+          iconScale: ics ? ics.scale : null,
+          iconTranslate: ics ? ics.translate : null,
+        };
+      }, iconSel);
+      assert.equal(hovered.transform, "none", `${btnSel} hover transform must be none`);
+      assert.equal(hovered.translate, "none", `${btnSel} hover translate must be none (0px jump)`);
+      assert.ok(hovered.duration.includes("0.14s"), `${btnSel} hover transitionDuration must include 0.14s (got ${hovered.duration})`);
+      assert.equal(hovered.iconFound, true, `${btnSel} missing inner icon ${iconSel}`);
+      assert.equal(hovered.iconScale, expectedScale, `${btnSel} inner icon scale mismatch`);
+      if (expectedTranslate) {
+        assert.ok(hovered.iconTranslate && hovered.iconTranslate.includes(expectedTranslate), `${btnSel} inner icon translate mismatch: ${hovered.iconTranslate}`);
+      }
+    }
+
+    // C1 across rail, folder, compose-open, mail-view-open, reader-actions.
+    await checkC1Target("#rail-calendar", "svg", "1.045");
+    await checkC1Target('button.folder[data-folder-id="PROJECTS"]', ".folder-icon", "1.05", "1px");
+    await checkC1Target("#side-mail #compose-open", "svg", "1.045", "0.5px");
+    await checkC1Target("#mail-view-open", "svg", "1.045");
+    await checkC1Target('.reader-actions button[data-action="reply"]', "svg", "1.045", "-1px");
+
+    // C2: Popup holdover (#mail-view-open) vs tree aria-expanded isolation (button.folder[aria-expanded="true"]).
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(240);
+    const restViewBg = await page.locator("#mail-view-open").evaluate((el) => getComputedStyle(el).backgroundColor);
+    await page.locator("#mail-view-open").click();
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(260);
+    const holdoverState = await page.evaluate(() => {
+      const opener = document.getElementById("mail-view-open");
+      const cs = getComputedStyle(opener);
+      const svg = opener.querySelector("svg");
+      const probe = document.createElement("div");
+      probe.style.backgroundColor = "var(--control-pill-holdover)";
+      document.body.appendChild(probe);
+      const expectedBg = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      const expandedFolder = document.querySelector('button.folder[aria-expanded="true"]:not([aria-current="true"])');
+      return {
+        expanded: opener.getAttribute("aria-expanded"),
+        bg: cs.backgroundColor,
+        expectedBg,
+        transform: cs.transform,
+        translate: cs.translate,
+        svgScale: svg ? getComputedStyle(svg).scale : null,
+        treeFolderFound: !!expandedFolder,
+        treeFolderBg: expandedFolder ? getComputedStyle(expandedFolder).backgroundColor : null,
+      };
+    });
+    assert.equal(holdoverState.expanded, "true");
+    assert.equal(holdoverState.transform, "none");
+    assert.equal(holdoverState.translate, "none");
+    assert.equal(holdoverState.bg, holdoverState.expectedBg, `Popup holdover bg ${holdoverState.bg} !== ${holdoverState.expectedBg}`);
+    assert.notEqual(holdoverState.bg, restViewBg);
+    assert.equal(holdoverState.svgScale, "1.03");
+    assert.equal(holdoverState.treeFolderFound, true, "Expected expanded non-current tree folder");
+    assert.equal(holdoverState.treeFolderBg, "rgba(0, 0, 0, 0)", "Expanded tree folder must not trigger popup holdover");
+
+    await page.keyboard.press("Escape");
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(260);
+    const afterEscape = await page.locator("#mail-view-open").evaluate((el) => ({
+      expanded: el.getAttribute("aria-expanded"),
+      bg: getComputedStyle(el).backgroundColor,
+    }));
+    assert.equal(afterEscape.expanded, "false");
+    assert.notEqual(afterEscape.bg, holdoverState.bg, "Escape must release popup holdover highlight");
+    await page.locator("#mail-view-open").evaluate((el) => el.blur());
+    await page.waitForTimeout(260);
+    const afterBlurBg = await page.locator("#mail-view-open").evaluate((el) => getComputedStyle(el).backgroundColor);
+    assert.equal(afterBlurBg, restViewBg, "Bluring closed opener must return to rest background");
+
+    // C3: Zero Layout Shift & getBoundingClientRect invariance across before-hover, hover, pointerdown, and settled pointerup.
+    await page.evaluate(() => { window.__clsTotal = 0; });
+    for (const [sel, siblingSel] of [
+      ["#rail-calendar", "#rail-brain"],
+      ['button.folder[data-folder-id="PROJECTS"]', 'button.folder[data-folder-id="ARCHIVE"]'],
+      ["#mail-view-open", "#refresh"],
+      ['.reader-actions button[data-action="reply"]', '.reader-actions button[data-action="forward"]'],
+    ]) {
+      await page.mouse.move(10, 10);
+      await page.waitForTimeout(220);
+      const readGeom = () => page.evaluate(([s, sib]) => {
+        const el = document.querySelector(s);
+        const neighbor = document.querySelector(sib);
+        const r = el.getBoundingClientRect();
+        const nr = neighbor.getBoundingClientRect();
+        return { w: r.width, h: r.height, ow: el.offsetWidth, oh: el.offsetHeight, nx: nr.x, ny: nr.y };
+      }, [sel, siblingSel]);
+      const g0 = await readGeom();
+      await page.locator(sel).first().hover();
+      await page.waitForTimeout(180);
+      const g1 = await readGeom();
+      assert.ok(Math.abs(g1.w - g0.w) < 0.01 && Math.abs(g1.h - g0.h) < 0.01, `${sel} hover changed rect: ${JSON.stringify([g0, g1])}`);
+      assert.ok(Math.abs(g1.nx - g0.nx) < 0.01 && Math.abs(g1.ny - g0.ny) < 0.01, `${sel} hover shifted sibling`);
+
+      const box = await page.locator(sel).first().boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.waitForTimeout(90);
+      const g2 = await readGeom();
+      assert.equal(g2.ow, g0.ow, `${sel} pointerdown changed layout offsetWidth`);
+      assert.equal(g2.oh, g0.oh, `${sel} pointerdown changed layout offsetHeight`);
+      assert.ok(Math.abs(g2.nx - g0.nx) < 0.01 && Math.abs(g2.ny - g0.ny) < 0.01, `${sel} pointerdown shifted sibling`);
+
+      await page.mouse.move(10, 10);
+      await page.mouse.up();
+      await page.waitForTimeout(300);
+      const g3 = await readGeom();
+      assert.ok(Math.abs(g3.w - g0.w) < 0.01 && Math.abs(g3.h - g0.h) < 0.01, `${sel} post-release rect drifted`);
+      assert.ok(Math.abs(g3.nx - g0.nx) < 0.01 && Math.abs(g3.ny - g0.ny) < 0.01, `${sel} post-release sibling drifted`);
+    }
+    const clsTotal = await page.evaluate(() => window.__clsTotal);
+    assert.equal(clsTotal, 0, `Expected CLS === 0, got ${clsTotal}`);
+
+    // C1 + C3 for .compose-format button inside open compose dialog.
+    await page.evaluate(() => {
+      state.composeMeta = { accountId: "a", kind: "new", fromAddress: "alpha@fixture.invalid" };
+      state.composeSession = 1;
+      openDialog("compose");
+    });
+    await page.waitForTimeout(260);
+    await checkC1Target(".compose-format button", "svg", "1.045");
+    await page.evaluate(() => {
+      state.composeBaseline = composeSnapshot();
+      closeDialog("compose");
+    });
+    await page.waitForTimeout(260);
+
+    // C4: Exclusion list negative tests (:disabled, button.message, plain <a> link).
+    await page.evaluate(() => {
+      document.getElementById("list-prev").disabled = true;
+    });
+    for (const sel of ["#list-prev", "button.message", "#reader .body a"]) {
+      await page.locator(sel).first().hover({ force: true });
+      await page.waitForTimeout(180);
+      const res = await page.locator(sel).first().evaluate((el) => {
+        el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0 }));
+        const cs = getComputedStyle(el);
+        return {
+          scale: cs.scale,
+          translate: cs.translate,
+          transform: cs.transform,
+          activated: el.classList.contains("is-btn-activated"),
+        };
+      });
+      assert.equal(res.scale, "none", `${sel} must not scale`);
+      assert.equal(res.translate, "none", `${sel} must not translate`);
+      assert.equal(res.transform, "none", `${sel} must not transform`);
+      assert.equal(res.activated, false, `${sel} must not get is-btn-activated`);
+    }
+
+    // C5: CDP Emulation.setEmulatedMedia prefers-reduced-motion: reduce + data-reduced-motion="1".
+    const cdp = await context.newCDPSession(page);
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
+    await page.waitForTimeout(50);
+
+    await page.mouse.move(10, 10);
+    const restRailBg = await page.locator("#rail-calendar").evaluate((el) => getComputedStyle(el).backgroundColor);
+    await page.locator("#rail-calendar").hover();
+    await page.locator('button.folder[data-folder-id="PROJECTS"]').hover();
+    const c5Media = await page.evaluate(() => {
+      const folder = document.querySelector('button.folder[data-folder-id="PROJECTS"]');
+      const folderIcon = folder.querySelector(".folder-icon");
+      const collapsedTwistSvg = document.querySelector('button.folder-twist[aria-expanded="false"] svg');
+      const rail = document.getElementById("rail-calendar");
+      const railSvg = rail.querySelector("svg");
+      const folderCs = getComputedStyle(folder);
+      const iconCs = getComputedStyle(folderIcon);
+      const railCs = getComputedStyle(rail);
+      const railSvgCs = getComputedStyle(railSvg);
+      return {
+        reduced: window.morrowMotion.reduced(),
+        folderTransition: folderCs.transitionDuration,
+        folderAnim: folderCs.animationName,
+        folderScale: folderCs.scale,
+        folderTranslate: folderCs.translate,
+        folderBg: folderCs.backgroundColor,
+        iconTransition: iconCs.transitionDuration,
+        iconScale: iconCs.scale,
+        iconTranslate: iconCs.translate,
+        railTransition: railCs.transitionDuration,
+        railSvgScale: railSvgCs.scale,
+        twistFound: !!collapsedTwistSvg,
+        twistTransform: collapsedTwistSvg ? getComputedStyle(collapsedTwistSvg).transform : null,
+      };
+    });
+    await page.keyboard.press("Tab");
+    const focusOutlineStyle = await page.evaluate(() => {
+      const active = document.activeElement;
+      return active ? getComputedStyle(active).outlineStyle : "none";
+    });
+    assert.notEqual(focusOutlineStyle, "none", "Keyboard :focus-visible outline must remain visible under reduced motion");
+    assert.equal(c5Media.reduced, true);
+    assert.equal(c5Media.folderTransition, "0s");
+    assert.equal(c5Media.folderAnim, "none");
+    assert.equal(c5Media.folderScale, "none");
+    assert.equal(c5Media.folderTranslate, "none");
+    assert.notEqual(c5Media.folderBg, "rgba(0, 0, 0, 0)", "Hover pill background must still appear at 0ms under reduced motion");
+    assert.equal(c5Media.iconTransition, "0s");
+    assert.equal(c5Media.iconScale, "none");
+    assert.equal(c5Media.iconTranslate, "none");
+    assert.equal(c5Media.railTransition, "0s");
+    assert.equal(c5Media.railSvgScale, "none");
+    assert.equal(c5Media.twistFound, true);
+    assert.match(c5Media.twistTransform, /^matrix\([^,]+,\s*-1,\s*1,\s*[^,]+,\s*0,\s*0\)$/, `Collapsed twist must retain -90deg matrix under reduced motion (got ${c5Media.twistTransform})`);
+
+    // Verify :root[data-reduced-motion="1"] also enforces reduced motion when OS media is no-preference.
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+    await page.evaluate(() => { document.documentElement.dataset.reducedMotion = "1"; });
+    await page.locator("#rail-calendar").hover();
+    const c5Attr = await page.evaluate(() => {
+      const rail = document.getElementById("rail-calendar");
+      const svg = rail.querySelector("svg");
+      const collapsedTwistSvg = document.querySelector('button.folder-twist[aria-expanded="false"] svg');
+      return {
+        reduced: window.morrowMotion.reduced(),
+        railTransition: getComputedStyle(rail).transitionDuration,
+        railBg: getComputedStyle(rail).backgroundColor,
+        svgScale: getComputedStyle(svg).scale,
+        twistTransform: collapsedTwistSvg ? getComputedStyle(collapsedTwistSvg).transform : null,
+      };
+    });
+    assert.equal(c5Attr.reduced, true);
+    assert.equal(c5Attr.railTransition, "0s");
+    assert.notEqual(c5Attr.railBg, restRailBg, "Hover background must still apply under data-reduced-motion=1");
+    assert.equal(c5Attr.svgScale, "none");
+    assert.match(c5Attr.twistTransform, /^matrix\([^,]+,\s*-1,\s*1,\s*[^,]+,\s*0,\s*0\)$/);
+    assert.deepEqual(errors, [], `CDP browser errors: ${JSON.stringify(errors)}`);
+
+    await context.close();
+    console.log("cdp-hover-holdover-c1-c5-ok");
+  } finally {
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
   }
 }
 
