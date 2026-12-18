@@ -20226,7 +20226,15 @@ function updateComposeSignatureNode(text, html) {
   const markup = String(html || "");
   let node = editor.querySelector("[data-compose-signature]");
   if (!next && !markup.trim()) {
-    if (node) node.remove();
+    if (node) {
+      const secondBr = node.previousSibling;
+      const firstBr = secondBr && secondBr.nodeName === "BR" ? secondBr.previousSibling : null;
+      if (firstBr && firstBr.nodeName === "BR") {
+        firstBr.remove();
+        secondBr.remove();
+      }
+      node.remove();
+    }
     return;
   }
   if (!node) {
@@ -20234,8 +20242,9 @@ function updateComposeSignatureNode(text, html) {
     // Formatting may wrap the quote in a span/blockquote. Insert before its
     // top-level container rather than assuming the quote is a direct child.
     while (quote && quote.parentNode !== editor) quote = quote.parentNode;
-    if (editor.childNodes.length) {
-      editor.insertBefore(document.createElement("br"), quote);
+    const prev = quote ? quote.previousSibling : editor.lastChild;
+    if (prev && !(prev.nodeName === "BR" && prev.previousSibling && prev.previousSibling.nodeName === "BR")) {
+      if (prev.nodeName !== "BR") editor.insertBefore(document.createElement("br"), quote);
       editor.insertBefore(document.createElement("br"), quote);
     }
     node = document.createElement("div");
@@ -20252,9 +20261,10 @@ function commitComposeSignature(previous, next, html) {
   const committed = commitPickerSignature(current, previous, next);
   if (body) body.value = committed.body;
   state.signatureText = committed.previous;
-  state.signatureHtml = next ? String(html || toHtml(next)) : "";
-  if (composeEditorLive() && signatureUntouched(current, previous)) {
+  state.signatureHtml = (next || String(html || "").trim()) ? String(html || toHtml(next)) : "";
+  if (composeEditorLive()) {
     updateComposeSignatureNode(next, state.signatureHtml);
+    if (!signatureUntouched(current, previous)) syncComposePlainFromEditor();
     return;
   }
   writeComposeBody(committed.body, "");
@@ -21910,6 +21920,17 @@ function onSignatureChange() {
   if (state.composeQueued || state.composePending) return;
   const row = state.signatures.find((item) => String(item.id) === $("signature").value);
   const text = signaturePlain(row);
+  if (composeEditorLive()) {
+    const signature = $("compose-editor").querySelector("[data-compose-signature]");
+    if (signature) {
+      const sigText = plainFromComposeHtml(signature.innerHTML);
+      if (sigText) state.signatureText = sigText;
+      syncComposePlainFromEditor();
+    } else if (row) {
+      state.signatureText = "";
+      syncComposePlainFromEditor();
+    }
+  }
   commitComposeSignature(state.signatureText, text, row ? signatureMarkup(row) : "");
   paintComposeNote();
 }
