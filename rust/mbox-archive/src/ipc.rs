@@ -82,15 +82,148 @@ impl TransferTransport for OfflineTransferTransport {
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::Instant,
 };
 
 const CHUNK_SIZE: usize = 64 * 1024;
 const LINE_LIMIT: usize = 256 * 1024;
+
+struct ActiveImportSnapshot {
+    job: ImportJobRecord,
+    phase_bytes: u64,
+    cancel_requested: bool,
+}
+
+struct ActiveImport {
+    job_id: String,
+    cancel: Arc<AtomicBool>,
+    snapshot: Mutex<ActiveImportSnapshot>,
+}
+
+impl ActiveImport {
+    fn new(job: ImportJobRecord) -> Self {
+        let job_id = job.id.clone();
+        Self {
+            job_id,
+            cancel: Arc::new(AtomicBool::new(false)),
+            snapshot: Mutex::new(ActiveImportSnapshot {
+                job,
+                phase_bytes: 0,
+                cancel_requested: false,
+            }),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn set_snapshot(&self, job: &ImportJobRecord, phase_bytes: u64) {
+        let mut guard = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        guard.job = job.clone();
+        guard.phase_bytes = phase_bytes;
+    }
+
+    fn set_phase_bytes(&self, phase_bytes: u64) {
+        let mut guard = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        guard.phase_bytes = phase_bytes;
+    }
+
+    fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let mut guard = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        guard.cancel_requested = true;
+    }
+}
+
+#[derive(Default)]
+struct ImportRegistry {
+    active_by_profile: HashMap<PathBuf, Arc<ActiveImport>>,
+    pending_folder_emit: HashSet<PathBuf>,
+    epoch_by_profile: HashMap<PathBuf, u64>,
+}
+
+impl ImportRegistry {
+    fn profile_epoch(&self, canon_profile: &Path) -> u64 {
+        self.epoch_by_profile.get(canon_profile).copied().unwrap_or(0)
+    }
+
+    fn bump_epoch(&mut self, canon_profile: &Path) {
+        let entry = self
+            .epoch_by_profile
+            .entry(canon_profile.to_path_buf())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    fn remove_if_matching(&mut self, canon_profile: &Path, active: &Arc<ActiveImport>) -> bool {
+        let matches = self
+            .active_by_profile
+            .get(canon_profile)
+            .is_some_and(|existing| Arc::ptr_eq(existing, active));
+        if matches {
+            self.active_by_profile.remove(canon_profile);
+            self.bump_epoch(canon_profile);
+        }
+        matches
+    }
+}
+
+static ACTIVE_IMPORTS: OnceLock<Mutex<ImportRegistry>> = OnceLock::new();
+
+fn import_registry() -> std::sync::MutexGuard<'static, ImportRegistry> {
+    ACTIVE_IMPORTS
+        .get_or_init(|| Mutex::new(ImportRegistry::default()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+struct ActiveImportGuard {
+    canon_profile: PathBuf,
+    active: Arc<ActiveImport>,
+    disarmed: bool,
+}
+
+impl ActiveImportGuard {
+    fn new(canon_profile: PathBuf, active: Arc<ActiveImport>) -> Self {
+        Self {
+            canon_profile,
+            active,
+            disarmed: false,
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.disarmed = true;
+        let mut reg = import_registry();
+        reg.remove_if_matching(&self.canon_profile, &self.active);
+        reg.pending_folder_emit.insert(self.canon_profile.clone());
+    }
+}
+
+impl Drop for ActiveImportGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn cancel_error() -> HandlerError {
+    HandlerError::new(
+        "mbox_cancelled",
+        "Import cancelled. Previously committed messages were retained.",
+    )
+}
 
 type HandlerResult = Result<Value, HandlerError>;
 
@@ -391,47 +524,160 @@ fn handle_pick(host: &dyn SpokeHost, payload: &Value, format: import::Format) ->
     Ok(public_job(&job, &profile_dir.join("mbox-imports")))
 }
 
-fn handle_mbox_jobs(host: &dyn SpokeHost) -> HandlerResult {
+fn handle_mbox_jobs(host: &mut dyn SpokeHost) -> HandlerResult {
     let profile_dir = require_profile_dir(host)?;
     let store = LocalStore::open(&profile_dir)?;
+    let canon_profile = canonical_dir_for_sqlite(&profile_dir)?;
     let root = profile_dir.join("mbox-imports");
+    let (active_before, mut epoch_before, should_emit) = {
+        let mut reg = import_registry();
+        (
+            reg.active_by_profile.get(&canon_profile).cloned(),
+            reg.profile_epoch(&canon_profile),
+            reg.pending_folder_emit.remove(&canon_profile),
+        )
+    };
+    let mut emitted_folders = false;
+    if should_emit {
+        emit_local_folders(host, &store);
+        emitted_folders = true;
+    }
+
     let mut jobs = store.job_list()?;
+    let mut out = Vec::with_capacity(jobs.len());
     for job in &mut jobs {
-        if matches!(job.status.as_str(), "staging" | "verifying" | "importing") {
-            job.status = "interrupted".to_owned();
-            job.detail = if job.format == "eml" {
-                "Import was interrupted. Continue starts with the next unprocessed file."
-            } else {
-                "Import was interrupted. Continue verifies the saved snapshot before using its committed offset."
+        if matches!(
+            job.status.as_str(),
+            "staging" | "verifying" | "importing"
+        ) {
+            if let Some(entry) = active_before.as_ref().filter(|e| e.job_id == job.id) {
+                out.push(public_job_from_active(entry, &root));
+                continue;
             }
-            .to_owned();
-            store.job_write(job)?;
+            loop {
+                let (active_now, epoch_now, emit_now) = {
+                    let mut reg = import_registry();
+                    (
+                        reg.active_by_profile.get(&canon_profile).cloned(),
+                        reg.profile_epoch(&canon_profile),
+                        reg.pending_folder_emit.remove(&canon_profile),
+                    )
+                };
+                if emit_now && !emitted_folders {
+                    emit_local_folders(host, &store);
+                    emitted_folders = true;
+                }
+                if let Some(entry) = active_now.as_ref().filter(|e| e.job_id == job.id) {
+                    out.push(public_job_from_active(entry, &root));
+                    break;
+                }
+                if epoch_now != epoch_before {
+                    epoch_before = epoch_now;
+                    *job = store.job_read(&job.id)?;
+                    if !matches!(
+                        job.status.as_str(),
+                        "staging" | "verifying" | "importing"
+                    ) {
+                        out.push(public_job(job, &root));
+                        break;
+                    }
+                    continue;
+                }
+                job.status = "interrupted".to_owned();
+                job.detail = if job.format == "eml" {
+                    "Import was interrupted. Continue starts with the next unprocessed file."
+                } else {
+                    "Import was interrupted. Continue verifies the saved snapshot before using its committed offset."
+                }
+                .to_owned();
+                store.job_write(job)?;
+                out.push(public_job(job, &root));
+                break;
+            }
+        } else {
+            if active_before.as_ref().is_some_and(|e| e.job_id == job.id) && !emitted_folders {
+                emit_local_folders(host, &store);
+                emitted_folders = true;
+            }
+            out.push(public_job(job, &root));
         }
     }
-    Ok(Value::Array(
-        jobs.iter().map(|job| public_job(job, &root)).collect(),
-    ))
+    Ok(Value::Array(out))
 }
 
-fn handle_mbox_status(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
+fn handle_mbox_status(host: &mut dyn SpokeHost, payload: &Value) -> HandlerResult {
     let profile_dir = require_profile_dir(host)?;
-    let store = LocalStore::open(&profile_dir)?;
     let job_id = payload["jobId"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| HandlerError::new("local_archive", "That import is no longer available."))?;
+    ensure_safe_path_shape(&profile_dir)?;
+    let root = profile_dir.join("mbox-imports");
+    if fs::symlink_metadata(&profile_dir).is_ok() {
+        check_dir_no_symlink(&profile_dir)?;
+        let canon_profile = canonical_dir_for_sqlite(&profile_dir)?;
+        let active = {
+            let reg = import_registry();
+            reg.active_by_profile.get(&canon_profile).cloned()
+        };
+        if let Some(entry) = active.filter(|e| e.job_id == job_id) {
+            return Ok(public_job_from_active(&entry, &root));
+        }
+    }
+
+    let store = LocalStore::open(&profile_dir)?;
+    let canon_profile = canonical_dir_for_sqlite(&profile_dir)?;
+    let (active_check, mut epoch_before, should_emit) = {
+        let mut reg = import_registry();
+        (
+            reg.active_by_profile.get(&canon_profile).cloned(),
+            reg.profile_epoch(&canon_profile),
+            reg.pending_folder_emit.remove(&canon_profile),
+        )
+    };
+    let mut emitted_folders = false;
+    if should_emit {
+        emit_local_folders(host, &store);
+        emitted_folders = true;
+    }
+    if let Some(entry) = active_check.filter(|e| e.job_id == job_id) {
+        return Ok(public_job_from_active(&entry, &root));
+    }
+
     let mut job = store.job_read(job_id)?;
-    if matches!(job.status.as_str(), "staging" | "verifying" | "importing") {
+    while matches!(job.status.as_str(), "staging" | "verifying" | "importing") {
+        let (active_now, epoch_now, emit_now) = {
+            let mut reg = import_registry();
+            (
+                reg.active_by_profile.get(&canon_profile).cloned(),
+                reg.profile_epoch(&canon_profile),
+                reg.pending_folder_emit.remove(&canon_profile),
+            )
+        };
+        if emit_now && !emitted_folders {
+            emit_local_folders(host, &store);
+            emitted_folders = true;
+        }
+        if let Some(entry) = active_now.filter(|e| e.job_id == job_id) {
+            return Ok(public_job_from_active(&entry, &root));
+        }
+        if epoch_now != epoch_before {
+            epoch_before = epoch_now;
+            job = store.job_read(job_id)?;
+            continue;
+        }
         job.status = "interrupted".to_owned();
         job.detail = "Import stopped before saving its final status. Counts reflect the last durable checkpoint. Check storage before continuing.".to_owned();
         store.job_write(&job)?;
+        break;
     }
-    Ok(public_job(&job, &profile_dir.join("mbox-imports")))
+    Ok(public_job(&job, &root))
 }
 
 fn handle_mbox_start(host: &mut dyn SpokeHost, payload: &Value) -> HandlerResult {
     let profile_dir = require_profile_dir(host)?;
-    let mut store = LocalStore::open(&profile_dir)?;
+    let store = LocalStore::open(&profile_dir)?;
+    let canon_profile = canonical_dir_for_sqlite(&profile_dir)?;
     let job_id = payload["jobId"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -469,23 +715,101 @@ fn handle_mbox_start(host: &mut dyn SpokeHost, payload: &Value) -> HandlerResult
     let variant = target.variant;
 
     store.ensure_folder(&destination)?;
-    job.destination = Some(destination.clone());
+    let root = profile_dir.join("mbox-imports");
+    job.destination = Some(destination);
     job.variant = variant.map(|v| match v {
         import::Variant::Mboxrd => "mboxrd".to_owned(),
         import::Variant::Mboxo => "mboxo".to_owned(),
     });
     job.status = "staging".to_owned();
-    store.job_write(&job)?;
+    job.detail = if format == import::Format::Eml {
+        "Saving complete EML originals one file at a time.".to_owned()
+    } else {
+        "Making a private source snapshot. No messages from this file are acknowledged yet."
+            .to_owned()
+    };
 
-    let root = profile_dir.join("mbox-imports");
+    let active = {
+        let mut reg = import_registry();
+        if let Some(existing) = reg.active_by_profile.get(&canon_profile) {
+            if existing.job_id == job_id {
+                return Ok(public_job_from_active(existing, &root));
+            }
+            return Err(HandlerError::new(
+                "mbox_busy",
+                "Another import is already running. Wait for it to finish or stop it first.",
+            ));
+        }
+        let active = Arc::new(ActiveImport::new(job.clone()));
+        reg.active_by_profile
+            .insert(canon_profile.clone(), Arc::clone(&active));
+        reg.bump_epoch(&canon_profile);
+        active
+    };
+
+    if let Err(err) = store.job_write(&job) {
+        let mut reg = import_registry();
+        reg.remove_if_matching(&canon_profile, &active);
+        return Err(err.into());
+    }
+    drop(store);
+
+    let response = public_job_with_runtime(&job, &root, true, 0, false);
+    let thread_profile = profile_dir.clone();
+    let thread_canon = canon_profile.clone();
+    let thread_root = root;
+    let thread_job = job.clone();
+    let thread_active = Arc::clone(&active);
+    if let Err(err) = std::thread::Builder::new()
+        .name("morrow-mbox-import".to_owned())
+        .spawn(move || {
+            run_background_import(
+                thread_profile,
+                thread_canon,
+                thread_root,
+                thread_job,
+                format,
+                variant,
+                thread_active,
+            );
+        })
+    {
+        let mut reg = import_registry();
+        reg.remove_if_matching(&canon_profile, &active);
+        drop(reg);
+        if let Ok(store) = LocalStore::open(&profile_dir) {
+            job.status = "failed".to_owned();
+            job.detail = "Could not start the background import worker.".to_owned();
+            let _ = store.job_write(&job);
+        }
+        return Err(HandlerError::new("mbox_import", err.to_string()));
+    }
+
+    Ok(response)
+}
+
+fn run_background_import(
+    profile_dir: PathBuf,
+    canon_profile: PathBuf,
+    root: PathBuf,
+    mut job: ImportJobRecord,
+    format: import::Format,
+    variant: Option<import::Variant>,
+    active: Arc<ActiveImport>,
+) {
+    let mut guard = ActiveImportGuard::new(canon_profile, Arc::clone(&active));
+    let Ok(mut store) = LocalStore::open(&profile_dir) else {
+        return;
+    };
     let run_outcome = if format == import::Format::Eml {
-        run_eml_import(&mut store, &mut job)
+        run_eml_import(&mut store, &mut job, &active)
     } else {
         run_mbox_import(
             &mut store,
             &mut job,
             &root,
             variant.unwrap_or(import::Variant::Mboxrd),
+            &active,
         )
     };
 
@@ -507,7 +831,9 @@ fn handle_mbox_start(host: &mut dyn SpokeHost, payload: &Value) -> HandlerResult
                 "Import complete. Local messages and attachments are saved; sources were unchanged."
             }
             .to_owned();
-            store.job_write(&job)?;
+            if store.job_write(&job).is_ok() {
+                active.set_snapshot(&job, 0);
+            }
         }
         Err(err) => {
             if let Ok(latest) = store.job_read(&job.id) {
@@ -526,31 +852,78 @@ fn handle_mbox_start(host: &mut dyn SpokeHost, payload: &Value) -> HandlerResult
             } else {
                 "Storage or read failed. Keep the archive and snapshots. Continue verifies durable progress before retrying.".to_owned()
             };
-            store.job_write(&job)?;
+            if store.job_write(&job).is_ok() {
+                active.set_snapshot(&job, 0);
+            }
         }
     }
 
-    emit_local_folders(host, &store);
-    Ok(public_job(&job, &root))
+    drop(store);
+    guard.finish();
 }
 
 fn handle_mbox_cancel(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
     let profile_dir = require_profile_dir(host)?;
-    let store = LocalStore::open(&profile_dir)?;
     let job_id = payload["jobId"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| HandlerError::new("local_archive", "That import is no longer available."))?;
+    ensure_safe_path_shape(&profile_dir)?;
+    let root = profile_dir.join("mbox-imports");
+    if fs::symlink_metadata(&profile_dir).is_ok() {
+        check_dir_no_symlink(&profile_dir)?;
+        let canon_profile = canonical_dir_for_sqlite(&profile_dir)?;
+        let active = {
+            let reg = import_registry();
+            reg.active_by_profile.get(&canon_profile).cloned()
+        };
+        if let Some(entry) = active.filter(|e| e.job_id == job_id) {
+            entry.request_cancel();
+            return Ok(public_job_from_active(&entry, &root));
+        }
+    }
+
+    let store = LocalStore::open(&profile_dir)?;
+    let canon_profile = canonical_dir_for_sqlite(&profile_dir)?;
+    let (active_check, mut epoch_before) = {
+        let reg = import_registry();
+        (
+            reg.active_by_profile.get(&canon_profile).cloned(),
+            reg.profile_epoch(&canon_profile),
+        )
+    };
+    if let Some(entry) = active_check.filter(|e| e.job_id == job_id) {
+        entry.request_cancel();
+        return Ok(public_job_from_active(&entry, &root));
+    }
+
     let mut job = store.job_read(job_id)?;
-    if matches!(
+    while matches!(
         job.status.as_str(),
         "staging" | "verifying" | "importing" | "paused" | "interrupted"
     ) {
+        let (active_now, epoch_now) = {
+            let reg = import_registry();
+            (
+                reg.active_by_profile.get(&canon_profile).cloned(),
+                reg.profile_epoch(&canon_profile),
+            )
+        };
+        if let Some(entry) = active_now.filter(|e| e.job_id == job_id) {
+            entry.request_cancel();
+            return Ok(public_job_from_active(&entry, &root));
+        }
+        if epoch_now != epoch_before {
+            epoch_before = epoch_now;
+            job = store.job_read(job_id)?;
+            continue;
+        }
         job.status = "cancelled".to_owned();
         job.detail = "Import cancelled. Previously committed messages were retained.".to_owned();
         store.job_write(&job)?;
+        break;
     }
-    Ok(public_job(&job, &profile_dir.join("mbox-imports")))
+    Ok(public_job(&job, &root))
 }
 
 fn handle_mbox_discard(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
@@ -562,10 +935,24 @@ fn handle_mbox_discard(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
     }
     let profile_dir = require_profile_dir(host)?;
     let store = LocalStore::open(&profile_dir)?;
+    let canon_profile = canonical_dir_for_sqlite(&profile_dir)?;
     let job_id = payload["jobId"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| HandlerError::new("local_archive", "That import is no longer available."))?;
+    {
+        let reg = import_registry();
+        if reg
+            .active_by_profile
+            .get(&canon_profile)
+            .is_some_and(|entry| entry.job_id == job_id)
+        {
+            return Err(HandlerError::new(
+                "mbox_busy",
+                "Stop the running import before removing its snapshots.",
+            ));
+        }
+    }
     let mut job = store.job_read(job_id)?;
     if job.format == "eml" {
         return Err(HandlerError::new(
@@ -1260,11 +1647,19 @@ fn handle_incomplete_body_target(host: &dyn SpokeHost, payload: &Value) -> Handl
     })
 }
 
-fn run_eml_import(store: &mut LocalStore, job: &mut ImportJobRecord) -> Result<(), HandlerError> {
+fn run_eml_import(
+    store: &mut LocalStore,
+    job: &mut ImportJobRecord,
+    active: &ActiveImport,
+) -> Result<(), HandlerError> {
+    if active.is_cancelled() {
+        return Err(cancel_error());
+    }
     let started = Instant::now();
     job.status = "importing".to_owned();
     job.detail = "Saving complete EML originals one file at a time.".to_owned();
     store.job_write(job)?;
+    active.set_snapshot(job, 0);
 
     let destination = job
         .destination
@@ -1274,11 +1669,18 @@ fn run_eml_import(store: &mut LocalStore, job: &mut ImportJobRecord) -> Result<(
         if job.files[index].processed == Some(true) {
             continue;
         }
+        if active.is_cancelled() {
+            return Err(cancel_error());
+        }
         let source_path = PathBuf::from(&job.files[index].source);
         let source_size = job.files[index].size;
         let expected_stamp = job.files[index].source_stamp.clone();
-        match read_eml_bytes(&source_path, source_size, &expected_stamp) {
+        match read_eml_bytes(&source_path, source_size, &expected_stamp, active) {
+            EmlReadResult::Cancelled => return Err(cancel_error()),
             EmlReadResult::Bytes(raw) => {
+                if active.is_cancelled() {
+                    return Err(cancel_error());
+                }
                 let key = content_key(&raw);
                 let mut archived_ok = true;
                 if let Some(existing) = store.receipt(&key, &destination)? {
@@ -1329,9 +1731,12 @@ fn run_eml_import(store: &mut LocalStore, job: &mut ImportJobRecord) -> Result<(
                 store.job_write(job)?;
             }
         }
-        if started.elapsed().as_millis() > 10 * 60 * 1000
-            && job.files.iter().any(|f| f.processed != Some(true))
-        {
+        active.set_snapshot(job, 0);
+        let has_remaining = job.files.iter().any(|f| f.processed != Some(true));
+        if active.is_cancelled() && has_remaining {
+            return Err(cancel_error());
+        }
+        if started.elapsed().as_millis() > 10 * 60 * 1000 && has_remaining {
             return Err(HandlerError::new(
                 "mbox_budget",
                 "Import paused at its time limit. Continue starts with the next unprocessed file.",
@@ -1344,9 +1749,15 @@ fn run_eml_import(store: &mut LocalStore, job: &mut ImportJobRecord) -> Result<(
 enum EmlReadResult {
     Bytes(Vec<u8>),
     Failure(String),
+    Cancelled,
 }
 
-fn read_eml_bytes(path: &Path, expected_size: u64, expected_stamp: &str) -> EmlReadResult {
+fn read_eml_bytes(
+    path: &Path,
+    expected_size: u64,
+    expected_stamp: &str,
+    active: &ActiveImport,
+) -> EmlReadResult {
     let Ok(source) = import::EmlSource::new(expected_size, expected_stamp) else {
         let msg = if expected_size == 0 {
             "Invalid or incomplete EML headers. The source file was unchanged."
@@ -1366,7 +1777,30 @@ fn read_eml_bytes(path: &Path, expected_size: u64, expected_stamp: &str) -> EmlR
         );
     }
     let mut raw = Vec::with_capacity(expected_size as usize);
-    if file.read_to_end(&mut raw).is_err() || raw.len() as u64 != expected_size {
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut pos: u64 = 0;
+    loop {
+        if active.is_cancelled() {
+            return EmlReadResult::Cancelled;
+        }
+        let Ok(n) = file.read(&mut buf) else {
+            return EmlReadResult::Failure(
+                "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
+            );
+        };
+        if n == 0 {
+            break;
+        }
+        if pos + (n as u64) > expected_size {
+            return EmlReadResult::Failure(
+                "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
+            );
+        }
+        raw.extend_from_slice(&buf[..n]);
+        pos += n as u64;
+        active.set_phase_bytes(pos);
+    }
+    if raw.len() as u64 != expected_size {
         return EmlReadResult::Failure(
             "The selected EML changed or became unavailable. Select it again to import the current file.".to_owned(),
         );
@@ -1398,6 +1832,7 @@ fn run_mbox_import(
     job: &mut ImportJobRecord,
     root: &Path,
     variant: import::Variant,
+    active: &ActiveImport,
 ) -> Result<(), HandlerError> {
     let destination = job
         .destination
@@ -1407,23 +1842,33 @@ fn run_mbox_import(
     let starting_bytes: u64 = job.files.iter().map(|f| f.offset).sum();
 
     for index in 0..job.files.len() {
+        if active.is_cancelled() {
+            return Err(cancel_error());
+        }
         store.ensure_folder(&destination)?;
         if job.files[index].offset == job.files[index].size && job.files[index].snapshot.is_some() {
             continue;
         }
         if job.files[index].snapshot.is_none() {
-            stage_snapshot(store, job, root, index)?;
+            stage_snapshot(store, job, root, index, active)?;
         }
-        let (handle, verified_stamp) = verify_snapshot_file(store, job, root, index)?;
+        let (handle, verified_stamp) = verify_snapshot_file(store, job, root, index, active)?;
+        if active.is_cancelled() {
+            return Err(cancel_error());
+        }
         let start_offset = job.files[index].offset;
         job.status = "importing".to_owned();
         job.detail =
             "Importing complete messages one at a time. Counts acknowledge durable commits."
                 .to_owned();
         store.job_write(job)?;
+        active.set_snapshot(job, 0);
 
-        let lines = PhysicalLines::new(&handle);
+        let lines = PhysicalLines::with_cancel(&handle, &active.cancel);
         for entry_res in reader::entries(lines, start_offset, variant) {
+            if active.is_cancelled() {
+                return Err(cancel_error());
+            }
             let entry = entry_res.map_err(map_reader_error)?;
             let current_meta = handle
                 .metadata()
@@ -1434,7 +1879,17 @@ fn run_mbox_import(
                     "The saved snapshot changed during import. The current message was not acknowledged.",
                 ));
             }
+            if active.is_cancelled() {
+                return Err(cancel_error());
+            }
+            let entry_end = entry.end;
             commit_mbox_entry(store, job, index, &destination, entry)?;
+            active.set_snapshot(job, entry_end.saturating_sub(start_offset));
+            if active.is_cancelled()
+                && (index + 1 < job.files.len() || job.files[index].offset < job.files[index].size)
+            {
+                return Err(cancel_error());
+            }
             let checkpoints: Vec<_> = job.files.iter().map(file_to_checkpoint).collect();
             if let Ok(prog) = import::progress(import::Format::Mbox, &checkpoints) {
                 if prog.should_pause(
@@ -1560,12 +2015,17 @@ fn stage_snapshot(
     job: &mut ImportJobRecord,
     root: &Path,
     index: usize,
+    active: &ActiveImport,
 ) -> Result<(), HandlerError> {
+    if active.is_cancelled() {
+        return Err(cancel_error());
+    }
     job.status = "staging".to_owned();
     job.detail =
         "Making a private source snapshot. No messages from this file are acknowledged yet."
             .to_owned();
     store.job_write(job)?;
+    active.set_snapshot(job, 0);
 
     let job_dir = root.join(&job.id);
     fs::create_dir_all(&job_dir).map_err(|e| HandlerError::new("mbox_write", e.to_string()))?;
@@ -1620,6 +2080,11 @@ fn stage_snapshot(
     let mut pos: u64 = 0;
     let mut buf = vec![0u8; CHUNK_SIZE];
     while pos < source_size {
+        if active.is_cancelled() {
+            drop(output);
+            let _ = fs::remove_file(&temp);
+            return Err(cancel_error());
+        }
         let to_read =
             usize::try_from((source_size - pos).min(CHUNK_SIZE as u64)).unwrap_or(CHUNK_SIZE);
         let n = input.read(&mut buf[..to_read]).map_err(|_| {
@@ -1645,6 +2110,7 @@ fn stage_snapshot(
             )
         })?;
         pos += n as u64;
+        active.set_phase_bytes(pos);
     }
 
     let after_in = input.metadata().ok().map(|m| file_stamp(&m));
@@ -1661,10 +2127,19 @@ fn stage_snapshot(
         ));
     }
 
+    if active.is_cancelled() {
+        drop(output);
+        let _ = fs::remove_file(&temp);
+        return Err(cancel_error());
+    }
     output
         .sync_all()
         .map_err(|e| HandlerError::new("mbox_write", e.to_string()))?;
     drop(output);
+    if active.is_cancelled() {
+        let _ = fs::remove_file(&temp);
+        return Err(cancel_error());
+    }
     fs::rename(&temp, &target).map_err(|e| HandlerError::new("mbox_write", e.to_string()))?;
     sync_dir(&job_dir);
 
@@ -1680,6 +2155,7 @@ fn stage_snapshot(
         stamp: file_stamp(&snap_meta),
     });
     store.job_write(job)?;
+    active.set_snapshot(job, pos);
     Ok(())
 }
 
@@ -1688,11 +2164,16 @@ fn verify_snapshot_file(
     job: &mut ImportJobRecord,
     root: &Path,
     index: usize,
+    active: &ActiveImport,
 ) -> Result<(File, String), HandlerError> {
+    if active.is_cancelled() {
+        return Err(cancel_error());
+    }
     job.status = "verifying".to_owned();
     job.detail =
         "Verifying the entire saved snapshot before reading its committed offset.".to_owned();
     store.job_write(job)?;
+    active.set_snapshot(job, 0);
 
     let target = root.join(&job.id).join(format!("{index}.mbox"));
     let (mut file, meta) = open_existing_regular_nofollow(&target).map_err(|_| {
@@ -1708,6 +2189,9 @@ fn verify_snapshot_file(
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut pos: u64 = 0;
     loop {
+        if active.is_cancelled() {
+            return Err(cancel_error());
+        }
         let n = file.read(&mut buf).map_err(|_| {
             HandlerError::new(
                 "mbox_snapshot",
@@ -1719,6 +2203,7 @@ fn verify_snapshot_file(
         }
         hasher.update(&buf[..n]);
         pos += n as u64;
+        active.set_phase_bytes(pos);
     }
     let after = file
         .metadata()
@@ -1760,6 +2245,7 @@ fn verify_snapshot_file(
         snap.stamp = verified_stamp.clone();
     }
     store.job_write(job)?;
+    active.set_snapshot(job, pos);
     file.seek(SeekFrom::Start(resume_offset)).map_err(|_| {
         HandlerError::new(
             "mbox_snapshot",
@@ -1773,6 +2259,7 @@ struct PhysicalLines<'a> {
     file: &'a File,
     buf: Vec<u8>,
     finished: bool,
+    cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a> PhysicalLines<'a> {
@@ -1781,6 +2268,16 @@ impl<'a> PhysicalLines<'a> {
             file,
             buf: Vec::with_capacity(CHUNK_SIZE),
             finished: false,
+            cancel: None,
+        }
+    }
+
+    fn with_cancel(file: &'a File, cancel: &'a AtomicBool) -> Self {
+        Self {
+            file,
+            buf: Vec::with_capacity(CHUNK_SIZE),
+            finished: false,
+            cancel: Some(cancel),
         }
     }
 }
@@ -1790,6 +2287,10 @@ impl Iterator for PhysicalLines<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
+            if self.cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                self.finished = true;
+                return Some(Err(reader::Error::Cancelled));
+            }
             if let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = self.buf.drain(..=nl).collect();
                 return if line.len() > LINE_LIMIT {
@@ -2062,7 +2563,28 @@ fn parse_variant(raw: &str) -> Option<import::Variant> {
     }
 }
 
-fn public_job(job: &ImportJobRecord, _root: &Path) -> Value {
+fn public_job_from_active(active: &ActiveImport, root: &Path) -> Value {
+    let guard = active.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+    public_job_with_runtime(
+        &guard.job,
+        root,
+        true,
+        guard.phase_bytes,
+        guard.cancel_requested,
+    )
+}
+
+fn public_job(job: &ImportJobRecord, root: &Path) -> Value {
+    public_job_with_runtime(job, root, false, 0, false)
+}
+
+fn public_job_with_runtime(
+    job: &ImportJobRecord,
+    _root: &Path,
+    running: bool,
+    phase_bytes: u64,
+    cancel_requested: bool,
+) -> Value {
     let total_bytes: u64 = job.files.iter().map(|f| f.size).sum();
     let consumed_bytes: u64 = job.files.iter().map(|f| f.offset).sum();
     let files: Vec<Value> = job
@@ -2077,10 +2599,16 @@ fn public_job(job: &ImportJobRecord, _root: &Path) -> Value {
             })
         })
         .collect();
-    let can_continue = !matches!(
-        job.status.as_str(),
-        "review" | "completed" | "completed_with_errors" | "discarding" | "discarded"
-    );
+    let can_continue = !running
+        && !matches!(
+            job.status.as_str(),
+            "review" | "completed" | "completed_with_errors" | "discarding" | "discarded"
+        );
+    let detail = if running && cancel_requested {
+        "Stopping at a safe checkpoint. Previously committed messages stay saved."
+    } else {
+        job.detail.as_str()
+    };
     json!({
         "id": job.id,
         "status": job.status,
@@ -2095,11 +2623,11 @@ fn public_job(job: &ImportJobRecord, _root: &Path) -> Value {
         "skipped": job.skipped,
         "failed": job.failed,
         "expunged": job.expunged,
-        "detail": job.detail,
+        "detail": detail,
         "errors": job.errors,
-        "phaseBytes": 0,
+        "phaseBytes": phase_bytes,
         "canContinue": can_continue,
-        "running": false,
+        "running": running,
     })
 }
 
@@ -2270,6 +2798,31 @@ mod tests {
         }
     }
 
+    fn call_mbox_start_and_wait(host: &mut TestHost, payload: Value) -> Value {
+        let started = host.call("mail:mboxStart", payload);
+        if started["value"]["success"] != true {
+            return started;
+        }
+        assert_eq!(started["value"]["data"]["running"], true);
+        let job_id = started["value"]["data"]["id"]
+            .as_str()
+            .expect("started job must include id")
+            .to_owned();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let status = host.call("mail:mboxStatus", json!({ "jobId": &job_id }));
+            assert_eq!(status["value"]["success"], true);
+            if status["value"]["data"]["running"] == false {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for mbox import job {job_id}: {status}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     impl SpokeHost for TestHost {
         fn profile_dir(&self) -> Option<&Path> {
             Some(&self.profile)
@@ -2323,8 +2876,8 @@ mod tests {
         let job_id = picked["value"]["data"]["id"].as_str().unwrap().to_owned();
         assert_eq!(picked["value"]["data"]["status"], "review");
 
-        let started = host.call(
-            "mail:mboxStart",
+        let started = call_mbox_start_and_wait(
+            &mut host,
             json!({ "jobId": job_id, "folderId": ARCHIVE_ID, "variant": "mboxrd" }),
         );
         assert_eq!(started["value"]["success"], true);
@@ -2378,8 +2931,8 @@ mod tests {
         .unwrap();
         let eml_pick = host.call("mail:emlPick", json!({ "paths": [eml_file] }));
         let eml_id = eml_pick["value"]["data"]["id"].as_str().unwrap().to_owned();
-        let eml_start = host.call(
-            "mail:mboxStart",
+        let eml_start = call_mbox_start_and_wait(
+            &mut host,
             json!({ "jobId": eml_id, "folderId": ARCHIVE_ID }),
         );
         assert_eq!(eml_start["value"]["data"]["status"], "completed");
@@ -2424,10 +2977,7 @@ mod tests {
         .unwrap();
         let pick = host.call("mail:emlPick", json!({ "paths": [eml_file] }));
         let job_id = pick["value"]["data"]["id"].as_str().unwrap().to_owned();
-        host.call(
-            "mail:mboxStart",
-            json!({ "jobId": job_id, "folderId": folder_id }),
-        );
+        call_mbox_start_and_wait(&mut host, json!({ "jobId": job_id, "folderId": folder_id }));
 
         let store = LocalStore::open(&profile.dir).unwrap();
         let account = store.account().unwrap();
@@ -2485,10 +3035,7 @@ mod tests {
         fs::write(&eml_file, raw_eml).unwrap();
         let pick = host.call("mail:emlPick", json!({ "paths": [eml_file] }));
         let job_id = pick["value"]["data"]["id"].as_str().unwrap().to_owned();
-        host.call(
-            "mail:mboxStart",
-            json!({ "jobId": job_id, "folderId": ARCHIVE_ID }),
-        );
+        call_mbox_start_and_wait(&mut host, json!({ "jobId": job_id, "folderId": ARCHIVE_ID }));
 
         let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
         let msg_id: String = conn
@@ -3203,7 +3750,7 @@ mod tests {
         .unwrap();
         let pick1 = host.call("mail:emlPick", json!({ "paths": [&eml_path] }));
         let job1 = pick1["value"]["data"]["id"].as_str().unwrap().to_owned();
-        let start1 = host.call("mail:mboxStart", json!({ "jobId": job1, "folderId": &custom }));
+        let start1 = call_mbox_start_and_wait(&mut host, json!({ "jobId": job1, "folderId": &custom }));
         assert_eq!(start1["value"]["data"]["imported"], 1);
         assert_eq!(start1["value"]["data"]["skipped"], 0);
 
@@ -3267,7 +3814,7 @@ mod tests {
         );
         let pick2 = host.call("mail:emlPick", json!({ "paths": [&eml_path] }));
         let job2 = pick2["value"]["data"]["id"].as_str().unwrap().to_owned();
-        let start2 = host.call("mail:mboxStart", json!({ "jobId": job2, "folderId": &custom }));
+        let start2 = call_mbox_start_and_wait(&mut host, json!({ "jobId": job2, "folderId": &custom }));
         assert_eq!(start2["value"]["data"]["imported"], 1);
         assert_eq!(start2["value"]["data"]["skipped"], 0);
 
@@ -3413,8 +3960,8 @@ mod tests {
 
         let pick = host.call("mail:emlPick", json!({ "paths": [&eml_path] }));
         let job_id = pick["value"]["data"]["id"].as_str().unwrap().to_owned();
-        let start = host.call(
-            "mail:mboxStart",
+        let start = call_mbox_start_and_wait(
+            &mut host,
             json!({ "jobId": job_id, "folderId": ARCHIVE_ID }),
         );
         assert_eq!(start["value"]["success"], true);
@@ -3687,5 +4234,411 @@ mod tests {
             assert_eq!(retry["value"]["data"]["detail"], expected_detail);
             assert_eq!(transport.remove_calls.get(), idx + 1);
         }
+    }
+
+    #[test]
+    fn async_mbox_and_eml_import_emit_live_progress_without_interrupted_status() {
+        let profile = TempProfile::new("async-progress");
+        let mut host = TestHost::new(&profile.dir);
+
+        // Build a multi-message MBOX (>256 KiB) so staging/verifying/importing span multiple 64 KiB chunks.
+        let mbox_file = profile.dir.join("multi.mbox");
+        let pad = "A".repeat(8 * 1024);
+        let mut mbox_bytes = String::new();
+        for i in 0..32 {
+            mbox_bytes.push_str(&format!(
+                "From sender{i}@fixture.invalid Thu Jan  1 00:00:{:02} 1970\nFrom: Sender {i} <s{i}@example.invalid>\nSubject: Async MBOX {i}\nMessage-ID: <mbox-{i}@example.invalid>\n\nBody {i}\n{pad}\n",
+                i % 60
+            ));
+        }
+        fs::write(&mbox_file, mbox_bytes.as_bytes()).unwrap();
+
+        let picked = host.call("mail:mboxPick", json!({ "paths": [&mbox_file] }));
+        let mbox_job_id = picked["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let started = host.call(
+            "mail:mboxStart",
+            json!({ "jobId": &mbox_job_id, "folderId": ARCHIVE_ID, "variant": "mboxrd" }),
+        );
+        assert_eq!(started["value"]["success"], true);
+        assert_eq!(started["value"]["data"]["running"], true);
+
+        let mut saw_running_status = false;
+        let mut saw_nonzero_phase_bytes = false;
+        let mut saw_running_in_jobs = false;
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let st = host.call("mail:mboxStatus", json!({ "jobId": &mbox_job_id }));
+            assert_eq!(st["value"]["success"], true);
+            let data = &st["value"]["data"];
+            assert_ne!(
+                data["status"], "interrupted",
+                "active MBOX import must never be rewritten to interrupted: {data}"
+            );
+            if data["running"] == true {
+                saw_running_status = true;
+                if data["phaseBytes"].as_u64().unwrap_or(0) > 0 {
+                    saw_nonzero_phase_bytes = true;
+                }
+                let jobs = host.call("mail:mboxJobs", Value::Null);
+                let active_row = jobs["value"]["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|j| j["id"] == mbox_job_id)
+                    .unwrap();
+                assert_ne!(active_row["status"], "interrupted");
+                if active_row["running"] == true {
+                    saw_running_in_jobs = true;
+                }
+            } else {
+                assert_eq!(data["status"], "completed");
+                assert_eq!(data["imported"], 32);
+                assert_eq!(data["failed"], 0);
+                break;
+            }
+            assert!(Instant::now() < deadline, "MBOX async import timed out");
+            if !saw_running_status || !saw_nonzero_phase_bytes || !saw_running_in_jobs {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        assert!(saw_running_status, "expected to observe running=true on MBOX poll");
+        assert!(saw_running_in_jobs, "expected to observe running=true in mboxJobs");
+        assert!(saw_nonzero_phase_bytes, "expected phaseBytes > 0 during MBOX phases");
+        assert!(
+            host.events
+                .iter()
+                .any(|(ch, _)| ch == "mail:localFoldersUpdated"),
+            "expected mail:localFoldersUpdated after MBOX completion"
+        );
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(!profile
+                .dir
+                .join(format!("local-folders.sqlite{suffix}"))
+                .exists());
+        }
+
+        // Multi-file EML async import also reports running=true without false interrupted state.
+        let mut eml_paths = Vec::new();
+        let eml_pad = "B".repeat(90 * 1024);
+        for i in 0..10 {
+            let p = profile.dir.join(format!("msg-{i}.eml"));
+            fs::write(
+                &p,
+                format!(
+                    "From: Eml{i} <e{i}@example.invalid>\r\nSubject: Async EML {i}\r\nMessage-ID: <eml-{i}@example.invalid>\r\n\r\nEML {i}\r\n{eml_pad}\r\n"
+                ),
+            )
+            .unwrap();
+            eml_paths.push(p);
+        }
+        let eml_pick = host.call("mail:emlPick", json!({ "paths": eml_paths }));
+        let eml_job_id = eml_pick["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let eml_started = host.call(
+            "mail:mboxStart",
+            json!({ "jobId": &eml_job_id, "folderId": ARCHIVE_ID }),
+        );
+        assert_eq!(eml_started["value"]["success"], true);
+        assert_eq!(eml_started["value"]["data"]["running"], true);
+
+        let mut saw_eml_running = false;
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let st = host.call("mail:mboxStatus", json!({ "jobId": &eml_job_id }));
+            let data = &st["value"]["data"];
+            assert_ne!(
+                data["status"], "interrupted",
+                "active EML import must never be rewritten to interrupted: {data}"
+            );
+            if data["running"] == true {
+                saw_eml_running = true;
+            } else {
+                assert_eq!(data["status"], "completed");
+                assert_eq!(data["imported"], 10);
+                break;
+            }
+            assert!(Instant::now() < deadline, "EML async import timed out");
+            if !saw_eml_running {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        assert!(saw_eml_running, "expected to observe running=true on EML poll");
+    }
+
+    #[test]
+    fn async_mbox_and_eml_cancel_mid_import_stops_safely_and_resumes_without_duplicates() {
+        let profile = TempProfile::new("async-cancel-resume");
+        let mut host = TestHost::new(&profile.dir);
+
+        // 1. MBOX cooperative cancel after durable progress + resume without duplicates.
+        let mbox_file = profile.dir.join("cancel.mbox");
+        let mut mbox_bytes = String::new();
+        let body_pad = "C".repeat(4 * 1024);
+        for i in 0..80 {
+            mbox_bytes.push_str(&format!(
+                "From sender{i}@fixture.invalid Thu Jan  1 00:00:{:02} 1970\nFrom: Sender {i} <s{i}@example.invalid>\nSubject: Cancel MBOX {i}\nMessage-ID: <cm-{i}@example.invalid>\n\nItem {i}\n{body_pad}\n",
+                i % 60
+            ));
+        }
+        fs::write(&mbox_file, mbox_bytes.as_bytes()).unwrap();
+
+        let picked = host.call("mail:mboxPick", json!({ "paths": [&mbox_file] }));
+        let job_id = picked["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let started = host.call(
+            "mail:mboxStart",
+            json!({ "jobId": &job_id, "folderId": ARCHIVE_ID, "variant": "mboxrd" }),
+        );
+        assert_eq!(started["value"]["data"]["running"], true);
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let mut cancel_issued = false;
+        let final_after_cancel = loop {
+            let st = host.call("mail:mboxStatus", json!({ "jobId": &job_id }));
+            let data = &st["value"]["data"];
+            if !cancel_issued
+                && data["running"] == true
+                && data["status"] == "importing"
+                && data["imported"].as_u64().unwrap_or(0) >= 1
+            {
+                let cancel_res = host.call("mail:mboxCancel", json!({ "jobId": &job_id }));
+                assert_eq!(cancel_res["value"]["success"], true);
+                assert_eq!(cancel_res["value"]["data"]["running"], true);
+                assert_eq!(
+                    cancel_res["value"]["data"]["detail"],
+                    "Stopping at a safe checkpoint. Previously committed messages stay saved."
+                );
+                cancel_issued = true;
+            }
+            if data["running"] == false {
+                break st;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for MBOX cancel");
+            if !cancel_issued {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        assert!(cancel_issued, "expected to issue mboxCancel mid-import while running");
+        let cancelled_data = &final_after_cancel["value"]["data"];
+        assert_eq!(cancelled_data["status"], "cancelled");
+        assert_eq!(cancelled_data["canContinue"], true);
+        let committed_before_cancel = cancelled_data["imported"].as_u64().unwrap();
+        assert!((1..80).contains(&committed_before_cancel));
+        assert!(!profile
+            .dir
+            .join("mbox-imports")
+            .join(&job_id)
+            .join("0.mbox.partial")
+            .exists());
+
+        let resumed = call_mbox_start_and_wait(&mut host, json!({ "jobId": &job_id }));
+        assert_eq!(resumed["value"]["success"], true);
+        assert_eq!(resumed["value"]["data"]["status"], "completed");
+        assert_eq!(resumed["value"]["data"]["imported"], 80);
+        assert_eq!(resumed["value"]["data"]["skipped"], 0);
+        assert_eq!(resumed["value"]["data"]["failed"], 0);
+
+        let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 80);
+        drop(conn);
+
+        // 2. EML cooperative cancel across multiple files + resume without duplicates.
+        let mut eml_paths = Vec::new();
+        let eml_cancel_pad = "E".repeat(256 * 1024);
+        for i in 0..20 {
+            let p = profile.dir.join(format!("c-{i}.eml"));
+            fs::write(
+                &p,
+                format!(
+                    "From: C{i} <c{i}@example.invalid>\r\nSubject: Cancel EML {i}\r\nMessage-ID: <ce-{i}@example.invalid>\r\n\r\nBody {i}\r\n{eml_cancel_pad}\r\n"
+                ),
+            )
+            .unwrap();
+            eml_paths.push(p);
+        }
+        let eml_pick = host.call("mail:emlPick", json!({ "paths": eml_paths }));
+        assert_eq!(eml_pick["value"]["success"], true);
+        let eml_job_id = eml_pick["value"]["data"]["id"].as_str().unwrap().to_owned();
+        let eml_started = host.call(
+            "mail:mboxStart",
+            json!({ "jobId": &eml_job_id, "folderId": ARCHIVE_ID }),
+        );
+        assert_eq!(eml_started["value"]["data"]["running"], true);
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let mut eml_cancel_issued = false;
+        let eml_cancelled = loop {
+            let st = host.call("mail:mboxStatus", json!({ "jobId": &eml_job_id }));
+            let data = &st["value"]["data"];
+            if !eml_cancel_issued
+                && data["running"] == true
+                && data["imported"].as_u64().unwrap_or(0) >= 1
+            {
+                let cancel_res = host.call("mail:mboxCancel", json!({ "jobId": &eml_job_id }));
+                assert_eq!(cancel_res["value"]["data"]["running"], true);
+                eml_cancel_issued = true;
+            }
+            if data["running"] == false {
+                break st;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for EML cancel");
+            if !eml_cancel_issued {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        assert!(eml_cancel_issued, "expected to issue mboxCancel mid-EML import");
+        assert_eq!(eml_cancelled["value"]["data"]["status"], "cancelled");
+        assert_eq!(eml_cancelled["value"]["data"]["canContinue"], true);
+        let eml_before = eml_cancelled["value"]["data"]["imported"].as_u64().unwrap();
+        assert!((1..20).contains(&eml_before));
+
+        let eml_resumed = call_mbox_start_and_wait(&mut host, json!({ "jobId": &eml_job_id }));
+        assert_eq!(eml_resumed["value"]["data"]["status"], "completed");
+        assert_eq!(eml_resumed["value"]["data"]["imported"], 20);
+        assert_eq!(eml_resumed["value"]["data"]["skipped"], 0);
+    }
+
+    #[test]
+    fn concurrent_mbox_start_and_discard_reject_with_mbox_busy_while_running() {
+        let profile = TempProfile::new("async-busy");
+        let mut host = TestHost::new(&profile.dir);
+
+        let mbox1 = profile.dir.join("busy1.mbox");
+        let mbox2 = profile.dir.join("busy2.mbox");
+        let mut raw1 = String::new();
+        for i in 0..40 {
+            raw1.push_str(&format!(
+                "From b{i}@fixture.invalid Thu Jan  1 00:00:{:02} 1970\nSubject: Busy {i}\nMessage-ID: <b-{i}@example.invalid>\n\nBody {i}\n",
+                i % 60
+            ));
+        }
+        fs::write(&mbox1, raw1.as_bytes()).unwrap();
+        fs::write(
+            &mbox2,
+            b"From second@fixture.invalid Thu Jan  1 00:00:00 1970\nSubject: Second\n\nBody\n",
+        )
+        .unwrap();
+
+        let job1 = host.call("mail:mboxPick", json!({ "paths": [&mbox1] }))["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let job2 = host.call("mail:mboxPick", json!({ "paths": [&mbox2] }))["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let started = host.call(
+            "mail:mboxStart",
+            json!({ "jobId": &job1, "folderId": ARCHIVE_ID, "variant": "mboxrd" }),
+        );
+        assert_eq!(started["value"]["data"]["running"], true);
+
+        // Same job_id is idempotent while running.
+        let dup_start = host.call(
+            "mail:mboxStart",
+            json!({ "jobId": &job1, "folderId": ARCHIVE_ID, "variant": "mboxrd" }),
+        );
+        assert_eq!(dup_start["value"]["success"], true);
+        assert_eq!(dup_start["value"]["data"]["id"], job1);
+        assert_eq!(dup_start["value"]["data"]["running"], true);
+
+        // Different job_id on the same profile rejects with mbox_busy.
+        let busy_start = host.call(
+            "mail:mboxStart",
+            json!({ "jobId": &job2, "folderId": ARCHIVE_ID, "variant": "mboxrd" }),
+        );
+        assert_eq!(busy_start["value"]["success"], false);
+        assert_eq!(busy_start["value"]["error"]["code"], "mbox_busy");
+
+        // Discard while running rejects with mbox_busy.
+        let busy_discard = host.call(
+            "mail:mboxDiscard",
+            json!({ "jobId": &job1, "confirmed": true }),
+        );
+        assert_eq!(busy_discard["value"]["success"], false);
+        assert_eq!(busy_discard["value"]["error"]["code"], "mbox_busy");
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let st = host.call("mail:mboxStatus", json!({ "jobId": &job1 }));
+            if st["value"]["data"]["running"] == false {
+                assert_eq!(st["value"]["data"]["status"], "completed");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        let discarded = host.call(
+            "mail:mboxDiscard",
+            json!({ "jobId": &job1, "confirmed": true }),
+        );
+        assert_eq!(discarded["value"]["success"], true);
+        assert_eq!(discarded["value"]["data"]["status"], "discarded");
+    }
+
+    #[test]
+    fn stale_sqlite_active_status_without_in_memory_worker_recovers_to_interrupted() {
+        let profile = TempProfile::new("crash-recovery");
+        let mut host = TestHost::new(&profile.dir);
+
+        let mbox = profile.dir.join("crash.mbox");
+        fs::write(
+            &mbox,
+            b"From c@fixture.invalid Thu Jan  1 00:00:00 1970\nSubject: Crash\n\nBody\n",
+        )
+        .unwrap();
+        let job_staging_id = host.call("mail:mboxPick", json!({ "paths": [&mbox] }))["value"]
+            ["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let job_importing_id = host.call("mail:mboxPick", json!({ "paths": [&mbox] }))["value"]
+            ["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let store = LocalStore::open(&profile.dir).unwrap();
+        let mut job_staging = store.job_read(&job_staging_id).unwrap();
+        job_staging.status = "staging".to_owned();
+        job_staging.destination = Some(ARCHIVE_ID.to_owned());
+        job_staging.variant = Some("mboxrd".to_owned());
+        store.job_write(&job_staging).unwrap();
+
+        let mut job_importing = store.job_read(&job_importing_id).unwrap();
+        job_importing.status = "importing".to_owned();
+        job_importing.destination = Some(ARCHIVE_ID.to_owned());
+        job_importing.variant = Some("mboxrd".to_owned());
+        store.job_write(&job_importing).unwrap();
+        drop(store);
+
+        let status_res = host.call("mail:mboxStatus", json!({ "jobId": &job_staging_id }));
+        assert_eq!(status_res["value"]["success"], true);
+        assert_eq!(status_res["value"]["data"]["status"], "interrupted");
+        assert_eq!(status_res["value"]["data"]["running"], false);
+        assert_eq!(status_res["value"]["data"]["canContinue"], true);
+
+        let jobs_res = host.call("mail:mboxJobs", Value::Null);
+        assert_eq!(jobs_res["value"]["success"], true);
+        let recovered = jobs_res["value"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == job_importing_id)
+            .unwrap();
+        assert_eq!(recovered["status"], "interrupted");
+        assert_eq!(recovered["running"], false);
+        assert_eq!(recovered["canContinue"], true);
     }
 }
