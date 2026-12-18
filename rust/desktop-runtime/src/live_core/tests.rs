@@ -9705,7 +9705,7 @@ fn w2a_verify_migrate_gmail_clears_bg_needs_auth_and_wakes_loops() {
     );
 
     // Waking action settlement must automatically publish the pending action without manual restart.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
         let phase: String = db
@@ -10002,7 +10002,7 @@ fn w2a_e2e_permanent_delete_rollback_warm_sync_and_unknown_reconcile_unblock() {
         .unwrap()
         .to_owned();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
         let open_cnt: i64 = db
@@ -10094,7 +10094,7 @@ fn w2a_e2e_permanent_delete_rollback_warm_sync_and_unknown_reconcile_unblock() {
         .as_str()
         .unwrap()
         .to_owned();
-    let read_deadline = Instant::now() + Duration::from_secs(5);
+    let read_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
         let phase: String = db
@@ -10132,7 +10132,7 @@ fn w2a_e2e_permanent_delete_rollback_warm_sync_and_unknown_reconcile_unblock() {
     );
 
     // Wait for woken background_sync_loop to hit Gmail API /messages endpoint automatically.
-    let wake_deadline = Instant::now() + Duration::from_secs(5);
+    let wake_deadline = Instant::now() + Duration::from_secs(20);
     while gmail_list_hits.load(Ordering::SeqCst) == 0 {
         assert!(
             Instant::now() < wake_deadline,

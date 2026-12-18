@@ -3107,10 +3107,14 @@ mod tests {
                 _ => unreachable!(),
             }
 
+            // Keep an open file handle to the old artifact.zip until after the inode assertion
+            // so filesystems such as Linux ext4 cannot immediately reuse the unlinked inode.
             #[cfg(unix)]
-            let old_zip_ino = fs::symlink_metadata(staging.join("artifact.zip"))
-                .unwrap()
-                .ino();
+            let (old_zip_guard, old_zip_ino) = {
+                let file = fs::File::open(staging.join("artifact.zip")).unwrap();
+                let ino = file.metadata().unwrap().ino();
+                (file, ino)
+            };
 
             let outcome = run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key)
                 .unwrap_or_else(|e| panic!("{label} retry failed: {e}"));
@@ -3132,13 +3136,16 @@ mod tests {
             assert!(fs::symlink_metadata(staging.join("artifact.part")).is_err());
             assert!(fs::symlink_metadata(staging.join("candidate.app")).is_err());
             #[cfg(unix)]
-            assert_ne!(
-                fs::symlink_metadata(staging.join("artifact.zip"))
-                    .unwrap()
-                    .ino(),
-                old_zip_ino,
-                "{label}"
-            );
+            {
+                assert_ne!(
+                    fs::symlink_metadata(staging.join("artifact.zip"))
+                        .unwrap()
+                        .ino(),
+                    old_zip_ino,
+                    "{label}"
+                );
+                drop(old_zip_guard);
+            }
         }
 
         let _ = fs::remove_dir_all(&root);
