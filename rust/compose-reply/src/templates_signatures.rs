@@ -78,6 +78,7 @@ const TEMPLATE_ATTRS: &[&str] = &[
     "target",
     "rel",
     "title",
+    "dir",
 ];
 
 const MAX_TEMPLATES_PER_ACCOUNT: i64 = 50;
@@ -266,8 +267,22 @@ fn parse_attrs(tag: &str, input: &str) -> Option<usize> {
         if attr_name == "style" && has_unsafe_style(attr_val) {
             return None;
         }
+        if attr_name == "dir" && !is_safe_dir(tag, attr_val) {
+            return None;
+        }
     }
     None
+}
+
+fn is_safe_dir(tag: &str, value: &str) -> bool {
+    if matches!(tag, "br" | "hr") {
+        return false;
+    }
+    let decoded = decode_html_entities(value);
+    matches!(
+        decoded.trim().to_ascii_lowercase().as_str(),
+        "ltr" | "rtl" | "auto"
+    )
 }
 
 fn is_safe_href(value: &str) -> bool {
@@ -1161,5 +1176,30 @@ mod tests {
         assert!(has_clean_template_markup(
             "<p title=plain>Hi<br/></p><p title=\"a > b\" style=\"color: #193C34; font-family: &quot;Segoe UI&quot;, sans-serif;\"><a href=\"https://example.test/?a=1&amp;b=2\">Go</a></p>"
         ));
+    }
+
+    #[test]
+    fn template_markup_filter_allows_safe_dir_and_rejects_invalid_dir() {
+        for good in [
+            "<p dir=\"ltr\">Hello</p>",
+            "<div dir=\"rtl\">שלום</div>",
+            "<span dir=\"auto\">Hi</span>",
+            "<p dir=\" RTL \">Case</p>",
+        ] {
+            assert!(
+                has_clean_template_markup(good),
+                "expected acceptance: {good}"
+            );
+        }
+        for bad in [
+            "<p dir=\"\">Empty</p>",
+            "<p dir>Valueless</p>",
+            "<p dir=\"left\">Invalid</p>",
+            "<p dir=\"ltr rtl\">Multiple</p>",
+            "<br dir=\"rtl\"/>",
+            "<hr dir=\"ltr\"/>",
+        ] {
+            assert!(!has_clean_template_markup(bad), "expected rejection: {bad}");
+        }
     }
 }

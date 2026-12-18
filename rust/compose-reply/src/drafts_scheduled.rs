@@ -2105,7 +2105,10 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
         "mail:emailsUpdated",
         json!({ "accountId": account.id, "folderId": drafts_path }),
     );
-    host.emit_event("mail:accountsUpdated", json!({ "accountId": account.id }));
+    host.emit_event(
+        "mail:accountsUpdated",
+        json!({ "accountId": account.id, "scheduledUpdated": true }),
+    );
     let warning = if !partial_warning.is_empty() {
         partial_warning
     } else if matches!(row.status.as_str(), "unknown" | "sent") {

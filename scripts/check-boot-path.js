@@ -4635,23 +4635,35 @@ function checkInboxRulesUi() {
     name: false,
     enabled: false,
     star: true,
+    move: false,
     label: true,
     stop: false,
   });
   assert.strictEqual(ruleUi.inboxRuleFormMode("microsoft").star, false);
+  assert.strictEqual(ruleUi.inboxRuleFormMode("microsoft").move, true);
   assert.strictEqual(ruleUi.inboxRuleFormMode("imap").stop, true);
+  assert.strictEqual(ruleUi.inboxRuleFormMode("imap").move, true);
   const uiDraft = ruleUi.readInboxRuleForm({
     name: " News ",
     from: " news@ ",
     attachment: "yes",
     markRead: true,
     star: true,
+    moveToId: "Work",
     stopProcessing: false,
   }, "microsoft");
   assert.strictEqual(uiDraft.name, "News");
   assert.strictEqual(uiDraft.actions.star, false);
+  assert.strictEqual(uiDraft.actions.moveToId, "Work");
   assert.strictEqual(uiDraft.match.hasAttachment, true);
   assert.strictEqual(uiDraft.actions.stopProcessing, false);
+  const gmailDraft = ruleUi.readInboxRuleForm({
+    from: " news@ ",
+    moveToId: "Work",
+    labelId: "Label_1",
+  }, "gmail");
+  assert.strictEqual(gmailDraft.actions.moveToId, "");
+  assert.deepStrictEqual(gmailDraft.actions.addLabelIds, ["Label_1"]);
   assert.strictEqual(
     ruleUi.inboxRuleSummary({ name: "News", enabled: false, match: { from: "news@" }, actions: { archive: true } }),
     "Off. News — From news@ → Archive",

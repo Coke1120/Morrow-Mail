@@ -21742,14 +21742,22 @@ function setScheduledLoading(on) {
   list.replaceChildren(item);
 }
 
-function renderScheduled(rows) {
-  const list = $("scheduled");
-  const summary = $("scheduled-summary");
-  const reviewCount = rows.filter(row => ["unknown", "sent", "partial"].includes(row.status)).length;
+function scheduledNeedsReview(row) {
+  return !!row && ["unknown", "sent", "partial", "failed"].includes(row.status);
+}
+
+function paintScheduledReviewNotice(count) {
+  const reviewCount = Number(count) || 0;
   const attention = $("scheduled-review-count");
   if (attention) { attention.textContent = reviewCount ? ` (${reviewCount} need review)` : ""; attention.hidden = !reviewCount; }
   const open = $("scheduled-open");
   if (open) open.title = reviewCount ? "Check Sent and review saved delivery records. These messages will not resend automatically." : "Scheduled mail";
+}
+
+function renderScheduled(rows) {
+  const list = $("scheduled");
+  const summary = $("scheduled-summary");
+  paintScheduledReviewNotice(rows.filter(scheduledNeedsReview).length);
   if (!$("scheduled-dialog")?.open) return;
   const hadPending = !!list.querySelector(":scope > .scheduled-pending-item");
   setScheduledLoading(false);
@@ -24147,9 +24155,8 @@ async function readScheduled(request) {
       const more = $("scheduled-more");
       if (more) more.hidden = !scheduledMore;
     }
-    const attention = $("scheduled-review-count");
-    const reviews = Array.isArray(data) ? scheduledRows(rows).filter(row => ["unknown", "sent", "partial"].includes(row.status)).length : data.reviewCount;
-    if (attention) { attention.textContent = reviews ? ` (${reviews} need review)` : ""; attention.hidden = !reviews; }
+    const reviews = Array.isArray(data) ? scheduledRows(rows).filter(scheduledNeedsReview).length : data.reviewCount;
+    paintScheduledReviewNotice(reviews);
     const nav = $("folders");
     if (nav && typeof nav.querySelector === "function") applyOutboxChrome(nav.querySelector(".outbox-mail"));
     if (state.view === "mail" && state.outbox && request.outbox) {
@@ -24177,18 +24184,32 @@ async function readScheduled(request) {
       let bannerRows = Array.isArray(data)
         ? outboxRowsFrom(data)
         : (request.includeRows && request.outbox ? state.outboxRows : []);
-      if (!Array.isArray(data) && !request.outbox && state.outboxCount > 0) {
-        const outboxData = await call("mail:listScheduled", {
-          summary: true,
-          outbox: true,
-          includeRows: true,
-          offset: 0,
-          selectedId: "",
-          limit: 200,
-        });
-        if (gen !== scheduledGen) return;
-        const listedRows = Array.isArray(outboxData) ? outboxData : outboxData?.rows || [];
-        bannerRows = outboxRowsFrom(listedRows);
+      if (Array.isArray(data) && !request.outbox) {
+        state.outboxRows = bannerRows;
+        outboxMore = false;
+      } else if (!Array.isArray(data) && !request.outbox) {
+        if (state.outboxCount > 0) {
+          const outboxData = await call("mail:listScheduled", {
+            summary: true,
+            outbox: true,
+            includeRows: true,
+            offset: 0,
+            selectedId: "",
+            limit: 200,
+          });
+          if (gen !== scheduledGen) return;
+          const listedRows = Array.isArray(outboxData) ? outboxData : outboxData?.rows || [];
+          bannerRows = outboxRowsFrom(listedRows);
+          state.outboxRows = bannerRows;
+          outboxMore = !!outboxData?.hasMore;
+          if (!Array.isArray(outboxData) && typeof outboxData?.outboxTotal === "number") {
+            state.outboxCount = outboxData.outboxTotal;
+            if (nav && typeof nav.querySelector === "function") applyOutboxChrome(nav.querySelector(".outbox-mail"));
+          }
+        } else {
+          state.outboxRows = [];
+          outboxMore = false;
+        }
       }
       syncOutboxUndoBanner(bannerRows);
     }
@@ -25184,6 +25205,7 @@ async function undoOutboxItem(row) {
     recovered = await call("mail:cancelScheduled", { id: row.id, recoverDraft: true });
   } catch (error) {
     showStatus(error.message || "Delivery has started. It can no longer be canceled. Check Sent before retrying.", true);
+    loadScheduled({ invalidate: true }).catch(() => {});
     return;
   }
   state.outboxRows = (state.outboxRows || []).filter((item) => item && item.id !== row.id);
@@ -25202,6 +25224,7 @@ async function undoOutboxItem(row) {
     renderList();
     renderReader(false);
   }
+  loadScheduled({ invalidate: true }).catch(() => {});
   const status = "Send canceled. A recovery copy is saved in local Drafts; nothing sends automatically.";
   try {
     await resumeDraft({ id: recovered.emailId, accountId: recovered.accountId }, {
@@ -28960,6 +28983,7 @@ function inboxRuleFormMode(backend) {
     name: kind !== "gmail",
     enabled: kind !== "gmail",
     star: kind !== "microsoft",
+    move: kind !== "gmail",
     label: kind === "gmail",
     stop: kind !== "gmail",
   };
@@ -28985,7 +29009,7 @@ function readInboxRuleForm(fields, backend) {
       star: mode.star ? row.star === true : false,
       archive: row.archive === true,
       trash: row.trash === true,
-      moveToId: String(row.moveToId || "").trim(),
+      moveToId: mode.move ? String(row.moveToId || "").trim() : "",
       addLabelIds: labelId ? [labelId] : [],
       stopProcessing: mode.stop ? row.stopProcessing !== false : false,
     },
@@ -29181,6 +29205,12 @@ function paintInboxRuleForm() {
   $("inbox-rule-enabled-field").hidden = !mode.enabled;
   $("inbox-rule-star-field").hidden = !mode.star;
   $("inbox-rule-stop-field").hidden = !mode.stop;
+  if ($("inbox-rule-move-field")) $("inbox-rule-move-field").hidden = !mode.move;
+  if ($("inbox-rule-move")) $("inbox-rule-move").hidden = !mode.move;
+  const moveLabel = typeof document !== "undefined" && typeof document.querySelector === "function"
+    ? document.querySelector('label[for="inbox-rule-move"]')
+    : null;
+  if (moveLabel) moveLabel.hidden = !mode.move;
   $("inbox-rule-label-field").hidden = !mode.label;
   $("inbox-rule-form").hidden = !granted;
   $("inbox-rule-save").textContent = inboxRuleEditId ? "Save rule" : "Add rule";
