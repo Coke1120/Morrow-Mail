@@ -231,7 +231,11 @@ fn open_rw_mail_db(profile_dir: &Path) -> Result<Connection, StateError> {
             undo_op_id TEXT,
             created_at INTEGER NOT NULL,
             reconciled_at INTEGER
-        );",
+        );
+        CREATE INDEX IF NOT EXISTS idx_mail_actions_message_generation
+            ON mail_actions(message_id, generation DESC);
+        CREATE INDEX IF NOT EXISTS idx_mail_actions_message_open_phase
+            ON mail_actions(message_id, phase) WHERE phase <> 'closed';",
     )
     .map_err(|_| StateError::new("mail_db", "Mailbox state schema initialization failed."))?;
     if !column_exists(&conn, "mail_actions", "reconciled_at") {
@@ -3696,5 +3700,113 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn mail_actions_indexes_auto_create_on_legacy_db_and_avoid_table_scans() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-mail-actions-idx-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Seed a legacy DB with mail_actions but without the secondary/partial indexes.
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch(
+                "CREATE TABLE mail_actions (
+                    id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    intent_json TEXT NOT NULL,
+                    prior_json TEXT NOT NULL,
+                    prior_row_json TEXT,
+                    source_json TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    receipt TEXT,
+                    error TEXT,
+                    undo_op_id TEXT,
+                    created_at INTEGER NOT NULL,
+                    reconciled_at INTEGER
+                );
+                INSERT INTO mail_actions VALUES
+                    ('a1', 'b1', 'm1', 'im1', 1, '{}', '{}', NULL, '{}', 'closed', 'completed', NULL, NULL, 1, NULL),
+                    ('a2', 'b2', 'm1', 'im1', 2, '{}', '{}', NULL, '{}', 'accepted', NULL, NULL, NULL, 2, NULL);",
+            )
+            .unwrap();
+        }
+
+        // Opening via startup/rw maintenance creates both indexes idempotently.
+        let conn = open_rw_mail_db(&dir).unwrap();
+        let _ = open_rw_mail_db(&dir).unwrap();
+
+        let explain = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+
+        let gen_plan = explain(
+            "SELECT message_id, COALESCE(MAX(generation), 0)
+             FROM main.mail_actions
+             WHERE message_id COLLATE BINARY IN ('m1', 'm2')
+             GROUP BY message_id",
+        );
+        assert!(
+            gen_plan
+                .iter()
+                .any(|line| line.contains("idx_mail_actions_message_generation")),
+            "expected idx_mail_actions_message_generation in plan: {gen_plan:?}"
+        );
+        assert!(
+            !gen_plan
+                .iter()
+                .any(|line| line.contains("SCAN main.mail_actions")
+                    || line.contains("SCAN mail_actions")),
+            "unexpected full scan in plan: {gen_plan:?}"
+        );
+
+        let load_plan = explain(
+            "SELECT id, generation FROM main.mail_actions WHERE message_id = 'm1' ORDER BY generation DESC",
+        );
+        assert!(
+            load_plan
+                .iter()
+                .any(|line| line.contains("idx_mail_actions_message_generation")),
+            "expected idx_mail_actions_message_generation in plan: {load_plan:?}"
+        );
+        assert!(
+            !load_plan.iter().any(|line| line.contains("TEMP B-TREE")),
+            "unexpected temp B-tree sort in plan: {load_plan:?}"
+        );
+
+        let open_phase_plan = explain(
+            "SELECT EXISTS (SELECT 1 FROM main.mail_actions WHERE message_id COLLATE BINARY = 'm1' AND phase <> 'closed')",
+        );
+        assert!(
+            open_phase_plan
+                .iter()
+                .any(|line| line.contains("idx_mail_actions_message_open_phase")),
+            "expected idx_mail_actions_message_open_phase in plan: {open_phase_plan:?}"
+        );
+        assert!(
+            !open_phase_plan
+                .iter()
+                .any(|line| line.contains("SCAN main.mail_actions")
+                    || line.contains("SCAN mail_actions")),
+            "unexpected full scan in plan: {open_phase_plan:?}"
+        );
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

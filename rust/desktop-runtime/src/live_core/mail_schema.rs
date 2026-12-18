@@ -15,6 +15,7 @@ const LARGE_MESSAGES_THRESHOLD_OFFSET: i64 = 2_000;
 const LEGACY_HEAL_STATE_KEY: &str = "legacy_heal_v1";
 const DEFERRED_INDEXES_STATE_KEY: &str = "deferred_indexes_v1";
 const BODY_FILL_INDEX_STATE_KEY: &str = "body_fill_index_v1";
+const PERF_INDEXES_STATE_KEY: &str = "perf_indexes_v1";
 
 const CORE_TABLES_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS morrow_storage (
@@ -222,7 +223,7 @@ CREATE TABLE IF NOT EXISTS mail_schema_state (
 "#;
 
 const TRIGGERS_AND_SUPPORT_INDEXES_DDL: &str = r#"
-CREATE INDEX IF NOT EXISTS message_fts_message ON message_fts(message_id);
+CREATE INDEX IF NOT EXISTS message_fts_message ON message_fts(message_id, term, field);
 CREATE INDEX IF NOT EXISTS recipient_headers_page ON messages(is_draft, id);
 
 CREATE TRIGGER IF NOT EXISTS recipient_headers_insert
@@ -576,7 +577,8 @@ pub(crate) fn needs_deferred_mail_schema_maintenance(conn: &Connection) -> bool 
     }
     !(schema_state_flag(conn, LEGACY_HEAL_STATE_KEY)
         && schema_state_flag(conn, DEFERRED_INDEXES_STATE_KEY)
-        && schema_state_flag(conn, BODY_FILL_INDEX_STATE_KEY))
+        && schema_state_flag(conn, BODY_FILL_INDEX_STATE_KEY)
+        && schema_state_flag(conn, PERF_INDEXES_STATE_KEY))
 }
 
 pub(crate) fn apply_deferred_mail_schema_maintenance(conn: &mut Connection) -> Result<bool, String> {
@@ -597,9 +599,12 @@ pub(crate) fn apply_deferred_mail_schema_maintenance(conn: &mut Connection) -> R
         set_schema_state_flag(&tx, LEGACY_HEAL_STATE_KEY)?;
         did_work = true;
     }
-    if !schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY) {
+    if !schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY)
+        || !schema_state_flag(&tx, PERF_INDEXES_STATE_KEY)
+    {
         db::ensure_deferred_mail_indexes(&tx)?;
         set_schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY)?;
+        set_schema_state_flag(&tx, PERF_INDEXES_STATE_KEY)?;
         did_work = true;
     }
     if !schema_state_flag(&tx, BODY_FILL_INDEX_STATE_KEY) {
@@ -691,6 +696,7 @@ pub(crate) fn ensure_live_mail_db_with_options(
         set_schema_state_flag(&tx, LEGACY_HEAL_STATE_KEY)?;
         indexed += db::ensure_deferred_mail_indexes(&tx)?;
         set_schema_state_flag(&tx, DEFERRED_INDEXES_STATE_KEY)?;
+        set_schema_state_flag(&tx, PERF_INDEXES_STATE_KEY)?;
         indexed += db::ensure_body_fill_mail_index(&tx)?;
         set_schema_state_flag(&tx, BODY_FILL_INDEX_STATE_KEY)?;
     } else if force_heal {
@@ -710,4 +716,221 @@ pub(crate) fn ensure_live_mail_db_with_options(
         .map_err(|err| format!("Failed to commit schema transaction on {MAIL_DB}: {err}"))?;
 
     Ok(notes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live_core::{ClipboardOutput, ExternalUrlOutput};
+    use serde_json::{json, Value};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Default)]
+    struct LocalEffects;
+
+    impl PlatformEffects for LocalEffects {
+        fn platform_tag(&self) -> &'static str {
+            "test"
+        }
+        fn update_nonce_prefix(&self) -> &'static str {
+            "test"
+        }
+        fn manual_update_message(&self) -> &'static str {
+            "test"
+        }
+        fn write_clipboard(&mut self, _text: &str) -> Result<ClipboardOutput, String> {
+            Err("unsupported".to_owned())
+        }
+        fn smoke_clipboard_text(&self) -> Option<&str> {
+            None
+        }
+        fn open_external_url(&mut self, _url: &str) -> Result<ExternalUrlOutput, String> {
+            Err("unsupported".to_owned())
+        }
+        fn smoke_external_urls(&self) -> &[String] {
+            &[]
+        }
+        fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
+            fs::canonicalize(directory)
+        }
+        fn open_regular_profile_file(
+            &self,
+            directory: &Path,
+            filename: &str,
+        ) -> io::Result<fs::File> {
+            fs::File::open(directory.join(filename))
+        }
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn secrets_service(&self) -> &str {
+            "test"
+        }
+        fn secrets_status(&self) -> Value {
+            json!({})
+        }
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-mail-schema-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn index_columns(conn: &Connection, index_name: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA main.index_info('{index_name}')"))
+            .unwrap();
+        let mut rows: Vec<(i64, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(2)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows.sort_by_key(|(seq, _)| *seq);
+        rows.into_iter().map(|(_, name)| name).collect()
+    }
+
+    #[test]
+    fn legacy_small_db_auto_upgrades_fts_covering_and_perf_indexes() {
+        let dir = temp_dir("small-upgrade");
+        let effects = LocalEffects;
+        ensure_live_mail_db(&effects, &dir).unwrap();
+
+        let db_path = dir.join(MAIL_DB);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS message_fts_message;
+                 CREATE INDEX message_fts_message ON message_fts(message_id);
+                 DROP INDEX IF EXISTS messages_account_thread;
+                 DROP INDEX IF EXISTS messages_drafts_sort;
+                 DELETE FROM mail_schema_state WHERE key = 'perf_indexes_v1';
+                 CREATE TABLE IF NOT EXISTS mail_actions (
+                     id TEXT PRIMARY KEY,
+                     batch_id TEXT NOT NULL,
+                     message_id TEXT NOT NULL,
+                     account_id TEXT NOT NULL,
+                     generation INTEGER NOT NULL,
+                     intent_json TEXT NOT NULL,
+                     prior_json TEXT NOT NULL,
+                     prior_row_json TEXT,
+                     source_json TEXT NOT NULL,
+                     phase TEXT NOT NULL,
+                     receipt TEXT,
+                     error TEXT,
+                     undo_op_id TEXT,
+                     created_at INTEGER NOT NULL
+                 );
+                 DROP INDEX IF EXISTS idx_mail_actions_message_generation;
+                 DROP INDEX IF EXISTS idx_mail_actions_message_open_phase;",
+            )
+            .unwrap();
+            assert_eq!(
+                index_columns(&conn, "message_fts_message"),
+                vec!["message_id"]
+            );
+        }
+
+        ensure_live_mail_db(&effects, &dir).unwrap();
+        // Second call must be idempotent.
+        ensure_live_mail_db(&effects, &dir).unwrap();
+
+        let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            index_columns(&ro, "message_fts_message"),
+            vec!["message_id", "term", "field"]
+        );
+        assert_eq!(
+            index_columns(&ro, "messages_account_thread"),
+            vec!["account_id", "thread_id", "list_sort_ts", "id"]
+        );
+        assert_eq!(
+            index_columns(&ro, "messages_drafts_sort"),
+            vec!["is_draft", "list_sort_ts", "id"]
+        );
+        assert_eq!(
+            index_columns(&ro, "idx_mail_actions_message_generation"),
+            vec!["message_id", "generation"]
+        );
+        assert_eq!(
+            index_columns(&ro, "idx_mail_actions_message_open_phase"),
+            vec!["message_id", "phase"]
+        );
+        assert!(!needs_deferred_mail_schema_maintenance(&ro));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_large_db_defers_and_applies_perf_index_upgrade() {
+        let dir = temp_dir("large-upgrade");
+        let effects = LocalEffects;
+        ensure_live_mail_db(&effects, &dir).unwrap();
+
+        let db_path = dir.join(MAIL_DB);
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 0..2050 {
+                tx.execute(
+                    "INSERT INTO messages (id, account_id, folder_path, thread_id, list_sort_ts, is_draft)
+                     VALUES (?1, 'a1', 'INBOX', ?2, ?3, 0)",
+                    rusqlite::params![format!("m-{i}"), format!("t-{}", i / 5), i],
+                )
+                .unwrap();
+            }
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS message_fts_message;
+                 CREATE INDEX message_fts_message ON message_fts(message_id);
+                 DROP INDEX IF EXISTS messages_account_thread;
+                 DROP INDEX IF EXISTS messages_drafts_sort;
+                 DELETE FROM mail_schema_state WHERE key = 'perf_indexes_v1';",
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Startup on large DB defers the upgrade without blocking.
+        let notes = ensure_live_mail_db(&effects, &dir).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("deferred")),
+            "expected deferred maintenance note, got {notes:?}"
+        );
+
+        let mut rw = Connection::open(&db_path).unwrap();
+        rw.pragma_update(None, "trusted_schema", false).unwrap();
+        assert!(needs_deferred_mail_schema_maintenance(&rw));
+        assert!(apply_deferred_mail_schema_maintenance(&mut rw).unwrap());
+        assert!(!needs_deferred_mail_schema_maintenance(&rw));
+        assert_eq!(
+            index_columns(&rw, "message_fts_message"),
+            vec!["message_id", "term", "field"]
+        );
+        assert_eq!(
+            index_columns(&rw, "messages_account_thread"),
+            vec!["account_id", "thread_id", "list_sort_ts", "id"]
+        );
+        assert_eq!(
+            index_columns(&rw, "messages_drafts_sort"),
+            vec!["is_draft", "list_sort_ts", "id"]
+        );
+        assert!(!apply_deferred_mail_schema_maintenance(&mut rw).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
