@@ -21,8 +21,6 @@ use std::time::Duration;
 
 const MAX_SEQUENCE: u64 = 9_007_199_254_740_991;
 const MAX_REPLAY_FRAME_BYTES: u32 = 64 * 1024 * 1024;
-const REPLAY_BATCH_FRAMES: usize = 256;
-const REPLAY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 const DISPOSABLE_LEGACY_SIDECARS: &[&str] = &[
     "mail.sqlite.live",
@@ -163,15 +161,52 @@ fn open_writable(path: &Path) -> io::Result<File> {
 
 fn authorize(context: AuthContext<'_>, own_sql: bool) -> Authorization {
     use AuthAction::*;
+    if own_sql && context.accessor.is_some() {
+        return Authorization::Deny;
+    }
     match context.action {
-        Attach { .. } | Detach { .. } | Savepoint { .. } | Unknown { .. } => Authorization::Deny,
+        Attach { .. }
+        | Detach { .. }
+        | Savepoint { .. }
+        | Unknown { .. }
+        | CreateTempTable { .. }
+        | CreateTempTrigger { .. }
+        | CreateTempView { .. }
+        | CreateTempIndex { .. }
+        | DropTempTable { .. }
+        | DropTempTrigger { .. }
+        | DropTempView { .. }
+        | DropTempIndex { .. } => Authorization::Deny,
         Transaction { .. } | Pragma { .. } if !own_sql => Authorization::Deny,
+        _ if !own_sql
+            && context
+                .database_name
+                .is_some_and(|db| db.eq_ignore_ascii_case("temp")) =>
+        {
+            Authorization::Deny
+        }
         Insert { table_name }
         | Delete { table_name }
         | Update { table_name, .. }
+        | CreateTable { table_name }
         | CreateTrigger { table_name, .. }
+        | DropTrigger { table_name, .. }
+        | CreateIndex { table_name, .. }
+        | DropIndex { table_name, .. }
+        | CreateView {
+            view_name: table_name,
+        }
+        | DropView {
+            view_name: table_name,
+        }
+        | CreateVtable { table_name, .. }
+        | DropVtable { table_name, .. }
         | DropTable { table_name }
         | AlterTable { table_name, .. }
+        | Reindex {
+            index_name: table_name,
+        }
+        | Analyze { table_name }
             if !own_sql && table_name.eq_ignore_ascii_case("morrow_storage") =>
         {
             Authorization::Deny
@@ -204,10 +239,11 @@ impl Storage {
         fs::copy(&checkpoint, &live)?;
         let db = Connection::open(&live)?;
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+        db.pragma_update(None, "trusted_schema", false)?;
         db.pragma_update(None, "journal_mode", "DELETE")?;
         db.pragma_update(None, "foreign_keys", true)?;
         let (generation, sequence) = db.query_row(
-            "SELECT generation, sequence FROM morrow_storage WHERE id = 1",
+            "SELECT generation, sequence FROM main.morrow_storage WHERE id = 1",
             [],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )?;
@@ -328,10 +364,8 @@ impl Storage {
     }
 
     fn system_sql(&self, sql: &str, params: impl Params) -> Result<usize> {
-        self.own_sql.store(true, Ordering::Relaxed);
-        let result = self.db.execute(sql, params);
-        self.own_sql.store(false, Ordering::Relaxed);
-        Ok(result?)
+        let _guard = OwnSqlGuard::enter(&self.own_sql);
+        Ok(self.db.execute(sql, params)?)
     }
 
     fn apply(&mut self, sequence: u64, execute: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
@@ -339,7 +373,7 @@ impl Storage {
         let result = (|| -> Result<()> {
             execute(self)?;
             let updated = self.system_sql(
-                "UPDATE morrow_storage SET sequence = ? WHERE id = 1",
+                "UPDATE main.morrow_storage SET sequence = ? WHERE id = 1",
                 [sequence as i64],
             )?;
             if updated != 1 {
@@ -529,19 +563,17 @@ fn system_sql_conn(
     Ok(db.execute(sql, params)?)
 }
 
-struct BatchReplayState<'a> {
+struct ReplayState<'a> {
     db: &'a Connection,
     own_sql: &'a AtomicBool,
     generation: &'a str,
     current_sequence: u64,
     in_tx: bool,
-    batch_frames: usize,
-    batch_bytes: usize,
     replayed_frames: u64,
 }
 
-impl BatchReplayState<'_> {
-    fn commit_batch(&mut self) -> Result<()> {
+impl ReplayState<'_> {
+    fn commit(&mut self) -> Result<()> {
         if !self.in_tx {
             return Ok(());
         }
@@ -556,8 +588,6 @@ impl BatchReplayState<'_> {
         }
         system_sql_conn(self.db, self.own_sql, "COMMIT", [])?;
         self.in_tx = false;
-        self.batch_frames = 0;
-        self.batch_bytes = 0;
         Ok(())
     }
 
@@ -565,19 +595,19 @@ impl BatchReplayState<'_> {
         if self.in_tx || !self.db.is_autocommit() {
             let _ = system_sql_conn(self.db, self.own_sql, "ROLLBACK", []);
             self.in_tx = false;
-            self.batch_frames = 0;
-            self.batch_bytes = 0;
         }
     }
 }
 
-fn replay_legacy_stream(
-    state: &mut BatchReplayState<'_>,
-    file: File,
+fn validate_legacy_stream(
+    file: &mut File,
+    generation: &str,
+    expected_sequence: &mut u64,
     allow_torn_tail: bool,
-) -> Result<()> {
+) -> Result<u64> {
+    file.seek(SeekFrom::Start(0))?;
     let file_size = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(&mut *file);
     let mut offset: u64 = 0;
     let mut previous: Option<u64> = None;
 
@@ -611,30 +641,19 @@ fn replay_legacy_stream(
         let json = journal::normalize_utf16(json);
         let record: journal::Record<'_> = serde_json::from_slice(&json)?;
         let sequence = record.sequence;
-        if record.generation != state.generation
+        if record.generation != generation
             || !(1..=MAX_SEQUENCE).contains(&sequence)
             || previous.is_some_and(|last| sequence != last + 1)
         {
             return Err(invalid("mail journal generation or sequence mismatch").into());
         }
         previous = Some(sequence);
-        if sequence > state.current_sequence {
-            if sequence != state.current_sequence + 1 {
+        if sequence > *expected_sequence {
+            if sequence != *expected_sequence + 1 {
                 return Err(invalid("mail journal has a transaction gap").into());
             }
-            if !state.in_tx {
-                system_sql_conn(state.db, state.own_sql, "BEGIN IMMEDIATE", [])?;
-                state.in_tx = true;
-            }
-            journal::execute_commands(state.db, record.commands, blobs)?;
-            state.current_sequence = sequence;
-            state.batch_frames += 1;
-            state.batch_bytes = state.batch_bytes.saturating_add(payload.len());
-            state.replayed_frames += 1;
-            if state.batch_frames >= REPLAY_BATCH_FRAMES || state.batch_bytes >= REPLAY_BATCH_BYTES
-            {
-                state.commit_batch()?;
-            }
+            journal::validate_commands(&record.commands, blobs)?;
+            *expected_sequence = sequence;
         }
         offset = end;
     }
@@ -653,6 +672,78 @@ fn replay_legacy_stream(
             }
         }
     }
+    Ok(offset)
+}
+
+fn replay_legacy_stream(
+    state: &mut ReplayState<'_>,
+    file: &mut File,
+    valid_end: u64,
+) -> Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    let file_size = file.metadata()?.len();
+    if file_size < valid_end {
+        return Err(invalid("mail journal truncated during replay").into());
+    }
+    let mut reader = BufReader::new(&mut *file);
+    let mut offset: u64 = 0;
+    let mut previous: Option<u64> = None;
+
+    while offset < valid_end {
+        if valid_end - offset < journal::HEADER_SIZE as u64 {
+            return Err(invalid("invalid mail journal header or checksum").into());
+        }
+        let mut header = [0u8; journal::HEADER_SIZE];
+        reader.read_exact(&mut header)?;
+        if &header[..8] != journal::MAGIC || journal::header_digest(&header) != header[16..48] {
+            return Err(invalid("invalid mail journal header or checksum").into());
+        }
+        let length = u32::from_be_bytes(header[8..12].try_into()?);
+        let json_length = u32::from_be_bytes(header[12..16].try_into()?);
+        if length > MAX_REPLAY_FRAME_BYTES {
+            return Err(invalid("mail journal frame exceeds 64 MiB limit").into());
+        }
+        if json_length == 0 || json_length > length {
+            return Err(invalid("invalid mail journal length").into());
+        }
+        let Some(end) = offset.checked_add(journal::HEADER_SIZE as u64 + u64::from(length)) else {
+            return Err(invalid("mail journal frame length overflow").into());
+        };
+        if end > valid_end {
+            return Err(invalid("mail journal length changed during replay").into());
+        }
+
+        let mut payload = vec![0u8; length as usize];
+        reader.read_exact(&mut payload)?;
+        if Sha256::digest(&payload)[..] != header[48..] {
+            return Err(invalid("mail journal payload checksum mismatch").into());
+        }
+        let (json, blobs) = payload.split_at(json_length as usize);
+        let json = journal::normalize_utf16(json);
+        let record: journal::Record<'_> = serde_json::from_slice(&json)?;
+        let sequence = record.sequence;
+        if record.generation != state.generation
+            || !(1..=MAX_SEQUENCE).contains(&sequence)
+            || previous.is_some_and(|last| sequence != last + 1)
+        {
+            return Err(invalid("mail journal generation or sequence mismatch").into());
+        }
+        previous = Some(sequence);
+        if sequence > state.current_sequence {
+            if sequence != state.current_sequence + 1 {
+                return Err(invalid("mail journal has a transaction gap").into());
+            }
+            if !state.in_tx {
+                system_sql_conn(state.db, state.own_sql, "BEGIN IMMEDIATE", [])?;
+                state.in_tx = true;
+            }
+            journal::execute_commands(state.db, record.commands, blobs)?;
+            state.current_sequence = sequence;
+            state.replayed_frames += 1;
+        }
+        offset = end;
+    }
+
     Ok(())
 }
 
@@ -708,13 +799,6 @@ pub fn settle_legacy_checkpoint(profile_dir: &Path) -> Result<LegacySettlement> 
 
     let _lock = SettlementLock::acquire(&canon_dir.join("morrow-storage.lock"))?;
 
-    let mut removed_sidecars = 0usize;
-    for name in DISPOSABLE_LEGACY_SIDECARS {
-        if remove_verified_regular_file(&canon_dir.join(name))? {
-            removed_sidecars += 1;
-        }
-    }
-
     let pending_path = canon_dir.join("mail.sqlite.journal.pending");
     let active_path = canon_dir.join("mail.sqlite.journal");
     let file_len = |path: &Path| -> io::Result<u64> {
@@ -731,6 +815,12 @@ pub fn settle_legacy_checkpoint(profile_dir: &Path) -> Result<LegacySettlement> 
     let active_len = file_len(&active_path)?;
 
     if pending_len == 0 && active_len == 0 {
+        let mut removed_sidecars = 0usize;
+        for name in DISPOSABLE_LEGACY_SIDECARS {
+            if remove_verified_regular_file(&canon_dir.join(name))? {
+                removed_sidecars += 1;
+            }
+        }
         for path in [&pending_path, &active_path] {
             if remove_verified_regular_file(path)? {
                 removed_sidecars += 1;
@@ -745,66 +835,107 @@ pub fn settle_legacy_checkpoint(profile_dir: &Path) -> Result<LegacySettlement> 
         });
     }
 
-    let db = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-    db.busy_timeout(Duration::from_millis(2500))?;
-    db.pragma_update(None, "trusted_schema", false)?;
-    db.pragma_update(None, "journal_mode", "DELETE")?;
-    db.pragma_update(None, "synchronous", "FULL")?;
-    db.pragma_update(None, "foreign_keys", true)?;
-
-    let (generation, seq_i64) = db.query_row(
-        "SELECT generation, sequence FROM main.morrow_storage WHERE id = 1",
-        [],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-    )?;
-    if generation.is_empty() || !(0..=MAX_SEQUENCE as i64).contains(&seq_i64) {
-        return Err(invalid("invalid SQLite checkpoint state").into());
+    #[cfg(windows)]
+    for name in DISPOSABLE_LEGACY_SIDECARS {
+        let path = canon_dir.join(name);
+        match open_readonly_nofollow(&path) {
+            Ok(_handle) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
     }
 
-    let own_sql = Arc::new(AtomicBool::new(false));
-    let trusted = Arc::clone(&own_sql);
-    db.authorizer(Some(move |context: AuthContext<'_>| {
-        authorize(context, trusted.load(Ordering::Relaxed))
-    }))?;
+    let (final_sequence, replayed_frames) = {
+        let mut pending_file = if pending_len > 0 {
+            Some(open_readonly_nofollow(&pending_path)?)
+        } else {
+            None
+        };
+        let mut active_file = if active_len > 0 {
+            Some(open_readonly_nofollow(&active_path)?)
+        } else {
+            None
+        };
 
-    let mut state = BatchReplayState {
-        db: &db,
-        own_sql: &own_sql,
-        generation: &generation,
-        current_sequence: seq_i64 as u64,
-        in_tx: false,
-        batch_frames: 0,
-        batch_bytes: 0,
-        replayed_frames: 0,
+        let db = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+        db.busy_timeout(Duration::from_millis(2500))?;
+        db.pragma_update(None, "trusted_schema", false)?;
+
+        let (generation, seq_i64) = db.query_row(
+            "SELECT generation, sequence FROM main.morrow_storage WHERE id = 1",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        if generation.is_empty() || !(0..=MAX_SEQUENCE as i64).contains(&seq_i64) {
+            return Err(invalid("invalid SQLite checkpoint state").into());
+        }
+
+        // Pre-validate every frame across pending and active journals before modifying mail.sqlite
+        // or deleting any disposable sidecars.
+        let mut validated_sequence = seq_i64 as u64;
+        let pending_valid_end = match pending_file.as_mut() {
+            Some(file) => {
+                validate_legacy_stream(file, &generation, &mut validated_sequence, false)?
+            }
+            None => 0,
+        };
+        let active_valid_end = match active_file.as_mut() {
+            Some(file) => validate_legacy_stream(file, &generation, &mut validated_sequence, true)?,
+            None => 0,
+        };
+
+        db.pragma_update(None, "journal_mode", "DELETE")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "foreign_keys", true)?;
+
+        let own_sql = Arc::new(AtomicBool::new(false));
+        let trusted = Arc::clone(&own_sql);
+        db.authorizer(Some(move |context: AuthContext<'_>| {
+            authorize(context, trusted.load(Ordering::Relaxed))
+        }))?;
+
+        let mut state = ReplayState {
+            db: &db,
+            own_sql: &own_sql,
+            generation: &generation,
+            current_sequence: seq_i64 as u64,
+            in_tx: false,
+            replayed_frames: 0,
+        };
+
+        let replay_result = (|| -> Result<()> {
+            if let Some(file) = pending_file.as_mut() {
+                replay_legacy_stream(&mut state, file, pending_valid_end)?;
+            }
+            if let Some(file) = active_file.as_mut() {
+                replay_legacy_stream(&mut state, file, active_valid_end)?;
+            }
+            state.commit()?;
+            Ok(())
+        })();
+        if let Err(err) = replay_result {
+            state.rollback_if_active();
+            return Err(err);
+        }
+
+        let final_sequence = state.current_sequence;
+        let replayed_frames = state.replayed_frames;
+        db.close().map_err(|(_, err)| err)?;
+        (final_sequence, replayed_frames)
     };
 
-    let replay_result = (|| -> Result<()> {
-        if pending_len > 0 {
-            let pending_file = open_readonly_nofollow(&pending_path)?;
-            replay_legacy_stream(&mut state, pending_file, false)?;
+    let mut removed_sidecars = 0usize;
+    for name in DISPOSABLE_LEGACY_SIDECARS {
+        if remove_verified_regular_file(&canon_dir.join(name))? {
+            removed_sidecars += 1;
         }
-        if active_len > 0 {
-            let active_file = open_readonly_nofollow(&active_path)?;
-            replay_legacy_stream(&mut state, active_file, true)?;
-        }
-        state.commit_batch()?;
-        Ok(())
-    })();
-    if let Err(err) = replay_result {
-        state.rollback_if_active();
-        return Err(err);
     }
-
-    let final_sequence = state.current_sequence;
-    let replayed_frames = state.replayed_frames;
-    db.close().map_err(|(_, err)| err)?;
-
     for path in [&pending_path, &active_path] {
         if remove_verified_regular_file(path)? {
             removed_sidecars += 1;
@@ -1179,6 +1310,241 @@ mod tests {
             std::os::unix::fs::symlink(&target, sidecar(&file, ".live"))?;
             assert!(settle_legacy_checkpoint(dir.path()).is_err());
             assert!(target.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn temp_trigger_and_temp_table_cannot_bypass_authorizer_in_transact() -> Result<()> {
+        let (_dir, file) = checkpoint()?;
+        let mut store = Storage::open(&file)?;
+        store.transact(&[command("INSERT INTO parent VALUES (1)")])?;
+        let journal = sidecar(&file, ".journal");
+        let saved_journal = fs::read(&journal)?;
+
+        for sql in [
+            "CREATE TEMP TRIGGER rogue AFTER UPDATE ON morrow_storage BEGIN DELETE FROM parent; END",
+            "CREATE TEMP TRIGGER rogue AFTER UPDATE ON main.morrow_storage BEGIN DELETE FROM parent; END",
+            "CREATE TEMP TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER)",
+            "CREATE TABLE temp.morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER)",
+            "CREATE TEMP VIEW morrow_storage AS SELECT 1 AS id, 'x' AS generation, 0 AS sequence",
+            "CREATE TEMP TABLE scratch (id INTEGER)",
+            "CREATE TEMP TRIGGER rogue AFTER INSERT ON parent BEGIN DELETE FROM parent; END",
+            "CREATE INDEX morrow_storage_idx ON morrow_storage(sequence)",
+            "CREATE TABLE IF NOT EXISTS morrow_storage (id INTEGER PRIMARY KEY)",
+        ] {
+            assert!(
+                store.transact(&[command(sql)]).is_err(),
+                "expected authorizer to deny: {sql}"
+            );
+            assert_eq!(store.sequence(), 1, "sequence changed after: {sql}");
+            assert_eq!(
+                store.query_row("SELECT count(*) FROM parent", [], |r| r.get::<_, i64>(0))?,
+                1,
+                "parent mutated after: {sql}"
+            );
+            assert_eq!(fs::read(&journal)?, saved_journal);
+        }
+
+        // Legitimate writes and CTE / ORDER BY reads must still succeed.
+        assert_eq!(
+            store.transact(&[command("INSERT INTO parent VALUES (2)")])?,
+            2
+        );
+        let sum = store.query_row(
+            "WITH ordered AS (SELECT id FROM parent ORDER BY id DESC) SELECT sum(id) FROM ordered",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
+        assert_eq!(sum, 3);
+        drop(store);
+
+        // Storage::open must also reject temp trigger/table frames during journal replay.
+        for sql in [
+            "CREATE TEMP TRIGGER rogue AFTER UPDATE ON morrow_storage BEGIN DELETE FROM parent; END",
+            "CREATE TEMP TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER)",
+        ] {
+            let (_dir2, file2) = checkpoint()?;
+            let rogue_frame = encode_frame_bytes("test", 1, &[command(sql)])?;
+            fs::write(sidecar(&file2, ".journal"), &rogue_frame)?;
+            assert!(
+                Storage::open(&file2).is_err(),
+                "expected Storage::open replay to deny: {sql}"
+            );
+            assert_eq!(fs::read(sidecar(&file2, ".journal"))?, rogue_frame);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preexisting_trigger_on_morrow_storage_cannot_execute_under_own_sql() -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        Connection::open(&file)?.execute_batch(
+            "INSERT INTO parent VALUES (1);
+             CREATE TRIGGER pre_evil AFTER UPDATE ON morrow_storage BEGIN DELETE FROM parent; END;",
+        )?;
+
+        let mut store = Storage::open(&file)?;
+        assert!(store
+            .transact(&[command("INSERT INTO parent VALUES (2)")])
+            .is_err());
+        assert_eq!(store.sequence(), 0);
+        assert_eq!(
+            store.query_row("SELECT count(*) FROM parent", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        drop(store);
+
+        let frame = encode_frame_bytes("test", 1, &[command("INSERT INTO parent VALUES (2)")])?;
+        fs::write(sidecar(&file, ".journal"), &frame)?;
+        fs::write(sidecar(&file, ".live"), b"disposable")?;
+        assert!(settle_legacy_checkpoint(dir.path()).is_err());
+        assert!(sidecar(&file, ".live").exists());
+
+        let db = Connection::open(&file)?;
+        let (count, seq): (i64, i64) = db.query_row(
+            "SELECT (SELECT count(*) FROM parent), (SELECT sequence FROM main.morrow_storage WHERE id = 1)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(count, 1);
+        assert_eq!(seq, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn settle_legacy_checkpoint_blocks_temp_trigger_and_temp_table_bypass() -> Result<()> {
+        for sql in [
+            "CREATE TEMP TRIGGER rogue AFTER UPDATE ON morrow_storage BEGIN DELETE FROM parent; END",
+            "CREATE TEMP TABLE morrow_storage (id INTEGER PRIMARY KEY, generation TEXT, sequence INTEGER)",
+            "CREATE TEMP VIEW morrow_storage AS SELECT 1 AS id, 'x' AS generation, 0 AS sequence",
+        ] {
+            let (dir, file) = checkpoint()?;
+            Connection::open(&file)?.execute("INSERT INTO parent VALUES (1)", [])?;
+            let frame = encode_frame_bytes("test", 1, &[command(sql)])?;
+            let journal_path = sidecar(&file, ".journal");
+            let live_path = sidecar(&file, ".live");
+            fs::write(&journal_path, &frame)?;
+            fs::write(&live_path, b"disposable")?;
+
+            assert!(
+                settle_legacy_checkpoint(dir.path()).is_err(),
+                "expected settlement to reject: {sql}"
+            );
+            assert_eq!(fs::read(&journal_path)?, frame);
+            assert!(live_path.exists(), ".live should remain intact after: {sql}");
+
+            let db = Connection::open(&file)?;
+            let (count, seq): (i64, i64) = db.query_row(
+                "SELECT (SELECT count(*) FROM parent), (SELECT sequence FROM main.morrow_storage WHERE id = 1)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(count, 1, "parent mutated after: {sql}");
+            assert_eq!(seq, 0, "sequence mutated after: {sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn settle_legacy_checkpoint_rolls_back_all_frames_when_frame_257_is_corrupted() -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        let mut bytes = Vec::new();
+        for seq in 1..=256 {
+            let cmd = [command(&format!("INSERT INTO parent VALUES ({seq})"))];
+            bytes.extend(encode_frame_bytes("test", seq, &cmd)?);
+        }
+        let mut corrupt_257 =
+            encode_frame_bytes("test", 257, &[command("INSERT INTO parent VALUES (257)")])?;
+        *corrupt_257.last_mut().unwrap() ^= 1;
+        bytes.extend(corrupt_257);
+
+        let journal_path = sidecar(&file, ".journal");
+        let live_path = sidecar(&file, ".live");
+        let original_db_bytes = fs::read(&file)?;
+        fs::write(&journal_path, &bytes)?;
+        fs::write(&live_path, b"disposable")?;
+
+        assert!(settle_legacy_checkpoint(dir.path()).is_err());
+        assert_eq!(fs::read(&journal_path)?, bytes);
+        assert_eq!(fs::read(&file)?, original_db_bytes);
+        assert!(live_path.exists(), ".live must not be deleted on failure");
+        assert!(!dir.path().join("morrow-storage.lock").exists());
+
+        let db = Connection::open(&file)?;
+        let (count, seq): (i64, i64) = db.query_row(
+            "SELECT (SELECT count(*) FROM parent), (SELECT sequence FROM main.morrow_storage WHERE id = 1)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(count, 0);
+        assert_eq!(seq, 0);
+
+        // Also verify cross-file rollback when pending holds 256 valid frames and active frame 257 is corrupted.
+        let (dir2, file2) = checkpoint()?;
+        let mut pending_bytes = Vec::new();
+        for seq in 1..=256 {
+            let cmd = [command(&format!("INSERT INTO parent VALUES ({seq})"))];
+            pending_bytes.extend(encode_frame_bytes("test", seq, &cmd)?);
+        }
+        let mut active_corrupt =
+            encode_frame_bytes("test", 257, &[command("INSERT INTO parent VALUES (257)")])?;
+        *active_corrupt.last_mut().unwrap() ^= 1;
+        let original_db2_bytes = fs::read(&file2)?;
+        fs::write(sidecar(&file2, ".journal.pending"), &pending_bytes)?;
+        fs::write(sidecar(&file2, ".journal"), &active_corrupt)?;
+        fs::write(sidecar(&file2, ".live"), b"disposable")?;
+
+        assert!(settle_legacy_checkpoint(dir2.path()).is_err());
+        assert_eq!(fs::read(&file2)?, original_db2_bytes);
+        assert!(sidecar(&file2, ".live").exists());
+        assert_eq!(
+            fs::read(sidecar(&file2, ".journal.pending"))?,
+            pending_bytes
+        );
+        assert_eq!(fs::read(sidecar(&file2, ".journal"))?, active_corrupt);
+        Ok(())
+    }
+
+    #[test]
+    fn settle_legacy_checkpoint_rolls_back_all_frames_when_frame_257_fails_sql_or_auth(
+    ) -> Result<()> {
+        for frame_257_sql in [
+            "INSERT INTO parent VALUES (1)",
+            "ATTACH ':memory:' AS rogue",
+            "CREATE TEMP TRIGGER rogue AFTER UPDATE ON morrow_storage BEGIN DELETE FROM parent; END",
+        ] {
+            let (dir, file) = checkpoint()?;
+            let mut bytes = Vec::new();
+            for seq in 1..=256 {
+                let cmd = [command(&format!("INSERT INTO parent VALUES ({seq})"))];
+                bytes.extend(encode_frame_bytes("test", seq, &cmd)?);
+            }
+            bytes.extend(encode_frame_bytes("test", 257, &[command(frame_257_sql)])?);
+
+            let journal_path = sidecar(&file, ".journal");
+            let live_path = sidecar(&file, ".live");
+            fs::write(&journal_path, &bytes)?;
+            fs::write(&live_path, b"disposable")?;
+
+            assert!(
+                settle_legacy_checkpoint(dir.path()).is_err(),
+                "expected frame 257 failure for: {frame_257_sql}"
+            );
+            assert_eq!(fs::read(&journal_path)?, bytes);
+            assert!(
+                live_path.exists(),
+                ".live must not be deleted on frame 257 failure: {frame_257_sql}"
+            );
+
+            let db = Connection::open(&file)?;
+            let (count, seq): (i64, i64) = db.query_row(
+                "SELECT (SELECT count(*) FROM parent), (SELECT sequence FROM main.morrow_storage WHERE id = 1)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(count, 0, "partial commit persisted for: {frame_257_sql}");
+            assert_eq!(seq, 0, "sequence advanced for: {frame_257_sql}");
         }
         Ok(())
     }
