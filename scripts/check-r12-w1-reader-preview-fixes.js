@@ -675,6 +675,91 @@ async function testBug5SanitizerJsdom() {
     assert.equal(edEl.style.getPropertyValue("color"), "rgb(5, 6, 7)");
     assert.equal(edEl.style.getPropertyPriority("color"), "");
     assert.equal(edEl.style.getPropertyValue("font-weight"), "700");
+
+    // R18-W3: Remote image URLs with ordinary spaces in path/query/hash
+    const spaceOnHost = document.createElement("div");
+    const spaceOnReport = s.append(
+      spaceOnHost,
+      '<img src="https://fixture.invalid/Quarter 4.png" alt="Q4" width="120" height="80">' +
+        '<img src="https://fixture.invalid/Quarter%204.png" alt="Q4 Encoded">' +
+        '<img src="https://fixture.invalid/dir/Q 4.png?label=Final Report#fig 1" alt="QuerySpace">',
+      "received",
+      { remoteImages: true },
+    );
+    const renderedImgs = Array.from(spaceOnHost.querySelectorAll("img"));
+    assert.equal(renderedImgs.length, 3);
+    assert.equal(renderedImgs[0].getAttribute("src"), "https://fixture.invalid/Quarter%204.png");
+    assert.equal(renderedImgs[1].getAttribute("src"), "https://fixture.invalid/Quarter%204.png");
+    assert.equal(renderedImgs[2].getAttribute("src"), "https://fixture.invalid/dir/Q%204.png?label=Final%20Report#fig%201");
+    assert.equal(spaceOnReport.blockedRemoteImages, 0);
+    assert.equal(spaceOnReport.unsupportedImages, 0);
+
+    const spaceOffHost = document.createElement("div");
+    const spaceOffReport = s.append(
+      spaceOffHost,
+      '<img src="https://fixture.invalid/Quarter 4.png" alt="Q4" width="120" height="80">' +
+        '<img src="https://fixture.invalid/Quarter%204.png" alt="Q4 Encoded">',
+      "received",
+      { remoteImages: false },
+    );
+    assert.equal(spaceOffHost.querySelectorAll("img").length, 0);
+    assert.equal(spaceOffReport.blockedRemoteImages, 2);
+    assert.equal(spaceOffReport.unsupportedImages, 0);
+    assert.equal(spaceOffHost.querySelectorAll(".mail-image-hold").length, 1);
+
+    const previewHost = document.createElement("div");
+    const previewReport = s.append(
+      previewHost,
+      '<img src="https://fixture.invalid/Quarter 4.png" alt="Q4">',
+      "send-preview",
+      { remoteImages: true },
+    );
+    assert.equal(previewHost.querySelectorAll("img").length, 0);
+    assert.equal(previewReport.blockedRemoteImages, 1);
+    assert.equal(previewReport.unsupportedImages, 0);
+
+    // Control characters, non-ASCII whitespace, authority spaces, and dangerous schemes remain rejected
+    for (const badSrc of [
+      "javascript:alert(1)",
+      "vbscript:msgbox(1)",
+      "data:image/svg+xml;base64,PHN2Zz4=",
+      "https://fixture.invalid/Quarter\n4.png",
+      "https://fixture.invalid/Quarter\r\n4.png",
+      "https://fixture.invalid/Quarter\t4.png",
+      "https://fixture.invalid/Quarter\u00074.png",
+      "https://fixture.invalid/Quarter\u007f4.png",
+      "https://fixture.invalid/Quarter\u00a04.png",
+      "https://fixture .invalid/Quarter 4.png",
+    ]) {
+      const badHost = document.createElement("div");
+      const badReport = s.append(badHost, `<img src="${badSrc}" alt="Bad">`, "received", { remoteImages: true });
+      assert.equal(badHost.querySelectorAll("img").length, 0, `JSDOM must reject ${JSON.stringify(badSrc)}`);
+      assert.equal(badReport.blockedRemoteImages, 0, `JSDOM must not count blocked for ${JSON.stringify(badSrc)}`);
+      assert.equal(badReport.unsupportedImages, 1, `JSDOM must count unsupported for ${JSON.stringify(badSrc)}`);
+    }
+    // Pre-parsed DOM node with literal NUL (\u0000) bypasses HTML5 U+FFFD replacement and must still be rejected
+    const nulFrag = document.createDocumentFragment();
+    const nulImg = document.createElement("img");
+    nulImg.setAttribute("src", "https://fixture.invalid/Quarter\u00004.png");
+    nulFrag.appendChild(nulImg);
+    const nulHost = document.createElement("div");
+    const nulReport = s.append(nulHost, nulFrag, "received", { remoteImages: true });
+    assert.equal(nulHost.querySelectorAll("img").length, 0, "DOM NUL in src must be rejected");
+    assert.equal(nulReport.blockedRemoteImages, 0);
+    assert.equal(nulReport.unsupportedImages, 1);
+
+    // Valid wrapped base64 raster data URL still renders
+    const dataHost = document.createElement("div");
+    const dataReport = s.append(
+      dataHost,
+      '<img src="data:image/png;base64,iVBORw0KGgo=\nAAAA" alt="Inline">',
+      "received",
+      { remoteImages: false },
+    );
+    assert.equal(dataHost.querySelectorAll("img").length, 1);
+    assert.equal(dataHost.querySelector("img").getAttribute("src"), "data:image/png;base64,iVBORw0KGgo=AAAA");
+    assert.equal(dataReport.blockedRemoteImages, 0);
+    assert.equal(dataReport.unsupportedImages, 0);
   } finally {
     dom.window.close();
   }
@@ -862,6 +947,11 @@ function startStaticServer() {
       if (cleanUrl === "/favicon.ico") {
         res.writeHead(204);
         res.end();
+        return;
+      }
+      if ((req.url || "") === "/__fixture/Quarter%204.png") {
+        res.writeHead(200, { "Content-Type": "image/png" });
+        res.end(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lvkAAAAASUVORK5CYII=", "base64"));
         return;
       }
       if (cleanUrl === "/renderer/features-catalog.js" && !fs.existsSync(path.join(root, "renderer", "features-catalog.js"))) {
@@ -1140,6 +1230,58 @@ async function runCdpTests() {
       };
       scHost.remove();
 
+      // R18-W3 in real Chromium: spaces in valid remote image URLs & remote opt-out / send-preview blocking
+      const origin = window.location.origin;
+      const imgOnHost = document.createElement("div");
+      const imgOnRep = window.morrowMailSanitizer.append(
+        imgOnHost,
+        '<img src="' + origin + '/__fixture/Quarter 4.png" alt="Q4"><img src="' + origin + '/__fixture/Quarter%204.png" alt="Q4E">',
+        "received",
+        { remoteImages: true },
+      );
+      await Promise.all([...imgOnHost.querySelectorAll("img")].map((img) => (
+        img.complete
+          ? Promise.resolve()
+          : new Promise((resolve) => { img.addEventListener("load", resolve, { once: true }); img.addEventListener("error", resolve, { once: true }); })
+      )));
+      const imgOffHost = document.createElement("div");
+      const imgOffRep = window.morrowMailSanitizer.append(
+        imgOffHost,
+        '<img src="' + origin + '/__fixture/Quarter 4.png" alt="Q4" width="120" height="80">',
+        "received",
+        { remoteImages: false },
+      );
+      const imgSendHost = document.createElement("div");
+      const imgSendRep = window.morrowMailSanitizer.append(
+        imgSendHost,
+        '<img src="' + origin + '/__fixture/Quarter 4.png" alt="Q4">',
+        "send-preview",
+        { remoteImages: true },
+      );
+      const imgBadHost = document.createElement("div");
+      const imgBadRep = window.morrowMailSanitizer.append(
+        imgBadHost,
+        '<img src="javascript:alert(1)" alt="JS"><img src="https://fixture.invalid/Quarter\\t4.png" alt="Tab">',
+        "received",
+        { remoteImages: true },
+      );
+      const imgSpaceInfo = {
+        onSrcs: [...imgOnHost.querySelectorAll("img")].map((el) => el.getAttribute("src")),
+        onWidths: [...imgOnHost.querySelectorAll("img")].map((el) => el.naturalWidth),
+        onBlocked: imgOnRep.blockedRemoteImages,
+        onUnsupported: imgOnRep.unsupportedImages,
+        offImgs: imgOffHost.querySelectorAll("img").length,
+        offHolds: imgOffHost.querySelectorAll(".mail-image-hold").length,
+        offBlocked: imgOffRep.blockedRemoteImages,
+        offUnsupported: imgOffRep.unsupportedImages,
+        sendImgs: imgSendHost.querySelectorAll("img").length,
+        sendBlocked: imgSendRep.blockedRemoteImages,
+        sendUnsupported: imgSendRep.unsupportedImages,
+        badImgs: imgBadHost.querySelectorAll("img").length,
+        badBlocked: imgBadRep.blockedRemoteImages,
+        badUnsupported: imgBadRep.unsupportedImages,
+      };
+
       // Bug 6 in real Chromium layout: images not wrapped in .reader-direct-prose and keep 820px width
       const imgs = [...document.querySelectorAll("#reader .body img")];
       const imgWidths = imgs.map(img => Math.round(img.getBoundingClientRect().width));
@@ -1298,7 +1440,7 @@ async function runCdpTests() {
 
       return {
         firstOpen, openStateAfterDismiss, domCountAfterClose, secondOpen,
-        bgComputed, scInfo,
+        bgComputed, scInfo, imgSpaceInfo,
         imgWidths, imgInDirectProse, linkedAInDirectProse, proseWidths,
         winLayoutDetailsCount, winLayoutQuoteCount, winLayoutQuoteDepth, winLayoutQuoteText,
         plainEmptyPs, plainDetailsCount, plainQuotes, plainQuoteTexts, plainLightBar, plainDarkBar,
@@ -1322,6 +1464,25 @@ async function runCdpTests() {
       id: "mmail-p",
       color: "rgb(12, 34, 56)",
       bg: "rgb(200, 210, 220)",
+    });
+    assert.deepEqual(mainRes.imgSpaceInfo, {
+      onSrcs: [
+        `${baseUrl}/__fixture/Quarter%204.png`,
+        `${baseUrl}/__fixture/Quarter%204.png`,
+      ],
+      onWidths: [1, 1],
+      onBlocked: 0,
+      onUnsupported: 0,
+      offImgs: 0,
+      offHolds: 1,
+      offBlocked: 1,
+      offUnsupported: 0,
+      sendImgs: 0,
+      sendBlocked: 1,
+      sendUnsupported: 0,
+      badImgs: 0,
+      badBlocked: 0,
+      badUnsupported: 2,
     });
     assert.equal(mainRes.imgInDirectProse, false);
     assert.equal(mainRes.linkedAInDirectProse, false);
