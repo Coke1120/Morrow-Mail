@@ -748,6 +748,24 @@ async function testBug5SanitizerJsdom() {
     assert.equal(nulReport.blockedRemoteImages, 0);
     assert.equal(nulReport.unsupportedImages, 1);
 
+    // ReDoS regression: linear ASCII space trim + length cap rejects 60k-space src/href in milliseconds
+    const hugeSpaceUrl = "https://fixture.invalid/" + " ".repeat(60000) + "x.png";
+    const redosStart = performance.now();
+    assert.equal(s.href(hugeSpaceUrl), "");
+    const redosHost = document.createElement("div");
+    const redosReport = s.append(
+      redosHost,
+      `<img src="${hugeSpaceUrl}" alt="Huge"><a href="${hugeSpaceUrl}">Link</a>`,
+      "received",
+      { remoteImages: true },
+    );
+    const redosElapsedMs = performance.now() - redosStart;
+    assert.ok(redosElapsedMs < 500, `JSDOM ReDoS guard failed: took ${redosElapsedMs.toFixed(1)}ms`);
+    assert.equal(redosHost.querySelectorAll("img").length, 0);
+    assert.equal(redosHost.querySelectorAll("a").length, 0);
+    assert.equal(redosReport.blockedRemoteImages, 0);
+    assert.equal(redosReport.unsupportedImages, 1);
+
     // Valid wrapped base64 raster data URL still renders
     const dataHost = document.createElement("div");
     const dataReport = s.append(
@@ -1265,6 +1283,17 @@ async function runCdpTests() {
         "received",
         { remoteImages: true },
       );
+      const hugeUrl = "https://fixture.invalid/" + " ".repeat(60000) + "x.png";
+      const redosT0 = performance.now();
+      const hugeHref = window.morrowMailSanitizer.href(hugeUrl);
+      const imgRedosHost = document.createElement("div");
+      const imgRedosRep = window.morrowMailSanitizer.append(
+        imgRedosHost,
+        '<img src="' + hugeUrl + '" alt="Huge"><a href="' + hugeUrl + '">Link</a>',
+        "received",
+        { remoteImages: true },
+      );
+      const redosMs = performance.now() - redosT0;
       const imgSpaceInfo = {
         onSrcs: [...imgOnHost.querySelectorAll("img")].map((el) => el.getAttribute("src")),
         onWidths: [...imgOnHost.querySelectorAll("img")].map((el) => el.naturalWidth),
@@ -1280,6 +1309,12 @@ async function runCdpTests() {
         badImgs: imgBadHost.querySelectorAll("img").length,
         badBlocked: imgBadRep.blockedRemoteImages,
         badUnsupported: imgBadRep.unsupportedImages,
+        redosHref: hugeHref,
+        redosImgs: imgRedosHost.querySelectorAll("img").length,
+        redosLinks: imgRedosHost.querySelectorAll("a").length,
+        redosBlocked: imgRedosRep.blockedRemoteImages,
+        redosUnsupported: imgRedosRep.unsupportedImages,
+        redosFast: redosMs < 500,
       };
 
       // Bug 6 in real Chromium layout: images not wrapped in .reader-direct-prose and keep 820px width
@@ -1483,6 +1518,12 @@ async function runCdpTests() {
       badImgs: 0,
       badBlocked: 0,
       badUnsupported: 2,
+      redosHref: "",
+      redosImgs: 0,
+      redosLinks: 0,
+      redosBlocked: 0,
+      redosUnsupported: 1,
+      redosFast: true,
     });
     assert.equal(mainRes.imgInDirectProse, false);
     assert.equal(mainRes.linkedAInDirectProse, false);

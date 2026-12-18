@@ -390,6 +390,25 @@ function runMailHtmlSanitizerChecks() {
     assert.equal(unsafeMeta.unsupportedImages, 1, `Unsafe src must count as unsupportedImages: ${JSON.stringify(unsafeSrc)}`);
   }
 
+  // ReDoS regression: linear ASCII space trim + length cap must reject 60k-space src/href in milliseconds
+  const hugeSpaceUrl = "https://fixture.invalid/" + " ".repeat(60000) + "x.png";
+  const redosStart = performance.now();
+  assert.equal(sanitizer.href(hugeSpaceUrl), "");
+  assert.equal(sanitizer.href(" ".repeat(60000) + "x"), "");
+  const redosRoot = document.createElement("div");
+  const redosMeta = sanitizer.append(
+    redosRoot,
+    `<img src="${hugeSpaceUrl}" alt="Huge"><a href="${hugeSpaceUrl}">Link</a>`,
+    "received",
+    { remoteImages: true },
+  );
+  const redosElapsedMs = performance.now() - redosStart;
+  assert.ok(redosElapsedMs < 500, `Expected linear-time rejection for 60k-space URL, took ${redosElapsedMs.toFixed(1)}ms`);
+  assert.equal(redosRoot.querySelectorAll("img").length, 0);
+  assert.equal(redosRoot.querySelectorAll("a").length, 0);
+  assert.equal(redosMeta.blockedRemoteImages, 0);
+  assert.equal(redosMeta.unsupportedImages, 1);
+
   assert.match(
     sanitizer.parkStyles('<style foo>a{}</style bar="1"><p style="color:red">hi</p>'),
     /<p data-mail-style="color:red">hi<\/p>/,

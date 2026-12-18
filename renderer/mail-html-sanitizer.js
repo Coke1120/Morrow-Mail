@@ -73,11 +73,18 @@
     return "";
   }
 
-  function mailRemoteUrl(value) {
+  function mailTrimAsciiSpaces(value) {
     const raw = String(value || "");
-    if (/[\u0000-\u001f\u007f]/.test(raw)) return "";
-    const v = raw.replace(/^ +| +$/g, "");
-    if (!v || v.length > 2000) return "";
+    let start = 0;
+    let end = raw.length;
+    while (start < end && raw.charCodeAt(start) === 32) start += 1;
+    while (end > start && raw.charCodeAt(end - 1) === 32) end -= 1;
+    return start === 0 && end === raw.length ? raw : raw.slice(start, end);
+  }
+
+  function mailRemoteUrl(value) {
+    const v = mailTrimAsciiSpaces(value);
+    if (!v || v.length > 2000 || /[\u0000-\u001f\u007f]/.test(v)) return "";
     const match = v.match(/^(https?:\/\/[^/?#\s"'<>\\]+)([/?#][^"'<>]*)?$/i);
     if (!match) return "";
     const tail = match[2] ? match[2].replace(/ /g, "%20") : "";
@@ -94,13 +101,11 @@
   }
 
   function mailHref(value) {
-    const raw = String(value || "");
-    if (/[\u0000-\u001f\u007f]/.test(raw)) return "";
-    const v = raw.replace(/^ +| +$/g, "");
-    if (!v) return "";
+    const v = mailTrimAsciiSpaces(value);
+    if (!v || v.length > 2000 || /[\u0000-\u001f\u007f]/.test(v)) return "";
     const remote = mailRemoteUrl(v);
     if (remote) return remote;
-    if (/^mailto:[^\s"'<>]+$/i.test(v) && v.length <= 500) return v;
+    if (v.length <= 500 && /^mailto:[^\s"'<>]+$/i.test(v)) return v;
     return "";
   }
 
