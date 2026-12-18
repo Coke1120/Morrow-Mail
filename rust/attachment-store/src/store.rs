@@ -1354,17 +1354,7 @@ pub(crate) fn resolve_external_open_base(payload: &Value, allow_test_override: b
 }
 
 fn sanitize_upload_filename(raw: &str) -> String {
-    let base = PathStyle::native().basename(raw).trim();
-    let clean: String = base
-        .chars()
-        .filter(|c| !c.is_control() && *c != '\0')
-        .collect();
-    let clean = clean.trim();
-    if clean.is_empty() || clean == "." || clean == ".." {
-        "attachment".to_string()
-    } else {
-        clean.chars().take(240).collect()
-    }
+    filename::sanitize_leaf(raw, 240)
 }
 
 pub fn handle_fetch_attachment_bytes(
@@ -3800,5 +3790,43 @@ mod tests {
             handle_cancel_attachment_request(&mut host, &json!({ "requestId": "req-unknown" }))
                 .unwrap();
         assert_eq!(unknown, Value::Bool(false));
+    }
+
+    #[test]
+    fn r18_sanitize_upload_filename_normalizes_paths_controls_devices_and_utf8_bytes() {
+        assert_eq!(sanitize_upload_filename(r"..\..\secret.txt"), "secret.txt");
+        assert_eq!(sanitize_upload_filename(r"..\"), "attachment");
+        assert_eq!(sanitize_upload_filename(r"a/b\..\"), "attachment");
+        assert_eq!(
+            sanitize_upload_filename(r"C:\Users\bob\report.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(
+            sanitize_upload_filename("invoice\u{202e}fdp.exe"),
+            "invoicefdp.exe"
+        );
+        assert_eq!(sanitize_upload_filename("notes\x7f.txt"), "notes.txt");
+        assert_eq!(sanitize_upload_filename("CON.txt."), "_CON.txt");
+        assert_eq!(sanitize_upload_filename("NUL.2026.csv "), "_NUL.2026.csv");
+        assert_eq!(sanitize_upload_filename("report.pdf. . "), "report.pdf");
+        assert_eq!(sanitize_upload_filename("  \u{202e}\x7f  "), "attachment");
+
+        let long_cjk = format!("{}.pdf", "圖".repeat(100));
+        let clipped_cjk = sanitize_upload_filename(&long_cjk);
+        assert!(
+            clipped_cjk.len() <= 255,
+            "expected <= 255 UTF-8 bytes, got {}",
+            clipped_cjk.len()
+        );
+        assert!(clipped_cjk.ends_with(".pdf"), "lost ext: {clipped_cjk}");
+
+        let long_emoji = format!("{}.png", "😀".repeat(100));
+        let clipped_emoji = sanitize_upload_filename(&long_emoji);
+        assert!(
+            clipped_emoji.len() <= 255,
+            "expected <= 255 UTF-8 bytes, got {}",
+            clipped_emoji.len()
+        );
+        assert!(clipped_emoji.ends_with(".png"), "lost ext: {clipped_emoji}");
     }
 }
