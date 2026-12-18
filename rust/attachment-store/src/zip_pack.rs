@@ -1,20 +1,47 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Write};
 
+use unicode_normalization::UnicodeNormalization;
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 
-use crate::{Error, FILE_BYTES, ZIP_BYTES};
+use crate::{Error, FILE_BYTES, MIB, ZIP_BYTES};
 
 const NAME_LIMIT: usize = 120;
+const DOWNLOAD_NAME_MAX_CHARS: usize = 80;
+const DOWNLOAD_BASE_MAX_BYTES: usize = 240 - 4;
 const MAX_ENTRIES: usize = u16::MAX as usize;
+const ZIP_WIRE_MAX_BYTES: usize = ZIP_BYTES + 64 * MIB;
 
 pub struct ZipPart {
     pub name: String,
     pub data: Vec<u8>,
 }
 
+fn is_bidi_or_bom(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+fn is_stripped_control(c: char) -> bool {
+    c.is_control() || is_bidi_or_bom(c)
+}
+
 fn forbidden(c: char) -> bool {
-    c <= '\u{1f}' || r#"\/:*?"<>|"#.contains(c)
+    is_stripped_control(c) || r#"\/:*?"<>|"#.contains(c)
+}
+
+fn dedup_key(name: &str) -> String {
+    name.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .nfc()
+        .collect()
 }
 
 fn is_windows_device(name: &str) -> bool {
@@ -66,11 +93,11 @@ pub fn safe_zip_name(
         .unwrap_or("");
     let cleaned: String = raw_base
         .chars()
-        .filter(|&c| c > '\u{1f}')
+        .filter(|&c| !is_stripped_control(c))
         .map(|c| if forbidden(c) { '_' } else { c })
         .collect();
     let mut base = cleaned
-        .trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+        .trim_matches(|c: char| c.is_whitespace())
         .trim_end_matches([' ', '.'])
         .to_owned();
     if base.is_empty() {
@@ -97,7 +124,7 @@ pub fn safe_zip_name(
             candidate
         };
     }
-    let key = base.to_lowercase();
+    let key = dedup_key(&base);
     if used.insert(key.clone()) {
         return base;
     }
@@ -112,7 +139,7 @@ pub fn safe_zip_name(
         let stem = clip_utf16(stem, remaining.saturating_sub(ext.encode_utf16().count()));
         let mut candidate = format!("{stem}{suffix}{ext}");
         candidate.truncate(candidate.trim_end_matches([' ', '.']).len());
-        if used.insert(candidate.to_lowercase()) {
+        if used.insert(dedup_key(&candidate)) {
             return candidate;
         }
     }
@@ -121,8 +148,9 @@ pub fn safe_zip_name(
 pub fn zip_download_name(subject: &str) -> String {
     let cleaned: String = subject
         .chars()
+        .filter(|&c| !is_bidi_or_bom(c))
         .map(|c| {
-            if c <= '\u{1f}' || r#"\/:*?"<>|"#.contains(c) {
+            if c.is_control() || r#"\/:*?"<>|"#.contains(c) {
                 ' '
             } else {
                 c
@@ -133,9 +161,10 @@ pub fn zip_download_name(subject: &str) -> String {
     let base = if collapsed.is_empty() || collapsed == "." || collapsed == ".." {
         "attachments".to_string()
     } else {
-        let clipped: String = collapsed.chars().take(80).collect();
-        let trimmed = clipped.trim_end_matches(['.', ' ']).trim();
-        if trimmed.is_empty() {
+        let char_clipped: String = collapsed.chars().take(DOWNLOAD_NAME_MAX_CHARS).collect();
+        let byte_clipped = crate::filename::trim_to_bytes(&char_clipped, DOWNLOAD_BASE_MAX_BYTES);
+        let trimmed = byte_clipped.trim_end_matches(['.', ' ']).trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." || is_windows_device(trimmed) {
             "attachments".to_string()
         } else {
             trimmed.to_string()
@@ -200,7 +229,10 @@ pub fn pack_parts(
         .finish()
         .map_err(|_| Error::new("attachment", "Failed to finalize ZIP archive."))?
         .into_inner();
-    if bytes.len() > ZIP_BYTES + 64 * 1024 {
+    let max_zip_bytes =
+        (ZIP_BYTES + 64 * 1024 + parts.len().saturating_mul(1024) + total_uncompressed / 1024)
+            .min(ZIP_WIRE_MAX_BYTES);
+    if bytes.len() > max_zip_bytes {
         return Err(Error::new(
             "too-large",
             "These files exceed the combined ZIP limit.",
@@ -289,5 +321,83 @@ mod tests {
         let normal = safe_zip_name(&format!("{}a.txt", "b".repeat(120)), &mut used, &mut next);
         assert!(!normal.starts_with('_'));
         assert_eq!(normal.encode_utf16().count(), NAME_LIMIT);
+    }
+
+    #[test]
+    fn r18_zip_download_name_blocks_devices_bidi_del_and_bounds_utf8_bytes() {
+        assert_eq!(zip_download_name("CON"), "attachments.zip");
+        assert_eq!(zip_download_name("NUL.2026"), "attachments.zip");
+        assert_eq!(zip_download_name("COM¹.report"), "attachments.zip");
+        assert_eq!(zip_download_name("C\u{202e}ON"), "attachments.zip");
+        assert_eq!(zip_download_name("CON\x7f"), "attachments.zip");
+
+        let bidi = zip_download_name("invoice\u{202e}fdp.exe");
+        assert!(!bidi.contains('\u{202e}'), "BiDi leaked: {bidi}");
+        assert_eq!(bidi, "invoicefdp.exe.zip");
+
+        let del = zip_download_name("notes\x7f2026");
+        assert!(!del.contains('\x7f'), "DEL leaked: {del}");
+        assert!(del.ends_with(".zip"));
+
+        let emoji_zip = zip_download_name(&"😀".repeat(80));
+        assert!(
+            emoji_zip.len() <= 255,
+            "emoji zip name exceeded 255 UTF-8 bytes: {}",
+            emoji_zip.len()
+        );
+        assert!(emoji_zip.ends_with(".zip"));
+
+        let cjk_zip = zip_download_name(&"圖".repeat(80));
+        assert!(
+            cjk_zip.len() <= 255,
+            "CJK zip name exceeded 255 UTF-8 bytes: {}",
+            cjk_zip.len()
+        );
+        assert!(cjk_zip.ends_with(".zip"));
+    }
+
+    #[test]
+    fn r18_safe_zip_name_strips_bidi_del_and_deduplicates_nfc_nfd() {
+        let mut used = HashSet::new();
+        let mut next = HashMap::new();
+
+        let bidi = safe_zip_name("inv\u{202e}fdp.exe", &mut used, &mut next);
+        assert_eq!(bidi, "invfdp.exe");
+        let del = safe_zip_name("a\x7fb.txt", &mut used, &mut next);
+        assert_eq!(del, "ab.txt");
+        let disguised_device = safe_zip_name("C\u{202e}ON\x7f.txt", &mut used, &mut next);
+        assert_eq!(disguised_device, "_CON.txt");
+
+        let nfc = safe_zip_name("caf\u{00e9}.txt", &mut used, &mut next);
+        let nfd = safe_zip_name("cafe\u{0301}.txt", &mut used, &mut next);
+        let upper_nfd = safe_zip_name("CAFE\u{0301}.txt", &mut used, &mut next);
+        assert_eq!(nfc, "caf\u{00e9}.txt");
+        assert_ne!(nfd, "cafe\u{0301}.txt", "NFD must collide with NFC");
+        assert!(nfd.ends_with("-2.txt"), "got {nfd}");
+        assert!(upper_nfd.ends_with("-3.txt"), "got {upper_nfd}");
+    }
+
+    #[test]
+    fn r18_pack_parts_accepts_exact_128_mib_random_1024_entries() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_block = || {
+            let mut buf = Vec::with_capacity(128 * 1024);
+            for _ in 0..(128 * 1024 / 8) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                buf.extend_from_slice(&seed.to_le_bytes());
+            }
+            buf
+        };
+        let parts: Vec<ZipPart> = (0..1024)
+            .map(|i| ZipPart {
+                name: format!("random-entry-{i:04}.bin"),
+                data: next_block(),
+            })
+            .collect();
+        let packed = pack_parts(&parts, || false, |_, _| {})
+            .expect("exact 128 MiB random data across 1024 entries must not false-fail too-large");
+        assert!(packed.len() > ZIP_BYTES + 64 * 1024);
     }
 }

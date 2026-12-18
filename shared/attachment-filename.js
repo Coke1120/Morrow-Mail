@@ -22,8 +22,10 @@
 
   function proposed(stem, original) {
     if (typeof stem !== "string" || stem.length > 240) return "";
-    const { suffix } = parts(original);
-    if (!basenameOkay(stem) || (suffix && stem.toLowerCase().endsWith(suffix.toLowerCase()))) return "";
+    const { stem: originalStem, suffix } = parts(original);
+    const suffixLower = suffix.toLowerCase();
+    const originalRepeatsSuffix = Boolean(suffix) && originalStem.toLowerCase().endsWith(suffixLower);
+    if (!basenameOkay(stem) || (suffix && !originalRepeatsSuffix && stem.toLowerCase().endsWith(suffixLower))) return "";
     const name = stem + suffix;
     return basenameOkay(name) && (suffix || parts(name).suffix === "") ? name : "";
   }
