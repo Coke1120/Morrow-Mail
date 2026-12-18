@@ -13451,6 +13451,9 @@ fn plan_imap_move(
     dest_parent: &str,
     sep: &str,
 ) -> Result<ImapMovePlan, Value> {
+    if sep.is_empty() {
+        return Err(fail("invalid", "That folder name cannot be moved."));
+    }
     let Some(row) = folders.iter().find(|f| f.path == source_path) else {
         return Err(fail("not-found", "That folder is not in this mailbox."));
     };
@@ -13482,20 +13485,12 @@ fn plan_imap_move(
         }
     }
 
-    let known: HashSet<&str> = folders.iter().map(|r| r.path.as_str()).collect();
-    let mut current_parent = "";
-    let mut cursor = source_path;
-    while let Some(cut) = cursor.rfind(sep) {
-        if cut == 0 {
-            break;
-        }
-        let maybe = &cursor[..cut];
-        if known.contains(maybe) {
-            current_parent = maybe;
-            break;
-        }
-        cursor = maybe;
-    }
+    // Derive the immediate parent from the hierarchy delimiter so children under
+    // \Noselect / uncached parent nodes are not misclassified as top-level.
+    let current_parent = match source_path.rfind(sep) {
+        Some(pos) if pos > 0 => &source_path[..pos],
+        _ => "",
+    };
     if dest_parent == current_parent {
         return Err(fail("invalid", "This folder is already there."));
     }
@@ -13660,11 +13655,51 @@ fn imap_create_and_verify(
     }
 }
 
+struct ImapRenameFailure {
+    from: String,
+    reason: String,
+}
+
+struct ImapRenameResult {
+    server_paths: HashSet<String>,
+    failed_children: Vec<ImapRenameFailure>,
+    verify_list_failed: bool,
+}
+
+fn build_imap_move_partial_warning(source: &str, dest: &str, failed: &[Value]) -> String {
+    if failed.is_empty() {
+        return String::new();
+    }
+    let paths: Vec<&str> = failed
+        .iter()
+        .filter_map(|item| item.get("from").and_then(Value::as_str))
+        .collect();
+    if paths.len() == 1 {
+        format!(
+            "Moved “{source}” to “{dest}”, but sub-folder “{}” could not be moved and stayed at its original path.",
+            paths[0]
+        )
+    } else {
+        let preview: Vec<String> = paths.iter().take(3).map(|p| format!("“{p}”")).collect();
+        let suffix = if paths.len() > 3 {
+            format!(" (+{} more)", paths.len() - 3)
+        } else {
+            String::new()
+        };
+        format!(
+            "Moved “{source}” to “{dest}”, but {} sub-folders could not be moved and stayed at their original paths: {}{suffix}.",
+            paths.len(),
+            preview.join(", ")
+        )
+    }
+}
+
 fn imap_rename_and_verify(
     host: &mut dyn SpokeHost,
     account: &AccountRecord,
     plan: &ImapMovePlan,
-) -> Result<HashSet<String>, String> {
+    sep: &str,
+) -> Result<ImapRenameResult, String> {
     for step in &plan.renames {
         if has_imap_control_chars(&step.from) || has_imap_control_chars(&step.to) {
             return Err("Folder path contains unsupported control characters.".to_owned());
@@ -13746,59 +13781,134 @@ fn imap_rename_and_verify(
                 })
                 .collect();
 
+            if !server_paths.contains(&plan.next) {
+                let _ = wr
+                    .write_all(format!("A{tag_num:03} LOGOUT\r\n").as_bytes())
+                    .await;
+                let _ = wr.flush().await;
+                return Ok(ImapRenameResult {
+                    server_paths,
+                    failed_children: Vec::new(),
+                    verify_list_failed: false,
+                });
+            }
+
             // Some IMAP servers do not auto-rename inferior folders; rename remaining ones explicitly.
             let mut extra_renames = false;
+            let mut verify_list_failed = false;
+            let mut transport_aborted = false;
+            let mut failed_prefixes: Vec<String> = Vec::new();
+            let mut failed_children: Vec<ImapRenameFailure> = Vec::new();
             for step in plan.renames.iter().skip(1) {
-                if server_paths.contains(&step.from) && !server_paths.contains(&step.to) {
-                    let ctag = format!("A{tag_num:03}");
-                    tag_num += 1;
-                    let ccmd = format!(
-                        "{ctag} RENAME \"{}\" \"{}\"\r\n",
-                        escape_imap_quoted(&encode_imap_wire_mailbox(&step.from, utf8_accept)),
-                        escape_imap_quoted(&encode_imap_wire_mailbox(&step.to, utf8_accept))
-                    );
+                if server_paths.contains(&step.to) {
+                    continue;
+                }
+                if failed_prefixes
+                    .iter()
+                    .any(|prefix| step.from.starts_with(prefix))
+                {
+                    failed_children.push(ImapRenameFailure {
+                        from: step.from.clone(),
+                        reason: "Parent sub-folder could not be moved.".to_owned(),
+                    });
+                    continue;
+                }
+                if !server_paths.contains(&step.from) {
+                    failed_children.push(ImapRenameFailure {
+                        from: step.from.clone(),
+                        reason: "Sub-folder was not found on the mail server.".to_owned(),
+                    });
+                    continue;
+                }
+                if transport_aborted {
+                    failed_children.push(ImapRenameFailure {
+                        from: step.from.clone(),
+                        reason: "IMAP connection failed before moving this sub-folder.".to_owned(),
+                    });
+                    continue;
+                }
+                let ctag = format!("A{tag_num:03}");
+                tag_num += 1;
+                let ccmd = format!(
+                    "{ctag} RENAME \"{}\" \"{}\"\r\n",
+                    escape_imap_quoted(&encode_imap_wire_mailbox(&step.from, utf8_accept)),
+                    escape_imap_quoted(&encode_imap_wire_mailbox(&step.to, utf8_accept))
+                );
+                let io_res = async {
                     wr.write_all(ccmd.as_bytes())
                         .await
-                        .map_err(|_| ("rename", "IMAP child RENAME failed.".to_owned()))?;
+                        .map_err(|_| "IMAP child RENAME failed.".to_owned())?;
                     wr.flush()
                         .await
-                        .map_err(|_| ("rename", "IMAP child RENAME failed.".to_owned()))?;
-                    let (cok, _, _) = read_imap_tagged_bounded(&mut reader, &ctag)
-                        .await
-                        .map_err(|e| ("rename", e))?;
-                    if cok {
+                        .map_err(|_| "IMAP child RENAME failed.".to_owned())?;
+                    read_imap_tagged_bounded(&mut reader, &ctag).await
+                }
+                .await;
+                match io_res {
+                    Ok((true, _, _)) => {
                         extra_renames = true;
+                    }
+                    Ok((false, _, _)) => {
+                        failed_prefixes.push(format!("{}{sep}", step.from));
+                        failed_children.push(ImapRenameFailure {
+                            from: step.from.clone(),
+                            reason: "Mail server rejected moving this sub-folder.".to_owned(),
+                        });
+                    }
+                    Err(_) => {
+                        transport_aborted = true;
+                        failed_prefixes.push(format!("{}{sep}", step.from));
+                        failed_children.push(ImapRenameFailure {
+                            from: step.from.clone(),
+                            reason: "IMAP connection failed while moving this sub-folder."
+                                .to_owned(),
+                        });
                     }
                 }
             }
-            if extra_renames {
+            if extra_renames && !transport_aborted {
                 let ltag = format!("A{tag_num:03}");
                 tag_num += 1;
-                wr.write_all(format!("{ltag} LIST \"\" \"*\"\r\n").as_bytes())
-                    .await
-                    .map_err(|_| ("list", "IMAP LIST failed.".to_owned()))?;
-                wr.flush()
-                    .await
-                    .map_err(|_| ("list", "IMAP LIST failed.".to_owned()))?;
-                if let Ok((true, _, lines2)) = read_imap_tagged_bounded(&mut reader, &ltag).await {
-                    server_paths = lines2
-                        .iter()
-                        .filter_map(|line| {
-                            parse_imap_list_line_with_utf8(line, utf8_accept).map(|(p, _, _)| p)
-                        })
-                        .collect();
+                let list2_res = async {
+                    wr.write_all(format!("{ltag} LIST \"\" \"*\"\r\n").as_bytes())
+                        .await
+                        .map_err(|_| "IMAP LIST failed.".to_owned())?;
+                    wr.flush()
+                        .await
+                        .map_err(|_| "IMAP LIST failed.".to_owned())?;
+                    read_imap_tagged_bounded(&mut reader, &ltag).await
+                }
+                .await;
+                match list2_res {
+                    Ok((true, _, lines2)) => {
+                        server_paths = lines2
+                            .iter()
+                            .filter_map(|line| {
+                                parse_imap_list_line_with_utf8(line, utf8_accept).map(|(p, _, _)| p)
+                            })
+                            .collect();
+                    }
+                    Ok((false, _, _)) | Err(_) => {
+                        verify_list_failed = true;
+                    }
                 }
             }
 
-            let _ = wr
-                .write_all(format!("A{tag_num:03} LOGOUT\r\n").as_bytes())
-                .await;
-            let _ = wr.flush().await;
-            Ok(server_paths)
+            if !transport_aborted {
+                let _ = wr
+                    .write_all(format!("A{tag_num:03} LOGOUT\r\n").as_bytes())
+                    .await;
+                let _ = wr.flush().await;
+            }
+            Ok(ImapRenameResult {
+                server_paths,
+                failed_children,
+                verify_list_failed,
+            })
         });
 
         match res {
-            Ok(server_paths) => return Ok(server_paths),
+            Ok(rename_res) => return Ok(rename_res),
             Err(("auth", msg)) if retry.on_login_rejected(can_renew) => {
                 if !force_imap_oauth_retry(host, account, used_oauth_token.as_deref()) {
                     return Err(msg);
@@ -14095,8 +14205,8 @@ pub fn move_imap_folder(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let account_clone = account.clone();
     drop(db);
 
-    let server_paths = match imap_rename_and_verify(host, &account_clone, &plan) {
-        Ok(paths) => paths,
+    let rename_result = match imap_rename_and_verify(host, &account_clone, &plan, delimiter) {
+        Ok(res) => res,
         Err(err_msg) => return fail("PROVIDER_ERROR", &err_msg),
     };
 
@@ -14104,7 +14214,7 @@ pub fn move_imap_folder(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         Ok(c) => c,
         Err(err) => return err,
     };
-    if !server_paths.contains(&plan.next) {
+    if !rename_result.server_paths.contains(&plan.next) {
         return fail(
             "partial",
             "The server did not show the folder at its new path, so cached mail was left in place.",
@@ -14117,8 +14227,24 @@ pub fn move_imap_folder(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     };
     let has_messages = table_exists(&tx, "messages");
     let mut moved = Vec::new();
+    let mut failed = Vec::new();
     for step in &plan.renames {
-        if !server_paths.is_empty() && !server_paths.contains(&step.to) {
+        if !rename_result.server_paths.contains(&step.to) {
+            let reason = rename_result
+                .failed_children
+                .iter()
+                .find(|f| f.from == step.from)
+                .map(|f| f.reason.as_str())
+                .unwrap_or(if rename_result.verify_list_failed {
+                    "Could not verify sub-folder move on the mail server."
+                } else {
+                    "Sub-folder did not appear at the destination path on the mail server."
+                });
+            failed.push(json!({
+                "from": step.from,
+                "to": step.to,
+                "reason": reason,
+            }));
             continue;
         }
         let dest_exists: i64 = tx
@@ -14165,6 +14291,7 @@ pub fn move_imap_folder(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         return fail("mail_db", "Could not commit folder move transaction.");
     }
 
+    let warning = build_imap_move_partial_warning(&plan.source, &plan.next, &failed);
     let views = account_views(&db);
     host.emit_event(
         "mail:accountsUpdated",
@@ -14182,7 +14309,9 @@ pub fn move_imap_folder(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         "id": plan.next,
         "from": plan.source,
         "renames": moved.iter().map(|s| json!({ "from": s.from, "to": s.to })).collect::<Vec<_>>(),
-        "warning": "",
+        "partial": !failed.is_empty(),
+        "failed": failed,
+        "warning": warning,
     }))
 }
 
@@ -31676,6 +31805,475 @@ mod tests {
         assert!(missing_acct_ae.is_some());
         assert_eq!(err_acct_ae_after, None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_w3c_noselect_parent_allows_move_to_top_level_and_grandparent() {
+        use std::io::{BufRead as _, Write as _};
+        let make_folder = |path: &str, name: &str| crate::storage::FolderRecord {
+            path: path.to_owned(),
+            name: name.to_owned(),
+            well_known: None,
+            provider_id: None,
+            unread: 0,
+            total: 0,
+            uid_validity: 0,
+            uid_cursor: 0,
+            synced_at: None,
+            initial_sync_done: true,
+        };
+        let folders = vec![make_folder("NoSelectRoot/Child", "Child")];
+        let plan = plan_imap_move(&folders, "NoSelectRoot/Child", "", "/")
+            .expect("moving child under \\Noselect parent to top level must succeed");
+        assert_eq!(plan.next, "Child");
+        assert_eq!(plan.renames.len(), 1);
+        assert_eq!(plan.renames[0].from, "NoSelectRoot/Child");
+        assert_eq!(plan.renames[0].to, "Child");
+
+        // Intermediate \Noselect parent under a selectable root must not falsely match grandparent
+        let nested_folders = vec![
+            make_folder("NoSelectRoot", "NoSelectRoot"),
+            make_folder("NoSelectRoot/Sub/Child", "Child"),
+        ];
+        let nested_plan = plan_imap_move(
+            &nested_folders,
+            "NoSelectRoot/Sub/Child",
+            "NoSelectRoot",
+            "/",
+        )
+        .expect("moving out of intermediate \\Noselect parent to grandparent must succeed");
+        assert_eq!(nested_plan.next, "NoSelectRoot/Child");
+
+        // True top-level folder moving to top level remains blocked
+        let top_folders = vec![make_folder("TopOnly", "TopOnly")];
+        let already_err = plan_imap_move(&top_folders, "TopOnly", "", "/")
+            .err()
+            .unwrap();
+        assert_eq!(already_err["value"]["error"]["code"], "invalid");
+        assert_eq!(
+            already_err["value"]["error"]["message"],
+            "This folder is already there."
+        );
+
+        // End-to-end move_imap_folder through loopback IMAP server
+        let dir = std::env::temp_dir().join(format!("morrow-r17-w3c-noselect-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, created_at, auth_kind, mail_transport)
+                 VALUES ('im-ns', 'u@example.test', 'u@example.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', 100, 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known) VALUES
+                    ('im-ns', 'INBOX', 'Inbox', 'inbox'),
+                    ('im-ns', 'NoSelectRoot/Child', 'Child', NULL);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, date_iso, list_sort_ts) VALUES
+                    ('m-ns', 'im-ns', 'NoSelectRoot/Child', 7, 1, '2026-12-08T00:00:00Z', 100);"
+            )
+            .unwrap();
+        }
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let mut has_child_moved = false;
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK mock IMAP\r\n");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    if cmd.contains(" LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if cmd.contains(" RENAME \"NoSelectRoot/Child\" \"Child\"") {
+                        has_child_moved = true;
+                        let _ = s.write_all(format!("{tag} OK RENAME\r\n").as_bytes());
+                    } else if cmd.contains(" LIST \"\" \"*\"") {
+                        let _ = s.write_all(b"* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                        let _ = s.write_all(b"* LIST (\\Noselect) \"/\" \"NoSelectRoot\"\r\n");
+                        if has_child_moved {
+                            let _ = s.write_all(b"* LIST (\\HasNoChildren) \"/\" \"Child\"\r\n");
+                        } else {
+                            let _ = s.write_all(
+                                b"* LIST (\\HasNoChildren) \"/\" \"NoSelectRoot/Child\"\r\n",
+                            );
+                        }
+                        let _ = s.write_all(format!("{tag} OK LIST\r\n").as_bytes());
+                    } else if cmd.ends_with(" LOGOUT") {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let cfg = json!({ "imapPort": port, "nowMs": 1_000_000 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        set_online(true);
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([("im-ns".to_owned(), "pw-secret".to_owned())]),
+            events: Vec::new(),
+        };
+        let res = move_imap_folder(
+            &mut host,
+            &json!({ "accountId": "im-ns", "folderId": "NoSelectRoot/Child", "destinationId": "" }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        assert_eq!(res["value"]["data"]["id"], "Child", "{res}");
+        assert_eq!(res["value"]["data"]["warning"], "", "{res}");
+
+        let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+        let msg_fp: String = db
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'm-ns'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(msg_fp, "Child");
+        let new_folder_cnt: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'im-ns' AND path = 'Child'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_folder_cnt, 1);
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_w3c_move_imap_folder_reports_partial_warning_and_keeps_unmoved_child_state() {
+        use std::io::{BufRead as _, Write as _};
+        let dir = std::env::temp_dir().join(format!("morrow-r17-w3c-partial-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, created_at, auth_kind, mail_transport)
+                 VALUES ('im-part', 'u@example.test', 'u@example.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', 100, 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known) VALUES
+                    ('im-part', 'INBOX', 'Inbox', 'inbox'),
+                    ('im-part', 'Clients', 'Clients', NULL),
+                    ('im-part', 'Projects', 'Projects', NULL),
+                    ('im-part', 'Projects/Q1', 'Q1', NULL),
+                    ('im-part', 'Projects/Q4', 'Q4', NULL),
+                    ('im-part', 'Projects/Q4/2025', '2025', NULL);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, date_iso, list_sort_ts) VALUES
+                    ('m1', 'im-part', 'Projects', 1, 1, '2026-12-08T00:00:00Z', 100),
+                    ('m2', 'im-part', 'Projects/Q4', 2, 1, '2026-12-08T00:00:00Z', 101),
+                    ('m3', 'im-part', 'Projects/Q1', 3, 1, '2026-12-08T00:00:00Z', 102),
+                    ('m4', 'im-part', 'Projects/Q4/2025', 4, 1, '2026-12-08T00:00:00Z', 103);"
+            )
+            .unwrap();
+        }
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let cmds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cmds_srv = Arc::clone(&cmds);
+        let srv = std::thread::spawn(move || {
+            let mut mailboxes = vec![
+                "INBOX".to_owned(),
+                "Clients".to_owned(),
+                "Projects".to_owned(),
+                "Projects/Q1".to_owned(),
+                "Projects/Q4".to_owned(),
+                "Projects/Q4/2025".to_owned(),
+            ];
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK mock IMAP\r\n");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    cmds_srv.lock().unwrap().push(cmd.clone());
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    if cmd.contains(" LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if cmd.contains(" RENAME \"Projects\" \"Clients/Projects\"") {
+                        mailboxes.retain(|m| m != "Projects");
+                        mailboxes.push("Clients/Projects".to_owned());
+                        let _ = s.write_all(format!("{tag} OK RENAME parent\r\n").as_bytes());
+                    } else if cmd.contains(" RENAME \"Projects/Q1\" \"Clients/Projects/Q1\"") {
+                        mailboxes.retain(|m| m != "Projects/Q1");
+                        mailboxes.push("Clients/Projects/Q1".to_owned());
+                        let _ = s.write_all(format!("{tag} OK RENAME q1\r\n").as_bytes());
+                    } else if cmd.contains(" RENAME \"Projects/Q4\" \"Clients/Projects/Q4\"") {
+                        let _ = s.write_all(
+                            format!("{tag} NO [CANNOT] child rename failed\r\n").as_bytes(),
+                        );
+                    } else if cmd.contains(" LIST \"\" \"*\"") {
+                        for m in &mailboxes {
+                            let _ = s.write_all(
+                                format!("* LIST (\\HasNoChildren) \"/\" \"{m}\"\r\n").as_bytes(),
+                            );
+                        }
+                        let _ = s.write_all(format!("{tag} OK LIST\r\n").as_bytes());
+                    } else if cmd.ends_with(" LOGOUT") {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let cfg = json!({ "imapPort": port, "nowMs": 1_000_000 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        set_online(true);
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([("im-part".to_owned(), "pw-secret".to_owned())]),
+            events: Vec::new(),
+        };
+
+        let res = move_imap_folder(
+            &mut host,
+            &json!({ "accountId": "im-part", "folderId": "Projects", "destinationId": "Clients" }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        assert_eq!(res["value"]["data"]["id"], "Clients/Projects", "{res}");
+        assert_eq!(res["value"]["data"]["partial"], true, "{res}");
+        let warning = res["value"]["data"]["warning"].as_str().unwrap_or("");
+        assert!(
+            !warning.is_empty(),
+            "expected non-empty partial warning: {res}"
+        );
+        assert!(
+            warning.contains("Projects/Q4"),
+            "warning must name unmoved child: {res}"
+        );
+        assert!(
+            !warning.contains("Projects/Q1"),
+            "warning must not name moved child: {res}"
+        );
+
+        let renames = res["value"]["data"]["renames"].as_array().unwrap();
+        assert_eq!(renames.len(), 2, "{res}");
+        let failed = res["value"]["data"]["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 2, "{res}");
+        assert_eq!(failed[0]["from"], "Projects/Q4");
+        assert_eq!(failed[1]["from"], "Projects/Q4/2025");
+
+        let recorded_cmds = cmds.lock().unwrap();
+        assert!(
+            !recorded_cmds
+                .iter()
+                .any(|c| c.contains("RENAME \"Projects/Q4/2025\"")),
+            "must not orphan descendant when parent child rename fails: {recorded_cmds:?}"
+        );
+
+        let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+        let m1_fp: String = db
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'm1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let m2_fp: String = db
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'm2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let m3_fp: String = db
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'm3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let m4_fp: String = db
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'm4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(m1_fp, "Clients/Projects");
+        assert_eq!(m2_fp, "Projects/Q4");
+        assert_eq!(m3_fp, "Clients/Projects/Q1");
+        assert_eq!(m4_fp, "Projects/Q4/2025");
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_w3c_move_imap_folder_handles_dot_delimiter_and_child_stream_drop() {
+        use std::io::{BufRead as _, Write as _};
+        let dot_folders = vec![crate::storage::FolderRecord {
+            path: "NoSelectRoot.Child".to_owned(),
+            name: "Child".to_owned(),
+            well_known: None,
+            provider_id: None,
+            unread: 0,
+            total: 0,
+            uid_validity: 0,
+            uid_cursor: 0,
+            synced_at: None,
+            initial_sync_done: true,
+        }];
+        let dot_plan = plan_imap_move(&dot_folders, "NoSelectRoot.Child", "", ".")
+            .expect("dot-delimited child under \\Noselect parent must move to top level");
+        assert_eq!(dot_plan.next, "Child");
+
+        // Parent RENAME succeeds, then socket drops during child RENAME:
+        // parent move must still persist in SQLite while reporting partial warning for unmoved child.
+        let dir = std::env::temp_dir().join(format!("morrow-r17-w3c-drop-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, created_at, auth_kind, mail_transport)
+                 VALUES ('im-drop', 'u@example.test', 'u@example.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 465, 0, '/', 100, 'password', 'imap');
+                 INSERT INTO folders (account_id, path, name, well_known) VALUES
+                    ('im-drop', 'INBOX', 'Inbox', 'inbox'),
+                    ('im-drop', 'Clients', 'Clients', NULL),
+                    ('im-drop', 'Projects', 'Projects', NULL),
+                    ('im-drop', 'Projects/Q4', 'Q4', NULL);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, date_iso, list_sort_ts) VALUES
+                    ('md1', 'im-drop', 'Projects', 1, 1, '2026-12-08T00:00:00Z', 100),
+                    ('md2', 'im-drop', 'Projects/Q4', 2, 1, '2026-12-08T00:00:00Z', 101);"
+            )
+            .unwrap();
+        }
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let mut mailboxes = vec![
+                "INBOX".to_owned(),
+                "Clients".to_owned(),
+                "Projects".to_owned(),
+                "Projects/Q4".to_owned(),
+            ];
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"* OK mock IMAP\r\n");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    let tag = cmd.split_whitespace().next().unwrap_or("");
+                    if cmd.contains(" LOGIN ") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if cmd.contains(" RENAME \"Projects\" \"Clients/Projects\"") {
+                        mailboxes.retain(|m| m != "Projects");
+                        mailboxes.push("Clients/Projects".to_owned());
+                        let _ = s.write_all(format!("{tag} OK RENAME parent\r\n").as_bytes());
+                    } else if cmd.contains(" RENAME \"Projects/Q4\" \"Clients/Projects/Q4\"") {
+                        // Simulate abrupt connection drop mid-child RENAME
+                        break;
+                    } else if cmd.contains(" LIST \"\" \"*\"") {
+                        for m in &mailboxes {
+                            let _ = s.write_all(
+                                format!("* LIST (\\HasNoChildren) \"/\" \"{m}\"\r\n").as_bytes(),
+                            );
+                        }
+                        let _ = s.write_all(format!("{tag} OK LIST\r\n").as_bytes());
+                    } else if cmd.ends_with(" LOGOUT") {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = s.write_all(format!("{tag} OK\r\n").as_bytes());
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let cfg = json!({ "imapPort": port, "nowMs": 1_000_000 }).to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        set_online(true);
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::from([("im-drop".to_owned(), "pw-secret".to_owned())]),
+            events: Vec::new(),
+        };
+
+        let res = move_imap_folder(
+            &mut host,
+            &json!({ "accountId": "im-drop", "folderId": "Projects", "destinationId": "Clients" }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        assert_eq!(res["value"]["data"]["partial"], true, "{res}");
+        assert!(
+            res["value"]["data"]["warning"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Projects/Q4"),
+            "{res}"
+        );
+        assert_eq!(res["value"]["data"]["renames"].as_array().unwrap().len(), 1);
+        assert_eq!(res["value"]["data"]["failed"][0]["from"], "Projects/Q4");
+
+        let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+        let p1: String = db
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'md1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let p2: String = db
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'md2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(p1, "Clients/Projects");
+        assert_eq!(p2, "Projects/Q4");
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
