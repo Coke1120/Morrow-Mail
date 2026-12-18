@@ -135,9 +135,12 @@ fn inert_html(
 ) -> Result<(), ReceiptError> {
     const SPACE: &str =
         r"[\x09-\x0d\x20\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]";
+    static CSS_COMMENTS_OR_STRINGS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?s)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|/\*.*?\*/"#).unwrap()
+    });
     static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"(?:^|;){SPACE}*(?:display{SPACE}*:{SPACE}*none|visibility{SPACE}*:{SPACE}*hidden|mso-hide{SPACE}*:{SPACE}*all){SPACE}*(?:!important{SPACE}*)?(?:;|$)"
+            r"(?:^|;){SPACE}*(?:display{SPACE}*:{SPACE}*none|visibility{SPACE}*:{SPACE}*hidden|mso-hide{SPACE}*:{SPACE}*all){SPACE}*(?:!{SPACE}*important{SPACE}*)?(?:;|$)"
         )).unwrap()
     });
     #[derive(Default)]
@@ -172,7 +175,10 @@ fn inert_html(
                 let skip = parent.skip
                     || hidden
                     || OMITTED.split(' ').any(|item| item == tag)
-                    || style.is_some_and(|style| HIDDEN.is_match(&style.to_ascii_lowercase()));
+                    || style.is_some_and(|mut style| {
+                        style.make_ascii_lowercase();
+                        HIDDEN.is_match(&CSS_COMMENTS_OR_STRINGS.replace_all(&style, "${1} "))
+                    });
                 let pre = tag == "pre" || parent.pre;
                 let emit = !skip && ALLOWED.split(' ').any(|item| item == tag);
                 if emit {
@@ -363,6 +369,29 @@ mod tests {
         .unwrap();
         assert!(html.contains("(No subject)"));
         assert!(html.contains("收據 &amp; &lt;b&gt;\x01"));
+    }
+
+    #[test]
+    fn omits_hidden_preview_text_with_css_whitespace_and_comments() {
+        let mut output = String::new();
+        let mut events = vec![HtmlEvent::Text {
+            text: "Receipt total".into(),
+        }];
+        for style in ["display: none ! important", "display/*x*/:none"] {
+            events.extend([
+                HtmlEvent::Open {
+                    tag: "span".into(),
+                    hidden: false,
+                    style: Some(style.into()),
+                    colspan: None,
+                    rowspan: None,
+                },
+                HtmlEvent::Text { text: style.into() },
+                HtmlEvent::Close { tag: "span".into() },
+            ]);
+        }
+        inert_html(&mut output, events).unwrap();
+        assert_eq!(output, "Receipt total");
     }
 
     #[test]

@@ -277,8 +277,13 @@ fn fields(header: &str, strict: bool) -> Option<Fields> {
                 .and_then(|key| fields.get_mut(key))
                 .and_then(|values| values.last_mut())
             {
-                value.push(' ');
-                value.push_str(line.trim_matches(js_whitespace));
+                let continued = line.trim_matches(js_whitespace);
+                if !continued.is_empty() {
+                    if !value.is_empty() {
+                        value.push(' ');
+                    }
+                    value.push_str(continued);
+                }
             } else if strict {
                 return None;
             }

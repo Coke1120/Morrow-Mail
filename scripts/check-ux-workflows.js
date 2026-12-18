@@ -320,6 +320,95 @@ function runMailHtmlSanitizerChecks() {
   assert.equal(urlRoot.querySelector("table").getAttribute("background"), null);
   assert.equal(urlRoot.querySelector("div").style.getPropertyValue("background-image"), "");
 
+  // R18-W3: Spaces in valid remote image URLs are percent-encoded (not deleted),
+  // remote opt-out classifies them as blockedRemoteImages (not unsupportedImages),
+  // send-preview keeps remote images blocked, and control chars / unsafe schemes remain rejected.
+  const spaceOnRoot = document.createElement("div");
+  const spaceOnMeta = sanitizer.append(
+    spaceOnRoot,
+    '<img src="https://fixture.invalid/Quarter 4.png" alt="Q4" width="120" height="80">' +
+      '<img src="https://fixture.invalid/Quarter%204.png" alt="Q4 Encoded">',
+    "received",
+    { remoteImages: true },
+  );
+  const spaceOnImgs = spaceOnRoot.querySelectorAll("img");
+  assert.equal(spaceOnImgs.length, 2);
+  assert.equal(spaceOnImgs[0].src, "https://fixture.invalid/Quarter%204.png");
+  assert.equal(spaceOnImgs[1].src, "https://fixture.invalid/Quarter%204.png");
+  assert.equal(spaceOnMeta.blockedRemoteImages, 0);
+  assert.equal(spaceOnMeta.unsupportedImages, 0);
+
+  const spaceOffRoot = document.createElement("div");
+  const spaceOffMeta = sanitizer.append(
+    spaceOffRoot,
+    '<img src="https://fixture.invalid/Quarter 4.png" alt="Q4" width="120" height="80">' +
+      '<img src="https://fixture.invalid/Quarter%204.png" alt="Q4 Encoded">',
+    "received",
+    { remoteImages: false },
+  );
+  assert.equal(spaceOffRoot.querySelectorAll("img").length, 0);
+  assert.equal(spaceOffMeta.blockedRemoteImages, 2);
+  assert.equal(spaceOffMeta.unsupportedImages, 0);
+  assert.equal(spaceOffMeta.removedImages, 2);
+  assert.equal(spaceOffRoot.querySelectorAll(".mail-image-hold").length, 1);
+
+  const sendPreviewRoot = document.createElement("div");
+  const sendPreviewMeta = sanitizer.append(
+    sendPreviewRoot,
+    '<img src="https://fixture.invalid/Quarter 4.png" alt="Q4">' +
+      '<img src="https://fixture.invalid/Quarter%204.png" alt="Q4 Encoded">',
+    "send-preview",
+    { remoteImages: true },
+  );
+  assert.equal(sendPreviewRoot.querySelectorAll("img").length, 0);
+  assert.equal(sendPreviewMeta.blockedRemoteImages, 2);
+  assert.equal(sendPreviewMeta.unsupportedImages, 0);
+
+  for (const unsafeSrc of [
+    "javascript:alert(1)",
+    "vbscript:msgbox(1)",
+    "data:image/svg+xml;base64,PHN2Zz4=",
+    "data:text/html;base64,PHNjcmlwdD4=",
+    "https://fixture.invalid/Quarter\n4.png",
+    "https://fixture.invalid/Quarter\r\n4.png",
+    "https://fixture.invalid/Quarter\t4.png",
+    "https://fixture.invalid/Quarter\u00004.png",
+    "https://fixture.invalid/Quarter\u007f4.png",
+    "https://fixture.invalid/Quarter\u00a04.png",
+    "https://fixture .invalid/Quarter 4.png",
+    "\nhttps://fixture.invalid/Quarter 4.png",
+  ]) {
+    const unsafeRoot = document.createElement("div");
+    const unsafeMeta = sanitizer.append(
+      unsafeRoot,
+      `<img src="${unsafeSrc}" alt="Bad">`,
+      "received",
+      { remoteImages: true },
+    );
+    assert.equal(unsafeRoot.querySelectorAll("img").length, 0, `Expected rejected img src: ${JSON.stringify(unsafeSrc)}`);
+    assert.equal(unsafeMeta.blockedRemoteImages, 0, `Unsafe src must not count as blockedRemoteImages: ${JSON.stringify(unsafeSrc)}`);
+    assert.equal(unsafeMeta.unsupportedImages, 1, `Unsafe src must count as unsupportedImages: ${JSON.stringify(unsafeSrc)}`);
+  }
+
+  // ReDoS regression: linear ASCII space trim + length cap must reject 60k-space src/href in milliseconds
+  const hugeSpaceUrl = "https://fixture.invalid/" + " ".repeat(60000) + "x.png";
+  const redosStart = performance.now();
+  assert.equal(sanitizer.href(hugeSpaceUrl), "");
+  assert.equal(sanitizer.href(" ".repeat(60000) + "x"), "");
+  const redosRoot = document.createElement("div");
+  const redosMeta = sanitizer.append(
+    redosRoot,
+    `<img src="${hugeSpaceUrl}" alt="Huge"><a href="${hugeSpaceUrl}">Link</a>`,
+    "received",
+    { remoteImages: true },
+  );
+  const redosElapsedMs = performance.now() - redosStart;
+  assert.ok(redosElapsedMs < 500, `Expected linear-time rejection for 60k-space URL, took ${redosElapsedMs.toFixed(1)}ms`);
+  assert.equal(redosRoot.querySelectorAll("img").length, 0);
+  assert.equal(redosRoot.querySelectorAll("a").length, 0);
+  assert.equal(redosMeta.blockedRemoteImages, 0);
+  assert.equal(redosMeta.unsupportedImages, 1);
+
   assert.match(
     sanitizer.parkStyles('<style foo>a{}</style bar="1"><p style="color:red">hi</p>'),
     /<p data-mail-style="color:red">hi<\/p>/,

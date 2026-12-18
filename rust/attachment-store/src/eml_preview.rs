@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD as B64_STD, STANDARD_NO_PAD as B64_STD_NO_PAD},
+    Engine,
+};
 use serde_json::{json, Value};
 
 use crate::{js, Error};
@@ -81,7 +84,7 @@ pub fn parse(raw: &[u8]) -> Result<Value, Error> {
     }
 
     let mut collector = PreviewCollector::default();
-    collect_part(&top_headers, full_body, 0, &mut collector)?;
+    collect_part(&top_headers, full_body, 0, "text/plain", &mut collector)?;
 
     let from = clip_chars(
         &decode_rfc2047(top_headers.get("from").map(String::as_str).unwrap_or("")),
@@ -125,10 +128,27 @@ struct PreviewCollector {
     parts_visited: usize,
 }
 
+fn fallback_attachment_name(ct: &str) -> String {
+    match ct {
+        "message/rfc822" => "message.eml",
+        "application/pdf" => "attachment.pdf",
+        "application/zip" | "application/x-zip-compressed" => "attachment.zip",
+        "image/png" => "image.png",
+        "image/jpeg" => "image.jpg",
+        "image/gif" => "image.gif",
+        "image/webp" => "image.webp",
+        "text/calendar" => "invite.ics",
+        "text/csv" => "attachment.csv",
+        _ => "Unnamed attachment",
+    }
+    .to_string()
+}
+
 fn collect_part(
     headers: &HashMap<String, String>,
     body: &[u8],
     depth: usize,
+    default_ct: &str,
     out: &mut PreviewCollector,
 ) -> Result<(), Error> {
     if depth > MAX_DEPTH || out.parts_visited >= MAX_PARTS {
@@ -140,10 +160,10 @@ fn collect_part(
         headers
             .get("content-type")
             .map(String::as_str)
-            .unwrap_or("text/plain"),
+            .unwrap_or(default_ct),
     );
     let ct = if ct_raw.is_empty() {
-        "text/plain"
+        default_ct
     } else {
         ct_raw.as_str()
     };
@@ -153,11 +173,16 @@ fn collect_part(
             .get("boundary")
             .filter(|b| !b.is_empty() && b.len() <= MAX_BOUNDARY)
         {
+            let child_default_ct = if ct == "multipart/digest" {
+                "message/rfc822"
+            } else {
+                "text/plain"
+            };
             for part_bytes in split_multipart(body, boundary) {
                 if let Some((part_head_bytes, part_body)) = split_header_body(part_bytes) {
                     let part_head = decode_header_bytes(part_head_bytes);
                     let part_headers = parse_headers(&part_head);
-                    collect_part(&part_headers, part_body, depth + 1, out)?;
+                    collect_part(&part_headers, part_body, depth + 1, child_default_ct, out)?;
                 }
             }
             return Ok(());
@@ -174,26 +199,27 @@ fn collect_part(
             .map(String::as_str)
             .unwrap_or(""),
     );
-    let has_content_id = headers.contains_key("content-id");
+    let has_content_id = headers
+        .get("content-id")
+        .is_some_and(|value| !value.trim().is_empty());
     let filename = extract_param_name(&disp_params, "filename")
         .or_else(|| extract_param_name(&ct_params, "name"))
         .filter(|s| !s.is_empty());
 
-    let is_inline_related = disp_raw == "inline" && has_content_id;
+    let is_inline_cid_image =
+        has_content_id && disp_raw != "attachment" && ct.starts_with("image/");
+    let is_inline_related = (disp_raw == "inline" && has_content_id) || is_inline_cid_image;
     let is_nested_rfc822 = depth > 0 && ct == "message/rfc822";
-    let is_attachment =
-        disp_raw == "attachment" || is_nested_rfc822 || (filename.is_some() && !is_inline_related);
+    let is_non_body_part = !matches!(ct, "text/plain" | "text/html") && !is_inline_related;
+    let is_attachment = disp_raw == "attachment"
+        || is_nested_rfc822
+        || (filename.is_some() && !is_inline_related)
+        || is_non_body_part;
 
     if is_attachment {
         out.total_attachments += 1;
         if out.files.len() < MAX_ATTACHMENTS {
-            let name = filename.unwrap_or_else(|| {
-                if ct == "message/rfc822" {
-                    "message.eml".to_string()
-                } else {
-                    "Unnamed attachment".to_string()
-                }
-            });
+            let name = filename.unwrap_or_else(|| fallback_attachment_name(ct));
             out.files.push(clip_chars(&name, 512));
         }
         return Ok(());
@@ -216,6 +242,12 @@ fn collect_part(
 }
 
 fn split_header_body(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    if let Some(rest) = bytes.strip_prefix(b"\r\n") {
+        return Some((&[], rest));
+    }
+    if let Some(rest) = bytes.strip_prefix(b"\n") {
+        return Some((&[], rest));
+    }
     let mut i = 0;
     while i < bytes.len() {
         if i + 1 < bytes.len() && &bytes[i..i + 2] == b"\n\n" {
@@ -430,21 +462,37 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn bytes_to_windows1252(bytes: &[u8]) -> String {
+    const EXTENDED: [char; 32] = [
+        '€', '\u{fffd}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{fffd}', 'Ž',
+        '\u{fffd}', '\u{fffd}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ',
+        '\u{fffd}', 'ž', 'Ÿ',
+    ];
+    bytes
+        .iter()
+        .map(|&byte| match byte {
+            0x80..=0x9f => EXTENDED[(byte - 0x80) as usize],
+            _ => char::from(byte),
+        })
+        .collect()
+}
+
 fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
     let cs = charset.unwrap_or("utf-8").trim().to_ascii_lowercase();
-    if matches!(cs.as_str(), "iso-8859-1" | "latin1" | "latin-1") {
-        bytes_to_latin1(bytes)
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
+    match cs.as_str() {
+        "windows-1252" | "cp1252" | "windows_1252" | "x-cp1252" => bytes_to_windows1252(bytes),
+        "iso-8859-1" | "latin1" | "latin-1" | "iso_8859-1" => bytes_to_latin1(bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
 fn canonical_rfc2047_charset(charset: &str) -> String {
     let base = charset.split('*').next().unwrap_or(charset);
     match base.trim().to_ascii_lowercase().as_str() {
-        "" | "utf-8" | "utf8" => "utf-8".to_owned(),
+        "" | "utf-8" | "utf8" | "utf_8" => "utf-8".to_owned(),
         "us-ascii" | "ascii" => "us-ascii".to_owned(),
         "iso-8859-1" | "latin1" | "latin-1" | "iso_8859-1" => "iso-8859-1".to_owned(),
+        "windows-1252" | "cp1252" | "windows_1252" | "x-cp1252" => "windows-1252".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -466,7 +514,17 @@ fn parse_rfc2047_word(input: &str) -> Option<(&str, Vec<u8>, &str)> {
         return None;
     }
     let bytes = if transfer == b'B' {
-        B64_STD.decode(payload.as_bytes()).ok()?
+        if !payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            return None;
+        }
+        if payload.contains('=') {
+            B64_STD.decode(payload.as_bytes()).ok()?
+        } else {
+            B64_STD_NO_PAD.decode(payload.as_bytes()).ok()?
+        }
     } else {
         let replaced: Vec<u8> = payload
             .bytes()
@@ -670,7 +728,11 @@ pub fn parse_rfc2822_date_to_iso(raw: &str) -> Option<String> {
     } else {
         year_raw
     };
-    if !(1900..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1900..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)?
+    {
         return None;
     }
     let time_parts: Vec<&str> = tokens[3].split(':').collect();
@@ -728,8 +790,24 @@ fn parse_tz_offset(tz: &str) -> Option<i64> {
     }
 }
 
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    Some(match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    })
+}
+
 fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m)? {
         return None;
     }
     let y = y.checked_sub(i64::from(m <= 2))?;
@@ -1078,5 +1156,221 @@ Content-Type: multipart/mixed
 
 Body";
         assert!(parse(top_missing_boundary).is_err());
+    }
+
+    #[test]
+    fn r18_w2a_headerless_multipart_parts_preserve_body_and_prevent_header_spoof() {
+        let single_crlf = concat!(
+            "From: a@b.test\r\n",
+            "Subject: Headerless single\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n",
+            "--b1\r\n",
+            "\r\n",
+            "Hello from headerless part\r\n",
+            "--b1--\r\n"
+        );
+        let parsed_single = parse(single_crlf.as_bytes()).unwrap();
+        assert_eq!(parsed_single["textBody"], "Hello from headerless part");
+        assert_eq!(parsed_single["files"], json!([]));
+
+        let single_lf = concat!(
+            "From: a@b.test\n",
+            "Subject: Headerless LF\n",
+            "Content-Type: multipart/mixed; boundary=\"b1\"\n\n",
+            "--b1\n",
+            "\n",
+            "LF headerless body\n",
+            "--b1--\n"
+        );
+        let parsed_lf = parse(single_lf.as_bytes()).unwrap();
+        assert_eq!(parsed_lf["textBody"], "LF headerless body");
+
+        let multi_para = concat!(
+            "From: a@b.test\r\n",
+            "Subject: Headerless multi\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n",
+            "--b1\r\n",
+            "\r\n",
+            "First paragraph kept\r\n",
+            "\r\n",
+            "Second paragraph kept\r\n",
+            "--b1--\r\n"
+        );
+        let parsed_multi = parse(multi_para.as_bytes()).unwrap();
+        assert_eq!(
+            parsed_multi["textBody"],
+            "First paragraph kept\r\n\r\nSecond paragraph kept"
+        );
+
+        let spoof_body = concat!(
+            "From: a@b.test\r\n",
+            "Subject: Headerless spoof\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n",
+            "--b1\r\n",
+            "\r\n",
+            "Content-Disposition: attachment; filename=\"spoofed.pdf\"\r\n",
+            "\r\n",
+            "Actual body text\r\n",
+            "--b1--\r\n"
+        );
+        let parsed_spoof = parse(spoof_body.as_bytes()).unwrap();
+        assert_eq!(parsed_spoof["files"], json!([]));
+        assert_eq!(
+            parsed_spoof["textBody"],
+            "Content-Disposition: attachment; filename=\"spoofed.pdf\"\r\n\r\nActual body text"
+        );
+
+        // Negative: top-level message starting with blank line still fails (missing primary mail header)
+        let top_blank = b"\r\nFrom: a@b.test\r\nSubject: Hi\r\n\r\nBody";
+        assert!(parse(top_blank).is_err());
+    }
+
+    #[test]
+    fn r18_w2a_inline_cid_images_and_unnamed_non_text_attachments() {
+        let eml = concat!(
+            "From: a@b.test\r\n",
+            "Subject: CID and unnamed\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n",
+            "--b1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Main body\r\n",
+            "--b1\r\n",
+            "Content-Type: image/png; name=\"logo.png\"\r\n",
+            "Content-ID: <logo@example.com>\r\n\r\n",
+            "INLINEPNG\r\n",
+            "--b1\r\n",
+            "Content-Type: image/png\r\n",
+            "Content-Disposition: attachment; filename=\"explicit.png\"\r\n",
+            "Content-ID: <explicit@example.com>\r\n\r\n",
+            "ATTACHPNG\r\n",
+            "--b1\r\n",
+            "Content-Type: application/pdf\r\n\r\n",
+            "%PDF-1.4\r\n",
+            "--b1\r\n",
+            "Content-Type: application/octet-stream\r\n\r\n",
+            "RAWBIN\r\n",
+            "--b1\r\n",
+            "Content-Type: image/jpeg\r\n\r\n",
+            "NO_CID_JPG\r\n",
+            "--b1--\r\n"
+        );
+        let parsed = parse(eml.as_bytes()).unwrap();
+        assert_eq!(parsed["textBody"], "Main body");
+        assert_eq!(
+            parsed["files"],
+            json!([
+                "explicit.png",
+                "attachment.pdf",
+                "Unnamed attachment",
+                "image.jpg"
+            ])
+        );
+    }
+
+    #[test]
+    fn r18_w2a_multipart_digest_defaults_children_to_message_rfc822() {
+        let eml = concat!(
+            "From: list@b.test\r\n",
+            "Subject: Daily digest\r\n",
+            "Content-Type: multipart/digest; boundary=\"d1\"\r\n\r\n",
+            "--d1\r\n",
+            "Content-Description: Message 1\r\n\r\n",
+            "From: alice@b.test\r\nSubject: Inner 1\r\n\r\nHello 1\r\n",
+            "--d1\r\n",
+            "\r\n",
+            "From: bob@b.test\r\nSubject: Inner 2\r\n\r\nHello 2\r\n",
+            "--d1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Digest footer\r\n",
+            "--d1--\r\n"
+        );
+        let parsed = parse(eml.as_bytes()).unwrap();
+        assert_eq!(parsed["files"], json!(["message.eml", "message.eml"]));
+        assert_eq!(parsed["textBody"], "Digest footer");
+    }
+
+    #[test]
+    fn r18_w2a_windows1252_and_unpadded_rfc2047_b_words() {
+        // Windows-1252 in RFC 2047 header, RFC 2231 filename, and body
+        let eml = concat!(
+            "From: a@b.test\r\n",
+            "Subject: =?UTF-8?B?SGVsbG8?= =?windows-1252?Q?_Caf=E9_=80?= =?cp1252?Q?_=93ok=94?=\r\n",
+            "Content-Type: multipart/mixed; boundary=\"w1\"\r\n\r\n",
+            "--w1\r\n",
+            "Content-Type: text/plain; charset=windows-1252\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "Price: =80100 Caf=E9 =97 done\r\n",
+            "--w1\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename*=windows-1252''caf%E9_%80.pdf\r\n\r\n",
+            "PDF\r\n",
+            "--w1--\r\n"
+        );
+        let parsed = parse(eml.as_bytes()).unwrap();
+        assert_eq!(parsed["subject"], "Hello Café € “ok”");
+        assert_eq!(parsed["textBody"], "Price: €100 Café — done");
+        assert_eq!(parsed["files"], json!(["café_€.pdf"]));
+
+        // Adjacent unpadded + padded B-words decode cleanly without bit leakage
+        assert_eq!(decode_rfc2047("=?UTF-8?B?YWI?= =?UTF-8?B?Yw==?="), "abc");
+        assert_eq!(decode_rfc2047("=?UTF-8?B?YQ?="), "a");
+        assert_eq!(decode_rfc2047("=?utf-8?Q?=E4=B8?= =?utf_8?Q?=AD?="), "中");
+
+        // Negative: B-words with whitespace, invalid chars, bad length or stray '=' stay literal
+        assert_eq!(
+            decode_rfc2047("=?UTF-8?B?SGVs bG8=?="),
+            "=?UTF-8?B?SGVs bG8=?="
+        );
+        assert_eq!(
+            decode_rfc2047("=?UTF-8?B?bad word?="),
+            "=?UTF-8?B?bad word?="
+        );
+        assert_eq!(decode_rfc2047("=?UTF-8?B?A?="), "=?UTF-8?B?A?=");
+        assert_eq!(decode_rfc2047("=?UTF-8?B?YQ=a?="), "=?UTF-8?B?YQ=a?=");
+        assert_eq!(
+            decode_rfc2047("=?UTF-8?B?bad!chars?="),
+            "=?UTF-8?B?bad!chars?="
+        );
+    }
+
+    #[test]
+    fn r18_w2a_rfc2822_date_validates_calendar_days_and_leap_years() {
+        // Invalid calendar dates must return None rather than rolling over
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Sat, 31 Feb 2026 10:00:00 +0000"),
+            None
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Sun, 29 Feb 2026 10:00:00 +0000"),
+            None
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Thu, 29 Feb 1900 10:00:00 +0000"),
+            None
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Fri, 31 Apr 2026 10:00:00 +0000"),
+            None
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Fri, 00 Jan 2026 10:00:00 +0000"),
+            None
+        );
+        assert_eq!(days_from_civil(2026, 2, 31), None);
+        assert_eq!(days_from_civil(1900, 2, 29), None);
+
+        // Valid leap-year & month-end dates continue to parse
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Thu, 29 Feb 2024 10:00:00 +0000"),
+            Some("2024-02-29T10:00:00.000Z".to_owned())
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Tue, 29 Feb 2000 10:00:00 +0000"),
+            Some("2000-02-29T10:00:00.000Z".to_owned())
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Thu, 30 Apr 2026 10:00:00 +0000"),
+            Some("2026-04-30T10:00:00.000Z".to_owned())
+        );
     }
 }

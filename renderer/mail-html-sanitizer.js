@@ -73,30 +73,47 @@
     return "";
   }
 
+  function mailTrimAsciiSpaces(value) {
+    const raw = String(value || "");
+    let start = 0;
+    let end = raw.length;
+    while (start < end && raw.charCodeAt(start) === 32) start += 1;
+    while (end > start && raw.charCodeAt(end - 1) === 32) end -= 1;
+    return start === 0 && end === raw.length ? raw : raw.slice(start, end);
+  }
+
   function mailRemoteUrl(value) {
-    const v = String(value || "").trim();
+    const v = mailTrimAsciiSpaces(value);
     if (!v || v.length > 2000 || /[\u0000-\u001f\u007f]/.test(v)) return "";
-    if (!/^https?:\/\/[^/?#\s"'<>\\]+(?:[/?#][^\s"'<>]*)?$/i.test(v)) return "";
+    const match = v.match(/^(https?:\/\/[^/?#\s"'<>\\]+)([/?#][^"'<>]*)?$/i);
+    if (!match) return "";
+    const tail = match[2] ? match[2].replace(/ /g, "%20") : "";
+    if (/\s/.test(tail)) return "";
+    const normalized = match[1] + tail;
+    if (normalized.length > 2000) return "";
     const UrlCtor = (typeof window === "object" && window.URL) || globalThis.URL;
     if (typeof UrlCtor !== "function") return "";
     try {
-      const parsed = new UrlCtor(v);
-      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname && !/^\.+$/.test(parsed.hostname)) return v;
+      const parsed = new UrlCtor(normalized);
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname && !/^\.+$/.test(parsed.hostname)) return normalized;
     } catch {}
     return "";
   }
 
   function mailHref(value) {
-    const v = String(value || "").trim();
-    if (!v || /[\u0000-\u001f\u007f]/.test(v)) return "";
-    if (mailRemoteUrl(v)) return v;
-    if (/^mailto:[^\s"'<>]+$/i.test(v) && v.length <= 500) return v;
+    const v = mailTrimAsciiSpaces(value);
+    if (!v || v.length > 2000 || /[\u0000-\u001f\u007f]/.test(v)) return "";
+    const remote = mailRemoteUrl(v);
+    if (remote) return remote;
+    if (v.length <= 500 && /^mailto:[^\s"'<>]+$/i.test(v)) return v;
     return "";
   }
 
   function mailImageSrc(src, imagesOn) {
-    const value = String(src || "").replace(/\s+/g, "").trim();
-    if (mailRemoteUrl(value)) return imagesOn ? value : "";
+    const raw = String(src || "");
+    const remote = mailRemoteUrl(raw);
+    if (remote) return imagesOn ? remote : "";
+    const value = raw.replace(/\s+/g, "");
     if (/^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=]+$/i.test(value) && value.length <= 8000000) return value;
     return "";
   }
@@ -656,8 +673,9 @@
     }
     function placeImage(source, target) {
       const alt = String(source.getAttribute("alt") || "").slice(0, 300);
-      const shown = mailImageSrc(source.getAttribute("src"), imagesOn);
-      const remote = mailRemoteUrl(source.getAttribute("src"));
+      const rawSrc = source.getAttribute("src");
+      const remote = mailRemoteUrl(rawSrc);
+      const shown = mailImageSrc(rawSrc, imagesOn);
       const width = mailMeasure(source.getAttribute("width"));
       const height = mailMeasure(source.getAttribute("height"));
       if (shown) {
