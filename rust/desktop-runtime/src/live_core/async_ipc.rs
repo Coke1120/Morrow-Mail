@@ -148,6 +148,8 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
                     | "mail:snoozeThread"
                     | "mail:unsnoozeThread"
                     | "mail:cancelAttachmentRequest"
+                    | "mail:mboxStatus"
+                    | "mail:mboxCancel"
             )
         }
     }
@@ -355,5 +357,35 @@ impl ActiveSpokeGuard {
 impl Drop for ActiveSpokeGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mbox_status_and_cancel_use_main_fast_lane_while_start_stays_slow() {
+        assert!(!is_slow_spoke_channel(
+            Window::Main,
+            &json!({ "channel": "mail:mboxStatus", "payload": { "jobId": "job-1" } })
+        ));
+        assert!(!is_slow_spoke_channel(
+            Window::Main,
+            &json!({ "channel": "mail:mboxCancel", "payload": { "jobId": "job-1" } })
+        ));
+        assert!(is_slow_spoke_channel(
+            Window::Main,
+            &json!({ "channel": "mail:mboxStart", "payload": { "jobId": "job-1" } })
+        ));
+        assert!(is_slow_spoke_channel(
+            Window::Reader,
+            &json!({ "channel": "mail:mboxStatus", "payload": { "jobId": "job-1" } })
+        ));
+        assert!(is_slow_spoke_channel(
+            Window::Reader,
+            &json!({ "channel": "mail:mboxCancel", "payload": { "jobId": "job-1" } })
+        ));
     }
 }
