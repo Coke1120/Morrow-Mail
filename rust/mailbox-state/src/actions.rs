@@ -10,7 +10,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
 const SNOOZE_MAX_MS: i64 = 365 * 24 * 60 * 60 * 1000;
@@ -528,20 +528,51 @@ fn table_exists(conn: &Connection, table: &str) -> bool {
         > 0
 }
 
-fn folder_provider_id(conn: &Connection, account_id: &str, path: &str) -> String {
-    if path.is_empty() || !column_exists(conn, "folders", "provider_id") {
-        return path.to_string();
+fn load_gmail_labels_snapshot(
+    conn: &Connection,
+    account_id: &str,
+    gmail_id: &str,
+) -> Option<Value> {
+    if gmail_id.is_empty() || !table_exists(conn, "gmail_messages") {
+        return None;
     }
-    conn.query_row(
-        "SELECT COALESCE(NULLIF(TRIM(provider_id), ''), path) FROM folders WHERE account_id = ?1 AND path = ?2",
-        params![account_id, path],
-        |r| r.get::<_, String>(0),
-    )
-    .unwrap_or_else(|_| path.to_string())
+    let raw_json: Option<String> = conn
+        .query_row(
+            "SELECT labels_json FROM gmail_messages WHERE account_id = ?1 AND provider_id = ?2",
+            params![account_id, gmail_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    raw_json.map(|raw| match serde_json::from_str::<Vec<String>>(&raw) {
+        Ok(labels) => json!(labels),
+        Err(_) => Value::String(raw),
+    })
 }
 
-fn sync_gmail_labels_on_move(conn: &Connection, msg: &MessageRow, src_path: &str, dest_path: &str) {
-    let _ = try_sync_gmail_labels_on_move(conn, msg, src_path, dest_path);
+fn try_restore_gmail_labels_snapshot(
+    conn: &Connection,
+    account_id: &str,
+    gmail_id: &str,
+    snapshot: &Value,
+) -> rusqlite::Result<()> {
+    if gmail_id.is_empty() || !table_exists(conn, "gmail_messages") {
+        return Ok(());
+    }
+    let next_json = match snapshot {
+        Value::Array(_) => serde_json::to_string(snapshot).ok(),
+        Value::String(raw) => Some(raw.clone()),
+        _ => None,
+    };
+    let Some(labels_json) = next_json else {
+        return Ok(());
+    };
+    conn.execute(
+        "UPDATE gmail_messages SET labels_json = ?1 WHERE account_id = ?2 AND provider_id = ?3",
+        params![labels_json, account_id, gmail_id],
+    )?;
+    Ok(())
 }
 
 fn try_sync_gmail_labels_on_move(
@@ -550,7 +581,8 @@ fn try_sync_gmail_labels_on_move(
     src_path: &str,
     dest_path: &str,
 ) -> rusqlite::Result<()> {
-    if msg.gmail_id.is_empty()
+    if src_path == dest_path
+        || msg.gmail_id.is_empty()
         || !table_exists(conn, "gmail_messages")
         || account_exists(conn, &msg.account_id)
             .ok()
@@ -574,11 +606,8 @@ fn try_sync_gmail_labels_on_move(
         return Ok(());
     };
 
-    let src_label = folder_provider_id(conn, &msg.account_id, src_path);
-    let dest_label = folder_provider_id(conn, &msg.account_id, dest_path);
-    let src_well = folder_by_path(conn, &msg.account_id, src_path)
-        .map(|(_, w)| w.to_ascii_lowercase())
-        .unwrap_or_default();
+    let (src_label, src_well) = gmail_label_for_folder(conn, &msg.account_id, src_path);
+    let (dest_label, _) = gmail_label_for_folder(conn, &msg.account_id, dest_path);
 
     if !src_label.is_empty() && src_label != "__gmail_all__" && src_label != dest_label {
         labels.retain(|l| l != &src_label);
@@ -603,10 +632,6 @@ fn try_sync_gmail_labels_on_move(
         )?;
     }
     Ok(())
-}
-
-fn recompute_folder_counts(conn: &Connection, account_id: &str, folder_paths: &[&str]) {
-    let _ = try_recompute_folder_counts(conn, account_id, folder_paths);
 }
 
 fn try_recompute_folder_counts(
@@ -846,10 +871,6 @@ fn try_restore_message_row(conn: &Connection, row_val: &Value) -> rusqlite::Resu
     Ok(())
 }
 
-fn write_prior(conn: &Connection, action: &ActionRow) {
-    let _ = try_write_prior(conn, action);
-}
-
 fn try_write_prior(conn: &Connection, action: &ActionRow) -> rusqlite::Result<()> {
     let kind = action
         .intent
@@ -923,7 +944,11 @@ fn try_write_prior(conn: &Connection, action: &ActionRow) -> rusqlite::Result<()
         params![fp, uid, uv, is_draft, action.message_id],
     )?;
     if let Some(ref p) = prev {
-        try_sync_gmail_labels_on_move(conn, p, &p.folder_path, fp)?;
+        if let Some(gmail_snap) = action.prior.get("gmailLabels") {
+            try_restore_gmail_labels_snapshot(conn, &p.account_id, &p.gmail_id, gmail_snap)?;
+        } else {
+            try_sync_gmail_labels_on_move(conn, p, &p.folder_path, fp)?;
+        }
         try_recompute_folder_counts(conn, &p.account_id, &[p.folder_path.as_str(), fp])?;
     }
     Ok(())
@@ -1380,6 +1405,28 @@ fn accept_all(
 
             let current = row.unwrap();
             let transport = account_exists(conn, &current.account_id).ok().flatten();
+            let pre_source = cmd.source.clone().unwrap_or_else(|| source_of(&current));
+            let pre_source_uid = pre_source.get("uid").and_then(Value::as_i64).unwrap_or(0);
+            let restore_uid = cmd
+                .intent
+                .get("restore")
+                .and_then(|r| r.get("uid"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if kind == "undo" && transport.is_some() && pre_source_uid <= 0 && restore_uid > 0 {
+                if cmd.stop_batch {
+                    stopped = true;
+                }
+                outcomes.push(json!({
+                    "id": cmd.message_id,
+                    "status": "failed",
+                    "kind": kind,
+                    "error": "Message UID in the destination folder is unknown. Refresh before undoing.",
+                    "projection": display_of(Some(&current)),
+                    "generation": max_action_generation(conn, &cmd.message_id),
+                }));
+                continue;
+            }
             let gmail_archive = transport.as_deref() == Some("gmail_api")
                 && kind == "remove"
                 && matches!(
@@ -1391,6 +1438,7 @@ fn accept_all(
                 .into_iter()
                 .find(|a| matches!(a.phase.as_str(), "accepted" | "publishing"));
 
+            let mut just_opened_rw = false;
             if rw_conn.is_none() {
                 match open_rw_mail_db(profile_dir) {
                     Ok(opened) => {
@@ -1404,6 +1452,7 @@ fn accept_all(
                             started_tx = true;
                         }
                         rw_conn = Some(opened);
+                        just_opened_rw = true;
                     }
                     Err(err) => {
                         stopped = true;
@@ -1418,6 +1467,47 @@ fn accept_all(
                 }
             }
             let conn = rw_conn.as_ref().expect("rw_conn opened");
+            let (current, transport, gmail_archive, open) = if just_opened_rw {
+                let Some(fresh_row) = load_message(conn, &cmd.message_id).ok().flatten() else {
+                    if cmd.stop_batch {
+                        stopped = true;
+                    }
+                    outcomes.push(json!({
+                        "id": cmd.message_id,
+                        "status": "failed",
+                        "error": "Message or account is no longer available.",
+                        "kind": kind,
+                    }));
+                    continue;
+                };
+                if let Err(err_msg) = assert_identity_ready(conn, &cmd.message_id) {
+                    if cmd.stop_batch {
+                        stopped = true;
+                    }
+                    outcomes.push(json!({
+                        "id": cmd.message_id,
+                        "status": "failed",
+                        "kind": kind,
+                        "error": err_msg,
+                        "projection": display_of(Some(&fresh_row)),
+                        "generation": max_action_generation(conn, &cmd.message_id),
+                    }));
+                    continue;
+                }
+                let fresh_transport = account_exists(conn, &fresh_row.account_id).ok().flatten();
+                let fresh_gmail_archive = fresh_transport.as_deref() == Some("gmail_api")
+                    && kind == "remove"
+                    && matches!(
+                        cmd.intent.get("well").and_then(Value::as_str),
+                        Some("archive")
+                    );
+                let fresh_open = load_actions_for_message(conn, &cmd.message_id)
+                    .into_iter()
+                    .find(|a| matches!(a.phase.as_str(), "accepted" | "publishing"));
+                (fresh_row, fresh_transport, fresh_gmail_archive, fresh_open)
+            } else {
+                (current, transport, gmail_archive, open)
+            };
 
             if let Some(open_row) = open {
                 if open_row.phase == "accepted"
@@ -1467,7 +1557,14 @@ fn accept_all(
                 }
             }
 
-            let prior = prior_of(&current);
+            let mut prior = prior_of(&current);
+            if transport.as_deref() == Some("gmail_api") {
+                if let Some(labels_snap) =
+                    load_gmail_labels_snapshot(conn, &current.account_id, &current.gmail_id)
+                {
+                    prior["gmailLabels"] = labels_snap;
+                }
+            }
             let source = cmd.source.clone().unwrap_or_else(|| source_of(&current));
             let generation = max_action_generation(conn, &cmd.message_id) + 1;
             let act_id = next_id("act");
@@ -1475,7 +1572,8 @@ fn accept_all(
             let source_uid = source.get("uid").and_then(Value::as_i64).unwrap_or(0);
             let has_account = transport.is_some();
 
-            let settle_local = source_uid == 0 || !has_account;
+            let settle_local =
+                !has_account || (source_uid == 0 && (kind != "undo" || restore_uid == 0));
             let is_permanent_remove =
                 kind == "remove" && cmd.intent.get("permanent").and_then(Value::as_bool) == Some(true);
             let prior_row_json = if is_permanent_remove && !settle_local {
@@ -2516,6 +2614,34 @@ pub fn inspect_post_publish_state(
     Ok((true, newer))
 }
 
+fn resolved_move_uid_uv(
+    transport: &str,
+    src_folder: &str,
+    dest_path: &str,
+    fallback_uid: i64,
+    fallback_uv: i64,
+    new_uid: Option<i64>,
+    new_uid_validity: Option<i64>,
+) -> (i64, i64) {
+    if transport != "gmail_api" && src_folder != dest_path {
+        match new_uid {
+            Some(u) if u > 0 => (u, new_uid_validity.filter(|&uv| uv > 0).unwrap_or(0)),
+            _ => (0, 0),
+        }
+    } else {
+        let final_uid = match new_uid {
+            Some(u) if u > 0 => u,
+            Some(_) => 0,
+            None => fallback_uid,
+        };
+        let final_uv = match new_uid_validity {
+            Some(uv) if uv > 0 => uv,
+            _ => fallback_uv,
+        };
+        (final_uid, final_uv)
+    }
+}
+
 fn settle_action_on_conn(
     conn: &Connection,
     action: &ActionRow,
@@ -2568,11 +2694,14 @@ fn settle_action_on_conn(
                     read_undoable =
                         Value::Bool(changes_unread_to_read(&action.prior, &action.intent));
                     if let Some(ref msg) = msg_row {
-                        recompute_folder_counts(
+                        try_recompute_folder_counts(
                             conn,
                             &action.account_id,
                             &[msg.folder_path.as_str()],
-                        );
+                        )
+                        .map_err(|_| {
+                            StateError::new("mail_db", "Could not update folder counts.")
+                        })?;
                     }
                 }
                 conn.execute(
@@ -2583,7 +2712,8 @@ fn settle_action_on_conn(
             } else if kind == "remove"
                 && action.intent.get("permanent").and_then(Value::as_bool) == Some(true)
             {
-                recompute_folder_counts(conn, &action.account_id, &[src_folder.as_str()]);
+                try_recompute_folder_counts(conn, &action.account_id, &[src_folder.as_str()])
+                    .map_err(|_| StateError::new("mail_db", "Could not update folder counts."))?;
                 conn.execute(
                     "UPDATE mail_actions SET phase = 'closed', receipt = 'completed', prior_row_json = NULL WHERE id = ?1 AND phase IN ('accepted', 'publishing')",
                     [&action.id],
@@ -2601,15 +2731,15 @@ fn settle_action_on_conn(
                     .get("uidValidity")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                let final_uid = match new_uid {
-                    Some(u) if u > 0 => u,
-                    Some(_) => 0,
-                    None => restore_uid,
-                };
-                let final_uv = match new_uid_validity {
-                    Some(uv) if uv > 0 => uv,
-                    _ => restore_uv,
-                };
+                let (final_uid, final_uv) = resolved_move_uid_uv(
+                    &transport,
+                    &src_folder,
+                    &dest_path,
+                    restore_uid,
+                    restore_uv,
+                    new_uid,
+                    new_uid_validity,
+                );
                 let is_draft = restore.get("isDraft").and_then(Value::as_i64).unwrap_or(0);
                 let prev_msg = load_message(conn, &action.message_id).ok().flatten();
                 conn.execute(
@@ -2626,7 +2756,9 @@ fn settle_action_on_conn(
                             labels,
                         );
                     } else {
-                        sync_gmail_labels_on_move(conn, msg, &src_folder, &dest_path);
+                        try_sync_gmail_labels_on_move(conn, msg, &src_folder, &dest_path).map_err(
+                            |_| StateError::new("mail_db", "Could not update Gmail labels."),
+                        )?;
                     }
                 }
                 if let Some(op_id) = action.intent.get("opId").and_then(Value::as_str) {
@@ -2635,11 +2767,12 @@ fn settle_action_on_conn(
                         [op_id],
                     );
                 }
-                recompute_folder_counts(
+                try_recompute_folder_counts(
                     conn,
                     &action.account_id,
                     &[src_folder.as_str(), dest_path.as_str()],
-                );
+                )
+                .map_err(|_| StateError::new("mail_db", "Could not update folder counts."))?;
                 let dest_well = folder_by_path(conn, &action.account_id, &dest_path)
                     .map(|(_, w)| w)
                     .unwrap_or_default();
@@ -2670,15 +2803,15 @@ fn settle_action_on_conn(
                     .get("uidValidity")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                let final_uid = match new_uid {
-                    Some(u) if u > 0 => u,
-                    Some(_) => 0,
-                    None => source_uid,
-                };
-                let final_uv = match new_uid_validity {
-                    Some(uv) if uv > 0 => uv,
-                    _ => source_uv,
-                };
+                let (final_uid, final_uv) = resolved_move_uid_uv(
+                    &transport,
+                    &src_folder,
+                    &dest_path,
+                    source_uid,
+                    source_uv,
+                    new_uid,
+                    new_uid_validity,
+                );
                 let is_draft =
                     if action.intent.get("destWell").and_then(Value::as_str) == Some("drafts") {
                         1
@@ -2703,7 +2836,9 @@ fn settle_action_on_conn(
                 }
                 if let Some(msg) = load_message(conn, &action.message_id)? {
                     let same_gmail = transport == "gmail_api" && src_folder == dest_path;
-                    if !same_gmail {
+                    let missing_remote_move_uid =
+                        transport != "gmail_api" && src_folder != dest_path && final_uid <= 0;
+                    if !same_gmail && !missing_remote_move_uid {
                         undo_op_id = remember_move_op_with_dest(
                             conn,
                             &msg,
@@ -2715,11 +2850,12 @@ fn settle_action_on_conn(
                         );
                     }
                 }
-                recompute_folder_counts(
+                try_recompute_folder_counts(
                     conn,
                     &action.account_id,
                     &[src_folder.as_str(), dest_path.as_str()],
-                );
+                )
+                .map_err(|_| StateError::new("mail_db", "Could not update folder counts."))?;
                 let dest_well = folder_by_path(conn, &action.account_id, &dest_path)
                     .map(|(_, w)| w)
                     .unwrap_or_default();
@@ -2753,7 +2889,8 @@ fn settle_action_on_conn(
             })
         }
         MailActionSettlementKind::Failed { error } => {
-            write_prior(conn, action);
+            try_write_prior(conn, action)
+                .map_err(|_| StateError::new("mail_db", "Could not restore mail state."))?;
             conn.execute(
                 "UPDATE mail_actions SET phase = 'closed', receipt = 'failed', error = ?1, prior_row_json = NULL WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
                 params![error, action.id],
@@ -2771,7 +2908,8 @@ fn settle_action_on_conn(
             })
         }
         MailActionSettlementKind::Unknown { error } => {
-            write_prior(conn, action);
+            try_write_prior(conn, action)
+                .map_err(|_| StateError::new("mail_db", "Could not restore mail state."))?;
             conn.execute(
                 "UPDATE mail_actions SET phase = 'closed', receipt = 'unknown', error = ?1, prior_row_json = NULL WHERE id = ?2 AND phase IN ('accepted', 'publishing')",
                 params![error, action.id],
@@ -2861,11 +2999,19 @@ pub fn settle_claimed_action(
     outcome: MailActionSettlementKind,
     emit: &mut dyn FnMut(&str, Value),
 ) -> Result<Option<Value>, StateError> {
-    let conn = open_rw_mail_db(profile_dir)?;
+    let mut conn = open_rw_mail_db(profile_dir)?;
     if !table_exists(&conn, "mail_actions") {
         return Ok(None);
     }
-    let row = conn
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| {
+            StateError::new(
+                "mail_db",
+                "Could not start mail action settlement transaction.",
+            )
+        })?;
+    let row = tx
         .query_row(
             "SELECT id, batch_id, message_id, account_id, generation, intent_json, prior_json, prior_row_json, source_json, phase, receipt
              FROM mail_actions WHERE id = ?1",
@@ -2901,7 +3047,9 @@ pub fn settle_claimed_action(
         return Err(StateError::new("conflict", "Mail action already settled."));
     }
 
-    let settled_outcome = settle_action_on_conn(&conn, &action, &source, outcome)?;
+    let settled_outcome = settle_action_on_conn(&tx, &action, &source, outcome)?;
+    tx.commit()
+        .map_err(|_| StateError::new("mail_db", "Could not commit mail action settlement."))?;
 
     let op_ids: Vec<String> = settled_outcome
         .get("opId")
@@ -3132,5 +3280,421 @@ mod tests {
         }
         assert!(parse_iso8601_millis("9999-12-31T23:59:59.999Z").is_some());
         assert!(parse_iso8601_millis("0000-01-01T00:00:00.000Z").is_some());
+    }
+
+    fn init_r17_actions_db(dir: &Path) -> Connection {
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, mail_transport TEXT);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT DEFAULT '', well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, thread_id TEXT DEFAULT '', uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 0, rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE gmail_messages (account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL, PRIMARY KEY (account_id, provider_id));",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn r17_w3a_imap_move_missing_new_uid_clears_stale_source_and_blocks_local_undo() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r17-w3a-bug5-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch(
+                "INSERT INTO accounts VALUES ('im1', 'imap');
+                 INSERT INTO folders (account_id, path, well_known, unread, total) VALUES
+                   ('im1', 'INBOX', 'inbox', 0, 3),
+                   ('im1', 'Trash', 'deleteditems', 0, 0);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity) VALUES
+                   ('m1', 'im1', 'INBOX', 101, 10),
+                   ('m2', 'im1', 'INBOX', 202, 10),
+                   ('m3', 'im1', 'INBOX', 303, 10);",
+            )
+            .unwrap();
+        }
+
+        // Case A: new_uid = Some(0) must NOT store source_uv or a uid=0 opId, and undoRemoval with uid=0 must NOT settle locally.
+        let del1 = handle_action(
+            &dir,
+            "mail:delete",
+            &json!({ "emailId": "m1" }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let act1 = del1["pending"][0]["actionId"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            claim_pending_action(&dir, &act1, &mut |_, _| {}).unwrap(),
+            ClaimActionOutcome::Claimed(_)
+        ));
+        let s1 = settle_claimed_action(
+            &dir,
+            &act1,
+            MailActionSettlementKind::Completed {
+                new_uid: Some(0),
+                new_uid_validity: Some(0),
+                gmail_labels: None,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            s1["opId"].is_null(),
+            "missing COPYUID must not emit broken opId: {s1}"
+        );
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            let (fp, uid, uv): (String, i64, i64) = conn
+                .query_row(
+                    "SELECT folder_path, uid, uid_validity FROM messages WHERE id = 'm1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((fp.as_str(), uid, uv), ("Trash", 0, 0));
+            conn.execute(
+                "INSERT INTO ops (id, payload_json) VALUES (?1, ?2)",
+                params![
+                    "op-zero-uid",
+                    json!({
+                        "moves": [{
+                            "id": "m1",
+                            "accountId": "im1",
+                            "folderPath": "INBOX",
+                            "uid": 101,
+                            "uidValidity": 10,
+                            "isDraft": 0,
+                            "destination": { "folderPath": "Trash", "uid": 0, "uidValidity": 0 }
+                        }]
+                    })
+                    .to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        let undo1 = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "opIds": ["op-zero-uid"] }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(undo1["pending"].as_array().unwrap().is_empty(), "{undo1}");
+        assert_eq!(undo1["outcomes"][0]["status"], "failed", "{undo1}");
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            let fp: String = conn
+                .query_row(
+                    "SELECT folder_path FROM messages WHERE id = 'm1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(fp, "Trash", "failed undo must leave m1 in Trash");
+        }
+
+        // Case B: new_uid = None on IMAP cross-folder move must NOT retain stale source UID/UV or emit opId.
+        let del2 = handle_action(
+            &dir,
+            "mail:delete",
+            &json!({ "emailId": "m2" }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let act2 = del2["pending"][0]["actionId"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            claim_pending_action(&dir, &act2, &mut |_, _| {}).unwrap(),
+            ClaimActionOutcome::Claimed(_)
+        ));
+        let s2 = settle_claimed_action(
+            &dir,
+            &act2,
+            MailActionSettlementKind::Completed {
+                new_uid: None,
+                new_uid_validity: None,
+                gmail_labels: None,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            s2["opId"].is_null(),
+            "missing new_uid must not emit opId with source UID: {s2}"
+        );
+        {
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            let (fp, uid, uv): (String, i64, i64) = conn
+                .query_row(
+                    "SELECT folder_path, uid, uid_validity FROM messages WHERE id = 'm2'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((fp.as_str(), uid, uv), ("Trash", 0, 0));
+        }
+
+        // Case C: valid new_uid > 0 still preserves undoRemoval flow.
+        let del3 = handle_action(
+            &dir,
+            "mail:delete",
+            &json!({ "emailId": "m3" }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let act3 = del3["pending"][0]["actionId"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            claim_pending_action(&dir, &act3, &mut |_, _| {}).unwrap(),
+            ClaimActionOutcome::Claimed(_)
+        ));
+        let s3 = settle_claimed_action(
+            &dir,
+            &act3,
+            MailActionSettlementKind::Completed {
+                new_uid: Some(903),
+                new_uid_validity: Some(77),
+                gmail_labels: None,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        let op3 = s3["opId"].as_str().unwrap().to_owned();
+        let undo3 = handle_action(
+            &dir,
+            "mail:undoRemoval",
+            &json!({ "opIds": [op3] }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(undo3["pending"].as_array().unwrap().len(), 1, "{undo3}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_w3a_gmail_move_rollback_restores_preexisting_labels_snapshot() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-r17-w3a-bug6-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch(
+                "INSERT INTO accounts VALUES ('g1', 'gmail_api');
+                 INSERT INTO folders (account_id, path, well_known, provider_id) VALUES
+                   ('g1', 'INBOX', 'inbox', 'INBOX'),
+                   ('g1', 'Work', '', 'Label_Work'),
+                   ('g1', 'Trash', 'deleteditems', 'TRASH');
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, gmail_id) VALUES
+                   ('gm1', 'g1', 'INBOX', 1, 1, 'gm-1'),
+                   ('gm2', 'g1', 'INBOX', 2, 1, 'gm-2');
+                 INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES
+                   ('g1', 'gm-1', '[\"INBOX\",\"Label_Work\"]'),
+                   ('g1', 'gm-2', '[\"INBOX\",\"Label_Work\",\"STARRED\"]');",
+            )
+            .unwrap();
+        }
+
+        let mv = handle_action(
+            &dir,
+            "mail:moveToFolder",
+            &json!({ "emailId": "gm1", "targetFolderId": "Work" }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let act_id = mv["pending"][0]["actionId"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            claim_pending_action(&dir, &act_id, &mut |_, _| {}).unwrap(),
+            ClaimActionOutcome::Claimed(_)
+        ));
+        let _ = settle_claimed_action(
+            &dir,
+            &act_id,
+            MailActionSettlementKind::Failed {
+                error: "500".into(),
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        let del = handle_action(
+            &dir,
+            "mail:delete",
+            &json!({ "emailId": "gm2" }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let act_del = del["pending"][0]["actionId"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            claim_pending_action(&dir, &act_del, &mut |_, _| {}).unwrap(),
+            ClaimActionOutcome::Claimed(_)
+        ));
+        let _ = settle_claimed_action(
+            &dir,
+            &act_del,
+            MailActionSettlementKind::Unknown {
+                error: "timeout".into(),
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let fp1: String = conn
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'gm1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let labels1_raw: String = conn
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'g1' AND provider_id = 'gm-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let labels1: Vec<String> = serde_json::from_str(&labels1_raw).unwrap();
+        assert_eq!(fp1, "INBOX");
+        assert_eq!(
+            labels1,
+            vec!["INBOX".to_string(), "Label_Work".to_string()],
+            "rollback must restore preexisting Label_Work: {labels1:?}"
+        );
+
+        let fp2: String = conn
+            .query_row(
+                "SELECT folder_path FROM messages WHERE id = 'gm2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let labels2_raw: String = conn
+            .query_row(
+                "SELECT labels_json FROM gmail_messages WHERE account_id = 'g1' AND provider_id = 'gm-2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let labels2: Vec<String> = serde_json::from_str(&labels2_raw).unwrap();
+        assert_eq!(fp2, "INBOX");
+        assert_eq!(
+            labels2,
+            vec![
+                "INBOX".to_string(),
+                "Label_Work".to_string(),
+                "STARRED".to_string()
+            ],
+            "unknown rollback must restore preexisting labels snapshot: {labels2:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_w3a_settle_claimed_action_concurrent_preserves_folder_unread_counts() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base_dir = std::env::temp_dir().join(format!("morrow-r17-w3a-bug7-{unique}"));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+
+        for trial in 0..200 {
+            let dir = base_dir.join(format!("t{trial}"));
+            fs::create_dir_all(&dir).unwrap();
+            {
+                let conn = init_r17_actions_db(&dir);
+                conn.execute_batch(
+                    "INSERT INTO accounts VALUES ('im1', 'imap');
+                     INSERT INTO folders (account_id, path, well_known, unread, total) VALUES
+                       ('im1', 'INBOX', 'inbox', 2, 2);
+                     INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, unread) VALUES
+                       ('m1', 'im1', 'INBOX', 1, 1, 1),
+                       ('m2', 'im1', 'INBOX', 2, 1, 1);",
+                )
+                .unwrap();
+            }
+            let r1 = handle_action(
+                &dir,
+                "mail:markRead",
+                &json!({ "emailId": "m1", "isRead": true }),
+                &mut |_, _| {},
+            )
+            .unwrap();
+            let act1 = r1["pending"][0]["actionId"].as_str().unwrap().to_owned();
+            assert!(matches!(
+                claim_pending_action(&dir, &act1, &mut |_, _| {}).unwrap(),
+                ClaimActionOutcome::Claimed(_)
+            ));
+
+            let settle_kind = if trial % 4 == 0 {
+                MailActionSettlementKind::Failed {
+                    error: "reject".into(),
+                }
+            } else {
+                MailActionSettlementKind::Completed {
+                    new_uid: None,
+                    new_uid_validity: None,
+                    gmail_labels: None,
+                }
+            };
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let b1 = std::sync::Arc::clone(&barrier);
+            let b2 = std::sync::Arc::clone(&barrier);
+            let d1 = dir.clone();
+            let d2 = dir.clone();
+            let a1 = act1.clone();
+            std::thread::scope(|s| {
+                let h1 = s.spawn(move || {
+                    b1.wait();
+                    settle_claimed_action(&d1, &a1, settle_kind, &mut |_, _| {})
+                });
+                let h2 = s.spawn(move || {
+                    b2.wait();
+                    handle_action(
+                        &d2,
+                        "mail:markRead",
+                        &json!({ "emailId": "m2", "isRead": true }),
+                        &mut |_, _| {},
+                    )
+                });
+                h1.join().unwrap().unwrap();
+                h2.join().unwrap().unwrap();
+            });
+
+            let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+            let (actual_total, actual_unread): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(unread), 0) FROM messages WHERE account_id = 'im1' AND folder_path = 'INBOX'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let (cached_total, cached_unread): (i64, i64) = conn
+                .query_row(
+                    "SELECT total, unread FROM folders WHERE account_id = 'im1' AND path = 'INBOX'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            assert_eq!(
+                (cached_total, cached_unread),
+                (actual_total, actual_unread),
+                "folder counts drifted at trial={trial}"
+            );
+        }
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }
