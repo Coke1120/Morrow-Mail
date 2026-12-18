@@ -147,6 +147,17 @@
     return { total, offsets };
   }
 
+  function stickyChromeHeight(scroll) {
+    let total = 0;
+    for (const selector of [":scope > .reader-actions", "form.reader-find"]) {
+      const node = scroll.querySelector?.(selector);
+      if (!node || node.hidden) continue;
+      const height = node.getBoundingClientRect?.().height || node.offsetHeight || 0;
+      if (Number.isFinite(height) && height > 0) total += height;
+    }
+    return total;
+  }
+
   function reveal(root, range) {
     const target = range.startContainer.parentElement;
     target?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
@@ -154,7 +165,9 @@
     if (!scroll) return;
     const box = range.getClientRects()[0] || range.getBoundingClientRect();
     const bounds = scroll.getBoundingClientRect();
-    scroll.scrollTop += box.top + box.height / 2 - bounds.top - bounds.height / 2;
+    const visibleTop = Math.min(bounds.bottom, bounds.top + stickyChromeHeight(scroll));
+    const visibleCenter = visibleTop + Math.max(0, bounds.bottom - visibleTop) / 2;
+    scroll.scrollTop += box.top + box.height / 2 - visibleCenter;
   }
 
   function createReaderFind(doc) {
@@ -191,6 +204,7 @@
 
     let root, savedFocus, index, total = 0, offsets = [], selected = 0, paintedFrom = -1;
     let pendingFrame = 0, pendingSearch = false, pendingShow = false, pendingInvalidate = false;
+    let panelObserver = null;
     const scheduleFrame = typeof win.requestAnimationFrame === "function"
       ? fn => win.requestAnimationFrame(fn)
       : fn => win.setTimeout(fn, 0);
@@ -259,10 +273,31 @@
       highlights.delete(ALL_MARKS);
       paint(show);
     }
+    function syncStickyPane(node) {
+      const pane = node?.closest?.("#reader");
+      if (pane) win.morrowReaderSticky?.sync?.(pane);
+    }
+    function syncPanelHeight() {
+      if (panel.hidden || !panel.isConnected) {
+        panel.style.removeProperty("--reader-find-height");
+        return;
+      }
+      const rectHeight = panel.getBoundingClientRect?.().height;
+      const height = Number.isFinite(rectHeight) && rectHeight > 0
+        ? rectHeight
+        : (Number.isFinite(panel.offsetHeight) && panel.offsetHeight > 0 ? panel.offsetHeight : 0);
+      if (height > 0) panel.style.setProperty("--reader-find-height", `${height}px`);
+      else panel.style.removeProperty("--reader-find-height");
+    }
     function close(restoreFocus = false) {
+      const pane = panel.closest?.("#reader");
       cancelSearch();
+      panelObserver?.disconnect();
+      panelObserver = null;
       panel.hidden = true;
+      panel.style.removeProperty("--reader-find-height");
       panel.remove();
+      syncStickyPane(pane);
       input.value = "";
       total = 0;
       offsets = [];
@@ -296,8 +331,9 @@
       }
     });
     return {
-      open(body, focusTarget) {
+      open(body, focusTarget, anchor = body) {
         if (!body?.isConnected) return false;
+        const mountTarget = anchor?.isConnected ? anchor : body;
         if (root !== body) {
           close();
           root = body;
@@ -307,10 +343,31 @@
           });
           savedFocus = focusTarget;
         }
-        if (!panel.isConnected || panel.parentNode !== body.parentNode) body.before(panel);
+        const pane = mountTarget.closest?.("#reader, .reader");
+        const stickyActions = pane?.querySelector?.(":scope > .reader-actions");
+        if (stickyActions && stickyActions.parentNode === pane) {
+          if (panel.parentNode !== pane || panel.previousElementSibling !== stickyActions) {
+            stickyActions.after(panel);
+          }
+        } else if (pane && pane === mountTarget.parentNode) {
+          if (panel.parentNode !== pane || panel !== pane.firstElementChild) {
+            pane.prepend(panel);
+          }
+        } else if (!panel.isConnected || panel.parentNode !== mountTarget.parentNode) {
+          mountTarget.before(panel);
+        }
         panel.hidden = false;
+        syncPanelHeight();
+        if (!panelObserver && typeof win.ResizeObserver === "function") {
+          panelObserver = new win.ResizeObserver(() => {
+            syncPanelHeight();
+            syncStickyPane(panel);
+          });
+          panelObserver.observe(panel);
+        }
+        syncStickyPane(panel);
         paint(false);
-        input.focus();
+        input.focus({ preventScroll: true });
         input.select();
         return true;
       },
@@ -342,7 +399,9 @@
     function open(focusTarget) {
       if (!available()) return;
       search ||= createReaderFind(doc);
-      search.open(body, focusTarget);
+      const anchor = body.parentElement !== pane && body.parentElement?.parentElement === pane
+        ? body.parentElement : body;
+      search.open(body, focusTarget, anchor);
     }
     trigger.addEventListener("click", () => open(trigger));
     controls.appendChild(trigger);

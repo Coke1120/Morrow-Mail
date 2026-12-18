@@ -128,6 +128,7 @@ const syntax = [
   "scripts/check-ui-motion-and-sync-overlap.js",
   "scripts/check-rules-context.js",
   "scripts/check-r10-w1-s2-ui-fixes.js",
+  "scripts/check-r15-w1a-attachment-preview-ux.js",
 ];
 for (const file of syntax) {
   const result = spawnSync(process.execPath, ["--check", path.join(root, file)], { stdio: "inherit" });
@@ -1920,6 +1921,33 @@ assert.ok(!fs.readFileSync(path.join(root, "renderer/reader-navigation.js"), "ut
   assert.strictEqual(fwdBtn.getAttribute("aria-label"), "Forward");
   assert.strictEqual(fwdBtn.title, "Forward");
   assert.strictEqual(fwdBtn.disabled, true);
+}
+{
+  const stickyBlock = css.slice(css.indexOf(".reader-actions {"), css.indexOf(".reader-history-nav {"));
+  assert.ok(stickyBlock.includes("position: sticky") && stickyBlock.includes("top: 0") && stickyBlock.includes("left: 0"), "reader-actions must stick to top/left");
+  assert.ok(stickyBlock.includes("background: var(--paper)"), "reader-actions must use opaque paper background");
+  assert.ok(css.includes("scroll-padding-top: var(--reader-scroll-padding-top"), "#reader must expose scroll-padding-top");
+  assert.ok(/\.reader-actions,\r?\n  \.reader-find \{\r?\n    background: Canvas;/.test(css), "forced-colors must keep opaque Canvas sticky headers");
+  const findCss = fs.readFileSync(path.join(root, "renderer/reader-find.css"), "utf8");
+  assert.ok(findCss.includes("top: var(--reader-actions-height, 0px)") && findCss.includes("left: 0"), "reader-find must stack below sticky reader-actions");
+  const posDom = new (require("jsdom").JSDOM)('<article id="reader"><div class="reader-actions"></div><div><div class="body" aria-label="Message body"><p>Hello</p></div></div></article>', { pretendToBeVisual: true });
+  const posCtx = { window: posDom.window, document: posDom.window.document };
+  require("node:vm").runInNewContext(fs.readFileSync(path.join(root, "renderer/reader-position.js"), "utf8"), posCtx);
+  const posReader = posDom.window.document.getElementById("reader");
+  const posBar = posReader.querySelector(":scope > .reader-actions");
+  posCtx.window.morrowReaderPosition.restore(posReader, { text: "Missing text", offset: 0 });
+  assert.strictEqual(posReader.firstElementChild, posBar, "reader-position status notice must not precede sticky .reader-actions");
+  assert.strictEqual(posBar.nextElementSibling?.className, "hint reader-position-status");
+  const syncFn = loadFunctions(appJs, ["measureStickyHeight", "syncReaderStickyMetrics"], { readerStickyObservers: new WeakMap() });
+  posBar.getBoundingClientRect = () => ({ height: 47 });
+  syncFn.syncReaderStickyMetrics(posReader);
+  assert.strictEqual(posReader.style.getPropertyValue("--reader-actions-height"), "47px");
+  assert.strictEqual(posReader.style.getPropertyValue("--reader-scroll-padding-top"), "55px");
+  posBar.remove();
+  syncFn.syncReaderStickyMetrics(posReader);
+  assert.strictEqual(posReader.style.getPropertyValue("--reader-actions-height"), "");
+  assert.strictEqual(posReader.style.getPropertyValue("--reader-scroll-padding-top"), "");
+  posDom.window.close();
 }
 assert.ok(parityDoc.includes("host:getDebugLog") && independentDoc.includes("mail:getSyncStatus"));
 for (const name of ["mail:deleteScheduled", "mail:unschedule", "mail:cancelScheduleSend"]) {

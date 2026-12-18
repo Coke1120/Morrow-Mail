@@ -40,7 +40,12 @@ pub fn max_payload_bytes(channel: &str) -> usize {
             | MailSend
             | MailUploadAttachment
             | MailPreviewAttachedMessage
+            | MailDownloadAttachment
             | MailDownloadAttachmentsZip
+            | MailAttachmentSaveList
+            | MailFetchAttachmentBytes
+            | MailPreviewAttachmentData
+            | MailOpenAttachmentExternally
             | MailTransferToLocal
             | MailMoveLocalMessage
             | MailExportLocalMessage
@@ -364,6 +369,11 @@ mod tests {
             "morrow:configSetSidebarCollapsedFolders",
             "timeline:prepare",
             "reader:privateChecklist",
+            "mail:attachmentSaveList",
+            "mail:downloadAttachment",
+            "mail:fetchAttachmentBytes",
+            "mail:previewAttachmentData",
+            "mail:openAttachmentExternally",
         ] {
             let cap = max_payload_bytes(ch);
             assert_eq!(cap, LARGE_MAX_PAYLOAD_BYTES, "{ch}");

@@ -159,12 +159,29 @@
     actual.addEventListener("click", () => setZoom(1));
     fit.addEventListener("click", () => setZoom("fit"));
 
-    const stageKeys = {
+    function isTextEntry(target) {
+      if (!target) return false;
+      if (target.isContentEditable) return true;
+      const control = typeof target.closest === "function" ? target.closest("input, textarea, select") : target;
+      if (!control) return false;
+      const tag = String(control.tagName || "").toUpperCase();
+      if (tag === "TEXTAREA" || tag === "SELECT") return true;
+      if (tag === "INPUT") {
+        return !["button", "checkbox", "radio", "range", "file", "submit", "reset", "color"].includes(
+          String(control.type || "text").toLowerCase(),
+        );
+      }
+      return false;
+    }
+
+    const zoomKeys = {
       "+": () => setZoom(scale * ZOOM_STEP),
       "=": () => setZoom(scale * ZOOM_STEP),
       "-": () => setZoom(scale / ZOOM_STEP),
       "0": () => setZoom("fit"),
       "1": () => setZoom(1),
+    };
+    const stageKeys = {
       ArrowLeft: () => { stage.scrollLeft -= 48; },
       ArrowRight: () => { stage.scrollLeft += 48; },
       ArrowUp: () => { stage.scrollTop -= 48; },
@@ -174,6 +191,7 @@
       if (index < 0 || event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
       if (event.key === "PageUp") navigate(-1);
       else if (event.key === "PageDown") navigate(1);
+      else if (!isTextEntry(event.target) && Object.hasOwn(zoomKeys, event.key)) zoomKeys[event.key]();
       else if (event.target === stage && Object.hasOwn(stageKeys, event.key)) stageKeys[event.key]();
       else return;
       event.preventDefault();

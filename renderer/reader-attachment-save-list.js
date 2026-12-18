@@ -55,7 +55,9 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
         detail.appendChild(text("span", `Original filename: ${item.originalName}`, "hint"));
       }
       if (results) {
-        let outcome = item.status === "saved" ? "Saved." : reasons[item.status] || "File could not be saved.";
+        let outcome = item.status === "saved"
+          ? "Saved."
+          : (item.status === "too-large" && item.message) || reasons[item.status] || "File could not be saved.";
         if (item.verification === "write-unconfirmed") outcome = "Write completion could not be confirmed. Check the folder.";
         else if (item.verification === "destination-changed") outcome = "File was written. The destination changed. Check the folder.";
         else if (item.verification) outcome += " The source or operation changed after writing.";
@@ -106,7 +108,7 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
   function paintRetryAvailability(selection) {
     items = selection.items;
     status.textContent = selection.unavailable
-      ? `${selection.unavailable} source attachment(s) changed or are unavailable. ${items.length ? "Review the remaining files." : "There are no files to retry."}`
+      ? `${selection.unavailable} source attachment(s) changed or are unavailable. ${items.length ? "Review the remaining files." : (retrying ? "There are no files to retry." : "There are no valid files left to save.")}`
       : "Review the failed files, then choose a destination folder.";
   }
 
@@ -174,8 +176,12 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
     running.cancelled = true;
     cancel.disabled = true;
     status.textContent = "Cancelling remaining saves…";
-    try { await call("mail:cancelAttachmentRequest", { requestId: running.requestId }); }
-    catch {
+    try {
+      const res = await call("mail:cancelAttachmentRequest", { requestId: running.requestId });
+      if (res === false || (res && typeof res === "object" && res.cancelled === false)) {
+        throw new Error("not-active");
+      }
+    } catch {
       if (saveRequest !== running) return;
       running.cancelled = false;
       cancel.disabled = false;

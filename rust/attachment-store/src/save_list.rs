@@ -14,9 +14,13 @@ const UNAVAILABLE: Error = Error::new(
     "The reviewed folder is no longer available.",
 );
 const PATH_CHANGED: Error = Error::new("destination-changed", "The reviewed file path changed.");
-const TOO_LARGE: Error = Error::new(
+const FILE_TOO_LARGE: Error = Error::new(
     "too-large",
-    "This file exceeds the remaining download limit.",
+    "This file exceeds the 64 MiB single-file download limit.",
+);
+const COMBINED_TOO_LARGE: Error = Error::new(
+    "too-large",
+    "Combined total size exceeds the 128 MiB download limit.",
 );
 
 #[derive(Debug, PartialEq, Eq)]
@@ -150,25 +154,48 @@ pub fn plan(
 pub struct TransferBudget(usize);
 
 impl TransferBudget {
+    pub fn remaining_total(&self) -> usize {
+        ZIP_BYTES - self.0
+    }
+
     fn remaining(&self) -> usize {
-        FILE_BYTES.min(ZIP_BYTES - self.0)
+        FILE_BYTES.min(self.remaining_total())
+    }
+
+    pub fn map_read_too_large(&self, declared_size: &Value) -> Error {
+        if js::safe_integer(declared_size).is_some_and(|size| size > FILE_BYTES as i64)
+            || self.remaining_total() >= FILE_BYTES
+        {
+            FILE_TOO_LARGE
+        } else {
+            COMBINED_TOO_LARGE
+        }
     }
 
     pub fn read_limit(&self, declared_size: &Value) -> Result<usize, Error> {
+        let remaining_total = self.remaining_total();
         let limit = self.remaining();
         let size = js::safe_integer(declared_size);
-        if (limit == 0 && size != Some(0)) || size.is_some_and(|size| size > limit as i64) {
-            Err(TOO_LARGE)
-        } else {
-            Ok(limit)
+        if let Some(size) = size {
+            if size > FILE_BYTES as i64 {
+                return Err(FILE_TOO_LARGE);
+            }
+            if (remaining_total == 0 && size != 0) || size > remaining_total as i64 {
+                return Err(COMBINED_TOO_LARGE);
+            }
+        } else if limit == 0 {
+            return Err(COMBINED_TOO_LARGE);
         }
+        Ok(limit)
     }
 
     pub fn charge(&mut self, size: usize) -> Result<(), Error> {
         let limit = self.remaining();
         self.0 = self.0.saturating_add(size).min(ZIP_BYTES);
-        if size > limit {
-            Err(TOO_LARGE)
+        if size > FILE_BYTES {
+            Err(FILE_TOO_LARGE)
+        } else if size > limit {
+            Err(COMBINED_TOO_LARGE)
         } else {
             Ok(())
         }

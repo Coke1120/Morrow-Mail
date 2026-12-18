@@ -171,6 +171,16 @@ fn tokio_rt() -> Result<tokio::runtime::Runtime, Value> {
 struct HttpSession {
     client: Option<reqwest::Client>,
     rt: Option<tokio::runtime::Runtime>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+async fn wait_for_cancel(flag: &AtomicBool) {
+    loop {
+        if flag.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 impl HttpSession {
@@ -190,7 +200,19 @@ impl HttpSession {
         Ok(Self {
             client: Some(client),
             rt: Some(rt),
+            cancel: None,
         })
+    }
+
+    fn with_cancel(mut self, cancel: Option<Arc<AtomicBool>>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 
     fn client(&self) -> &reqwest::Client {
@@ -204,6 +226,28 @@ impl HttpSession {
             .as_ref()
             .expect("HttpSession runtime available before drop")
             .block_on(fut)
+    }
+
+    fn block_on_cancellable<T, E, F>(&self, on_cancel: impl FnOnce() -> E, fut: F) -> Result<T, E>
+    where
+        F: std::future::Future<Output = Result<T, E>>,
+    {
+        if self.is_cancelled() {
+            return Err(on_cancel());
+        }
+        let Some(flag) = self.cancel.as_ref() else {
+            return self.block_on(fut);
+        };
+        self.rt
+            .as_ref()
+            .expect("HttpSession runtime available before drop")
+            .block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(flag) => Err(on_cancel()),
+                    res = fut => res,
+                }
+            })
     }
 }
 
@@ -4811,7 +4855,12 @@ fn fetch_gmail_json_with_auth_retry_bounded_opt_db(
     max_body_bytes: usize,
 ) -> Result<(u16, Option<Value>), SyncError> {
     loop {
-        let attempt = session.block_on(async {
+        if session.is_cancelled() {
+            return Err(SyncError::new("cancelled", "cancelled"));
+        }
+        let attempt = session.block_on_cancellable(
+            || (0u16, SyncError::new("cancelled", "cancelled")),
+            async {
             let client = session.client();
             let resp = client
                 .get(url)
@@ -4847,7 +4896,11 @@ fn fetch_gmail_json_with_auth_retry_bounded_opt_db(
                 )
             })?;
             Ok((st, Some(parsed)))
-        });
+        },
+        );
+        if session.is_cancelled() {
+            return Err(SyncError::new("cancelled", "cancelled"));
+        }
         match attempt {
             Ok(v) => return Ok(v),
             Err((401, _)) if !*refreshed_401 => {
@@ -4991,7 +5044,10 @@ fn fetch_gmail_message_detail_with_retry_opt_db(
     };
     let mut attempt_idx = 0usize;
     loop {
-        let attempt = session.block_on(async {
+        if session.is_cancelled() {
+            return Err(SyncError::new("cancelled", "cancelled"));
+        }
+        let attempt = session.block_on_cancellable(|| (0u16, false), async {
             let client = session.client();
             let resp = client
                 .get(&detail_url)
@@ -5012,7 +5068,11 @@ fn fetch_gmail_message_detail_with_retry_opt_db(
                 .map_err(|_| (413u16, false))?;
             let parsed = serde_json::from_str::<Value>(&txt).map_err(|_| (0u16, false))?;
             Ok(Some(parsed))
-        });
+        },
+        );
+        if session.is_cancelled() {
+            return Err(SyncError::new("cancelled", "cancelled"));
+        }
         match attempt {
             Ok(v) => return Ok(v),
             Err((401, _)) if !*refreshed_401 => {
@@ -11629,6 +11689,27 @@ pub fn ensure_attachment_bytes_cached(
     email_id: &str,
     attachment_ids: Option<&[String]>,
 ) -> Result<(), Value> {
+    let cancel = host.active_request_cancellation();
+    ensure_attachment_bytes_cached_cancellable(
+        host,
+        account_id,
+        email_id,
+        attachment_ids,
+        cancel.as_ref(),
+    )
+}
+
+pub fn ensure_attachment_bytes_cached_cancellable(
+    host: &mut dyn SpokeHost,
+    account_id: &str,
+    email_id: &str,
+    attachment_ids: Option<&[String]>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<(), Value> {
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::SeqCst));
+    if is_cancelled() {
+        return Err(fail("cancelled", "cancelled"));
+    }
     let overrides = TestLoopbackEndpoints::from_env();
     let cfg = load_google_client(host.profile_dir());
     let cid = cfg.as_ref().map(|c| c.client_id.as_str());
@@ -11769,6 +11850,9 @@ pub fn ensure_attachment_bytes_cached(
     if missing.is_empty() {
         return Ok(());
     }
+    if is_cancelled() {
+        return Err(fail("cancelled", "cancelled"));
+    }
     if !is_online() {
         return Err(fail(
             "offline",
@@ -11789,7 +11873,8 @@ pub fn ensure_attachment_bytes_cached(
             .or(overrides.token_port)
             .is_some();
         let session = HttpSession::new(Duration::from_secs(20), Policy::none(), !is_loopback)
-            .map_err(|_| fail("sync", "HTTP client error."))?;
+            .map_err(|_| fail("sync", "HTTP client error."))?
+            .with_cancel(cancel.cloned());
         {
             let db = open_mail_db(host.profile_dir())?;
             blob = ensure_fresh_oauth_token_with_session(
@@ -11801,6 +11886,9 @@ pub fn ensure_attachment_bytes_cached(
                 &overrides,
                 Some(&session),
             )?;
+        }
+        if is_cancelled() {
+            return Err(fail("cancelled", "cancelled"));
         }
         let base = if let Some(port) = overrides.gmail_port.or(overrides.api_port) {
             format!("http://127.0.0.1:{port}/gmail/v1/users/me")
@@ -11863,6 +11951,9 @@ pub fn ensure_attachment_bytes_cached(
             }
         }
         for target in &missing {
+            if is_cancelled() {
+                return Err(fail("cancelled", "cancelled"));
+            }
             if let Some(data) = resolved_inline.remove(&target.att_id) {
                 if data.len() <= MAX_ATTACHMENT_BYTES_CACHE {
                     fetched_items.push(DecodedAttachmentBytes {
@@ -11935,6 +12026,9 @@ pub fn ensure_attachment_bytes_cached(
         let port = overrides.imap_port.unwrap_or(account.imap_port);
         let mut retry = ImapLoginRetry::default();
         loop {
+            if is_cancelled() {
+                return Err(fail("cancelled", "cancelled"));
+            }
             let (auth_cmd, used_oauth_token) = {
                 let db = open_mail_db(host.profile_dir())?;
                 imap_auth_command(host, &db, &account, &overrides)
@@ -11946,7 +12040,7 @@ pub fn ensure_attachment_bytes_cached(
                 Auth(String),
                 Code(&'static str, String),
             }
-            let res = rt.block_on(async {
+            let imap_fut = async {
                 let (mut reader, mut wr, mut caps) = connect_imap_stream(
                     &account.imap_host,
                     port,
@@ -12172,7 +12266,20 @@ pub fn ensure_attachment_bytes_cached(
                     .await;
                 let _ = wr.flush().await;
                 Ok(out_items)
-            });
+            };
+            let res = if let Some(flag) = cancel {
+                rt.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancel(flag) => {
+                            Err(AttImapErr::Code("cancelled", "cancelled".to_owned()))
+                        }
+                        res = imap_fut => res,
+                    }
+                })
+            } else {
+                rt.block_on(imap_fut)
+            };
 
             match res {
                 Ok(items) => {
@@ -12197,6 +12304,9 @@ pub fn ensure_attachment_bytes_cached(
         }
     }
 
+    if is_cancelled() {
+        return Err(fail("cancelled", "cancelled"));
+    }
     if !fetched_items.is_empty() {
         let db = open_mail_db(host.profile_dir())?;
         upsert_attachment_bytes_batch(&db, account_id, email_id, &fetched_items);

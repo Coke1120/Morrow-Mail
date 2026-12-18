@@ -541,11 +541,11 @@ async function testPdfFind(useBundle) {
       promise: Promise.resolve({
         numPages: 12,
         async getPage(number) {
-          requestedPages.push(number);
           return {
             rotate: 0,
             getViewport: ({ scale }) => ({ width: 595 * scale, height: 842 * scale }),
             getTextContent: () => {
+              requestedPages.push(number);
               if (number === 1) return Promise.resolve({ items: [{ str: "Page 1", hasEOL: false }] });
               return new Promise(resolve => pendingResolvers.push(() => resolve({ items: [{ str: `Page ${number} match`, hasEOL: false }] })));
             },
@@ -654,13 +654,88 @@ async function testComposeFindParkStyles() {
   }
 }
 
+async function testReaderFindStickyChrome() {
+  const dom = new JSDOM(`<!doctype html><html><body>
+    <article id="reader">
+      <div class="reader-actions"><div class="reader-summary-actions"></div></div>
+      <h2>Long subject</h2>
+      <div class="meta">To: many recipients</div>
+      <div><div id="body" class="body"><p>First match line</p></div></div>
+    </article>
+  </body></html>`, { url: "https://fixture.invalid", runScripts: "outside-only", pretendToBeVisual: true });
+  try {
+    const { window } = dom;
+    const { document } = window;
+    createHighlightPolyfill(window);
+    const raf = makeManualRaf(window);
+    const focusCalls = [];
+    const realFocus = window.HTMLElement.prototype.focus;
+    window.HTMLElement.prototype.focus = function focusProbe(options) {
+      focusCalls.push({ tag: this.tagName, type: this.type || "", options: options || null });
+      return realFocus.call(this, options);
+    };
+    let resizeCb = null;
+    window.ResizeObserver = class {
+      constructor(cb) { resizeCb = cb; }
+      observe() {}
+      disconnect() {}
+    };
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    window.HTMLElement.prototype.getClientRects = () => [{ top: 200, bottom: 220, height: 20 }];
+    window.Range.prototype.getClientRects = () => [{ top: 200, bottom: 220, height: 20 }];
+    window.Range.prototype.getBoundingClientRect = () => ({ top: 200, bottom: 220, height: 20 });
+
+    const reader = document.getElementById("reader");
+    const bar = reader.querySelector(":scope > .reader-actions");
+    const controls = bar.querySelector(".reader-summary-actions");
+    const body = document.getElementById("body");
+    reader.scrollTop = 100;
+    reader.getBoundingClientRect = () => ({ top: 0, bottom: 300, height: 300 });
+    bar.getBoundingClientRect = () => ({ top: 0, bottom: 50, height: 50 });
+    const syncEvents = [];
+    window.morrowReaderSticky = { sync: pane => syncEvents.push(pane.querySelector("form.reader-find:not([hidden])") ? "open" : "closed") };
+
+    vm.runInContext(fs.readFileSync(path.join(root, "renderer/reader-find.js"), "utf8"), dom.getInternalVMContext());
+    window.morrowReaderFind.mount(reader, controls, body, () => true);
+    controls.querySelector("button").click();
+    const form = reader.querySelector(":scope > form.reader-find");
+    assert.ok(form && !form.hidden, "reader-find mounts directly under #reader so sticky left:0 spans full scrollport");
+    assert.equal(form.previousElementSibling, bar, "reader-find mounts directly after .reader-actions even when tall headers precede #body");
+    assert.equal(focusCalls.at(-1)?.tag, "INPUT");
+    assert.equal(focusCalls.at(-1)?.options?.preventScroll, true, "opening reader-find focuses input with preventScroll:true");
+    assert.equal(reader.scrollTop, 100, "opening reader-find preserves scrolled position");
+
+    let panelHeight = 52;
+    form.getBoundingClientRect = () => ({ top: 50, bottom: 50 + panelHeight, height: panelHeight });
+    resizeCb();
+    assert.equal(form.style.getPropertyValue("--reader-find-height"), "52px", "overlay height cancels flow shift");
+    panelHeight = 40;
+    form.getBoundingClientRect = () => ({ top: 50, bottom: 90, height: 40 });
+    resizeCb();
+    assert.equal(form.style.getPropertyValue("--reader-find-height"), "40px");
+
+    const input = form.querySelector('input[type="search"]');
+    input.value = "First";
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    raf.flush();
+    // Sticky chrome = 50 + 40 = 90px -> visible center in [90, 300] is 195; match center = 210 -> scrollTop += 15 -> 115.
+    assert.equal(reader.scrollTop, 115, "reveal centers match in visible viewport below sticky action and find bars");
+    form.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    assert.equal(form.style.getPropertyValue("--reader-find-height"), "");
+    assert.deepEqual(syncEvents.filter((v, i, arr) => i === 0 || arr[i - 1] !== v), ["open", "closed"]);
+  } finally {
+    dom.window.close();
+  }
+}
+
 async function run() {
   await testComposeFind();
   await testComposeFindParkStyles();
   await testReaderFind();
+  await testReaderFindStickyChrome();
   await testPdfFind(false);
   await testPdfFind(true);
-  console.log("find-smoothness-ok: Compose Find observer disconnect + coalescing, Reader Find rAF + ASCII indexOf + plain-inline layout skip, PDF Find flatTextPromise cache (<5ms) + 4-page bounded batches + cancellation");
+  console.log("find-smoothness-ok: Compose Find observer disconnect + coalescing, Reader Find rAF + ASCII indexOf + plain-inline layout skip + sticky reveal offset, PDF Find flatTextPromise cache (<5ms) + 4-page bounded batches + cancellation");
 }
 
 module.exports = { run };
