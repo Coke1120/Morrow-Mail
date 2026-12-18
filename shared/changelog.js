@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.11": [
+      "Keep the Reader action bar pinned at the top while scrolling in both the main and standalone Reader windows, and stack the Find bar cleanly underneath without scrolling the message or shifting the layout when toggling Find.",
+      "Support Local Folders in the attachment Save List, pre-check file freshness before saving with one-click retry for cancelled items, clarify the 64 MiB single-file and 128 MiB combined multi-file download limits, and allow cancelling in-progress remote attachment fetches, local saves, and open file dialogs cleanly.",
+      "Name Save as ZIP archives after the message subject by default with unified multi-file progress updates, skip entries without attachment IDs, keep attachment and PDF previews synchronized across message switches and Agent Peek, and clear failed PDF preview pages cleanly.",
+      "Extract PDF text lazily on demand when searching inside PDF previews, enable immediate image zoom shortcuts (+, -, 1, 0) anywhere in Preview, and lift 4 KiB Windows IPC payload limits for large attachment requests.",
+    ],
     "2.3.10": [
       "Prevent background body sync from duplicating foreground message opens or reviving removed accounts, surface IMAP password authentication prompts during body sync, and return saved partial previews cleanly when malformed message parts are encountered.",
       "Keep Thunderbird-style colored quote bars distinct under Light and Dark High Contrast themes, sanitize HTML dir and CSS direction cleanly for RTL messages without leftover physical borders, and size Case-mode Timeline AI map-reduce calls accurately by message content.",
