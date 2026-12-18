@@ -422,6 +422,15 @@ mod tests {
         let drop_modify = Arc::new(AtomicBool::new(true));
         let (port, imports, trashes, modifies) = spawn_transfer_mock(drop_modify.clone());
         let mut host = TestHost::new("copy-move-loopback");
+        // Use legacy HTTP mock transport via IMAP apiBaseUrl rather than Graph, which is blocked
+        // from cross-mailbox Copy destinations.
+        Connection::open(host.dir.join("mail.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE accounts SET mail_transport = 'imap' WHERE id = 'dst'",
+                [],
+            )
+            .unwrap();
         let secret = json!({
             "accessToken": "tok",
             "apiBaseUrl": format!("http://127.0.0.1:{port}"),
