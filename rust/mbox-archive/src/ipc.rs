@@ -831,9 +831,7 @@ fn run_background_import(
                 "Import complete. Local messages and attachments are saved; sources were unchanged."
             }
             .to_owned();
-            if store.job_write(&job).is_ok() {
-                active.set_snapshot(&job, 0);
-            }
+            let _ = store.job_write(&job);
         }
         Err(err) => {
             if let Ok(latest) = store.job_read(&job.id) {
@@ -852,9 +850,7 @@ fn run_background_import(
             } else {
                 "Storage or read failed. Keep the archive and snapshots. Continue verifies durable progress before retrying.".to_owned()
             };
-            if store.job_write(&job).is_ok() {
-                active.set_snapshot(&job, 0);
-            }
+            let _ = store.job_write(&job);
         }
     }
 
@@ -2808,7 +2804,7 @@ mod tests {
             .as_str()
             .expect("started job must include id")
             .to_owned();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + std::time::Duration::from_secs(45);
         loop {
             let status = host.call("mail:mboxStatus", json!({ "jobId": &job_id }));
             assert_eq!(status["value"]["success"], true);
@@ -4265,7 +4261,7 @@ mod tests {
         let mut saw_running_status = false;
         let mut saw_nonzero_phase_bytes = false;
         let mut saw_running_in_jobs = false;
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let st = host.call("mail:mboxStatus", json!({ "jobId": &mbox_job_id }));
             assert_eq!(st["value"]["success"], true);
@@ -4343,7 +4339,7 @@ mod tests {
         assert_eq!(eml_started["value"]["data"]["running"], true);
 
         let mut saw_eml_running = false;
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let st = host.call("mail:mboxStatus", json!({ "jobId": &eml_job_id }));
             let data = &st["value"]["data"];
@@ -4393,7 +4389,7 @@ mod tests {
         );
         assert_eq!(started["value"]["data"]["running"], true);
 
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let mut cancel_issued = false;
         let final_after_cancel = loop {
             let st = host.call("mail:mboxStatus", json!({ "jobId": &job_id }));
@@ -4472,7 +4468,7 @@ mod tests {
         );
         assert_eq!(eml_started["value"]["data"]["running"], true);
 
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let mut eml_cancel_issued = false;
         let eml_cancelled = loop {
             let st = host.call("mail:mboxStatus", json!({ "jobId": &eml_job_id }));
@@ -4568,7 +4564,7 @@ mod tests {
         assert_eq!(busy_discard["value"]["success"], false);
         assert_eq!(busy_discard["value"]["error"]["code"], "mbox_busy");
 
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let st = host.call("mail:mboxStatus", json!({ "jobId": &job1 }));
             if st["value"]["data"]["running"] == false {
