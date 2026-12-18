@@ -778,6 +778,67 @@ async function testBug5SanitizerJsdom() {
     assert.equal(dataHost.querySelector("img").getAttribute("src"), "data:image/png;base64,iVBORw0KGgo=AAAA");
     assert.equal(dataReport.blockedRemoteImages, 0);
     assert.equal(dataReport.unsupportedImages, 0);
+
+    // PERF-W3 (JSDOM): Two-part selector index accuracy, normal commercial retention, received budget/rule caps, zero security regression
+    const perfNormHost = document.createElement("div");
+    perfNormHost.className = "body is-html";
+    let perfQsaCount = 0;
+    const origNormQsa = perfNormHost.querySelectorAll.bind(perfNormHost);
+    perfNormHost.querySelectorAll = (sel) => {
+      perfQsaCount += 1;
+      return origNormQsa(sel);
+    };
+    const commercialRules = Array.from({ length: 120 }, (_, i) => `.c${i % 30} td { color: rgb(31, 41, 55); padding: 6px 10px; }`).join("\n");
+    const commercialRows = Array.from({ length: 60 }, (_, r) =>
+      `<tr class="c${r % 30}"><td style="font-size:14px"><span class="badge">R${r}</span></td><td>$10</td></tr>`,
+    ).join("");
+    const commercialReport = s.append(
+      perfNormHost,
+      `<style>${commercialRules}\n.main .badge { font-weight: 700; }\ntr.c0 td { background-color: rgb(245, 247, 250); }</style>` +
+        `<table class="main"><tbody>${commercialRows}</tbody></table>`,
+      "received",
+    );
+    assert.equal(commercialReport.formattingLimited, false, "normal commercial HTML mail must not trip formattingLimited");
+    assert.equal(perfQsaCount, 0, "two-part descendant rules in commercial mail must skip querySelectorAll");
+    assert.equal(origNormQsa("td")[0].style.getPropertyValue("color"), "rgb(31, 41, 55)");
+    assert.equal(origNormQsa("td")[0].style.getPropertyValue("background-color"), "rgb(245, 247, 250)");
+    assert.equal(origNormQsa("td")[0].style.getPropertyValue("font-size"), "14px");
+    assert.equal(origNormQsa(".mmail-badge")[0].style.getPropertyValue("font-weight"), "700");
+
+    // Multi-block >600 rule cap sets formattingLimited on received policy
+    const multiRuleBlock = Array.from({ length: 250 }, (_, i) => `.mb${i} { color: rgb(1, 2, 3); }`).join("");
+    const multiRuleHost = document.createElement("div");
+    const multiRuleReport = s.append(
+      multiRuleHost,
+      `<style>${multiRuleBlock}</style><style>${multiRuleBlock}</style><style>${multiRuleBlock}</style><p class="mb0">x</p>`,
+      "received",
+    );
+    assert.equal(multiRuleReport.formattingLimited, true);
+    assert.equal(multiRuleHost.querySelector("p").style.getPropertyValue("color"), "rgb(1, 2, 3)");
+
+    // Giant 2,500-row / 300-rule received mail caps styles cleanly, reports formattingLimited, and enforces security allowlist
+    const giantRules = Array.from({ length: 300 }, (_, i) =>
+      i % 3 === 0
+        ? ".row td { color: rgb(34, 51, 68); padding: 4px 8px; font-size: 13px; }"
+        : i % 3 === 1
+          ? ".tbl .cell { background-color: rgb(250, 250, 250); border-bottom: 1px solid rgb(238, 238, 238); }"
+          : ".row .lbl { font-weight: 600; color: rgb(17, 34, 51); }",
+    ).join("\n");
+    const giantRows = '<tr class="row"><td class="cell"><span class="lbl">Item</span></td><td class="cell">Desc</td><td class="cell">$12</td></tr>'.repeat(2500);
+    const giantHost = document.createElement("div");
+    const giantReport = s.append(
+      giantHost,
+      `<style>${giantRules}</style><table class="tbl"><tbody>${giantRows}</tbody></table>` +
+        `<script>window.__xss = 1;</script><img src="https://tracker.invalid/px.png" alt="px">`,
+      "received",
+      { remoteImages: false },
+    );
+    assert.equal(giantReport.formattingLimited, true);
+    assert.equal(giantReport.blockedRemoteImages, 1);
+    assert.equal(giantHost.querySelectorAll("tr").length, 2500);
+    assert.equal(giantHost.querySelector("td").style.getPropertyValue("color"), "rgb(34, 51, 68)");
+    assert.equal(giantHost.querySelectorAll("script").length, 0);
+    assert.equal(giantHost.querySelectorAll("img").length, 0);
   } finally {
     dom.window.close();
   }
@@ -1317,6 +1378,50 @@ async function runCdpTests() {
         redosFast: redosMs < 500,
       };
 
+      // PERF-W3 in real Chromium: 2,500-row / 300-rule giant received mail stays fast and sets formattingLimited,
+      // while normal commercial HTML mail keeps all styles with formattingLimited=false and zero querySelectorAll on 2-part selectors.
+      const p3GiantRules = [];
+      for (let i = 0; i < 300; i++) {
+        if (i % 4 === 0) p3GiantRules.push(".row td { color: rgb(34, 51, 68); padding: 4px 8px; font-size: 13px; }");
+        else if (i % 4 === 1) p3GiantRules.push(".tbl .cell { background-color: rgb(250, 250, 250); border-bottom: 1px solid rgb(238, 238, 238); }");
+        else if (i % 4 === 2) p3GiantRules.push(".row .lbl { font-weight: 600; color: rgb(17, 34, 51); }");
+        else p3GiantRules.push(".unused-" + i + " td { color: rgb(153, 153, 153); }");
+      }
+      const p3GiantRows = '<tr class="row"><td class="cell"><span class="lbl">Item</span></td><td class="cell">Desc</td><td class="cell">$12.34</td></tr>'.repeat(2500);
+      const p3GiantHtml = "<style>" + p3GiantRules.join("\\n") + "</style><table class='tbl'><tbody>" + p3GiantRows + "</tbody></table><script>window.__p3Xss=1</script>";
+      const p3GiantHost = document.createElement("div");
+      p3GiantHost.className = "body is-html";
+      const p3T0 = performance.now();
+      const p3GiantRep = window.morrowMailSanitizer.append(p3GiantHost, p3GiantHtml, "received");
+      const p3GiantMs = Math.round((performance.now() - p3T0) * 100) / 100;
+
+      const p3NormRules = [];
+      for (let i = 0; i < 120; i++) p3NormRules.push(".c" + (i % 30) + " td { color: rgb(31, 41, 55); padding: 6px 10px; }");
+      const p3NormRows = [];
+      for (let r = 0; r < 60; r++) p3NormRows.push('<tr class="c' + (r % 30) + '"><td style="font-size:14px"><span class="badge">R' + r + '</span></td><td>$10</td></tr>');
+      const p3NormHost = document.createElement("div");
+      p3NormHost.className = "body is-html";
+      let p3NormQsa = 0;
+      const p3OrigQsa = p3NormHost.querySelectorAll.bind(p3NormHost);
+      p3NormHost.querySelectorAll = (sel) => { p3NormQsa += 1; return p3OrigQsa(sel); };
+      const p3NormRep = window.morrowMailSanitizer.append(
+        p3NormHost,
+        "<style>" + p3NormRules.join("\\n") + "\\n.main .badge { font-weight: 700; }</style><table class='main'><tbody>" + p3NormRows.join("") + "</tbody></table>",
+        "received",
+      );
+      const perfW3Info = {
+        giantMs: p3GiantMs,
+        giantLimited: p3GiantRep.formattingLimited,
+        giantRows: p3GiantHost.querySelectorAll("tr").length,
+        giantFirstTdColor: p3GiantHost.querySelector("td")?.style.getPropertyValue("color") || "",
+        giantScripts: p3GiantHost.querySelectorAll("script").length,
+        normLimited: p3NormRep.formattingLimited,
+        normQsa: p3NormQsa,
+        normTdColor: p3OrigQsa("td")[0]?.style.getPropertyValue("color") || "",
+        normTdFontSize: p3OrigQsa("td")[0]?.style.getPropertyValue("font-size") || "",
+        normBadgeWeight: p3OrigQsa(".mmail-badge")[0]?.style.getPropertyValue("font-weight") || "",
+      };
+
       // Bug 6 in real Chromium layout: images not wrapped in .reader-direct-prose and keep 820px width
       const imgs = [...document.querySelectorAll("#reader .body img")];
       const imgWidths = imgs.map(img => Math.round(img.getBoundingClientRect().width));
@@ -1475,7 +1580,7 @@ async function runCdpTests() {
 
       return {
         firstOpen, openStateAfterDismiss, domCountAfterClose, secondOpen,
-        bgComputed, scInfo, imgSpaceInfo,
+        bgComputed, scInfo, imgSpaceInfo, perfW3Info,
         imgWidths, imgInDirectProse, linkedAInDirectProse, proseWidths,
         winLayoutDetailsCount, winLayoutQuoteCount, winLayoutQuoteDepth, winLayoutQuoteText,
         plainEmptyPs, plainDetailsCount, plainQuotes, plainQuoteTexts, plainLightBar, plainDarkBar,
@@ -1525,6 +1630,16 @@ async function runCdpTests() {
       redosUnsupported: 1,
       redosFast: true,
     });
+    assert.equal(mainRes.perfW3Info.giantLimited, true);
+    assert.equal(mainRes.perfW3Info.giantRows, 2500);
+    assert.equal(mainRes.perfW3Info.giantFirstTdColor, "rgb(34, 51, 68)");
+    assert.equal(mainRes.perfW3Info.giantScripts, 0);
+    assert.ok(mainRes.perfW3Info.giantMs < 500, `Expected bounded 2500r/300rules received sanitize (<500ms), took ${mainRes.perfW3Info.giantMs}ms`);
+    assert.equal(mainRes.perfW3Info.normLimited, false);
+    assert.equal(mainRes.perfW3Info.normQsa, 0);
+    assert.equal(mainRes.perfW3Info.normTdColor, "rgb(31, 41, 55)");
+    assert.equal(mainRes.perfW3Info.normTdFontSize, "14px");
+    assert.equal(mainRes.perfW3Info.normBadgeWeight, "700");
     assert.equal(mainRes.imgInDirectProse, false);
     assert.equal(mainRes.linkedAInDirectProse, false);
     assert.ok(mainRes.imgWidths.length === 2 && mainRes.imgWidths.every((w) => w >= 800), `Expected >=800px images, got ${JSON.stringify(mainRes.imgWidths)}`);
