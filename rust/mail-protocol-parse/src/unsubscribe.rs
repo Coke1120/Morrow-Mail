@@ -1,6 +1,7 @@
 //! RFC 8058 One-Click unsubscribe verification and credential-free HTTP POST transport.
 
 use std::{
+    collections::HashSet,
     fs,
     io::Read,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
@@ -391,6 +392,8 @@ fn verify_single_dkim(
     let mut sig = None;
     let mut exp = None;
 
+    let mut seen_tags = HashSet::new();
+
     for part in dkim_val.split(';') {
         let part = part.trim();
         if part.is_empty() {
@@ -399,6 +402,9 @@ fn verify_single_dkim(
         let (k, v) = part.split_once('=')?;
         let key = k.trim();
         let val = v.trim();
+        if key.is_empty() || !seen_tags.insert(key) {
+            return None;
+        }
         match key {
             "v" => version = Some(val),
             "a" => algo = Some(val),
@@ -409,7 +415,12 @@ fn verify_single_dkim(
             "bh" => bh = Some(val.replace([' ', '\t', '\r', '\n'], "")),
             "b" => sig = Some(val.replace([' ', '\t', '\r', '\n'], "")),
             "l" => return None, // Never allow canonBodyLengthLimited signatures
-            "x" => exp = val.parse::<u64>().ok(),
+            "x" => {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                exp = Some(val.parse::<u64>().ok()?);
+            }
             _ => {}
         }
     }
@@ -437,7 +448,14 @@ fn verify_single_dkim(
         return None;
     }
 
-    let body_canon = canon.split('/').nth(1).unwrap_or("simple");
+    let (header_canon, body_canon) = match canon.split_once('/') {
+        Some((header, body)) => (header, body),
+        None => (canon, "simple"),
+    };
+    if !matches!(header_canon, "simple" | "relaxed") || !matches!(body_canon, "simple" | "relaxed")
+    {
+        return None;
+    }
     let canonical_body = canonicalize_body(body_bytes, body_canon)?;
     let computed_bh = sha256_digest(&canonical_body);
     let expected_bh = bh.as_deref().and_then(base64_decode)?;
@@ -1001,9 +1019,14 @@ pub fn execute_unsubscribe_with_live(
     }
 
     // Fallback selection: prefer mailto over web URI when one-click didn't run.
-    let mailto_choice = meta.urls.iter().find(|u| u.starts_with("mailto:"));
+    // Always re-validate cached URIs via list::safe_uri (matching list::project_action).
+    let mailto_choice = meta
+        .urls
+        .iter()
+        .filter_map(|u| list::safe_uri(u))
+        .find(|u| u.starts_with("mailto:"));
     if let Some(mailto_url) = mailto_choice {
-        let (to, subject, text) = parse_mailto_fields(mailto_url);
+        let (to, subject, text) = parse_mailto_fields(&mailto_url);
         return Ok(json!({
             "status": "draft",
             "draft": {
@@ -1365,5 +1388,208 @@ mod tests {
             ))
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn execute_unsubscribe_revalidates_cached_mailto_via_safe_uri() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-unsub-mailto-test-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_record = |urls: Vec<&str>| SourceRecord {
+            account_id: "acc-1".to_owned(),
+            email_id: "msg-1".to_owned(),
+            account_email: "me@example.com".to_owned(),
+            sender: "list@example.com".to_owned(),
+            identity: "id-1".to_owned(),
+            raw_message: None,
+            raw_path: None,
+            dkim_verify_endpoint: None,
+            now_epoch_secs: None,
+            metadata: Some(StoredMetadata {
+                version: 1,
+                urls: urls.into_iter().map(str::to_owned).collect(),
+                one_click: false,
+            }),
+        };
+
+        for unsafe_mailto in [
+            "mailto:unsub@internal.local",
+            "mailto:unsub@127.0.0.1",
+            "mailto:unsub@example.com?subject=hi%0d%0aBcc:evil@example.com",
+            "mailto:unsub@example.com?body=bad%00nul",
+            "mailto:unsub@example.com\r\n",
+            "mailto:unsub@example.com?cc=evil@example.com",
+        ] {
+            let rec = make_record(vec![unsafe_mailto]);
+            let res = execute_unsubscribe_with_live(
+                &dir,
+                "acc-1",
+                "msg-1",
+                true,
+                false,
+                &mut |_, _| Ok(rec.clone()),
+                &mut |_| None,
+                &mut |_| Ok(()),
+            );
+            assert!(
+                matches!(res, Err(UnsubscribeError::Unavailable(_))),
+                "expected cached unsafe mailto to be rejected: {unsafe_mailto} -> {res:?}"
+            );
+        }
+
+        // Skips unsafe cached mailto and falls back to the next valid mailto (matching project_action).
+        let mixed_mailto = make_record(vec![
+            "mailto:bad@host.internal?subject=x%0d%0aBcc:evil@example.com",
+            "mailto:leave@EXAMPLE.COM?subject=Stop&body=Now",
+        ]);
+        let draft = execute_unsubscribe_with_live(
+            &dir,
+            "acc-1",
+            "msg-1",
+            true,
+            false,
+            &mut |_, _| Ok(mixed_mailto.clone()),
+            &mut |_| None,
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(draft["status"], "draft");
+        assert_eq!(draft["draft"]["to"], "leave@example.com");
+        assert_eq!(draft["draft"]["subject"], "Stop");
+        assert_eq!(draft["draft"]["text"], "Now");
+
+        // Skips unsafe cached mailto and falls back to valid loopback web URL when allowed.
+        let mut opened = Vec::new();
+        let fallback_web = make_record(vec!["mailto:bad@127.0.0.1", "http://127.0.0.1:8080/unsub"]);
+        let web_res = execute_unsubscribe_with_live(
+            &dir,
+            "acc-1",
+            "msg-1",
+            true,
+            true,
+            &mut |_, _| Ok(fallback_web.clone()),
+            &mut |_| None,
+            &mut |u| {
+                opened.push(u.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(web_res["status"], "opened");
+        assert_eq!(opened, vec!["http://127.0.0.1:8080/unsub"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_one_click_rejects_malformed_x_duplicate_tags_and_invalid_c() {
+        let body = b"hello\r\n";
+        let bh_b64 = {
+            const B64: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let d = sha256_digest(&canonicalize_body(body, "simple").unwrap());
+            let mut out = String::new();
+            for chunk in d.chunks(3) {
+                let b0 = chunk[0] as usize;
+                let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+                let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+                out.push(B64[b0 >> 2] as char);
+                out.push(B64[((b0 & 0x3) << 4) | (b1 >> 4)] as char);
+                out.push(if chunk.len() > 1 {
+                    B64[((b1 & 0xf) << 2) | (b2 >> 6)] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    B64[b2 & 0x3f] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let reply_body = r#"{"valid":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply_body.len(),
+                    reply_body
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let endpoint = format!("http://127.0.0.1:{port}/verify");
+
+        let build_raw = |dkim_tags: &str| -> Vec<u8> {
+            format!(
+                "From: list@example.com\r\n\
+                 List-Unsubscribe: <https://example.com/unsub>\r\n\
+                 List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+                 DKIM-Signature: {dkim_tags}\r\n\r\nhello\r\n"
+            )
+            .into_bytes()
+        };
+
+        let base = format!(
+            "v=1; a=rsa-sha256; d=example.com; s=sel1; h=from:list-unsubscribe:list-unsubscribe-post; bh={bh_b64}; b=c2ln"
+        );
+
+        // Valid baseline with future x= and valid single/pair c= forms.
+        for valid_extra in [
+            "x=1800000000; c=simple",
+            "x=1800000000; c=relaxed",
+            "x=1800000000; c=simple/simple",
+            "x=1800000000; c=relaxed/simple",
+        ] {
+            let raw = build_raw(&format!("{base}; {valid_extra}"));
+            assert_eq!(
+                verify_one_click_bytes(&raw, 1_700_000_000, Some(&endpoint), false),
+                Some((
+                    "https://example.com/unsub".to_owned(),
+                    "example.com".to_owned()
+                )),
+                "expected valid DKIM for {valid_extra}"
+            );
+        }
+
+        // Malformed x=, duplicate tags, and invalid c= must all be rejected.
+        for bad_tags in [
+            format!("{base}; x=notanumber"),
+            format!("{base}; x="),
+            format!("{base}; x=-1"),
+            format!("{base}; x=+1800000000"),
+            format!("{base}; x=99999999999999999999999999999"),
+            format!("{base}; x=1; x=bad"),
+            format!("{base}; x=1; x=1800000000"),
+            format!("{base}; x=1800000000; x=1800000000"),
+            format!("{base}; d=evil.com"),
+            format!("{base}; c=simple; c=relaxed"),
+            format!("{base}; c=bogus"),
+            format!("{base}; c=bogus/simple"),
+            format!("{base}; c=simple/bogus"),
+            format!("{base}; c=relaxed/simple/extra"),
+            format!("{base}; c=/simple"),
+            format!("{base}; c=relaxed/"),
+            format!("{base}; c="),
+        ] {
+            let raw = build_raw(&bad_tags);
+            assert_eq!(
+                verify_one_click_bytes(&raw, 1_700_000_000, Some(&endpoint), false),
+                None,
+                "expected DKIM rejection for: {bad_tags}"
+            );
+        }
     }
 }

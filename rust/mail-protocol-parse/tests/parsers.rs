@@ -158,3 +158,229 @@ fn list_loopback_allows_ipv6_bracketed_host_and_rejects_non_loopback_http() {
         assert_eq!(list::project_action(&m.urls, m.one_click, true), None);
     }
 }
+
+#[test]
+fn list_folded_unsubscribe_post_unfolds_without_spurious_whitespace() {
+    for folded in [
+        b"From: list@example.com\r\nList-Unsubscribe: <https://example.com/unsub>\r\nList-Unsubscribe-Post:\r\n List-Unsubscribe=One-Click\r\nDKIM-Signature: v=1; d=example.com; s=sel1; h=from; bh=x; b=y\r\n\r\n".as_slice(),
+        b"From: list@example.com\r\nList-Unsubscribe: <https://example.com/unsub>\r\nList-Unsubscribe-Post:\r\n\tList-Unsubscribe=One-Click\r\nDKIM-Signature: v=1; d=example.com; s=sel1; h=from; bh=x; b=y\r\n\r\n".as_slice(),
+        b"From: list@example.com\r\nList-Unsubscribe: <https://example.com/unsub>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n \r\nDKIM-Signature: v=1; d=example.com; s=sel1; h=from; bh=x; b=y\r\n\r\n".as_slice(),
+        b"From: list@example.com\r\nList-Unsubscribe: <https://example.com/unsub>\r\nList-Unsubscribe-Post:   \r\n  \r\n\tList-Unsubscribe=One-Click  \r\n\t \r\nDKIM-Signature: v=1; d=example.com; s=sel1; h=from; bh=x; b=y\r\n\r\n".as_slice(),
+    ] {
+        let meta = list::parse_headers(folded);
+        assert!(meta.one_click, "expected one_click for folded header");
+        assert_eq!(
+            list::dkim_candidate(folded).as_deref(),
+            Some("https://example.com/unsub"),
+            "expected dkim_candidate for folded header"
+        );
+    }
+
+    // Folding inside the token inserts a space per RFC 5322 and must not match One-Click.
+    let split_token = b"From: list@example.com\r\nList-Unsubscribe: <https://example.com/unsub>\r\nList-Unsubscribe-Post: List-Unsubscribe=\r\n One-Click\r\nDKIM-Signature: v=1; d=example.com; s=sel1; h=from; bh=x; b=y\r\n\r\n";
+    assert!(!list::parse_headers(split_token).one_click);
+    assert_eq!(list::dkim_candidate(split_token), None);
+}
+
+#[test]
+fn dsn_supports_rfc2046_and_rfc3464_boundary_edge_cases() {
+    // 1. Mixed \r\n\n and \n\r\n header/body separators.
+    let mixed_crlf_lf = b"To: Sender <author@example.com>\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"b=1\"\r\n\n--b=1\r\nContent-Type: text/plain\n\r\nDelivery report\r\n--b=1\r\nContent-Type: message/delivery-status\r\n\nReporting-MTA: dns; mx.example.com\r\n\r\nFinal-Recipient: rfc822; gone@example.com\r\nAction: failed\r\nStatus: 5.1.1\r\n--b=1\r\nContent-Type: text/rfc822-headers\n\r\nMessage-ID: <orig@example.com>\r\n--b=1--\r\n";
+    assert_eq!(
+        dsn::from_report(mixed_crlf_lf, true),
+        dsn::Report::Failed {
+            kind: "report",
+            id: "<orig@example.com>".to_owned(),
+            failed: "gone@example.com".to_owned(),
+            notified: "author@example.com".to_owned(),
+        }
+    );
+
+    // 2. Trailing semicolon on Content-Type.
+    let trailing_semi = b"To: author@example.com\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"b=1\"; \r\n\r\n--b=1\r\nContent-Type: text/plain\r\n\r\nDelivery report\r\n--b=1\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.example.com\r\n\r\nFinal-Recipient: rfc822; gone@example.com\r\nAction: delayed\r\nStatus: 4.4.1\r\n--b=1--\r\n";
+    assert_eq!(
+        dsn::from_report(trailing_semi, true),
+        dsn::Report::Delayed {
+            kind: "report",
+            delayed: true,
+            notified: "author@example.com".to_owned(),
+        }
+    );
+
+    // Mid-header double semicolon remains rejected.
+    let double_semi = b"To: author@example.com\r\nContent-Type: multipart/report;; report-type=delivery-status; boundary=\"b=1\"\r\n\r\n--b=1\r\nContent-Type: text/plain\r\n\r\nDelivery report\r\n--b=1\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.example.com\r\n\r\nFinal-Recipient: rfc822; gone@example.com\r\nAction: delayed\r\nStatus: 4.4.1\r\n--b=1--\r\n";
+    assert_eq!(
+        dsn::from_report(double_semi, true),
+        dsn::Report::Unclassified { kind: "report" }
+    );
+
+    // 3. Adjacent boundaries must not skip closing or start boundary.
+    let adjacent_closing = b"To: author@example.com\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"b=1\"\r\n\r\n--b=1\r\nContent-Type: text/plain\r\n\r\nDelivery report\r\n--b=1\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.example.com\r\n\r\nFinal-Recipient: rfc822; gone@example.com\r\nAction: delayed\r\nStatus: 4.4.1\r\n--b=1\r\n--b=1--\r\n";
+    assert_eq!(
+        dsn::from_report(adjacent_closing, true),
+        dsn::Report::Delayed {
+            kind: "report",
+            delayed: true,
+            notified: "author@example.com".to_owned(),
+        }
+    );
+    let adjacent_start = b"To: author@example.com\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"b=1\"\r\n\r\n--b=1\r\n--b=1\r\nContent-Type: text/plain\r\n\r\nDelivery report\r\n--b=1\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.example.com\r\n\r\nFinal-Recipient: rfc822; gone@example.com\r\nAction: delayed\r\nStatus: 4.4.1\r\n--b=1--\r\n";
+    assert_eq!(
+        dsn::from_report(adjacent_start, true),
+        dsn::Report::Delayed {
+            kind: "report",
+            delayed: true,
+            notified: "author@example.com".to_owned(),
+        }
+    );
+
+    // 4. Headerless explanation part defaults to text/plain (CRLF, LF, and empty body).
+    for headerless in [
+        b"To: author@example.com\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"b=1\"\r\n\r\n--b=1\r\n\r\nYour message bounced.\r\n--b=1\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.example.com\r\n\r\nFinal-Recipient: rfc822; gone@example.com\r\nAction: delayed\r\nStatus: 4.4.1\r\n--b=1--\r\n".as_slice(),
+        b"To: author@example.com\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"b=1\"\n\n--b=1\n\nYour message bounced.\n--b=1\nContent-Type: message/delivery-status\n\nReporting-MTA: dns; mx.example.com\n\nFinal-Recipient: rfc822; gone@example.com\nAction: delayed\nStatus: 4.4.1\n--b=1--\n".as_slice(),
+        b"To: author@example.com\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"b=1\"\r\n\r\n--b=1\r\n\r\n--b=1\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.example.com\r\n\r\nFinal-Recipient: rfc822; gone@example.com\r\nAction: delayed\r\nStatus: 4.4.1\r\n--b=1--\r\n".as_slice(),
+    ] {
+        assert_eq!(
+            dsn::from_report(headerless, true),
+            dsn::Report::Delayed {
+                kind: "report",
+                delayed: true,
+                notified: "author@example.com".to_owned(),
+            }
+        );
+    }
+
+    // 5. Multiple blank lines between DSN blocks.
+    let multi_blank = b"To: author@example.com\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"b=1\"\r\n\r\n--b=1\r\nContent-Type: text/plain\r\n\r\nDelivery report\r\n--b=1\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.example.com\r\n\r\n\r\nFinal-Recipient: rfc822; gone@example.com\r\nAction: failed\r\nStatus: 5.1.1\r\n\r\n--b=1\r\nContent-Type: text/rfc822-headers\r\n\r\nMessage-ID: <orig@example.com>\r\n--b=1--\r\n";
+    assert_eq!(
+        dsn::from_report(multi_blank, true),
+        dsn::Report::Failed {
+            kind: "report",
+            id: "<orig@example.com>".to_owned(),
+            failed: "gone@example.com".to_owned(),
+            notified: "author@example.com".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn sieve_enforces_literal_crlf_supports_literal_scripts_and_validates_vacation_dates() {
+    // 1. Non-terminal literal must be followed by \r\n (or valid same-line continuation), not smashed into next token.
+    for malformed in [
+        "{3+}\r\n外OK\r\n".as_bytes(),
+        "{3+}\r\n外\nOK\r\n".as_bytes(),
+        "{3+}\r\n外XYZ\r\nOK\r\n".as_bytes(),
+        "{3+}\r\n外\rOK\r\n".as_bytes(),
+        b"\"SIEVE\" {8+}\r\nvacation EXTRA\r\nOK\r\n".as_slice(),
+        b"{4+}\r\nmain active\r\nOK\r\n".as_slice(),
+    ] {
+        assert_eq!(
+            sieve::parse_response(malformed),
+            Err(sieve::ResponseError::InvalidResponse),
+            "expected InvalidResponse for {malformed:?}"
+        );
+    }
+    for incomplete in ["{3+}\r\n外".as_bytes(), "{3+}\r\n外\r".as_bytes()] {
+        assert_eq!(
+            sieve::parse_response(incomplete),
+            Err(sieve::ResponseError::Incomplete)
+        );
+    }
+
+    // 2. parse_scripts supports literal script names (inactive, ACTIVE, UTF-8, named "OK", mixed with quoted).
+    let wire = "{4+}\r\nmain\r\n{3+}\r\n外 ACTIVE\r\n{2+}\r\nOK\r\n\"other\\\"script\"\r\nOK (WARNINGS) {2+}\r\nhi\r\n".as_bytes();
+    let resp = sieve::parse_response(wire).unwrap();
+    assert_eq!(
+        sieve::parse_scripts(&resp.lines),
+        Some(vec![
+            sieve::Script {
+                name: "main".to_owned(),
+                active: false,
+            },
+            sieve::Script {
+                name: "外".to_owned(),
+                active: true,
+            },
+            sieve::Script {
+                name: "OK".to_owned(),
+                active: false,
+            },
+            sieve::Script {
+                name: "other\"script".to_owned(),
+                active: false,
+            },
+        ])
+    );
+    // Reject malformed literal script rows.
+    assert_eq!(
+        sieve::parse_scripts(&["{4+}".into(), "main".into(), " active".into(), "OK".into()]),
+        None
+    );
+    assert_eq!(
+        sieve::parse_scripts(&["{4+}".into(), "main".into(), "OK".into()]),
+        None
+    );
+    assert_eq!(
+        sieve::parse_scripts(&["{4+}".into(), "ab".into(), "".into(), "OK".into()]),
+        None
+    );
+
+    // 3. parse_vacation: DATES scan must not bleed into text: body, must reject invalid dates & duplicate ge/lt.
+    let plain_with_date_in_text = "require [\"vacation\"];\nvacation :days 1 text:\ncurrentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-01-01\"\n.\n;\n";
+    assert_eq!(
+        sieve::parse_vacation(plain_with_date_in_text),
+        Some(sieve::Vacation {
+            mode: "always",
+            subject: String::new(),
+            message: "currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-01-01\"".to_owned(),
+            start: String::new(),
+            end: String::new(),
+        })
+    );
+
+    let scheduled_with_date_in_text = "require [\"vacation\", \"date\", \"relational\"];\nif currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-03-01\" {\n  vacation :days 1 text:\ncurrentdate :value \"lt\" :zone \"+0000\" \"date\" \"2026-05-01\"\n.\n;\n}\n";
+    assert_eq!(
+        sieve::parse_vacation(scheduled_with_date_in_text),
+        Some(sieve::Vacation {
+            mode: "scheduled",
+            subject: String::new(),
+            message: "currentdate :value \"lt\" :zone \"+0000\" \"date\" \"2026-05-01\"".to_owned(),
+            start: "2026-03-01T00:00:00.000Z".to_owned(),
+            end: String::new(),
+        })
+    );
+
+    // Leap year valid date accepted.
+    let leap_ok = "require [\"vacation\", \"date\", \"relational\"];\nif currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2024-02-29\" {\n  vacation :days 1 \"Away\";\n}\n";
+    assert_eq!(
+        sieve::parse_vacation(leap_ok).map(|v| v.start),
+        Some("2024-02-29T00:00:00.000Z".to_owned())
+    );
+
+    // Invalid calendar dates rejected.
+    for bad_date in [
+        "2026-02-31",
+        "2026-02-29",
+        "1900-02-29",
+        "2026-04-31",
+        "2026-13-01",
+        "2026-00-10",
+        "2026-01-00",
+    ] {
+        let script = format!(
+            "require [\"vacation\", \"date\", \"relational\"];\nif currentdate :value \"ge\" :zone \"+0000\" \"date\" \"{bad_date}\" {{\n  vacation :days 1 \"Away\";\n}}\n"
+        );
+        assert_eq!(
+            sieve::parse_vacation(&script),
+            None,
+            "expected rejection for invalid date {bad_date}"
+        );
+    }
+
+    // Duplicate ge or duplicate lt rejected.
+    let dup_ge = "require [\"vacation\", \"date\", \"relational\"];\nif allof (\n  currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-01-01\",\n  currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-01-02\"\n) {\n  vacation :days 1 \"Away\";\n}\n";
+    assert_eq!(sieve::parse_vacation(dup_ge), None);
+
+    let dup_lt = "require [\"vacation\", \"date\", \"relational\"];\nif allof (\n  currentdate :value \"lt\" :zone \"+0000\" \"date\" \"2026-01-01\",\n  currentdate :value \"lt\" :zone \"+0000\" \"date\" \"2026-01-02\"\n) {\n  vacation :days 1 \"Away\";\n}\n";
+    assert_eq!(sieve::parse_vacation(dup_lt), None);
+}
