@@ -1071,3 +1071,83 @@ test('superseded flag settlements clear pending batches without red error state 
   f.run(`applyActionSettlement({ outcomes: [{ id: 'm1', actionId: 'r-alone', generation: 9, kind: 'read', status: 'superseded', projection: { unread: true, isStarred: false, folderId: 'INBOX' } }], opIds: [] })`);
   assert.equal(f.run('statusIsError'), false);
 });
+
+test('non-Outbox undo keeps remaining pending Outbox Undo send banner visible and synced', async context => {
+  const ui = detailsFixture(context);
+  const futureA = new Date(Date.now() + 20_000).toISOString();
+  const futureB = new Date(Date.now() + 30_000).toISOString();
+  const schedStart = source.indexOf('function loadScheduled(');
+  const schedEnd = source.indexOf('async function readScheduled(');
+  assert.ok(schedStart > 0 && schedEnd > schedStart);
+  ui.run(source.slice(schedStart, schedEnd));
+  ui.run(`clearUndo();
+    state.view = 'mail';
+    state.outbox = false;
+    globalThis.calls = [];
+    globalThis.pendingRows = [
+      { id: 'ob-a', accountId: 'alpha', outbox: true, status: 'pending', subject: 'First queued', sendAt: ${JSON.stringify(futureA)} },
+      { id: 'ob-b', accountId: 'alpha', outbox: true, status: 'pending', subject: 'Second queued', sendAt: ${JSON.stringify(futureB)} }
+    ];
+    resumeDraft = async () => {};
+    call = async (channel, payload) => {
+      calls.push({ channel, payload });
+      if (channel === 'mail:listScheduled') {
+        if (payload.outbox && payload.includeRows) {
+          return { rows: pendingRows.slice(), outboxTotal: pendingRows.length, reviewCount: 0, hasMore: false };
+        }
+        return { rows: [], outboxTotal: pendingRows.length, reviewCount: 0, hasMore: false };
+      }
+      if (channel === 'mail:cancelScheduled') {
+        pendingRows = pendingRows.filter(row => row.id !== payload.id);
+        return { id: payload.id, emailId: 'draft-' + payload.id, accountId: 'alpha' };
+      }
+      return {};
+    };`);
+  await ui.run('loadScheduled({ invalidate: true })');
+  assert.equal(ui.json('state.outboxRows').length, 2);
+  const undoBtn = ui.document.getElementById('undo-send');
+  assert.equal(undoBtn.hidden, false);
+  assert.match(undoBtn.getAttribute('aria-label'), /Second queued/);
+
+  await ui.run('cancelUndoSend()');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ui.json('state.outboxRows').map(row => row.id).join(','), 'ob-a');
+  assert.equal(ui.run('state.outboxCount'), 1);
+  assert.equal(undoBtn.hidden, false, 'remaining pending item must keep Undo send banner visible');
+  assert.match(undoBtn.getAttribute('aria-label'), /First queued/);
+  assert.ok(ui.run("calls.filter(c => c.channel === 'mail:listScheduled').length >= 3"), 'undoOutboxItem must trigger loadScheduled refresh');
+  ui.run('hideOutboxUndoBanner()');
+});
+
+test('Scheduled reviewCount includes failed status in renderScheduled and readScheduled', async context => {
+  const ui = detailsFixture(context);
+  ui.run(`
+    const open = $('scheduled-open');
+    const attention = $('scheduled-review-count');
+    renderScheduled([{ id: 's-fail', accountId: 'alpha', status: 'failed', subject: 'Failed send', to: 'bob@example.test', sendAt: '2026-12-18T10:00:00Z' }]);
+  `);
+  assert.equal(ui.document.getElementById('scheduled-review-count').hidden, false);
+  assert.equal(ui.document.getElementById('scheduled-review-count').textContent, ' (1 need review)');
+  assert.match(ui.document.getElementById('scheduled-open').title, /Check Sent and review/);
+
+  ui.run(`
+    call = async (channel) => {
+      if (channel === 'mail:listScheduled') return [{ id: 's-fail', accountId: 'alpha', status: 'failed', subject: 'Failed send', sendAt: '2026-12-18T10:00:00Z' }];
+      return null;
+    };
+  `);
+  await ui.run('readScheduled({ outbox: false, includeRows: false, offset: 0, selectedId: "" })');
+  assert.equal(ui.document.getElementById('scheduled-review-count').hidden, false);
+  assert.equal(ui.document.getElementById('scheduled-review-count').textContent, ' (1 need review)');
+
+  ui.run(`
+    call = async (channel) => {
+      if (channel === 'mail:listScheduled') return { rows: [], outboxTotal: 0, reviewCount: 2, hasMore: false };
+      return null;
+    };
+  `);
+  await ui.run('readScheduled({ outbox: false, includeRows: false, offset: 0, selectedId: "" })');
+  assert.equal(ui.document.getElementById('scheduled-review-count').hidden, false);
+  assert.equal(ui.document.getElementById('scheduled-review-count').textContent, ' (2 need review)');
+  assert.match(ui.document.getElementById('scheduled-open').title, /Check Sent and review/);
+});

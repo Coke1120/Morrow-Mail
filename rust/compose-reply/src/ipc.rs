@@ -2351,6 +2351,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recovered2["value"]["success"], true, "{recovered2}");
+        assert!(host.events.iter().any(|(ch, pl)| {
+            ch == "mail:accountsUpdated"
+                && pl["accountId"] == "acct-1"
+                && pl["scheduledUpdated"] == true
+        }));
         let rec2_id = recovered2["value"]["data"]["emailId"].as_str().unwrap();
         assert_ne!(rec2_id, draft_id);
         let kept_d1 = crate::storage::get_message(&conn, &draft_id).unwrap();
