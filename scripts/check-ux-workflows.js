@@ -419,6 +419,88 @@ function runMailHtmlSanitizerChecks() {
       /<p data-mail-style="color:red">hi<\/p>/,
     );
   }
+
+  // PERF-W3: Two-part descendant matching uses indexed candidates without full querySelectorAll scans,
+  // preserves nested/duplicate/cascade semantics, retains normal commercial emails, and caps giant received styles.
+  const twoPartRoot = document.createElement("div");
+  twoPartRoot.className = "body is-html";
+  let qsaCalls = 0;
+  const origQsa = twoPartRoot.querySelectorAll.bind(twoPartRoot);
+  twoPartRoot.querySelectorAll = (sel) => {
+    qsaCalls += 1;
+    return origQsa(sel);
+  };
+  const twoPartHtml =
+    "<style>" +
+      ".row td { color: #112233; padding: 4px; }" +
+      ".tbl .lbl { font-weight: 700; }" +
+      ".box .box { border-color: #445566; }" +
+      "tr.row td.cell { background-color: #fafafa; }" +
+      ".row .rare { letter-spacing: 1px; }" +
+      ".row td, .row th { font-size: 13px; }" +
+      ".row td { color: #aa1122 !important; }" +
+      ".row > td { text-transform: uppercase; }" +
+    "</style>" +
+    '<div class="box"><div class="box" id="inner-box">Inner</div></div>' +
+    '<table class="tbl"><tbody>' +
+      '<tr class="row row"><th>H</th><td class="cell" style="color:#000000;padding:8px;"><span class="lbl rare">V</span></td></tr>' +
+      '<tr><td class="cell">Outside</td></tr>' +
+    "</tbody></table>";
+  const twoPartMeta = sanitizer.append(twoPartRoot, twoPartHtml, "received");
+  assert.equal(twoPartMeta.formattingLimited, false);
+  assert.equal(qsaCalls, 0, "two-part descendant rules must resolve via DOM index without querySelectorAll");
+  const styledTd = origQsa(".mmail-row td")[0];
+  const plainTd = origQsa("td")[1];
+  const styledTh = origQsa(".mmail-row th")[0];
+  const styledLbl = origQsa(".mmail-lbl")[0];
+  const boxes = origQsa(".mmail-box");
+  assert.equal(styledTd.style.getPropertyValue("color"), "#aa1122", "!important sheet overrides normal inline");
+  assert.equal(styledTd.style.getPropertyValue("padding"), "8px", "normal inline overrides normal sheet");
+  assert.equal(styledTd.style.getPropertyValue("background-color"), "#fafafa", "compound two-part tr.row td.cell applied");
+  assert.equal(styledTd.style.getPropertyValue("text-transform"), "", "rejected > selector remains blocked by allowlist");
+  assert.equal(styledTd.style.getPropertyValue("font-size"), "13px", "comma two-part group applied to td");
+  assert.equal(styledTh.style.getPropertyValue("font-size"), "13px", "comma two-part group applied to th");
+  assert.equal(plainTd.style.getPropertyValue("color"), "", "td outside .row must not match .row td");
+  assert.equal(plainTd.style.getPropertyValue("background-color"), "", "td.cell outside tr.row must not match tr.row td.cell");
+  assert.equal(styledLbl.style.getPropertyValue("font-weight"), "700", ".tbl .lbl descendant applied");
+  assert.equal(styledLbl.style.getPropertyValue("letter-spacing"), "1px", "small-target reverse walk applied");
+  assert.equal(boxes[0].style.getPropertyValue("border-color"), "", ".box .box must not match outer .box");
+  assert.equal(boxes[1].style.getPropertyValue("border-color"), "#445566", ".box .box matches nested inner .box");
+
+  // Received policy: normal commercial mail stays unlimited; >600 rules or oversized sheets set formattingLimited.
+  const rules600 = Array.from({ length: 600 }, (_, i) => `.k${i} { color: #123456; }`).join("");
+  const exact600Root = document.createElement("div");
+  const exact600Meta = sanitizer.append(exact600Root, `<style>${rules600}</style><p class="k599">ok</p>`, "received");
+  assert.equal(exact600Meta.formattingLimited, false);
+  assert.equal(exact600Root.querySelector("p").style.getPropertyValue("color"), "#123456");
+
+  const over600Root = document.createElement("div");
+  const over600Meta = sanitizer.append(
+    over600Root,
+    `<style>${rules600}.k600 { color: #654321; }</style><p class="k599">a</p><p class="k600">b</p>`,
+    "received",
+  );
+  assert.equal(over600Meta.formattingLimited, true);
+  assert.equal(over600Root.querySelector(".mmail-k599").style.getPropertyValue("color"), "#123456");
+  assert.equal(over600Root.querySelector(".mmail-k600").style.getPropertyValue("color"), "");
+
+  const hugeRecvRoot = document.createElement("div");
+  const hugeRecvRules = Array.from({ length: 300 }, (_, i) =>
+    i % 2 === 0
+      ? ".row td { color: #223344; padding: 4px 8px; font-size: 13px; }"
+      : ".tbl .cell { background-color: #fafafa; border-bottom: 1px solid #eeeeee; }",
+  ).join("");
+  const hugeRecvRows = '<tr class="row"><td class="cell">A</td><td class="cell">B</td><td class="cell">C</td></tr>'.repeat(600);
+  const hugeRecvMeta = sanitizer.append(
+    hugeRecvRoot,
+    `<style>${hugeRecvRules}</style><table class="tbl"><tbody>${hugeRecvRows}</tbody></table><script>evil()</script><a href="javascript:alert(1)">bad</a>`,
+    "received",
+  );
+  assert.equal(hugeRecvMeta.formattingLimited, true);
+  assert.equal(hugeRecvRoot.querySelectorAll("tr").length, 600);
+  assert.equal(hugeRecvRoot.querySelector("td").style.getPropertyValue("color"), "#223344");
+  assert.equal(hugeRecvRoot.querySelectorAll("script").length, 0);
+  assert.equal(hugeRecvRoot.querySelectorAll("a").length, 0);
 }
 
 async function run() {

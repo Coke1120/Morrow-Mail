@@ -5,8 +5,8 @@
   // Only received mail may opt in to remote resources. Canonical draft and
   // editor readback already use names scoped by this sanitizer.
   const policies = new Map([
-    ["received", { allowRemote: true }],
-    ["editable-quote", { maxStyleChars: 250000, skipExcessStyles: true }],
+    ["received", { allowRemote: true, maxStyleChars: 500000, maxStyleRules: 600, maxStyleSelectorWork: 300000, skipExcessStyles: true }],
+    ["editable-quote", { maxStyleChars: 250000, maxStyleRules: 600, maxStyleSelectorWork: 200000, skipExcessStyles: true }],
     ["editor-input", {}],
     ["editor-readback", { scopedNames: true }],
     ["saved-compose", { scopedNames: true }],
@@ -319,17 +319,20 @@
     try { return typeof matchMedia === "function" && matchMedia(query).matches; } catch { return false; }
   }
 
-  function mailStyleRules(css, scopedNames) {
-    const text = String(css || "")
+  function mailStyleRules(css, scopedNames, maxRules = 300, state = null) {
+    const cleaned = String(css || "")
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/<!--|-->/g, "")
       .replace(/@import[^;]*;?/gi, "")
-      .replace(/@charset[^;]*;?/gi, "")
-      .slice(0, 100000);
+      .replace(/@charset[^;]*;?/gi, "");
+    if (state && cleaned.length > 100000) state.truncated = true;
+    const text = cleaned.slice(0, 100000);
     const rules = [];
+    const cap = Math.max(0, maxRules);
+    let stopped = false;
     function walk(body) {
       let i = 0;
-      while (i < body.length && rules.length < 300) {
+      while (i < body.length && !stopped) {
         while (i < body.length && /\s/.test(body[i])) i++;
         const open = body.indexOf("{", i);
         if (open < 0) break;
@@ -346,7 +349,14 @@
         }
         const inner = body.slice(open + 1, j - 1);
         if (/^@media\b/i.test(selector)) { if (mailMediaMatches(selector)) walk(inner); }
-        else if (selector && !selector.startsWith("@") && mailSelectorOk(selector)) rules.push({ selector: mailScopeSelector(selector, scopedNames), body: inner });
+        else if (selector && !selector.startsWith("@") && mailSelectorOk(selector)) {
+          if (rules.length >= cap) {
+            if (state) state.truncated = true;
+            stopped = true;
+            return;
+          }
+          rules.push({ selector: mailScopeSelector(selector, scopedNames), body: inner });
+        }
         i = j;
       }
     }
@@ -534,6 +544,91 @@
     return template.content || template;
   }
 
+  const MAIL_MATCH_OVER_BUDGET = Symbol("mail-match-over-budget");
+  const MAIL_WORK_EXCEEDED = Symbol("mail-work-exceeded");
+
+  function mailHasClass(el, name) {
+    if (el.classList && typeof el.classList.contains === "function") return el.classList.contains(name);
+    const raw = typeof el.getAttribute === "function" ? el.getAttribute("class") : "";
+    if (!raw) return false;
+    return raw.split(/\s+/).includes(name);
+  }
+
+  function mailParseSimpleToken(token) {
+    if (!token || /[>+~\s\[]/.test(token) || token === "*") return null;
+    let rest = token;
+    let tag = "";
+    let id = "";
+    const tagMatch = rest.match(/^([a-z][\w-]*)/i);
+    if (tagMatch) {
+      tag = tagMatch[1].toLowerCase();
+      rest = rest.slice(tagMatch[0].length);
+    }
+    let classes = null;
+    while (rest.length) {
+      if (rest[0] === ".") {
+        const m = rest.match(/^\.([^\s>+~.#\[]+)/);
+        if (!m) return null;
+        if (!classes) classes = [m[1]];
+        else classes.push(m[1]);
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === "#") {
+        const m = rest.match(/^#([^\s>+~.#\[]+)/);
+        if (!m || id) return null;
+        id = m[1];
+        rest = rest.slice(m[0].length);
+      } else {
+        return null;
+      }
+    }
+    if (!tag && !id && !classes) return null;
+    return { tag, id, classes };
+  }
+
+  function mailNodeMatchesSpec(el, spec) {
+    if (!el || el.nodeType !== 1) return false;
+    if (spec.tag && el.localName !== spec.tag) return false;
+    if (spec.id && (typeof el.getAttribute !== "function" || el.getAttribute("id") !== spec.id)) return false;
+    if (spec.classes) {
+      for (let i = 0; i < spec.classes.length; i++) {
+        if (!mailHasClass(el, spec.classes[i])) return false;
+      }
+    }
+    return true;
+  }
+
+  function mailSimpleSpecMatch(spec, tagNodes, classNodes, idNodes) {
+    let base = null;
+    let constraintCount = 0;
+    if (spec.id) {
+      constraintCount += 1;
+      const list = idNodes.get(spec.id);
+      if (!list || !list.length) return [];
+      base = list;
+    }
+    if (spec.classes) {
+      for (let i = 0; i < spec.classes.length; i++) {
+        constraintCount += 1;
+        const list = classNodes.get(spec.classes[i]);
+        if (!list || !list.length) return [];
+        if (!base || list.length < base.length) base = list;
+      }
+    }
+    if (spec.tag) {
+      constraintCount += 1;
+      const list = tagNodes.get(spec.tag);
+      if (!list || !list.length) return [];
+      if (!base || list.length < base.length) base = list;
+    }
+    if (!base) return [];
+    if (constraintCount === 1) return base;
+    const out = [];
+    for (let i = 0; i < base.length; i++) {
+      if (mailNodeMatchesSpec(base[i], spec)) out.push(base[i]);
+    }
+    return out;
+  }
+
   function mailSimpleGroupMatch(group, tagNodes, classNodes, idNodes) {
     if (group[0] === "." && !/[>+~\s#[]/.test(group) && group.indexOf(".", 1) < 0) {
       return classNodes.get(group.slice(1)) || [];
@@ -544,14 +639,112 @@
     if (/^[a-z][\w-]*$/i.test(group)) {
       return tagNodes.get(group.toLowerCase()) || [];
     }
-    const tagClass = group.match(/^([a-z][\w-]*)\.([^\s>+~.#[]+)$/i);
-    if (tagClass) {
-      const list = classNodes.get(tagClass[2]);
-      if (!list) return [];
-      const t = tagClass[1].toLowerCase();
-      return list.filter((el) => el.localName === t);
+    const spec = mailParseSimpleToken(group);
+    if (!spec) return null;
+    return mailSimpleSpecMatch(spec, tagNodes, classNodes, idNodes);
+  }
+
+  function mailTwoPartGroupMatch(group, parent, index, maxNodes, work) {
+    if (/[>+~\[*]/.test(group)) return null;
+    const { tagNodes, classNodes, idNodes, nodeEnter, nodeExit } = index;
+    const parts = group.split(/\s+/);
+    if (parts.length !== 2) return null;
+    const ancestorSpec = mailParseSimpleToken(parts[0]);
+    const targetSpec = mailParseSimpleToken(parts[1]);
+    if (!ancestorSpec || !targetSpec) return null;
+    const ancestors = mailSimpleSpecMatch(ancestorSpec, tagNodes, classNodes, idNodes);
+    if (!ancestors.length) return [];
+    const targets = mailSimpleSpecMatch(targetSpec, tagNodes, classNodes, idNodes);
+    if (!targets.length) return [];
+
+    const out = [];
+    // Two-part descendant selector: pick the smallest candidate set and bound work.
+    if (targets.length * 8 < ancestors.length) {
+      for (let i = 0; i < targets.length; i++) {
+        const b = targets[i];
+        let cur = b.parentNode;
+        while (cur && cur !== parent && cur.nodeType === 1) {
+          if (work) {
+            work.used += 1;
+            if (work.used > work.limit) return MAIL_WORK_EXCEEDED;
+          }
+          if (mailNodeMatchesSpec(cur, ancestorSpec)) {
+            out.push(b);
+            if (maxNodes !== Infinity && out.length > maxNodes) return MAIL_MATCH_OVER_BUDGET;
+            break;
+          }
+          cur = cur.parentNode;
+        }
+      }
+      return out;
     }
-    return null;
+
+    if (ancestors.length * 4 < targets.length) {
+      let prevExit = -1;
+      let searchStart = 0;
+      for (let ai = 0; ai < ancestors.length; ai++) {
+        const a = ancestors[ai];
+        const aEnter = nodeEnter.get(a);
+        if (aEnter <= prevExit) continue;
+        const aExit = nodeExit.get(a);
+        prevExit = aExit;
+        if (aExit === aEnter) continue;
+        let lo = searchStart;
+        let hi = targets.length;
+        while (lo < hi) {
+          if (work) {
+            work.used += 1;
+            if (work.used > work.limit) return MAIL_WORK_EXCEEDED;
+          }
+          const mid = (lo + hi) >>> 1;
+          if (nodeEnter.get(targets[mid]) <= aEnter) lo = mid + 1;
+          else hi = mid;
+        }
+        while (lo < targets.length && nodeEnter.get(targets[lo]) <= aExit) {
+          if (work) {
+            work.used += 1;
+            if (work.used > work.limit) return MAIL_WORK_EXCEEDED;
+          }
+          out.push(targets[lo]);
+          if (maxNodes !== Infinity && out.length > maxNodes) return MAIL_MATCH_OVER_BUDGET;
+          lo += 1;
+        }
+        searchStart = lo;
+      }
+      return out;
+    }
+
+    let ai = 0;
+    let bi = 0;
+    let prevExit = -1;
+    while (ai < ancestors.length && bi < targets.length) {
+      const a = ancestors[ai];
+      const aEnter = nodeEnter.get(a);
+      const aExit = nodeExit.get(a);
+      if (aEnter <= prevExit) {
+        ai += 1;
+        continue;
+      }
+      prevExit = aExit;
+      while (bi < targets.length && nodeEnter.get(targets[bi]) <= aEnter) {
+        if (work) {
+          work.used += 1;
+          if (work.used > work.limit) return MAIL_WORK_EXCEEDED;
+        }
+        bi += 1;
+      }
+      while (bi < targets.length && nodeEnter.get(targets[bi]) <= aExit) {
+        if (work) {
+          work.used += 1;
+          if (work.used > work.limit) return MAIL_WORK_EXCEEDED;
+        }
+        out.push(targets[bi]);
+        if (maxNodes !== Infinity && out.length > maxNodes) return MAIL_MATCH_OVER_BUDGET;
+        bi += 1;
+      }
+      ai += 1;
+    }
+    return out;
   }
 
   function mailGroupCanMatch(group, tagNodes, classNodes, idNodes) {
@@ -571,33 +764,50 @@
     return true;
   }
 
-  function mailMatchRuleNodes(parent, selector, isHtmlRoot, index) {
+  function mailMatchRuleNodes(parent, selector, isHtmlRoot, index, maxNodes = Infinity, work = null) {
+    const chargeFallback = () => {
+      if (!work) return true;
+      work.used += Math.max(1, index ? index.totalElements : 1);
+      return work.used <= work.limit;
+    };
     if (isHtmlRoot && selector.includes("[data-mail-body]")) {
       const matched = new Set();
       for (const group of selector.split(",").map((s) => s.trim()).filter(Boolean)) {
         if (group === "[data-mail-body]") {
           matched.add(parent);
+          if (maxNodes !== Infinity && matched.size > maxNodes) return MAIL_MATCH_OVER_BUDGET;
           continue;
         }
         if (index && !mailGroupCanMatch(group, index.tagNodes, index.classNodes, index.idNodes)) continue;
         const scopedGroup = group.includes("[data-mail-body]")
           ? group.replace(/\[data-mail-body\]/g, ".body.is-html")
           : group;
+        if (!chargeFallback()) return MAIL_WORK_EXCEEDED;
         let nodes = [];
         try { nodes = parent.querySelectorAll(scopedGroup); } catch { continue; }
-        for (const node of nodes) matched.add(node);
+        for (const node of nodes) {
+          matched.add(node);
+          if (maxNodes !== Infinity && matched.size > maxNodes) return MAIL_MATCH_OVER_BUDGET;
+        }
       }
       return matched;
     }
     if (!index) {
+      if (!chargeFallback()) return MAIL_WORK_EXCEEDED;
       try { return parent.querySelectorAll(selector); } catch { return []; }
     }
     const { tagNodes, classNodes, idNodes } = index;
     if (!selector.includes(",")) {
       const trimmed = selector.trim();
       const direct = mailSimpleGroupMatch(trimmed, tagNodes, classNodes, idNodes);
-      if (direct !== null) return direct;
+      if (direct !== null) {
+        if (maxNodes !== Infinity && direct.length > maxNodes) return MAIL_MATCH_OVER_BUDGET;
+        return direct;
+      }
+      const twoPart = mailTwoPartGroupMatch(trimmed, parent, index, maxNodes, work);
+      if (twoPart !== null) return twoPart;
       if (!mailGroupCanMatch(trimmed, tagNodes, classNodes, idNodes)) return [];
+      if (!chargeFallback()) return MAIL_WORK_EXCEEDED;
       try { return parent.querySelectorAll(trimmed); } catch { return []; }
     }
     const groups = selector.split(",").map((s) => s.trim()).filter(Boolean);
@@ -606,17 +816,33 @@
     for (const group of groups) {
       const direct = mailSimpleGroupMatch(group, tagNodes, classNodes, idNodes);
       if (direct !== null) {
-        for (let i = 0; i < direct.length; i++) matched.add(direct[i]);
+        for (let i = 0; i < direct.length; i++) {
+          matched.add(direct[i]);
+          if (maxNodes !== Infinity && matched.size > maxNodes) return MAIL_MATCH_OVER_BUDGET;
+        }
+        continue;
+      }
+      const twoPart = mailTwoPartGroupMatch(group, parent, index, maxNodes, work);
+      if (twoPart === MAIL_MATCH_OVER_BUDGET || twoPart === MAIL_WORK_EXCEEDED) return twoPart;
+      if (twoPart !== null) {
+        for (let i = 0; i < twoPart.length; i++) {
+          matched.add(twoPart[i]);
+          if (maxNodes !== Infinity && matched.size > maxNodes) return MAIL_MATCH_OVER_BUDGET;
+        }
       } else if (mailGroupCanMatch(group, tagNodes, classNodes, idNodes)) {
         queryGroups.push(group);
       }
     }
     if (!queryGroups.length) return matched;
+    if (!chargeFallback()) return MAIL_WORK_EXCEEDED;
     if (!matched.size) {
       try { return parent.querySelectorAll(queryGroups.join(", ")); } catch { return []; }
     }
     try {
-      for (const node of parent.querySelectorAll(queryGroups.join(", "))) matched.add(node);
+      for (const node of parent.querySelectorAll(queryGroups.join(", "))) {
+        matched.add(node);
+        if (maxNodes !== Infinity && matched.size > maxNodes) return MAIL_MATCH_OVER_BUDGET;
+      }
     } catch { /* ignore invalid selector */ }
     return matched;
   }
@@ -624,7 +850,13 @@
   function append(parent, source, policy, { remoteImages = false } = {}) {
     const config = policies.get(policy);
     if (!config) throw new Error("Unknown mail HTML policy");
-    const { scopedNames, maxStyleChars = Infinity, skipExcessStyles = false } = config;
+    const {
+      scopedNames,
+      maxStyleChars = Infinity,
+      maxStyleRules = Infinity,
+      maxStyleSelectorWork = Infinity,
+      skipExcessStyles = false,
+    } = config;
     const imagesOn = config.allowRemote === true && remoteImages === true;
     const fragment = typeof source === "string" ? parse(source) : source;
     const allowed = new Set("p div span br hr b strong i em u s small sub sup blockquote pre code ul ol li table tbody thead tfoot tr td th col colgroup caption center font h1 h2 h3 h4 h5 h6 a".split(" "));
@@ -635,8 +867,15 @@
     const tagNodes = useIndex ? new Map() : null;
     const classNodes = useIndex ? new Map() : null;
     const idNodes = useIndex ? new Map() : null;
+    const nodeEnter = useIndex ? new Map() : null;
+    const nodeExit = useIndex ? new Map() : null;
+    let dfsOrder = 0;
     const indexNode = (el) => {
-      if (!useIndex) return;
+      if (!useIndex) return 0;
+      dfsOrder += 1;
+      const enter = dfsOrder;
+      nodeEnter.set(el, enter);
+      nodeExit.set(el, enter);
       const tag = el.localName;
       let byTag = tagNodes.get(tag);
       if (!byTag) { byTag = []; tagNodes.set(tag, byTag); }
@@ -649,7 +888,7 @@
           if (!token) continue;
           let byClass = classNodes.get(token);
           if (!byClass) { byClass = []; classNodes.set(token, byClass); }
-          byClass.push(el);
+          if (byClass[byClass.length - 1] !== el) byClass.push(el);
         }
       }
       const id = el.getAttribute("id");
@@ -658,11 +897,16 @@
         if (!byId) { byId = []; idNodes.set(id, byId); }
         byId.push(el);
       }
+      return enter;
+    };
+    const finishNode = (el) => {
+      if (useIndex) nodeExit.set(el, dfsOrder);
     };
     let styleChars = 0;
     let sheetChars = 0;
     let inlineChars = 0;
     let formattingLimited = false;
+    let hasMailBodyNode = false;
     let unsupportedImages = 0;
     let blockedRemoteImages = 0;
     function decorate(dest, tag, source) {
@@ -770,6 +1014,7 @@
         decorate(dest, href ? "a" : "span", source);
         indexNode(dest);
         for (const child of source.childNodes) copy(child, dest);
+        finishNode(dest);
         target.appendChild(dest);
         return;
       }
@@ -777,28 +1022,47 @@
       const dest = keep ? document.createElement(tag) : document.createElement("span");
       if (tag === "div" && source.getAttribute("data-mail-body") != null) {
         dest.setAttribute("data-mail-body", "");
+        hasMailBodyNode = true;
         applyBodyAttributes(dest, source);
       }
       decorate(dest, keep ? tag : "span", source);
       indexNode(dest);
       for (const child of source.childNodes) copy(child, dest);
+      finishNode(dest);
       target.appendChild(dest);
     }
     for (const child of fragment.childNodes) copy(child, parent);
-    let rules = styles.flatMap((css) => mailStyleRules(css, scopedNames));
-    if (skipExcessStyles && rules.length > 600) {
-      rules = rules.slice(0, 600);
-      formattingLimited = true;
+    const rules = [];
+    const ruleCap = skipExcessStyles && Number.isFinite(maxStyleRules) ? maxStyleRules : Infinity;
+    const styleParseState = skipExcessStyles ? { truncated: false } : null;
+    for (let i = 0; i < styles.length; i++) {
+      const remainingRules = ruleCap === Infinity ? 300 : Math.max(0, ruleCap - rules.length);
+      if (ruleCap !== Infinity && remainingRules === 0) {
+        // Probe if any further valid rule exists before flagging formattingLimited.
+        const probe = mailStyleRules(styles[i], scopedNames, 1, styleParseState);
+        if (probe.length || (styleParseState && styleParseState.truncated)) {
+          formattingLimited = true;
+          break;
+        }
+        continue;
+      }
+      const parsedRules = mailStyleRules(styles[i], scopedNames, remainingRules, styleParseState);
+      for (let j = 0; j < parsedRules.length; j++) rules.push(parsedRules[j]);
     }
+    if (styleParseState && styleParseState.truncated) formattingLimited = true;
     const hasMailBody = useIndex
-      ? typeof parent.querySelector === "function" && Boolean(tagNodes.has("div") && parent.querySelector("[data-mail-body]"))
+      ? hasMailBodyNode
       : typeof parent.querySelector === "function" && Boolean(parent.querySelector("[data-mail-body]"));
     const isHtmlRoot = !hasMailBody && (
       typeof parent.matches === "function"
         ? parent.matches(".body.is-html")
         : Boolean(parent.classList && parent.classList.contains("body") && parent.classList.contains("is-html"))
     );
-    const domIndex = useIndex ? { tagNodes, classNodes, idNodes } : null;
+    const domIndex = useIndex ? { tagNodes, classNodes, idNodes, nodeEnter, nodeExit, totalElements: dfsOrder } : null;
+    const selectorCache = new Map();
+    const selectorWork = skipExcessStyles && Number.isFinite(maxStyleSelectorWork)
+      ? { used: 0, limit: maxStyleSelectorWork }
+      : null;
     const chargeBudget = (len, isInline) => {
       if (skipExcessStyles) {
         if (isInline) {
@@ -822,26 +1086,57 @@
         if (!rule.parsed) rule.parsed = mailParseCssDecls(rule.body, imagesOn);
         const decls = important ? rule.parsed.important : rule.parsed.normal;
         if (!decls.length) continue;
-        if (skipExcessStyles && sheetChars + rawLen > maxStyleChars) {
-          formattingLimited = true;
-          if (sheetChars >= maxStyleChars) break;
-          continue;
+        let maxNodes = Infinity;
+        if (skipExcessStyles) {
+          if (sheetChars + rawLen > maxStyleChars) {
+            formattingLimited = true;
+            if (sheetChars >= maxStyleChars) break;
+            continue;
+          }
+          maxNodes = Math.floor((maxStyleChars - sheetChars) / rawLen);
         }
-        const nodes = rule.matchedNodes !== undefined
-          ? rule.matchedNodes
-          : mailMatchRuleNodes(parent, rule.selector, isHtmlRoot, domIndex);
-        if (rule.parsed.important.length && rule.matchedNodes === undefined) rule.matchedNodes = nodes;
+        let nodes;
+        const cached = selectorCache.get(rule.selector);
+        if (cached && cached.nodes !== undefined) {
+          nodes = cached.nodes;
+        } else if (cached && cached.minCount > maxNodes) {
+          formattingLimited = true;
+          continue;
+        } else {
+          if (selectorWork && selectorWork.used > selectorWork.limit) {
+            formattingLimited = true;
+            break;
+          }
+          const matched = mailMatchRuleNodes(parent, rule.selector, isHtmlRoot, domIndex, maxNodes, selectorWork);
+          if (matched === MAIL_WORK_EXCEEDED) {
+            formattingLimited = true;
+            break;
+          }
+          if (matched === MAIL_MATCH_OVER_BUDGET) {
+            const nextMin = maxNodes + 1;
+            if (!cached || nextMin > cached.minCount) selectorCache.set(rule.selector, { minCount: nextMin });
+            formattingLimited = true;
+            continue;
+          }
+          nodes = matched;
+          selectorCache.set(rule.selector, { nodes });
+        }
         const count = typeof nodes.length === "number" ? nodes.length : nodes.size;
         if (!count || !chargeBudget(rawLen * count, false)) continue;
         for (const node of nodes) mailSetParsedCss(node, decls);
       }
     };
     const importantInlines = [];
+    const inlineParseCache = new Map();
     applySheet(false);
     for (const item of inlines) {
       const len = item.css.length;
       if (!chargeBudget(len, true)) break;
-      const parsed = mailParseCssDecls(item.css, imagesOn);
+      let parsed = inlineParseCache.get(item.css);
+      if (!parsed) {
+        parsed = mailParseCssDecls(item.css, imagesOn);
+        if (inlineParseCache.size < 512) inlineParseCache.set(item.css, parsed);
+      }
       if (parsed.normal.length) mailSetParsedCss(item.el, parsed.normal);
       if (parsed.important.length) importantInlines.push({ el: item.el, decls: parsed.important, len });
     }
