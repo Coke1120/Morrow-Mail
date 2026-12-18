@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    check_destination, check_folder_receipt_owner, check_remote_move_source, check_source,
-    destination_permission, folder_creation_allowed, folder_delete_block, folder_target,
-    protected_folder,
+    check_copy_transport, check_destination_with_transport, check_folder_receipt_owner,
+    check_remote_move_source, check_source, destination_permission, folder_creation_allowed,
+    folder_delete_block, folder_target, protected_folder,
     recovery::{
         copy_failure, move_failure, next_move_attempt, require_verified_copy, CopyAction,
         CopyPhase, FolderPhase, MovePhase,
@@ -1992,6 +1992,601 @@ pub fn handle_rename_provider_folder(
     Ok(out)
 }
 
+fn is_microsoft_system_folder_token(value: &str) -> bool {
+    is_microsoft_system_folder_name(value)
+        || matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "sentitems"
+                | "deleteditems"
+                | "junkemail"
+                | "msgfolderroot"
+                | "clutter"
+                | "recoverableitemsdeletions"
+                | "scheduled"
+                | "searchfolders"
+                | "trash"
+                | "spam"
+        )
+}
+
+fn is_microsoft_local_folder_protected(row: &FolderRow, delimiter: &str) -> bool {
+    !folder_row_is_user(row)
+        || (!row.provider_id.is_empty() && is_microsoft_system_folder_token(&row.provider_id))
+        || (!row.path.contains(delimiter)
+            && (is_microsoft_system_folder_token(&row.path)
+                || is_microsoft_system_folder_token(&row.name)))
+}
+
+fn load_folder_parent_links(conn: &Connection, account_id: &str) -> HashMap<String, String> {
+    let mut links = HashMap::new();
+    if !column_exists(conn, "folders", "parent_id") {
+        return links;
+    }
+    let has_pid = column_exists(conn, "folders", "provider_id");
+    let sql = if has_pid {
+        "SELECT path, COALESCE(provider_id, ''), COALESCE(parent_id, '') FROM folders WHERE account_id = ?1"
+    } else {
+        "SELECT path, '', COALESCE(parent_id, '') FROM folders WHERE account_id = ?1"
+    };
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return links;
+    };
+    let Ok(rows) = stmt.query_map([account_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    }) else {
+        return links;
+    };
+    for (path, pid, parent_id) in rows.flatten() {
+        let parent = parent_id.trim();
+        if parent.is_empty() {
+            continue;
+        }
+        links.insert(path, parent.to_string());
+        if !pid.is_empty() {
+            links.insert(pid, parent.to_string());
+        }
+    }
+    links
+}
+
+fn folder_parent_id_is_notnull(conn: &Connection) -> bool {
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_info(folders)") else {
+        return false;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return false;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        if row.get::<_, String>(1).ok().as_deref() == Some("parent_id") {
+            return row.get::<_, i64>(3).unwrap_or(0) != 0;
+        }
+    }
+    false
+}
+
+fn microsoft_local_folder_cycle(
+    local_rows: &[FolderRow],
+    parent_links: &HashMap<String, String>,
+    source_path: &str,
+    remote_source_id: &str,
+    dest_raw: &str,
+    local_dest: Option<&FolderRow>,
+    delimiter: &str,
+) -> bool {
+    if dest_raw == remote_source_id || (!source_path.is_empty() && dest_raw == source_path) {
+        return true;
+    }
+    let child_prefix = (!source_path.is_empty()).then(|| format!("{source_path}{delimiter}"));
+    if let Some(dest) = local_dest {
+        if (!source_path.is_empty()
+            && (dest.path == source_path
+                || child_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| dest.path.starts_with(prefix))))
+            || (!dest.provider_id.is_empty() && dest.provider_id == remote_source_id)
+        {
+            return true;
+        }
+    }
+    if parent_links.is_empty() {
+        return false;
+    }
+    let mut cursor = local_dest
+        .map(|d| {
+            if !d.provider_id.is_empty() {
+                d.provider_id.as_str()
+            } else {
+                d.path.as_str()
+            }
+        })
+        .unwrap_or(dest_raw);
+    let mut seen = HashSet::new();
+    for _ in 0..=local_rows.len() {
+        if !seen.insert(cursor.to_string()) {
+            break;
+        }
+        let Some(parent) = parent_links.get(cursor) else {
+            break;
+        };
+        if parent == remote_source_id || (!source_path.is_empty() && parent == source_path) {
+            return true;
+        }
+        cursor = parent.as_str();
+    }
+    false
+}
+
+fn fetch_microsoft_folder_by_id(base: &str, token: &str, folder_id: &str) -> Option<Value> {
+    let res = http_json(
+        "GET",
+        &format!("{base}/mailFolders/{}", percent_encode_segment(folder_id)),
+        token,
+        None,
+    );
+    if res.status.is_some_and(|s| (200..300).contains(&s)) {
+        res.body.filter(|b| b.get("id").is_some())
+    } else {
+        None
+    }
+}
+
+fn remote_microsoft_folder_is_descendant(
+    base: &str,
+    token: &str,
+    remote_source_id: &str,
+    dest_folder: &Value,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut current_id = dest_folder
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut next_parent = dest_folder
+        .get("parentFolderId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    for _ in 0..64 {
+        if current_id == remote_source_id || next_parent == remote_source_id {
+            return true;
+        }
+        if next_parent.is_empty()
+            || next_parent.eq_ignore_ascii_case("msgfolderroot")
+            || !seen.insert(next_parent.clone())
+        {
+            break;
+        }
+        let Some(parent_val) = fetch_microsoft_folder_by_id(base, token, &next_parent) else {
+            break;
+        };
+        current_id = parent_val
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        next_parent = parent_val
+            .get("parentFolderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+    }
+    false
+}
+
+fn build_microsoft_move_steps(
+    local_rows: &[FolderRow],
+    old_path: &str,
+    new_path: &str,
+    moved_name: &str,
+    moved_pid: &str,
+    delimiter: &str,
+) -> Vec<(String, String, String, String)> {
+    let child_prefix = format!("{old_path}{delimiter}");
+    let mut child_rows: Vec<&FolderRow> = local_rows
+        .iter()
+        .filter(|r| r.path.starts_with(&child_prefix))
+        .collect();
+    child_rows.sort_by_key(|r| r.path.len());
+    let mut steps = vec![(
+        old_path.to_string(),
+        new_path.to_string(),
+        moved_name.to_string(),
+        moved_pid.to_string(),
+    )];
+    for child in child_rows {
+        let suffix = &child.path[old_path.len()..];
+        let child_new_path = format!("{new_path}{suffix}");
+        let child_name = if child.name.is_empty() {
+            child_new_path
+                .rsplit_once(delimiter)
+                .map_or(child_new_path.as_str(), |(_, leaf)| leaf)
+                .to_string()
+        } else {
+            child.name.clone()
+        };
+        steps.push((
+            child.path.clone(),
+            child_new_path,
+            child_name,
+            child.provider_id.clone(),
+        ));
+    }
+    steps
+}
+
+struct MicrosoftMoveEnv<'a> {
+    profile_dir: &'a Path,
+    acc: &'a AccountRow,
+    base: &'a str,
+    token: &'a str,
+}
+
+fn move_microsoft_provider_folder(
+    env: &MicrosoftMoveEnv<'_>,
+    conn: Connection,
+    folder_id: &str,
+    destination_id: &str,
+    emit: &mut dyn FnMut(&str, Value),
+) -> Result<Value, OpError> {
+    let profile_dir = env.profile_dir;
+    let acc = env.acc;
+    let base = env.base;
+    let token = env.token;
+    let delimiter = if acc.delimiter.is_empty() {
+        "/"
+    } else {
+        acc.delimiter.as_str()
+    };
+    let local_rows = load_folders(&conn, &acc.id)?;
+    let parent_links = load_folder_parent_links(&conn, &acc.id);
+    drop(conn);
+
+    if is_microsoft_system_folder_token(folder_id) {
+        return Err(OpError::new(
+            "unsupported",
+            "Only user folders can be moved.",
+        ));
+    }
+
+    let local_source = local_rows
+        .iter()
+        .find(|r| !r.provider_id.is_empty() && r.provider_id == folder_id)
+        .or_else(|| local_rows.iter().find(|r| r.path == folder_id))
+        .or_else(|| local_rows.iter().find(|r| r.name == folder_id));
+
+    let remote_source_json = if let Some(src_row) = local_source {
+        if is_microsoft_local_folder_protected(src_row, delimiter) {
+            return Err(OpError::new(
+                "unsupported",
+                "Only user folders can be moved.",
+            ));
+        }
+        None
+    } else {
+        let fetched = fetch_microsoft_folder_by_id(base, token, folder_id)
+            .ok_or_else(|| OpError::new("not-found", "That folder is no longer in Outlook."))?;
+        if !is_editable_provider_folder(&fetched, "microsoft") {
+            return Err(OpError::new(
+                "unsupported",
+                "Only user folders can be moved.",
+            ));
+        }
+        Some(fetched)
+    };
+
+    let remote_source_id = local_source
+        .filter(|r| !r.provider_id.is_empty())
+        .map(|r| r.provider_id.as_str())
+        .or_else(|| {
+            remote_source_json
+                .as_ref()
+                .and_then(|v| v.get("id").and_then(Value::as_str))
+        })
+        .unwrap_or(folder_id)
+        .to_string();
+    let old_path = local_source.map(|r| r.path.clone()).unwrap_or_default();
+    let source_leaf = local_source
+        .map(|r| {
+            if !r.name.is_empty() {
+                r.name.as_str()
+            } else {
+                r.path
+                    .rsplit_once(delimiter)
+                    .map_or(r.path.as_str(), |(_, leaf)| leaf)
+            }
+        })
+        .or_else(|| remote_source_json.as_ref().and_then(provider_folder_name))
+        .unwrap_or(folder_id)
+        .to_string();
+
+    let dest_raw = destination_id.trim();
+    let moving_to_root = dest_raw.is_empty() || dest_raw.eq_ignore_ascii_case("msgfolderroot");
+
+    let mut local_dest = None;
+    let mut remote_dest_json = None;
+    if !moving_to_root {
+        if dest_raw == folder_id
+            || microsoft_local_folder_cycle(
+                &local_rows,
+                &parent_links,
+                &old_path,
+                &remote_source_id,
+                dest_raw,
+                None,
+                delimiter,
+            )
+        {
+            return Err(OpError::new(
+                "invalid",
+                "A folder cannot move into itself or one of its own sub-folders.",
+            ));
+        }
+
+        local_dest = local_rows
+            .iter()
+            .find(|r| !r.provider_id.is_empty() && r.provider_id == dest_raw)
+            .or_else(|| local_rows.iter().find(|r| r.path == dest_raw))
+            .or_else(|| {
+                local_rows.iter().find(|r| {
+                    !r.well_known.is_empty() && graph_well_known_matches(&r.well_known, dest_raw)
+                })
+            })
+            .or_else(|| local_rows.iter().find(|r| r.name == dest_raw));
+
+        if microsoft_local_folder_cycle(
+            &local_rows,
+            &parent_links,
+            &old_path,
+            &remote_source_id,
+            dest_raw,
+            local_dest,
+            delimiter,
+        ) {
+            return Err(OpError::new(
+                "invalid",
+                "A folder cannot move into itself or one of its own sub-folders.",
+            ));
+        }
+
+        if local_dest.is_none() && !is_microsoft_system_folder_token(dest_raw) {
+            let dest_val = fetch_microsoft_folder_by_id(base, token, dest_raw)
+                .ok_or_else(|| OpError::new("not-found", "Destination folder was not found."))?;
+            if remote_microsoft_folder_is_descendant(base, token, &remote_source_id, &dest_val) {
+                return Err(OpError::new(
+                    "invalid",
+                    "A folder cannot move into itself or one of its own sub-folders.",
+                ));
+            }
+            remote_dest_json = Some(dest_val);
+        }
+    }
+
+    let target_dest = if moving_to_root {
+        "msgfolderroot".to_string()
+    } else {
+        local_dest
+            .filter(|d| !d.provider_id.is_empty())
+            .map(|d| d.provider_id.clone())
+            .or_else(|| {
+                remote_dest_json
+                    .as_ref()
+                    .and_then(|v| v.get("id").and_then(Value::as_str))
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| dest_raw.to_string())
+    };
+
+    let dest_parent_path = if moving_to_root {
+        String::new()
+    } else if let Some(d) = local_dest {
+        d.path.clone()
+    } else {
+        remote_dest_json
+            .as_ref()
+            .and_then(provider_folder_name)
+            .unwrap_or("")
+            .to_string()
+    };
+
+    if !old_path.is_empty() && !source_leaf.is_empty() {
+        let tentative_new_path = if dest_parent_path.is_empty() {
+            source_leaf.clone()
+        } else {
+            format!("{dest_parent_path}{delimiter}{source_leaf}")
+        };
+        if tentative_new_path != old_path {
+            let planned = build_microsoft_move_steps(
+                &local_rows,
+                &old_path,
+                &tentative_new_path,
+                &source_leaf,
+                &remote_source_id,
+                delimiter,
+            );
+            let moving_old_paths: HashSet<&str> = planned
+                .iter()
+                .map(|(s_old, _, _, _)| s_old.as_str())
+                .collect();
+            for (_, s_new, _, _) in &planned {
+                if local_rows.iter().any(|r| {
+                    !moving_old_paths.contains(r.path.as_str())
+                        && r.path.eq_ignore_ascii_case(s_new)
+                }) {
+                    return Err(OpError::new(
+                        "collision",
+                        format!("“{s_new}” already exists, so this move was not started."),
+                    ));
+                }
+            }
+        }
+    }
+
+    let url = format!(
+        "{base}/mailFolders/{}/move",
+        percent_encode_segment(&remote_source_id)
+    );
+    let res = http_json(
+        "POST",
+        &url,
+        token,
+        Some(&json!({ "destinationId": target_dest })),
+    );
+    if !res.status.is_some_and(|s| (200..300).contains(&s)) {
+        return Err(OpError::new(
+            "PROVIDER_ERROR",
+            "Could not move provider folder.",
+        ));
+    }
+
+    let out_raw = res
+        .body
+        .unwrap_or_else(|| json!({ "id": remote_source_id, "destinationId": target_dest }));
+    let moved_pid = out_raw
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&remote_source_id)
+        .to_string();
+    let moved_name = provider_folder_name(&out_raw)
+        .unwrap_or(&source_leaf)
+        .to_string();
+    let effective_parent_path = if !dest_parent_path.is_empty() || moving_to_root {
+        dest_parent_path
+    } else if let Some(pid) = out_raw
+        .get("parentFolderId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("msgfolderroot"))
+    {
+        local_rows
+            .iter()
+            .find(|r| !r.provider_id.is_empty() && r.provider_id == pid)
+            .map(|r| r.path.clone())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let final_new_path = if effective_parent_path.is_empty() {
+        moved_name.clone()
+    } else {
+        format!("{effective_parent_path}{delimiter}{moved_name}")
+    };
+    let new_parent_pid = if moving_to_root {
+        String::new()
+    } else {
+        out_raw
+            .get("parentFolderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&target_dest)
+            .to_string()
+    };
+
+    let mut conn = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| OpError::new("mail_db", "Folder cache transaction failed."))?;
+    let effective_old_path = if !old_path.is_empty() {
+        old_path
+    } else {
+        local_rows
+            .iter()
+            .find(|r| !r.provider_id.is_empty() && r.provider_id == moved_pid)
+            .map(|r| r.path.clone())
+            .unwrap_or_default()
+    };
+    if !effective_old_path.is_empty() {
+        let steps = build_microsoft_move_steps(
+            &local_rows,
+            &effective_old_path,
+            &final_new_path,
+            &moved_name,
+            &moved_pid,
+            delimiter,
+        );
+        let moving_old_paths: HashSet<&str> = steps
+            .iter()
+            .map(|(s_old, _, _, _)| s_old.as_str())
+            .collect();
+        for (s_old, s_new, _, _) in &steps {
+            if s_new != s_old && !moving_old_paths.contains(s_new.as_str()) {
+                let dest_exists: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM folders WHERE account_id = ?1 AND path = ?2",
+                        params![acc.id, s_new],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if dest_exists > 0 {
+                    return Err(OpError::new(
+                        "conflict",
+                        "The local folder cache already has a folder at the target path.",
+                    ));
+                }
+            }
+        }
+        for (s_old, s_new, s_name, s_pid) in &steps {
+            rename_folder_sqlite(&tx, &acc.id, s_old, s_new, s_name, s_pid)?;
+        }
+        if effective_old_path != final_new_path && table_exists(&tx, "messages") {
+            let child_prefix = format!("{effective_old_path}{delimiter}");
+            let mut msg_paths_stmt = tx
+                .prepare("SELECT DISTINCT folder_path FROM messages WHERE account_id = ?1")
+                .map_err(|_| OpError::new("mail_db", "Message folder lookup failed."))?;
+            let msg_paths: Vec<String> = msg_paths_stmt
+                .query_map([&acc.id], |r| r.get(0))
+                .map_err(|_| OpError::new("mail_db", "Message folder lookup failed."))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| OpError::new("mail_db", "Message folder lookup failed."))?;
+            drop(msg_paths_stmt);
+            for fp in msg_paths {
+                if fp == effective_old_path || fp.starts_with(&child_prefix) {
+                    let next_fp = format!("{final_new_path}{}", &fp[effective_old_path.len()..]);
+                    tx.execute(
+                        "UPDATE messages SET folder_path = ?1 WHERE account_id = ?2 AND folder_path = ?3",
+                        params![next_fp, acc.id, fp],
+                    )
+                    .map_err(|_| OpError::new("mail_db", "Message folder cache rewrite failed."))?;
+                }
+            }
+        }
+    } else {
+        upsert_folder_row(&tx, &acc.id, &final_new_path, &moved_name, "", &moved_pid)?;
+    }
+
+    if column_exists(&tx, "folders", "parent_id") {
+        if moving_to_root && !folder_parent_id_is_notnull(&tx) {
+            tx.execute(
+                "UPDATE folders SET parent_id = NULL WHERE account_id = ?1 AND path = ?2",
+                params![acc.id, final_new_path],
+            )
+        } else {
+            tx.execute(
+                "UPDATE folders SET parent_id = ?1 WHERE account_id = ?2 AND path = ?3",
+                params![new_parent_pid, acc.id, final_new_path],
+            )
+        }
+        .map_err(|_| OpError::new("mail_db", "Folder parent cache update failed."))?;
+    }
+
+    tx.commit()
+        .map_err(|_| OpError::new("mail_db", "Folder cache commit failed."))?;
+    emit("mail:accountsUpdated", json!({ "source": "server" }));
+    emit(
+        "mail:folderManagementChanged",
+        json!({ "accountId": acc.id }),
+    );
+    Ok(normalize_provider_folder(out_raw, "microsoft"))
+}
+
 pub fn handle_move_provider_folder(
     profile_dir: &Path,
     payload: &Value,
@@ -2195,37 +2790,18 @@ pub fn handle_move_provider_folder(
         }));
     }
 
-    drop(conn);
-    let url = format!(
-        "{base}/mailFolders/{}/move",
-        percent_encode_segment(folder_id)
-    );
-    let target_dest = if destination_id.is_empty() {
-        "msgfolderroot"
-    } else {
-        destination_id
-    };
-    let res = http_json(
-        "POST",
-        &url,
-        token,
-        Some(&json!({ "destinationId": target_dest })),
-    );
-    if res.status.is_some_and(|s| (200..300).contains(&s)) {
-        emit("mail:accountsUpdated", json!({ "source": "server" }));
-        emit(
-            "mail:folderManagementChanged",
-            json!({ "accountId": acc.id }),
-        );
-        let out = res
-            .body
-            .unwrap_or_else(|| json!({ "id": folder_id, "destinationId": target_dest }));
-        return Ok(normalize_provider_folder(out, provider));
-    }
-    Err(OpError::new(
-        "PROVIDER_ERROR",
-        "Could not move provider folder.",
-    ))
+    move_microsoft_provider_folder(
+        &MicrosoftMoveEnv {
+            profile_dir,
+            acc: &acc,
+            base: &base,
+            token,
+        },
+        conn,
+        folder_id,
+        destination_id,
+        emit,
+    )
 }
 
 pub fn handle_move_folder(
@@ -4997,8 +5573,7 @@ fn resolve_transfer_gmail_base(
 }
 
 fn gmail_uses_legacy_mock_endpoints(account: &AccountRow, base: &str) -> bool {
-    account.mail_transport == "graph"
-        || (account.mail_transport != "gmail_api" && !base.contains("/gmail/v1/users/me"))
+    account.mail_transport != "gmail_api" && !base.contains("/gmail/v1/users/me")
 }
 
 /// Bidirectional IMAP byte stream (plaintext TCP or verified TLS stream).
@@ -6218,6 +6793,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 let mut same_mailbox = false;
+                let mut unsupported_source = false;
                 for item in items {
                     let email_id = item
                         .get("emailId")
@@ -6229,8 +6805,17 @@ pub fn handle_cross_mailbox_copy_with_transport(
                         let (msg, is_local) =
                             load_any_source_message(profile_dir, &mail_db, email_id, account_hint)?;
                         validate_context_owners(payload, &msg, is_local)?;
-                        if !is_local && msg.account_id == dest_acc.id {
-                            same_mailbox = true;
+                        if !is_local {
+                            if msg.account_id == dest_acc.id {
+                                same_mailbox = true;
+                            }
+                            let src_acc =
+                                load_account(&mail_db, &msg.account_id)?.ok_or_else(|| {
+                                    OpError::new("copy_review", "Source mailbox not found.")
+                                })?;
+                            if check_copy_transport(&src_acc.mail_transport).is_err() {
+                                unsupported_source = true;
+                            }
                         }
                     }
                 }
@@ -6247,6 +6832,18 @@ pub fn handle_cross_mailbox_copy_with_transport(
                 if same_mailbox {
                     copy_enabled = false;
                     copy_reason = "Source and destination cannot be the same mailbox.".to_string();
+                } else if check_destination_with_transport(false, true, &dest_acc.mail_transport)
+                    .is_err()
+                {
+                    copy_enabled = false;
+                    copy_reason =
+                        "Destination mailbox transport does not support verified cross-mailbox Copy."
+                            .to_string();
+                } else if unsupported_source {
+                    copy_enabled = false;
+                    copy_reason =
+                        "Source mailbox transport does not support verified cross-mailbox Copy."
+                            .to_string();
                 } else if dest_acc.mail_transport == "gmail_api" {
                     match read_provider_secret(read_secret, &dest_acc.id, "google") {
                         Ok(sec) => {
@@ -6281,9 +6878,11 @@ pub fn handle_cross_mailbox_copy_with_transport(
                             }
                         }
                     }
-                } else if read_provider_secret(read_secret, &dest_acc.id, "").is_err() {
+                } else {
                     copy_enabled = false;
-                    copy_reason = "Destination mailbox credentials are unavailable.".to_string();
+                    copy_reason =
+                        "Destination mailbox transport does not support verified cross-mailbox Copy."
+                            .to_string();
                 }
                 return Ok(json!({
                     "accountId": dest_acc.id,
@@ -6316,7 +6915,9 @@ pub fn handle_cross_mailbox_copy_with_transport(
                 let Some(acc) = load_account(&mail_db, &acc_id)? else {
                     continue;
                 };
-                if acc.id == source_acc || check_destination(false, true).is_err() {
+                if acc.id == source_acc
+                    || check_destination_with_transport(false, true, &acc.mail_transport).is_err()
+                {
                     continue;
                 }
                 let folders = load_folders(&mail_db, &acc.id)?;
@@ -6368,7 +6969,9 @@ pub fn handle_cross_mailbox_copy_with_transport(
                 .ok_or_else(|| OpError::new("copy_review", "Choose a destination folder."))?;
             let dest_acc = load_account(&mail_db, dest_acc_id)?
                 .ok_or_else(|| OpError::new("copy_review", "Destination mailbox not found."))?;
-            if let Err(code) = check_destination(false, true) {
+            if let Err(code) =
+                check_destination_with_transport(false, true, &dest_acc.mail_transport)
+            {
                 return Err(OpError::new(
                     code,
                     "Destination mailbox does not support verified copy.",
@@ -6417,6 +7020,12 @@ pub fn handle_cross_mailbox_copy_with_transport(
                 } else {
                     let acc = load_account(&mail_db, &msg.account_id)?
                         .ok_or_else(|| OpError::new("copy_review", "Source mailbox not found."))?;
+                    if let Err(code) = check_copy_transport(&acc.mail_transport) {
+                        return Err(OpError::new(
+                            code,
+                            "Source mailbox does not support verified copy.",
+                        ));
+                    }
                     acc.email
                 };
                 if !source_labels.contains(&label) {
@@ -6550,16 +7159,29 @@ pub fn handle_cross_mailbox_copy_with_transport(
                 ));
             }
             let src_gmail_id = resolve_gmail_id(&mail_db, &msg);
-            let src_acc = if msg.raw_bytes.as_ref().is_none_or(|b| b.is_empty()) {
-                Some(
-                    load_account(&mail_db, &msg.account_id)?
-                        .ok_or_else(|| OpError::new("copy_review", "Source mailbox not found."))?,
-                )
-            } else {
+            let src_acc = if is_local {
                 None
+            } else {
+                let acc = load_account(&mail_db, &msg.account_id)?
+                    .ok_or_else(|| OpError::new("copy_review", "Source mailbox not found."))?;
+                if let Err(code) = check_copy_transport(&acc.mail_transport) {
+                    return Err(OpError::new(
+                        code,
+                        "Source mailbox does not support verified copy.",
+                    ));
+                }
+                Some(acc)
             };
             let dest_acc = load_account(&mail_db, &ticket.dest_account_id)?
                 .ok_or_else(|| OpError::new("copy_review", "Destination mailbox not found."))?;
+            if let Err(code) =
+                check_destination_with_transport(false, true, &dest_acc.mail_transport)
+            {
+                return Err(OpError::new(
+                    code,
+                    "Destination mailbox does not support verified copy.",
+                ));
+            }
             let dest_folders = load_folders(&mail_db, &dest_acc.id)?;
             let dest_expected_uv = dest_folders
                 .iter()
@@ -6959,8 +7581,11 @@ pub fn handle_cross_mailbox_copy_with_transport(
                     "destination": receipt_body["destination"],
                     "detail": "A complete destination copy was verified via IMAP APPENDUID and readback. The source message stayed in place.",
                 }));
-            } else {
-                use_mock_http = true;
+            } else if !use_mock_http {
+                return Err(OpError::new(
+                    "copy_unsupported",
+                    "Destination mailbox does not support verified copy.",
+                ));
             }
 
             if use_mock_http {
@@ -7118,43 +7743,52 @@ fn fetch_source_raw_bytes(
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
     transport: &mut dyn CrossMailboxImapTransport,
 ) -> Result<Vec<u8>, OpError> {
-    if src_acc.mail_transport == "gmail_api" {
-        if src_gmail_id.is_empty() {
-            return Err(OpError::new(
-                "copy_rejected",
-                "Gmail message identifier is missing; sync the folder first.",
-            ));
+    match src_acc.mail_transport.as_str() {
+        "gmail_api" => {
+            if src_gmail_id.is_empty() {
+                return Err(OpError::new(
+                    "copy_rejected",
+                    "Gmail message identifier is missing; sync the folder first.",
+                ));
+            }
+            let src_secret = read_provider_secret(read_secret, &src_acc.id, "google")?;
+            check_google_secret_binding(profile_dir, &src_secret)?;
+            let src_base = resolve_transfer_gmail_base(&src_secret, false, overrides)?;
+            let res = http_json(
+                "GET",
+                &format!(
+                    "{src_base}/messages/{}?format=raw",
+                    percent_encode_segment(src_gmail_id)
+                ),
+                src_secret.access_token.as_deref().unwrap_or(""),
+                None,
+            );
+            if !res.status.is_some_and(|s| (200..300).contains(&s)) {
+                return Err(OpError::new(
+                    "copy_rejected",
+                    "Could not download the original message from Gmail.",
+                ));
+            }
+            let raw_b64 = res
+                .body
+                .as_ref()
+                .and_then(|b| b.get("raw").and_then(Value::as_str))
+                .ok_or_else(|| {
+                    OpError::new("copy_rejected", "Gmail did not return raw MIME bytes.")
+                })?;
+            base64_url_decode(raw_b64)
         }
-        let src_secret = read_provider_secret(read_secret, &src_acc.id, "google")?;
-        check_google_secret_binding(profile_dir, &src_secret)?;
-        let src_base = resolve_transfer_gmail_base(&src_secret, false, overrides)?;
-        let res = http_json(
-            "GET",
-            &format!(
-                "{src_base}/messages/{}?format=raw",
-                percent_encode_segment(src_gmail_id)
-            ),
-            src_secret.access_token.as_deref().unwrap_or(""),
-            None,
-        );
-        if !res.status.is_some_and(|s| (200..300).contains(&s)) {
-            return Err(OpError::new(
-                "copy_rejected",
-                "Could not download the original message from Gmail.",
-            ));
+        "imap" => {
+            let mut client = ImapClient::connect_and_auth(src_acc, false, transport)?;
+            client.select_folder(&msg.folder_path, msg.uid_validity, false)?;
+            let res = client.fetch_raw(msg.uid, MAX_COPY_SINGLE_BYTES);
+            client.logout();
+            res.map(|(bytes, _, _)| bytes)
         }
-        let raw_b64 = res
-            .body
-            .as_ref()
-            .and_then(|b| b.get("raw").and_then(Value::as_str))
-            .ok_or_else(|| OpError::new("copy_rejected", "Gmail did not return raw MIME bytes."))?;
-        base64_url_decode(raw_b64)
-    } else {
-        let mut client = ImapClient::connect_and_auth(src_acc, false, transport)?;
-        client.select_folder(&msg.folder_path, msg.uid_validity, false)?;
-        let res = client.fetch_raw(msg.uid, MAX_COPY_SINGLE_BYTES);
-        client.logout();
-        res.map(|(bytes, _, _)| bytes)
+        _ => Err(OpError::new(
+            "copy_unsupported",
+            "Source mailbox does not support verified copy.",
+        )),
     }
 }
 
@@ -7361,7 +7995,7 @@ fn readback_and_verify_copy(
         {
             return mark_unknown("Gmail destination labels or read/star flags did not match.");
         }
-    } else {
+    } else if imap_uses_legacy_mock_http(dest_acc, read_secret) {
         let dest_secret = read_provider_secret(read_secret, &dest_acc.id, "")?;
         let dest_base = allowed_api_origin(
             dest_secret
@@ -7381,6 +8015,11 @@ fn readback_and_verify_copy(
             dest_token,
             is_reused,
         );
+    } else {
+        return Err(OpError::new(
+            "copy_unsupported",
+            "Destination mailbox does not support verified copy.",
+        ));
     }
 
     save_copy_receipt(
@@ -7875,6 +8514,14 @@ pub fn handle_cross_mailbox_move_with_transport(
                 .ok_or_else(|| OpError::new("move_review", "Choose a destination folder."))?;
             let dest_acc = load_account(&mail_db, dest_acc_id)?
                 .ok_or_else(|| OpError::new("move_review", "Destination mailbox not found."))?;
+            if let Err(code) =
+                check_destination_with_transport(false, true, &dest_acc.mail_transport)
+            {
+                return Err(OpError::new(
+                    code,
+                    "Destination mailbox does not support verified cross-mailbox transfer.",
+                ));
+            }
             let dest_folders = load_folders(&mail_db, &dest_acc.id)?;
             let dest_folder = dest_folders
                 .iter()
@@ -11239,6 +11886,627 @@ mod tests {
         evil_srv.join().unwrap();
         graph_srv.join().unwrap();
         gmail_srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_w3b_graph_excluded_from_cross_mailbox_copy_destination_and_source() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-r17-w3b-copy-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let raw_msg = b"From: a@example.test\r\nSubject: W3b Copy\r\n\r\nBody\r\n";
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, raw_mime BLOB);"
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts VALUES ('src-imap', 'src@example.test', 'src@example.test', 'custom', 'password', '/', 'imap', 0, '127.0.0.1', 993, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts VALUES ('dst-graph', 'dst@outlook.com', 'dst@outlook.com', 'outlook', 'oauth2', '/', 'graph', 0, 'outlook.office365.com', 993, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts VALUES ('src-graph', 'sg@outlook.com', 'sg@outlook.com', 'outlook', 'oauth2', '/', 'graph', 0, 'outlook.office365.com', 993, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts VALUES ('dst-imap', 'di@example.test', 'di@example.test', 'custom', 'password', '/', 'imap', 0, '127.0.0.1', 993, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity) VALUES
+              ('src-imap', 'INBOX', 'Inbox', 'inbox', '', 11),
+              ('dst-graph', 'Archive', 'Archive', 'archive', 'graph-arch', 0),
+              ('src-graph', 'INBOX', 'Inbox', 'inbox', 'graph-inbox', 7),
+              ('dst-imap', 'Archive', 'Archive', 'archive', '', 22)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, unread, starred, is_draft, date_iso, raw_mime) VALUES
+              ('m-imap', 'src-imap', 'INBOX', 10, 11, '<m1@example.test>', 0, 0, 0, '2026-12-08T10:00:00Z', ?1),
+              ('m-graph-null', 'src-graph', 'INBOX', 42, 7, '<m2@example.test>', 0, 0, 0, '2026-12-08T10:00:00Z', NULL),
+              ('m-graph-raw', 'src-graph', 'INBOX', 43, 7, '<m3@example.test>', 0, 0, 0, '2026-12-08T10:00:00Z', ?1)",
+            rusqlite::params![raw_msg.as_slice()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_srv = Arc::clone(&http_hits);
+        let (port, stop, srv) = spawn_mock_http_server(move |_m, _t, _b| {
+            http_hits_srv.fetch_add(1, Ordering::SeqCst);
+            (500, "{}".to_string())
+        });
+
+        let read_secret = |key: &str| -> Result<Option<String>, String> {
+            match key {
+                "dst-graph:organize" | "src-graph:organize" => Ok(Some(
+                    json!({
+                        "accessToken": "tok-graph",
+                        "apiBaseUrl": format!("http://127.0.0.1:{port}/v1.0/me")
+                    })
+                    .to_string(),
+                )),
+                "dst-imap" | "src-imap" => Ok(Some(json!({ "password": "pw" }).to_string())),
+                _ => Ok(None),
+            }
+        };
+
+        struct SpyImap {
+            calls: usize,
+        }
+        impl CrossMailboxImapTransport for SpyImap {
+            fn connect_imap(
+                &mut self,
+                _req: &ImapConnectRequest,
+            ) -> Result<ImapStreamSession, OpError> {
+                self.calls += 1;
+                Err(OpError::new("spy_imap_called", "should not dial IMAP"))
+            }
+        }
+        let mut spy = SpyImap { calls: 0 };
+
+        // 1. Account listing omits Graph accounts while keeping IMAP accounts.
+        let list = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({ "action": "destinations", "sourceAccountId": "src-imap" }),
+            &read_secret,
+            &mut spy,
+        )
+        .unwrap();
+        let dest_ids: Vec<&str> = list["destinations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["accountId"].as_str())
+            .collect();
+        assert!(!dest_ids.contains(&"dst-graph"));
+        assert!(!dest_ids.contains(&"src-graph"));
+        assert!(dest_ids.contains(&"dst-imap"));
+
+        // 2. Destination capability check reports copyEnabled=false for Graph destination and Graph source.
+        let dest_graph = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({
+                "action": "destinations",
+                "destinationAccountId": "dst-graph",
+                "items": [{ "emailId": "m-imap", "accountId": "src-imap" }]
+            }),
+            &read_secret,
+            &mut spy,
+        )
+        .unwrap();
+        assert_eq!(dest_graph["copyEnabled"], false);
+
+        let src_graph_dest = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({
+                "action": "destinations",
+                "destinationAccountId": "dst-imap",
+                "items": [{ "emailId": "m-graph-null", "accountId": "src-graph" }]
+            }),
+            &read_secret,
+            &mut spy,
+        )
+        .unwrap();
+        assert_eq!(src_graph_dest["copyEnabled"], false);
+
+        // 3. Review & Move-review reject Graph destinations and Graph sources without network/IMAP calls.
+        let rev_dst_err = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst-graph",
+                "folderId": "Archive",
+                "items": [{ "emailId": "m-imap", "accountId": "src-imap" }]
+            }),
+            &read_secret,
+            &mut spy,
+        )
+        .unwrap_err();
+        assert_eq!(rev_dst_err.code, "copy_unsupported");
+
+        let move_rev_dst_err = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst-graph",
+                "folderId": "Archive",
+                "items": [{ "emailId": "m-imap", "accountId": "src-imap" }]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut spy,
+        )
+        .unwrap_err();
+        assert_eq!(move_rev_dst_err.code, "copy_unsupported");
+
+        for mid in ["m-graph-null", "m-graph-raw"] {
+            let rev_src_err = handle_cross_mailbox_copy_with_transport(
+                &dir,
+                &json!({
+                    "action": "review",
+                    "destinationAccountId": "dst-imap",
+                    "folderId": "Archive",
+                    "items": [{ "emailId": mid, "accountId": "src-graph" }]
+                }),
+                &read_secret,
+                &mut spy,
+            )
+            .unwrap_err();
+            assert_eq!(rev_src_err.code, "copy_unsupported");
+        }
+
+        // 4. Even with pre-seeded copy tickets, copy action itself blocks Graph source/destination.
+        {
+            let mut store = review_store().lock().unwrap();
+            let reg = store.entry(dir.clone()).or_default();
+            reg.copy_reviews.insert(
+                "forged-dst".into(),
+                CopyReviewTicket {
+                    id: "forged-dst".into(),
+                    source_account_id: "src-imap".into(),
+                    dest_account_id: "dst-graph".into(),
+                    dest_folder_id: "Archive".into(),
+                    sources: vec!["m-imap".into()],
+                    created_at_secs: now_secs(),
+                },
+            );
+            reg.copy_reviews.insert(
+                "forged-src".into(),
+                CopyReviewTicket {
+                    id: "forged-src".into(),
+                    source_account_id: "src-graph".into(),
+                    dest_account_id: "dst-imap".into(),
+                    dest_folder_id: "Archive".into(),
+                    sources: vec!["m-graph-null".into()],
+                    created_at_secs: now_secs(),
+                },
+            );
+        }
+        let copy_dst_err = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({ "action": "copy", "reviewId": "forged-dst", "emailId": "m-imap", "accountId": "src-imap" }),
+            &read_secret,
+            &mut spy,
+        )
+        .unwrap_err();
+        assert_eq!(copy_dst_err.code, "copy_unsupported");
+
+        let copy_src_err = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({ "action": "copy", "reviewId": "forged-src", "emailId": "m-graph-null", "accountId": "src-graph" }),
+            &read_secret,
+            &mut spy,
+        )
+        .unwrap_err();
+        assert_eq!(copy_src_err.code, "copy_unsupported");
+
+        // 5. Direct fetch_source_raw_bytes defense-in-depth refuses Graph without IMAP connect.
+        let graph_acc = AccountRow {
+            id: "src-graph".into(),
+            email: "sg@outlook.com".into(),
+            username: "sg@outlook.com".into(),
+            profile: "outlook".into(),
+            auth_kind: "oauth2".into(),
+            delimiter: "/".into(),
+            mail_transport: "graph".into(),
+            gmail_generation: 0,
+            imap_host: "outlook.office365.com".into(),
+            imap_port: 993,
+            imap_tls: true,
+        };
+        let graph_msg = MessageRow {
+            id: "m-graph-null".into(),
+            account_id: "src-graph".into(),
+            folder_path: "INBOX".into(),
+            uid: 42,
+            uid_validity: 7,
+            rfc_message_id: String::new(),
+            gmail_id: String::new(),
+            unread: false,
+            starred: false,
+            is_draft: false,
+            draft_pending: false,
+            date_iso: String::new(),
+            raw_bytes: None,
+        };
+        let fetch_err = fetch_source_raw_bytes(
+            &dir,
+            &graph_acc,
+            &graph_msg,
+            "",
+            &TestLoopbackEndpoints::default(),
+            &read_secret,
+            &mut spy,
+        )
+        .unwrap_err();
+        assert_eq!(fetch_err.code, "copy_unsupported");
+
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.calls, 0);
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_w3b_graph_move_provider_folder_blocks_system_cycles_and_collisions_locally() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-r17-w3b-guards-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', parent_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             INSERT INTO accounts VALUES ('ms-1', 'u@outlook.com', 'u@outlook.com', 'outlook', 'oauth2', '/', 'graph', 0, 'outlook.office365.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, parent_id) VALUES
+               ('ms-1', 'Inbox', 'Inbox', 'inbox', 'graph-inbox', ''),
+               ('ms-1', 'Deleted Items', 'Deleted Items', '', 'graph-deleted', ''),
+               ('ms-1', 'Projects', 'Projects', '', 'graph-proj', ''),
+               ('ms-1', 'Projects/Sub', 'Sub', '', 'graph-sub', 'graph-proj'),
+               ('ms-1', 'DetachedLeaf', 'DetachedLeaf', '', 'graph-detached', 'graph-sub'),
+               ('ms-1', 'Archive', 'Archive', 'archive', 'graph-arch', ''),
+               ('ms-1', 'Archive/Projects', 'Projects', '', 'graph-arch-proj', 'graph-arch');"
+        )
+        .unwrap();
+        drop(conn);
+
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_srv = Arc::clone(&http_hits);
+        let (port, stop, srv) = spawn_mock_http_server(move |_m, _t, _b| {
+            http_hits_srv.fetch_add(1, Ordering::SeqCst);
+            (200, "{}".to_string())
+        });
+        let read_secret = |key: &str| -> Result<Option<String>, String> {
+            match key {
+                "ms-1:organize" => Ok(Some(
+                    json!({
+                        "accessToken": "tok-ms",
+                        "apiBaseUrl": format!("http://127.0.0.1:{port}/v1.0/me")
+                    })
+                    .to_string(),
+                )),
+                _ => Ok(None),
+            }
+        };
+
+        for sys_id in ["graph-inbox", "graph-deleted", "inbox", "msgfolderroot"] {
+            let err = handle_move_provider_folder(
+                &dir,
+                &json!({ "accountId": "ms-1", "folderId": sys_id, "destinationId": "graph-arch" }),
+                &read_secret,
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "unsupported", "expected unsupported for {sys_id}");
+        }
+
+        for cyc_dest in [
+            "graph-proj",
+            "Projects",
+            "graph-sub",
+            "Projects/Sub",
+            "graph-detached",
+        ] {
+            let err = handle_move_provider_folder(
+                &dir,
+                &json!({ "accountId": "ms-1", "folderId": "graph-proj", "destinationId": cyc_dest }),
+                &read_secret,
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid", "expected cycle block for {cyc_dest}");
+        }
+
+        let collision_err = handle_move_provider_folder(
+            &dir,
+            &json!({ "accountId": "ms-1", "folderId": "graph-proj", "destinationId": "graph-arch" }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(collision_err.code, "collision");
+
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_w3b_graph_move_provider_folder_syncs_sqlite_folders_children_messages_and_parent_id() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-r17-w3b-sync-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', parent_id TEXT, uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO accounts VALUES ('ms-1', 'u@outlook.com', 'u@outlook.com', 'outlook', 'oauth2', '/', 'graph', 0, 'outlook.office365.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, parent_id) VALUES
+               ('ms-1', 'Inbox', 'Inbox', 'inbox', 'graph-inbox', NULL),
+               ('ms-1', 'Projects', 'Projects', '', 'graph-proj', NULL),
+               ('ms-1', 'Projects/Sub', 'Sub', '', 'graph-sub', 'graph-proj'),
+               ('ms-1', 'ProjectsOther', 'ProjectsOther', '', 'graph-other', NULL),
+               ('ms-1', 'Archive', 'Archive', 'archive', 'graph-arch', NULL);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, date_iso) VALUES
+               ('m-proj', 'ms-1', 'Projects', 1, 1, '2026-12-08T10:00:00Z'),
+               ('m-sub', 'ms-1', 'Projects/Sub', 2, 1, '2026-12-08T10:00:00Z'),
+               ('m-other', 'ms-1', 'ProjectsOther', 3, 1, '2026-12-08T10:00:00Z');"
+        )
+        .unwrap();
+        drop(conn);
+
+        let (port, stop, srv) = spawn_mock_http_server(|method, target, body| {
+            if method == "POST" && target == "/v1.0/me/mailFolders/graph-proj/move" {
+                let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let dest = parsed["destinationId"].as_str().unwrap_or("");
+                return (
+                    200,
+                    json!({ "id": "graph-proj", "displayName": "Projects", "parentFolderId": dest })
+                        .to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        });
+        let read_secret = |key: &str| -> Result<Option<String>, String> {
+            match key {
+                "ms-1:organize" => Ok(Some(
+                    json!({
+                        "accessToken": "tok-ms",
+                        "apiBaseUrl": format!("http://127.0.0.1:{port}/v1.0/me")
+                    })
+                    .to_string(),
+                )),
+                _ => Ok(None),
+            }
+        };
+
+        // 1. Move Projects -> Archive
+        let mut events = Vec::new();
+        let moved = handle_move_provider_folder(
+            &dir,
+            &json!({ "accountId": "ms-1", "folderId": "graph-proj", "destinationId": "graph-arch" }),
+            &read_secret,
+            &mut |ch, p| events.push((ch.to_string(), p)),
+        )
+        .unwrap();
+        assert_eq!(moved["id"], json!("graph-proj"));
+        assert!(events.iter().any(|(ch, _)| ch == "mail:accountsUpdated"));
+        assert!(events
+            .iter()
+            .any(|(ch, p)| ch == "mail:folderManagementChanged" && p["accountId"] == "ms-1"));
+
+        let check = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let folders: Vec<(String, String, Option<String>)> = check
+            .prepare("SELECT path, provider_id, parent_id FROM folders WHERE account_id = 'ms-1' ORDER BY path")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            folders,
+            vec![
+                ("Archive".into(), "graph-arch".into(), None),
+                (
+                    "Archive/Projects".into(),
+                    "graph-proj".into(),
+                    Some("graph-arch".into())
+                ),
+                (
+                    "Archive/Projects/Sub".into(),
+                    "graph-sub".into(),
+                    Some("graph-proj".into())
+                ),
+                ("Inbox".into(), "graph-inbox".into(), None),
+                ("ProjectsOther".into(), "graph-other".into(), None),
+            ]
+        );
+        let msgs: Vec<(String, String)> = check
+            .prepare("SELECT id, folder_path FROM messages WHERE account_id = 'ms-1' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            msgs,
+            vec![
+                ("m-other".into(), "ProjectsOther".into()),
+                ("m-proj".into(), "Archive/Projects".into()),
+                ("m-sub".into(), "Archive/Projects/Sub".into()),
+            ]
+        );
+        drop(check);
+
+        // 2. Unnest Archive/Projects -> top level ("")
+        let unnested = handle_move_provider_folder(
+            &dir,
+            &json!({ "accountId": "ms-1", "folderId": "graph-proj", "destinationId": "" }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(unnested["parentId"], json!("msgfolderroot"));
+
+        let check = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let proj_parent: Option<String> = check
+            .query_row(
+                "SELECT parent_id FROM folders WHERE account_id = 'ms-1' AND path = 'Projects'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(proj_parent, None);
+        let sub_exists: i64 = check
+            .query_row(
+                "SELECT COUNT(*) FROM folders WHERE account_id = 'ms-1' AND path = 'Projects/Sub'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sub_exists, 1);
+        let msgs_after: Vec<(String, String)> = check
+            .prepare("SELECT id, folder_path FROM messages WHERE account_id = 'ms-1' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            msgs_after,
+            vec![
+                ("m-other".into(), "ProjectsOther".into()),
+                ("m-proj".into(), "Projects".into()),
+                ("m-sub".into(), "Projects/Sub".into()),
+            ]
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_w3b_graph_move_provider_folder_remote_lookup_blocks_uncached_system_and_cycle() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-r17-w3b-remote-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             INSERT INTO accounts VALUES ('ms-1', 'u@outlook.com', 'u@outlook.com', 'outlook', 'oauth2', '/', 'graph', 0, 'outlook.office365.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES
+               ('ms-1', 'Projects', 'Projects', '', 'graph-proj');"
+        )
+        .unwrap();
+        drop(conn);
+
+        let move_hits = Arc::new(AtomicUsize::new(0));
+        let move_hits_srv = Arc::clone(&move_hits);
+        let (port, stop, srv) = spawn_mock_http_server(move |method, target, _body| {
+            if method == "GET" && target == "/v1.0/me/mailFolders/graph-remote-sys" {
+                return (
+                    200,
+                    json!({ "id": "graph-remote-sys", "displayName": "Sent Items", "wellKnownName": "sentitems" })
+                        .to_string(),
+                );
+            }
+            if method == "GET" && target == "/v1.0/me/mailFolders/graph-remote-sub" {
+                return (
+                    200,
+                    json!({ "id": "graph-remote-sub", "displayName": "Sub", "parentFolderId": "graph-proj" })
+                        .to_string(),
+                );
+            }
+            if method == "POST" && target.ends_with("/move") {
+                move_hits_srv.fetch_add(1, Ordering::SeqCst);
+                return (200, "{}".to_string());
+            }
+            (404, "{}".to_string())
+        });
+        let read_secret = |key: &str| -> Result<Option<String>, String> {
+            match key {
+                "ms-1:organize" => Ok(Some(
+                    json!({
+                        "accessToken": "tok-ms",
+                        "apiBaseUrl": format!("http://127.0.0.1:{port}/v1.0/me")
+                    })
+                    .to_string(),
+                )),
+                _ => Ok(None),
+            }
+        };
+
+        let sys_err = handle_move_provider_folder(
+            &dir,
+            &json!({ "accountId": "ms-1", "folderId": "graph-remote-sys", "destinationId": "" }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(sys_err.code, "unsupported");
+
+        let cyc_err = handle_move_provider_folder(
+            &dir,
+            &json!({ "accountId": "ms-1", "folderId": "graph-proj", "destinationId": "graph-remote-sub" }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(cyc_err.code, "invalid");
+        assert_eq!(move_hits.load(Ordering::SeqCst), 0);
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }
