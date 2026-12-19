@@ -2193,7 +2193,7 @@ function paintMailColumnWidthValues(handles, saved) {
 }
 function applyMailColumnWidths(list = $("message-list"), deferMeasurements = false) {
   if (mailColumnMeasureFrame !== null) {
-    window.cancelAnimationFrame(mailColumnMeasureFrame);
+    if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(mailColumnMeasureFrame);
     mailColumnMeasureFrame = null;
   }
   if (!list) return;
@@ -2212,15 +2212,17 @@ function applyMailColumnWidths(list = $("message-list"), deferMeasurements = fal
   list.style.setProperty("--mail-columns", visible.map(key => Object.hasOwn(saved, key) ? saved[key] + "px" : defaults[key]).join(" "));
   list.style.setProperty("--mail-columns-min", (visible.reduce((sum, key) => sum + (saved[key] ?? minWidths[key]), 54) + (visible.length - 1) * 10) + "px");
   const handles = [...list.querySelectorAll("[data-resize-column]")];
-  if (!deferMeasurements) {
+  if (!deferMeasurements || typeof window.requestAnimationFrame !== "function") {
     paintMailColumnWidthValues(handles, saved);
     return;
   }
   paintMailColumnWidthValues(handles.filter(handle => Object.hasOwn(saved, handle.dataset.resizeColumn)), saved);
+  const automaticHandles = handles.filter(handle => !Object.hasOwn(saved, handle.dataset.resizeColumn));
+  if (!automaticHandles.length) return;
   // Layout can settle between frames before measuring the automatic columns.
   mailColumnMeasureFrame = window.requestAnimationFrame(() => {
     mailColumnMeasureFrame = null;
-    paintMailColumnWidthValues(handles.filter(handle => !Object.hasOwn(saved, handle.dataset.resizeColumn)), saved);
+    paintMailColumnWidthValues(automaticHandles, saved);
   });
 }
 async function loadMailColumnWidths() {
@@ -2630,7 +2632,7 @@ function paintMailListColumns(list) {
     button.title = state.outbox ? "Outbox uses scheduled send order. Right-click a header to change the layout." : "Click to sort by " + button.dataset.label.toLowerCase() + "." + sortHelp + " Drag to reorder, or press Alt + Left / Right.";
     button.setAttribute("aria-label", button.dataset.label + (active ? (ascending ? ", ascending. Sort descending" : ", descending. Sort ascending") : ". Sort " + (timestampColumn ? "descending" : "ascending")) + sortHelp);
   }
-  applyMailColumnWidths(list);
+  applyMailColumnWidths(list, true);
   return header;
 }
 
@@ -6442,8 +6444,20 @@ function applyDraftEvent(view, event) {
   return view;
 }
 
+let pendingConnectProfile = "";
+
+function setConnectProfileSelection(profile) {
+  const target = profile || "custom";
+  pendingConnectProfile = target;
+  const select = $("profile");
+  if (!select) return;
+  select.value = target;
+  if (select.value === target) pendingConnectProfile = "";
+}
+
 function fillPresets(cards) {
   const select = $("profile");
+  const preserved = select.value || pendingConnectProfile;
   select.replaceChildren();
   for (const card of cards) {
     const option = document.createElement("option");
@@ -6455,6 +6469,11 @@ function fillPresets(cards) {
   custom.value = "custom";
   custom.textContent = "Custom IMAP / SMTP";
   select.appendChild(custom);
+  if (preserved) {
+    if ([...select.options].some((option) => option.value === preserved)) select.value = preserved;
+    else select.value = "custom";
+  }
+  pendingConnectProfile = "";
   syncCustomFields();
 }
 
@@ -6500,7 +6519,8 @@ function yahooPasswordAccount(profile, email) {
 function syncPasswordHint() {
   const hint = $("password-hint");
   if (!hint) return;
-  const on = yahooPasswordAccount($("profile") && $("profile").value, $("email") && $("email").value);
+  const selectedProfile = ($("profile") && $("profile").value) || pendingConnectProfile;
+  const on = yahooPasswordAccount(selectedProfile, $("email") && $("email").value);
   hint.hidden = !on;
   hint.textContent = on
     ? "Yahoo needs an app password. In Yahoo Account Security, choose Generate app password, then paste it here. The regular account password is rejected."
@@ -6510,7 +6530,8 @@ function syncPasswordHint() {
 function syncCustomFields() {
   const custom = $("custom-fields");
   const profile = $("profile");
-  if (custom && profile) custom.hidden = profile.value !== "custom";
+  const selectedProfile = (profile && profile.value) || pendingConnectProfile;
+  if (custom && profile) custom.hidden = selectedProfile !== "custom";
   syncPasswordHint();
 }
 
@@ -6574,7 +6595,12 @@ function chooseYahoo() {
   clearDiscoveredEndpoints();
   discoveredProfile = "";
   const select = $("profile");
-  if (select && select.options && [...select.options].some((option) => option.value === "yahoo")) select.value = "yahoo";
+  if (select && select.options && [...select.options].some((option) => option.value === "yahoo")) {
+    select.value = "yahoo";
+    pendingConnectProfile = "";
+  } else if (select && (!select.options || !select.options.length)) {
+    pendingConnectProfile = "yahoo";
+  }
   syncCustomFields();
   setConnectStatus("Yahoo Mail uses your full email address and an app password.");
   const focus = $("email") && $("email").value.trim() ? $("password") : $("email");
@@ -19929,7 +19955,7 @@ function onAccountsUpdated(payload) {
 }
 
 function connectPayload() {
-  const profile = $("profile").value;
+  const profile = $("profile").value || pendingConnectProfile;
   const payload = {
     profile,
     email: $("email").value.trim(),
@@ -26747,27 +26773,36 @@ async function loadLook() {
   }
 }
 
+const DEFAULT_SHELL_PREF_CHANNELS = [
+  ...Object.keys(SHELL_PREFS),
+  "config:getTheme",
+  "morrow:configGetAccent",
+  "morrow:configGetTranslateTargetLanguage",
+  ...Object.keys(READER_PREFS),
+  "morrow:configGetSidebarCollapsedFolders",
+  "morrow:configGetSidebarAccountFoldersExpanded",
+  "morrow:configGetUndoSendDelaySeconds",
+  "morrow:configGetComposeQuoteWidth",
+  "morrow:configGetSyncHorizonDays",
+  "morrow:configGetMailNotificationPreview",
+  "morrow:configGetDefaultScheduleDelayMinutes",
+  "morrow:configGetLayoutPanes",
+  "morrow:configGetTimeFormat",
+  "morrow:configGetDateFormat",
+];
+
+// Main-shell boot already reads theme/accent via loadLook() and layout panes early.
+const BOOT_SHELL_PREFS = DEFAULT_SHELL_PREF_CHANNELS.filter(
+  (channel) => channel !== "config:getTheme"
+    && channel !== "morrow:configGetAccent"
+    && channel !== "morrow:configGetLayoutPanes"
+);
+
 async function loadShellPrefs(selectedChannels = null) {
   const expansionRevision = accountExpansionRevision;
   const shellEntries = Object.entries(SHELL_PREFS);
   const readerEntries = Object.entries(READER_PREFS);
-  const channels = Array.isArray(selectedChannels) ? selectedChannels : [
-    ...shellEntries.map(([channel]) => channel),
-    "config:getTheme",
-    "morrow:configGetAccent",
-    "morrow:configGetTranslateTargetLanguage",
-    ...readerEntries.map(([channel]) => channel),
-    "morrow:configGetSidebarCollapsedFolders",
-    "morrow:configGetSidebarAccountFoldersExpanded",
-    "morrow:configGetUndoSendDelaySeconds",
-    "morrow:configGetComposeQuoteWidth",
-    "morrow:configGetSyncHorizonDays",
-    "morrow:configGetMailNotificationPreview",
-    "morrow:configGetDefaultScheduleDelayMinutes",
-    "morrow:configGetLayoutPanes",
-    "morrow:configGetTimeFormat",
-    "morrow:configGetDateFormat",
-  ];
+  const channels = Array.isArray(selectedChannels) ? selectedChannels : DEFAULT_SHELL_PREF_CHANNELS;
   const settled = await Promise.allSettled(channels.map((channel) => api.invoke(channel)));
   const byChannel = new Map();
   let firstError = null;
@@ -26845,7 +26880,7 @@ async function loadShellPrefs(selectedChannels = null) {
   state.prefs = next;
   if (has("config:getTheme") || has("morrow:configGetAccent")) applyLook(next);
   if (has("morrow:configGetLayoutPanes")) applyLayoutPanes(next.layout);
-  if (has("morrow:configGetComposeQuoteWidth") || !selectedChannels) {
+  if (has("morrow:configGetComposeQuoteWidth") || !selectedChannels || selectedChannels === BOOT_SHELL_PREFS) {
     document.documentElement.style.setProperty("--compose-quote", state.prefs.quoteWidth + "px");
   }
 }
@@ -28958,7 +28993,7 @@ function openConnectFor(account) {
     customEndpointEdits.add("smtp");
   }
   if (account) {
-    $("profile").value = account.imapSmtpProfile || "custom";
+    setConnectProfileSelection(account.imapSmtpProfile || "custom");
     const custom = account.imapSmtpCustom;
     if (custom) for (const kind of ["imap", "smtp"]) {
       $(kind + "-host").value = custom[kind].host;
@@ -28967,7 +29002,7 @@ function openConnectFor(account) {
     }
     syncCustomFields();
   } else {
-    $("profile").value = "custom";
+    setConnectProfileSelection("custom");
     syncCustomFields();
   }
   setConnectStatus("");
@@ -37285,6 +37320,7 @@ function wire() {
   $("profile").addEventListener("change", () => {
     cancelDiscovery();
     discoveredProfile = "";
+    pendingConnectProfile = "";
     if ($("profile").value !== "custom") {
       customEndpointEdits.clear();
       clearDiscoveredEndpoints();
@@ -38253,7 +38289,7 @@ async function boot() {
     return;
   }
   sentFollowups?.installList(document.querySelector(".sidebar-mail-actions"));
-  api.invoke("morrow:configGetLayoutPanes").then((value) => {
+  const bootLayoutPanesTask = api.invoke("morrow:configGetLayoutPanes").then((value) => {
     const panes = layoutPanesPref(value);
     state.prefs.layout = panes;
     applyLayoutPanes(panes);
@@ -38308,13 +38344,12 @@ async function boot() {
   api.on("emailBrain:scheduleFired", onScheduleFired);
   window.addEventListener("focus", () => { refreshBodySyncStatus().catch(() => {}); });
   await Promise.allSettled([
+    bootLayoutPanesTask,
     loadBootUpdateState(),
     loadLook(),
     refreshBodySyncStatus(),
     loadBootSyncStatus(),
-    loadPresets(),
-    loadOauthStatus(),
-    loadShellPrefs(),
+    loadShellPrefs(BOOT_SHELL_PREFS),
     loadMailView(),
     loadMailColumnOrder(),
   ]);
@@ -38324,6 +38359,8 @@ async function boot() {
   await onMailNotificationClick().catch(() => {});
   applyFeaturesHash();
   await startSetupGuide().catch(() => {});
+  loadPresets().catch(() => {});
+  loadOauthStatus().catch(() => {});
   loadScheduled().catch(() => {});
   if (typeof api.reportUpdateReady === "function") api.reportUpdateReady();
 }
