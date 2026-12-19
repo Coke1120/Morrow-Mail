@@ -17,9 +17,7 @@ pending, failed or uncertain, and a matching completed receipt confirms it. A
 pending or uncertain filing cannot be submitted again automatically; open the
 message in Mail to check its folder. Journal links persist for reconciliation
 after restart. Other todos, schedules, proposals, triage and run history are not
-replaced by the older filing snapshot. Scheduled preflight refusals currently
-appear in schedule status only; recording those attempts in run history remains
-unavailable and is deferred from this wave.
+replaced by the older filing snapshot.
 
 Morrow Mail uses the mailbox cache and saved API/custom endpoint or ChatGPT account when you start an AI action. Automatic profile refresh, Agent-open triage, compose-open reply suggestions and scheduled skills require **Run background AI** in Settings → AI → Automatic processing. Turning that setting off cancels pending AI work for the connection. The [AI data use guide](AI_DATA_USE.md) lists the data sent by each action.
 
@@ -53,7 +51,7 @@ A custom skill runs with `emailBrain:runSkill`, the same path as a catalog skill
 | Brief This Person | A selected message in the local cache, or a contact email you pass in |
 | Meeting Prep | Calendar events and related mail when a calendar grant exists. Otherwise mail only |
 
-Home skills start as `runMode: on_demand` with `schedule: disabled`. Auto-execute stays off. An installed skill can save an interval from 1 to 10080 minutes, or a five-field cron schedule (`emailBrain:setSkillSchedule`). Edit writes that same schedule again. Pause keeps the row and does not fire. Delete (`emailBrain:deleteSkillSchedule`) returns the skill to on demand. Removing a skill deletes its schedule. Brief This Person stores a contact email on the schedule. While Morrow Mail is open, the host timer queues a due skill with `setImmediate` and returns. The window does not wait on the model. A run that was missed while the app was closed fires once, then waits for the next slot. The result lands in run history and `emailBrain:scheduleFired`. A manual run still calls the model only when you ask. Drafts open in a compose window. Send stays on the compose button.
+Home skills start as `runMode: on_demand` with `schedule: disabled`. Auto-execute stays off. An installed skill can save an interval from 1 to 10080 minutes, or a five-field cron schedule (`emailBrain:setSkillSchedule`). Edit writes that same schedule again. Pause keeps the row and does not fire. Delete (`emailBrain:deleteSkillSchedule`) returns the skill to on demand. Removing a skill deletes its schedule. Brief This Person stores a contact email on the schedule. The host treats `emailBrain:runSkill` with `source: "schedule"` as a scheduled invocation. Completed and failed scheduled invocations reach run history and emit `emailBrain:scheduleFired`. An unchanged input fingerprint from the last completed attempt skips the model call. Editing the skill or schedule clears that fingerprint. A manual run still calls the model only when you ask. Drafts open in a compose window. Send stays on the compose button.
 
 Organize Inbox does not move mail until Confirm. Confirm uses Gmail labels or an Outlook folder when that organize grant exists, or an IMAP folder with the same name. No grant and no matching folder leaves the proposal pending. Dismiss drops it. Nothing is sent.
 
@@ -67,7 +65,11 @@ A message is routed on the host. The whole message must be a home skill's name o
 
 Triage still files recent inbox mail into Brain categories. Defaults are Needs You, Upcoming Today, Worth a look, FYI, and Other. Editing categories in Brain changes the next triage. Each row is a short summary, a category, and follow-ups (review a reply, open the message, or open an attachment). Those follow-ups are proposals. Drafts open in a compose window. Nothing is sent until you choose Send.
 
-Needs an AI key, needs a mailbox, and an empty inbox cache are empty states. They do not show stand-in messages. Each triage row can open its message. Brief This Person uses the open message or a contact email from the panel. Run history is the local list of skill and triage runs, and choosing a row adds that saved run to the transcript.
+Needs an AI key, needs a mailbox, and an empty inbox cache are empty states. They do not show stand-in messages. Each triage row can open its message. Brief This Person uses the open message or a contact email from the panel. In Agent → Skills, Run history lists local times and labels runs Manual, Scheduled, or Unknown source, with Completed, Not started, or Failed outcomes. Completed and failed rows open the saved result in Conversation. A Not started row opens its reason in Skills. If consent is required, Open AI Settings leads to Automatic processing.
+
+Repeated prechecks show the latest attempt for each skill and reason and a repeat count. A precheck makes no model request, sends no background alert, and leaves mailbox messages and proposals untouched. The local store keeps up to 40 execution records and 40 grouped prechecks. Run history combines both lists and shows the most recent attempts first.
+
+`nativeAgent:history` returns the current pending proposals and their IDs and count for each matching run. Review pending proposals filters Proposed moves to that run ID, and Show all pending clears the filter. Proposals with a known run show the skill, source, and local time. Having no pending proposals only means no folder or label moves are waiting for confirmation. Important mail may still be in your inbox.
 
 ### Pending decisions and selected messages
 

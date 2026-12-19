@@ -5,6 +5,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Component, Path},
+    sync::{Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -16,6 +17,7 @@ pub const MAX_SKILL_NAME: usize = 80;
 pub const MAX_SKILL_DESCRIPTION: usize = 240;
 pub const MAX_SKILL_INSTRUCTION: usize = 4000;
 pub const CHAT_KEEP: usize = 40;
+const RUN_HISTORY_KEEP: usize = 40;
 pub const STALE_MS: u64 = 5 * 60 * 1000;
 pub const MIN_INTERVAL_MINUTES: u16 = 1;
 pub const MAX_INTERVAL_MINUTES: u16 = 10_080;
@@ -515,6 +517,9 @@ pub fn write_json_atomic(path: &Path, value: &Value, private_mode: bool) -> Resu
             .map_err(|e| e.to_string())?;
     }
     serde_json::to_writer_pretty(tmp.as_file(), value).map_err(|e| e.to_string())?;
+    if tmp.as_file().metadata().map_err(|e| e.to_string())?.len() > MAX_STORE_BYTES {
+        return Err("Store file exceeds size limit".into());
+    }
     tmp.as_file().sync_all().map_err(|e| e.to_string())?;
     tmp.persist(path).map_err(|e| e.error.to_string())?;
     Ok(())
@@ -675,8 +680,10 @@ fn is_legacy_categories(cats: &[BrainCategory]) -> bool {
 
 #[derive(Clone, Debug, Default)]
 pub struct AgentStore {
+    load_error: Option<String>,
     pub installed_skill_ids: Option<Vec<String>>,
     pub runs: Vec<Value>,
+    precheck_runs: Vec<Value>,
     pub triage: Option<Value>,
     pub proposals: Vec<Value>,
     pub todos: Map<String, Value>,
@@ -684,15 +691,31 @@ pub struct AgentStore {
 }
 
 impl AgentStore {
+    // Serialize read/modify/write sections only. Model calls and event delivery run outside this lock.
+    pub fn lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     pub fn load(ai_dir: &Path) -> Self {
-        let Ok(Some(raw)) = read_regular_text_bounded(&ai_dir.join("agent.json"), MAX_STORE_BYTES)
-        else {
-            return Self::default();
+        let raw = match read_regular_text_bounded(&ai_dir.join("agent.json"), MAX_STORE_BYTES) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Self::default(),
+            Err(err) => {
+                return Self {
+                    load_error: Some(err.to_string()),
+                    ..Self::default()
+                }
+            }
         };
         let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
-            return Self::default();
+            return Self {
+                load_error: Some("Invalid agent.json".into()),
+                ..Self::default()
+            };
         };
         Self {
+            load_error: None,
             installed_skill_ids: map.get("installedSkillIds").and_then(Value::as_array).map(
                 |arr| {
                     arr.iter()
@@ -705,6 +728,11 @@ impl AgentStore {
                 .get("runs")
                 .and_then(Value::as_array)
                 .cloned()
+                .unwrap_or_default(),
+            precheck_runs: map
+                .get("precheckRuns")
+                .and_then(Value::as_array)
+                .map(|runs| runs.iter().take(RUN_HISTORY_KEEP).cloned().collect())
                 .unwrap_or_default(),
             triage: map.get("triage").filter(|v| v.is_object()).cloned(),
             proposals: map
@@ -726,9 +754,13 @@ impl AgentStore {
     }
 
     pub fn save(&self, ai_dir: &Path) -> Result<(), String> {
+        if let Some(err) = &self.load_error {
+            return Err(format!("Agent data could not be read. {err}"));
+        }
         let val = json!({
             "installedSkillIds": self.installed_skill_ids,
             "runs": self.runs,
+            "precheckRuns": self.precheck_runs,
             "triage": self.triage,
             "proposals": self.proposals,
             "todos": self.todos,
@@ -737,10 +769,70 @@ impl AgentStore {
         write_json_atomic(&ai_dir.join("agent.json"), &val, false)
     }
 
-    pub fn remember_run(&mut self, entry: Value) {
-        self.runs.insert(0, entry);
-        self.runs.truncate(40);
+    fn next_run_sequence(&self) -> u64 {
+        self.runs
+            .iter()
+            .chain(&self.precheck_runs)
+            .filter_map(|row| row["seq"].as_u64())
+            .max()
+            .unwrap_or_default()
+            .saturating_add(1)
     }
+
+    pub fn remember_run(&mut self, mut entry: Value) {
+        entry["seq"] = json!(self.next_run_sequence());
+        self.runs.insert(0, entry);
+        self.runs.truncate(RUN_HISTORY_KEEP);
+    }
+
+    pub fn remember_precheck_block(&mut self, skill_key: &str, reason: &str, mut entry: Value) {
+        entry["seq"] = json!(self.next_run_sequence());
+        let mut count = 1u64;
+        self.precheck_runs.retain(|row| {
+            let same = row["skillId"].as_str().or_else(|| row["kind"].as_str()) == Some(skill_key)
+                && row["reason"].as_str() == Some(reason);
+            if same {
+                count = count.saturating_add(row["collapsedCount"].as_u64().unwrap_or(1).max(1));
+            }
+            !same
+        });
+        entry["collapsedCount"] = json!(count);
+        self.precheck_runs.insert(0, entry);
+        self.precheck_runs.truncate(RUN_HISTORY_KEEP);
+    }
+
+    pub fn recent_runs(&self) -> Vec<&Value> {
+        let mut runs: Vec<_> = self
+            .runs
+            .iter()
+            .take(RUN_HISTORY_KEEP)
+            .chain(&self.precheck_runs)
+            .collect();
+        runs.sort_by_key(|row| {
+            std::cmp::Reverse((
+                parse_iso_opt(row["at"].as_str()).unwrap_or_default(),
+                row["seq"].as_u64().unwrap_or_default(),
+            ))
+        });
+        runs
+    }
+}
+
+pub fn skill_input_fingerprint(
+    prompt: &Value,
+    skill: &SkillDef,
+    folder_paths: Vec<&str>,
+) -> String {
+    let input = json!([
+        "skill-input-v1",
+        skill.id,
+        skill.instruction,
+        skill.calendar,
+        skill.person,
+        prompt,
+        folder_paths
+    ]);
+    crate::consent_client::sha256_hex(input.to_string().as_bytes())
 }
 
 pub fn load_custom_document(ai_dir: &Path) -> Result<(Map<String, Value>, Vec<Value>), String> {
@@ -1122,6 +1214,42 @@ pub fn next_cron_ms(expr: &str, from_ms: u64) -> Option<u64> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn prechecks_keep_full_execution_history_and_sort_same_time_by_sequence() {
+        let dir = TempDir::new().unwrap();
+        let mut store = AgentStore::default();
+        let at = "2026-12-19T08:00:00.000Z";
+        for id in 0..40 {
+            store.remember_run(json!({ "id": id, "at": at, "status": "completed" }));
+        }
+        for number in 0..45 {
+            let skill = format!("skill-{number}");
+            store.remember_precheck_block(
+                &skill,
+                "empty_cache",
+                json!({ "skillId": skill, "at": at, "status": "not_started", "reason": "empty_cache" }),
+            );
+        }
+        store.save(dir.path()).unwrap();
+        let mut store = AgentStore::load(dir.path());
+        for reason in ["empty_cache", "consent_required"] {
+            store.remember_precheck_block(
+                "skill-44",
+                reason,
+                json!({ "skillId": "skill-44", "at": at, "status": "not_started", "reason": reason }),
+            );
+        }
+        let history = store.recent_runs();
+        assert_eq!(history.len(), 80);
+        assert_eq!(history[0]["reason"], "consent_required");
+        assert_eq!(history[0]["collapsedCount"], 1);
+        assert_eq!(history[1]["reason"], "empty_cache");
+        assert_eq!(history[1]["collapsedCount"], 2);
+        assert_eq!(history[0]["seq"], 87);
+        assert_eq!(history[40]["id"], 39);
+        assert_eq!(history[79]["id"], 0);
+    }
 
     #[test]
     fn write_json_atomic_guards_parent_symlinks_traversal_and_0o700_dirs() {
