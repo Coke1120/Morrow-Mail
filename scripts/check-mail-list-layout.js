@@ -640,3 +640,40 @@ test('main-shell boot deduplicates theme/accent/layoutPanes reads and defers pre
   assert.ok(order.indexOf('presets') > accountsIdx, 'loadPresets must run after loadAccounts');
   assert.ok(order.indexOf('oauth') > accountsIdx, 'loadOauthStatus must run after loadAccounts');
 });
+
+test('applyMailColumnWidths falls back synchronously without throwing when requestAnimationFrame is unavailable', t => {
+  const f = uiFixture(t);
+  delete f.window.requestAnimationFrame;
+  delete f.window.cancelAnimationFrame;
+  const senderCell = f.document.querySelector('[data-sort-key="sender"]');
+  const subjectCell = f.document.querySelector('[data-sort-key="subject"]');
+  senderCell.getBoundingClientRect = () => ({ width: 215 });
+  subjectCell.getBoundingClientRect = () => ({ width: 420 });
+
+  f.ui.run("state.mailColumnWidths = { sender: 240 }; paintMailListColumns($('message-list'));");
+  assert.equal(senderCell.querySelector('[data-resize-column]').getAttribute('aria-valuenow'), '240');
+  assert.equal(subjectCell.querySelector('[data-resize-column]').getAttribute('aria-valuenow'), '420');
+});
+
+test('opening Connect or Reconnect before deferred loadPresets resolves preserves selected profile and custom-fields visibility', t => {
+  const f = uiFixture(t);
+  const cards = [
+    { profile: 'icloud', displayName: 'iCloud Mail' },
+    { profile: 'yahoo', displayName: 'Yahoo Mail' },
+  ];
+
+  // Case 1: New Connect opened while #profile still has no options.
+  f.ui.run("openConnectFor(null);");
+  assert.equal(f.get('custom-fields').hidden, false, 'custom fields stay visible before presets finish loading');
+  f.ui.run(`fillPresets(${JSON.stringify(cards)});`);
+  assert.equal(f.get('profile').value, 'custom', 'late fillPresets must keep custom selection');
+  assert.equal(f.get('custom-fields').hidden, false, 'late fillPresets must keep custom fields visible');
+
+  // Case 2: Reconnect for a preset account opened before #profile is populated.
+  f.get('profile').replaceChildren();
+  f.ui.run("openConnectFor({ id: 'acc-y', email: 'user@yahoo.com', imapSmtpProfile: 'yahoo' });");
+  assert.equal(f.get('custom-fields').hidden, true, 'preset reconnect keeps custom fields hidden before presets load');
+  f.ui.run(`fillPresets(${JSON.stringify(cards)});`);
+  assert.equal(f.get('profile').value, 'yahoo', 'late fillPresets must restore target reconnect preset');
+  assert.equal(f.get('custom-fields').hidden, true, 'custom fields remain hidden for yahoo preset');
+});

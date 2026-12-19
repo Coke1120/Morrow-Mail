@@ -2193,7 +2193,7 @@ function paintMailColumnWidthValues(handles, saved) {
 }
 function applyMailColumnWidths(list = $("message-list"), deferMeasurements = false) {
   if (mailColumnMeasureFrame !== null) {
-    window.cancelAnimationFrame(mailColumnMeasureFrame);
+    if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(mailColumnMeasureFrame);
     mailColumnMeasureFrame = null;
   }
   if (!list) return;
@@ -2212,7 +2212,7 @@ function applyMailColumnWidths(list = $("message-list"), deferMeasurements = fal
   list.style.setProperty("--mail-columns", visible.map(key => Object.hasOwn(saved, key) ? saved[key] + "px" : defaults[key]).join(" "));
   list.style.setProperty("--mail-columns-min", (visible.reduce((sum, key) => sum + (saved[key] ?? minWidths[key]), 54) + (visible.length - 1) * 10) + "px");
   const handles = [...list.querySelectorAll("[data-resize-column]")];
-  if (!deferMeasurements) {
+  if (!deferMeasurements || typeof window.requestAnimationFrame !== "function") {
     paintMailColumnWidthValues(handles, saved);
     return;
   }
@@ -6444,8 +6444,20 @@ function applyDraftEvent(view, event) {
   return view;
 }
 
+let pendingConnectProfile = "";
+
+function setConnectProfileSelection(profile) {
+  const target = profile || "custom";
+  pendingConnectProfile = target;
+  const select = $("profile");
+  if (!select) return;
+  select.value = target;
+  if (select.value === target) pendingConnectProfile = "";
+}
+
 function fillPresets(cards) {
   const select = $("profile");
+  const preserved = select.value || pendingConnectProfile;
   select.replaceChildren();
   for (const card of cards) {
     const option = document.createElement("option");
@@ -6457,6 +6469,11 @@ function fillPresets(cards) {
   custom.value = "custom";
   custom.textContent = "Custom IMAP / SMTP";
   select.appendChild(custom);
+  if (preserved) {
+    if ([...select.options].some((option) => option.value === preserved)) select.value = preserved;
+    else select.value = "custom";
+  }
+  pendingConnectProfile = "";
   syncCustomFields();
 }
 
@@ -6502,7 +6519,8 @@ function yahooPasswordAccount(profile, email) {
 function syncPasswordHint() {
   const hint = $("password-hint");
   if (!hint) return;
-  const on = yahooPasswordAccount($("profile") && $("profile").value, $("email") && $("email").value);
+  const selectedProfile = ($("profile") && $("profile").value) || pendingConnectProfile;
+  const on = yahooPasswordAccount(selectedProfile, $("email") && $("email").value);
   hint.hidden = !on;
   hint.textContent = on
     ? "Yahoo needs an app password. In Yahoo Account Security, choose Generate app password, then paste it here. The regular account password is rejected."
@@ -6512,7 +6530,8 @@ function syncPasswordHint() {
 function syncCustomFields() {
   const custom = $("custom-fields");
   const profile = $("profile");
-  if (custom && profile) custom.hidden = profile.value !== "custom";
+  const selectedProfile = (profile && profile.value) || pendingConnectProfile;
+  if (custom && profile) custom.hidden = selectedProfile !== "custom";
   syncPasswordHint();
 }
 
@@ -6576,7 +6595,12 @@ function chooseYahoo() {
   clearDiscoveredEndpoints();
   discoveredProfile = "";
   const select = $("profile");
-  if (select && select.options && [...select.options].some((option) => option.value === "yahoo")) select.value = "yahoo";
+  if (select && select.options && [...select.options].some((option) => option.value === "yahoo")) {
+    select.value = "yahoo";
+    pendingConnectProfile = "";
+  } else if (select && (!select.options || !select.options.length)) {
+    pendingConnectProfile = "yahoo";
+  }
   syncCustomFields();
   setConnectStatus("Yahoo Mail uses your full email address and an app password.");
   const focus = $("email") && $("email").value.trim() ? $("password") : $("email");
@@ -19931,7 +19955,7 @@ function onAccountsUpdated(payload) {
 }
 
 function connectPayload() {
-  const profile = $("profile").value;
+  const profile = $("profile").value || pendingConnectProfile;
   const payload = {
     profile,
     email: $("email").value.trim(),
@@ -28969,7 +28993,7 @@ function openConnectFor(account) {
     customEndpointEdits.add("smtp");
   }
   if (account) {
-    $("profile").value = account.imapSmtpProfile || "custom";
+    setConnectProfileSelection(account.imapSmtpProfile || "custom");
     const custom = account.imapSmtpCustom;
     if (custom) for (const kind of ["imap", "smtp"]) {
       $(kind + "-host").value = custom[kind].host;
@@ -28978,7 +29002,7 @@ function openConnectFor(account) {
     }
     syncCustomFields();
   } else {
-    $("profile").value = "custom";
+    setConnectProfileSelection("custom");
     syncCustomFields();
   }
   setConnectStatus("");
@@ -37296,6 +37320,7 @@ function wire() {
   $("profile").addEventListener("change", () => {
     cancelDiscovery();
     discoveredProfile = "";
+    pendingConnectProfile = "";
     if ($("profile").value !== "custom") {
       customEndpointEdits.clear();
       clearDiscoveredEndpoints();

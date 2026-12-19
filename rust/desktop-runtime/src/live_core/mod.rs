@@ -21,7 +21,6 @@ use std::{
         Arc, Condvar, LazyLock, Mutex,
     },
     thread::{self, JoinHandle},
-    time::SystemTime,
 };
 
 use morrow_attachment_store::body_progress::BodyProgress;
@@ -716,28 +715,13 @@ impl Drop for ActiveQueryGuard<'_> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum SettingsFileStamp {
     Missing,
-    Regular {
-        len: u64,
-        modified: SystemTime,
-        #[cfg(unix)]
-        dev: u64,
-        #[cfg(unix)]
-        ino: u64,
-        #[cfg(unix)]
-        ctime: i64,
-        #[cfg(unix)]
-        ctime_nsec: i64,
-        #[cfg(windows)]
-        creation_time: u64,
-        #[cfg(windows)]
-        last_write_time: u64,
-    },
+    Regular(morrow_attachment_store::saved_location::FileIdentity),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct SettingsCacheEntry {
     stamp: SettingsFileStamp,
     value: Value,
@@ -1961,49 +1945,25 @@ impl<E: PlatformEffects> LiveCore<E> {
             return None;
         }
         let path = self.directory.join(SETTINGS_FILE);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file()
+                    || updater::is_reparse_or_symlink_meta(&meta)
+                    || meta.len() > MAX_SETTINGS_BYTES
+                {
+                    return None;
+                }
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Some(SettingsFileStamp::Missing);
             }
             Err(_) => return None,
-        };
-        if !meta.file_type().is_file() || updater::is_reparse_or_symlink_meta(&meta) {
+        }
+        let identity = morrow_attachment_store::fs_nofollow::stat_regular_nofollow(&path).ok()?;
+        if identity.size > MAX_SETTINGS_BYTES {
             return None;
         }
-        if meta.len() > MAX_SETTINGS_BYTES {
-            return None;
-        }
-        #[cfg(unix)]
-        let (dev, ino, ctime, ctime_nsec) = {
-            use std::os::unix::fs::MetadataExt as _;
-            if meta.nlink() != 1 {
-                return None;
-            }
-            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
-        };
-        #[cfg(windows)]
-        let (creation_time, last_write_time) = {
-            use std::os::windows::fs::MetadataExt as _;
-            (meta.creation_time(), meta.last_write_time())
-        };
-        let modified = meta.modified().ok()?;
-        Some(SettingsFileStamp::Regular {
-            len: meta.len(),
-            modified,
-            #[cfg(unix)]
-            dev,
-            #[cfg(unix)]
-            ino,
-            #[cfg(unix)]
-            ctime,
-            #[cfg(unix)]
-            ctime_nsec,
-            #[cfg(windows)]
-            creation_time,
-            #[cfg(windows)]
-            last_write_time,
-        })
+        Some(SettingsFileStamp::Regular(identity))
     }
 
     pub fn read_settings_store(&self) -> io::Result<Value> {
@@ -2051,13 +2011,6 @@ impl<E: PlatformEffects> LiveCore<E> {
         *cache = None;
         self.write_json_atomic(SETTINGS_FILE, &normalized)
             .map_err(StoreUpdateError::Io)?;
-        if let Some(stamp) = self.probe_settings_file_stamp() {
-            let cached_value = settings::recover(Some(&normalized.to_string()));
-            *cache = Some(SettingsCacheEntry {
-                stamp,
-                value: cached_value,
-            });
-        }
         Ok(output)
     }
 
@@ -2415,6 +2368,8 @@ mod settings_cache_tests {
                     "Profile file must be a regular file",
                 ));
             }
+            morrow_attachment_store::fs_nofollow::stat_regular_nofollow(&path)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?;
             OpenOptions::new().read(true).open(path)
         }
         fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
@@ -2452,7 +2407,7 @@ mod settings_cache_tests {
         }
         assert_eq!(opens.load(Ordering::SeqCst), 1);
 
-        // Internal update_settings_store refreshes cache immediately without re-opening on next read.
+        // Internal update_settings_store leaves cache invalidated so the next read double-verifies and refills.
         assert!(core
             .update_settings_store(|store| {
                 store["theme"] = json!("dark");
@@ -2464,7 +2419,11 @@ mod settings_cache_tests {
 
         let after_write = core.read_settings_store().unwrap();
         assert_eq!(after_write["theme"], json!("dark"));
-        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        let after_write_cached = core.read_settings_store().unwrap();
+        assert_eq!(after_write_cached["theme"], json!("dark"));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
 
         // External file replacement (even via atomic rename or overwrite) invalidates cache immediately.
         let settings_path = dir.path().join(SETTINGS_FILE);
@@ -2475,19 +2434,35 @@ mod settings_cache_tests {
         let after_external = core.read_settings_store().unwrap();
         assert_eq!(after_external["theme"], json!("light"));
         assert_eq!(after_external["accent"], json!("#2563EB"));
-        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
 
         // Subsequent reads after external edit hit cache again.
         let after_external_cached = core.read_settings_store().unwrap();
         assert_eq!(after_external_cached["accent"], json!("#2563EB"));
-        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+
+        // Adding a hardlink must bypass cache (nlink != 1) and fail through open_regular_profile_file.
+        let hardlink_path = dir.path().join("settings.hardlink.json");
+        fs::hard_link(&settings_path, &hardlink_path).unwrap();
+        let hardlink_err = core.read_settings_store().unwrap_err();
+        assert_eq!(hardlink_err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(opens.load(Ordering::SeqCst), 4);
+        fs::remove_file(&hardlink_path).unwrap();
+
+        // Removing the extra hardlink restores clean single-link caching.
+        let after_unlink = core.read_settings_store().unwrap();
+        assert_eq!(after_unlink["accent"], json!("#2563EB"));
+        assert_eq!(opens.load(Ordering::SeqCst), 5);
+        let after_unlink_cached = core.read_settings_store().unwrap();
+        assert_eq!(after_unlink_cached["accent"], json!("#2563EB"));
+        assert_eq!(opens.load(Ordering::SeqCst), 5);
 
         // External deletion reverts cleanly to defaults and refreshes cache.
         fs::remove_file(&settings_path).unwrap();
         let after_delete = core.read_settings_store().unwrap();
         assert_eq!(after_delete["theme"], json!("light"));
         assert_eq!(after_delete["accent"], json!("#193C34"));
-        assert_eq!(opens.load(Ordering::SeqCst), 3);
+        assert_eq!(opens.load(Ordering::SeqCst), 6);
 
         // Replacing settings.json with a symlink must bypass cache and fail through open_regular_profile_file.
         #[cfg(unix)]
@@ -2497,7 +2472,7 @@ mod settings_cache_tests {
             std::os::unix::fs::symlink(&target, &settings_path).unwrap();
             let err = core.read_settings_store().unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(opens.load(Ordering::SeqCst), 4);
+            assert_eq!(opens.load(Ordering::SeqCst), 7);
         }
     }
 }
