@@ -197,6 +197,26 @@ CREATE TABLE IF NOT EXISTS sent_followup_history (
     PRIMARY KEY (account_id, rfc_id)
 );
 
+CREATE TABLE IF NOT EXISTS followup_thread_closures (
+    account_id TEXT NOT NULL,
+    thread_key TEXT NOT NULL,
+    closed_reason TEXT NOT NULL CHECK (closed_reason IN ('done', 'handled_by_other')),
+    closed_last_ts INTEGER NOT NULL,
+    closed_message_id TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, thread_key)
+);
+
+CREATE TABLE IF NOT EXISTS followup_semantic_cache (
+    account_id TEXT NOT NULL,
+    thread_key TEXT NOT NULL,
+    latest_message_id TEXT NOT NULL,
+    target_fp TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK (verdict IN ('needs_you', 'handled_by_other', 'closed_polite', 'uncertain')),
+    evaluated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, thread_key)
+);
+
 CREATE TABLE IF NOT EXISTS attachment_bytes (
     account_id TEXT NOT NULL,
     email_id TEXT NOT NULL,

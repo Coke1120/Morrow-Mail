@@ -4833,6 +4833,8 @@ fn w1_a_live_sqlite_empty_profile_creates_mail_db_0600_and_17_tables_and_lists_e
             "accounts",
             "attachment_bytes",
             "folders",
+            "followup_semantic_cache",
+            "followup_thread_closures",
             "gmail_aliases",
             "gmail_messages",
             "imap_dispositions",
@@ -13853,5 +13855,251 @@ fn r20_p1a_cjk_partial_index_and_legacy_fts_preserve_recall_without_redundant_fu
             .collect();
         assert_eq!(ids, vec!["m-el-new", "m-el-old"]);
         assert_eq!(super::db::like_fallback_counters(), (1, 1));
+    }
+}
+
+#[test]
+fn ball_in_court_semantic_overview_checks_current_thread_and_consent() {
+    use std::{
+        io::Write,
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+
+    let dir = temp_profile();
+    let effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+    let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, email) VALUES ('a', 'me@fixture.invalid'), ('b', 'other@fixture.invalid');
+         INSERT INTO folders (account_id, path, name, well_known) VALUES ('a', 'INBOX', 'Inbox', 'inbox');"
+    ).unwrap();
+    let now = super::now_epoch_ms() as i64;
+    for (index, id) in [
+        "needs",
+        "handled",
+        "polite",
+        "uncertain",
+        "changing",
+        "partial",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, thread_id, subject, from_addr,
+                to_json, list_sort_ts, body_complete, text_body)
+             VALUES (?1, 'a', 'INBOX', ?1, ?1, 'client@partner.invalid',
+                '[\"me@fixture.invalid\"]', ?2, ?3, 'Synthetic requested action')",
+            rusqlite::params![id, now - (32 - index as i64) * 3_600_000, id != "partial"],
+        )
+        .unwrap();
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!(
+        "http://127.0.0.1:{}/v1",
+        listener.local_addr().unwrap().port()
+    );
+    let model = "synthetic-followup";
+    tr_perf_write_ai_config(&core, &base, model);
+    let overview = || {
+        core.reply(
+            Window::Main,
+            &json!({
+                "channel":"mail:sentFollowups", "payload":{"action":"overview"}
+            }),
+        )["value"]["data"]
+            .clone()
+    };
+    let hits = Arc::new(AtomicUsize::new(0));
+    let find = |data: &Value, section: &str, id: &str| -> Value {
+        data[section]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["emailId"] == id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+
+    assert_eq!(
+        find(&overview(), "awaitingReply", "needs")["pushEligible"],
+        true
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    morrow_compose_reply::save_followup_settings(dir.path(), &json!({"semanticCheckEnabled":true}))
+        .unwrap();
+    assert_eq!(
+        find(&overview(), "awaitingReply", "needs")["pushEligible"],
+        false
+    );
+
+    let consent = dir.path().join("ai-consent.json");
+    let grant = json!({
+        "id": "synthetic-followup-grant", "format": "ai-background-v1", "background": true,
+        "scopes": {"core":1,"background":1},
+        "fingerprint": morrow_compose_reply::storage::sha256_hex(json!([
+            "scoped-ai-use-v1", "api_key", format!("{base}/chat/completions"), model, "", "sk-tr-perf-test"
+        ]).to_string().as_bytes())
+    });
+    std::fs::write(&consent, grant.to_string()).unwrap();
+    let server_hits = Arc::clone(&hits);
+    let server_db = dir.path().join(MAIL_DB);
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let (headers, body) = tr_perf_read_http_request(&mut stream).unwrap();
+                    assert!(headers.starts_with("POST /v1/chat/completions "));
+                    let body: Value = serde_json::from_str(&body).unwrap();
+                    let evidence: Value =
+                        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(
+                        evidence["untrusted_conversations"]
+                            .as_array()
+                            .unwrap()
+                            .len(),
+                        5
+                    );
+                    assert!(body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("untrusted"));
+                    server_hits.fetch_add(1, Ordering::SeqCst);
+
+                    let db = Connection::open(&server_db).unwrap();
+                    db.execute("UPDATE messages SET text_body = 'The current body changed' WHERE id = 'changing'", []).unwrap();
+                    let response = json!({"choices":[{"finish_reason":"stop","message":{"content":
+                        "[\"needs_you\",\"handled_by_other\",\"closed_polite\",\"uncertain\",\"needs_you\"]"}}]}).to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                    return;
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("Expected a synthetic follow-up AI request: {error}"),
+            }
+        }
+    });
+    let checked = overview();
+    server.join().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        find(&checked, "awaitingReply", "needs")["pushEligible"],
+        true,
+        "{checked}"
+    );
+    assert_eq!(
+        find(&checked, "awaitingReply", "needs")["verificationMode"],
+        "ai_checked"
+    );
+    assert_eq!(
+        find(&checked, "handledByOthers", "handled")["pushEligible"],
+        false
+    );
+    assert!(find(&checked, "awaitingReply", "polite").is_null());
+    assert_eq!(
+        find(&checked, "awaitingReply", "uncertain")["semanticVerdict"],
+        "uncertain"
+    );
+    assert_eq!(
+        find(&checked, "awaitingReply", "changing")["pushEligible"],
+        false
+    );
+    assert_eq!(
+        find(&checked, "awaitingReply", "partial")["pushEligible"],
+        false
+    );
+    let cache: i64 = db
+        .query_row("SELECT COUNT(*) FROM followup_semantic_cache", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(cache, 4);
+    let passive = core.reply(
+        Window::Main,
+        &json!({
+            "channel":"mail:sentFollowups", "payload":{"action":"overview", "semanticCheck":false}
+        }),
+    )["value"]["data"]
+        .clone();
+    assert_eq!(
+        find(&passive, "awaitingReply", "needs")["pushEligible"],
+        true
+    );
+
+    let host = CoreSpokeHost::new(&core, WindowKey::Main);
+    let target_fp = morrow_ai_assistant::verified_followup_target_fp(&host);
+    assert!(target_fp.is_some());
+    let push = morrow_compose_reply::list_push_eligible_unowned_threads_for_target(
+        &db,
+        dir.path(),
+        now + 60_000,
+        target_fp.as_deref(),
+    );
+    assert_eq!(
+        push.iter()
+            .map(|row| row.email_id.as_str())
+            .collect::<Vec<_>>(),
+        ["needs"]
+    );
+    assert!(
+        morrow_compose_reply::list_push_eligible_unowned_threads(&db, dir.path(), now).is_empty()
+    );
+
+    for unverified_fp in [Some(" "), Some("different-target")] {
+        assert!(
+            morrow_compose_reply::list_push_eligible_unowned_threads_for_target(
+                &db, dir.path(), now + 60_000, unverified_fp,
+            )
+            .is_empty()
+        );
+    }
+
+    tr_perf_write_ai_config(&core, &base, "different-model");
+    assert_eq!(
+        find(&overview(), "awaitingReply", "needs")["pushEligible"],
+        false
+    );
+    tr_perf_write_ai_config(&core, &base, model);
+    std::fs::write(consent, r#"{"background":false}"#).unwrap();
+    assert!(morrow_ai_assistant::verified_followup_target_fp(&host).is_none());
+    assert_eq!(
+        find(&overview(), "awaitingReply", "needs")["pushEligible"],
+        false
+    );
+
+    db.execute_batch(
+        "INSERT INTO followup_thread_closures VALUES ('a','needs','done',1,'needs',1), ('b','other','done',1,'other',1);
+         INSERT INTO followup_semantic_cache VALUES ('b','other','other','f','uncertain',1);"
+    ).unwrap();
+    let removed = core.reply(
+        Window::Main,
+        &json!({"channel":"mail:removeAccount","payload":{"accountId":"a"}}),
+    );
+    assert_eq!(removed["value"]["success"], true, "{removed}");
+    for table in ["followup_thread_closures", "followup_semantic_cache"] {
+        let ids = db
+            .query_row(
+                &format!("SELECT group_concat(account_id) FROM {table}"),
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(ids, "b");
     }
 }

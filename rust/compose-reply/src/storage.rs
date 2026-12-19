@@ -5,12 +5,14 @@ use crate::identity;
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use morrow_mail_rules::confirmed_writes::{IntentRecord, MutationState};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ATTACHMENT_CAP: u64 = 25 * 1024 * 1024;
@@ -583,9 +585,14 @@ pub struct MessageRow {
     pub dsn_redraft_json: Option<String>,
     pub disposition_json: Option<String>,
     pub gmail_id: Option<String>,
+    pub list_sort_ts: i64,
+    pub forwarded: i64,
+    pub draft_pending: i64,
+    pub list_unsubscribe_json: Option<String>,
+    pub snippet: String,
 }
 
-fn col_or_null(conn: &Connection, col: &str, fallback: &str) -> String {
+pub(crate) fn col_or_null(conn: &Connection, col: &str, fallback: &str) -> String {
     if table_has_column(conn, "messages", col) {
         col.to_owned()
     } else {
@@ -594,12 +601,26 @@ fn col_or_null(conn: &Connection, col: &str, fallback: &str) -> String {
 }
 
 pub fn message_select_sql(conn: &Connection) -> String {
+    message_projection(conn, "html_body, text_body, attachments_json")
+}
+
+pub(crate) fn followup_message_select_sql(conn: &Connection, include_text: bool) -> String {
+    let bodies = if include_text {
+        "substr(html_body, 1, 16384), substr(text_body, 1, 600), '[]'"
+    } else {
+        "NULL, NULL, '[]'"
+    };
+    message_projection(conn, bodies)
+}
+
+fn message_projection(conn: &Connection, bodies: &str) -> String {
     format!(
         "SELECT id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, in_reply_to,
                 subject, from_addr, {from_address}, {from_display_name},
                 to_json, cc_json, bcc_json, date_iso, {date_source}, is_draft,
-                has_attachments, html_body, text_body, attachments_json, body_complete,
-                {body_warning}, {recipient_headers_json}, {dsn_redraft_json}, {disposition_json}, {gmail_id}
+                has_attachments, {bodies}, body_complete,
+                {body_warning}, {recipient_headers_json}, {dsn_redraft_json}, {disposition_json}, {gmail_id},
+                {list_sort_ts}, {forwarded}, {draft_pending}, {list_unsubscribe_json}, {snippet}
          FROM messages",
         from_address = col_or_null(conn, "from_address", "NULL"),
         from_display_name = col_or_null(conn, "from_display_name", "NULL"),
@@ -609,6 +630,11 @@ pub fn message_select_sql(conn: &Connection) -> String {
         dsn_redraft_json = col_or_null(conn, "dsn_redraft_json", "NULL"),
         disposition_json = col_or_null(conn, "disposition_json", "NULL"),
         gmail_id = col_or_null(conn, "gmail_id", "NULL"),
+        list_sort_ts = col_or_null(conn, "list_sort_ts", "0"),
+        forwarded = col_or_null(conn, "forwarded", "0"),
+        draft_pending = col_or_null(conn, "draft_pending", "0"),
+        list_unsubscribe_json = col_or_null(conn, "list_unsubscribe_json", "NULL"),
+        snippet = col_or_null(conn, "snippet", "''"),
     )
 }
 
@@ -644,7 +670,25 @@ pub fn map_message_row(row: &Row<'_>) -> rusqlite::Result<MessageRow> {
         dsn_redraft_json: row.get(25)?,
         disposition_json: row.get(26)?,
         gmail_id: row.get(27)?,
+        list_sort_ts: row.get::<_, Option<i64>>(28)?.unwrap_or_default(),
+        forwarded: row.get::<_, Option<i64>>(29)?.unwrap_or_default(),
+        draft_pending: row.get::<_, Option<i64>>(30)?.unwrap_or_default(),
+        list_unsubscribe_json: row.get(31)?,
+        snippet: row.get::<_, Option<String>>(32)?.unwrap_or_default(),
     })
+}
+
+pub(crate) fn get_followup_message(
+    conn: &Connection,
+    account_id: &str,
+    id: &str,
+) -> Option<MessageRow> {
+    let sql = format!(
+        "{} WHERE account_id = ?1 AND id = ?2",
+        followup_message_select_sql(conn, false)
+    );
+    conn.query_row(&sql, params![account_id, id], map_message_row)
+        .ok()
 }
 
 pub fn get_message(conn: &Connection, id: &str) -> Option<MessageRow> {
@@ -1202,4 +1246,227 @@ mod strip_html_plain_tests {
         let stripped = strip_html_plain(&adversarial);
         assert!(stripped.starts_with("<a "));
     }
+}
+
+const FOLLOWUP_SETTINGS_FILE: &str = "followup-settings.json";
+const FOLLOWUP_SETTINGS_CAP: u64 = 64 * 1024;
+static FOLLOWUP_SETTINGS_WRITES: Mutex<u64> = Mutex::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowupSettings {
+    pub version: u32,
+    pub proactive_enabled: bool,
+    pub awaiting_reply_hours: u32,
+    pub waiting_on_others_days: u32,
+    pub hide_handled_and_cc: bool,
+    pub semantic_check_enabled: bool,
+    pub proactive_notifications: ProactiveNotificationSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProactiveNotificationSettings {
+    pub due_reminders_enabled: bool,
+    pub unowned_threads_enabled: bool,
+    pub daily_cap: u32,
+    pub quiet_hours_enabled: bool,
+    pub quiet_hours_start: String,
+    pub quiet_hours_end: String,
+}
+
+fn quiet_time(value: &str) -> bool {
+    matches!(value.as_bytes(), [a, b, b':', c, d] if [a, b, c, d].into_iter().all(u8::is_ascii_digit)
+        && (a - b'0') * 10 + (b - b'0') < 24 && *c < b'6')
+}
+
+fn normalize_followup_settings(value: &Value) -> FollowupSettings {
+    let value = if value["version"] == 1 {
+        value
+    } else {
+        &Value::Null
+    };
+    let notice = &value["proactiveNotifications"];
+    let time = |key: &str, default: &str| {
+        notice[key]
+            .as_str()
+            .filter(|value| quiet_time(value))
+            .unwrap_or(default)
+            .to_owned()
+    };
+    FollowupSettings {
+        version: 1,
+        proactive_enabled: value["proactiveEnabled"].as_bool().unwrap_or(true),
+        awaiting_reply_hours: value["awaitingReplyHours"]
+            .as_u64()
+            .filter(|value| matches!(value, 12 | 24 | 48 | 72))
+            .unwrap_or(24) as u32,
+        waiting_on_others_days: value["waitingOnOthersDays"]
+            .as_u64()
+            .filter(|value| matches!(value, 3 | 5 | 7 | 14))
+            .unwrap_or(7) as u32,
+        hide_handled_and_cc: value["hideHandledAndCc"].as_bool().unwrap_or(true),
+        semantic_check_enabled: value["semanticCheckEnabled"].as_bool().unwrap_or(false),
+        proactive_notifications: ProactiveNotificationSettings {
+            due_reminders_enabled: notice["dueRemindersEnabled"].as_bool().unwrap_or(true),
+            unowned_threads_enabled: notice["unownedThreadsEnabled"].as_bool().unwrap_or(true),
+            daily_cap: notice["dailyCap"]
+                .as_u64()
+                .filter(|value| (1..=10).contains(value))
+                .unwrap_or(2) as u32,
+            quiet_hours_enabled: notice["quietHoursEnabled"].as_bool().unwrap_or(false),
+            quiet_hours_start: time("quietHoursStart", "22:00"),
+            quiet_hours_end: time("quietHoursEnd", "08:00"),
+        },
+    }
+}
+
+fn private_followup_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        // O_NOFOLLOW and O_NONBLOCK also reject symlink/FIFO swaps at open.
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        options.custom_flags(0x0100 | 0x0004);
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "arm", target_arch = "aarch64"))
+        ))]
+        options.custom_flags(0o400000 | 0o4000);
+        #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+        options.custom_flags(0o100000 | 0o4000);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    options
+}
+
+pub fn load_followup_settings(profile_dir: &Path) -> FollowupSettings {
+    let value = (|| {
+        let path = profile_dir.join(FOLLOWUP_SETTINGS_FILE);
+        ensure_safe_regular_file(&path, false).ok()?;
+        let file = private_followup_options().read(true).open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > FOLLOWUP_SETTINGS_CAP {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() != 1 {
+                return None;
+            }
+        }
+        let mut bytes = Vec::new();
+        file.take(FOLLOWUP_SETTINGS_CAP + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= FOLLOWUP_SETTINGS_CAP)
+            .then(|| serde_json::from_slice(&bytes).ok())
+            .flatten()
+    })()
+    .unwrap_or(Value::Null);
+    normalize_followup_settings(&value)
+}
+
+pub fn followup_settings_snapshot(profile_dir: &Path) -> (FollowupSettings, u64) {
+    let revision = FOLLOWUP_SETTINGS_WRITES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    (load_followup_settings(profile_dir), *revision)
+}
+
+pub fn with_current_followup_settings<T>(
+    profile_dir: &Path,
+    expected: &(FollowupSettings, u64),
+    run: impl FnOnce() -> T,
+) -> Option<T> {
+    let revision = FOLLOWUP_SETTINGS_WRITES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    (*revision == expected.1 && load_followup_settings(profile_dir) == expected.0).then(run)
+}
+
+pub fn save_followup_settings(
+    profile_dir: &Path,
+    patch: &Value,
+) -> Result<FollowupSettings, Value> {
+    let invalid = || fail("followup_settings", "Choose valid follow-up settings.");
+    let patch = patch
+        .as_object()
+        .filter(|fields| fields.len() <= 7)
+        .ok_or_else(invalid)?;
+    let mut revision = FOLLOWUP_SETTINGS_WRITES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let previous = load_followup_settings(profile_dir);
+    let mut merged = json!(previous);
+    for (key, value) in patch {
+        if key == "proactiveNotifications" {
+            let fields = value
+                .as_object()
+                .filter(|fields| fields.len() <= 6)
+                .ok_or_else(invalid)?;
+            for (field, value) in fields {
+                if merged[key].get(field).is_none() {
+                    return Err(invalid());
+                }
+                merged[key][field] = value.clone();
+            }
+        } else {
+            if merged.get(key).is_none() {
+                return Err(invalid());
+            }
+            merged[key] = value.clone();
+        }
+    }
+    let settings = normalize_followup_settings(&merged);
+    if json!(settings) != merged {
+        return Err(invalid());
+    }
+
+    let path = profile_dir.join(FOLLOWUP_SETTINGS_FILE);
+    ensure_safe_regular_file(&path, true)?;
+    let write_error = || fail("followup_settings", "Could not save follow-up settings.");
+    let bytes = serde_json::to_vec(&settings).map_err(|_| write_error())?;
+    // The name only avoids collisions. Exclusive creation establishes ownership of the file.
+    for _ in 0..2 {
+        let temp = profile_dir.join(format!(
+            ".followup-settings-{}-{}.tmp",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = match private_followup_options()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(write_error()),
+        };
+        let flushed = file.write_all(&bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if flushed.and_then(|()| fs::rename(&temp, &path)).is_err() {
+            let _ = fs::remove_file(temp);
+            return Err(write_error());
+        }
+        if settings != previous {
+            *revision = revision.wrapping_add(1);
+        }
+        return Ok(settings);
+    }
+    Err(write_error())
 }

@@ -1841,6 +1841,11 @@ pub fn read_full_email(
             dsn_redraft_json: None,
             disposition_json,
             gmail_id: None,
+            list_sort_ts: 0,
+            forwarded: 0,
+            draft_pending: 0,
+            list_unsubscribe_json: None,
+            snippet: String::new(),
         };
         morrow_compose_reply::storage::draft_revision(&draft_row)
     } else {
@@ -6850,6 +6855,11 @@ fn load_draft_row_for_revision(
             dsn_redraft_json: None,
             disposition_json: row.get(20)?,
             gmail_id: None,
+            list_sort_ts: 0,
+            forwarded: 0,
+            draft_pending: row.get::<_, Option<i64>>(21)?.unwrap_or_default(),
+            list_unsubscribe_json: None,
+            snippet: String::new(),
         };
         let draft_pending = row.get::<_, Option<i64>>(21)?.unwrap_or(0);
         Ok((draft_row, draft_pending))

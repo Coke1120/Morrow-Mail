@@ -31,6 +31,107 @@
     }
   }
 
+  function mountSettings(request, refresh) {
+    const anchor = document.getElementById("mail-notifications");
+    const panel = document.getElementById("settings-mail-panel");
+    if (!anchor || !panel || document.getElementById("mail-followup-settings")) return;
+    const settingsDialog = panel.closest("dialog");
+    const group = make("div", "", "settings-group");
+    group.id = "mail-followup-settings";
+    const details = make("details", "", "settings-disclosure");
+    details.id = "pref-followup-details";
+    details.append(make("summary", "Timing, filtering and optional AI check"));
+    const reserved = make("div");
+    reserved.id = "mail-followup-notification-slot";
+    reserved.dataset.reservedFor = "proactive-notifications";
+    reserved.hidden = true;
+    const status = make("p", "", "hint");
+    status.id = "mail-followup-settings-status";
+    status.setAttribute("role", "status");
+    group.append(make("h4", "Follow-up detection"));
+    const controls = new Map();
+    let saved, busy = false;
+    function field(parent, key, id, title, hint, choices) {
+      const row = make("div");
+      const label = make("label", choices ? title : "", choices ? "" : "check");
+      label.htmlFor = id;
+      const control = make(choices ? "select" : "input");
+      control.id = id;
+      control.disabled = true;
+      if (choices) {
+        for (const [value, text] of choices) control.append(new Option(text, value));
+        row.append(label, control);
+      } else {
+        control.type = "checkbox";
+        label.append(control, document.createTextNode(" " + title));
+        row.append(label);
+      }
+      const help = make("p", hint, "hint");
+      help.id = id + "-help";
+      control.setAttribute("aria-describedby", help.id);
+      row.append(help);
+      parent.append(row);
+      controls.set(key, control);
+      control.addEventListener("change", async () => {
+        if (busy || !saved) return;
+        const value = choices ? Number(control.value) : control.checked;
+        busy = true;
+        paint();
+        status.textContent = "Saving follow-up settings…";
+        try {
+          saved = await request("saveSettings", { settings: { [key]: value } });
+          status.textContent = "Follow-up settings saved.";
+          refresh();
+        } catch (error) {
+          status.textContent = error?.message || "Could not save follow-up settings.";
+        } finally {
+          busy = false;
+          paint();
+        }
+      });
+    }
+    field(group, "proactiveEnabled", "pref-followup-proactive", "Detect unanswered conversations in Follow-ups",
+      "Review downloaded conversations in your connected mailboxes.");
+    field(details, "awaitingReplyHours", "pref-followup-awaiting-hours", "Awaiting your reply after",
+      "How long a direct request can wait before it appears.", [12, 24, 48, 72].map(n => [n, n + " hours"]));
+    field(details, "waitingOnOthersDays", "pref-followup-waiting-days", "Waiting on others after",
+      "How long an unanswered sent conversation can wait before it appears.", [3, 5, 7, 14].map(n => [n, n + " days"]));
+    field(details, "hideHandledAndCc", "pref-followup-hide-handled", "Hide threads where a colleague replied or you were only Cc’d",
+      "Cc-only copies and local forwards move into the low-priority drawer when enabled. Replies from other participants stay in the drawer.");
+    field(details, "semanticCheckEnabled", "pref-followup-semantic", "Review top candidates with configured AI (optional)",
+      "When off, only local rules run and no mail text is sent to AI. The check requires permission to run background AI for the saved destination.");
+    group.append(details, reserved, status);
+    anchor.after(group);
+
+    function paint() {
+      for (const [key, control] of controls) {
+        if (saved) {
+          if (control.type === "checkbox") control.checked = saved[key] === true;
+          else control.value = saved[key];
+        }
+        control.disabled = busy || !saved;
+      }
+    }
+    async function hydrate() {
+      if (busy || panel.hidden || (settingsDialog && !settingsDialog.open)) return;
+      busy = true;
+      paint();
+      try {
+        saved = await request("getSettings");
+        status.textContent = "";
+      } catch (error) {
+        status.textContent = error?.message || "Could not load follow-up settings.";
+      } finally {
+        busy = false;
+        paint();
+      }
+    }
+    const observer = new MutationObserver(hydrate);
+    observer.observe(panel, { attributes: true, attributeFilter: ["hidden"] });
+    if (settingsDialog) observer.observe(settingsDialog, { attributes: true, attributeFilter: ["open"] });
+    hydrate();
+  }
+
   function create({ call, paintOriginal }) {
     const request = (action, fields) => call("mail:sentFollowups", { action, ...fields });
     const dialog = make("dialog");
@@ -47,7 +148,9 @@
     document.body.appendChild(dialog);
     let timer, revision = 0, page = "", listSignature;
     let rows = [], personal = [], history = [], accounts = [], selectedAccount = "";
-    let running, rerun = false, shortcut;
+    let awaitingReply = [], waitingOnOthers = [], handledByOthers = [], settings, semanticStatus;
+    let running, rerun = false, rerunSemantic = false, shortcut;
+    const expanded = new Set();
 
     let subpage = "";
     function show(title, next) {
@@ -126,7 +229,8 @@
         save.disabled = true;
         try {
           if (privateDate) await request("savePersonal", { ...personalTarget(row), dueAt, label: caption.value });
-          else await request("save", { ...target(row), emailId: row.emailId, dueAt });
+          else await request("save", { ...target(row), emailId: row.emailId, dueAt,
+            ...(row.threadReminder ? { threadReminder: true } : {}) });
           if (editing === revision) close();
           refresh();
         } catch (error) {
@@ -146,7 +250,7 @@
           if (viewing !== revision) return;
         }
         const email = data?.email;
-        if (!email) throw new Error("The original sent message could not be loaded.");
+        if (!email) throw new Error("The original message could not be loaded.");
         show(email.subject || "(No subject)", "original");
         content.append(make("p", `From ${email.from || ""}`, "meta"), make("p", `To ${(email.to || []).join(", ")}`, "meta"));
         paintOriginal(content, email);
@@ -155,18 +259,97 @@
       } catch (error) { if (viewing === revision) fail(error); }
     }
 
-    function listSection(title, items, render) {
-      const section = make("section");
-      section.append(make("h3", title));
+    function listSection(title, items, render, compact = true, container = make("section")) {
+      if (container.tagName !== "DETAILS") container.append(make("h3", title));
       if (!items.length) {
-        section.append(make("p", "No items.", "hint"));
-        return section;
+        container.append(make("p", "No items.", "hint"));
+        return container;
       }
       const list = make("ul");
+      list.id = "followups-items-" + title.toLowerCase().replace(/[^a-z]+/g, "-");
       list.setAttribute("aria-label", title);
-      items.forEach(row => list.append(render(row)));
-      section.append(list);
-      return section;
+      items.slice(0, compact ? 5 : items.length).forEach(row => list.append(render(row)));
+      container.append(list);
+      if (compact && items.length > 5) {
+        const extra = make("ul");
+        extra.id = list.id + "-more";
+        extra.setAttribute("aria-label", "More " + title.toLowerCase());
+        const toggle = button("", () => {
+          if (expanded.has(title)) expanded.delete(title);
+          else expanded.add(title);
+          showMore();
+        });
+        toggle.id = list.id + "-toggle";
+        toggle.setAttribute("aria-controls", extra.id);
+        const showMore = () => {
+          const open = expanded.has(title);
+          if (open && !extra.children.length) items.slice(5).forEach(row => extra.append(render(row)));
+          extra.hidden = !open;
+          toggle.textContent = open ? "Show fewer" : `+${items.length - 5} more`;
+          toggle.setAttribute("aria-label", `${toggle.textContent} · ${title}`);
+          toggle.setAttribute("aria-expanded", String(open));
+        };
+        showMore();
+        container.append(toggle, extra);
+      }
+      return container;
+    }
+
+    function ownershipItem(row) {
+      const item = make("li");
+      const waiting = row.bucket === "waiting_on_others";
+      const reason = {
+        cc_only: "Cc only", forwarded: "Forwarded locally", participant_replied: "Another participant replied",
+        ai_handled: "AI found a reply from another participant",
+      }[row.ownershipReason];
+      const checked = row.verificationMode === "ai_checked";
+      const verification = checked ? (row.semanticVerdict === "uncertain" ? "AI uncertain" : "AI checked")
+        : row.verificationMode === "ai_unavailable" ? "AI unverified" : "Local rules";
+      item.append(make("strong", row.subject), make("p", [row.mailbox, row.participant,
+        new Date(row.receivedAt).toLocaleString(), reason, verification].filter(Boolean).join(" · "), "hint"));
+      const actions = make("div", "", "row");
+      const fields = { accountId: row.accountId, emailId: row.emailId };
+      const open = button(waiting ? "Open sent message" : "Open message", () => openOriginal("openThread", fields));
+      open.disabled = !row.canOpen;
+      actions.append(open);
+      if (row.bucket !== "handled_by_others") {
+        const date = button(waiting ? "Set reminder date" : "Set follow-up date", async () => {
+          const viewing = revision;
+          date.disabled = true;
+          try {
+            const inspected = await request("inspectThread", fields);
+            if (viewing === revision) {
+              if (!inspected || (waiting && !inspected.messageId)) throw new Error("The message could not be verified.");
+              edit({ ...inspected, threadReminder: waiting }, !waiting);
+            }
+          } catch (error) {
+            if (viewing === revision) { fail(error); date.disabled = false; }
+          }
+        });
+        date.disabled = waiting && !row.messageId;
+        actions.append(date);
+      }
+      for (const [closedReason, label] of [["done", "Done"], ["handled_by_other", "Someone else is handling"]]) {
+        actions.append(button(label, async () => {
+          const viewing = revision;
+          const buttons = [...actions.querySelectorAll("button")].filter(node => !node.disabled);
+          for (const node of buttons) node.disabled = true;
+          try {
+            await request("closeThread", { accountId: row.accountId, threadKey: row.threadKey,
+              closedReason, closedLastTs: row.closedLastTs, closedMessageId: row.closedMessageId });
+            if (viewing === revision) refresh();
+          } catch (error) {
+            if (viewing === revision) {
+              fail(error);
+              for (const node of buttons) node.disabled = false;
+            }
+          }
+        }));
+      }
+      const key = encodeURIComponent(JSON.stringify([row.accountId, row.threadKey]));
+      [...actions.children].forEach((action, position) => { action.id = `ownership-${key}-${position}`; });
+      item.append(actions);
+      return item;
     }
 
     function personalItem(row) {
@@ -206,7 +389,8 @@
     }
 
     function paintList() {
-      const signature = JSON.stringify([rows, personal, history, accounts, selectedAccount]);
+      const signature = JSON.stringify([rows, personal, history, accounts, selectedAccount,
+        awaitingReply, waitingOnOthers, handledByOthers, settings, semanticStatus]);
       if (signature === listSignature) return;
       listSignature = signature;
       const focus = content.contains(document.activeElement) ? document.activeElement.id : "";
@@ -233,7 +417,19 @@
         return item;
       });
       const incoming = listSection("Private incoming follow-ups", personal.filter(selected), personalItem);
-      const cleared = listSection("Cleared by a reply", history.filter(selected), historyItem);
+      const cleared = listSection("Cleared by a reply", history.filter(selected), historyItem, false);
+      const ownership = [];
+      if (settings?.proactiveEnabled) {
+        ownership.push(listSection("Awaiting your reply", awaitingReply.filter(selected), ownershipItem),
+          listSection("Waiting on others", waitingOnOthers.filter(selected), ownershipItem));
+        const handled = handledByOthers.filter(selected);
+        const drawer = make("details");
+        drawer.id = "followups-handled-drawer";
+        drawer.open = content.querySelector("#followups-handled-drawer")?.open ?? false;
+        drawer.append(make("summary", `Handled by others / low priority (${handled.length})`));
+        ownership.push(listSection("Handled by others / low priority", handled, ownershipItem, true, drawer));
+        if (semanticStatus?.enabled) ownership.unshift(make("p", semanticStatus.note, "hint"));
+      }
       const filterLabel = make("label", "Mailbox");
       const filter = make("select");
       filter.id = "followups-mailbox";
@@ -244,22 +440,28 @@
       filterLabel.appendChild(filter);
       const done = button("Close", close);
       done.id = "sent-followups-close";
-      content.replaceChildren(filterLabel, sent, incoming, cleared, done);
+      content.replaceChildren(filterLabel, sent, incoming, ...ownership, cleared, done);
       if (focus) (document.getElementById(focus) || done).focus();
     }
 
-    async function refresh() {
+    async function refresh(checkSemantic = false) {
       if (!shortcut) return;
-      if (running) { rerun = true; return; }
+      if (running) {
+        rerun = true;
+        rerunSemantic ||= checkSemantic === true;
+        return;
+      }
       running = true;
       clearTimeout(timer);
       try {
         const viewing = revision;
         if (dialog.open && page === "list") {
-          const overview = await request("overview");
+          const overview = await request("overview", { semanticCheck: checkSemantic === true });
           if (viewing === revision) {
-            ({ sent: rows, personal, history, accounts } = overview);
+            ({ sent: rows, personal, history, accounts, settings, semanticStatus,
+              awaitingReply = [], waitingOnOthers = [], handledByOthers = [] } = overview);
             if (!accounts.some(account => account.id === selectedAccount)) selectedAccount = "";
+            status.textContent = "";
           }
         } else {
           rows = await request("list");
@@ -274,16 +476,22 @@
       } catch (error) { if (dialog.open && page === "list") fail(error); }
       finally {
         running = false;
-        if (rerun) { rerun = false; refresh(); }
+        if (rerun) {
+          const check = rerunSemantic;
+          rerun = false;
+          rerunSemantic = false;
+          refresh(check);
+        }
       }
     }
 
     function showList() {
       const switched = show("Follow-up reminders", "list");
       listSignature = undefined;
+      expanded.clear();
       paintList();
       if (switched && typeof window !== "undefined") window.morrowMotion?.swapContent?.(content);
-      refresh();
+      refresh(true);
     }
 
     function installList(parent) {
@@ -292,6 +500,7 @@
       shortcut.setAttribute("aria-controls", dialog.id);
       parent.appendChild(shortcut);
       window.addEventListener("focus", refresh);
+      mountSettings(request, refresh);
       refresh();
     }
 

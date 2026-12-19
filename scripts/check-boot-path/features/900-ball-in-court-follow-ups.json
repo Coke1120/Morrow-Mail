@@ -1,0 +1,6 @@
+[
+  "ball-in-court-follow-ups",
+  "Conversation follow-up ownership",
+  "Mail",
+  "Follow-ups uses downloaded mail on this device to find direct To requests awaiting your reply and older unanswered sent conversations, including messages sent to multiple recipients or with Cc. It filters spam, snoozed threads, delivery reports, automatic replies identified in the cache, noreply senders and List-Unsubscribe mailings. Threads answered by another participant appear in the low-priority drawer, along with Cc-only copies and local forwards by default. Manual dates come first, with five items shown per active list and a +N more control for the rest. Mark a thread Done or Someone else is handling to hide it until a newer incoming reply arrives. In Settings → Mail & Sync, adjust timing and low-priority filtering or enable a check of the top candidates using your saved AI destination and background AI permission. Local rules and AI results have separate labels."
+]
