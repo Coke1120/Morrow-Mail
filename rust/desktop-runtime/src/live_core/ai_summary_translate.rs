@@ -593,7 +593,7 @@ pub(crate) fn handle_prepare_summary<E: PlatformEffects>(
         (String::new(), String::new(), String::new(), None)
     };
 
-    let email = match read_summary_email_json(core, account_id, email_id) {
+    let email = match read_summary_email_json(core, account_id, email_id, false) {
         Ok(email) => email,
         Err(envelope) => return json!({ "value": envelope }),
     };
@@ -840,7 +840,7 @@ pub(crate) fn handle_summarize_email<E: PlatformEffects>(
         });
     }
 
-    let email = match read_summary_email_json(core, account_id, email_id) {
+    let email = match read_summary_email_json(core, account_id, email_id, true) {
         Ok(email) => email,
         Err(envelope) => {
             core.with_state(|state| {
@@ -3413,6 +3413,7 @@ fn read_summary_email_json<E: PlatformEffects>(
     core: &LiveCore<E>,
     account_id: &str,
     email_id: &str,
+    slow_lane: bool,
 ) -> Result<Value, Value> {
     if account_id == LOCAL_ACCOUNT_ID {
         let opened = core.with_effects(|effects| {
@@ -3431,11 +3432,16 @@ fn read_summary_email_json<E: PlatformEffects>(
         }
         return Ok(email);
     }
-    core.with_mail_db(|cached| {
+    let read = |cached: &mut db::CachedDb| {
         db::read_full_email(&cached.conn, Some(account_id), email_id)?.ok_or_else(|| {
             super::error_envelope("email-gone", "That message is no longer in this mailbox.")
         })
-    })
+    };
+    if slow_lane {
+        core.with_slow_mail_db(read)
+    } else {
+        core.with_mail_db(read)
+    }
 }
 
 fn compute_source_hash(account_id: &str, email_id: &str, body_epoch: i64, email: &Value) -> String {
