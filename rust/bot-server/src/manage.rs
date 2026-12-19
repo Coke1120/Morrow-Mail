@@ -510,6 +510,10 @@ pub(crate) struct LoadedStore {
 }
 
 pub(crate) fn load_store(profile_dir: &Path) -> LoadedStore {
+    load_store_with_migration(profile_dir, true)
+}
+
+fn load_store_with_migration(profile_dir: &Path, persist_migration: bool) -> LoadedStore {
     let path = profile_dir.join("bot-access.json");
     let raw = match read_private_file_nofollow(&path, MAX_STORE_BYTES) {
         Ok(Some(raw)) => raw,
@@ -545,7 +549,7 @@ pub(crate) fn load_store(profile_dir: &Path) -> LoadedStore {
             store: None,
         };
     }
-    if was_v1 {
+    if was_v1 && persist_migration {
         let _ = save_store(profile_dir, &migrated);
     }
     LoadedStore {
@@ -1232,6 +1236,105 @@ fn drafts_list_local(profile_dir: &Path) -> (bool, Vec<Value>) {
     rows.reverse();
     rows.truncate(40);
     (true, rows)
+}
+
+pub(crate) fn is_readiness_request(payload: &Value) -> bool {
+    payload["mode"].as_str() == Some("readiness")
+}
+
+pub(crate) fn readiness_snapshot_with_listen(
+    host: &dyn SpokeHost,
+    profile_dir: &Path,
+    payload: &Value,
+    listen_status: Option<&ListenStatus>,
+) -> Result<Value, String> {
+    let client_id = match payload["clientId"].as_str() {
+        Some(id) => id,
+        None if payload["clientId"].is_null() => "",
+        None => return Err("Choose a valid bot for the readiness check.".to_owned()),
+    };
+    let loaded = load_store_with_migration(profile_dir, false);
+    let store = loaded.store.unwrap_or(Value::Null);
+    let now = OffsetDateTime::now_utc();
+    let checked_at = now.format(&Rfc3339).unwrap_or_else(|_| now_iso());
+    let today = checked_at.get(..10).unwrap_or("1970-01-01");
+    let now_ms = now.unix_timestamp_nanos() / 1_000_000;
+    let grants: Vec<Value> = store["grants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|grant| public_grant(grant, now_ms, today))
+        .collect();
+    let accounts = list_mail_accounts(host, profile_dir);
+    let selected = if client_id.is_empty() {
+        Value::Null
+    } else if let Some(grant) = grants.iter().find(|grant| grant["clientId"] == client_id) {
+        let caps = grant["capabilities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        let (write, read): (Vec<_>, Vec<_>) =
+            caps.partition(|cap| *cap == "mail.send" || MAIL_ACTION_CAPABILITIES.contains(cap));
+        let tier = if !write.is_empty() {
+            "write_enabled"
+        } else if read.contains(&"draft.proposals.create") {
+            "draft_proposals"
+        } else {
+            "read_only"
+        };
+        let read: Vec<_> = read
+            .into_iter()
+            .filter(|cap| *cap != "draft.proposals.create")
+            .collect();
+        let disconnected: Vec<_> = grant["accountIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|id| !accounts.iter().any(|account| &account["accountId"] == *id))
+            .collect();
+        let status = if !grant["revokedAt"].is_null() {
+            "revoked"
+        } else if grant["expired"] == true {
+            "expired"
+        } else {
+            "active"
+        };
+        json!({
+            "clientId": client_id,
+            "label": grant["label"],
+            "platform": grant["platform"],
+            "status": status,
+            "live": grant["live"],
+            "expired": grant["expired"],
+            "revokedAt": grant["revokedAt"],
+            "expiry": grant["expiry"],
+            "accessTier": tier,
+            "readCapabilities": read,
+            "writeCapabilities": write,
+            "grantedAccountIds": grant["accountIds"],
+            "disconnectedAccountIds": disconnected,
+        })
+    } else {
+        json!({ "clientId": client_id, "status": "not_found" })
+    };
+
+    Ok(json!({
+        "readOnly": true,
+        "mode": "readiness",
+        "checkedAt": checked_at,
+        "available": loaded.ok,
+        "enabled": store["enabled"] == true,
+        "installationId": store["installationId"],
+        "bindHost": "127.0.0.1",
+        "port": PORT,
+        "listen": listen_status.map_or_else(|| ListenStatus::default().to_json(), ListenStatus::to_json),
+        "mcp": detect_mcp_info(),
+        "accounts": accounts,
+        "grants": grants,
+        "selectedGrant": selected,
+        "unverified": ["external_client_handshake", "token_file_contents", "node_runtime_executable"],
+    }))
 }
 
 pub(crate) fn snapshot(host: &dyn SpokeHost, profile_dir: &Path) -> Value {
