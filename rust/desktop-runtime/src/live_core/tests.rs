@@ -27,6 +27,7 @@ struct TestEffects {
     native_browser_urls: bool,
     sandboxed: bool,
     secrets: MemorySandboxSecrets,
+    reminder_sink: Option<MemoryNotificationSink>,
 }
 
 impl Default for TestEffects {
@@ -38,6 +39,7 @@ impl Default for TestEffects {
             native_browser_urls: false,
             sandboxed: true,
             secrets: MemorySandboxSecrets::default(),
+            reminder_sink: None,
         }
     }
 }
@@ -112,6 +114,28 @@ impl PlatformEffects for TestEffects {
     fn secrets_status(&self) -> Value {
         json!({ "mode": "memory", "sandboxed": self.sandboxed })
     }
+
+    fn mail_notifications_supported(&self) -> bool {
+        self.reminder_sink.is_some()
+    }
+
+    fn show_mail_notification(
+        &mut self,
+        request: &super::MailNotificationRequest,
+    ) -> Result<super::NotificationDelivery, String> {
+        let Some(sink) = self.reminder_sink.as_mut() else {
+            return Ok(super::NotificationDelivery::Unsupported);
+        };
+        let db = Connection::open_with_flags(&sink.database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(reminder_budget(&db).is_object());
+        assert!(reminder_state_count(&db) > 0, "dedupe must already be committed");
+        sink.shown.push(request.clone());
+        Ok(super::NotificationDelivery::Recorded)
+    }
+
+    fn smoke_mail_notifications(&self) -> &[super::MailNotificationRequest] {
+        self.reminder_sink.as_ref().map_or(&[], |sink| sink.shown.as_slice())
+    }
 }
 
 fn temp_profile() -> tempfile::TempDir {
@@ -119,6 +143,303 @@ fn temp_profile() -> tempfile::TempDir {
         .prefix("morrow-dev-profile-")
         .tempdir()
         .unwrap()
+}
+
+struct MemoryNotificationSink {
+    database: PathBuf,
+    shown: Vec<super::MailNotificationRequest>,
+}
+
+const REMINDER_TEST_HOUR: i64 = 3_600_000;
+
+fn reminder_test_clock(instant: &str) -> i64 {
+    instant.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+}
+
+fn reminder_core(directory: &Path) -> LiveCore<TestEffects> {
+    let effects = TestEffects {
+        reminder_sink: Some(MemoryNotificationSink {
+            database: directory.join(MAIL_DB),
+            shown: Vec::new(),
+        }),
+        ..TestEffects::default()
+    };
+    super::mail_schema::ensure_live_mail_db(&effects, directory).unwrap();
+    LiveCore::new(directory.to_owned(), effects).unwrap()
+}
+
+fn reminder_profile() -> (tempfile::TempDir, LiveCore<TestEffects>, Connection) {
+    let profile = temp_profile();
+    let core = reminder_core(profile.path());
+    let db = Connection::open(profile.path().join(MAIL_DB)).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, email) VALUES ('a', 'me@fixture.invalid'), ('b', 'other@example.test');
+         INSERT INTO folders (account_id, path, name, well_known)
+         VALUES ('a', 'INBOX', 'Inbox', 'inbox'), ('a', 'Sent', 'Sent', 'sentitems');",
+    ).unwrap();
+    (profile, core, db)
+}
+
+fn reminder_tick(core: &LiveCore<TestEffects>, now: i64, zone: &jiff::tz::TimeZone) -> Option<u64> {
+    super::handlers::process_due_reminder_notifications_at(
+        core, jiff::Timestamp::from_millisecond(now).unwrap(), Some(zone), || None,
+    )
+}
+
+fn reminder_message(db: &Connection, id: &str, folder: &str, time: i64) {
+    let date = jiff::Timestamp::from_millisecond(time).unwrap().to_string();
+    let from = if folder == "Sent" { "me@fixture.invalid" } else { "Client\u{202e} <client@partner.invalid>" };
+    db.execute(
+        "INSERT INTO messages (id, account_id, thread_id, folder_path, rfc_message_id,
+             subject, from_addr, to_json, date_iso, list_sort_ts, body_complete, text_body, snippet)
+         VALUES (?1, 'a', ?1, ?2, ?3, ?4, ?5, '[\"me@fixture.invalid\"]', ?6, ?7, 1, 'Private body', 'Private snippet')",
+        rusqlite::params![id, folder, format!("<{id}@example.test>"), format!("Subject {id}"), from, date, time],
+    ).unwrap();
+}
+
+fn reminder_personal(db: &Connection, id: &str, due: i64) {
+    reminder_message(db, id, "INBOX", due - 1000);
+    db.execute(
+        "INSERT INTO personal_followups VALUES ('a', ?1, ?2, '', '{}')",
+        rusqlite::params![id, due],
+    ).unwrap();
+}
+
+fn reminder_snooze(db: &Connection, id: &str, due: i64) {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS snooze (account_id TEXT, thread_id TEXT, until_iso TEXT,
+         PRIMARY KEY (account_id, thread_id));",
+    ).unwrap();
+    let iso = jiff::Timestamp::from_millisecond(due).unwrap().to_string();
+    db.execute("INSERT OR REPLACE INTO snooze VALUES ('a', ?1, ?2)", rusqlite::params![id, iso]).unwrap();
+}
+
+fn reminder_budget(db: &Connection) -> Value {
+    db.query_row(
+        "SELECT value FROM mail_schema_state WHERE key = 'reminder_notification_budget_v1'",
+        [],
+        |row| row.get::<_, String>(0),
+    ).map_or_else(|error| {
+        assert!(matches!(error, rusqlite::Error::QueryReturnedNoRows), "{error}");
+        Value::Null
+    }, |raw| serde_json::from_str(&raw).unwrap())
+}
+
+fn reminder_state_count(db: &Connection) -> i64 {
+    db.query_row("SELECT COUNT(*) FROM reminder_notification_state", [], |row| row.get(0)).unwrap()
+}
+
+fn shown_reminders(core: &LiveCore<TestEffects>) -> Vec<super::MailNotificationRequest> {
+    core.with_effects(|effects| effects.smoke_mail_notifications().to_vec())
+}
+
+#[test]
+fn due_reminder_morning_batch_privacy_click_and_daily_budget_survive_restart() {
+    let (profile, core, db) = reminder_profile();
+    let now = reminder_test_clock("2026-12-19T09:00:00Z");
+    let utc = &jiff::tz::TimeZone::UTC;
+    for id in ["snooze-a", "snooze-b", "snooze-c", "snooze-d", "old-snooze"] {
+        reminder_message(&db, id, "INBOX", now - 300 * REMINDER_TEST_HOUR);
+        reminder_snooze(&db, id, if id == "old-snooze" { now - 25 * REMINDER_TEST_HOUR } else { now - 1000 });
+    }
+    // The old snooze is outside the wake window and is not a direct-To request.
+    db.execute("UPDATE messages SET to_json = '[]' WHERE id = 'old-snooze'", []).unwrap();
+    for (id, due) in [("sent-first", now - 5_000), ("sent-second", now - 2_000)] {
+        reminder_message(&db, id, "Sent", now - 40 * REMINDER_TEST_HOUR);
+        db.execute(
+            "INSERT INTO sent_followups VALUES ('a', ?1, ?2, ?3)",
+            rusqlite::params![format!("<{id}@example.test>"), due, json!({
+                "id": id, "recipient": "client@partner.invalid", "sentAt": now - 40 * REMINDER_TEST_HOUR
+            }).to_string()],
+        ).unwrap();
+    }
+    for id in ["ask-a", "ask-b"] {
+        reminder_message(&db, id, "INBOX", now - 26 * REMINDER_TEST_HOUR);
+    }
+    // Only the snooze rule should apply to these threads.
+    db.execute("UPDATE messages SET to_json = '[]' WHERE id LIKE 'snooze-%'", []).unwrap();
+    assert!(shown_reminders(&core).is_empty());
+    reminder_tick(&core, now, utc);
+    let shown = shown_reminders(&core);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].title, "Morrow Mail");
+    assert_eq!(shown[0].body, "8 reminders and follow-ups due (+7 more)");
+    assert_eq!(reminder_state_count(&db), 8);
+    assert_eq!(reminder_budget(&db), json!({"localDate":"2026-12-19", "count":1, "lastNotifiedMs":now}));
+    assert!(core.activate_notification(&shown[0].id));
+    let taken = || core.reply(Window::Main, &json!({"channel":"mail:takeNotificationTarget"}))["value"]["data"].clone();
+    assert_eq!(taken(), json!({"accountId":"a", "folderId":"Sent", "messageId":"sent-first"}));
+    assert_eq!(taken(), Value::Null);
+    reminder_tick(&core, now + 10, utc);
+    assert_eq!(shown_reminders(&core).len(), 1);
+    drop(core);
+
+    let core = reminder_core(profile.path());
+    reminder_personal(&db, "private-1", now + 1_000);
+    let midnight = reminder_test_clock("2026-12-20T00:00:00Z");
+    assert_eq!(reminder_tick(&core, now + 1_000, utc), Some(midnight as u64));
+    assert_eq!(shown_reminders(&core).len(), 1);
+    assert_eq!(reminder_budget(&db)["count"], 2);
+    drop(core);
+
+    let core = reminder_core(profile.path());
+    reminder_personal(&db, "private-2", now + 2_000);
+    assert_eq!(reminder_tick(&core, now + 2_000, utc), Some(midnight as u64));
+    assert!(shown_reminders(&core).is_empty());
+    reminder_tick(&core, midnight, utc);
+    assert_eq!(shown_reminders(&core).len(), 1);
+    assert_eq!(reminder_budget(&db)["count"], 1);
+    let removed = core.reply(Window::Main, &json!({"channel":"mail:removeAccount","payload":{"accountId":"a"}}));
+    assert_eq!(removed["value"]["success"], true, "{removed}");
+    assert_eq!(reminder_state_count(&db), 0);
+    assert!(!core.activate_notification(&shown_reminders(&core)[0].id));
+    assert_eq!(reminder_budget(&db)["count"], 1);
+}
+
+#[test]
+fn due_reminder_quiet_hours_merge_and_silence_uncertain_handled_and_completed_threads() {
+    let (profile, core, db) = reminder_profile();
+    let night = reminder_test_clock("2026-12-19T23:00:00Z");
+    let morning = reminder_test_clock("2026-12-20T08:00:00Z");
+    morrow_compose_reply::save_followup_settings(profile.path(), &json!({
+        "semanticCheckEnabled": true,
+        "proactiveNotifications": {"quietHoursEnabled": true, "dailyCap": 1}
+    })).unwrap();
+    for id in ["cc", "handled", "uncertain"] {
+        reminder_message(&db, id, "INBOX", night - 25 * REMINDER_TEST_HOUR);
+    }
+    reminder_message(&db, "colleague", "INBOX", night - 24 * REMINDER_TEST_HOUR);
+    db.execute_batch(
+        "UPDATE messages SET to_json = '[]', cc_json = '[\"me@fixture.invalid\"]' WHERE id = 'cc';
+         UPDATE messages SET thread_id = 'handled', from_addr = 'coworker@fixture.invalid',
+            in_reply_to = '<handled@example.test>' WHERE id = 'colleague';",
+    ).unwrap();
+    let settings = morrow_compose_reply::load_followup_settings(profile.path());
+    let mut reviews = morrow_compose_reply::collect_followup_semantic_threads(
+        &db, profile.path(), &settings, night, "synthetic-target",
+    );
+    assert_eq!(reviews.len(), 1, "{reviews:?}");
+    assert_eq!(reviews[0].thread_key, "uncertain");
+    morrow_compose_reply::cache_followup_verdicts(
+        &mut Connection::open(profile.path().join(MAIL_DB)).unwrap(),
+        profile.path(), &settings, night, "synthetic-target",
+        &[(reviews.pop().unwrap(), "uncertain".to_owned())],
+    ).unwrap();
+    for id in ["bill", "completed"] {
+        reminder_personal(&db, id, night);
+    }
+    reminder_message(&db, "wake", "INBOX", night - REMINDER_TEST_HOUR);
+    reminder_snooze(&db, "wake", night);
+    core.with_session(|session| {
+        session.subscribe(WindowKey::Main, "mail:accountsUpdated").unwrap();
+        session.subscribe(WindowKey::Main, "mail:emailsUpdated").unwrap();
+    });
+    let tick = |ms| super::handlers::process_due_reminder_notifications_at(
+        &core, jiff::Timestamp::from_millisecond(ms).unwrap(), Some(&jiff::tz::TimeZone::UTC),
+        || Some("synthetic-target".to_owned()),
+    );
+    assert_eq!(tick(night), Some(morning as u64));
+    assert!(shown_reminders(&core).is_empty());
+    assert_eq!(reminder_state_count(&db), 0);
+    assert!(reminder_budget(&db).is_null());
+    let events = core.with_session(|session| session.drain_window(WindowKey::Main));
+    for channel in ["mail:accountsUpdated", "mail:emailsUpdated"] {
+        assert!(events.iter().any(|event| event["channel"] == channel), "{events:?}");
+    }
+    let complete = |id: &str| core.reply(Window::Main, &json!({
+        "channel":"mail:sentFollowups",
+        "payload":{"action":"completePersonal","accountId":"a","emailId":id,"expectedDueAt":night,"expectedLabel":""}
+    }))["value"]["success"].clone();
+    assert_eq!(complete("completed"), true);
+    tick(morning);
+    assert_eq!(shown_reminders(&core)[0].body, "2 reminders and follow-ups due (+1 more)");
+    assert_eq!(reminder_state_count(&db), 2);
+    assert_eq!(reminder_budget(&db)["count"], 1);
+    assert_eq!(complete("bill"), true);
+    tick(morning + 25 * REMINDER_TEST_HOUR);
+    assert_eq!(shown_reminders(&core).len(), 1);
+}
+
+#[test]
+fn due_reminder_snooze_and_cooldowns_reset_for_new_cycles() {
+    let (profile, core, db) = reminder_profile();
+    let now = reminder_test_clock("2026-12-19T09:00:00Z");
+    let utc = &jiff::tz::TimeZone::UTC;
+    let day = 24 * REMINDER_TEST_HOUR;
+    morrow_compose_reply::save_followup_settings(profile.path(), &json!({
+        "proactiveNotifications": {"dailyCap":5}
+    })).unwrap();
+    reminder_personal(&db, "private", now);
+    reminder_message(&db, "request", "INBOX", now - 26 * REMINDER_TEST_HOUR);
+    reminder_message(&db, "snooze", "INBOX", now - REMINDER_TEST_HOUR);
+    // Only the request should qualify for the independent direct-To reminder.
+    db.execute("UPDATE messages SET to_json = '[]' WHERE id IN ('private', 'snooze')", []).unwrap();
+    reminder_snooze(&db, "snooze", now);
+    reminder_tick(&core, now, utc);
+    reminder_tick(&core, now + REMINDER_TEST_HOUR, utc);
+    assert_eq!(shown_reminders(&core).len(), 1);
+
+    let later = now + 2 * REMINDER_TEST_HOUR;
+    reminder_snooze(&db, "snooze", later);
+    db.execute("UPDATE personal_followups SET due_at = ?1 WHERE message_id = 'private'", [later]).unwrap();
+    reminder_message(&db, "request-new", "INBOX", later - 24 * REMINDER_TEST_HOUR);
+    db.execute("UPDATE messages SET thread_id = 'request' WHERE id = 'request-new'", []).unwrap();
+    reminder_tick(&core, later, utc);
+    assert_eq!(shown_reminders(&core)[1].body, "3 reminders and follow-ups due (+2 more)");
+    reminder_tick(&core, later + day - 1, utc);
+    assert_eq!(shown_reminders(&core).len(), 2);
+    reminder_tick(&core, later + day, utc);
+    assert_eq!(shown_reminders(&core)[2].body, "1 follow-up or snoozed conversation is due");
+    db.execute("DELETE FROM personal_followups", []).unwrap();
+    reminder_tick(&core, later + 7 * day - 1, utc);
+    assert_eq!(shown_reminders(&core).len(), 3);
+    reminder_tick(&core, later + 7 * day, utc);
+    assert_eq!(shown_reminders(&core).len(), 4);
+    assert_eq!(reminder_state_count(&db), 3);
+}
+
+#[test]
+fn due_reminder_quiet_hours_follow_spring_gap_and_fall_fold() {
+    let (profile, core, db) = reminder_profile();
+    let zone = jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+    for (due, end, resume) in [
+        ("2026-03-08T06:59:00Z", "02:30", "2026-03-08T07:00:00Z"),
+        ("2026-11-01T05:40:00Z", "01:30", "2026-11-01T06:30:00Z"),
+    ] {
+        morrow_compose_reply::save_followup_settings(profile.path(), &json!({
+            "proactiveNotifications": {"quietHoursEnabled": true, "quietHoursEnd": end}
+        })).unwrap();
+        let due = reminder_test_clock(due);
+        let resume = reminder_test_clock(resume);
+        reminder_personal(&db, end, due);
+        let before = shown_reminders(&core).len();
+        assert_eq!(reminder_tick(&core, due, &zone), Some(resume as u64));
+        assert_eq!(reminder_tick(&core, resume - 1, &zone), Some(resume as u64));
+        assert_eq!(shown_reminders(&core).len(), before);
+        reminder_tick(&core, resume, &zone);
+        assert_eq!(shown_reminders(&core).len(), before + 1);
+        db.execute("DELETE FROM personal_followups", []).unwrap();
+    }
+}
+
+#[test]
+fn due_reminder_budget_write_error_rolls_back_deduplication_and_stays_quiet() {
+    let (_profile, core, db) = reminder_profile();
+    let now = reminder_test_clock("2026-12-19T09:00:00Z");
+    reminder_personal(&db, "bill", now);
+    db.execute_batch(
+        "CREATE TRIGGER fail_budget BEFORE INSERT ON mail_schema_state
+         WHEN NEW.key = 'reminder_notification_budget_v1'
+         BEGIN SELECT RAISE(ABORT, 'synthetic budget failure'); END;",
+    ).unwrap();
+    let utc = &jiff::tz::TimeZone::UTC;
+    reminder_tick(&core, now, utc);
+    assert!(reminder_budget(&db).is_null());
+    assert_eq!(reminder_state_count(&db), 0);
+    db.execute_batch("DROP TRIGGER fail_budget;").unwrap();
+    reminder_tick(&core, now + 1000, utc);
+    assert!(shown_reminders(&core).is_empty());
+    assert_eq!(core.with_state(|state| state.last_notification_status), Some(super::NotificationStatusState::StorageError));
 }
 
 fn zip_bytes_with_entry(name: &[u8], body: &[u8]) -> Vec<u8> {
@@ -4845,6 +5166,7 @@ fn w1_a_live_sqlite_empty_profile_creates_mail_db_0600_and_17_tables_and_lists_e
             "personal_followups",
             "recipient_changes",
             "recipient_revision",
+            "reminder_notification_state",
             "scheduled_sends",
             "sent_followup_history",
             "sent_followups",

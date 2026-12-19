@@ -20,6 +20,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Mutex;
 
 const MAX_REMINDERS: usize = 200;
 const RECEIPT_AGE_MS: i64 = 14 * 86_400_000;
@@ -808,6 +809,22 @@ pub(crate) fn normalize_message_id(raw: Option<&Value>) -> Option<String> {
     Some(format!("<{bare}>"))
 }
 
+fn save_followup_settings_from_ipc(profile: &Path, patch: &Value) -> Result<FollowupSettings, Value> {
+    static SAVES: Mutex<()> = Mutex::new(());
+    let _guard = SAVES.lock().unwrap_or_else(|err| err.into_inner());
+    let current = load_followup_settings(profile).proactive_notifications;
+    let notice = &patch["proactiveNotifications"];
+    let quiet_enabled = notice["quietHoursEnabled"].as_bool().unwrap_or(current.quiet_hours_enabled);
+    let start = notice["quietHoursStart"].as_str().unwrap_or(&current.quiet_hours_start);
+    let end = notice["quietHoursEnd"].as_str().unwrap_or(&current.quiet_hours_end);
+    if notice.get("dailyCap").is_some_and(|cap| cap.as_u64().is_none_or(|cap| cap > 5))
+        || (quiet_enabled && start == end)
+    {
+        return Err(fail("followup_settings", "Choose valid follow-up settings."));
+    }
+    save_followup_settings(profile, patch)
+}
+
 pub fn handle_sent_followups(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let profile = match profile_dir(host) {
         Ok(p) => p,
@@ -817,7 +834,7 @@ pub fn handle_sent_followups(host: &mut dyn SpokeHost, payload: &Value) -> Value
     match action {
         "getSettings" => return ok(json!(load_followup_settings(profile))),
         "saveSettings" => {
-            return match save_followup_settings(profile, &payload["settings"]) {
+            return match save_followup_settings_from_ipc(profile, &payload["settings"]) {
                 Ok(settings) => ok(json!(settings)),
                 Err(error) => error,
             }
@@ -829,13 +846,27 @@ pub fn handle_sent_followups(host: &mut dyn SpokeHost, payload: &Value) -> Value
         Err(err) => return err,
     };
     let now = now_ms();
+    if matches!(action, "list" | "overview")
+        && conn
+            .unchecked_transaction()
+            .and_then(|tx| {
+                reconcile_replied_sent_followups(&tx, now)?;
+                tx.commit()
+            })
+            .is_err()
+    {
+        return fail("mail_db", "Could not reconcile follow-up reminders.");
+    }
     match action {
         "list" => {
-            reconcile_replied_sent_followups(&conn, now);
-            ok(Value::Array(query_sent_followups(&conn, now)))
+            let sent = query_sent_followups(&conn, now);
+            if payload["includePersonal"] == true {
+                ok(json!({ "sent": sent, "personal": query_personal_followups(&conn, now) }))
+            } else {
+                ok(Value::Array(sent))
+            }
         }
         "overview" => {
-            reconcile_replied_sent_followups(&conn, now);
             let accounts: Vec<Value> = list_accounts(&conn)
                 .into_iter()
                 .filter(connected)
@@ -1022,7 +1053,7 @@ fn handle_account_followup_action(
                 if deleted > 0 {
                     let src: Value = serde_json::from_str(&source_json).unwrap_or_default();
                     let subject = followup_source_subject(conn, &src, None);
-                    record_followup_history(
+                    let _ = record_followup_history(
                         conn,
                         &account.id,
                         &rfc_id,
@@ -1326,9 +1357,9 @@ fn record_followup_history(
     cleared_at: i64,
     subject: &str,
     reply_json: &Value,
-) {
+) -> rusqlite::Result<()> {
     if !table_exists(conn, "sent_followup_history") {
-        return;
+        return Ok(());
     }
     let subject_text = if subject.trim().is_empty() {
         "(No subject)"
@@ -1336,24 +1367,21 @@ fn record_followup_history(
         subject
     };
     let reply_raw = serde_json::to_string(reply_json).unwrap_or_else(|_| "{}".to_owned());
-    let _ = conn.execute(
+    conn.execute(
         "INSERT OR REPLACE INTO sent_followup_history (account_id, rfc_id, cleared_at, subject, reply_json) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![account_id, rfc_id, cleared_at, subject_text, reply_raw],
-    );
+    )?;
+    Ok(())
 }
 
-fn non_reply_folders(conn: &Connection, account_id: &str) -> HashSet<String> {
-    let Ok(mut stmt) = conn.prepare(
+fn non_reply_folders(conn: &Connection, account_id: &str) -> rusqlite::Result<HashSet<String>> {
+    let mut stmt = conn.prepare(
         "SELECT path FROM folders
          WHERE account_id = ?1
            AND LOWER(COALESCE(well_known, '')) IN ('sentitems', 'sent', 'drafts', 'deleteditems', 'trash', 'junkemail', 'junk', 'spam')",
-    ) else {
-        return HashSet::new();
-    };
-    let Ok(rows) = stmt.query_map([account_id], |r| r.get::<_, String>(0)) else {
-        return HashSet::new();
-    };
-    rows.flatten().collect()
+    )?;
+    let rows = stmt.query_map([account_id], |r| r.get::<_, String>(0))?;
+    rows.collect()
 }
 
 fn find_confirmed_reply_for_followup(
@@ -1361,8 +1389,10 @@ fn find_confirmed_reply_for_followup(
     account_id: &str,
     rfc_id: &str,
     source_raw: &str,
-) -> Option<(String, MessageRow, String)> {
-    let account = get_account(conn, account_id)?;
+) -> rusqlite::Result<Option<(String, MessageRow, String)>> {
+    let Some(account) = get_account(conn, account_id) else {
+        return Ok(None);
+    };
     let own_email = crate::address(&account.email);
     let src: Value = serde_json::from_str(source_raw).unwrap_or_default();
     let orig_id = src.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1383,15 +1413,17 @@ fn find_confirmed_reply_for_followup(
             .collect()
     };
     if recipients.is_empty() || recipients.iter().all(|recipient| *recipient == own_email) {
-        return None;
+        return Ok(None);
     }
-    let sent_ms = src.get("sentAt").and_then(parse_timestamp_ms).or_else(|| {
+    let Some(sent_ms) = src.get("sentAt").and_then(parse_timestamp_ms).or_else(|| {
         orig_msg
             .as_ref()
             .and_then(|m| parse_timestamp_ms(&json!(m.date_iso)))
-    })?;
+    }) else {
+        return Ok(None);
+    };
     let sent_floor = (sent_ms / 1000) * 1000;
-    let excluded = non_reply_folders(conn, account_id);
+    let excluded = non_reply_folders(conn, account_id)?;
 
     let norm_rfc =
         normalize_message_id(Some(&json!(rfc_id))).unwrap_or_else(|| rfc_id.trim().to_owned());
@@ -1402,16 +1434,12 @@ fn find_confirmed_reply_for_followup(
     let sql = format!(
         "{} WHERE account_id = ?1 AND is_draft = 0 AND LOWER(TRIM(COALESCE(in_reply_to, ''))) IN (LOWER(TRIM(?2)), LOWER(TRIM(?3)))
          ORDER BY body_complete DESC, date_iso ASC, id ASC",
-        message_select_sql(conn)
+        followup_message_select_sql(conn, false)
     );
-    let mut stmt = conn.prepare(&sql).ok()?;
-    let rows = stmt
-        .query_map(
-            params![account_id, &norm_rfc, bare_rfc],
-            map_message_row,
-        )
-        .ok()?;
-    for row in rows.flatten() {
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![account_id, &norm_rfc, bare_rfc], map_message_row)?;
+    for row in rows {
+        let row = row?;
         if row.id == orig_id || excluded.contains(&row.folder_path) {
             continue;
         }
@@ -1454,37 +1482,34 @@ fn find_confirmed_reply_for_followup(
             continue;
         }
         let subject = followup_source_subject(conn, &src, Some(&row));
-        return Some((subject, row, reply_from));
+        return Ok(Some((subject, row, reply_from)));
     }
-    None
+    Ok(None)
 }
 
-fn reconcile_replied_sent_followups(conn: &Connection, now: i64) {
-    let Ok(mut stmt) = conn.prepare("SELECT account_id, rfc_id, source_json FROM sent_followups")
-    else {
-        return;
-    };
-    let Ok(rows) = stmt.query_map([], |r| {
+fn reconcile_replied_sent_followups(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    if !table_exists(conn, "sent_followups") {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare("SELECT account_id, rfc_id, source_json FROM sent_followups")?;
+    let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
         ))
-    }) else {
-        return;
-    };
-    let entries: Vec<(String, String, String)> = rows.flatten().collect();
+    })?;
+    let entries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     for (account_id, rfc_id, source_raw) in entries {
         if let Some((subject, reply_row, reply_from)) =
-            find_confirmed_reply_for_followup(conn, &account_id, &rfc_id, &source_raw)
+            find_confirmed_reply_for_followup(conn, &account_id, &rfc_id, &source_raw)?
         {
             let deleted = conn
                 .execute(
                     "DELETE FROM sent_followups WHERE account_id = ?1 AND rfc_id = ?2",
                     params![account_id, rfc_id],
-                )
-                .unwrap_or(0);
+                )?;
             if deleted > 0 {
                 record_followup_history(
                     conn,
@@ -1498,10 +1523,119 @@ fn reconcile_replied_sent_followups(conn: &Connection, now: i64) {
                         "date": reply_row.date_iso,
                         "clearedBy": "reply",
                     }),
-                );
+                )?;
             }
         }
     }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct DueManualFollowup {
+    pub account_id: String,
+    pub item_key: String,
+    pub due_ms: i64,
+    pub email_id: String,
+    pub folder_id: String,
+    pub participant: String,
+    pub subject: String,
+    pub sent: bool,
+}
+
+pub fn list_due_manual_followups(
+    conn: &Connection,
+    now_ms: i64,
+) -> (Vec<DueManualFollowup>, Option<i64>) {
+    try_list_due_manual_followups(conn, now_ms).unwrap_or_default()
+}
+
+/// The notification host needs errors to abort its reservation transaction.
+pub fn try_list_due_manual_followups(
+    conn: &Connection,
+    now_ms: i64,
+) -> rusqlite::Result<(Vec<DueManualFollowup>, Option<i64>)> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let result = try_list_due_manual_followups(&tx, now_ms)?;
+        tx.commit()?;
+        return Ok(result);
+    }
+    reconcile_replied_sent_followups(conn, now_ms)?;
+    let mut due = Vec::new();
+    let mut next = None;
+    let mut mailboxes = HashMap::new();
+    for (table, key, sent) in [
+        ("sent_followups", "rfc_id", true),
+        ("personal_followups", "message_id", false),
+    ] {
+        if !table_exists(conn, table) {
+            continue;
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT account_id, {key}, due_at, source_json FROM main.{table}"
+        ))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let account_id: String = row.get(0)?;
+            let item_key: String = row.get(1)?;
+            let due_ms = row.get::<_, i64>(2)?;
+            let Some((account, snoozes, closures)) = mailboxes.entry(account_id.clone()).or_insert_with(|| {
+                Some((
+                    FollowupAccount::load(conn, get_account(conn, &account_id)?, &Value::Null)?,
+                    active_snoozes(conn, &account_id, now_ms)?,
+                    read_closures(conn, &account_id)?,
+                ))
+            }) else {
+                continue;
+            };
+            let source: Value = serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
+            let Some(email_id) = (if sent { source["id"].as_str() } else { Some(item_key.as_str()) }) else {
+                continue;
+            };
+            let Some(message) = get_followup_message(conn, &account_id, email_id) else {
+                continue;
+            };
+            let folder = account.role(&message);
+            if message.is_draft != 0 || message.draft_pending != 0
+                || folder == FolderRole::Excluded
+                || snoozes.contains(thread_key(&message))
+                || closures.contains_key(thread_key(&message))
+                || (sent && (folder != FolderRole::Sent || !message.rfc_message_id.as_deref().is_some_and(|id| {
+                    id.trim().trim_matches(['<', '>']).eq_ignore_ascii_case(item_key.trim_matches(['<', '>']))
+                })))
+            {
+                continue;
+            }
+            let participant = if sent {
+                let Some(recipient) = source["recipient"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                if source.get("sentAt").and_then(parse_timestamp_ms).is_none()
+                    && parse_timestamp_ms(&json!(message.date_iso)).is_none()
+                {
+                    continue;
+                }
+                recipient.to_owned()
+            } else {
+                message.from_addr
+            };
+            if due_ms <= now_ms {
+                due.push(DueManualFollowup {
+                    account_id,
+                    item_key,
+                    due_ms,
+                    email_id: message.id,
+                    folder_id: message.folder_path,
+                    participant,
+                    subject: message.subject,
+                    sent,
+                });
+            } else {
+                next = Some(next.map_or(due_ms, |old: i64| old.min(due_ms)));
+            }
+        }
+    }
+    Ok((due, next))
 }
 
 fn query_sent_followups(conn: &Connection, now: i64) -> Vec<Value> {
@@ -1710,6 +1844,60 @@ mod tests {
             .unwrap();
         }
         conn
+    }
+
+    #[test]
+    fn due_reminder_manual_items_preserve_legacy_list_shape() {
+        let profile = TempProfile::new("due-reminder");
+        let conn = seed_followup_db(&profile.0, true);
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO sent_followups VALUES
+             ('acct-1', '<orig-1@example.test>', ?1, '{\"id\":\"sent-1\",\"recipient\":\"bob@example.test\"}'),
+             ('acct-1', '<orig-2@example.test>', ?1 + 60000, '{\"id\":\"sent-2\",\"recipient\":\"carol@example.test\"}')",
+            [now],
+        ).unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-1', 'Bin', 'Bin', 'deleteditems');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id,
+                 subject, from_addr, date_iso, list_sort_ts, in_reply_to) VALUES
+               ('reply', 'acct-1', 'INBOX', 12, 1, 'thr-1', 'Reply', 'bob@example.test',
+                '2026-01-01T14:00:00Z', 1200, '<orig-1@example.test>'),
+               ('bill', 'acct-1', 'INBOX', 13, 1, 'bill', 'Bill', 'billing@example.test',
+                '2026-01-01T14:00:00Z', 1200, NULL),
+               ('snoozed', 'acct-1', 'INBOX', 14, 1, 'snoozed', 'Snoozed', '',
+                '2026-01-01T14:00:00Z', 1200, NULL),
+               ('trashed', 'acct-1', 'Bin', 15, 1, 'trashed', 'Trashed', '',
+                '2026-01-01T14:00:00Z', 1200, NULL),
+               ('closed', 'acct-1', 'INBOX', 16, 1, 'closed', 'Closed', '',
+                '2026-01-01T14:00:00Z', 1200, NULL);
+             CREATE TABLE snooze (account_id TEXT, thread_id TEXT, until_iso TEXT);
+             INSERT INTO snooze VALUES ('acct-1', 'snoozed', '2099-01-01T00:00:00.000Z');
+             CREATE TABLE followup_thread_closures (account_id TEXT, thread_key TEXT, closed_last_ts INTEGER, closed_message_id TEXT);
+             INSERT INTO followup_thread_closures VALUES ('acct-1', 'closed', 1200, 'closed');",
+        ).unwrap();
+        for id in ["bill", "snoozed", "trashed", "closed"] {
+            conn.execute(
+                "INSERT INTO personal_followups VALUES ('acct-1', ?1, ?2, '', '{}')",
+                params![id, now],
+            ).unwrap();
+        }
+        let (due, next) = list_due_manual_followups(&conn, now);
+        assert_eq!(next, Some(now + 60_000));
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!(due[0].email_id, "bill");
+        assert!(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sent_followup_history WHERE rfc_id = '<orig-1@example.test>')",
+            [], |row| row.get::<_, bool>(0)
+        ).unwrap());
+        let mut host = FollowupHost(profile.0.clone());
+        let legacy = handle_sent_followups(&mut host, &json!({ "action": "list" }));
+        let opt_in = handle_sent_followups(&mut host, &json!({ "action": "list", "includePersonal": true }));
+        let sent = &legacy["value"]["data"];
+        assert_eq!(sent.as_array().unwrap().len(), 1, "{legacy}");
+        assert_eq!(opt_in["value"]["data"]["sent"], *sent);
+        assert!(opt_in["value"]["data"]["personal"].as_array().unwrap()
+            .iter().any(|row| row["emailId"] == "bill" && row["state"] == "due"));
     }
 
     #[test]
@@ -2084,6 +2272,43 @@ mod tests {
         assert!(list_push_eligible_unowned_threads(&db, &profile.0, now).is_empty());
         save_followup_settings(&profile.0, &json!({"awaitingReplyHours":48})).unwrap();
         assert_eq!(overview(&mut restarted)["awaitingReply"], json!([]));
+    }
+
+    #[test]
+    fn proactive_notification_settings_migrate_legacy_values_and_validate_writes() {
+        let profile = TempProfile::new("proactive-notification-settings");
+        let path = profile.0.join("followup-settings.json");
+        std::fs::write(
+            &path,
+            br#"{"version":1,"proactiveNotifications":{"dailyCap":10,"quietHoursEnabled":true,
+                "quietHoursStart":"08:00","quietHoursEnd":"08:00"}}"#,
+        )
+        .unwrap();
+        let legacy = load_followup_settings(&profile.0).proactive_notifications;
+        assert_eq!(legacy.daily_cap, 5);
+        assert!(!legacy.quiet_hours_enabled);
+
+        for cap in 0..=5 {
+            assert_eq!(
+                save_followup_settings(&profile.0, &json!({"proactiveNotifications":{"dailyCap":cap}}))
+                    .unwrap().proactive_notifications.daily_cap,
+                cap
+            );
+        }
+        let off = json!({"proactiveNotifications":{"dailyCap":0}});
+        save_followup_settings(&profile.0, &off).unwrap();
+        for invalid in [
+            json!({"dailyCap":6}),
+            json!({"dailyCap":-1}),
+            json!({"dailyCap":1.5}),
+            json!({"quietHoursStart":"9:00"}),
+            json!({"quietHoursEnabled":true}),
+        ] {
+            assert!(save_followup_settings(&profile.0, &json!({"proactiveNotifications":invalid})).is_err());
+        }
+        let saved = load_followup_settings(&profile.0);
+        assert_eq!(saved.proactive_notifications.daily_cap, 0);
+        assert!(!saved.proactive_notifications.quiet_hours_enabled);
     }
 
     #[test]

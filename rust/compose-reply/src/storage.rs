@@ -1269,7 +1269,7 @@ pub struct FollowupSettings {
 pub struct ProactiveNotificationSettings {
     pub due_reminders_enabled: bool,
     pub unowned_threads_enabled: bool,
-    pub daily_cap: u32,
+    pub daily_cap: u8,
     pub quiet_hours_enabled: bool,
     pub quiet_hours_start: String,
     pub quiet_hours_end: String,
@@ -1294,6 +1294,8 @@ fn normalize_followup_settings(value: &Value) -> FollowupSettings {
             .unwrap_or(default)
             .to_owned()
     };
+    let quiet_hours_start = time("quietHoursStart", "22:00");
+    let quiet_hours_end = time("quietHoursEnd", "08:00");
     FollowupSettings {
         version: 1,
         proactive_enabled: value["proactiveEnabled"].as_bool().unwrap_or(true),
@@ -1310,13 +1312,11 @@ fn normalize_followup_settings(value: &Value) -> FollowupSettings {
         proactive_notifications: ProactiveNotificationSettings {
             due_reminders_enabled: notice["dueRemindersEnabled"].as_bool().unwrap_or(true),
             unowned_threads_enabled: notice["unownedThreadsEnabled"].as_bool().unwrap_or(true),
-            daily_cap: notice["dailyCap"]
-                .as_u64()
-                .filter(|value| (1..=10).contains(value))
-                .unwrap_or(2) as u32,
-            quiet_hours_enabled: notice["quietHoursEnabled"].as_bool().unwrap_or(false),
-            quiet_hours_start: time("quietHoursStart", "22:00"),
-            quiet_hours_end: time("quietHoursEnd", "08:00"),
+            daily_cap: notice["dailyCap"].as_u64().unwrap_or(2).min(5) as u8,
+            quiet_hours_enabled: notice["quietHoursEnabled"] == true
+                && quiet_hours_start != quiet_hours_end,
+            quiet_hours_start,
+            quiet_hours_end,
         },
     }
 }

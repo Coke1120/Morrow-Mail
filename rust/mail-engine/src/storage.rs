@@ -1270,6 +1270,7 @@ pub fn remove_account(db: &mut Connection, account_id: &str) -> Result<(), Value
         "sent_followup_history",
         "followup_thread_closures",
         "followup_semantic_cache",
+        "reminder_notification_state",
         "gmail_messages",
         "gmail_aliases",
         "gmail_sync",
@@ -1287,7 +1288,10 @@ pub fn remove_account(db: &mut Connection, account_id: &str) -> Result<(), Value
                 &format!("DELETE FROM {table} WHERE account_id = ?1"),
                 [account_id],
             );
-            if matches!(table, "followup_thread_closures" | "followup_semantic_cache") {
+            if matches!(
+                table,
+                "followup_thread_closures" | "followup_semantic_cache" | "reminder_notification_state"
+            ) {
                 deletion.map_err(|_| fail("mail_db", "Could not remove account follow-ups."))?;
             }
         }
