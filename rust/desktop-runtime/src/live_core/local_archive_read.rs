@@ -1707,7 +1707,7 @@ fn handle_local_fetch_attachment_bytes_inner(
         .map_or(FILE_BYTES, |v| (v as usize).min(FILE_BYTES));
     let bytes = read_local_attachment_blob(conn, email_id, att_id, max_bytes)?;
     check_session_cancelled(&session)?;
-    Ok(json!({ "type": "Buffer", "data": bytes }))
+    Ok(morrow_attachment_store::encode_ipc_bytes(&bytes))
 }
 
 pub(crate) fn handle_local_preview_attachment_data(

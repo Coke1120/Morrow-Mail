@@ -338,7 +338,9 @@ function checkB23Ipc(b23Dir) {
   assert.equal(confirmPhase[0].value.data.attachments[0].filename, "Inbox quote.pdf");
   assert.equal(confirmPhase[0].value.data.attachments[0].mimeType, "application/pdf");
   assert.equal(confirmPhase[0].value.data.attachments[0].size, inboxBytes.length);
-  assert.equal(Buffer.from(confirmPhase[0].value.data.attachments[0].bytes.data).toString(), "fixture");
+  assert.equal(confirmPhase[0].value.data.attachments[0].bytes.type, "Buffer");
+  assert.equal(confirmPhase[0].value.data.attachments[0].bytes.encoding, "base64");
+  assert.equal(Buffer.from(confirmPhase[0].value.data.attachments[0].bytes.data, "base64").toString(), "fixture");
   assert.equal(confirmPhase[1].value.success, false);
   assert.equal(confirmPhase[2].value.success, false);
 
