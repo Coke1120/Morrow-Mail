@@ -307,6 +307,8 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 @property(nonatomic, strong) WKWebsiteDataStore *sharedDataStore;
 @property(nonatomic, strong) NSMutableArray<NSString *> *savedLocationOrder;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *savedLocationPaths;
+@property(nonatomic, strong) NSMutableArray<NSString *> *emlLocationOrder;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *emlLocationPaths;
 @property(nonatomic, copy) NSString *pendingQuitNonce;
 @property(nonatomic) BOOL pendingQuitShown;
 @property(nonatomic, strong) NSMutableArray<NSNumber *> *smokeConfirmQueue;
@@ -339,6 +341,8 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
         _syncWaiters = [NSMutableDictionary new];
         _savedLocationOrder = [NSMutableArray new];
         _savedLocationPaths = [NSMutableDictionary new];
+        _emlLocationOrder = [NSMutableArray new];
+        _emlLocationPaths = [NSMutableDictionary new];
         _smokeConfirmQueue = [NSMutableArray new];
         _smokeOpenPanelQueue = [NSMutableArray new];
         _smokeNativePanelQueue = [NSMutableArray new];
@@ -1980,7 +1984,13 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     char buf[PATH_MAX];
     if (![tmpl getFileSystemRepresentation:buf maxLength:sizeof(buf)]) return nil;
     if (!mkdtemp(buf)) return nil;
-    self.smokeScratchDir = [NSFileManager.defaultManager stringWithFileSystemRepresentation:buf length:strlen(buf)];
+    // Foundation may reintroduce /var; batch exports require a link-free path.
+    char resolved[PATH_MAX];
+    if (!realpath(buf, resolved)) {
+        rmdir(buf);
+        return nil;
+    }
+    self.smokeScratchDir = [NSFileManager.defaultManager stringWithFileSystemRepresentation:resolved length:strlen(resolved)];
     return self.smokeScratchDir;
 }
 
@@ -1989,31 +1999,35 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         return rawValue;
     }
     NSDictionary *dataDict = [rawValue[@"data"] isKindOfClass:NSDictionary.class] ? rawValue[@"data"] : nil;
-    if ([channel isEqualToString:@"mail:downloadAttachment"]) {
+    BOOL eml = [channel isEqualToString:@"mail:exportLocalMessage"];
+    BOOL revealEml = eml && [dataDict[@"revealed"] isEqual:@YES];
+    NSMutableDictionary *paths = eml ? self.emlLocationPaths : self.savedLocationPaths;
+    NSMutableArray *order = eml ? self.emlLocationOrder : self.savedLocationOrder;
+    if ([channel isEqualToString:@"mail:downloadAttachment"] || (eml && !revealEml)) {
         if (dataDict) {
             NSDictionary *savedLoc = [dataDict[@"savedLocation"] isKindOfClass:NSDictionary.class] ? dataDict[@"savedLocation"] : nil;
             NSString *token = [savedLoc[@"token"] isKindOfClass:NSString.class] ? savedLoc[@"token"] : nil;
             NSString *savedPath = [dataDict[@"path"] isKindOfClass:NSString.class] ? dataDict[@"path"] : nil;
             if (token.length && savedPath.length) {
-                if (self.savedLocationPaths[token]) {
-                    [self.savedLocationOrder removeObject:token];
-                } else if (self.savedLocationOrder.count >= 32) {
-                    NSString *oldest = self.savedLocationOrder.firstObject;
+                if (paths[token]) {
+                    [order removeObject:token];
+                } else if (order.count >= 32) {
+                    NSString *oldest = order.firstObject;
                     if (oldest) {
-                        [self.savedLocationOrder removeObjectAtIndex:0];
-                        [self.savedLocationPaths removeObjectForKey:oldest];
+                        [order removeObjectAtIndex:0];
+                        [paths removeObjectForKey:oldest];
                     }
                 }
-                [self.savedLocationOrder addObject:token];
-                self.savedLocationPaths[token] = savedPath;
+                [order addObject:token];
+                paths[token] = savedPath;
             }
         }
         return rawValue;
     }
-    if ([channel isEqualToString:@"mail:revealSavedAttachment"]) {
+    if ([channel isEqualToString:@"mail:revealSavedAttachment"] || revealEml) {
         BOOL revealed = NO;
         NSString *savedPath = (dataDict && [dataDict[@"revealed"] isEqual:@YES] && revealToken.length)
-            ? self.savedLocationPaths[revealToken]
+            ? paths[revealToken]
             : nil;
         if (isSafeRegularSingleLinkFile(savedPath)) {
             if (self.smoke.length) {
@@ -2021,7 +2035,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                     self.smokeFailNextShellAction = NO;
                 } else {
                     self.smokeLastShellAction = @{
-                        @"channel": @"mail:revealSavedAttachment",
+                        @"channel": channel,
                         @"kind": @"selectInFolder",
                         @"path": savedPath,
                         @"downgradedToSelect": @YES,
@@ -3171,7 +3185,9 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         [self openExternalLink:raw pending:pending];
         return;
     }
-    if ([pending.channel isEqualToString:@"mail:revealSavedAttachment"] && payloadDict) {
+    BOOL emlExport = (main || reader) && invoke && [channel isEqual:@"mail:exportLocalMessage"];
+    if ([pending.channel isEqualToString:@"mail:revealSavedAttachment"] ||
+        (emlExport && [payloadDict[@"action"] isEqual:@"reveal"])) {
         pending.revealToken = [payloadDict[@"token"] isKindOfClass:NSString.class] ? payloadDict[@"token"] : nil;
     }
     if ((main || reader) && invoke && [pending.channel isEqualToString:@"mail:cancelAttachmentRequest"] && payloadDict) {
@@ -3197,13 +3213,15 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             && !p[@"paths"] && !p[@"filePaths"] && !isCancelled;
         BOOL isOpenJson = main && [channel isEqual:@"mail:importGoogleOauth"]
             && !p[@"json"] && !p[@"raw"] && !p[@"filePath"] && !isCancelled;
-        BOOL isOpenDir = (main || reader) && [channel isEqual:@"mail:attachmentSaveList"]
-            && [p[@"action"] isEqual:@"prepare"] && !p[@"directory"] && !isCancelled;
+        BOOL isOpenEmlDirectory = main && emlExport && [p[@"action"] isEqual:@"chooseBatchFolder"]
+            && !p[@"directory"] && !isCancelled;
+        BOOL isOpenDir = isOpenEmlDirectory || ((main || reader) && [channel isEqual:@"mail:attachmentSaveList"]
+            && [p[@"action"] isEqual:@"prepare"] && !p[@"directory"] && !isCancelled);
         BOOL isSaveAttachment = (main || reader) && [channel isEqual:@"mail:downloadAttachment"]
             && !p[@"targetPath"] && !p[@"path"] && !p[@"filePath"] && !p[@"directory"] && !isCancelled;
         BOOL isSaveZip = (main || reader) && [channel isEqual:@"mail:downloadAttachmentsZip"]
             && !p[@"targetPath"] && !p[@"path"] && !p[@"filePath"] && !p[@"directory"] && !isCancelled;
-        BOOL isSaveEml = (main || reader) && [channel isEqual:@"mail:exportLocalMessage"] && !isCancelled;
+        BOOL isSaveEml = emlExport && (!p[@"action"] || [p[@"action"] isEqual:@"saveSingle"]) && !isCancelled;
         BOOL isSaveMbox = main && [channel isEqual:@"mail:exportLocalMbox"]
             && [p[@"action"] isEqual:@"save"] && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
         BOOL isSaveTimeline = (main || reader) && [channel isEqual:@"timeline:export"];
@@ -3216,10 +3234,11 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             WKWebView *originView = message.webView;
             NSMutableDictionary *nextBody = [message.body mutableCopy];
             NSMutableDictionary *nextPayload = [p mutableCopy];
-            if (isSaveEml) {
+            if (emlExport) {
                 [nextPayload removeObjectForKey:@"filePath"];
                 [nextPayload removeObjectForKey:@"destination"];
                 [nextPayload removeObjectForKey:@"path"];
+                [nextPayload removeObjectForKey:@"directory"];
                 [nextPayload removeObjectForKey:@"cancelled"];
                 [nextPayload removeObjectForKey:@"canceled"];
             }
@@ -3251,7 +3270,9 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                     nextBody[@"payload"] = injectedPayload;
                 }
                 NSMutableDictionary *req = [@{ @"source": sourceName, @"request": nextBody } mutableCopy];
-                if (isSaveTimeline && injectedPayload[@"targetPath"]) {
+                if ((isSaveTimeline && injectedPayload[@"targetPath"]) ||
+                    (isSaveEml && injectedPayload[@"filePath"]) ||
+                    (isOpenEmlDirectory && injectedPayload[@"directory"])) {
                     req[@"shellSaveAuthorized"] = @YES;
                 }
                 [self sendAsyncRequest:req pending:pending];
@@ -3479,7 +3500,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
 
     id bodyToSend = message.body;
     BOOL stripTimelineExport = (main || reader) && invoke && [channel isEqual:@"timeline:export"];
-    BOOL stripSaveEml = (main || reader) && invoke && [channel isEqual:@"mail:exportLocalMessage"];
+    BOOL stripSaveEml = emlExport;
     BOOL bodySanitized = NO;
     if ((stripTimelineExport || stripSaveEml) && [bodyToSend isKindOfClass:NSDictionary.class]) {
         NSMutableDictionary *sanitizedBody = [bodyToSend mutableCopy];
@@ -3493,6 +3514,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 [sanitizedPayload removeObjectForKey:@"filePath"];
                 [sanitizedPayload removeObjectForKey:@"destination"];
                 [sanitizedPayload removeObjectForKey:@"path"];
+                [sanitizedPayload removeObjectForKey:@"directory"];
             }
             sanitizedBody[@"payload"] = sanitizedPayload;
         }

@@ -54,7 +54,7 @@ function fixture(t) {
 test("row menu captures the clicked account/message, has ordered capabilities and restores keyboard focus", async t => {
   const f = fixture(t); f.open(); await tick();
   assert.deepEqual([...f.document.querySelectorAll('#organize-menu [role="menuitem"]')].map(node => node.textContent),
-    ['Move to folder…','Move / Copy to other mailbox…','Labels…','Mark as read','Star','Move to trash','Archive','Mark as spam…','Block sender…']);
+    ['Move to folder…','Move / Copy to other mailbox…','Labels…','Mark as read','Star','Move to trash','Archive','Save original EML…','Mark as spam…','Block sender…']);
   assert.equal(f.action('Labels…').disabled, true);
   assert.match(f.action('Labels…').title, /uses folders/);
   assert.deepEqual(Array.from(f.ui.run('state.selectedIds')), ['selected']);

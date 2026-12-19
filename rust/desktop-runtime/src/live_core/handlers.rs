@@ -24,7 +24,7 @@ use morrow_calendar_dates::dates::local_timezone;
 
 use morrow_compose_assist::translate::language;
 use morrow_ipc_dispatcher::{
-    domain, normalize_error,
+    domain, event_bus::DocumentId, normalize_error,
     session::{IpcSession, WindowKey},
     spoke::{validate_external_url, AsyncEventSink, HttpsProbeTransport, SpokeHost},
     Window,
@@ -265,6 +265,29 @@ struct LiveCoreTransferTransport<'a, E: PlatformEffects> {
 impl<E: PlatformEffects> morrow_mbox_archive::ipc::TransferTransport
     for LiveCoreTransferTransport<'_, E>
 {
+    fn export_document(&self) -> Option<DocumentId> {
+        self.core
+            .with_session(|session| session.document_for(self.window_key))
+    }
+
+    fn verify_regular_dir(&self, dir: &Path) -> Result<(), String> {
+        fs_nofollow::inspect_regular_dir(dir)
+            .map(|_| ())
+            .map_err(|err| err.message.to_owned())
+    }
+
+    fn verify_regular_single_link(
+        &self,
+        path: &Path,
+        expected_size: Option<u64>,
+    ) -> Result<(), String> {
+        let identity = fs_nofollow::stat_regular_nofollow(path).map_err(|err| err.message)?;
+        if expected_size.is_some_and(|size| size != identity.size) {
+            return Err("The saved message file changed.".to_owned());
+        }
+        Ok(())
+    }
+
     fn fetch_raw(
         &mut self,
         req: &morrow_mbox_archive::ipc::TransferFetchRequest,
@@ -519,6 +542,16 @@ pub fn reply_with_key_with_shell_save_auth<E: PlatformEffects>(
     };
     let payload = body.get("payload").unwrap_or(&Value::Null);
     let mut reply = match window {
+        Window::Main if channel == "mail:exportLocalMessage" => {
+            dispatch_spoke_with_shell_save_auth(
+                core,
+                window_key,
+                channel,
+                payload,
+                shell_save_authorized,
+            )
+            .unwrap_or_else(|| json!({ "error": "Unsupported channel" }))
+        }
         Window::Main => reply_main(core, channel, payload),
         Window::Reader => reply_reader(core, window_key, channel, payload, shell_save_authorized),
         Window::Compose => reply_compose(core, window_key, channel, payload),
@@ -2507,7 +2540,27 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
     } else {
         None
     };
-    let reply = if window == Window::Main && channel == "mail:transferToLocal" {
+    let reply = if matches!(window, Window::Main | Window::Reader)
+        && channel == "mail:exportLocalMessage"
+    {
+        let mut transport = LiveCoreTransferTransport { core, window_key };
+        let sanitized;
+        let payload = if !shell_save_authorized && payload.is_object() {
+            let mut fields = payload.as_object().unwrap().clone();
+            for field in ["filePath", "destination", "path", "directory"] {
+                fields.remove(field);
+            }
+            sanitized = Value::Object(fields);
+            &sanitized
+        } else {
+            payload
+        };
+        morrow_mbox_archive::ipc::dispatch_export_eml_with_transport(
+            &mut host,
+            payload,
+            &mut transport,
+        )
+    } else if window == Window::Main && channel == "mail:transferToLocal" {
         let mut transport = LiveCoreTransferTransport { core, window_key };
         let res = morrow_mbox_archive::ipc::dispatch_transfer_to_local_with_transport(
             &mut host,
