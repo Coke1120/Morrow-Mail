@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.12": [
+      "Speed up everyday mail browsing, search, and attachment handling with SQLite covering and partial indexes, a snooze-aware count cache, a split fast/slow read-only database pool that keeps searches from blocking the interface, Base64 attachment IPC with 3-tier preload decoding across connected accounts, Local Folders archives, and Compose inbox attachments, deferred message list column layout with cached startup settings, and bounded HTML style budgets for large incoming messages.",
+      "Add subtle stationary pill hover and holdover micro-motion for toolbar buttons and icons, and run MBOX/EML archive imports asynchronously with live progress updates and cancellation.",
+      "Harden security and reliability across EML preview, MIME and protocol parsing, SQLite storage authorization and atomic legacy replay, mailbox moves, undo, and IMAP folder renames, MBOX scan EINTR recovery, attachment and ZIP filename sanitization with a 128 MiB ZIP budget, remote image URL encoding, and OAuth credential preservation on transient read errors.",
+      "Preserve rich text when re-selecting a Compose signature after choosing No signature, accept lowercase RFC 3339 UTC timestamps in Timeline AI, allow Reader Save EML dialogs cleanly, and fix Calendar timezone/multi-day display, Inbox Rules, Templates, and Scheduled Mail edge cases.",
+    ],
     "2.3.11": [
       "Keep the Reader action bar pinned at the top while scrolling in both the main and standalone Reader windows, and stack the Find bar cleanly underneath without scrolling the message or shifting the layout when toggling Find.",
       "Support Local Folders in the attachment Save List, pre-check file freshness before saving with one-click retry for cancelled items, clarify the 64 MiB single-file and 128 MiB combined multi-file download limits, and allow cancelling in-progress remote attachment fetches, local saves, and open file dialogs cleanly.",

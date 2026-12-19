@@ -370,7 +370,7 @@ const unsubQueueTrue = await morrow.invoke("mail:unsubscribe", {
 assert(
   unsubQueueTrue?.success === true
     && unsubQueueTrue.data?.status === "draft"
-    && unsubQueueTrue.data?.draft?.to === "leave@example.invalid",
+    && unsubQueueTrue.data?.draft?.to === "leave@example.com",
   `Queued true confirm did not return mailto fallback draft: ${JSON.stringify(unsubQueueTrue)}`,
 );
 

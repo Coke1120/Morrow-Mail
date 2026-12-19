@@ -1220,6 +1220,16 @@ fn decode_upload_bytes(payload: &Value) -> Result<Vec<u8>, Error> {
             }
             buf
         }
+        Value::Object(map) if map.get("encoding").and_then(Value::as_str) == Some("base64") => {
+            let text = map
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err("invalid", "Invalid base64 attachment bytes."))?;
+            STANDARD
+                .decode(text.as_bytes())
+                .or_else(|_| URL_SAFE_NO_PAD.decode(text.as_bytes()))
+                .map_err(|_| err("invalid", "Invalid base64 attachment bytes."))?
+        }
         Value::Object(map) if map.get("type").and_then(Value::as_str) == Some("Buffer") => {
             let arr = map
                 .get("data")
@@ -1354,17 +1364,7 @@ pub(crate) fn resolve_external_open_base(payload: &Value, allow_test_override: b
 }
 
 fn sanitize_upload_filename(raw: &str) -> String {
-    let base = PathStyle::native().basename(raw).trim();
-    let clean: String = base
-        .chars()
-        .filter(|c| !c.is_control() && *c != '\0')
-        .collect();
-    let clean = clean.trim();
-    if clean.is_empty() || clean == "." || clean == ".." {
-        "attachment".to_string()
-    } else {
-        clean.chars().take(240).collect()
-    }
+    filename::sanitize_leaf(raw, 240)
 }
 
 pub fn handle_fetch_attachment_bytes(
@@ -1418,14 +1418,14 @@ pub fn handle_fetch_attachment_bytes(
                             .optional()
                         {
                             guard.check_cancelled()?;
-                            return Ok(json!({ "type": "Buffer", "data": data }));
+                            return Ok(crate::encode_ipc_bytes(&data));
                         }
                     }
                 }
                 let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = lock.uploads.get(storage_url) {
                     guard.check_cancelled()?;
-                    return Ok(json!({ "type": "Buffer", "data": entry.bytes }));
+                    return Ok(crate::encode_ipc_bytes(&entry.bytes));
                 }
             }
         }
@@ -1456,7 +1456,7 @@ pub fn handle_fetch_attachment_bytes(
     let bytes = resolve_file_bytes(&rt, Some(&c), &snap, selected, max_bytes, false)?;
     guard.check_cancelled()?;
     guard.emit_progress(host, "ready", json!({ "loaded": bytes.len() }));
-    Ok(json!({ "type": "Buffer", "data": bytes }))
+    Ok(crate::encode_ipc_bytes(&bytes))
 }
 
 pub fn handle_preview_attached_message(
@@ -3156,7 +3156,15 @@ mod tests {
         let fetched =
             handle_fetch_attachment_bytes(&mut compose_host, &json!({ "storageUrl": storage_url }))
                 .unwrap();
-        assert_eq!(fetched["data"].as_array().unwrap().len(), ATTACHMENT_CAP);
+        assert_eq!(fetched["type"], "Buffer");
+        assert_eq!(fetched["encoding"], "base64");
+        assert_eq!(
+            STANDARD
+                .decode(fetched["data"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            ATTACHMENT_CAP
+        );
 
         let over_cap = vec![0x5au8; ATTACHMENT_CAP + 1];
         let err = handle_upload_attachment(
@@ -3800,5 +3808,43 @@ mod tests {
             handle_cancel_attachment_request(&mut host, &json!({ "requestId": "req-unknown" }))
                 .unwrap();
         assert_eq!(unknown, Value::Bool(false));
+    }
+
+    #[test]
+    fn r18_sanitize_upload_filename_normalizes_paths_controls_devices_and_utf8_bytes() {
+        assert_eq!(sanitize_upload_filename(r"..\..\secret.txt"), "secret.txt");
+        assert_eq!(sanitize_upload_filename(r"..\"), "attachment");
+        assert_eq!(sanitize_upload_filename(r"a/b\..\"), "attachment");
+        assert_eq!(
+            sanitize_upload_filename(r"C:\picked\nested\report.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(
+            sanitize_upload_filename("invoice\u{202e}fdp.exe"),
+            "invoicefdp.exe"
+        );
+        assert_eq!(sanitize_upload_filename("notes\x7f.txt"), "notes.txt");
+        assert_eq!(sanitize_upload_filename("CON.txt."), "_CON.txt");
+        assert_eq!(sanitize_upload_filename("NUL.2026.csv "), "_NUL.2026.csv");
+        assert_eq!(sanitize_upload_filename("report.pdf. . "), "report.pdf");
+        assert_eq!(sanitize_upload_filename("  \u{202e}\x7f  "), "attachment");
+
+        let long_cjk = format!("{}.pdf", "圖".repeat(100));
+        let clipped_cjk = sanitize_upload_filename(&long_cjk);
+        assert!(
+            clipped_cjk.len() <= 255,
+            "expected <= 255 UTF-8 bytes, got {}",
+            clipped_cjk.len()
+        );
+        assert!(clipped_cjk.ends_with(".pdf"), "lost ext: {clipped_cjk}");
+
+        let long_emoji = format!("{}.png", "😀".repeat(100));
+        let clipped_emoji = sanitize_upload_filename(&long_emoji);
+        assert!(
+            clipped_emoji.len() <= 255,
+            "expected <= 255 UTF-8 bytes, got {}",
+            clipped_emoji.len()
+        );
+        assert!(clipped_emoji.ends_with(".png"), "lost ext: {clipped_emoji}");
     }
 }

@@ -20,6 +20,17 @@ pub const MIB: usize = 1024 * 1024;
 pub const FILE_BYTES: usize = 64 * MIB;
 pub const ZIP_BYTES: usize = 128 * MIB;
 
+/// Encodes binary IPC payloads using standard padded RFC 4648 Base64 inside the
+/// canonical `{ "type": "Buffer", "encoding": "base64", "data": "<b64>" }` envelope.
+pub fn encode_ipc_bytes(bytes: &[u8]) -> serde_json::Value {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    serde_json::json!({
+        "type": "Buffer",
+        "encoding": "base64",
+        "data": STANDARD.encode(bytes),
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Error {
     pub code: &'static str,

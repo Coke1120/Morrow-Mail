@@ -98,10 +98,22 @@ fn header_block(bytes: &[u8], headers_only: bool) -> Option<Block<'_>> {
     let prefix = &bytes[..bytes.len().min(HEADER_LIMIT + 4)];
     let end = prefix.iter().enumerate().find_map(|(i, &byte)| {
         let rest = &prefix[i..];
-        if byte == b'\r' && rest.starts_with(b"\r\n\r\n") {
-            Some((i, 4))
-        } else if byte == b'\n' && rest.starts_with(b"\n\n") {
-            Some((i, 2))
+        if byte == b'\r' {
+            if rest.starts_with(b"\r\n\r\n") {
+                Some((i, 4))
+            } else if rest.starts_with(b"\r\n\n") {
+                Some((i, 3))
+            } else {
+                None
+            }
+        } else if byte == b'\n' {
+            if rest.starts_with(b"\n\r\n") {
+                Some((i, 3))
+            } else if rest.starts_with(b"\n\n") {
+                Some((i, 2))
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -118,8 +130,32 @@ fn header_block(bytes: &[u8], headers_only: bool) -> Option<Block<'_>> {
     })
 }
 
+fn part_block(bytes: &[u8]) -> Option<Block<'_>> {
+    if bytes.is_empty() {
+        return Some(Block {
+            fields: Fields::new(),
+            body: b"",
+        });
+    }
+    if let Some(body) = bytes.strip_prefix(b"\r\n") {
+        return Some(Block {
+            fields: Fields::new(),
+            body,
+        });
+    }
+    if let Some(body) = bytes.strip_prefix(b"\n") {
+        return Some(Block {
+            fields: Fields::new(),
+            body,
+        });
+    }
+    header_block(bytes, false)
+}
+
 fn report_boundary(fields: &Fields) -> Option<&str> {
-    let mut parts = one(fields, "content-type").split(';');
+    let content_type = one(fields, "content-type");
+    let content_type = content_type.strip_suffix(';').unwrap_or(content_type);
+    let mut parts = content_type.split(';');
     if !parts
         .next()?
         .trim_end_matches([' ', '\t'])
@@ -168,16 +204,10 @@ fn direct_parts<'a>(body: &'a [u8], boundary: &str) -> Option<Vec<Block<'a>>> {
             continue;
         }
         if let Some(begin) = start {
-            // The separator's preceding newline belongs to the delimiter,
-            // and cannot also start an immediately adjacent delimiter.
-            if begin == end {
-                continue;
+            if begin != end {
+                let part = body.get(begin..end)?.strip_suffix(b"\n")?;
+                parts.push(part_block(part.strip_suffix(b"\r").unwrap_or(part))?);
             }
-            let part = body.get(begin..end)?.strip_suffix(b"\n")?;
-            parts.push(header_block(
-                part.strip_suffix(b"\r").unwrap_or(part),
-                false,
-            )?);
         }
         if closing {
             return (parts.len() >= 2).then_some(parts);
@@ -222,7 +252,24 @@ fn recipient_status(bytes: &[u8]) -> Option<Outcome> {
         return None;
     }
     let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
-    let mut blocks = text.trim_end_matches('\n').split("\n\n");
+    let mut block_slices = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let end = offset + line.len();
+        if line.is_empty() {
+            if let Some(begin) = start.take() {
+                block_slices.push(&text[begin..offset - 1]);
+            }
+        } else if start.is_none() {
+            start = Some(offset);
+        }
+        offset = end + 1;
+    }
+    if let Some(begin) = start {
+        block_slices.push(&text[begin..]);
+    }
+    let mut blocks = block_slices.into_iter();
     let report = parse_fields(blocks.next()?)?;
     let recipient = parse_fields(blocks.next()?)?;
     let mta = one(&report, "reporting-mta");

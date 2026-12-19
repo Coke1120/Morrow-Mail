@@ -36,7 +36,8 @@ use super::{
 
 const READONLY_BUSY_TIMEOUT_MS: u64 = 5_000;
 const TRANSIENT_SIDECAR_MAX_WAIT: Duration = Duration::from_millis(5_000);
-const READONLY_CACHE_SIZE_KIB: i64 = -16_384;
+pub(crate) const FAST_READONLY_CACHE_SIZE_KIB: i64 = -16_384;
+pub(crate) const SLOW_READONLY_CACHE_SIZE_KIB: i64 = -8_192;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 const LIST_COUNT_CACHE_CAPACITY: usize = 16;
 pub(crate) const QUERY_INTERRUPTED_CODE: &str = "__query_interrupted__";
@@ -255,11 +256,21 @@ pub(crate) enum ListCountScope {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedCount {
+    total: i64,
+    /// When `Some(until_iso)`, valid only while `until_iso > now_iso` (matching
+    /// `active_snooze_sql`) and the earliest active snooze has not changed.
+    valid_until_iso: Option<String>,
+}
+
 pub(crate) struct CachedDb {
     pub(crate) conn: Connection,
     fingerprint: FileFingerprint,
     pub(crate) data_version: i64,
-    count_cache: Vec<(ListCountScope, i64)>,
+    schema_version: i64,
+    opened_epoch: u64,
+    count_cache: Vec<(ListCountScope, CachedCount)>,
     pub(crate) summary_cols: SummaryColumns,
     pub(crate) db_identity: Option<DbIdentity>,
     pub(crate) has_fts: bool,
@@ -268,21 +279,40 @@ pub(crate) struct CachedDb {
 }
 
 impl CachedDb {
-    fn lookup_count(&self, scope: &ListCountScope) -> Option<i64> {
-        self.count_cache
-            .iter()
-            .find_map(|(k, v)| (k == scope).then_some(*v))
+    fn lookup_count(
+        &mut self,
+        scope: &ListCountScope,
+        now_iso: Option<&str>,
+        expected_valid_until: Option<&str>,
+    ) -> Option<i64> {
+        let pos = self.count_cache.iter().position(|(k, _)| k == scope)?;
+        let entry = &self.count_cache[pos].1;
+        let valid = entry.valid_until_iso.as_deref() == expected_valid_until
+            && entry
+                .valid_until_iso
+                .as_deref()
+                .is_none_or(|until| now_iso.is_some_and(|now| until > now));
+        if valid {
+            Some(entry.total)
+        } else {
+            self.count_cache.remove(pos);
+            None
+        }
     }
 
-    fn insert_count(&mut self, scope: ListCountScope, total: i64) {
+    fn insert_count(&mut self, scope: ListCountScope, total: i64, valid_until_iso: Option<String>) {
+        let entry = CachedCount {
+            total,
+            valid_until_iso,
+        };
         if let Some((_, existing)) = self.count_cache.iter_mut().find(|(k, _)| k == &scope) {
-            *existing = total;
+            *existing = entry;
             return;
         }
         if self.count_cache.len() >= LIST_COUNT_CACHE_CAPACITY {
             self.count_cache.remove(0);
         }
-        self.count_cache.push((scope, total));
+        self.count_cache.push((scope, entry));
     }
 
     fn refresh_data_version(&mut self) -> Result<(), ()> {
@@ -294,6 +324,13 @@ impl CachedDb {
             self.count_cache.clear();
             self.fts_doc_complete = None;
             self.data_version = dv;
+            let sv: i64 = self
+                .conn
+                .pragma_query_value(None, "schema_version", |row| row.get(0))
+                .map_err(|_| ())?;
+            if sv != self.schema_version {
+                return Err(());
+            }
         }
         Ok(())
     }
@@ -311,14 +348,29 @@ impl CachedDb {
     }
 }
 
-#[derive(Default)]
 pub struct DbCache {
     mail: Option<CachedDb>,
     templates: Option<CachedDb>,
     sidecar_mode: SidecarMode,
+    cache_size_kib: i64,
+}
+
+impl Default for DbCache {
+    fn default() -> Self {
+        Self::with_cache_size_kib(SidecarMode::default(), FAST_READONLY_CACHE_SIZE_KIB)
+    }
 }
 
 impl DbCache {
+    pub(crate) fn with_cache_size_kib(sidecar_mode: SidecarMode, cache_size_kib: i64) -> Self {
+        Self {
+            mail: None,
+            templates: None,
+            sidecar_mode,
+            cache_size_kib,
+        }
+    }
+
     pub fn set_sidecar_mode(&mut self, mode: SidecarMode) {
         self.sidecar_mode = mode;
     }
@@ -333,6 +385,7 @@ impl DbCache {
         self.mail.is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_slot_once<'a>(
         slot: &'a mut Option<CachedDb>,
         open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
@@ -340,6 +393,8 @@ impl DbCache {
         filename: &str,
         register_functions: bool,
         mode: SidecarMode,
+        cache_size_kib: i64,
+        current_epoch: u64,
     ) -> Result<&'a mut CachedDb, (Value, bool)> {
         if let Err((err, transient)) =
             check_db_sidecars_with_mode_and_opener(open_file, directory, filename, mode)
@@ -350,7 +405,11 @@ impl DbCache {
         let Ok(fp) = file_fingerprint(&directory.join(filename)) else {
             *slot = None;
             let db = open_readonly_db_after_sidecar_check_with_opener(
-                open_file, directory, filename, mode,
+                open_file,
+                directory,
+                filename,
+                mode,
+                cache_size_kib,
             )?;
             drop(db);
             return Err((
@@ -359,13 +418,19 @@ impl DbCache {
             ));
         };
         let hit = match slot.as_mut() {
-            Some(cached) if cached.fingerprint == fp => cached.refresh_data_version().is_ok(),
+            Some(cached) if cached.opened_epoch == current_epoch && cached.fingerprint == fp => {
+                cached.refresh_data_version().is_ok()
+            }
             _ => false,
         };
         if !hit {
             *slot = None;
             let db = open_readonly_db_after_sidecar_check_with_opener(
-                open_file, directory, filename, mode,
+                open_file,
+                directory,
+                filename,
+                mode,
+                cache_size_kib,
             )?;
             if register_functions {
                 register_sqlite_functions(&db).map_err(|_| {
@@ -377,6 +442,9 @@ impl DbCache {
             }
             let dv = db
                 .pragma_query_value(None, "data_version", |row| row.get(0))
+                .unwrap_or(0);
+            let sv = db
+                .pragma_query_value(None, "schema_version", |row| row.get(0))
                 .unwrap_or(0);
             let (summary_cols, db_identity, has_fts, has_fts_doc) = if filename == MAIL_DB {
                 (
@@ -392,6 +460,8 @@ impl DbCache {
                 conn: db,
                 fingerprint: fp,
                 data_version: dv,
+                schema_version: sv,
+                opened_epoch: current_epoch,
                 count_cache: Vec::new(),
                 summary_cols,
                 db_identity,
@@ -403,6 +473,7 @@ impl DbCache {
         Ok(slot.as_mut().expect("cached database slot populated"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_slot_with_opener<'a>(
         slot: &'a mut Option<CachedDb>,
         open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
@@ -411,6 +482,8 @@ impl DbCache {
         filename: &str,
         register_functions: bool,
         mode: SidecarMode,
+        cache_size_kib: i64,
+        current_epoch: u64,
     ) -> Result<&'a mut CachedDb, Value> {
         let is_active = || active_spokes.is_some_and(|c| c.load(Ordering::SeqCst) > 0);
         let mut saw_active = is_active();
@@ -424,6 +497,8 @@ impl DbCache {
                 filename,
                 register_functions,
                 mode,
+                cache_size_kib,
+                current_epoch,
             ) {
                 Ok(_) => return Ok(slot.as_mut().expect("cached database slot populated")),
                 Err((err, true)) => {
@@ -455,6 +530,7 @@ impl DbCache {
     ) -> Result<T, Value> {
         let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             &open_file,
@@ -463,10 +539,13 @@ impl DbCache {
             MAIL_DB,
             true,
             mode,
+            cache_size_kib,
+            0,
         )?;
         f(cached)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_mail_db_shared<T>(
         &mut self,
         open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
@@ -474,7 +553,19 @@ impl DbCache {
         directory: &Path,
         f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
+        self.with_mail_db_shared_at_epoch(open_file, active_spokes, directory, 0, f)
+    }
+
+    pub(crate) fn with_mail_db_shared_at_epoch<T>(
+        &mut self,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+        active_spokes: &AtomicUsize,
+        directory: &Path,
+        current_epoch: u64,
+        f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             open_file,
@@ -483,6 +574,8 @@ impl DbCache {
             MAIL_DB,
             true,
             mode,
+            cache_size_kib,
+            current_epoch,
         )?;
         f(cached)
     }
@@ -496,6 +589,7 @@ impl DbCache {
     ) -> T {
         let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             &open_file,
@@ -504,19 +598,23 @@ impl DbCache {
             MAIL_DB,
             true,
             mode,
+            cache_size_kib,
+            0,
         )
         .ok();
         f(cached)
     }
 
-    pub(crate) fn with_optional_mail_db_shared<T>(
+    pub(crate) fn with_optional_mail_db_shared_at_epoch<T>(
         &mut self,
         open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
         active_spokes: &AtomicUsize,
         directory: &Path,
+        current_epoch: u64,
         f: impl FnOnce(Option<&mut CachedDb>) -> T,
     ) -> T {
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             open_file,
@@ -525,6 +623,8 @@ impl DbCache {
             MAIL_DB,
             true,
             mode,
+            cache_size_kib,
+            current_epoch,
         )
         .ok();
         f(cached)
@@ -539,6 +639,7 @@ impl DbCache {
     ) -> Result<T, Value> {
         let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.templates,
             &open_file,
@@ -547,18 +648,22 @@ impl DbCache {
             TEMPLATES_DB,
             false,
             mode,
+            cache_size_kib,
+            0,
         )?;
         f(cached)
     }
 
-    pub(crate) fn with_templates_db_shared<T>(
+    pub(crate) fn with_templates_db_shared_at_epoch<T>(
         &mut self,
         open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
         active_spokes: &AtomicUsize,
         directory: &Path,
+        current_epoch: u64,
         f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.templates,
             open_file,
@@ -567,6 +672,8 @@ impl DbCache {
             TEMPLATES_DB,
             false,
             mode,
+            cache_size_kib,
+            current_epoch,
         )?;
         f(cached)
     }
@@ -754,6 +861,7 @@ fn open_readonly_db_after_sidecar_check_with_opener(
     directory: &Path,
     filename: &str,
     mode: SidecarMode,
+    cache_size_kib: i64,
 ) -> Result<Connection, (Value, bool)> {
     let db_path = directory.join(filename);
     let file = open_file(directory, filename).map_err(|err| {
@@ -818,7 +926,7 @@ fn open_readonly_db_after_sidecar_check_with_opener(
                 false,
             )
         })?;
-    db.pragma_update(None, "cache_size", READONLY_CACHE_SIZE_KIB)
+    db.pragma_update(None, "cache_size", cache_size_kib)
         .map_err(|_| {
             (
                 error_envelope("mail_db", "Synthetic database configuration failed."),
@@ -840,6 +948,7 @@ fn open_readonly_db_after_sidecar_check(
         directory,
         filename,
         SidecarMode::StrictSynthetic,
+        FAST_READONLY_CACHE_SIZE_KIB,
     )
     .map_err(|(err, _)| err)
 }
@@ -899,10 +1008,59 @@ pub(crate) fn ensure_live_mail_indexes(conn: &Connection) -> usize {
     count
 }
 
+fn ensure_message_fts_covering_index(conn: &Connection) -> Result<usize, String> {
+    if !has_table(conn, "message_fts")
+        || !has_column(conn, "message_fts", "message_id")
+        || !has_column(conn, "message_fts", "term")
+        || !has_column(conn, "message_fts", "field")
+    {
+        return Ok(0);
+    }
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM main.sqlite_master
+                 WHERE type = 'index' AND name = 'message_fts_message'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| format!("Failed to inspect message_fts_message index: {err}"))?;
+    if exists {
+        let mut stmt = conn
+            .prepare("PRAGMA main.index_info('message_fts_message')")
+            .map_err(|err| format!("Failed to inspect message_fts_message columns: {err}"))?;
+        let mut cols: Vec<(i64, String)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(2)?.to_ascii_lowercase(),
+                ))
+            })
+            .map_err(|err| format!("Failed to read message_fts_message columns: {err}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|err| format!("Failed to collect message_fts_message columns: {err}"))?;
+        cols.sort_by_key(|(seq, _)| *seq);
+        let col_names: Vec<&str> = cols.iter().map(|(_, name)| name.as_str()).collect();
+        if col_names == ["message_id", "term", "field"] {
+            return Ok(1);
+        }
+        conn.execute_batch("DROP INDEX IF EXISTS main.message_fts_message;")
+            .map_err(|err| format!("Failed to drop legacy message_fts_message index: {err}"))?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS main.message_fts_message \
+         ON message_fts(message_id, term, field);",
+    )
+    .map_err(|err| format!("Failed to create covering message_fts_message index: {err}"))?;
+    Ok(1)
+}
+
 pub(crate) fn ensure_deferred_mail_indexes(conn: &Connection) -> Result<usize, String> {
     let has_account_id = has_column(conn, "messages", "account_id");
     let has_folder_path = has_column(conn, "messages", "folder_path");
     let has_id = has_column(conn, "messages", "id");
+    let has_list_sort_ts = has_column(conn, "messages", "list_sort_ts");
     let has_unread = has_column(conn, "messages", "unread");
     let has_starred = has_column(conn, "messages", "starred");
     let has_is_draft = has_column(conn, "messages", "is_draft");
@@ -941,11 +1099,38 @@ pub(crate) fn ensure_deferred_mail_indexes(conn: &Connection) -> Result<usize, S
         );
         count += 1;
     }
-    if ddl.is_empty() {
-        return Ok(0);
+    if has_account_id && has_thread_id && has_list_sort_ts && has_id {
+        ddl.push_str(
+            "CREATE INDEX IF NOT EXISTS messages_account_thread \
+             ON messages(account_id, thread_id, list_sort_ts ASC, id ASC);\n",
+        );
+        count += 1;
     }
-    conn.execute_batch(&ddl)
-        .map_err(|err| format!("Failed to ensure deferred mail indexes: {err}"))?;
+    if has_is_draft && has_list_sort_ts && has_id {
+        ddl.push_str(
+            "CREATE INDEX IF NOT EXISTS messages_drafts_sort \
+             ON messages(is_draft, list_sort_ts DESC, id DESC) WHERE is_draft = 1;\n",
+        );
+        count += 1;
+    }
+    if has_table(conn, "mail_actions")
+        && has_column(conn, "mail_actions", "message_id")
+        && has_column(conn, "mail_actions", "generation")
+        && has_column(conn, "mail_actions", "phase")
+    {
+        ddl.push_str(
+            "CREATE INDEX IF NOT EXISTS idx_mail_actions_message_generation \
+             ON mail_actions(message_id, generation DESC);\n\
+             CREATE INDEX IF NOT EXISTS idx_mail_actions_message_open_phase \
+             ON mail_actions(message_id, phase) WHERE phase <> 'closed';\n",
+        );
+        count += 2;
+    }
+    if !ddl.is_empty() {
+        conn.execute_batch(&ddl)
+            .map_err(|err| format!("Failed to ensure deferred mail indexes: {err}"))?;
+    }
+    count += ensure_message_fts_covering_index(conn)?;
     Ok(count)
 }
 
@@ -3506,6 +3691,8 @@ pub fn handle_list_from_cache(
             nlink: 1,
         },
         data_version: 0,
+        schema_version: 0,
+        opened_epoch: 0,
         count_cache: Vec::new(),
         summary_cols,
         db_identity: None,
@@ -3663,12 +3850,6 @@ pub(crate) fn handle_list_from_cache_with_db(
     let caps = MailboxFilterCaps::detect(&cached.conn, cols);
     let has_gmail_messages = caps.has_gmail_messages;
     let has_folder_provider_id = caps.has_folder_provider_id;
-    let has_any_snooze = caps.has_snooze
-        && cached
-            .conn
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM main.snooze)")
-            .and_then(|mut s| s.query_row([], |r| r.get::<_, bool>(0)))
-            .unwrap_or(false);
     let mut is_snooze_sensitive_scope = false;
 
     let filter_key = format!(
@@ -3731,7 +3912,47 @@ pub(crate) fn handle_list_from_cache_with_db(
             }
             "drafts" => {
                 is_drafts_scope = true;
-                if cols.has_is_draft {
+                let draft_folders: Vec<(String, String)> = if caps.has_folder_well_known {
+                    cached
+                        .conn
+                        .prepare_cached(
+                            "SELECT account_id, path
+                             FROM main.folders
+                             WHERE lower(replace(replace(COALESCE(well_known, ''), '-', ''), '_', '')) = 'drafts'",
+                        )
+                        .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(|err| map_db_err(err, "mail_db", "Folders query failed."))?
+                } else {
+                    Vec::new()
+                };
+                if draft_folders.len() <= 32 {
+                    let mut branches = Vec::with_capacity(draft_folders.len() + 1);
+                    if cols.has_is_draft {
+                        branches.push("is_draft = 1".to_owned());
+                    }
+                    for (acct, path) in &draft_folders {
+                        let pa = push_param(&mut bindings, acct.clone().into());
+                        let pp = push_param(&mut bindings, path.clone().into());
+                        branches.push(format!(
+                            "(account_id COLLATE BINARY = {pa} AND folder_path COLLATE BINARY = {pp})"
+                        ));
+                    }
+                    if branches.is_empty() {
+                        where_parts.push("0 = 1".to_owned());
+                    } else if cols.has_is_draft {
+                        where_parts.push(format!(
+                            "({}) AND EXISTS (SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = messages.account_id)",
+                            branches.join(" OR ")
+                        ));
+                    } else {
+                        where_parts.push(format!("({})", branches.join(" OR ")));
+                    }
+                } else if cols.has_is_draft {
                     where_parts.push(
                         "(is_draft = 1 OR EXISTS (SELECT 1 FROM main.folders f WHERE f.account_id COLLATE BINARY = messages.account_id AND f.path COLLATE BINARY = messages.folder_path AND lower(replace(replace(COALESCE(f.well_known, ''), '-', ''), '_', '')) = 'drafts')) AND EXISTS (SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = messages.account_id)"
                             .to_owned(),
@@ -4118,10 +4339,46 @@ pub(crate) fn handle_list_from_cache_with_db(
         .and_then(|exact| exact.address.as_deref())
         .is_some_and(|addr| !addr.trim().is_empty());
     let has_expensive_filter = list_filter_raw.is_some() || has_exact_recipient;
-    let bypass_snooze_count_cache = has_any_snooze && is_snooze_sensitive_scope;
-    let can_reuse_total = !bypass_snooze_count_cache
-        && ((query.offset > 0 && query.known_total.is_some_and(|n| n >= 0))
-            || cached.lookup_count(&count_scope).is_some());
+    let (snooze_now_iso, next_snooze_until, has_any_snooze_row, snooze_probe_ok) =
+        if caps.has_snooze && is_snooze_sensitive_scope {
+            cached
+                .conn
+                .prepare_cached(
+                    "WITH clock(now_iso) AS (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                     SELECT clock.now_iso,
+                            (SELECT MIN(s.until_iso)
+                             FROM main.snooze s
+                             WHERE s.until_iso COLLATE BINARY > clock.now_iso),
+                            EXISTS (SELECT 1 FROM main.snooze)
+                     FROM clock",
+                )
+                .and_then(|mut s| {
+                    s.query_row([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    })
+                })
+                .map(|(now, next, any)| (Some(now), next, any, true))
+                .unwrap_or((None, None, true, false))
+        } else {
+            (None, None, false, true)
+        };
+    let allow_known_total = !is_snooze_sensitive_scope || (snooze_probe_ok && !has_any_snooze_row);
+    let cached_total = if snooze_probe_ok {
+        cached.lookup_count(
+            &count_scope,
+            snooze_now_iso.as_deref(),
+            next_snooze_until.as_deref(),
+        )
+    } else {
+        None
+    };
+    let can_reuse_total =
+        (allow_known_total && query.offset > 0 && query.known_total.is_some_and(|n| n >= 0))
+            || cached_total.is_some();
 
     let (total, effective_offset, page_ids): (i64, usize, Vec<String>) =
         if reveal_id.is_some() || (has_expensive_filter && !can_reuse_total) {
@@ -4143,8 +4400,8 @@ pub(crate) fn handle_list_from_cache_with_db(
                 rows
             };
             let total_len = all_ids.len() as i64;
-            if reveal_id.is_none() {
-                cached.insert_count(count_scope, total_len);
+            if reveal_id.is_none() && snooze_probe_ok {
+                cached.insert_count(count_scope, total_len, next_snooze_until);
             }
             let eff_off = if let Some(target_id) = reveal_id.as_deref() {
                 if let Some(pos) = all_ids.iter().position(|id| id == target_id) {
@@ -4164,13 +4421,10 @@ pub(crate) fn handle_list_from_cache_with_db(
         } else {
             let total = if let Some(known) = query
                 .known_total
-                .filter(|&n| !bypass_snooze_count_cache && query.offset > 0 && n >= 0)
+                .filter(|&n| allow_known_total && query.offset > 0 && n >= 0)
             {
                 known
-            } else if let Some(cached_total) = (!bypass_snooze_count_cache)
-                .then(|| cached.lookup_count(&count_scope))
-                .flatten()
-            {
+            } else if let Some(cached_total) = cached_total {
                 cached_total
             } else {
                 let count_sql = format!("SELECT COUNT(*) FROM main.messages WHERE {where_sql}");
@@ -4180,7 +4434,9 @@ pub(crate) fn handle_list_from_cache_with_db(
                     .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?
                     .query_row(params_from_iter(&bindings), |row| row.get(0))
                     .map_err(|err| map_db_err(err, "mail_db", "Message count failed."))?;
-                cached.insert_count(count_scope, computed);
+                if snooze_probe_ok {
+                    cached.insert_count(count_scope, computed, next_snooze_until);
+                }
                 computed
             };
 
@@ -6855,6 +7111,8 @@ mod inbox_attachment_review_tests {
                 nlink: 1,
             },
             data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
             count_cache: Vec::new(),
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -6950,6 +7208,8 @@ mod inbox_attachment_review_tests {
                 nlink: 1,
             },
             data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
             count_cache: Vec::new(),
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -7048,6 +7308,8 @@ mod inbox_attachment_review_tests {
                 nlink: 1,
             },
             data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
             count_cache: Vec::new(),
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -7118,10 +7380,8 @@ mod inbox_attachment_review_tests {
         assert_eq!(att["mimeType"], "application/pdf");
         assert_eq!(att["size"], 7);
         assert_eq!(att["bytes"]["type"], "Buffer");
-        assert_eq!(
-            att["bytes"]["data"],
-            json!([102, 105, 120, 116, 117, 114, 101])
-        );
+        assert_eq!(att["bytes"]["encoding"], "base64");
+        assert_eq!(att["bytes"]["data"], "Zml4dHVyZQ==");
 
         // Fail-closed checks: tampered proof, tampered contentProof, oversize existingBytes, Window::Reader, and mutated blob bytes.
         let bad_proof = format!("0{}", &proof[1..]);
@@ -7262,6 +7522,8 @@ mod inbox_attachment_review_tests {
                 nlink: 1,
             },
             data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
             count_cache: Vec::new(),
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -7324,5 +7586,334 @@ mod inbox_attachment_review_tests {
                 .unwrap()["actionGeneration"],
             3
         );
+    }
+
+    #[test]
+    fn perf_w1_indexes_eliminate_table_scans_in_explain_query_plan() {
+        let conn = Connection::open_in_memory().unwrap();
+        register_sqlite_functions(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY);
+             CREATE TABLE folders (
+                 account_id TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 well_known TEXT,
+                 PRIMARY KEY (account_id, path)
+             );
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY,
+                 account_id TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL DEFAULT 0,
+                 uid_validity INTEGER NOT NULL DEFAULT 0,
+                 thread_id TEXT NOT NULL DEFAULT '',
+                 subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '',
+                 from_addr TEXT NOT NULL DEFAULT '',
+                 from_address TEXT,
+                 from_display_name TEXT,
+                 to_json TEXT NOT NULL DEFAULT '[]',
+                 cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]',
+                 date_iso TEXT NOT NULL DEFAULT '',
+                 list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                 unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0,
+                 is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 has_body INTEGER DEFAULT 1,
+                 gmail_id TEXT
+             );
+             CREATE TABLE snooze (
+                 account_id TEXT NOT NULL,
+                 thread_id TEXT NOT NULL,
+                 until_iso TEXT NOT NULL,
+                 PRIMARY KEY (account_id, thread_id)
+             );
+             CREATE TABLE message_fts (
+                 term TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 field TEXT NOT NULL,
+                 PRIMARY KEY (term, message_id, field)
+             );
+             CREATE INDEX message_fts_message ON message_fts(message_id);
+             CREATE TABLE mail_actions (
+                 id TEXT PRIMARY KEY,
+                 batch_id TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 account_id TEXT NOT NULL,
+                 generation INTEGER NOT NULL,
+                 intent_json TEXT NOT NULL,
+                 prior_json TEXT NOT NULL,
+                 prior_row_json TEXT,
+                 source_json TEXT NOT NULL,
+                 phase TEXT NOT NULL,
+                 receipt TEXT,
+                 error TEXT,
+                 undo_op_id TEXT,
+                 created_at INTEGER NOT NULL
+             );
+             INSERT INTO accounts (id) VALUES ('acct-1');
+             INSERT INTO folders (account_id, path, well_known) VALUES
+                 ('acct-1', 'INBOX', 'inbox'),
+                 ('acct-1', 'Drafts', 'drafts');
+             INSERT INTO messages (id, account_id, folder_path, thread_id, list_sort_ts, unread, is_draft) VALUES
+                 ('m-in', 'acct-1', 'INBOX', 'thr-1', 100, 1, 0),
+                 ('m-draft-flag', 'acct-1', 'INBOX', 'thr-2', 200, 0, 1),
+                 ('m-draft-folder', 'acct-1', 'Drafts', 'thr-3', 300, 0, 0),
+                 ('m-orphan-draft', 'acct-gone', 'Drafts', 'thr-4', 400, 0, 1);",
+        )
+        .unwrap();
+
+        ensure_live_mail_indexes(&conn);
+        ensure_deferred_mail_indexes(&conn).unwrap();
+
+        let explain = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+
+        // 1. read_thread uses messages_account_thread without full scan or temp sort.
+        let thread_plan = explain(
+            "SELECT id FROM main.messages
+             WHERE account_id COLLATE BINARY = 'acct-1' AND thread_id COLLATE BINARY = 'thr-1'
+             ORDER BY list_sort_ts ASC, id COLLATE BINARY ASC",
+        );
+        assert!(
+            thread_plan
+                .iter()
+                .any(|l| l.contains("messages_account_thread")),
+            "expected messages_account_thread: {thread_plan:?}"
+        );
+        assert!(
+            !thread_plan
+                .iter()
+                .any(|l| l.contains("SCAN main.messages") || l.contains("TEMP B-TREE")),
+            "unexpected scan/temp sort in read_thread plan: {thread_plan:?}"
+        );
+
+        // 2. count_virtual_folder_totals snoozed_candidates uses messages_account_thread.
+        let snooze_plan = explain(
+            "WITH active_snoozes(tid) AS (
+                 SELECT DISTINCT thread_id FROM main.snooze
+                 WHERE account_id COLLATE BINARY = 'acct-1'
+                   AND until_iso COLLATE BINARY > '2026-01-01T00:00:00.000Z'
+             ),
+             snoozed_candidates(id) AS (
+                 SELECT id FROM main.messages
+                 WHERE account_id COLLATE BINARY = 'acct-1'
+                   AND thread_id IN (SELECT tid FROM active_snoozes)
+                   AND COALESCE(thread_id, '') != ''
+                 UNION
+                 SELECT id FROM main.messages
+                 WHERE account_id COLLATE BINARY = 'acct-1'
+                   AND id IN (SELECT tid FROM active_snoozes)
+                   AND COALESCE(thread_id, '') = ''
+             )
+             SELECT COUNT(*) FROM snoozed_candidates c JOIN main.messages m ON m.id = c.id",
+        );
+        assert!(
+            snooze_plan
+                .iter()
+                .any(|l| l.contains("messages_account_thread")),
+            "expected messages_account_thread in snooze candidates: {snooze_plan:?}"
+        );
+        assert!(
+            !snooze_plan.iter().any(|l| l.contains("SCAN main.messages")),
+            "unexpected SCAN main.messages in snooze candidates: {snooze_plan:?}"
+        );
+
+        // 3. load_action_generations & open-phase check hit mail_actions indexes.
+        let gen_plan = explain(
+            "SELECT message_id, COALESCE(MAX(generation), 0)
+             FROM main.mail_actions
+             WHERE message_id COLLATE BINARY IN ('m-in', 'm-draft-flag')
+             GROUP BY message_id",
+        );
+        assert!(
+            gen_plan
+                .iter()
+                .any(|l| l.contains("idx_mail_actions_message_generation")),
+            "expected idx_mail_actions_message_generation: {gen_plan:?}"
+        );
+        assert!(
+            !gen_plan
+                .iter()
+                .any(|l| l.contains("SCAN main.mail_actions")),
+            "unexpected SCAN main.mail_actions: {gen_plan:?}"
+        );
+
+        let open_plan = explain(
+            "SELECT EXISTS (SELECT 1 FROM main.mail_actions WHERE message_id COLLATE BINARY = 'm-in' AND phase <> 'closed')",
+        );
+        assert!(
+            open_plan
+                .iter()
+                .any(|l| l.contains("idx_mail_actions_message_open_phase")),
+            "expected idx_mail_actions_message_open_phase: {open_plan:?}"
+        );
+        assert!(
+            !open_plan
+                .iter()
+                .any(|l| l.contains("SCAN main.mail_actions")),
+            "unexpected SCAN main.mail_actions: {open_plan:?}"
+        );
+
+        // 4. Aggregate Drafts uses partial index messages_drafts_sort (MULTI-INDEX OR with folder index) with zero SCAN main.messages.
+        let drafts_plan = explain(
+            "SELECT id FROM main.messages
+             WHERE (is_draft = 1 OR (account_id COLLATE BINARY = 'acct-1' AND folder_path COLLATE BINARY = 'Drafts'))
+               AND EXISTS (SELECT 1 FROM main.accounts a WHERE a.id COLLATE BINARY = messages.account_id)
+             ORDER BY list_sort_ts DESC, id COLLATE BINARY DESC LIMIT 50 OFFSET 0",
+        );
+        assert!(
+            drafts_plan
+                .iter()
+                .any(|l| l.contains("messages_drafts_sort")),
+            "expected messages_drafts_sort in aggregate drafts plan: {drafts_plan:?}"
+        );
+        assert!(
+            !drafts_plan.iter().any(|l| l.contains("SCAN main.messages")),
+            "unexpected SCAN main.messages in aggregate drafts plan: {drafts_plan:?}"
+        );
+
+        // Verify Aggregate Drafts runtime results include both is_draft=1 and Drafts-folder rows, excluding orphaned accounts.
+        let mut cache = CachedDb {
+            conn,
+            fingerprint: FileFingerprint {
+                len: 0,
+                modified_ns: None,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                nlink: 1,
+            },
+            data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
+            count_cache: Vec::new(),
+            summary_cols: SummaryColumns::default(),
+            db_identity: None,
+            has_fts: true,
+            has_fts_doc: false,
+            fts_doc_complete: None,
+        };
+        cache.summary_cols = SummaryColumns::detect(&cache.conn);
+        let res = handle_list_from_cache_with_db(
+            &mut cache,
+            &json!({ "aggregateView": "drafts", "limit": 10, "offset": 0 }),
+        )
+        .unwrap();
+        assert_eq!(res["total"], 2);
+        let ids: Vec<&str> = res["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["m-draft-folder", "m-draft-flag"]);
+    }
+
+    #[test]
+    fn snooze_count_cache_hits_before_expiry_and_invalidates_after_expiry() {
+        let (conn, _rev) = setup_inbox_review_db();
+        register_sqlite_functions(&conn).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE messages ADD COLUMN has_body INTEGER DEFAULT 1;
+             CREATE TABLE snooze (
+                 account_id TEXT NOT NULL,
+                 thread_id TEXT NOT NULL,
+                 until_iso TEXT NOT NULL,
+                 PRIMARY KEY (account_id, thread_id)
+             );
+             INSERT INTO messages (
+                 id, account_id, folder_path, uid, uid_validity, thread_id, subject,
+                 from_addr, date_iso, list_sort_ts, unread, starred
+             ) VALUES
+                 ('m-keep', 'acct-1', 'INBOX', 10, 7, 'thr-keep', 'Keep', 'a@example.invalid', '2026-12-10T01:00:00Z', 9001, 1, 0),
+                 ('m-snoozed', 'acct-1', 'INBOX', 11, 7, 'thr-snoozed', 'Snoozed', 'b@example.invalid', '2026-12-10T02:00:00Z', 9002, 1, 0);
+             INSERT INTO snooze (account_id, thread_id, until_iso)
+             VALUES ('acct-1', 'thr-expired', '2020-01-01T00:00:00.000Z');",
+        )
+        .unwrap();
+
+        let mut cache = CachedDb {
+            conn,
+            fingerprint: FileFingerprint {
+                len: 0,
+                modified_ns: None,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                nlink: 1,
+            },
+            data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
+            count_cache: Vec::new(),
+            summary_cols: SummaryColumns::default(),
+            db_identity: None,
+            has_fts: false,
+            has_fts_doc: false,
+            fts_doc_complete: None,
+        };
+        cache.summary_cols = SummaryColumns::detect(&cache.conn);
+        let inbox_req =
+            json!({ "accountId": "acct-1", "folderId": "INBOX", "limit": 10, "offset": 0 });
+
+        // 1. With only expired snooze rows, count_cache is populated with valid_until_iso=None and hit on subsequent calls.
+        let r1 = handle_list_from_cache_with_db(&mut cache, &inbox_req).unwrap();
+        assert_eq!(r1["total"], 2);
+        assert_eq!(cache.count_cache.len(), 1);
+        assert_eq!(cache.count_cache[0].1.valid_until_iso, None);
+        cache.count_cache[0].1.total = 777;
+        let r1_cached = handle_list_from_cache_with_db(&mut cache, &inbox_req).unwrap();
+        assert_eq!(
+            r1_cached["total"], 777,
+            "expired snooze rows must not bypass count_cache"
+        );
+
+        // 2. Insert an active snooze expiring in ~250ms: hits count_cache before expiry, auto-invalidates once expired.
+        cache.count_cache.clear();
+        cache
+            .conn
+            .execute(
+                "INSERT INTO snooze (account_id, thread_id, until_iso)
+                 VALUES ('acct-1', 'thr-snoozed', strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+0.25 seconds'))",
+                [],
+            )
+            .unwrap();
+
+        let r2 = handle_list_from_cache_with_db(&mut cache, &inbox_req).unwrap();
+        assert_eq!(r2["total"], 1);
+        assert_eq!(cache.count_cache.len(), 1);
+        assert!(
+            cache.count_cache[0].1.valid_until_iso.is_some(),
+            "active snooze must record min(until_iso) on cached count"
+        );
+
+        // Mutate sentinel to prove cache hit while still before until_iso.
+        cache.count_cache[0].1.total = 888;
+        let r2_cached = handle_list_from_cache_with_db(&mut cache, &inbox_req).unwrap();
+        assert_eq!(
+            r2_cached["total"], 888,
+            "unexpired snooze must reuse count_cache before until_iso"
+        );
+
+        // Wait past until_iso: cache entry must immediately invalidate and recompute the fresh count (2).
+        std::thread::sleep(Duration::from_millis(320));
+        let r3 = handle_list_from_cache_with_db(&mut cache, &inbox_req).unwrap();
+        assert_eq!(
+            r3["total"], 2,
+            "expired snooze must invalidate count_cache immediately with zero stale count"
+        );
+        assert_eq!(cache.count_cache[0].1.valid_until_iso, None);
     }
 }

@@ -184,6 +184,30 @@ async function locations(scratch) {
   }
 }
 
+function filenameParity() {
+  for (const [original, stem, target, expectedProposed, expectedNative] of [
+    ["release-v1.0.0", "release-v1.0", "/picked/release-v1.0.0", "release-v1.0.0", true],
+    ["release-v1.0.0", "release-v2.0", "/picked/release-v2.0.0", "release-v2.0.0", true],
+    ["report.2026.04.04", "report.2026.04", "/picked/report.2026.04.04", "report.2026.04.04", true],
+    ["invoice.pdf.pdf", "invoice.pdf", "/picked/invoice.pdf.pdf", "invoice.pdf.pdf", true],
+    ["invoice.pdf.pdf", "copy.PDF", "/picked/copy.PDF.pdf", "copy.PDF.pdf", true],
+    ["archive.tar.gz.tar.gz", "archive.tar.gz", "/picked/archive.tar.gz.tar.gz", "archive.tar.gz.tar.gz", true],
+    ["data.CSV", "data.csv", "/picked/data.csv.CSV", "", false],
+    ["invoice.pdf.pdf", "CON.pdf", "/picked/CON.pdf.pdf", "", false],
+    ["invoice.pdf.pdf", "invoice.pdf", "/picked/invoice.pdf.PDF", "invoice.pdf.pdf", false],
+  ]) {
+    const basename = path.posix.basename(target);
+    const parts = filename.parts(original);
+    const proposed = filename.proposed(stem, original);
+    const native = path.posix.isAbsolute(target) && filename.nativeSelection(basename, original);
+    assert.equal(proposed, expectedProposed, `JS proposed(${stem}, ${original})`);
+    assert.equal(native, expectedNative, `JS nativeSelection(${basename}, ${original})`);
+    compare(`filename parity ${original} <- ${stem} -> ${target}`,
+      { op: "filename", original, stem, target, style: "posix" },
+      { parts, proposed, native, absolute: path.posix.isAbsolute(target), basename });
+  }
+}
+
 async function main() {
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "morrow-attachment-parity-"));
   try {
@@ -195,6 +219,7 @@ async function main() {
     for (let i = 0; i < pureRequests.length; i++) {
       compare(`pure fixture ${i + 1} (${pureRequests[i].op})`, pureRequests[i], pureExpected[i]);
     }
+    filenameParity();
     await saveLists(scratch);
     await locations(scratch);
     const actual = JSON.parse(run(artifact.executable, [], JSON.stringify(cases.map(row => row.request))));

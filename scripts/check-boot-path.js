@@ -129,6 +129,7 @@ const syntax = [
   "scripts/check-rules-context.js",
   "scripts/check-r10-w1-s2-ui-fixes.js",
   "scripts/check-r15-w1a-attachment-preview-ux.js",
+  "scripts/check-r16-w3-calendar-fixes.js",
 ];
 for (const file of syntax) {
   const result = spawnSync(process.execPath, ["--check", path.join(root, file)], { stdio: "inherit" });
@@ -1022,8 +1023,28 @@ assert.strictEqual(attachmentPreviewKind({ mimeType: "text/csv", filename: "rows
 assert.strictEqual(attachmentPreviewKind({ mimeType: "application/octet-stream", filename: "rows.tsv" }), "tsv");
 const attachmentBytes = extractFunction(appJs, "attachmentBytes");
 assert.deepStrictEqual(Array.from(attachmentBytes(null)), []);
-assert.deepStrictEqual(Array.from(attachmentBytes(Uint8Array.from([1, 2]))), [1, 2]);
+const directBytes = Uint8Array.from([1, 2]);
+assert.strictEqual(attachmentBytes(directBytes), directBytes, "attachmentBytes must return Uint8Array zero-copy");
+assert.deepStrictEqual(Array.from(attachmentBytes(Uint8Array.from([3, 4, 5]).buffer)), [3, 4, 5]);
+assert.deepStrictEqual(Array.from(attachmentBytes(new DataView(Uint8Array.from([6, 7, 8, 9]).buffer, 1, 2))), [7, 8]);
 assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", data: [9, 8] })), [9, 8]);
+assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", encoding: "base64", data: "SGVsbG8=" })), [72, 101, 108, 108, 111]);
+assert.deepStrictEqual(Array.from(attachmentBytes({ encoding: "base64", data: "AQIDBA==" })), [1, 2, 3, 4]);
+assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", encoding: "base64", data: "" })), []);
+assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", encoding: "base64", data: "!!!invalid!!!" })), []);
+assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", encoding: "base64", data: "AA==AA==" })), []);
+assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", encoding: "base64", data: "A" })), []);
+{
+  const vmMod = require("node:vm");
+  const attachSrc = functionSource(appJs, "attachmentBytes");
+  for (const tier of ["atob", "table"]) {
+    const ctx = tier === "atob" ? { atob } : {};
+    const fn = vmMod.runInNewContext(`delete Uint8Array.fromBase64; ${attachSrc}; attachmentBytes`, ctx);
+    assert.deepStrictEqual(Array.from(fn({ type: "Buffer", encoding: "base64", data: "SGVsbG8=" })), [72, 101, 108, 108, 111], tier);
+    assert.deepStrictEqual(Array.from(fn({ type: "Buffer", encoding: "base64", data: "!!!bad!!!" })), [], tier);
+    assert.deepStrictEqual(Array.from(fn({ type: "Buffer", encoding: "base64", data: "AA==AA==" })), [], tier);
+  }
+}
 const attachmentUi = functionSource(appJs, "renderAttachments");
 assert.ok(attachmentUi.includes("attachment-card"), "attachments stay in a card");
 assert.ok(attachmentUi.includes("Save as ZIP") && attachmentUi.includes("saveAttachmentsZip"));
@@ -2898,6 +2919,7 @@ const providerUi = loadFunctions(appJs, [
   "dayKey",
   "eventDay",
   "eventCoversDay",
+  "eventCoversMonth",
   "eventsOnDay",
   "clockLabel",
   "formatEventWhen",
@@ -4375,6 +4397,15 @@ assert.deepStrictEqual(providerUi.agendaEvents([
   { id: "b", start: "2026-10-04T10:00:00Z" },
   { id: "a", start: "2026-10-03", allDay: true },
 ]).map((event) => event.id), ["a", "b"]);
+assert.strictEqual(providerUi.calendarView({
+  api: true,
+  calendars: [{ id: "cal-1" }],
+  events: [{ id: "nov30", start: "2026-11-30", end: "2026-12-01", allDay: true }],
+}, 2026, 11).status, "No events this month.");
+assert.deepStrictEqual(providerUi.agendaEvents([
+  { id: "nov30", start: "2026-11-30", end: "2026-12-01", allDay: true },
+  { id: "dec1", start: "2026-12-01", allDay: true },
+], 2026, 11).map((event) => event.id), ["dec1"]);
 assert.match(providerUi.agendaLine({
   title: "Offsite",
   start: "2026-10-03",
@@ -4635,23 +4666,35 @@ function checkInboxRulesUi() {
     name: false,
     enabled: false,
     star: true,
+    move: false,
     label: true,
     stop: false,
   });
   assert.strictEqual(ruleUi.inboxRuleFormMode("microsoft").star, false);
+  assert.strictEqual(ruleUi.inboxRuleFormMode("microsoft").move, true);
   assert.strictEqual(ruleUi.inboxRuleFormMode("imap").stop, true);
+  assert.strictEqual(ruleUi.inboxRuleFormMode("imap").move, true);
   const uiDraft = ruleUi.readInboxRuleForm({
     name: " News ",
     from: " news@ ",
     attachment: "yes",
     markRead: true,
     star: true,
+    moveToId: "Work",
     stopProcessing: false,
   }, "microsoft");
   assert.strictEqual(uiDraft.name, "News");
   assert.strictEqual(uiDraft.actions.star, false);
+  assert.strictEqual(uiDraft.actions.moveToId, "Work");
   assert.strictEqual(uiDraft.match.hasAttachment, true);
   assert.strictEqual(uiDraft.actions.stopProcessing, false);
+  const gmailDraft = ruleUi.readInboxRuleForm({
+    from: " news@ ",
+    moveToId: "Work",
+    labelId: "Label_1",
+  }, "gmail");
+  assert.strictEqual(gmailDraft.actions.moveToId, "");
+  assert.deepStrictEqual(gmailDraft.actions.addLabelIds, ["Label_1"]);
   assert.strictEqual(
     ruleUi.inboxRuleSummary({ name: "News", enabled: false, match: { from: "news@" }, actions: { archive: true } }),
     "Off. News — From news@ → Archive",

@@ -103,9 +103,14 @@ fn basename_okay(name: &str) -> bool {
 }
 
 pub fn proposed(stem: &str, original: &str) -> Option<String> {
-    let (_, suffix) = parts(original);
+    let (original_stem, suffix) = parts(original);
+    let suffix_lower = suffix.to_lowercase();
+    let original_repeats_suffix =
+        !suffix.is_empty() && original_stem.to_lowercase().ends_with(&suffix_lower);
     if !basename_okay(stem)
-        || (!suffix.is_empty() && stem.to_lowercase().ends_with(&suffix.to_lowercase()))
+        || (!suffix.is_empty()
+            && !original_repeats_suffix
+            && stem.to_lowercase().ends_with(&suffix_lower))
     {
         return None;
     }
@@ -189,5 +194,48 @@ pub(crate) fn sanitize_leaf(raw_name: &str, max_bytes: usize) -> String {
         "attachment".into()
     } else {
         candidate
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r18_repeated_suffix_stems_accepted_while_blocking_accidental_double_extension() {
+        for (original, stem, expected) in [
+            ("release-v1.0.0", "release-v1.0", "release-v1.0.0"),
+            ("release-v1.0.0", "release-v2.0", "release-v2.0.0"),
+            ("report.2026.04.04", "report.2026.04", "report.2026.04.04"),
+            ("invoice.pdf.pdf", "invoice.pdf", "invoice.pdf.pdf"),
+            ("invoice.pdf.pdf", "copy.PDF", "copy.PDF.pdf"),
+            (
+                "archive.tar.gz.tar.gz",
+                "archive.tar.gz",
+                "archive.tar.gz.tar.gz",
+            ),
+        ] {
+            assert_eq!(
+                proposed(stem, original).as_deref(),
+                Some(expected),
+                "proposed({stem:?}, {original:?})"
+            );
+            assert!(
+                native_selection(expected, original),
+                "native_selection({expected:?}, {original:?})"
+            );
+        }
+
+        // Accidental double extension on ordinary single-suffix original stays rejected
+        assert_eq!(proposed("data.csv", "data.CSV"), None);
+        assert!(!native_selection("data.csv", "data.CSV"));
+        assert!(!native_selection("data.csv.CSV", "data.CSV"));
+
+        // Safety checks remain enforced even when original repeats suffix
+        assert_eq!(proposed("CON.pdf", "invoice.pdf.pdf"), None);
+        assert_eq!(proposed("bad/name.pdf", "invoice.pdf.pdf"), None);
+        assert_eq!(proposed("bad\u{202e}.pdf", "invoice.pdf.pdf"), None);
+        assert!(!native_selection("invoice.pdf.PDF", "invoice.pdf.pdf"));
+        assert!(!native_selection("evil.exe", "invoice.pdf.pdf"));
     }
 }

@@ -1676,6 +1676,153 @@ async function runW23Checks() {
         r9Fixture.dom.window.close();
       }
     }
+
+    // R17-W2 regressions: Compose "No signature" -> re-pick signature preserves rich-text formatting & quotes
+    {
+      const sigFixture = bootDom({
+        role: 'compose',
+        url: 'https://fixture.invalid/?role=compose',
+        invoke: async (channel, payload) => {
+          if (channel === 'config:getTheme') return 'light';
+          if (channel === 'morrow:configGetAccent') return '#193C34';
+          if (channel === 'mail:listAccounts') {
+            return {
+              success: true,
+              data: [{ id: 'a1', email: 'ada@example.test', platform: 'imap', bodyEpoch: 1, folders: { primary: [], more: [] } }],
+            };
+          }
+          if (channel === 'mail:getComposeContext') {
+            return {
+              success: true,
+              data: {
+                fromAddress: payload?.fromAddress || 'ada@example.test',
+                selfAddresses: ['ada@example.test', 'alias@work.example.test'],
+                sendAs: [{ email: 'ada@example.test' }, { email: 'alias@work.example.test' }],
+                defaultCc: [],
+                defaultBcc: [],
+                settings: { accounts: {}, ccByDomain: {}, bccByDomain: {} },
+              },
+            };
+          }
+          if (channel === 'mail:listSignatures') {
+            return {
+              success: true,
+              data: {
+                signatures: [
+                  { id: 'sig-a', accountId: 'a1', name: 'Primary', text: 'Best,\nAda', html: '<div>Best,</div><div><b>Ada</b></div>' },
+                  { id: 'sig-b', accountId: 'a1', name: 'Secondary', text: 'Cheers, Ada', html: '<p><i>Cheers, Ada</i></p>' },
+                  { id: 'sig-work', accountId: 'a1', name: 'Work', text: 'Work Sig', html: '<p><u>Work Sig</u></p>' },
+                ],
+                defaultSignaturePerAccount: { a1: 'sig-a' },
+                signatureByDomainPerAccount: { a1: { 'work.example.test': 'sig-work' } },
+              },
+            };
+          }
+          if (channel === 'mail:listThreadMessages') return { success: true, data: [] };
+          if (channel === 'nativeAgent:home:replyTarget') return { success: true, data: null };
+          return { success: true, data: null };
+        },
+      });
+      try {
+        const win = sigFixture.window;
+        const doc = sigFixture.document;
+        if (!win.CSS || !win.CSS.highlights) {
+          const hl = new Map();
+          win.CSS = { highlights: { set: (k, v) => hl.set(k, v), get: k => hl.get(k), delete: k => hl.delete(k), has: k => hl.has(k), clear: () => hl.clear() } };
+        }
+        sigFixture.run(`
+          state.accounts = [{ id: 'a1', email: 'ada@example.test', platform: 'imap', bodyEpoch: 1, folders: { primary: [], more: [] } }];
+          state.accountId = 'a1';
+          state.prefs.images = false;
+          state.prefs.aiReply = false;
+          state.prefs.scheduleDelay = 0;
+          wire();
+        `);
+
+        // 1. New compose: rich HTML survives default sig -> No signature -> re-pick -> No signature -> re-pick without <br> buildup
+        await sigFixture.run(`openCompose({ accountId: 'a1', kind: 'new' })`);
+        const editor = doc.getElementById('compose-editor');
+        const sigSelect = doc.getElementById('signature');
+        assert.equal(sigSelect.value, 'sig-a');
+
+        const richBlock = doc.createElement('div');
+        richBlock.innerHTML = '<p><strong>Bold update</strong> with <a href="https://docs.example.test/spec">spec link</a> and <span style="color:#c0392b">accent</span></p><ul><li>Item one</li></ul>';
+        editor.insertBefore(doc.createElement('br'), editor.firstChild);
+        editor.insertBefore(doc.createElement('br'), editor.firstChild);
+        editor.insertBefore(richBlock, editor.firstChild);
+        editor.dispatchEvent(new win.Event('input', { bubbles: true }));
+
+        const pickSig = (value) => {
+          sigSelect.value = value;
+          sigSelect.dispatchEvent(new win.Event('change', { bubbles: true }));
+        };
+
+        pickSig('');
+        assert.equal(editor.querySelector('[data-compose-signature]'), null);
+        assert.equal(editor.querySelectorAll('br').length, 0, 'removing signature cleans trailing separator breaks');
+        assert.ok(editor.querySelector('strong') && editor.querySelector('a[href="https://docs.example.test/spec"]') && editor.querySelector('li'));
+        assert.doesNotMatch(doc.getElementById('compose-body').value, /Best,|Ada/);
+
+        pickSig('sig-b');
+        assert.ok(editor.querySelector('strong'), 'strong survives re-picking signature after No signature');
+        assert.ok(editor.querySelector('a[href="https://docs.example.test/spec"]'), 'link survives re-picking signature');
+        assert.ok(editor.querySelector('li'), 'list survives re-picking signature');
+        assert.equal(editor.querySelector('[data-compose-signature] i')?.textContent, 'Cheers, Ada');
+        assert.equal(editor.querySelectorAll('br').length, 2, 'single separator pair before signature');
+        assert.match(doc.getElementById('compose-body').value, /Bold update[\s\S]*Cheers, Ada/);
+        const payloadB = JSON.parse(sigFixture.run('JSON.stringify(composePayload(composeAccount()))')).body;
+        assert.match(payloadB, /<strong>Bold update<\/strong>/);
+        assert.match(payloadB, /href="https:\/\/docs\.example\.test\/spec"/);
+        assert.match(payloadB, /Cheers, Ada/);
+
+        pickSig('');
+        pickSig('sig-a');
+        assert.ok(editor.querySelector('strong') && editor.querySelector('a[href="https://docs.example.test/spec"]'));
+        assert.equal(editor.querySelectorAll('br').length, 2, 'repeated toggles do not accumulate <br> nodes');
+
+        // 2. Typing text identical to old signature while "No signature" is active must not strip authored text
+        pickSig('');
+        const literal = doc.createElement('p');
+        literal.textContent = 'Best,\nAda';
+        editor.appendChild(literal);
+        editor.dispatchEvent(new win.Event('input', { bubbles: true }));
+        pickSig('sig-b');
+        assert.match(doc.getElementById('compose-body').value, /Best,\s*Ada[\s\S]*Cheers, Ada/);
+
+        // 3. "No signature" still blocks automatic From-change signature overwrite while preserving rich text
+        pickSig('');
+        const fromSelect = doc.getElementById('compose-from');
+        fromSelect.value = 'alias@work.example.test';
+        fromSelect.dispatchEvent(new win.Event('change', { bubbles: true }));
+        assert.equal(sigSelect.value, '');
+        assert.equal(editor.querySelector('[data-compose-signature]'), null);
+        assert.ok(editor.querySelector('strong') && editor.querySelector('a[href="https://docs.example.test/spec"]'));
+
+        // 4. Reply compose: edited [data-compose-reply-quote] and rich reply survive No signature -> re-pick
+        await sigFixture.run(`closeDialog('compose')`);
+        await sigFixture.run(`openCompose(composeSeed({ id: 'src-1', accountId: 'a1', threadId: 't-1', from: 'Sender <sender@example.test>', subject: 'Plan', textBody: 'Original question.' }, 'reply', 'ada@example.test'))`);
+        assert.equal(sigSelect.value, 'sig-a');
+        const replyRich = doc.createElement('p');
+        replyRich.innerHTML = '<strong>Rich reply</strong> with <a href="https://docs.example.test/reply">reply link</a>';
+        editor.insertBefore(replyRich, editor.firstChild);
+        const quote = editor.querySelector('[data-compose-reply-quote]');
+        assert.ok(quote);
+        quote.innerHTML = '<b>Edited quote</b>';
+        editor.dispatchEvent(new win.Event('input', { bubbles: true }));
+
+        pickSig('');
+        assert.equal(editor.querySelector('[data-compose-signature]'), null);
+        assert.equal(quote.innerHTML, '<b>Edited quote</b>');
+        pickSig('sig-b');
+        const replySig = editor.querySelector('[data-compose-signature]');
+        assert.ok(replySig);
+        assert.ok(editor.querySelector('strong') && editor.querySelector('a[href="https://docs.example.test/reply"]'));
+        assert.equal(quote.innerHTML, '<b>Edited quote</b>');
+        assert.ok(replySig.compareDocumentPosition(quote) & win.Node.DOCUMENT_POSITION_FOLLOWING, 'signature stays above reply quote');
+      } finally {
+        sigFixture.dom.window.close();
+      }
+    }
   }
 }
 module.exports={run};

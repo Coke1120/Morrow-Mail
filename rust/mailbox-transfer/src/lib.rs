@@ -58,6 +58,25 @@ pub fn check_destination(is_local: bool, owner_matches: bool) -> Result<(), &'st
     Ok(())
 }
 
+/// Validate that a connected mailbox transport supports verified cross-mailbox Copy.
+pub fn check_copy_transport(transport: &str) -> Result<(), &'static str> {
+    if matches!(transport, "gmail_api" | "imap") {
+        Ok(())
+    } else {
+        Err("copy_unsupported")
+    }
+}
+
+/// Validate the receiving mailbox, ownership, and transport before evaluating any source.
+pub fn check_destination_with_transport(
+    is_local: bool,
+    owner_matches: bool,
+    transport: &str,
+) -> Result<(), &'static str> {
+    check_destination(is_local, owner_matches)?;
+    check_copy_transport(transport)
+}
+
 pub enum Uid<'a> {
     Number(f64),
     Decimal(&'a str),

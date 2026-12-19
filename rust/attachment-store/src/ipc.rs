@@ -211,9 +211,12 @@ mod tests {
         .unwrap();
         assert_eq!(fetched["value"]["success"], true);
         assert_eq!(fetched["value"]["data"]["type"], "Buffer");
+        assert_eq!(fetched["value"]["data"]["encoding"], "base64");
         assert_eq!(
-            fetched["value"]["data"]["data"].as_array().unwrap().len(),
-            11
+            STANDARD
+                .decode(fetched["value"]["data"]["data"].as_str().unwrap())
+                .unwrap(),
+            b"hello world"
         );
 
         // 2. downloadAttachment with renameStem -> SavedLocation single-use + replacement rejection
@@ -554,9 +557,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fetched["value"]["success"], true);
+        assert_eq!(fetched["value"]["data"]["type"], "Buffer");
+        assert_eq!(fetched["value"]["data"]["encoding"], "base64");
         assert_eq!(
-            fetched["value"]["data"]["data"].as_array().unwrap().len(),
-            11
+            STANDARD
+                .decode(fetched["value"]["data"]["data"].as_str().unwrap())
+                .unwrap(),
+            b"draft-bytes"
         );
 
         for blocked in [
@@ -678,9 +685,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fetched["value"]["success"], true);
+        assert_eq!(fetched["value"]["data"]["type"], "Buffer");
+        assert_eq!(fetched["value"]["data"]["encoding"], "base64");
         assert_eq!(
-            fetched["value"]["data"]["data"].as_array().unwrap().len(),
-            11
+            STANDARD
+                .decode(fetched["value"]["data"]["data"].as_str().unwrap())
+                .unwrap(),
+            b"hello world"
         );
     }
 
@@ -854,5 +865,79 @@ mod tests {
         )
         .unwrap();
         assert_eq!(after_inv["value"]["success"], false);
+    }
+
+    #[test]
+    fn fetch_attachment_bytes_10mib_base64_wire_size_and_roundtrip() {
+        let dir = TempDirGuard::new("base64-10mib");
+        seed_test_db(dir.path(), b"From: a@b\r\nSubject: Hi\r\n\r\nBody");
+        let mut compose = StubHost::new(dir.path().to_path_buf(), Window::Compose, None);
+
+        const TEN_MIB: usize = 10 * 1024 * 1024;
+        let payload: Vec<u8> = (0..TEN_MIB)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xff) as u8)
+            .collect();
+
+        // Upload using the canonical base64 envelope object to verify decode_upload_bytes roundtrip.
+        let up = dispatch(
+            &mut compose,
+            "mail:uploadAttachment",
+            &json!({
+                "filename": "ten-mib.pdf",
+                "mimeType": "application/pdf",
+                "fileBytes": crate::encode_ipc_bytes(&payload),
+            }),
+        )
+        .unwrap();
+        assert_eq!(up["value"]["success"], true);
+        assert_eq!(up["value"]["data"]["size"], TEN_MIB);
+        let storage_url = up["value"]["data"]["storageUrl"].as_str().unwrap();
+
+        let fetched = dispatch(
+            &mut compose,
+            "mail:fetchAttachmentBytes",
+            &json!({ "storageUrl": storage_url }),
+        )
+        .unwrap();
+        assert_eq!(fetched["value"]["success"], true);
+        assert_eq!(fetched["value"]["data"]["type"], "Buffer");
+        assert_eq!(fetched["value"]["data"]["encoding"], "base64");
+
+        let wire_json = serde_json::to_string(&fetched).unwrap();
+        assert!(
+            wire_json.len() < 14_100_000,
+            "10 MiB Base64 wire JSON exceeded 14.1M bytes: {}",
+            wire_json.len()
+        );
+        let decoded = STANDARD
+            .decode(fetched["value"]["data"]["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded, payload);
+
+        // Also accept { encoding: "base64", data } without "type" and reject invalid base64 fail-closed.
+        let up_minimal = dispatch(
+            &mut compose,
+            "mail:uploadAttachment",
+            &json!({
+                "filename": "mini.bin",
+                "mimeType": "application/octet-stream",
+                "fileBytes": { "encoding": "base64", "data": STANDARD.encode(b"ok-bytes") },
+            }),
+        )
+        .unwrap();
+        assert_eq!(up_minimal["value"]["success"], true);
+
+        let bad_b64 = dispatch(
+            &mut compose,
+            "mail:uploadAttachment",
+            &json!({
+                "filename": "bad.bin",
+                "mimeType": "application/octet-stream",
+                "fileBytes": { "encoding": "base64", "data": "!!!not-base64!!!" },
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_b64["value"]["success"], false);
+        assert_eq!(bad_b64["value"]["error"]["code"], "invalid");
     }
 }

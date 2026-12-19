@@ -238,14 +238,29 @@ test("Only received policy grants remote resources; editable quotes enforce thei
   const f = fixture(t);
   const sanitizer = f.context.window.morrowMailSanitizer;
   const html = '<p class="source" style="background-image:url(https://fixture.invalid/css.png);color:red">Body</p>' +
-    '<img src="https://fixture.invalid/image.png" alt="Remote"><img src="' + raster + '">' +
+    '<img src="https://fixture.invalid/image.png" alt="Remote">' +
+    '<img src="https://fixture.invalid/Quarter 4.png" alt="Spaced Remote">' +
+    '<img src="https://fixture.invalid/Quarter%204.png" alt="Encoded Remote">' +
+    '<img src="' + raster + '">' +
     '<table background="https://fixture.invalid/table.png"><tr><td>Body</td></tr></table>';
   for (const policy of ["received", "editable-quote", "editor-input", "editor-readback", "saved-compose", "send-preview"]) {
     for (const remoteImages of [false, true]) {
       const parent = f.document.createElement("div");
-      sanitizer.append(parent, html, policy, { remoteImages });
+      const report = sanitizer.append(parent, html, policy, { remoteImages });
       const permitted = policy === "received" && remoteImages;
-      assert.equal(parent.querySelectorAll('img[src^="https:"]').length, Number(permitted), policy);
+      const remoteImgs = Array.from(parent.querySelectorAll('img[src^="https:"]'));
+      assert.equal(remoteImgs.length, permitted ? 3 : 0, policy);
+      if (permitted) {
+        assert.deepEqual(remoteImgs.map((el) => el.getAttribute("src")), [
+          "https://fixture.invalid/image.png",
+          "https://fixture.invalid/Quarter%204.png",
+          "https://fixture.invalid/Quarter%204.png",
+        ], policy);
+        assert.equal(report.blockedRemoteImages, 0, policy);
+      } else {
+        assert.equal(report.blockedRemoteImages, 3, policy);
+      }
+      assert.equal(report.unsupportedImages, 0, policy);
       assert.equal(parent.querySelectorAll('img[src^="data:"]').length, 1, policy);
       assert.equal(Boolean(parent.querySelector("p").style.backgroundImage), permitted, policy);
       assert.equal(parent.querySelector("table").hasAttribute("background"), permitted, policy);

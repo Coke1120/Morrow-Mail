@@ -217,6 +217,33 @@ pub(super) fn replay(storage: &mut Storage, file: &mut File, repair_tail: bool) 
     Ok(())
 }
 
+pub(crate) fn validate_commands(commands: &[WireCommand<'_>], mut blobs: &[u8]) -> Result<()> {
+    for command in commands {
+        for params in &command.bindings {
+            for binding in params {
+                match binding {
+                    Binding::Null | Binding::Text(_) => {}
+                    Binding::Number(number) => {
+                        number
+                            .as_f64()
+                            .ok_or_else(|| invalid("invalid mail journal number"))?;
+                    }
+                    Binding::Blob { bytes } => {
+                        let (_, remaining) = blobs
+                            .split_at_checked(*bytes as usize)
+                            .ok_or_else(|| invalid("invalid mail journal blob"))?;
+                        blobs = remaining;
+                    }
+                }
+            }
+        }
+    }
+    if !blobs.is_empty() {
+        return Err(invalid("unexpected mail journal blob data").into());
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_commands(
     db: &Connection,
     commands: Vec<WireCommand<'_>>,

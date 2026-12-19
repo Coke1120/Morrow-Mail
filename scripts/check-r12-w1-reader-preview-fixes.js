@@ -675,6 +675,170 @@ async function testBug5SanitizerJsdom() {
     assert.equal(edEl.style.getPropertyValue("color"), "rgb(5, 6, 7)");
     assert.equal(edEl.style.getPropertyPriority("color"), "");
     assert.equal(edEl.style.getPropertyValue("font-weight"), "700");
+
+    // R18-W3: Remote image URLs with ordinary spaces in path/query/hash
+    const spaceOnHost = document.createElement("div");
+    const spaceOnReport = s.append(
+      spaceOnHost,
+      '<img src="https://fixture.invalid/Quarter 4.png" alt="Q4" width="120" height="80">' +
+        '<img src="https://fixture.invalid/Quarter%204.png" alt="Q4 Encoded">' +
+        '<img src="https://fixture.invalid/dir/Q 4.png?label=Final Report#fig 1" alt="QuerySpace">',
+      "received",
+      { remoteImages: true },
+    );
+    const renderedImgs = Array.from(spaceOnHost.querySelectorAll("img"));
+    assert.equal(renderedImgs.length, 3);
+    assert.equal(renderedImgs[0].getAttribute("src"), "https://fixture.invalid/Quarter%204.png");
+    assert.equal(renderedImgs[1].getAttribute("src"), "https://fixture.invalid/Quarter%204.png");
+    assert.equal(renderedImgs[2].getAttribute("src"), "https://fixture.invalid/dir/Q%204.png?label=Final%20Report#fig%201");
+    assert.equal(spaceOnReport.blockedRemoteImages, 0);
+    assert.equal(spaceOnReport.unsupportedImages, 0);
+
+    const spaceOffHost = document.createElement("div");
+    const spaceOffReport = s.append(
+      spaceOffHost,
+      '<img src="https://fixture.invalid/Quarter 4.png" alt="Q4" width="120" height="80">' +
+        '<img src="https://fixture.invalid/Quarter%204.png" alt="Q4 Encoded">',
+      "received",
+      { remoteImages: false },
+    );
+    assert.equal(spaceOffHost.querySelectorAll("img").length, 0);
+    assert.equal(spaceOffReport.blockedRemoteImages, 2);
+    assert.equal(spaceOffReport.unsupportedImages, 0);
+    assert.equal(spaceOffHost.querySelectorAll(".mail-image-hold").length, 1);
+
+    const previewHost = document.createElement("div");
+    const previewReport = s.append(
+      previewHost,
+      '<img src="https://fixture.invalid/Quarter 4.png" alt="Q4">',
+      "send-preview",
+      { remoteImages: true },
+    );
+    assert.equal(previewHost.querySelectorAll("img").length, 0);
+    assert.equal(previewReport.blockedRemoteImages, 1);
+    assert.equal(previewReport.unsupportedImages, 0);
+
+    // Control characters, non-ASCII whitespace, authority spaces, and dangerous schemes remain rejected
+    for (const badSrc of [
+      "javascript:alert(1)",
+      "vbscript:msgbox(1)",
+      "data:image/svg+xml;base64,PHN2Zz4=",
+      "https://fixture.invalid/Quarter\n4.png",
+      "https://fixture.invalid/Quarter\r\n4.png",
+      "https://fixture.invalid/Quarter\t4.png",
+      "https://fixture.invalid/Quarter\u00074.png",
+      "https://fixture.invalid/Quarter\u007f4.png",
+      "https://fixture.invalid/Quarter\u00a04.png",
+      "https://fixture .invalid/Quarter 4.png",
+    ]) {
+      const badHost = document.createElement("div");
+      const badReport = s.append(badHost, `<img src="${badSrc}" alt="Bad">`, "received", { remoteImages: true });
+      assert.equal(badHost.querySelectorAll("img").length, 0, `JSDOM must reject ${JSON.stringify(badSrc)}`);
+      assert.equal(badReport.blockedRemoteImages, 0, `JSDOM must not count blocked for ${JSON.stringify(badSrc)}`);
+      assert.equal(badReport.unsupportedImages, 1, `JSDOM must count unsupported for ${JSON.stringify(badSrc)}`);
+    }
+    // Pre-parsed DOM node with literal NUL (\u0000) bypasses HTML5 U+FFFD replacement and must still be rejected
+    const nulFrag = document.createDocumentFragment();
+    const nulImg = document.createElement("img");
+    nulImg.setAttribute("src", "https://fixture.invalid/Quarter\u00004.png");
+    nulFrag.appendChild(nulImg);
+    const nulHost = document.createElement("div");
+    const nulReport = s.append(nulHost, nulFrag, "received", { remoteImages: true });
+    assert.equal(nulHost.querySelectorAll("img").length, 0, "DOM NUL in src must be rejected");
+    assert.equal(nulReport.blockedRemoteImages, 0);
+    assert.equal(nulReport.unsupportedImages, 1);
+
+    // ReDoS regression: linear ASCII space trim + length cap rejects 60k-space src/href in milliseconds
+    const hugeSpaceUrl = "https://fixture.invalid/" + " ".repeat(60000) + "x.png";
+    const redosStart = performance.now();
+    assert.equal(s.href(hugeSpaceUrl), "");
+    const redosHost = document.createElement("div");
+    const redosReport = s.append(
+      redosHost,
+      `<img src="${hugeSpaceUrl}" alt="Huge"><a href="${hugeSpaceUrl}">Link</a>`,
+      "received",
+      { remoteImages: true },
+    );
+    const redosElapsedMs = performance.now() - redosStart;
+    assert.ok(redosElapsedMs < 500, `JSDOM ReDoS guard failed: took ${redosElapsedMs.toFixed(1)}ms`);
+    assert.equal(redosHost.querySelectorAll("img").length, 0);
+    assert.equal(redosHost.querySelectorAll("a").length, 0);
+    assert.equal(redosReport.blockedRemoteImages, 0);
+    assert.equal(redosReport.unsupportedImages, 1);
+
+    // Valid wrapped base64 raster data URL still renders
+    const dataHost = document.createElement("div");
+    const dataReport = s.append(
+      dataHost,
+      '<img src="data:image/png;base64,iVBORw0KGgo=\nAAAA" alt="Inline">',
+      "received",
+      { remoteImages: false },
+    );
+    assert.equal(dataHost.querySelectorAll("img").length, 1);
+    assert.equal(dataHost.querySelector("img").getAttribute("src"), "data:image/png;base64,iVBORw0KGgo=AAAA");
+    assert.equal(dataReport.blockedRemoteImages, 0);
+    assert.equal(dataReport.unsupportedImages, 0);
+
+    // PERF-W3 (JSDOM): Two-part selector index accuracy, normal commercial retention, received budget/rule caps, zero security regression
+    const perfNormHost = document.createElement("div");
+    perfNormHost.className = "body is-html";
+    let perfQsaCount = 0;
+    const origNormQsa = perfNormHost.querySelectorAll.bind(perfNormHost);
+    perfNormHost.querySelectorAll = (sel) => {
+      perfQsaCount += 1;
+      return origNormQsa(sel);
+    };
+    const commercialRules = Array.from({ length: 120 }, (_, i) => `.c${i % 30} td { color: rgb(31, 41, 55); padding: 6px 10px; }`).join("\n");
+    const commercialRows = Array.from({ length: 60 }, (_, r) =>
+      `<tr class="c${r % 30}"><td style="font-size:14px"><span class="badge">R${r}</span></td><td>$10</td></tr>`,
+    ).join("");
+    const commercialReport = s.append(
+      perfNormHost,
+      `<style>${commercialRules}\n.main .badge { font-weight: 700; }\ntr.c0 td { background-color: rgb(245, 247, 250); }</style>` +
+        `<table class="main"><tbody>${commercialRows}</tbody></table>`,
+      "received",
+    );
+    assert.equal(commercialReport.formattingLimited, false, "normal commercial HTML mail must not trip formattingLimited");
+    assert.equal(perfQsaCount, 0, "two-part descendant rules in commercial mail must skip querySelectorAll");
+    assert.equal(origNormQsa("td")[0].style.getPropertyValue("color"), "rgb(31, 41, 55)");
+    assert.equal(origNormQsa("td")[0].style.getPropertyValue("background-color"), "rgb(245, 247, 250)");
+    assert.equal(origNormQsa("td")[0].style.getPropertyValue("font-size"), "14px");
+    assert.equal(origNormQsa(".mmail-badge")[0].style.getPropertyValue("font-weight"), "700");
+
+    // Multi-block >600 rule cap sets formattingLimited on received policy
+    const multiRuleBlock = Array.from({ length: 250 }, (_, i) => `.mb${i} { color: rgb(1, 2, 3); }`).join("");
+    const multiRuleHost = document.createElement("div");
+    const multiRuleReport = s.append(
+      multiRuleHost,
+      `<style>${multiRuleBlock}</style><style>${multiRuleBlock}</style><style>${multiRuleBlock}</style><p class="mb0">x</p>`,
+      "received",
+    );
+    assert.equal(multiRuleReport.formattingLimited, true);
+    assert.equal(multiRuleHost.querySelector("p").style.getPropertyValue("color"), "rgb(1, 2, 3)");
+
+    // Giant 2,500-row / 300-rule received mail caps styles cleanly, reports formattingLimited, and enforces security allowlist
+    const giantRules = Array.from({ length: 300 }, (_, i) =>
+      i % 3 === 0
+        ? ".row td { color: rgb(34, 51, 68); padding: 4px 8px; font-size: 13px; }"
+        : i % 3 === 1
+          ? ".tbl .cell { background-color: rgb(250, 250, 250); border-bottom: 1px solid rgb(238, 238, 238); }"
+          : ".row .lbl { font-weight: 600; color: rgb(17, 34, 51); }",
+    ).join("\n");
+    const giantRows = '<tr class="row"><td class="cell"><span class="lbl">Item</span></td><td class="cell">Desc</td><td class="cell">$12</td></tr>'.repeat(2500);
+    const giantHost = document.createElement("div");
+    const giantReport = s.append(
+      giantHost,
+      `<style>${giantRules}</style><table class="tbl"><tbody>${giantRows}</tbody></table>` +
+        `<script>window.__xss = 1;</script><img src="https://tracker.invalid/px.png" alt="px">`,
+      "received",
+      { remoteImages: false },
+    );
+    assert.equal(giantReport.formattingLimited, true);
+    assert.equal(giantReport.blockedRemoteImages, 1);
+    assert.equal(giantHost.querySelectorAll("tr").length, 2500);
+    assert.equal(giantHost.querySelector("td").style.getPropertyValue("color"), "rgb(34, 51, 68)");
+    assert.equal(giantHost.querySelectorAll("script").length, 0);
+    assert.equal(giantHost.querySelectorAll("img").length, 0);
   } finally {
     dom.window.close();
   }
@@ -862,6 +1026,11 @@ function startStaticServer() {
       if (cleanUrl === "/favicon.ico") {
         res.writeHead(204);
         res.end();
+        return;
+      }
+      if ((req.url || "") === "/__fixture/Quarter%204.png") {
+        res.writeHead(200, { "Content-Type": "image/png" });
+        res.end(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lvkAAAAASUVORK5CYII=", "base64"));
         return;
       }
       if (cleanUrl === "/renderer/features-catalog.js" && !fs.existsSync(path.join(root, "renderer", "features-catalog.js"))) {
@@ -1140,6 +1309,119 @@ async function runCdpTests() {
       };
       scHost.remove();
 
+      // R18-W3 in real Chromium: spaces in valid remote image URLs & remote opt-out / send-preview blocking
+      const origin = window.location.origin;
+      const imgOnHost = document.createElement("div");
+      const imgOnRep = window.morrowMailSanitizer.append(
+        imgOnHost,
+        '<img src="' + origin + '/__fixture/Quarter 4.png" alt="Q4"><img src="' + origin + '/__fixture/Quarter%204.png" alt="Q4E">',
+        "received",
+        { remoteImages: true },
+      );
+      await Promise.all([...imgOnHost.querySelectorAll("img")].map((img) => (
+        img.complete
+          ? Promise.resolve()
+          : new Promise((resolve) => { img.addEventListener("load", resolve, { once: true }); img.addEventListener("error", resolve, { once: true }); })
+      )));
+      const imgOffHost = document.createElement("div");
+      const imgOffRep = window.morrowMailSanitizer.append(
+        imgOffHost,
+        '<img src="' + origin + '/__fixture/Quarter 4.png" alt="Q4" width="120" height="80">',
+        "received",
+        { remoteImages: false },
+      );
+      const imgSendHost = document.createElement("div");
+      const imgSendRep = window.morrowMailSanitizer.append(
+        imgSendHost,
+        '<img src="' + origin + '/__fixture/Quarter 4.png" alt="Q4">',
+        "send-preview",
+        { remoteImages: true },
+      );
+      const imgBadHost = document.createElement("div");
+      const imgBadRep = window.morrowMailSanitizer.append(
+        imgBadHost,
+        '<img src="javascript:alert(1)" alt="JS"><img src="https://fixture.invalid/Quarter\\t4.png" alt="Tab">',
+        "received",
+        { remoteImages: true },
+      );
+      const hugeUrl = "https://fixture.invalid/" + " ".repeat(60000) + "x.png";
+      const redosT0 = performance.now();
+      const hugeHref = window.morrowMailSanitizer.href(hugeUrl);
+      const imgRedosHost = document.createElement("div");
+      const imgRedosRep = window.morrowMailSanitizer.append(
+        imgRedosHost,
+        '<img src="' + hugeUrl + '" alt="Huge"><a href="' + hugeUrl + '">Link</a>',
+        "received",
+        { remoteImages: true },
+      );
+      const redosMs = performance.now() - redosT0;
+      const imgSpaceInfo = {
+        onSrcs: [...imgOnHost.querySelectorAll("img")].map((el) => el.getAttribute("src")),
+        onWidths: [...imgOnHost.querySelectorAll("img")].map((el) => el.naturalWidth),
+        onBlocked: imgOnRep.blockedRemoteImages,
+        onUnsupported: imgOnRep.unsupportedImages,
+        offImgs: imgOffHost.querySelectorAll("img").length,
+        offHolds: imgOffHost.querySelectorAll(".mail-image-hold").length,
+        offBlocked: imgOffRep.blockedRemoteImages,
+        offUnsupported: imgOffRep.unsupportedImages,
+        sendImgs: imgSendHost.querySelectorAll("img").length,
+        sendBlocked: imgSendRep.blockedRemoteImages,
+        sendUnsupported: imgSendRep.unsupportedImages,
+        badImgs: imgBadHost.querySelectorAll("img").length,
+        badBlocked: imgBadRep.blockedRemoteImages,
+        badUnsupported: imgBadRep.unsupportedImages,
+        redosHref: hugeHref,
+        redosImgs: imgRedosHost.querySelectorAll("img").length,
+        redosLinks: imgRedosHost.querySelectorAll("a").length,
+        redosBlocked: imgRedosRep.blockedRemoteImages,
+        redosUnsupported: imgRedosRep.unsupportedImages,
+        redosFast: redosMs < 500,
+      };
+
+      // PERF-W3 in real Chromium: 2,500-row / 300-rule giant received mail stays fast and sets formattingLimited,
+      // while normal commercial HTML mail keeps all styles with formattingLimited=false and zero querySelectorAll on 2-part selectors.
+      const p3GiantRules = [];
+      for (let i = 0; i < 300; i++) {
+        if (i % 4 === 0) p3GiantRules.push(".row td { color: rgb(34, 51, 68); padding: 4px 8px; font-size: 13px; }");
+        else if (i % 4 === 1) p3GiantRules.push(".tbl .cell { background-color: rgb(250, 250, 250); border-bottom: 1px solid rgb(238, 238, 238); }");
+        else if (i % 4 === 2) p3GiantRules.push(".row .lbl { font-weight: 600; color: rgb(17, 34, 51); }");
+        else p3GiantRules.push(".unused-" + i + " td { color: rgb(153, 153, 153); }");
+      }
+      const p3GiantRows = '<tr class="row"><td class="cell"><span class="lbl">Item</span></td><td class="cell">Desc</td><td class="cell">$12.34</td></tr>'.repeat(2500);
+      const p3GiantHtml = "<style>" + p3GiantRules.join("\\n") + "</style><table class='tbl'><tbody>" + p3GiantRows + "</tbody></table><script>window.__p3Xss=1</script>";
+      const p3GiantHost = document.createElement("div");
+      p3GiantHost.className = "body is-html";
+      const p3T0 = performance.now();
+      const p3GiantRep = window.morrowMailSanitizer.append(p3GiantHost, p3GiantHtml, "received");
+      const p3GiantMs = Math.round((performance.now() - p3T0) * 100) / 100;
+
+      const p3NormRules = [];
+      for (let i = 0; i < 120; i++) p3NormRules.push(".c" + (i % 30) + " td { color: rgb(31, 41, 55); padding: 6px 10px; }");
+      const p3NormRows = [];
+      for (let r = 0; r < 60; r++) p3NormRows.push('<tr class="c' + (r % 30) + '"><td style="font-size:14px"><span class="badge">R' + r + '</span></td><td>$10</td></tr>');
+      const p3NormHost = document.createElement("div");
+      p3NormHost.className = "body is-html";
+      let p3NormQsa = 0;
+      const p3OrigQsa = p3NormHost.querySelectorAll.bind(p3NormHost);
+      p3NormHost.querySelectorAll = (sel) => { p3NormQsa += 1; return p3OrigQsa(sel); };
+      const p3NormRep = window.morrowMailSanitizer.append(
+        p3NormHost,
+        "<style>" + p3NormRules.join("\\n") + "\\n.main .badge { font-weight: 700; }</style><table class='main'><tbody>" + p3NormRows.join("") + "</tbody></table>",
+        "received",
+      );
+      const perfW3Info = {
+        giantMs: p3GiantMs,
+        giantLimited: p3GiantRep.formattingLimited,
+        giantRows: p3GiantHost.querySelectorAll("tr").length,
+        giantFirstTdColor: p3GiantHost.querySelector("td")?.style.getPropertyValue("color") || "",
+        giantScripts: p3GiantHost.querySelectorAll("script").length,
+        normLimited: p3NormRep.formattingLimited,
+        normQsa: p3NormQsa,
+        normTdColor: p3OrigQsa("td")[0]?.style.getPropertyValue("color") || "",
+        normTdFontSize: p3OrigQsa("td")[0]?.style.getPropertyValue("font-size") || "",
+        normBadgeWeight: p3OrigQsa(".mmail-badge")[0]?.style.getPropertyValue("font-weight") || "",
+      };
+
       // Bug 6 in real Chromium layout: images not wrapped in .reader-direct-prose and keep 820px width
       const imgs = [...document.querySelectorAll("#reader .body img")];
       const imgWidths = imgs.map(img => Math.round(img.getBoundingClientRect().width));
@@ -1298,7 +1580,7 @@ async function runCdpTests() {
 
       return {
         firstOpen, openStateAfterDismiss, domCountAfterClose, secondOpen,
-        bgComputed, scInfo,
+        bgComputed, scInfo, imgSpaceInfo, perfW3Info,
         imgWidths, imgInDirectProse, linkedAInDirectProse, proseWidths,
         winLayoutDetailsCount, winLayoutQuoteCount, winLayoutQuoteDepth, winLayoutQuoteText,
         plainEmptyPs, plainDetailsCount, plainQuotes, plainQuoteTexts, plainLightBar, plainDarkBar,
@@ -1323,6 +1605,41 @@ async function runCdpTests() {
       color: "rgb(12, 34, 56)",
       bg: "rgb(200, 210, 220)",
     });
+    assert.deepEqual(mainRes.imgSpaceInfo, {
+      onSrcs: [
+        `${baseUrl}/__fixture/Quarter%204.png`,
+        `${baseUrl}/__fixture/Quarter%204.png`,
+      ],
+      onWidths: [1, 1],
+      onBlocked: 0,
+      onUnsupported: 0,
+      offImgs: 0,
+      offHolds: 1,
+      offBlocked: 1,
+      offUnsupported: 0,
+      sendImgs: 0,
+      sendBlocked: 1,
+      sendUnsupported: 0,
+      badImgs: 0,
+      badBlocked: 0,
+      badUnsupported: 2,
+      redosHref: "",
+      redosImgs: 0,
+      redosLinks: 0,
+      redosBlocked: 0,
+      redosUnsupported: 1,
+      redosFast: true,
+    });
+    assert.equal(mainRes.perfW3Info.giantLimited, true);
+    assert.equal(mainRes.perfW3Info.giantRows, 2500);
+    assert.equal(mainRes.perfW3Info.giantFirstTdColor, "rgb(34, 51, 68)");
+    assert.equal(mainRes.perfW3Info.giantScripts, 0);
+    assert.ok(mainRes.perfW3Info.giantMs < 500, `Expected bounded 2500r/300rules received sanitize (<500ms), took ${mainRes.perfW3Info.giantMs}ms`);
+    assert.equal(mainRes.perfW3Info.normLimited, false);
+    assert.equal(mainRes.perfW3Info.normQsa, 0);
+    assert.equal(mainRes.perfW3Info.normTdColor, "rgb(31, 41, 55)");
+    assert.equal(mainRes.perfW3Info.normTdFontSize, "14px");
+    assert.equal(mainRes.perfW3Info.normBadgeWeight, "700");
     assert.equal(mainRes.imgInDirectProse, false);
     assert.equal(mainRes.linkedAInDirectProse, false);
     assert.ok(mainRes.imgWidths.length === 2 && mainRes.imgWidths.every((w) => w >= 800), `Expected >=800px images, got ${JSON.stringify(mainRes.imgWidths)}`);
