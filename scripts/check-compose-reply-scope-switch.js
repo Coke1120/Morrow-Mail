@@ -82,7 +82,7 @@ async function fixture(t) {
         fromAddress, sendAs: account.sendAs, selfAddresses, settings, defaultCc: defaults.cc, defaultBcc: [],
         replyTo: source.replyTo, seed: {
           ...replyParties(source, selfAddresses, kind === "all"),
-          references: ["<ancestor@fixture.invalid>", source.messageId],
+          references: [" <ancestor@fixture.invalid> ", "", "   ", "<bad@fixture.invalid>\r\nX-Test: injected", "<bad\x7f@fixture.invalid>", source.messageId],
         },
       };
       return replyOverride ? replyOverride(context) : context;
@@ -121,7 +121,7 @@ test("rendered round trip preserves authored content and reanchors Preview Send"
   assert.match(authored.html, /<strong>confirm<\/strong>/);
   assert.match(authored.html, /data-compose-signature/);
   assert.equal(authored.inReplyTo, "<original@fixture.invalid>");
-  assert.deepEqual(authored.references, ["<ancestor@fixture.invalid>", "<original@fixture.invalid>"]);
+  assert.equal(authored.references, "<ancestor@fixture.invalid> <original@fixture.invalid>");
   await page.evaluate(() => {
     replyOverride = context => ({
       ...context,

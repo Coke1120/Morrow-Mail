@@ -21116,7 +21116,14 @@ function composePayload(account) {
   if (cc) payload.cc = cc;
   if (bcc) payload.bcc = bcc;
   if (meta.inReplyTo) payload.inReplyTo = meta.inReplyTo;
-  if (meta.references?.length) payload.references = meta.references;
+  if (Array.isArray(meta.references)) {
+    const references = meta.references
+      .filter(id => typeof id === "string" && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(id))
+      .map(id => id.trim())
+      .filter(Boolean)
+      .join(" ");
+    if (references) payload.references = references;
+  }
   if (meta.threadId) payload.threadId = meta.threadId;
   const files = attachmentPayload(state.composeAttachments);
   if (files.length) payload.attachments = files;
