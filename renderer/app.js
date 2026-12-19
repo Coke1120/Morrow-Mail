@@ -821,7 +821,8 @@ function handleMboxImportCancel(event) {
   if (mboxReview) mboxReview.openingDestination = null;
   if (mboxReview?.job?.running || mboxReview?.starting) {
     event.preventDefault();
-    guard(closeMboxImport);
+    if (mboxReview.starting) void closeMboxImport();
+    else guard(closeMboxImport);
     return true;
   }
   return false;
@@ -1025,9 +1026,11 @@ async function startMboxImport() {
     }
     scheduleMboxPoll(session);
   } finally {
-    session.starting = false;
-    session.cancelAfterStart = false;
-    if (mboxDialogActive(session)) paintMboxImport();
+    if (session.starting) {
+      session.starting = false;
+      session.cancelAfterStart = false;
+      if (mboxDialogActive(session)) paintMboxImport();
+    }
   }
 }
 
@@ -11379,7 +11382,7 @@ function renderActions(pane, email) {
       readerButton("copy-local", "Copy locally", () => openLocalTransfer([current()], "copy"), strokeIcon(["M9 9h12v12H9z", "M5 15H3V3h12v2"])),
       readerButton("export-local", "Save EML", () => exportLocalMessage(current()), strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"])));
     if (!isReaderWindow()) bar.appendChild(openInNewWindowButton(email));
-    bar.appendChild(readerButton("trash", readerDeleteLabel(), () => deleteFromReader(email)));
+    bar.appendChild(readerButton("trash", readerDeleteLabel(), () => deleteFromReader(current())));
     if (window.morrowCompactMail) {
       const reading = document.createElement("div");
       reading.className = "reader-summary-actions";
@@ -11403,7 +11406,7 @@ function renderActions(pane, email) {
     showStatus("Still finishing the last change.", true);
   }, true);
   const archive = readerButton("archive", "Archive", () => archiveOpen(current()));
-  const trash = readerButton("trash", readerDeleteLabel(), () => deleteFromReader(email));
+  const trash = readerButton("trash", readerDeleteLabel(), () => deleteFromReader(current()));
   trash.setAttribute("aria-keyshortcuts", "Delete Backspace");
   const move = readerButton("move", "Move", () => openMessageMovePicker(current(), "imap"));
   move.setAttribute("aria-label", "Move to folder");
@@ -11453,7 +11456,7 @@ function renderActions(pane, email) {
   menus.append(move, organizeButton(email));
   if (!isReaderWindow()) {
     const localCopy = document.createElement("button"); localCopy.type = "button"; localCopy.className = "ghost";
-    localCopy.textContent = "Local Folders…"; localCopy.addEventListener("click", () => openLocalTransfer([email], isLocalMail(email) ? "copy" : "move"));
+    localCopy.textContent = "Local Folders…"; localCopy.addEventListener("click", () => openLocalTransfer([current()], "move"));
     localCopy.disabled = !!email.isDraft;
     menus.appendChild(localCopy);
   }
@@ -12471,10 +12474,8 @@ function patchReaderMetadata(pane, email, focus) {
     }
     appendLabelActions(bar, email);
   }
-  if (!isReaderWindow()) {
-    const existingThread = pane.querySelector(":scope > .thread");
-    if (existingThread) existingThread.replaceWith(buildThreadStrip(email, Array.isArray(state.thread) ? state.thread : []));
-  }
+  const existingThread = pane.querySelector(":scope > .thread");
+  if (existingThread) existingThread.replaceWith(buildThreadStrip(email, Array.isArray(state.thread) ? state.thread : []));
   paintReaderDelete(pane, email);
   syncReaderStickyMetrics(pane);
   if (focus) {
@@ -12506,10 +12507,6 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     emailView?.unsubscribe?.kind, emailView?.unsubscribe?.destination, emailView?.unsubscribeChecked,
     state.thread, state.translate, state.prefs.images, state.prefs.snooze,
     state.remoteAllowed?.[emailView?.id], snoozedUntilOf(emailView), state.accounts.length, readerProviderFolders];
-  if (onlyChanged && pane.morrowReaderSignature?.every((value, index) => value === signature[index])) return;
-  const previous = pane.morrowReaderSignature?.[0];
-  const hadPending = !!pane.querySelector?.(":scope > .body-pending");
-  const hadEmpty = !!pane.querySelector?.(":scope > .empty-read");
   const contentSignature = emailView && !emailView.bodyError && !emailView.outbox ? [
     String(emailView.id),
     emailView.accountId ?? null,
@@ -12527,11 +12524,19 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     emailView.from ?? null,
     emailView.fromAddress ?? null,
     emailView.date ?? null,
+    emailView.dateSource ?? null,
+    emailView.headerTimes != null,
+    emailView.headerTimes?.sent ?? null,
+    emailView.headerTimes?.received ?? null,
+    JSON.stringify(emailView.replyTo ?? []),
     people(emailView.to),
     people(emailView.cc),
+    people(emailView.bcc),
+    emailView.threadId ?? null,
     emailView.unsubscribe?.kind ?? null,
     emailView.unsubscribe?.destination ?? null,
     emailView.unsubscribeChecked,
+    emailView.hasAttachments,
     emailView.attachments ?? null,
     Array.isArray(emailView.attachments) ? emailView.attachments.length : 0,
     state.thread,
@@ -12548,15 +12553,22 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     state.remoteAllowed?.[emailView.id],
     state.accounts.length,
     emailAccount?.mailTransport ?? null,
+    !!emailAccount?.needsReauth,
     emailAccount?.folders ?? null,
     isReaderWindow(),
     !!state.outbox,
     !!pendingOpenId,
     typeof window !== "undefined" && !!window.reviewMode,
   ] : null;
-  if (contentSignature && !hadPending && !hadEmpty
-      && pane.morrowReaderContentSignature?.length === contentSignature.length
-      && pane.morrowReaderContentSignature.every((value, index) => value === contentSignature[index])
+  const previousContent = pane.morrowReaderContentSignature;
+  const sameContent = contentSignature === previousContent || (contentSignature
+    && previousContent?.length === contentSignature.length
+    && previousContent.every((value, index) => value === contentSignature[index]));
+  if (onlyChanged && sameContent && pane.morrowReaderSignature?.every((value, index) => value === signature[index])) return;
+  const previous = pane.morrowReaderSignature?.[0];
+  const hadPending = !!pane.querySelector?.(":scope > .body-pending");
+  const hadEmpty = !!pane.querySelector?.(":scope > .empty-read");
+  if (contentSignature && sameContent && !hadPending && !hadEmpty
       && pane.querySelector?.(".body")
       && patchReaderMetadata(pane, emailView, focus)) {
     pane.morrowReaderSignature = signature;

@@ -328,22 +328,27 @@ async function testMboxStartingCloseProtection() {
       if (closeBtn.disabled) throw new Error("#mbox-close must be re-enabled after mboxStart resolves");
       if (closeBtn.textContent !== "Stop import") throw new Error("Expected Stop import label when running");
 
-      // Reset to review job for 3b: direct closeMboxImport() during starting marks cancelAfterStart and forwards mail:mboxCancel
+      // 3b. Escape during a guarded form submit defers cancellation until start resolves.
       mboxReview.job = { ...reviewJob };
       paintMboxImport();
       globalThis.__mboxCalls = [];
-      const p2 = startMboxImport();
-      await closeMboxImport();
-      if (!dlg.open || !mboxReview || !mboxReview.cancelAfterStart) {
-        throw new Error("closeMboxImport() during starting must stay open and set cancelAfterStart");
+      $("mbox-form").requestSubmit();
+      if (!state.busy || !mboxReview.starting) throw new Error("Expected guarded form submit in progress");
+      const cancel = new window.Event("cancel", { cancelable: true });
+      dlg.dispatchEvent(cancel);
+      if (!cancel.defaultPrevented || !dlg.open || !mboxReview.cancelAfterStart) {
+        throw new Error("Escape during guarded start must stay open and set cancelAfterStart");
       }
       startDeferred({ ...runningJob });
-      await p2;
+      await new Promise(resolve => setTimeout(resolve, 0));
       clearTimeout(mboxReview?.timer);
       if (!globalThis.__mboxCalls.some((c) => c.ch === "mail:mboxCancel" && c.payload?.jobId === "job-r20")) {
         throw new Error("Expected mail:mboxCancel forwarded once mail:mboxStart resolved after cancelAfterStart");
       }
       if (!dlg.open || !mboxReview) throw new Error("Dialog must remain synced while stopping");
+      if (!$("mbox-status").textContent.startsWith("Stopping at a safe checkpoint.")) {
+        throw new Error("Start cleanup must preserve the stopping status");
+      }
 
       // 3c. mboxStart failure restores #mbox-close cleanly
       mboxReview.job = { ...reviewJob };
@@ -393,19 +398,19 @@ function testDisplayFormatCaching() {
     assert.ok(created <= 6, `Expected <= 6 Intl.DateTimeFormat allocations for 200 rows, got ${created}`);
 
     // Dynamic TZ change must invalidate cached formatters & localTimeZone
-    const probe = new Date("2026-04-05T15:04:00.000Z");
+    const probe = new Date("2026-04-05T14:04:00.000Z");
     const utcTime = displayFormat.formatTime(probe, { timeFormat: "24h" }, { locale: "en-US" });
-    assert.equal(utcTime, "15:04");
+    assert.equal(utcTime, "14:04");
     assert.equal(displayFormat.localTimeZone(), "UTC");
 
     process.env.TZ = "America/New_York";
     const nyTime = displayFormat.formatTime(probe, { timeFormat: "24h" }, { locale: "en-US" });
-    assert.equal(nyTime, "11:04");
+    assert.equal(nyTime, "10:04");
     assert.equal(displayFormat.localTimeZone(), "America/New_York");
 
     // Explicit timeZone option must be keyed independently
     const tokyoTime = displayFormat.formatTime(probe, { timeFormat: "24h" }, { locale: "en-US", timeZone: "Asia/Tokyo" });
-    assert.equal(tokyoTime, "00:04");
+    assert.equal(tokyoTime, "23:04");
   } finally {
     Intl.DateTimeFormat = OriginalDtf;
     if (prevTz === undefined) delete process.env.TZ;
@@ -416,6 +421,7 @@ function testDisplayFormatCaching() {
 async function testRenderReaderMetadataFastPath() {
   const f = setupRendererFixture();
   try {
+    vm.runInContext(fs.readFileSync(path.join(root, "renderer/reader-navigation.js"), "utf8"), f.ui.context);
     await f.ui.run(`(async () => {
       state.accounts = [{
         id: "acc-g",
@@ -556,6 +562,47 @@ async function testRenderReaderMetadataFastPath() {
       }
       if (!pane.querySelector("h2")?.textContent.includes("Next Email")) {
         throw new Error("Expected new email heading after switch");
+      }
+
+      // Actions retained across a metadata patch must receive the latest message.
+      let deleted, transferred;
+      deleteFromReader = target => { deleted = target; };
+      openLocalTransfer = ([target]) => { transferred = target; };
+      const retainedBody = pane.querySelector(".body");
+      state.email = { ...state.email, unread: true };
+      renderReader(false, true);
+      pane.querySelector('[data-action="trash"]').click();
+      [...pane.querySelectorAll("button")].find(button => button.textContent === "Local Folders…").click();
+      await Promise.resolve();
+      if (pane.querySelector(".body") !== retainedBody || deleted !== state.email || transferred !== state.email) {
+        throw new Error("Retained reader actions must use the live email without replacing its body");
+      }
+
+      // Same-message header updates must invalidate the fast path even with onlyChanged.
+      const replyAddress = "reply@example.test";
+      const sent = "2026-04-05T11:59:00.000Z";
+      state.email.replyTo = [{ address: replyAddress }];
+      state.email.headerTimes = { sent };
+      renderReader(false, true);
+      const details = pane.querySelector(".reader-header-details");
+      details.open = true;
+      details.dispatchEvent(new window.Event("toggle"));
+      if (!details.textContent.includes(replyAddress) || !details.querySelector("time") || details.querySelector("time").dateTime !== sent) {
+        throw new Error("Reader must show refreshed Reply-To and sent time");
+      }
+
+      // The independent reader also refreshes the thread while retaining the body.
+      document.documentElement.dataset.window = "reader";
+      state.prefs.conversation = true;
+      const other = { ...email, id: "other", unread: false };
+      state.thread = [state.email, other];
+      renderReader(false);
+      const standaloneBody = pane.querySelector(".body");
+      other.unread = true;
+      state.email.isStarred = !state.email.isStarred;
+      renderReader(false, true);
+      if (!pane.querySelector(".thread-item.unread:not([aria-current])") || pane.querySelector(".body") !== standaloneBody) {
+        throw new Error("Standalone thread must update in place when reader metadata changes");
       }
     })()`);
   } finally {
@@ -725,14 +772,16 @@ async function runCdpChecks() {
         return { ok: true };
       };
       await openMboxImport("local-folder:archive", "mbox");
-      const pStart = startMboxImport();
+      $("mbox-form").requestSubmit();
       const closeDisabledDuringStart = $("mbox-close").disabled;
-      await closeMboxImport();
+      const cancel = new Event("cancel", { cancelable: true });
+      $("mbox-import").dispatchEvent(cancel);
       resolveStart({ ...rev, running: true, status: "importing" });
-      await pStart;
+      await new Promise(resolve => setTimeout(resolve, 0));
       clearTimeout(mboxReview?.timer);
-      if (!closeDisabledDuringStart || !calls.includes("mail:mboxCancel") || !$("mbox-import").open) {
-        throw new Error("CDP: MBOX starting Close guard failed");
+      if (!closeDisabledDuringStart || !cancel.defaultPrevented || !calls.includes("mail:mboxCancel") || !$("mbox-import").open
+          || !$("mbox-status").textContent.startsWith("Stopping at a safe checkpoint.")) {
+        throw new Error("CDP: Escape during guarded MBOX start did not show stopping status");
       }
       mboxReview.job.running = false;
       await closeMboxImport();

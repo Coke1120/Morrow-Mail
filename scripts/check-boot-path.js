@@ -3986,7 +3986,7 @@ assert.strictEqual(shortcuts.mailShortcut({ key: "-", ctrlKey: true }, openMail)
 assert.strictEqual(shortcuts.mailShortcut({ key: "0", metaKey: true }, openMail), "");
 assert.strictEqual(shortcuts.mailShortcut({ key: "r", repeat: true }, openMail), "");
 assert.strictEqual(shortcuts.mailShortcut({ key: "a", metaKey: true }, openMail), "");
-assert.ok(appJs.includes('readerButton("trash", readerDeleteLabel(), () => deleteFromReader(email))'));
+assert.ok(appJs.includes('readerButton("trash", readerDeleteLabel(), () => deleteFromReader(current()))'));
 assert.strictEqual(selection.modifierBlocksDrag(null), false);
 assert.strictEqual(selection.modifierBlocksDrag({}), false);
 assert.strictEqual(selection.modifierBlocksDrag({ altKey: true }), false);
