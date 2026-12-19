@@ -34,7 +34,7 @@ function loadLivePreload(href, { reply } = {}) {
     ipc: {
       postMessage(message) {
         const [id, body] = JSON.parse(message);
-        const request = JSON.parse(body);
+        const request = typeof body === "string" ? JSON.parse(body) : body;
         if (id === null) {
           sent.push(request);
           return;

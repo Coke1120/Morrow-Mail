@@ -58,6 +58,7 @@ use std::{
     collections::{HashMap, VecDeque},
     env,
     io::{self, BufReader},
+    ops::Range,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -340,7 +341,7 @@ fn dialog_slot(source: Source) -> Option<DialogSlot> {
 }
 
 enum HostEvent {
-    Bridge(Source, Option<u64>, String),
+    Bridge(Source, Option<u64>, BridgeRequest),
     BridgeAsyncReply {
         source: Source,
         id: Option<u64>,
@@ -565,7 +566,7 @@ fn try_close_main_window(
     pending_main_close: &mut bool,
     pending_main_exit: &mut bool,
     pending_reader_close: &mut bool,
-    pending_reader_open: &mut Option<(Source, Option<u64>, String)>,
+    pending_reader_open: &mut Option<(Source, Option<u64>, BridgeRequest)>,
     control: &mut ControlFlow,
 ) {
     if quit_guard.pending_update_install && !compose_windows.is_empty() {
@@ -950,10 +951,8 @@ fn build_webview(
         .with_ipc_handler(move |request| {
             // Wry subscribes to CoreWebView2.WebMessageReceived on this view's top document.
             if request.uri() == entry && request.body().len() <= MAX_COMPOSE_BYTES {
-                if let Ok((id, body)) =
-                    serde_json::from_str::<(Option<u64>, String)>(request.body())
-                {
-                    let _ = proxy.send_event(HostEvent::Bridge(source, id, body));
+                if let Some((id, request)) = parse_bridge_envelope(request.into_body()) {
+                    let _ = proxy.send_event(HostEvent::Bridge(source, id, request));
                 }
             }
         })
@@ -2214,7 +2213,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_main_exit = false;
     let mut pending_reader_close = false;
     let mut pending_second_instance: Option<Vec<String>> = None;
-    let mut pending_reader_open: Option<(Source, Option<u64>, String)> = None;
+    let mut pending_reader_open: Option<(Source, Option<u64>, BridgeRequest)> = None;
     let mut smoke_native_panel_queue = VecDeque::<Value>::new();
     let mut smoke_confirm_queue = VecDeque::<bool>::new();
     let mut fail_next_shell_action = false;
@@ -2840,16 +2839,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     if let Some(si_args) = pending_second_instance.take() {
                         let _ = proxy.send_event(HostEvent::SecondInstance(si_args));
-                    } else if let Some((req_source, req_id, req_body)) = pending_reader_open.take()
+                    } else if let Some((req_source, req_id, request)) =
+                        pending_reader_open.take()
                     {
-                        let _ = proxy.send_event(HostEvent::Bridge(req_source, req_id, req_body));
+                        let _ = proxy.send_event(HostEvent::Bridge(req_source, req_id, request));
                     }
                 }
                 if pending_main_exit && !active_dialogs.any_active() {
                     *control = ControlFlow::Exit;
                 }
             }
-            Event::UserEvent(HostEvent::Bridge(source, id, body)) => {
+            Event::UserEvent(HostEvent::Bridge(source, id, bridge)) => {
                 let origin = match source {
                     Source::Main if !shell_lifecycle.is_shell_closed() => Some(Origin::Main),
                     Source::Reader(generation)
@@ -2861,7 +2861,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 if id == Some(0) {
                     if smoke && !matches!(source, Source::ReceiptPdf(_)) {
-                        let outcome: Result<String, String> = serde_json::from_str(&body)
+                        let outcome: Result<String, String> = serde_json::from_value(bridge.value)
                             .unwrap_or_else(|_| Err("Invalid WebView2 smoke result".into()));
                         if matches!(source, Source::Reader(_)) && outcome.is_ok() {
                             close_reader(
@@ -2885,21 +2885,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return;
                 }
-                let request: Value = serde_json::from_str(&body).unwrap_or_default();
-                let channel = request["channel"].as_str().unwrap_or_default();
+                let request = &bridge.value;
                 if matches!(
                     source,
                     Source::Main | Source::ReceiptPdf(_) | Source::Reader(_)
                 ) && request["operation"] == "invoke"
-                    && channel == "reader:open"
+                    && request["channel"].as_str() == Some("reader:open")
                     && active_dialogs.cancel_slot(
                         DialogSlot::Reader,
                         crate::os_dialogs_ffi::cancel_owned_dialog,
                     )
                 {
-                    pending_reader_open = Some((source, id, body));
+                    pending_reader_open = Some((source, id, bridge));
                     return;
                 }
+                let body = &bridge.wire[bridge.body_span];
+                let request = bridge.value;
+                let channel = request["channel"].as_str().unwrap_or_default();
                 let smoke_hook = smoke && id.is_some() && request["operation"] == "invoke"
                     && matches!((source, channel),
                         (Source::Main, "reader:smokeStatus")
@@ -3240,7 +3242,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     id,
                                     channel,
                                     &request,
-                                    Some(&body),
+                                    Some(body),
                                     reveal_token,
                                     &spoke_pool,
                                     &proxy,
@@ -3671,24 +3673,77 @@ fn open_sandboxed_live_profile(dir: PathBuf, smoke: bool) -> io::Result<LiveProf
     LiveProfile::new_with_mode(dir, smoke)
 }
 
-/// Serialize a JSON value into a `JSON.parse("...")` argument for `evaluate_script`,
-/// escaping `<`, `>`, `&`, U+2028, and U+2029 so host values cannot break out of
-/// JS string/script contexts or trigger JS object-literal `__proto__` mutation.
-fn js_json_arg(value: &Value) -> Result<String, serde_json::Error> {
-    let raw = serde_json::to_string(value)?;
-    let quoted = serde_json::to_string(&raw)?;
-    let mut escaped = String::with_capacity(quoted.len());
-    for ch in quoted.chars() {
-        match ch {
-            '<' => escaped.push_str("\\u003c"),
-            '>' => escaped.push_str("\\u003e"),
-            '&' => escaped.push_str("\\u0026"),
-            '\u{2028}' => escaped.push_str("\\u2028"),
-            '\u{2029}' => escaped.push_str("\\u2029"),
-            _ => escaped.push(ch),
-        }
+struct BridgeRequest {
+    value: Value,
+    wire: String,
+    body_span: Range<usize>,
+}
+
+/// Accept both bridge envelopes while enforcing the original string-wrapped byte limit.
+fn parse_bridge_envelope(raw: String) -> Option<(Option<u64>, BridgeRequest)> {
+    let envelope = raw.trim_end().strip_suffix(']')?;
+    let (_, suffix) = envelope.split_once(',')?;
+    let body = suffix.trim();
+    if body.starts_with('"') {
+        let (id, wire): (Option<u64>, String) = serde_json::from_str(&raw).ok()?;
+        let value = serde_json::from_str(&wire).unwrap_or_default();
+        let body_span = 0..wire.len();
+        return Some((
+            id,
+            BridgeRequest {
+                value,
+                wire,
+                body_span,
+            },
+        ));
     }
-    Ok(format!("JSON.parse({escaped})"))
+    if raw.len() > (MAX_COMPOSE_BYTES - 2) / 2
+        && raw.len() + 2 + body.matches(['"', '\\']).count() > MAX_COMPOSE_BYTES
+    {
+        return None;
+    }
+    let (id, value): (Option<u64>, Value) = serde_json::from_str(&raw).ok()?;
+    // The legacy fixture dispatcher still needs the original JSON text and byte count.
+    let start = envelope.len() - suffix.trim_start().len();
+    let end = start + body.len();
+    Some((
+        id,
+        BridgeRequest {
+            value,
+            wire: raw,
+            body_span: start..end,
+        },
+    ))
+}
+
+/// Keep JSON.parse semantics for keys such as __proto__, and escape script delimiters
+/// while appending the single serialized JSON value directly to the reply script.
+fn write_js_json_arg(out: &mut String, value: &Value) -> Result<(), serde_json::Error> {
+    let raw = serde_json::to_string(value)?;
+    out.push_str("JSON.parse(\"");
+    let mut start = 0;
+    for (index, matched) in raw.match_indices(['"', '\\', '<', '>', '&', '\u{2028}', '\u{2029}']) {
+        out.push_str(&raw[start..index]);
+        out.push_str(match matched {
+            "\"" => "\\\"",
+            "\\" => "\\\\",
+            "<" => "\\u003c",
+            ">" => "\\u003e",
+            "&" => "\\u0026",
+            "\u{2028}" => "\\u2028",
+            _ => "\\u2029",
+        });
+        start = index + matched.len();
+    }
+    out.push_str(&raw[start..]);
+    out.push_str("\")");
+    Ok(())
+}
+
+fn js_json_arg(value: &Value) -> Result<String, serde_json::Error> {
+    let mut out = String::new();
+    write_js_json_arg(&mut out, value)?;
+    Ok(out)
 }
 
 fn build_reply_script(
@@ -3696,19 +3751,24 @@ fn build_reply_script(
     reply: &Value,
     events: &[(&str, Option<&Value>)],
 ) -> Result<String, serde_json::Error> {
-    let mut script = if let Some(id) = id {
-        let reply_arg = js_json_arg(reply)?;
-        format!("window.__morrowFixtureReply({id}, {reply_arg});")
-    } else {
-        String::new()
-    };
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    if let Some(id) = id {
+        write!(out, "window.__morrowFixtureReply({id}, ").expect("writing to String cannot fail");
+        write_js_json_arg(&mut out, reply)?;
+        out.push_str(");");
+    }
     for (handler, payload) in events {
         if let Some(data) = payload {
-            let arg = js_json_arg(data)?;
-            script.push_str(&format!("window.{handler}({arg});"));
+            out.push_str("window.");
+            out.push_str(handler);
+            out.push('(');
+            write_js_json_arg(&mut out, data)?;
+            out.push_str(");");
         }
     }
-    Ok(script)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -3772,6 +3832,71 @@ mod tests {
         assert!(!script.contains('&'));
         assert!(!script.contains('\u{2028}'));
         assert!(!script.contains('\u{2029}'));
+    }
+
+    #[test]
+    fn js_json_arg_matches_legacy_double_serialization() {
+        let payload = json!({
+            "ascii": "SGVsbG8gd29ybGQ+/=",
+            "cjk": "中文測試 日本語 한국어",
+            "e2_family": "€—‘’“”•…\u{2028}\u{2029}",
+            "html": "</script><img src=x onerror=alert(1)>&\"'\\",
+            "__proto__": { "admin": true },
+            "controls": "\u{0000}\u{0008}\u{000c}\n\r\t\u{001f}"
+        });
+
+        let raw = serde_json::to_string(&payload).unwrap();
+        let quoted = serde_json::to_string(&raw).unwrap();
+        let mut legacy = String::with_capacity(quoted.len());
+        for ch in quoted.chars() {
+            match ch {
+                '<' => legacy.push_str("\\u003c"),
+                '>' => legacy.push_str("\\u003e"),
+                '&' => legacy.push_str("\\u0026"),
+                '\u{2028}' => legacy.push_str("\\u2028"),
+                '\u{2029}' => legacy.push_str("\\u2029"),
+                _ => legacy.push(ch),
+            }
+        }
+        let expected = format!("JSON.parse({legacy})");
+        assert_eq!(js_json_arg(&payload).unwrap(), expected);
+    }
+
+    #[test]
+    fn parse_bridge_envelope_supports_single_pass_and_legacy_wire_formats() {
+        let body = r#"{"operation":"invoke","channel":"mail:getSyncStatus","payload":{"a":1}}"#;
+        let single_wire = format!("[7,{body}]");
+        let (id, request) = parse_bridge_envelope(single_wire).expect("single-pass wire");
+        assert_eq!(id, Some(7));
+        assert_eq!(request.value["channel"], "mail:getSyncStatus");
+        assert_eq!(request.value["payload"]["a"], 1);
+        assert_eq!(&request.wire[request.body_span], body);
+
+        let null_wire = r#"[null,{"operation":"navigate"}]"#;
+        let (id, request) = parse_bridge_envelope(null_wire.to_owned()).expect("null id wire");
+        assert_eq!(id, None);
+        assert_eq!(request.value["operation"], "navigate");
+        assert_eq!(
+            &request.wire[request.body_span],
+            r#"{"operation":"navigate"}"#
+        );
+
+        let smoke_wire = r#"[0,{"Ok":"passed"}]"#;
+        let (id, request) = parse_bridge_envelope(smoke_wire.to_owned()).expect("smoke wire");
+        assert_eq!(id, Some(0));
+        assert_eq!(
+            serde_json::from_value::<Result<String, String>>(request.value).unwrap(),
+            Ok("passed".to_owned())
+        );
+
+        let legacy_wire = serde_json::to_string(&(Some(9u64), body)).unwrap();
+        let (id, request) = parse_bridge_envelope(legacy_wire).expect("legacy wire");
+        assert_eq!(id, Some(9));
+        assert_eq!(request.value["channel"], "mail:getSyncStatus");
+        assert_eq!(&request.wire[request.body_span], body);
+
+        assert!(parse_bridge_envelope("not json".to_owned()).is_none());
+        assert!(parse_bridge_envelope("[1]".to_owned()).is_none());
     }
 
     #[test]

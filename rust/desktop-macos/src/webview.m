@@ -294,7 +294,8 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 @property(nonatomic, strong) NSURL *entry;
 @property(nonatomic, strong) NSURL *aiSetupEntry;
 @property(nonatomic) int status;
-@property(nonatomic, strong) NSLock *stdoutLock;
+@property(nonatomic, strong) dispatch_queue_t stdoutQueue;
+@property(nonatomic) BOOL stdoutClosed;
 @property(nonatomic, strong) NSLock *pendingLock;
 @property(nonatomic) uint64_t nextRequestId;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, PendingWebReply *> *pendingAsync;
@@ -332,7 +333,7 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _stdoutLock = [NSLock new];
+        _stdoutQueue = dispatch_queue_create("com.morrowmail.desktop.stdout", DISPATCH_QUEUE_SERIAL);
         _pendingLock = [NSLock new];
         _pendingAsync = [NSMutableDictionary new];
         _syncWaiters = [NSMutableDictionary new];
@@ -1662,20 +1663,85 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 
 - (void)webView:(__unused WKWebView *)webView stopURLSchemeTask:(__unused id<WKURLSchemeTask>)task {}
 
-- (BOOL)writeRequestDictionary:(NSDictionary *)request withId:(NSNumber *)reqId {
-    NSMutableDictionary *wire = [request mutableCopy];
-    wire[@"requestId"] = reqId;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:wire options:0 error:nil];
-    if (!data) return NO;
-    [self.stdoutLock lock];
-    BOOL ok = fwrite(data.bytes, 1, data.length, stdout) == data.length
-        && fputc('\n', stdout) != EOF
-        && fflush(stdout) != EOF;
-    [self.stdoutLock unlock];
+- (BOOL)writeRawPrefix:(NSData *)prefix
+                  body:(NSData *)body
+            bodyOffset:(NSUInteger)bodyOffset
+                suffix:(NSData *)suffix {
+    if (self.stdoutClosed) return NO;
+    BOOL ok = YES;
+    if (prefix.length) {
+        ok = fwrite(prefix.bytes, 1, prefix.length, stdout) == prefix.length;
+    }
+    if (ok && body.length > bodyOffset) {
+        const uint8_t *bytes = (const uint8_t *)body.bytes + bodyOffset;
+        NSUInteger remaining = body.length - bodyOffset;
+        ok = fwrite(bytes, 1, remaining, stdout) == remaining;
+    }
+    if (ok && suffix.length) {
+        ok = fwrite(suffix.bytes, 1, suffix.length, stdout) == suffix.length;
+    }
+    if (ok) {
+        ok = fflush(stdout) != EOF;
+    }
+    if (!ok) {
+        self.stdoutClosed = YES;
+    }
     return ok;
 }
 
+- (void)enqueueRequestData:(NSData *)reqData
+                    withId:(NSNumber *)reqId
+                 onFailure:(void (^)(void))onFailure {
+    NSData *prefix = nil;
+    NSData *body = nil;
+    NSUInteger bodyOffset = 0;
+    NSData *suffix = nil;
+    if (reqData.length == 2) {
+        NSString *line = [NSString stringWithFormat:@"{\"requestId\":%llu}\n",
+            reqId.unsignedLongLongValue];
+        prefix = [line dataUsingEncoding:NSUTF8StringEncoding];
+    } else {
+        NSString *head = [NSString stringWithFormat:@"{\"requestId\":%llu,",
+            reqId.unsignedLongLongValue];
+        prefix = [head dataUsingEncoding:NSUTF8StringEncoding];
+        body = reqData;
+        bodyOffset = 1;
+        static const uint8_t kNewline = '\n';
+        suffix = [NSData dataWithBytes:&kNewline length:1];
+    }
+    dispatch_async(self.stdoutQueue, ^{
+        if (![self writeRawPrefix:prefix body:body bodyOffset:bodyOffset suffix:suffix]) {
+            if (onFailure) onFailure();
+        }
+    });
+}
+
+- (void)failAsyncPendingWithId:(NSNumber *)reqId {
+    [self.pendingLock lock];
+    PendingWebReply *removed = self.pendingAsync[reqId];
+    if (removed) [self.pendingAsync removeObjectForKey:reqId];
+    [self.pendingLock unlock];
+    if (removed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (removed.replyHandler) {
+                void (^handler)(id, NSString *) = removed.replyHandler;
+                removed.replyHandler = nil;
+                handler(nil, @"Rust bridge failed");
+            }
+        });
+    }
+}
+
 - (NSDictionary *)rustReply:(NSDictionary *)request {
+    if (![request isKindOfClass:NSDictionary.class]
+        || ![NSJSONSerialization isValidJSONObject:request]) {
+        return nil;
+    }
+    NSData *reqData = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    if (!reqData || reqData.length < 2 || ((const uint8_t *)reqData.bytes)[0] != '{') {
+        return nil;
+    }
+
     [self.pendingLock lock];
     if (self.stdinClosed) {
         [self.pendingLock unlock];
@@ -1685,18 +1751,33 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     NSNumber *reqId = @(self.nextRequestId);
     SyncRustWaiter *waiter = [SyncRustWaiter new];
     self.syncWaiters[reqId] = waiter;
+    // Enqueue while holding pendingLock to guarantee strict FIFO wire ordering by requestId.
+    [self enqueueRequestData:reqData withId:reqId onFailure:^{
+        [self.pendingLock lock];
+        SyncRustWaiter *failed = self.syncWaiters[reqId];
+        if (failed) [self.syncWaiters removeObjectForKey:reqId];
+        [self.pendingLock unlock];
+        if (failed) [failed completeWithResult:nil];
+    }];
     [self.pendingLock unlock];
 
-    if (![self writeRequestDictionary:request withId:reqId]) {
-        [self.pendingLock lock];
-        [self.syncWaiters removeObjectForKey:reqId];
-        [self.pendingLock unlock];
-        return nil;
-    }
     return [waiter waitForResult];
 }
 
 - (void)sendAsyncRequest:(NSDictionary *)request pending:(PendingWebReply *)pending {
+    NSData *reqData = ([request isKindOfClass:NSDictionary.class]
+        && [NSJSONSerialization isValidJSONObject:request])
+        ? [NSJSONSerialization dataWithJSONObject:request options:0 error:nil]
+        : nil;
+    if (!reqData || reqData.length < 2 || ((const uint8_t *)reqData.bytes)[0] != '{') {
+        if (pending.replyHandler) {
+            void (^handler)(id, NSString *) = pending.replyHandler;
+            pending.replyHandler = nil;
+            handler(nil, @"Rust bridge failed");
+        }
+        return;
+    }
+
     [self.pendingLock lock];
     if (self.stdinClosed) {
         [self.pendingLock unlock];
@@ -1710,19 +1791,54 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     self.nextRequestId++;
     NSNumber *reqId = @(self.nextRequestId);
     self.pendingAsync[reqId] = pending;
+    [self enqueueRequestData:reqData withId:reqId onFailure:^{
+        [self failAsyncPendingWithId:reqId];
+    }];
     [self.pendingLock unlock];
+}
 
-    if (![self writeRequestDictionary:request withId:reqId]) {
-        [self.pendingLock lock];
-        PendingWebReply *removed = self.pendingAsync[reqId];
-        if (removed) [self.pendingAsync removeObjectForKey:reqId];
-        [self.pendingLock unlock];
-        if (removed && removed.replyHandler) {
-            void (^handler)(id, NSString *) = removed.replyHandler;
-            removed.replyHandler = nil;
+- (void)sendAsyncRequestWithSource:(NSString *)source
+                           childId:(NSNumber *)childId
+                          bodyJSON:(NSData *)bodyJSON
+                           pending:(PendingWebReply *)pending {
+    if (!source.length || !bodyJSON.length) {
+        if (pending.replyHandler) {
+            void (^handler)(id, NSString *) = pending.replyHandler;
+            pending.replyHandler = nil;
             handler(nil, @"Rust bridge failed");
         }
+        return;
     }
+
+    [self.pendingLock lock];
+    if (self.stdinClosed) {
+        [self.pendingLock unlock];
+        if (pending.replyHandler) {
+            void (^handler)(id, NSString *) = pending.replyHandler;
+            pending.replyHandler = nil;
+            handler(nil, @"Rust bridge failed");
+        }
+        return;
+    }
+    self.nextRequestId++;
+    NSNumber *reqId = @(self.nextRequestId);
+    self.pendingAsync[reqId] = pending;
+
+    NSString *prefixStr = childId
+        ? [NSString stringWithFormat:@"{\"source\":\"%@\",\"requestId\":%llu,\"request\":{\"id\":%llu,\"body\":",
+            source, reqId.unsignedLongLongValue, childId.unsignedLongLongValue]
+        : [NSString stringWithFormat:@"{\"source\":\"%@\",\"requestId\":%llu,\"request\":",
+            source, reqId.unsignedLongLongValue];
+    NSData *prefixData = [prefixStr dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *suffixData = childId
+        ? [NSData dataWithBytes:"}}\n" length:3]
+        : [NSData dataWithBytes:"}\n" length:2];
+    dispatch_async(self.stdoutQueue, ^{
+        if (![self writeRawPrefix:prefixData body:bodyJSON bodyOffset:0 suffix:suffixData]) {
+            [self failAsyncPendingWithId:reqId];
+        }
+    });
+    [self.pendingLock unlock];
 }
 
 - (void)deliverBackgroundEvents:(NSArray *)events target:(NSString *)target targetId:(NSNumber *)targetId {
@@ -3351,6 +3467,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     id bodyToSend = message.body;
     BOOL stripTimelineExport = (main || reader) && invoke && [channel isEqual:@"timeline:export"];
     BOOL stripSaveEml = (main || reader) && invoke && [channel isEqual:@"mail:exportLocalMessage"];
+    BOOL bodySanitized = NO;
     if ((stripTimelineExport || stripSaveEml) && [bodyToSend isKindOfClass:NSDictionary.class]) {
         NSMutableDictionary *sanitizedBody = [bodyToSend mutableCopy];
         if (payloadDict) {
@@ -3367,13 +3484,19 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             sanitizedBody[@"payload"] = sanitizedPayload;
         }
         bodyToSend = sanitizedBody;
+        bodySanitized = YES;
     }
 
-    NSDictionary *request = @{
-        @"source": pdf ? @"receiptPdf" : (translateID ? @"translate" : (identifier ? @"compose" : (reader ? @"reader" : @"main"))),
-        @"request": childID ? @{@"id": childID, @"body": bodyToSend} : bodyToSend
-    };
-    [self sendAsyncRequest:request pending:pending];
+    NSString *sourceName = pdf ? @"receiptPdf" : (translateID ? @"translate" : (identifier ? @"compose" : (reader ? @"reader" : @"main")));
+    if (!bodySanitized) {
+        [self sendAsyncRequestWithSource:sourceName childId:childID bodyJSON:data pending:pending];
+    } else {
+        NSDictionary *request = @{
+            @"source": sourceName,
+            @"request": childID ? @{@"id": childID, @"body": bodyToSend} : bodyToSend
+        };
+        [self sendAsyncRequest:request pending:pending];
+    }
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(__unused WKNavigation *)navigation {
