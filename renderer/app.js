@@ -19733,7 +19733,10 @@ function pumpBodyRefreshes() {
 function acceptBodyAccounts(accounts) {
   const previous = new Map(state.accounts.map(account => [account.id, account.bodyEpoch || 0]));
   state.accounts = Array.isArray(accounts) ? accounts : [];
-  if (state.composeMeta) syncComposeCalendarSlots();
+  if (state.composeMeta) {
+    syncComposeCalendarSlots();
+    syncComposeReplyScope();
+  }
   if (state.composeInboxDraft) {
     if (state.composeInboxPicker && !currentComposeInboxDraft()) invalidateComposeInboxPicker();
     syncComposeInboxButton();
@@ -21113,6 +21116,14 @@ function composePayload(account) {
   if (cc) payload.cc = cc;
   if (bcc) payload.bcc = bcc;
   if (meta.inReplyTo) payload.inReplyTo = meta.inReplyTo;
+  if (Array.isArray(meta.references)) {
+    const references = meta.references
+      .filter(id => typeof id === "string" && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(id))
+      .map(id => id.trim())
+      .filter(Boolean)
+      .join(" ");
+    if (references) payload.references = references;
+  }
   if (meta.threadId) payload.threadId = meta.threadId;
   const files = attachmentPayload(state.composeAttachments);
   if (files.length) payload.attachments = files;
@@ -21156,11 +21167,150 @@ function syncComposeActions() {
   }
   syncComposeInboxButton();
   syncComposeCalendarSlots();
+  syncComposeReplyScope();
   window.morrowMailTemplates?.syncComposeButton();
 }
 
 function composeActionsLocked() {
   return state.composePending || state.composeQueued || state.composeInitializing || !!state.draftWrite?.pending || composeFilesPending();
+}
+
+let composeReplyScopePreview = null;
+
+function composeReplyScopeAvailable() {
+  const meta = state.composeMeta;
+  return ["reply", "all"].includes(meta?.kind) && !!meta.sourceMessageId && isLive(composeAccount())
+    && (!state.draftId || !meta.ordinaryDraftResume) && !state.botDraftReview && !state.composePartialReceipt;
+}
+
+function composeReplyRecipientsEdited() {
+  return state.composeInputVersions?.to > 0 || state.composeInputVersions?.cc > 0
+    || state.composeIdentity?.seeds?.cc?.locked === true
+    || !!$("compose-to-entry")?.value.trim() || !!$("compose-cc-entry")?.value.trim();
+}
+
+function canSwitchComposeReplyScope() {
+  return $("compose").open && $("compose").dataset.closing !== "1" && composeReplyScopeAvailable()
+    && !!state.composeIdentity?.seeds && !state.composeIdentityError && !composeActionsLocked()
+    && !composeReplyRecipientsEdited();
+}
+
+function ownsComposeReplyScopePreview(preview) {
+  const account = composeAccount();
+  const meta = state.composeMeta;
+  return composeReplyScopePreview === preview && canSwitchComposeReplyScope()
+    && preview.session === state.composeSession && preview.accountId === account.id
+    && preview.accountEpoch === (account.bodyEpoch ?? 0) && preview.sourceMessageId === meta.sourceMessageId
+    && preview.kind === meta.kind && preview.fromAddress === meta.fromAddress
+    && preview.current.to === $("compose-to").value && preview.current.cc === $("compose-cc").value
+    && preview.bcc === $("compose-bcc").value && preview.bccEntry === $("compose-bcc-entry").value;
+}
+
+function closeComposeReplyScopePreview(restoreFocus = false) {
+  if (!composeReplyScopePreview) return false;
+  composeReplyScopePreview = null;
+  $("compose-reply-scope-preview").hidden = true;
+  const toggle = $("compose-reply-scope-toggle");
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.removeAttribute("aria-busy");
+  if (restoreFocus) toggle.focus();
+  return true;
+}
+
+function syncComposeReplyScope() {
+  const toggle = $("compose-reply-scope-toggle");
+  if (!toggle) return;
+  if (composeReplyScopePreview && !ownsComposeReplyScopePreview(composeReplyScopePreview)) closeComposeReplyScopePreview();
+  toggle.hidden = !composeReplyScopeAvailable();
+  toggle.disabled = !state.composeIdentity?.seeds || !!state.composeIdentityError || composeActionsLocked();
+  toggle.textContent = state.composeMeta?.kind === "all" ? "Switch to Reply" : "Switch to Reply All";
+}
+
+async function previewComposeReplyScope() {
+  if (closeComposeReplyScopePreview(true)) return;
+  const toggle = $("compose-reply-scope-toggle");
+  toggle.focus();
+  if (!canSwitchComposeReplyScope()) {
+    if (composeReplyScopeAvailable() && composeReplyRecipientsEdited()) {
+      setComposeStatus("To or Cc was edited manually. Adjust recipients directly to keep your changes.", true);
+    }
+    return;
+  }
+  takeRecipientSuggestEscape();
+  const account = composeAccount();
+  const { sourceMessageId, kind, fromAddress } = state.composeMeta;
+  const targetKind = kind === "reply" ? "all" : "reply";
+  const label = targetKind === "all" ? "Reply All" : "Reply";
+  const preview = {
+    session: state.composeSession, accountId: account.id, accountEpoch: account.bodyEpoch ?? 0,
+    sourceMessageId, kind, fromAddress, targetKind, label,
+    current: { to: $("compose-to").value, cc: $("compose-cc").value },
+    bcc: $("compose-bcc").value, bccEntry: $("compose-bcc-entry").value,
+  };
+  composeReplyScopePreview = preview;
+  toggle.setAttribute("aria-busy", "true");
+  setComposeStatus("");
+  try {
+    const context = await call("mail:getComposeContext", { accountId: account.id, sourceMessageId, kind: targetKind, fromAddress });
+    if (!ownsComposeReplyScopePreview(preview)) return;
+    if (!context?.seed) throw new Error("Missing reply recipients.");
+    const policy = window.morrowComposePolicy;
+    const bcc = [preview.bcc, preview.bccEntry].filter(Boolean).join(", ");
+    const bccAddresses = new Set(policy.addresses(bcc));
+    let baseCc = context.seed.cc ?? "";
+    if (bccAddresses.size) {
+      baseCc = policy.splitAddresses(baseCc).filter(recipient => {
+        const address = policy.address(recipient);
+        return address && !bccAddresses.has(address);
+      }).join(", ");
+    }
+    const parties = { to: context.seed.to ?? "", cc: baseCc };
+    const cc = policy.seedRecipients(baseCc, context.defaultCc, [parties.to, bcc], context.selfAddresses);
+    const review = window.morrowComposeRecipientReview;
+    const rows = review.diffRecipients(preview.current, { to: parties.to, cc });
+    preview.target = { parties, cc, context, bcc };
+    const list = $("compose-reply-scope-diff-list");
+    review.paintRows(list, rows);
+    list.hidden = !rows.length;
+    const summary = $("compose-reply-scope-summary");
+    summary.textContent = rows.length ? "Recipient changes for " + label
+      : "To and Cc already match " + label + " for this message.";
+    $("compose-reply-scope-preview").hidden = false;
+    toggle.setAttribute("aria-expanded", "true");
+    if (document.activeElement === toggle && topOpenDialog()?.id === "compose") summary.focus();
+  } catch {
+    if (ownsComposeReplyScopePreview(preview)) {
+      setComposeStatus("Original message recipients are no longer available. Current recipients were kept.", true);
+    }
+  } finally {
+    if (composeReplyScopePreview === preview) {
+      if (!preview.target) closeComposeReplyScopePreview();
+      else toggle.removeAttribute("aria-busy");
+    }
+  }
+}
+
+function applyComposeReplyScope() {
+  const preview = composeReplyScopePreview;
+  if (!preview?.target) return;
+  if (!ownsComposeReplyScopePreview(preview)) {
+    closeComposeReplyScopePreview(true);
+    return;
+  }
+  const { parties, cc, context, bcc } = preview.target;
+  $("compose-to").value = parties.to;
+  $("compose-cc").value = cc;
+  state.composeMeta.kind = preview.targetKind;
+  state.composeMeta.baseTitle = preview.label;
+  state.composeIdentity.kind = preview.targetKind;
+  state.composeIdentity.seeds.cc = { base: parties.cc, locked: false };
+  state.composeShowCc = !!cc.trim();
+  const { session, accountId, accountEpoch, sourceMessageId } = preview;
+  window.morrowComposeRecipientReview.reanchorReply({ session, accountId, accountEpoch, sourceMessageId }, parties, context, bcc);
+  syncComposeRecipientRows();
+  if (!cleanComposeSubjectTitle($("compose-subject").value)) syncComposeWindowTitle();
+  closeComposeReplyScopePreview(true);
+  syncComposeReplyScope();
 }
 
 function syncCompose() {
@@ -23537,6 +23687,9 @@ async function initializeComposeIdentity(fields) {
   if (session !== state.composeSession || edits !== state.composeInputVersions) return;
   if (!context || !context.fromAddress) throw new Error("The mailbox did not return a From address.");
   state.composeMeta.fromAddress = context.fromAddress;
+  if ((kind === "reply" || kind === "all") && Array.isArray(context.seed?.references)) {
+    state.composeMeta.references = context.seed.references;
+  }
   state.composeMeta.fromDisplayName = typeof fields.fromDisplayName === "string"
     ? window.morrowComposePolicy.displayName(fields.fromDisplayName) : context.fromDisplayName || "";
   let parties;
@@ -23610,6 +23763,7 @@ function paintComposeIdentity() {
 
 function changeComposeFrom() {
   if (!state.composeIdentity || state.composePending || state.composeQueued || state.composeInitializing) return;
+  closeComposeReplyScopePreview();
   if (composeCalendarPicker) cancelComposeCalendarSlots();
   const fromAddress = $("compose-from").value;
   const nextId = composeFromAccountId(fromAddress);
@@ -24163,6 +24317,7 @@ async function openCompose(seed) {
   window.morrowComposeDraftTools?.close();
   const fields = seed || {};
   state.composeSession = (state.composeSession || 0) + 1;
+  closeComposeReplyScopePreview();
   resetComposeDrop();
   window.morrowComposeRecipientReview?.reset();
   composeCalendarCaret = null;
@@ -24330,6 +24485,7 @@ function setComposeStatus(text, isError) {
 
 function composeSnapshot() {
   return JSON.stringify({ accountId: state.composeMeta && state.composeMeta.accountId,
+    kind: state.composeMeta?.kind,
     fromAddress: state.composeMeta && state.composeMeta.fromAddress,
     fromDisplayName: state.composeMeta && state.composeMeta.fromDisplayName,
     to: $("compose-to").value, cc: $("compose-cc").value, bcc: $("compose-bcc").value,
@@ -24348,6 +24504,7 @@ async function requestComposeClose() {
     return false;
   }
   if (state.composePending) return false;
+  closeComposeReplyScopePreview();
   if (composeCalendarPicker) await cancelComposeCalendarSlots();
   if (state.composeInboxPicker) await closeComposeInboxPicker();
   if (state.composePdfPreview) closeAttachmentPreview();
@@ -25258,6 +25415,7 @@ function paintPreview(draft) {
 
 function openComposePreview(when, scheduleDescription) {
   if (!composeReady()) return false;
+  closeComposeReplyScopePreview();
   resetComposePreviewAttachmentPromise();
   window.morrowComposeBccRoster?.reset();
   const fields = composeFields();
@@ -37352,6 +37510,14 @@ function wire() {
     }
     if (field === "subject") syncComposeWindowTitle();
   });
+  for (const field of ["to", "cc", "bcc"]) {
+    for (const suffix of ["", "-entry"]) {
+      $("compose-" + field + suffix)?.addEventListener("input", () => closeComposeReplyScopePreview());
+    }
+  }
+  $("compose-reply-scope-toggle")?.addEventListener("click", previewComposeReplyScope);
+  $("compose-reply-scope-apply")?.addEventListener("click", applyComposeReplyScope);
+  $("compose-reply-scope-cancel")?.addEventListener("click", () => closeComposeReplyScopePreview(true));
   $("compose-subject").addEventListener("change", () => syncComposeWindowTitle());
   window.addEventListener("resize", () => {
     if (state.prefs?.layout) applyLayoutPanes(state.prefs.layout);
@@ -37427,6 +37593,7 @@ function wire() {
           return;
         }
         if (takeRecipientSuggestEscape()) return;
+        if (closeComposeReplyScopePreview(true)) return;
         if (composeAiOpen()) {
           dismissComposeAi().catch(() => {});
           return;
@@ -38104,6 +38271,7 @@ function wire() {
     });
   }
   $("compose").addEventListener("close", () => {
+    if (!$("compose").open) closeComposeReplyScopePreview();
     if (!$("compose").open) window.morrowComposeRecipientReview?.reset();
     if (!$("compose").open && composeCalendarPicker) cancelComposeCalendarSlots();
     if (!$("compose").open && state.composeInboxPicker) closeComposeInboxPicker();
