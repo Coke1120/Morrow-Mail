@@ -6,6 +6,13 @@ turn local access on, then choose **Connect MCP**. Existing API/CLI credentials
 and Grok/Hermes proactive webhooks remain supported. No existing grant acquires
 permissions and no webhook is enabled by opening setup or copying configuration.
 
+In **Activity**, filter the latest 8 calls on this computer by bot or outcome.
+Identically named bots have separate filters. Deleted bots keep their short ID,
+and legacy calls with no bot ID appear as **Unattributed**. Routine local
+successes fold together. HTTP 202 and webhook acknowledgements show agent
+completion as unverified. Use **Send receipts** and **Mail change receipts**
+to check provider confirmation.
+
 ## What actually runs
 
 This iteration provides **local stdio**, on the computer running Morrow. The MCP
