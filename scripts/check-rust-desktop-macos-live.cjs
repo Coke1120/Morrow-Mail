@@ -324,11 +324,37 @@ async function checkMacOsPreload() {
   }
 }
 
+function checkSearchOutboxRenderer() {
+  const tempRoot = fs.realpathSync.native(os.tmpdir());
+  const stage = fs.mkdtempSync(path.join(tempRoot, "morrow-search-outbox-assets-"));
+  const profile = fs.mkdtempSync(path.join(tempRoot, "morrow-dev-profile-search-outbox-"));
+  try {
+    for (const name of ["renderer", "shared", "resources", "rust/desktop-macos/src", "rust/desktop-fixture"]) {
+      fs.cpSync(path.join(root, name), path.join(stage, name), { recursive: true });
+    }
+    fs.copyFileSync(path.join(root, "package.json"), path.join(stage, "package.json"));
+    fs.copyFileSync(path.join(__dirname, "check-native-search-outbox-renderer.js"),
+      path.join(stage, "rust/desktop-macos/src/live-smoke.js"));
+    seedSyntheticMailbox(path.join(profile, "mail.sqlite"));
+    execFileSync(binary, [stage, "--live-profile", profile, "--smoke"], {
+      cwd: root, env: { ...env, MORROW_MAIL_SECRETS: "memory" }, stdio: "inherit", timeout: 35_000,
+    });
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
+}
+
 async function main() {
+if (process.argv.includes("--search-outbox-only")) {
+  checkSearchOutboxRenderer();
+  return;
+}
 await checkMacOsPreload();
 run(process.execPath, ["scripts/check-boot-path/feature-catalog.js"]);
 run("cargo", ["build", "--locked", "--manifest-path", manifest, "--bins"]);
 run("cargo", ["test", "--locked", "--manifest-path", manifest]);
+checkSearchOutboxRenderer();
 
 const tempRoot = fs.realpathSync.native(os.tmpdir());
 const profile = fs.mkdtempSync(path.join(tempRoot, "morrow-dev-profile-"));
