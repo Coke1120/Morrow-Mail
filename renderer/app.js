@@ -524,6 +524,8 @@ function paintStatusChrome(expanded) {
   const hasText = !!(status && status.textContent);
   const open = !!expanded && hasText;
   statusExpanded = open;
+  const revealEml = $("eml-export-show");
+  if (revealEml) revealEml.hidden = !open || !revealEml.onclick;
   if (notice && notice.classList) {
     notice.classList.toggle("collapsed", hasText && !open);
     notice.classList.toggle("error", hasText && statusIsError);
@@ -584,6 +586,8 @@ function expandStatus(pin) {
 function showStatus(text, isError) {
   const el = $("status");
   if (!el) return;
+  const revealEml = $("eml-export-show");
+  if (revealEml) revealEml.onclick = null;
   if (undoKind === "read" && text !== undoReceipt) clearUndo();
   const kept = undoKind === "removal" && undoOpIds && undoReceipt;
   el.textContent = kept && text !== undoReceipt ? undoReceipt + (text ? "\n" + text : "") : (text || "");
@@ -751,7 +755,7 @@ function openLocalMessageMenu(messages, x, y, origin, selection, readerBody) {
   appendMenuAction(menu, "Labels…", null, "Local Folders uses folders, not Gmail labels.");
   appendMessageFlagActions(menu, messages);
   appendMenuAction(menu, "Move to trash", () => guard(() => trashLocalMessages(messages)), contextTrashReason(messages));
-  if (messages.length === 1) appendMenuAction(menu, "Save original EML…", () => guard(() => exportLocalMessage(messages[0])));
+  appendEmlExportAction(menu, messages, selection);
   const exportReason = selection && selection.ids.length !== messages.length
     ? "A selected message is unavailable. Select the originals again."
     : messages.length > 50 ? "Select up to 50 local messages." : "";
@@ -1848,9 +1852,24 @@ async function exportLocalMbox(messages) {
   if (result?.saved) showStatus(`${result.count} ${result.count === 1 ? "message" : "messages"} saved as MBOX.`);
 }
 
-async function exportLocalMessage(email) {
-  const result = await call("mail:exportLocalMessage", { accountId: LOCAL_ACCOUNT_ID, emailId: email.id });
-  if (result?.saved) showStatus("Original message saved as EML.");
+function appendEmlExportAction(menu, messages, selection, current = () => true) {
+  const unavailable = selection && selection.ids.length !== messages.length;
+  const reason = unavailable ? "A selected message is unavailable. Select the originals again."
+    : messages.length > 50 ? "Select up to 50 messages."
+    : messages.some(row => row.isDraft || row.outbox) ? "Drafts and Outbox messages cannot be exported." : "";
+  const selectionGuard = () => {
+    if (!current() || (selection && (selection.view !== mailboxViewKey()
+        || state.selectedIds.length !== selection.ids.length
+        || selection.ids.some((id, i) => id !== state.selectedIds[i])))) {
+      throw new Error("The selection changed. Select the originals again.");
+    }
+  };
+  const single = messages.length === 1 && !unavailable;
+  appendMenuAction(menu, single ? "Save original EML…" : "Export selected as EML files…", () => guard(() => {
+    selectionGuard();
+    return single ? window.morrowEmlExport.saveSingle(messages[0])
+      : window.morrowEmlExport.openBatchExport(messages, selectionGuard);
+  }), reason);
 }
 
 function composeAccount() {
@@ -11387,12 +11406,14 @@ function liveReaderEmail(email) {
 
 function renderActions(pane, email) {
   const current = () => liveReaderEmail(email);
+  const saveEml = () => readerButton("export-local", "Save EML", () => window.morrowEmlExport.saveSingle(current()),
+    strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"]));
   if (isLocalMail(email)) {
     const bar = document.createElement("div"); bar.className = "reader-actions";
     bar.append(readerButton("star", email.isStarred ? "Unstar" : "Star", () => toggleStar(current()), starIcon(!!email.isStarred)),
       readerButton("move", "Move locally", () => openLocalTransfer([current()], "move")),
       readerButton("copy-local", "Copy locally", () => openLocalTransfer([current()], "copy"), strokeIcon(["M9 9h12v12H9z", "M5 15H3V3h12v2"])),
-      readerButton("export-local", "Save EML", () => exportLocalMessage(current()), strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"])));
+      saveEml());
     if (!isReaderWindow()) bar.appendChild(openInNewWindowButton(email));
     bar.appendChild(readerButton("trash", readerDeleteLabel(), () => deleteFromReader(current())));
     if (window.morrowCompactMail) {
@@ -11509,6 +11530,7 @@ function renderActions(pane, email) {
   }
   if (!email.isDraft && !isReaderWindow()) bar.appendChild(openInNewWindowButton(email));
   bar.append(besideStar, archive, trash);
+  if (!email.isDraft && !email.outbox) bar.append(saveEml());
   window.morrowSpamBlock?.appendReaderButtons?.(bar, email, { readerButton, strokeIcon });
   bar.append(menus);
   if (email.dsnRedraftAvailable) {
@@ -18216,6 +18238,7 @@ function openOrganizeMenu(email, x, y, origin, { reader = false, body = null } =
   appendMessageFlagActions(menu, context.rows, context.run);
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(context.rows));
   appendMenuAction(menu, "Archive", context.run((rows, current) => contextRemoval(rows, "archive", current)));
+  appendEmlExportAction(menu, context.rows, null, context.current);
   window.morrowSpamBlock?.appendOrganizeActions?.(menu, email, context, { appendMenuAction });
   if (model.outlook.length) appendMenuAction(menu, "Move in Outlook…", context.run((rows, current) => openContextMove(rows, current, "outlook")));
   if (reader) appendGoogleGroupLeaveAction(menu, email);
@@ -18631,6 +18654,7 @@ function openSelectionMenu(x, y, origin) {
   appendMessageFlagActions(menu, messages, context.run);
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(messages));
   appendMenuAction(menu, "Archive", context.run((rows, current) => contextRemoval(rows, "archive", current)));
+  appendEmlExportAction(menu, messages, { ids: state.selectedIds.slice(), view: mailboxViewKey() }, context.current);
   if (oneAccount && model.outlook.length) appendMenuAction(menu, "Move in Outlook…", context.run((rows, current) => openContextMove(rows, current, "outlook")));
   appendMenuAction(menu, "Clear selection", () => commitSelection(clearListSelection()));
   if (model.note && !model.add.length && !model.remove.length && !model.outlook.length) {

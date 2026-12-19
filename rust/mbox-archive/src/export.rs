@@ -57,6 +57,52 @@ pub struct Review<'a> {
     total_bytes: u64,
 }
 
+pub fn sanitize_eml_stem(subject: &str) -> String {
+    static UNSAFE: OnceLock<Regex> = OnceLock::new();
+    let cleaned = UNSAFE
+        .get_or_init(|| Regex::new(r#"[\p{Cc}\p{Cf}\\/:*?"<>|]"#).unwrap())
+        .replace_all(subject, |capture: &regex::Captures<'_>| {
+            if capture[0].len() == 1 && b"\\/:*?\"<>|".contains(&capture[0].as_bytes()[0]) {
+                " "
+            } else {
+                ""
+            }
+        });
+    let title: String = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(['.', ' '])
+        .chars()
+        .take(80)
+        .collect();
+    let title = title.trim_end_matches(['.', ' ']);
+    if title.is_empty() {
+        return "Untitled message".to_owned();
+    }
+    let device = title
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let numbered = device
+        .strip_prefix("COM")
+        .or_else(|| device.strip_prefix("LPT"));
+    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || numbered.is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    {
+        format!("_{title}")
+    } else {
+        title.to_owned()
+    }
+}
+
 fn filename(subject: &str, index: usize) -> String {
     static UNSAFE: OnceLock<Regex> = OnceLock::new();
     let cleaned = UNSAFE
@@ -294,4 +340,17 @@ mod tests {
             Err(Error::Unsupported(1))
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn eml_stem_handles_cross_platform_names_and_unicode() {
+    assert_eq!(sanitize_eml_stem(" . N\u{202e}UL.txt : / ::: "), "_NUL.txt");
+    assert_eq!(
+        sanitize_eml_stem("  報告?  東京\0 | 📬..  "),
+        "報告 東京 📬"
+    );
+    assert_eq!(sanitize_eml_stem(" ...\u{200e}"), "Untitled message");
+    assert_eq!(sanitize_eml_stem("com9.eml"), "_com9.eml");
+    assert_eq!(sanitize_eml_stem(&"界".repeat(81)).chars().count(), 80);
 }

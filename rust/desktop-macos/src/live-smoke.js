@@ -950,6 +950,54 @@ const fallthroughBogusFile = await morrow.invoke("live:smokeWindowAction", {
 assert(fallthroughBogusFile?.ok === true && fallthroughBogusFile.exists === false,
   `Non-panel fallthrough wrote bogus file: ${JSON.stringify(fallthroughBogusFile)}`);
 
+// The live smoke profile's connected rows are cache-only. A confirmed Save panel must
+// reach original validation and refuse those snippets.
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", scratchFilename: "connected-original.eml" });
+const connectedSave = await morrow.invoke("mail:exportLocalMessage", {
+  action: "saveSingle", accountId: "syn-live", emailId: "msg-1", filePath: bogusEmlPath,
+});
+assert(connectedSave?.success === false, `Connected cached snippet was exported: ${JSON.stringify(connectedSave)}`);
+assert(!(await morrow.invoke("live:smokeWindowAction", { action: "readSmokeScratchFile", filename: "connected-original.eml" })).exists,
+  "Connected snippet created an EML file");
+
+const secondRawEml = localRawEml.replace("<loc-smoke@example.invalid>", "<second-smoke@example.invalid>");
+const secondEml = await morrow.invoke("live:smokeWindowAction", {
+  action: "writeSmokeScratchFile", filename: "seed-local-second.eml", content: secondRawEml,
+});
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", paths: [secondEml.path] });
+const secondPick = await morrow.invoke("mail:emlPick");
+const secondJobId = secondPick?.data?.id;
+assert(secondJobId, `Second synthetic EML pick failed: ${JSON.stringify(secondPick)}`);
+await morrow.invoke("mail:mboxStart", { jobId: secondJobId, folderId: "local-folder:archive" });
+await wait(async () => (await morrow.invoke("mail:mboxStatus", { jobId: secondJobId }))?.data?.status === "completed",
+  "Second synthetic EML never completed", 120);
+const batchList = await morrow.invoke("mail:listFromCache", { accountId: "__morrow_local__", folderId: "local-folder:archive" });
+const secondLocal = batchList.data.emails.find(row => row.id !== localMsgId && row.subject === "Local Reader Smoke");
+assert(secondLocal, "Second synthetic original is missing");
+const batchReview = await morrow.invoke("mail:exportLocalMessage", {
+  action: "reviewBatch",
+  items: [localMsgId, secondLocal.id].map(emailId => ({ accountId: "__morrow_local__", emailId })),
+});
+const sessionId = batchReview?.data?.sessionId;
+assert(sessionId, `Batch EML review failed: ${JSON.stringify(batchReview)}`);
+const directory = seedEmlExport.path.slice(0, seedEmlExport.path.lastIndexOf("/"));
+const injectedFolder = await morrow.invoke("mail:exportLocalMessage", { action: "chooseBatchFolder", sessionId, directory });
+assert(injectedFolder?.success === false, "Renderer supplied an EML batch directory");
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", directory });
+const chosenFolder = await morrow.invoke("mail:exportLocalMessage", { action: "chooseBatchFolder", sessionId });
+assert(chosenFolder?.data?.ready === true, `Native EML folder picker failed: ${JSON.stringify(chosenFolder)}`);
+const firstBatch = await morrow.invoke("mail:exportLocalMessage", { action: "exportBatchItem", sessionId, index: 0, directory: bogusEmlPath });
+const secondBatch = await morrow.invoke("mail:exportLocalMessage", { action: "exportBatchItem", sessionId, index: 1 });
+assert(firstBatch?.data?.filename === "Local Reader Smoke.eml" && secondBatch?.data?.filename === "Local Reader Smoke (1).eml",
+  `EML batch collision handling failed: ${JSON.stringify([firstBatch, secondBatch])}`);
+const batchBytes = await morrow.invoke("live:smokeWindowAction", { action: "readSmokeScratchFile", filename: secondBatch.data.filename });
+assert(batchBytes.content === secondRawEml, "EML batch did not preserve original bytes");
+const batchReveal = await morrow.invoke("mail:exportLocalMessage", { action: "reveal", token: secondBatch.data.savedLocation.token });
+const batchShell = await morrow.invoke("live:smokeWindowAction", { action: "lastShellAction" });
+assert(batchReveal?.data?.revealed === true && batchShell?.channel === "mail:exportLocalMessage"
+  && batchShell.kind === "selectInFolder" && batchShell.path === secondBatch.data.path,
+  `Unexpected EML reveal action: ${JSON.stringify(batchShell)}`);
+
 // Verify macOS attachment reveal/external-open fail-closed shell guards and attachedSheet close guard
 await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", scratchFilename: "saved-notes.txt" });
 const dlOk = await morrow.invoke("mail:downloadAttachment", {

@@ -14425,3 +14425,290 @@ fn ball_in_court_semantic_overview_checks_current_thread_and_consent() {
         assert_eq!(ids, "b");
     }
 }
+
+#[test]
+fn original_eml_export_across_mailboxes_preserves_bytes_and_local_store() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{Ipv4Addr, TcpListener},
+        time::Duration,
+    };
+
+    const ORIGINAL: &[u8] = concat!(
+        "From: Sender <sender@fixture.invalid>\r\nSubject: =?UTF-8?B?UsOpc3Vtw6k=?=\r\n",
+        "Date: Sat, 19 Dec 2026 10:00:00 +0000\r\n",
+        "Content-Type: multipart/mixed; boundary=fixture\r\n\r\n",
+        "--fixture\r\nContent-Type: text/plain\r\n\r\nSynthetic original.\r\n",
+        "--fixture\r\nContent-Type: application/octet-stream\r\n",
+        "Content-Disposition: attachment; filename=bytes.bin\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAAH+/w==\r\n--fixture--\r\n",
+    )
+    .as_bytes();
+    const INCOMPLETE: &[u8] = b"From: sender@fixture.invalid\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\n\r\nMissing close.";
+    const FALLBACK_IMAP_LIMIT: usize = 64 * 1024 * 1024;
+
+    let profile = temp_profile();
+    let root = profile.path().canonicalize().unwrap();
+    let export_dir = root.join("exports");
+    std::fs::create_dir(&export_dir).unwrap();
+    let imap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let gmail = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let _env = acquire_action_loopback_guard(imap.local_addr().unwrap().port());
+    let old_client = std::env::var_os("MORROW_GOOGLE_OAUTH_JSON");
+    struct ResetClient(Option<std::ffi::OsString>);
+    impl Drop for ResetClient {
+        fn drop(&mut self) {
+            if let Some(value) = self.0.take() {
+                std::env::set_var("MORROW_GOOGLE_OAUTH_JSON", value);
+            } else {
+                std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+            }
+        }
+    }
+    let _client = ResetClient(old_client);
+    std::env::set_var("MORROW_GOOGLE_OAUTH_JSON",
+        json!({ "installed": { "client_id": "eml-fixture.apps.googleusercontent.com", "client_secret": "fixture" } }).to_string());
+    std::env::set_var("MORROW_MAIL_TEST_LOOPBACK_JSON", json!({
+        "imapPort": imap.local_addr().unwrap().port(), "gmailPort": gmail.local_addr().unwrap().port(),
+        "nowMs": 1_700_000_100_000_i64,
+    }).to_string());
+
+    let mut effects = TestEffects::default();
+    effects
+        .write_secret("imap-eml", "synthetic-password")
+        .unwrap();
+    effects.write_secret("gmail-eml", &json!({
+        "provider": "google", "purpose": "imap", "googleClientId": "eml-fixture.apps.googleusercontent.com",
+        "accessToken": "synthetic-token", "refreshToken": "synthetic-refresh",
+        "grantedScopes": "https://www.googleapis.com/auth/gmail.modify", "expiresAtMs": 9_999_999_999_999_i64,
+    }).to_string()).unwrap();
+    super::mail_schema::ensure_live_mail_db(&effects, &root).unwrap();
+    {
+        let db = Connection::open(root.join(MAIL_DB)).unwrap();
+        db.execute_batch("
+            INSERT INTO accounts (id,email,username,profile,imap_host,imap_port,imap_tls,auth_kind,mail_transport,gmail_generation,label)
+            VALUES ('gmail-eml','gmail@fixture.invalid','gmail@fixture.invalid','gmail','imap.gmail.com',993,1,'oauth2','gmail_api',1,'Gmail fixture'),
+                   ('imap-eml','imap@fixture.invalid','imap@fixture.invalid','custom','127.0.0.1',143,0,'password','imap',NULL,'IMAP fixture');
+            INSERT INTO folders (account_id,path,name,well_known,provider_id,uid_validity)
+            VALUES ('gmail-eml','INBOX','Inbox','inbox','INBOX',7),('imap-eml','INBOX','Inbox','inbox',NULL,7);
+            INSERT INTO messages (id,account_id,folder_path,uid,uid_validity,gmail_id,subject,from_addr,date_iso,is_draft,draft_pending)
+            VALUES ('gmail-original','gmail-eml','INBOX',1,7,'gmail-original','Résumé','Sender','2026-12-19T10:00:00Z',0,0),
+                   ('imap-original','imap-eml','INBOX',1,7,NULL,'Résumé','Sender','2026-12-19T10:00:00Z',0,0),
+                   ('incomplete','imap-eml','INBOX',2,7,NULL,'Incomplete','Sender','2026-12-19T10:00:00Z',0,0),
+                   ('oversize','imap-eml','INBOX',3,7,NULL,'Oversize','Sender','2026-12-19T10:00:00Z',0,0),
+                   ('draft','imap-eml','INBOX',4,7,NULL,'Draft','Sender','2026-12-19T10:00:00Z',0,1);
+        ").unwrap();
+    }
+
+    let gmail_thread = std::thread::spawn(move || {
+        use std::io::Read;
+        const RAW: &str = "RnJvbTogU2VuZGVyIDxzZW5kZXJAZml4dHVyZS5pbnZhbGlkPg0KU3ViamVjdDogPT9VVEYtOD9CP1VzT3BjM1Z0dzZrPT89DQpEYXRlOiBTYXQsIDE5IERlYyAyMDI2IDEwOjAwOjAwICswMDAwDQpDb250ZW50LVR5cGU6IG11bHRpcGFydC9taXhlZDsgYm91bmRhcnk9Zml4dHVyZQ0KDQotLWZpeHR1cmUNCkNvbnRlbnQtVHlwZTogdGV4dC9wbGFpbg0KDQpTeW50aGV0aWMgb3JpZ2luYWwuDQotLWZpeHR1cmUNCkNvbnRlbnQtVHlwZTogYXBwbGljYXRpb24vb2N0ZXQtc3RyZWFtDQpDb250ZW50LURpc3Bvc2l0aW9uOiBhdHRhY2htZW50OyBmaWxlbmFtZT1ieXRlcy5iaW4NCkNvbnRlbnQtVHJhbnNmZXItRW5jb2Rpbmc6IGJhc2U2NA0KDQpBQUgrL3c9PQ0KLS1maXh0dXJlLS0NCg";
+        let body = json!({ "id": "gmail-original", "raw": RAW }).to_string();
+        for _ in 0..2 {
+            let (mut stream, _) = gmail.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = vec![0; 4096];
+            let n = stream.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..n])
+                .contains("/messages/gmail-original?format=raw"));
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        }
+    });
+    let imap_thread = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = imap.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            stream.write_all(b"* OK Synthetic IMAP\r\n").unwrap();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() != 0 {
+                let mut words = line.split_whitespace();
+                let tag = words.next().unwrap();
+                match words.next() {
+                    Some("LOGIN") => write!(stream, "{tag} OK LOGIN\r\n").unwrap(),
+                    Some("SELECT") => {
+                        write!(stream, "* OK [UIDVALIDITY 7]\r\n{tag} OK SELECT\r\n").unwrap()
+                    }
+                    Some("UID") => {
+                        assert_eq!(words.next(), Some("FETCH"));
+                        let uid = words.next().unwrap();
+                        let raw = if uid == "1" { ORIGINAL } else { INCOMPLETE };
+                        let size = if uid == "3" {
+                            FALLBACK_IMAP_LIMIT + 1
+                        } else {
+                            raw.len()
+                        };
+                        write!(
+                            stream,
+                            "* 1 FETCH (UID {uid} RFC822.SIZE {size} BODY[] {{{size}}}\r\n"
+                        )
+                        .unwrap();
+                        if uid != "3" {
+                            stream.write_all(raw).unwrap();
+                            write!(stream, ")\r\n{tag} OK FETCH\r\n").unwrap();
+                        }
+                        break;
+                    }
+                    _ => panic!("Unexpected synthetic IMAP command {line:?}"),
+                }
+                line.clear();
+            }
+        }
+    });
+
+    let core = LiveCore::new(root.clone(), effects).unwrap();
+    let eml = |window, payload, authorized| {
+        core.reply_for_key_with_shell_save_auth(
+            window,
+            &json!({
+                "channel": "mail:exportLocalMessage", "payload": payload,
+            }),
+            authorized,
+        )
+    };
+    let reader = WindowKey::Reader(42);
+    core.with_state(|state| {
+        state.reader_seed = Some(json!({ "accountId": "gmail-eml", "messageId": "gmail-original" }))
+    });
+    assert_eq!(
+        eml(
+            reader,
+            json!({ "accountId": "imap-eml", "emailId": "imap-original" }),
+            false
+        )["error"],
+        "Unknown message"
+    );
+    let single_path = root.join("reader.eml");
+    let single = eml(
+        reader,
+        json!({
+            "accountId": "gmail-eml", "emailId": "gmail-original", "filePath": single_path,
+        }),
+        true,
+    );
+    assert_eq!(single["value"]["data"]["saved"], true, "{single}");
+    assert_eq!(std::fs::read(&single_path).unwrap(), ORIGINAL);
+    assert!(
+        !root.join("local-folders.sqlite").exists(),
+        "connected export created a local archive"
+    );
+    let reveal =
+        json!({ "action": "reveal", "token": single["value"]["data"]["savedLocation"]["token"] });
+    assert_eq!(
+        eml(reader, reveal.clone(), false)["value"]["data"]["revealed"],
+        true
+    );
+    assert_eq!(
+        eml(WindowKey::Reader(43), reveal.clone(), false)["value"]["success"],
+        false
+    );
+    assert_eq!(
+        eml(WindowKey::Main, reveal, false)["value"]["success"],
+        false
+    );
+
+    let import = |path: &Path| {
+        let picked = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:emlPick", "payload": { "paths": [path] } }),
+        );
+        assert_eq!(picked["value"]["success"], true, "{picked}");
+        let id = &picked["value"]["data"]["id"];
+        core.reply(Window::Main, &json!({ "channel": "mail:mboxStart", "payload": { "jobId": id, "folderId": "local-folder:archive" } }));
+        for _ in 0..200 {
+            let status = core.reply(
+                Window::Main,
+                &json!({ "channel": "mail:mboxStatus", "payload": { "jobId": id } }),
+            );
+            if status["value"]["data"]["status"] == "completed" {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("Synthetic EML import did not complete");
+    };
+    assert_eq!(import(&single_path)["value"]["data"]["imported"], 1);
+    let local_db = Connection::open(root.join("local-folders.sqlite")).unwrap();
+    let (local_id, imported_raw): (String, Vec<u8>) = local_db
+        .query_row("SELECT id, raw FROM messages", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(imported_raw, ORIGINAL);
+    drop(local_db);
+    let local_db_before = std::fs::read(root.join("local-folders.sqlite")).unwrap();
+
+    let hard_link = root.join("hard-link.eml");
+    std::fs::hard_link(&single_path, &hard_link).unwrap();
+    let refused = eml(
+        WindowKey::Main,
+        json!({ "accountId": "__morrow_local__", "emailId": local_id, "filePath": hard_link }),
+        true,
+    );
+    assert_eq!(refused["value"]["success"], false, "{refused}");
+    assert_eq!(std::fs::read(&hard_link).unwrap(), ORIGINAL);
+    assert_eq!(std::fs::read(&single_path).unwrap(), ORIGINAL);
+    std::fs::remove_file(hard_link).unwrap();
+
+    let review = eml(
+        WindowKey::Main,
+        json!({ "action": "reviewBatch", "items": [
+        { "accountId": "gmail-eml", "emailId": "gmail-original" },
+        { "accountId": "imap-eml", "emailId": "imap-original" },
+        { "accountId": "__morrow_local__", "emailId": local_id },
+        { "accountId": "imap-eml", "emailId": "incomplete" },
+        { "accountId": "imap-eml", "emailId": "oversize" },
+    ] }),
+        false,
+    );
+    let data = &review["value"]["data"];
+    assert_eq!(data["items"][0]["maxBytes"], 35 * 1024 * 1024, "{review}");
+    assert_eq!(data["items"][1]["maxBytes"], FALLBACK_IMAP_LIMIT);
+    assert_eq!(data["items"][2]["cachedSize"], ORIGINAL.len());
+    assert_eq!(data["totalKnownBytes"], ORIGINAL.len());
+    let session = &data["sessionId"];
+    let folder =
+        json!({ "action": "chooseBatchFolder", "sessionId": session, "directory": export_dir });
+    assert_eq!(
+        eml(WindowKey::Main, folder.clone(), false)["value"]["success"],
+        false
+    );
+    assert_eq!(
+        eml(WindowKey::Main, folder, true)["value"]["data"]["ready"],
+        true
+    );
+    let write = |index| {
+        eml(
+            WindowKey::Main,
+            json!({ "action": "exportBatchItem", "sessionId": session, "index": index, "directory": root }),
+            false,
+        )
+    };
+    std::fs::write(export_dir.join("Résumé.eml"), b"keep this").unwrap();
+    for (index, expected) in ["Résumé (1).eml", "Résumé (2).eml", "Résumé (3).eml"]
+        .iter()
+        .enumerate()
+    {
+        let reply = write(index);
+        assert_eq!(reply["value"]["data"]["filename"], *expected, "{reply}");
+        assert_eq!(std::fs::read(export_dir.join(expected)).unwrap(), ORIGINAL);
+    }
+    for index in [3, 4] {
+        assert_eq!(write(index)["value"]["success"], false);
+    }
+    assert_eq!(
+        std::fs::read(export_dir.join("Résumé.eml")).unwrap(),
+        b"keep this"
+    );
+    assert_eq!(std::fs::read_dir(&export_dir).unwrap().count(), 4);
+    assert_eq!(
+        std::fs::read(root.join("local-folders.sqlite")).unwrap(),
+        local_db_before
+    );
+    gmail_thread.join().unwrap();
+    imap_thread.join().unwrap();
+}

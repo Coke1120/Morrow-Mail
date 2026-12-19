@@ -3892,10 +3892,12 @@ assert.ok(!translateScripts.includes("./compose-recipient-move.js"), "Translate 
 assert.ok(
   readerScripts.includes("./timeline.js")
   && readerScripts.includes("./forward-originals.js")
-  && readerScripts.includes("./sent-followup.js"),
-  "Reader role must load timeline, forward-originals, and sent-followup scripts",
+  && readerScripts.includes("./sent-followup.js")
+  && readerScripts.indexOf("./eml-export.js") >= 0
+  && readerScripts.indexOf("./eml-export.js") < readerScripts.indexOf("./app.js"),
+  "Reader role must load timeline, forward-originals, sent-followup and EML export scripts before app.js",
 );
-for (const readerOnly of ["./timeline.js", "./forward-originals.js", "./sent-followup.js"]) {
+for (const readerOnly of ["./timeline.js", "./forward-originals.js", "./sent-followup.js", "./eml-export.js"]) {
   assert.ok(!composeScripts.includes(readerOnly), `Compose role must skip ${readerOnly}`);
 }
 for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js"]) {

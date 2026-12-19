@@ -1357,8 +1357,26 @@ fn dispatch_or_record_shell_action(
     }
 }
 
+fn native_save_authorized(
+    channel: &str,
+    dialog: &NativeDialogKind,
+    outcome: &NativeDialogOutcome,
+) -> bool {
+    matches!(outcome, NativeDialogOutcome::SinglePath(_))
+        && match channel {
+            "timeline:export" => matches!(dialog, NativeDialogKind::SaveFile { .. }),
+            "mail:exportLocalMessage" => matches!(
+                dialog,
+                NativeDialogKind::SaveFile { .. } | NativeDialogKind::PickFolder
+            ),
+            _ => false,
+        }
+}
+
 fn extract_reveal_token(source: Source, channel: &str, request: &Value) -> Option<String> {
-    if matches!(source, Source::Main | Source::Reader(_)) && channel == "mail:revealSavedAttachment"
+    if matches!(source, Source::Main | Source::Reader(_))
+        && (channel == "mail:revealSavedAttachment"
+            || (channel == "mail:exportLocalMessage" && request["payload"]["action"] == "reveal"))
     {
         request
             .get("payload")
@@ -1402,6 +1420,7 @@ fn finalize_bridge_reply(
     shell_lifecycle: ShellLifecycle,
     quit_guard: &mut QuitGuard,
     saved_locations: &mut SavedLocationLru,
+    eml_locations: &mut SavedLocationLru,
     active_dialogs: &mut ActiveDialogTracker,
     pending_main_exit: &mut bool,
     fail_next_shell_action: &mut bool,
@@ -1609,9 +1628,16 @@ fn finalize_bridge_reply(
                     id,
                 );
             }
-        } else if channel == "mail:revealSavedAttachment" {
+        } else if channel == "mail:revealSavedAttachment"
+            || (channel == "mail:exportLocalMessage" && reveal_token.is_some())
+        {
+            let locations = if channel == "mail:exportLocalMessage" {
+                eml_locations
+            } else {
+                saved_locations
+            };
             if let Some(action) =
-                resolve_reveal_saved_reply(&mut reply, saved_locations, reveal_token.as_deref())
+                resolve_reveal_saved_reply(&mut reply, locations, reveal_token.as_deref())
             {
                 defer_shell_reply = dispatch_or_record_shell_action(
                     channel,
@@ -1626,7 +1652,10 @@ fn finalize_bridge_reply(
                     id,
                 );
             }
-        } else if channel == "mail:downloadAttachment" {
+        } else if matches!(
+            channel,
+            "mail:downloadAttachment" | "mail:exportLocalMessage"
+        ) {
             if let Some(data) = reply
                 .get("value")
                 .filter(|v| v.get("success") == Some(&Value::Bool(true)))
@@ -1644,7 +1673,12 @@ fn finalize_bridge_reply(
                     .filter(|s| !s.is_empty())
                     .and_then(|raw| normalize_clean_path(Path::new(raw)));
                 if let (Some(tok), Some(path)) = (token, saved_path) {
-                    saved_locations.insert(tok.to_owned(), path);
+                    let locations = if channel == "mail:exportLocalMessage" {
+                        eml_locations
+                    } else {
+                        saved_locations
+                    };
+                    locations.insert(tok.to_owned(), path);
                 }
             }
         }
@@ -2207,6 +2241,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut shell_lifecycle = ShellLifecycle::default();
     let mut quit_guard = QuitGuard::default();
     let mut saved_locations = SavedLocationLru::default();
+    let mut eml_locations = SavedLocationLru::default();
     let mut active_dialogs = ActiveDialogTracker::default();
     let mut dialog_seq: u64 = 0;
     let mut pending_main_close = false;
@@ -2666,6 +2701,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     shell_lifecycle,
                     &mut quit_guard,
                     &mut saved_locations,
+                    &mut eml_locations,
                     &mut active_dialogs,
                     &mut pending_main_exit,
                     &mut fail_next_shell_action,
@@ -2725,9 +2761,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         _ => None,
                     };
                     let mut deferred = false;
-                    let shell_save_authorized = matches!(spec, NativeDialogKind::SaveFile { .. })
-                        && channel == "timeline:export"
-                        && matches!(outcome, NativeDialogOutcome::SinglePath(_));
+                    let shell_save_authorized = native_save_authorized(&channel, &spec, &outcome);
                     let reply = match apply_dialog_outcome(&spec, &request, outcome) {
                         Ok(next_request) => dispatch_standard_backend(
                             &mut backend,
@@ -2777,6 +2811,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             shell_lifecycle,
                             &mut quit_guard,
                             &mut saved_locations,
+                            &mut eml_locations,
                             &mut active_dialogs,
                             &mut pending_main_exit,
                             &mut fail_next_shell_action,
@@ -3111,13 +3146,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             .pop_front()
                                             .unwrap_or_default();
                                         let outcome = parse_smoke_native_panel(&spec, &sim);
-                                        let shell_save_authorized =
-                                            matches!(spec, NativeDialogKind::SaveFile { .. })
-                                                && channel == "timeline:export"
-                                                && matches!(
-                                                    outcome,
-                                                    NativeDialogOutcome::SinglePath(_)
-                                                );
+                                        let shell_save_authorized = native_save_authorized(channel, &spec, &outcome);
                                         match apply_dialog_outcome(&spec, &request, outcome) {
                                             Ok(next_request) => dispatch_standard_backend(
                                                 &mut backend,
@@ -3562,6 +3591,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     shell_lifecycle,
                     &mut quit_guard,
                     &mut saved_locations,
+                    &mut eml_locations,
                     &mut active_dialogs,
                     &mut pending_main_exit,
                     &mut fail_next_shell_action,
