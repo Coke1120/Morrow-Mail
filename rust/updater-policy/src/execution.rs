@@ -1094,6 +1094,20 @@ where
             assert_dir_identity(target, candidate_id).map_err(|_| RECOVERY_REQUIRED)?;
             assert_absent(&failed_candidate).map_err(|_| RECOVERY_REQUIRED)?;
 
+            write_journal(
+                staging,
+                JournalEntry {
+                    state: "swapping",
+                    version: manifest.version(),
+                    target,
+                    sha256: manifest.sha256(),
+                    size: manifest.size(),
+                    bytes_written: manifest.size(),
+                    reason: Some("rollback-in-progress"),
+                },
+            )
+            .map_err(|_| RECOVERY_REQUIRED)?;
+
             rename_fn(target, &failed_candidate).map_err(|_| RECOVERY_REQUIRED)?;
             assert_absent(target).map_err(|_| RECOVERY_REQUIRED)?;
             rename_fn(&backup, target).map_err(|_| RECOVERY_REQUIRED)?;
@@ -3417,6 +3431,68 @@ mod tests {
             let journal = read_journal(&staging, test_process_uid(&case_dir)).unwrap();
             assert_eq!(journal["state"].as_str(), Some("rolled-back"));
             assert_eq!(journal["reason"].as_str(), Some("pre-launch-swap-error"));
+        }
+
+        // 3. Unhealthy candidate rollback fails after moving candidate out of target ->
+        //    journal must transition to state == "swapping" ("rollback-in-progress") so
+        //    recover_interrupted_swap / next execute_signed_update automatically restores 1.0.0.
+        for via_execute in [false, true] {
+            let label = if via_execute {
+                "unhealthy-interrupted-rollback-execute"
+            } else {
+                "unhealthy-interrupted-rollback-direct"
+            };
+            let (case_dir, target, staging, staged) = setup_case(label);
+            let mut step = 0usize;
+            let err = replace_and_verify_with_rename(
+                &target,
+                &staged,
+                &staging,
+                &manifest,
+                |_, _| HealthStatus::Unhealthy("smoke-failed".to_owned()),
+                |from, to| {
+                    step += 1;
+                    match step {
+                        1..=3 => fs::rename(from, to),
+                        4 => Err(io::Error::other("injected unhealthy rollback failure")),
+                        _ => unreachable!("unexpected rename step {step}"),
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, RECOVERY_REQUIRED);
+            assert_eq!(err.code, Some("UPDATE_RECOVERY_REQUIRED"));
+            assert!(fs::symlink_metadata(&target).is_err());
+            assert_eq!(
+                fs::read(staging.join("previous.app/Contents/version.txt")).unwrap(),
+                b"1.0.0"
+            );
+            assert_eq!(
+                fs::read(staging.join("failed-candidate.app/Contents/version.txt")).unwrap(),
+                b"2.0.0"
+            );
+
+            let uid = test_process_uid(&case_dir);
+            let journal = read_journal(&staging, uid).unwrap();
+            assert_eq!(journal["state"].as_str(), Some("swapping"));
+            assert_eq!(journal["reason"].as_str(), Some("rollback-in-progress"));
+
+            let recovered = if via_execute {
+                run_test_update(&target, &zip_path, &manifest_bytes, &sig, &key).unwrap()
+            } else {
+                recover_interrupted_swap(&target, &staging, "darwin").unwrap()
+            };
+            assert_eq!(recovered.status, ExecutionStatus::RecoveredRollback);
+            assert_eq!(
+                fs::read(target.join("Contents/version.txt")).unwrap(),
+                b"1.0.0"
+            );
+            let post_journal = read_journal(&staging, uid).unwrap();
+            assert_eq!(post_journal["state"].as_str(), Some("rolled-back"));
+            assert_eq!(
+                post_journal["reason"].as_str(),
+                Some("interrupted-swap-recovered")
+            );
         }
 
         let _ = fs::remove_dir_all(&root);
