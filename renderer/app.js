@@ -5750,12 +5750,17 @@ function commitPickerSignature(body, previous, next) {
   return { body: applySignature(body, previous, text), previous: text ? text : String(previous || "") };
 }
 
+function shouldSkipAutoReplySignature(accountId, kind, settings) {
+  return (kind === "reply" || kind === "all")
+    && window.morrowComposePolicy.accountSettings(settings, { id: accountId }).skipReplySignatures === true;
+}
+
 function applyFromSignature(input) {
   const source = input || {};
   const body = String(source.body || "");
   const previous = String(source.previous || "");
   if (!source.follows || !source.pack) return { body, previous, applied: false, pickerId: null };
-  const id = chosenSignatureId(source.pack, source.accountId, source.policyDomain);
+  const id = source.skipAuto ? "" : chosenSignatureId(source.pack, source.accountId, source.policyDomain);
   const rows = Array.isArray(source.rows) ? source.rows : signatureRows(source.pack);
   const match = id ? rows.find((row) => String(row.id) === String(id)) : null;
   const next = match ? signaturePlain(match) : "";
@@ -22330,8 +22335,9 @@ async function fillSignatures(preserveBody, fromChange = false) {
     if (identity) identity.signatureFollowsFrom = false;
     return;
   }
-  const id = chosenSignatureId(pack, accountId, identity && identity.policyDomain);
-  const match = rows.find((row) => String(row.id) === id);
+  const skipAuto = shouldSkipAutoReplySignature(accountId, identity?.kind || state.composeMeta?.kind, identity?.settings);
+  const id = skipAuto ? "" : chosenSignatureId(pack, accountId, identity?.policyDomain);
+  const match = id ? rows.find((row) => String(row.id) === id) : null;
   select.value = match ? String(match.id) : "";
   const text = signaturePlain(match);
   commitComposeSignature(state.signatureText, text, match ? signatureMarkup(match) : "");
@@ -23595,7 +23601,7 @@ function toggleComposeQuoteCollapse() {
 }
 
 // shortcut: the same address on two mailboxes stays with the current one; give options distinct values if both copies must be selectable.
-function composeFromChoices(activeSendAs) {
+function composeFromChoices(context) {
   const activeId = state.composeMeta && state.composeMeta.accountId;
   const live = [];
   for (const account of state.accounts) if (isLive(account)) live.push(account);
@@ -23603,7 +23609,9 @@ function composeFromChoices(activeSendAs) {
   const seen = new Set();
   const groups = [];
   for (const account of live) {
-    const source = account.id === activeId && Array.isArray(activeSendAs) ? activeSendAs : (account.sendAs || []);
+    const source = account.id === activeId && Array.isArray(context?.sendAs)
+      ? context.sendAs
+      : account.sendAs?.length ? account.sendAs : window.morrowComposePolicy.identities(account, context?.settings);
     const options = [];
     for (const row of source) {
       const email = row && row.email;
@@ -23616,23 +23624,11 @@ function composeFromChoices(activeSendAs) {
   return groups;
 }
 
-function composeFromAccountId(email) {
-  const activeId = state.composeMeta && state.composeMeta.accountId;
-  const identity = state.composeIdentity && state.composeIdentity.sendAs;
-  if ((identity || []).some((row) => row && row.email === email)) return activeId;
-  for (const account of state.accounts) {
-    if (!isLive(account) || account.id === activeId) continue;
-    if ((account.sendAs || []).some((row) => row && row.email === email)) return account.id;
-  }
-  return activeId;
-}
-
 function paintComposeFromPicker(context) {
   const picker = $("compose-from");
-  const rows = context && context.sendAs || [];
   picker.replaceChildren();
   const listed = new Set();
-  for (const group of composeFromChoices(rows)) {
+  for (const group of composeFromChoices(context)) {
     const shell = document.createElement("optgroup");
     shell.label = group.label;
     const nested = typeof shell.appendChild === "function";
@@ -23765,8 +23761,9 @@ function changeComposeFrom() {
   if (!state.composeIdentity || state.composePending || state.composeQueued || state.composeInitializing) return;
   closeComposeReplyScopePreview();
   if (composeCalendarPicker) cancelComposeCalendarSlots();
-  const fromAddress = $("compose-from").value;
-  const nextId = composeFromAccountId(fromAddress);
+  const picker = $("compose-from");
+  const fromAddress = picker.value;
+  const nextId = picker.selectedOptions[0]?.dataset.accountId;
   if (nextId && state.composeMeta && nextId !== state.composeMeta.accountId) return switchComposeMailbox(nextId, fromAddress);
   const context = state.composeIdentity;
   state.composeMeta.fromAddress = fromAddress;
@@ -23786,6 +23783,7 @@ function changeComposeFrom() {
   }
   const signature = applyFromSignature({
     follows: context.signatureFollowsFrom && untouched,
+    skipAuto: shouldSkipAutoReplySignature(account?.id, context.kind, context.settings),
     body: $("compose-body").value,
     previous: state.signatureText,
     pack: state.signaturePack,
