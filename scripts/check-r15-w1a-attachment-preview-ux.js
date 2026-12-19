@@ -398,7 +398,7 @@ async function testWindowsPreloadLargeAttachmentChannels() {
     ipc: {
       postMessage(message) {
         const [id, body] = JSON.parse(message);
-        const request = JSON.parse(body);
+        const request = typeof body === "string" ? JSON.parse(body) : body;
         calls.push({ id, ...request });
         if (id) win.__morrowFixtureReply(id, { value: { success: true, data: {} } });
       },
