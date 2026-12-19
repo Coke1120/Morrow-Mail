@@ -1906,6 +1906,7 @@
               <input id="brain-compose-from" type="email" placeholder="Defaults to the provider's preferred address" disabled />
               <div class="row">
                 <button type="button" class="ghost" id="brain-compose-signatures">Signatures</button>
+                <label class="check" for="brain-compose-skip-reply-signatures"><input id="brain-compose-skip-reply-signatures" type="checkbox" disabled /> Skip automatic signature in replies</label>
               </div>
               <details class="settings-disclosure" id="brain-compose-advanced">
                 <summary>Advanced</summary>
@@ -1922,6 +1923,7 @@
               </details>
               <details class="settings-disclosure" id="brain-compose-how">
                 <summary>How this works</summary>
+                <p class="hint">With this option on, Reply and Reply All start with No signature. New messages still use the default signature, and you can pick a signature while composing.</p>
                 <p class="hint" id="compose-signature-switch-help">Changing the From mailbox preserves body formatting and links. A signature you edited stays as written; only untouched automatic signatures follow the new mailbox, including multiline HTML signatures and a mailbox with no signature.</p>
                 <p class="hint">Default CC comes from the address that received a reply or forward, or from From on new mail. Review recipients before sending. Names are used only by Morrow. Gmail names are the default when discovered; refreshing addresses keeps your overrides and does not change Gmail settings or list every domain or plus address. Names can include punctuation and Unicode. A resumed draft keeps its exact From address. Scheduled delivery removes an unchanged source draft; later edits remain saved. Clear a name for address-only sending, or use the default name to remove an override. Saved drafts and scheduled mail keep the name they were given. Switching From selects that identity's current name. Your provider or the recipient's contacts may change the final display.</p>
                 <p class="hint">Add only addresses belonging to the mailbox selected above. Gmail must verify send-as aliases; Outlook needs send-as permission. Your SMTP provider may restrict the From address. The fallback domain is only the CC list. BCC and signatures still use the From domain. Clearing or editing CC keeps that choice for the rest of the composition. Clearing or editing BCC does the same for BCC. The two fields lock separately. Resumed drafts keep their saved recipients.</p>

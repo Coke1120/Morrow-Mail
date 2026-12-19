@@ -131,7 +131,21 @@ pub fn normalize_settings(input: &Value) -> Result<Value, String> {
         {
             return Err("Enter a valid preferred From address and default CC domain.".into());
         }
-        let mut mapping = json!({ "aliases": aliases, "preferredFromAddress": preferred, "defaultDomain": default_domain });
+        let skip_reply_signatures = match value.get("skipReplySignatures") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            _ => {
+                return Err(
+                    "Expected true or false for skipping automatic reply signatures.".into(),
+                );
+            }
+        };
+        let mut mapping = json!({
+            "aliases": aliases,
+            "preferredFromAddress": preferred,
+            "defaultDomain": default_domain,
+            "skipReplySignatures": skip_reply_signatures,
+        });
         let names = &value["senderNames"];
         if !names.is_null() {
             let names = names
@@ -421,4 +435,38 @@ pub fn saved_name(row: &Value, parsed_from: &[Value]) -> String {
     }
     let (_, name) = headers::header_parts(string(&row["from_addr"]), parsed_from);
     display_name(&name).unwrap_or("").to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_signature_preference_is_optional_and_boolean() {
+        let settings = normalize_settings(&json!({
+            "accounts": {
+                "enabled": { "skipReplySignatures": true },
+                "disabled": { "skipReplySignatures": false },
+                "legacy": {},
+                "null": { "skipReplySignatures": null }
+            }
+        }))
+        .unwrap();
+        for (id, expected) in [
+            ("enabled", true),
+            ("disabled", false),
+            ("legacy", false),
+            ("null", false),
+        ] {
+            assert_eq!(settings["accounts"][id]["skipReplySignatures"], expected);
+        }
+        assert_eq!(normalize_settings(&settings).unwrap(), settings);
+        assert_eq!(
+            normalize_settings(
+                &json!({ "accounts": { "invalid": { "skipReplySignatures": "true" } } })
+            )
+            .unwrap_err(),
+            "Expected true or false for skipping automatic reply signatures."
+        );
+    }
 }
