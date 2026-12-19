@@ -1186,6 +1186,13 @@
           <div class="row compose-recipient-undo-row" id="compose-recipient-undo-row" hidden>
             <button type="button" class="ghost field-toggle" id="compose-recipient-move-undo" hidden>Undo recipient move</button>
           </div>
+          <button type="button" class="ghost field-toggle" id="compose-reply-scope-toggle" aria-controls="compose-reply-scope-preview" aria-expanded="false" hidden>Switch to Reply All</button>
+          <section id="compose-reply-scope-preview" aria-labelledby="compose-reply-scope-summary" hidden>
+            <p id="compose-reply-scope-summary" class="hint" tabindex="-1"></p>
+            <ul id="compose-reply-scope-diff-list" class="hint" hidden></ul>
+            <button type="button" class="ghost" id="compose-reply-scope-apply">Apply</button>
+            <button type="button" class="ghost" id="compose-reply-scope-cancel">Cancel</button>
+          </section>
           <div class="field-row">
             <label for="compose-subject">Subject</label>
             <input id="compose-subject" type="text" />
