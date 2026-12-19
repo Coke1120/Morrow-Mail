@@ -2053,7 +2053,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(account_id) = removed_id {
-                ai_summary_translate::invalidate_account_translate_cache(self, account_id);
+                ai_summary_translate::invalidate_account_ai_tasks(self, account_id);
             }
         }
         reply
