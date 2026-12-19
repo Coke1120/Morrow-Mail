@@ -252,6 +252,7 @@ pub fn plan_imap<'a>(rules: &'a Value, messages: &Value) -> Vec<Step<'a>> {
             } else {
                 actions["moveToId"].clone()
             };
+            let leaves_inbox = trash || archive || js::truthy(&move_to_id);
             steps.push(Step {
                 uid,
                 rule_id: rule.get("id"),
@@ -261,7 +262,7 @@ pub fn plan_imap<'a>(rules: &'a Value, messages: &Value) -> Vec<Step<'a>> {
                 trash,
                 move_to_id,
             });
-            if actions["stopProcessing"] != false {
+            if leaves_inbox || actions["stopProcessing"] != false {
                 break;
             }
         }
@@ -369,5 +370,95 @@ mod tests {
         let steps = plan_imap(&rules, &messages);
         let matched_uids: Vec<f64> = steps.iter().map(|s| s.uid).collect();
         assert_eq!(matched_uids, vec![1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn move_archive_or_trash_stops_further_rules_even_when_stop_processing_false() {
+        let rules = json!([
+            {
+                "id": "r-mark-only",
+                "enabled": true,
+                "position": 1,
+                "sinceUid": 0,
+                "match": { "from": "news@example.com" },
+                "actions": { "markRead": true, "stopProcessing": false }
+            },
+            {
+                "id": "r-archive",
+                "enabled": true,
+                "position": 2,
+                "sinceUid": 0,
+                "match": { "subject": "Digest" },
+                "actions": { "archive": true, "stopProcessing": false }
+            },
+            {
+                "id": "r-after-archive",
+                "enabled": true,
+                "position": 3,
+                "sinceUid": 0,
+                "match": { "to": "team@example.com" },
+                "actions": { "star": true, "moveToId": "Reading", "stopProcessing": false }
+            },
+            {
+                "id": "r-move",
+                "enabled": true,
+                "position": 4,
+                "sinceUid": 0,
+                "match": { "from": "alerts@example.com" },
+                "actions": { "moveToId": "Alerts", "stopProcessing": false }
+            },
+            {
+                "id": "r-trash",
+                "enabled": true,
+                "position": 5,
+                "sinceUid": 0,
+                "match": { "from": "spam@example.com" },
+                "actions": { "trash": true, "stopProcessing": false }
+            },
+            {
+                "id": "r-catchall",
+                "enabled": true,
+                "position": 6,
+                "sinceUid": 0,
+                "match": { "subject": "Item" },
+                "actions": { "star": true, "stopProcessing": false }
+            }
+        ]);
+        let messages = json!([
+            {
+                "uid": 10,
+                "from": "news@example.com",
+                "subject": "Weekly Digest Item",
+                "to_json": "[]",
+                "cc_json": "[\"team@example.com\"]"
+            },
+            {
+                "uid": 11,
+                "from": "alerts@example.com",
+                "subject": "Alert Item"
+            },
+            {
+                "uid": 12,
+                "from": "spam@example.com",
+                "subject": "Spam Item"
+            }
+        ]);
+
+        let steps = plan_imap(&rules, &messages);
+        // UID 10 runs non-moving r-mark-only then r-archive and stops before r-after-archive/r-catchall.
+        // UID 11 stops after r-move; UID 12 stops after r-trash.
+        let pairs: Vec<(f64, Option<&str>)> = steps
+            .iter()
+            .map(|s| (s.uid, s.rule_id.and_then(Value::as_str)))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (10.0, Some("r-mark-only")),
+                (10.0, Some("r-archive")),
+                (11.0, Some("r-move")),
+                (12.0, Some("r-trash")),
+            ]
+        );
     }
 }
