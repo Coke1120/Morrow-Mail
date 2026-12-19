@@ -428,6 +428,7 @@ let scheduleUndoTimer = null;
 let scheduleUndoBusy = false;
 let scheduleUndoEpoch = 0;
 let previewDraftState = null;
+let previewNewerCheckSerial = 0;
 let layoutSaveTimer = null;
 let sendTimer = null;
 let sendGen = 0;
@@ -25374,6 +25375,130 @@ async function runComposePreviewAttachmentPromise() {
   status.textContent = checked.findings.length ? "Review these attachment findings." : "No attachment issues identified. Review Files before confirming.";
 }
 
+function findComposePreviewNewerReply(members, payload, selfAddresses) {
+  const unverified = { status: "unverified" };
+  if (!Array.isArray(members)) return unverified;
+  const scoped = members.filter(row => row?.id && row.accountId === payload.accountId && row.threadId === payload.threadId);
+  const source = scoped.find(row => row.id === payload.sourceMessageId);
+  const knownDate = row => row.dateSource !== "unknown" && Number.isFinite(row.listSortTs) && row.listSortTs > 0
+    && typeof row.date === "string" && Number.isFinite(Date.parse(row.date));
+  if (!source || !knownDate(source)) return unverified;
+
+  const normalizeId = value => String(value ?? "").trim().replace(/^<(.*)>$/, "$1").trim().toLowerCase();
+  const sourceRfcId = normalizeId(source.messageId || payload.inReplyTo);
+  const laterThan = (row, other) => row.listSortTs > other.listSortTs
+    || (row.listSortTs === other.listSortTs && row.id > other.id);
+  const incoming = new Map();
+  for (const row of scoped) {
+    if (row.id === source.id || row.isDraft || row.draftPending
+        || ["deleteditems", "junkemail", "drafts", "sentitems"].includes(canonicalFolderRole(row.folderWellKnown))) continue;
+    const rfcId = normalizeId(row.messageId);
+    if ((source.gmailId && row.gmailId === source.gmailId) || (sourceRfcId && rfcId === sourceRfcId)) continue;
+    const sender = window.morrowComposePolicy.addresses(row.fromAddress || row.from);
+    if (sender.some(address => selfAddresses.has(address))) continue;
+    const key = row.gmailId || rfcId || row.id;
+    const verified = sender.length > 0 && knownDate(row);
+    const previous = incoming.get(key);
+    if (verified && (!previous || laterThan(row, previous))) incoming.set(key, row);
+    else if (!previous) incoming.set(key, null);
+  }
+
+  let latest = null;
+  let count = 0;
+  let hasUnverifiable = false;
+  for (const row of incoming.values()) {
+    if (!row) hasUnverifiable = true;
+    else if (row.listSortTs > source.listSortTs) {
+      count += 1;
+      if (!latest || laterThan(row, latest)) latest = row;
+    }
+  }
+  if (latest) return { status: "newer", latest, count };
+  return hasUnverifiable ? unverified : { status: "clean" };
+}
+
+function paintComposePreviewNewerReply(check) {
+  const { status, latest, count } = check || {};
+  const section = $("compose-preview-newer-reply");
+  section.hidden = !status || status === "clean";
+  $("compose-preview-confirm").disabled = status === "pending";
+  let message = "";
+  if (status === "pending") message = "Checking this conversation on this computer…";
+  else if (status === "unverified") message = "Newer replies in this conversation could not be confirmed on this computer.";
+  else if (latest) message = count === 1 ? "A newer message arrived in this conversation."
+    : `${count} newer messages arrived in this conversation. The latest is shown below.`;
+  const notice = $("compose-preview-newer-reply-status");
+  if (notice.textContent !== message) notice.textContent = message;
+  $("compose-preview-newer-details").hidden = !latest;
+  $("compose-preview-newer-read").hidden = !latest;
+  $("compose-preview-newer-keep").hidden = !latest;
+  $("compose-preview-newer-from").textContent = latest ? latest.from || latest.fromAddress : "";
+  $("compose-preview-newer-subject").textContent = latest ? latest.subject || "(no subject)" : "";
+  $("compose-preview-newer-date").textContent = latest ? shownWhen(new Date(latest.date), true) : "";
+}
+
+function composePreviewNewerReplyOwnsDraft(draft) {
+  const account = composeAccount();
+  const { accountId, sourceMessageId, threadId } = draft.payload;
+  return draft.session === state.composeSession && isLive(account) && account.id === accountId && !state.composeIdentityError
+    && draft.newerReply.accountEpoch === (account.bodyEpoch ?? 0)
+    && draft.newerReply.accountProof === contextAccountProof(accountId)
+    && sourceMessageId === (state.composeMeta?.sourceMessageId || undefined)
+    && threadId === (state.composeMeta?.threadId || undefined) && draft.snapshot === composeSnapshot();
+}
+
+function composePreviewNewerReplyCurrent(draft) {
+  const dialog = $("compose-preview");
+  return draft === previewDraftState && draft.newerReply.serial === previewNewerCheckSerial
+    && dialog.open && dialog.dataset.closing !== "1" && composePreviewNewerReplyOwnsDraft(draft);
+}
+
+async function checkComposePreviewNewerReply(draft, account) {
+  if (!["reply", "all"].includes(draft.payload.kind)) return;
+  const { accountId, sourceMessageId, threadId, fromAddress } = draft.payload;
+  const selfAddresses = new Set(window.morrowComposePolicy.addresses([account.email, fromAddress, state.composeIdentity?.selfAddresses]));
+  const canCheck = sourceMessageId && threadId && isLive(account) && !state.composeIdentityError && selfAddresses.size > 0;
+  const check = draft.newerReply = {
+    serial: ++previewNewerCheckSerial,
+    accountEpoch: account.bodyEpoch ?? 0,
+    accountProof: contextAccountProof(accountId),
+    status: canCheck ? "pending" : "unverified",
+  };
+  if (!canCheck) return;
+
+  let members;
+  try {
+    members = await call("mail:listThreadMessages", { accountId, threadId, emailId: sourceMessageId, headersOnly: true });
+  } catch {
+    members = null;
+  }
+  if (!composePreviewNewerReplyCurrent(draft)) return;
+  Object.assign(check, findComposePreviewNewerReply(members, draft.payload, selfAddresses));
+  const section = $("compose-preview-newer-reply");
+  const sectionFocused = document.activeElement === section;
+  paintComposePreviewNewerReply(check);
+  if (sectionFocused && section.hidden) $("compose-preview-confirm").focus();
+}
+
+async function readComposePreviewNewerReply() {
+  const draft = previewDraftState;
+  const latest = draft?.newerReply?.latest;
+  if (!latest || !composePreviewNewerReplyCurrent(draft)) return;
+  await cancelComposePreview();
+  if (previewDraftState || !composePreviewNewerReplyOwnsDraft(draft)) return;
+  try {
+    if (typeof api?.openReaderWindow === "function") {
+      await api.openReaderWindow({ accountId: latest.accountId, messageId: latest.id });
+    } else if (!isComposeWindow() && !$("compose").open) {
+      await openMessage(latest.id, true, false, true, { source: latest });
+    } else {
+      setComposeStatus("The newer message could not be opened here. Your draft is still open.", true);
+    }
+  } catch (error) {
+    setComposeStatus(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
 function paintPreview(draft) {
   const schedule = draft && draft.kind === "schedule";
   const payload = draft.payload || draft;
@@ -25409,6 +25534,7 @@ function paintPreview(draft) {
   const content = appendSendPreviewBody(body, draft.payload ? { htmlBody: payload.body || "" } : { textBody: draft.body || "" });
   paintComposePreviewLinks(content);
   $("compose-preview-confirm").textContent = schedule ? "Confirm schedule" : "Confirm send";
+  paintComposePreviewNewerReply(draft.newerReply);
 }
 
 function openComposePreview(when, scheduleDescription) {
@@ -25428,11 +25554,15 @@ function openComposePreview(when, scheduleDescription) {
     : "";
   previewDraftState = { ...draft, scheduleDescription, payload, attachmentReview, attachmentPromiseText, attachmentPromiseOwner: composePreviewAttachmentOwner(),
     session: state.composeSession, snapshot: composeSnapshot() };
+  $("compose-preview-newer-ack").checked = false;
+  void checkComposePreviewNewerReply(previewDraftState, account);
   if ($("compose-preview-attachment-ai")) $("compose-preview-attachment-ai").hidden = !attachmentPromiseText;
   paintPreview(previewDraftState);
   window.morrowComposeRecipientReview?.open(previewDraftState, account.bodyEpoch ?? 0);
   openDialog("compose-preview");
-  const focus = attachmentReview.length ? $("compose-preview-attachment-review") : $("compose-preview-confirm");
+  let focus = $("compose-preview-confirm");
+  if (attachmentReview.length) focus = $("compose-preview-attachment-review");
+  else if (focus.disabled) focus = $("compose-preview-newer-reply");
   if (focus && typeof focus.focus === "function") focus.focus();
   return true;
 }
@@ -25463,14 +25593,18 @@ function requestSchedulePreview() {
 
 async function confirmComposePreview() {
   const draft = previewDraftState;
-  if (!draft || window.morrowComposeRecipientReview?.canConfirm(draft) === false) return false;
-  previewDraftState = null;
-  window.morrowComposeRecipientReview?.close();
-  resetComposePreviewAttachmentPromise();
-  paintComposeAttachmentReview();
-  window.morrowComposeBccRoster?.reset();
+  const dialog = $("compose-preview");
+  if (!draft || !dialog.open || dialog.dataset.closing === "1" || draft.newerReply?.status === "pending") return false;
+  if (draft.newerReply?.status === "newer" && !$("compose-preview-newer-ack").checked) {
+    $("compose-preview-newer-ack").focus();
+    return false;
+  }
+  if (window.morrowComposeRecipientReview?.canConfirm(draft) === false) return false;
+  clearComposePreview();
   await closeDialog("compose-preview");
-  if (draft.session !== state.composeSession || draft.snapshot !== composeSnapshot() || state.draftWrite?.pending || composeFilesPending()) {
+  const current = draft.newerReply ? composePreviewNewerReplyOwnsDraft(draft)
+    : draft.session === state.composeSession && draft.snapshot === composeSnapshot();
+  if (!current || previewDraftState || state.draftWrite?.pending || composeFilesPending()) {
     setComposeStatus("The message changed. Review a new preview before sending or scheduling.", true);
     return false;
   }
@@ -25479,14 +25613,21 @@ async function confirmComposePreview() {
   return true;
 }
 
-function cancelComposePreview() {
+function clearComposePreview() {
   previewDraftState = null;
+  ++previewNewerCheckSerial;
+  $("compose-preview-newer-ack").checked = false;
+  paintComposePreviewNewerReply();
   window.morrowComposeRecipientReview?.close();
   resetComposePreviewAttachmentPromise();
   paintComposeAttachmentReview();
   resetComposePreviewLinks();
   window.morrowComposeBccRoster?.reset();
-  closeDialog("compose-preview");
+}
+
+function cancelComposePreview() {
+  clearComposePreview();
+  return closeDialog("compose-preview");
 }
 
 async function saveDraft() {
@@ -38337,6 +38478,7 @@ function wire() {
     guard(confirmComposePreview);
   });
   $("compose-preview-cancel").addEventListener("click", () => cancelComposePreview());
+  $("compose-preview-newer-read").addEventListener("click", () => { void readComposePreviewNewerReply(); });
   $("compose-preview-attachment-ai")?.addEventListener("toggle", event => {
     if (event.currentTarget.open) void prepareComposePreviewAttachmentPromise();
     else resetComposePreviewAttachmentPromise();
@@ -38345,12 +38487,7 @@ function wire() {
   window.morrowComposeBccRoster?.wire(() => previewDraftState?.payload);
   $("compose-preview").addEventListener("close", (event) => {
     if (event.currentTarget.open) return;
-    previewDraftState = null;
-    window.morrowComposeRecipientReview?.close();
-    resetComposePreviewAttachmentPromise();
-    paintComposeAttachmentReview();
-    resetComposePreviewLinks();
-    window.morrowComposeBccRoster?.reset();
+    clearComposePreview();
   });
   wireDsnRedraft();
   $("undo-schedule").addEventListener("click", () => {
