@@ -11,7 +11,11 @@ use std::{
     time::Duration,
 };
 
-use jiff::Timestamp;
+use jiff::{
+    civil::{Date, Time},
+    tz::{AmbiguousOffset, TimeZone},
+    Timestamp,
+};
 use morrow_attachment_store::{
     body_progress::{Account as BodyAccount, Identity as BodyIdentity, SnapshotInput},
     fs_nofollow,
@@ -32,7 +36,7 @@ use morrow_mail_engine::transport::{
 };
 use morrow_mail_protocol_parse::unsubscribe::{SourceRecord, StoredMetadata, UnsubscribeError};
 use morrow_receipt_pdf::local_link;
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
 use crate::{mail_list_table, private_checklist, settings};
@@ -2684,6 +2688,15 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
     if let Some(ref reply_val) = reply {
         fts_sync::sync_after_write(core, channel, payload, reply_val);
         if reply_val["value"]["success"] == true {
+            if matches!(channel, "mail:snoozeThread" | "mail:unsnoozeThread")
+                || (channel == "mail:sentFollowups"
+                    && matches!(
+                        payload["action"].as_str(),
+                        Some("save" | "dismiss" | "savePersonal" | "completePersonal" | "closeThread" | "saveSettings")
+                    ))
+            {
+                core.notify_bg_sync_wake();
+            }
             if matches!(
                 channel,
                 "mail:send" | "mail:delete" | "mail:deleteBatch" | "mail:threadTrash"
@@ -4262,6 +4275,9 @@ fn handle_setting_set<E: PlatformEffects>(core: &LiveCore<E>, key: &str, payload
         core.notify_event_wake();
         core.notify_bg_sync_wake();
     }
+    if key == "mailNotificationsEnabled" {
+        core.notify_bg_sync_wake();
+    }
     json!({ "value": normalized[key] })
 }
 
@@ -5661,6 +5677,7 @@ fn cleanup_removed_account_notification_and_sync_state<E: PlatformEffects>(
         for table in [
             "mail_notification_state",
             "mail_notification_floors",
+            "reminder_notification_state",
             "attachment_bytes",
             "zip_attachments",
         ] {
@@ -5964,12 +5981,22 @@ pub(crate) fn process_inbox_arrival_notifications<E: PlatformEffects>(
         &newest.subject,
         &newest.snippet,
     );
-    let notif_id = format!("notif-{}", morrow_mail_engine::storage::random_hex(8));
     let target = NotificationTarget {
         account_id: newest.account_id.clone(),
         folder_id: newest.folder_id.clone(),
         message_id: Some(newest.message_id.clone()),
     };
+    show_mail_notification(core, target, title, body, Some(now_ms));
+}
+
+fn show_mail_notification<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    target: NotificationTarget,
+    title: String,
+    body: String,
+    inbox_shown_ms: Option<u64>,
+) {
+    let notif_id = format!("notif-{}", morrow_mail_engine::storage::random_hex(8));
     core.with_state(|state| {
         while state.notification_targets.len() >= MAX_RETAINED_NOTIF_TARGETS {
             state.notification_targets.pop_front();
@@ -5979,26 +6006,516 @@ pub(crate) fn process_inbox_arrival_notifications<E: PlatformEffects>(
             .push_back((notif_id.clone(), target));
     });
 
-    let req = MailNotificationRequest {
-        id: notif_id.clone(),
-        title,
-        body,
-    };
+    let req = MailNotificationRequest { id: notif_id, title, body };
     let delivery = core.with_effects(|effects| effects.show_mail_notification(&req));
-    core.with_state(|state| match delivery {
-        Ok(NotificationDelivery::Recorded | NotificationDelivery::Dispatched) => {
-            state.last_notification_shown_ms = now_ms;
-            if state.last_notification_status == Some(NotificationStatusState::Failed) {
-                state.last_notification_status = Some(NotificationStatusState::Ready);
+    core.with_state(|state| {
+        if state.last_notification_status == Some(NotificationStatusState::StorageError) {
+            return;
+        }
+        match delivery {
+            Ok(NotificationDelivery::Recorded | NotificationDelivery::Dispatched) => {
+                if let Some(now_ms) = inbox_shown_ms {
+                    state.last_notification_shown_ms = now_ms;
+                }
+                if state.last_notification_status == Some(NotificationStatusState::Failed) {
+                    state.last_notification_status = Some(NotificationStatusState::Ready);
+                }
             }
-        }
-        Ok(NotificationDelivery::Unsupported) => {
-            state.last_notification_status = Some(NotificationStatusState::Unsupported);
-        }
-        Err(_) => {
-            state.last_notification_status = Some(NotificationStatusState::Failed);
+            Ok(NotificationDelivery::Unsupported) => {
+                state.last_notification_status = Some(NotificationStatusState::Unsupported);
+            }
+            Err(_) => state.last_notification_status = Some(NotificationStatusState::Failed),
         }
     });
+}
+
+const REMINDER_DAY_MS: i64 = 86_400_000;
+const REMINDER_BUDGET_KEY: &str = "reminder_notification_budget_v1";
+
+struct DueReminder {
+    kind: &'static str,
+    key: String,
+    due_ms: i64,
+    target: NotificationTarget,
+    participant: String,
+    subject: String,
+}
+
+impl DueReminder {
+    fn cooldown_ms(&self) -> i64 {
+        if self.kind == "unowned_thread" {
+            7 * REMINDER_DAY_MS
+        } else {
+            REMINDER_DAY_MS
+        }
+    }
+}
+
+fn format_reminder_notification(preview: &str, lead: &DueReminder, count: usize) -> (String, String) {
+    let more = count - 1;
+    let (short, label) = match lead.kind {
+        "snooze" => ("Snooze", "Snoozed conversation awake"),
+        "unowned_thread" => ("Awaiting your reply", "Conversation awaiting your reply"),
+        _ => ("Follow-up", "Follow-up reminder due"),
+    };
+    let participant = sanitize_notification_text(&lead.participant, 80);
+    let participant = if participant.is_empty() { "Morrow Mail" } else { &participant };
+    let subject = sanitize_notification_text(&lead.subject, 120);
+    match (preview, more) {
+        ("sender", 0) => (format!("Follow-up · {participant}"), label.to_owned()),
+        ("sender", _) => (
+            format!("Follow-up · {participant} (+{more} more)"),
+            format!("{count} reminders and follow-ups need attention"),
+        ),
+        ("message", 0) => (format!("{short} · {participant}"), subject),
+        ("message", _) => (
+            format!("{count} follow-ups due (+{more} more)"),
+            format!("{subject} (+{more} more)"),
+        ),
+        (_, 0) => ("Morrow Mail".to_owned(), "1 follow-up or snoozed conversation is due".to_owned()),
+        _ => ("Morrow Mail".to_owned(), format!("{count} reminders and follow-ups due (+{more} more)")),
+    }
+}
+
+fn device_date(conn: &Connection, now: Timestamp, zone: Option<&TimeZone>) -> Option<Date> {
+    if let Some(zone) = zone {
+        return Some(zone.to_datetime(now).date());
+    }
+    conn.query_row("SELECT date(?1, 'unixepoch', 'localtime')", [now.as_second()], |r| {
+        r.get::<_, String>(0)
+    }).ok()?.parse().ok()
+}
+
+fn local_reminder_boundary(
+    conn: &Connection,
+    zone: Option<&TimeZone>,
+    date: Date,
+    time: Time,
+    latest: bool,
+) -> Option<i64> {
+    let civil = date.to_datetime(time);
+    if let Some(zone) = zone {
+        let at = zone.to_ambiguous_timestamp(civil);
+        let timestamp = if matches!(at.offset(), AmbiguousOffset::Gap { .. }) {
+            // A skipped wall time ends at the transition, when the clock first passes it.
+            let before = at.earlier().ok()?;
+            let after = at.later().ok()?;
+            let transition = zone.following(before).next()?.timestamp();
+            (transition <= after).then_some(transition)?
+        } else if latest {
+            at.later().ok()?
+        } else {
+            at.earlier().ok()?
+        };
+        return Some(timestamp.as_millisecond());
+    }
+    // On Windows SQLite uses the system local clock. Find both occurrences of a folded wall time.
+    let nominal = TimeZone::UTC.to_timestamp(civil).ok()?.as_second();
+    conn.query_row(
+        "WITH RECURSIVE minutes(utc) AS (
+             VALUES (?1 - 93600) UNION ALL SELECT utc + 60 FROM minutes WHERE utc < ?1 + 93600
+         ), wall AS (
+             SELECT utc, strftime('%Y-%m-%dT%H:%M:%S', utc, 'unixepoch', 'localtime') AS stamp
+             FROM minutes
+         )
+         SELECT utc * 1000 FROM wall WHERE stamp >= ?2
+         ORDER BY stamp, CASE WHEN ?3 THEN -utc ELSE utc END LIMIT 1",
+        params![nominal, civil.strftime("%Y-%m-%dT%H:%M:%S").to_string(), latest],
+        |row| row.get(0),
+    ).ok()
+}
+
+fn quiet_hours_end(
+    conn: &Connection,
+    zone: Option<&TimeZone>,
+    today: Date,
+    now_ms: i64,
+    settings: &morrow_compose_reply::ProactiveNotificationSettings,
+) -> Option<Option<i64>> {
+    if !settings.quiet_hours_enabled {
+        return Some(None);
+    }
+    let start = settings.quiet_hours_start.parse::<Time>().ok()?;
+    let end = settings.quiet_hours_end.parse::<Time>().ok()?;
+    if start == end {
+        return None;
+    }
+    let overnight = start > end;
+    let yesterday = overnight.then(|| today.yesterday().ok()).flatten();
+    for date in yesterday.into_iter().chain([today]) {
+        let end_date = if overnight { date.tomorrow().ok()? } else { date };
+        let start_ms = local_reminder_boundary(conn, zone, date, start, false)?;
+        let end_ms = local_reminder_boundary(conn, zone, end_date, end, true)?;
+        if (start_ms..end_ms).contains(&now_ms) {
+            return Some(Some(end_ms));
+        }
+    }
+    Some(None)
+}
+
+fn reminder_budget_count(conn: &Connection, today: Date, now_ms: i64) -> rusqlite::Result<Option<u8>> {
+    if !db::has_table(conn, "mail_schema_state") {
+        return Ok(Some(0));
+    }
+    let budget: Option<String> = conn.query_row(
+        "SELECT value FROM main.mail_schema_state WHERE key = ?1",
+        [REMINDER_BUDGET_KEY],
+        |row| row.get(0),
+    ).optional()?;
+    let Some(budget) = budget else {
+        return Ok(Some(0));
+    };
+    let value: Value = serde_json::from_str(&budget).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let valid = (|| {
+        let date = value["localDate"].as_str()?.parse::<Date>().ok()?;
+        let count = value["count"].as_u64().filter(|n| (1..=5).contains(n))? as u8;
+        let last = value["lastNotifiedMs"].as_i64().filter(|n| *n > 0)?;
+        Some(if date > today || last > now_ms {
+            None
+        } else if date < today {
+            Some(0)
+        } else {
+            Some(count)
+        })
+    })();
+    valid.ok_or(rusqlite::Error::InvalidQuery)
+}
+
+fn recent_snooze_reminders(conn: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(DueReminder, bool)>> {
+    if !db::has_table(conn, "snooze") {
+        return Ok(Vec::new());
+    }
+    let floor_iso = Timestamp::from_millisecond(now_ms.saturating_sub(REMINDER_DAY_MS))
+        .map_err(|_| rusqlite::Error::InvalidQuery)?.to_string();
+    let mut stmt = conn.prepare(
+        "SELECT s.thread_id, s.until_iso, a.id, m.id, m.folder_path, m.from_addr, m.subject,
+                COALESCE(a.auth_error, '') = ''
+         FROM main.snooze s JOIN main.accounts a ON a.id = s.account_id
+         JOIN main.messages m ON m.id = (
+             SELECT live.id FROM main.messages live LEFT JOIN main.folders f
+             ON f.account_id = live.account_id AND f.path = live.folder_path
+             WHERE live.account_id = s.account_id
+               AND (live.thread_id = s.thread_id OR (live.thread_id = '' AND live.id = s.thread_id))
+               AND live.is_draft = 0 AND live.draft_pending = 0
+               AND LOWER(COALESCE(NULLIF(f.well_known, ''), live.folder_path)) NOT IN
+                   ('draft', 'drafts', 'deleteditems', 'deleted items', 'trash', 'junkemail',
+                    'junk', 'junk e-mail', 'spam', '[gmail]/drafts', '[gmail]/trash', '[gmail]/spam')
+             ORDER BY live.list_sort_ts DESC, live.id DESC LIMIT 1
+         )
+         WHERE s.until_iso >= ?1",
+    )?;
+    let mut rows = stmt.query([&floor_iso[..10]])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let Ok(due) = row.get::<_, String>(1)?.parse::<Timestamp>() else { continue };
+        let due_ms = due.as_millisecond();
+        if due_ms >= now_ms.saturating_sub(REMINDER_DAY_MS) {
+            result.push((DueReminder {
+                kind: "snooze",
+                key: row.get(0)?,
+                due_ms,
+                target: NotificationTarget {
+                    account_id: row.get(2)?,
+                    message_id: Some(row.get(3)?),
+                    folder_id: row.get(4)?,
+                },
+                participant: row.get(5)?,
+                subject: row.get(6)?,
+            }, row.get(7)?));
+        }
+    }
+    Ok(result)
+}
+
+fn next_unowned_deadline(
+    conn: &Connection,
+    now_ms: i64,
+    delay_ms: i64,
+) -> rusqlite::Result<Option<i64>> {
+    let received: Option<i64> = conn.query_row(
+        "SELECT MIN(m.list_sort_ts) FROM main.messages m
+         JOIN main.accounts a ON a.id = m.account_id
+         LEFT JOIN main.folders f ON f.account_id = m.account_id AND f.path = m.folder_path
+         WHERE m.list_sort_ts > ?1 AND m.list_sort_ts <= ?2 AND m.is_draft = 0
+           AND COALESCE(a.auth_error, '') = ''
+           AND LOWER(COALESCE(NULLIF(f.well_known, ''), m.folder_path)) = 'inbox'",
+        params![now_ms.saturating_sub(delay_ms), now_ms],
+        |row| row.get(0),
+    )?;
+    Ok(received.map(|ms| ms.saturating_add(delay_ms)))
+}
+
+fn reserve_due_reminders(
+    tx: &rusqlite::Transaction<'_>,
+    now_ms: i64,
+    today: Date,
+    count: u8,
+    candidates: Vec<DueReminder>,
+) -> rusqlite::Result<(Vec<DueReminder>, Option<i64>)> {
+    let mut eligible = Vec::new();
+    let mut next = None;
+    let mut accounts = HashSet::new();
+    for item in candidates {
+        let account = &item.target.account_id;
+        let stored: Option<(i64, i64)> = tx.query_row(
+            "SELECT due_ms, notified_ms FROM main.reminder_notification_state
+             WHERE account_id = ?1 AND kind = ?2 AND item_key = ?3",
+            params![account, item.kind, item.key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        if let Some((due, notified)) = stored {
+            if notified <= 0 || notified > now_ms || due > notified {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if due == item.due_ms {
+                if item.kind == "snooze" {
+                    continue;
+                }
+                let again = notified.saturating_add(item.cooldown_ms());
+                if again > now_ms {
+                    next = [next, Some(again)].into_iter().flatten().min();
+                    continue;
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO main.reminder_notification_state (account_id, kind, item_key, due_ms, notified_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (account_id, kind, item_key) DO UPDATE
+             SET due_ms = excluded.due_ms, notified_ms = excluded.notified_ms",
+            params![account, item.kind, item.key, item.due_ms, now_ms],
+        )?;
+        accounts.insert(account.clone());
+        eligible.push(item);
+    }
+    if !eligible.is_empty() {
+        for account in accounts {
+            tx.execute(
+                "DELETE FROM main.reminder_notification_state WHERE rowid IN (
+                     SELECT rowid FROM main.reminder_notification_state WHERE account_id = ?1
+                     ORDER BY notified_ms DESC, kind DESC, item_key DESC LIMIT -1 OFFSET ?2
+                 ) AND CASE kind
+                     WHEN 'snooze' THEN due_ms < ?3 - 86400000
+                     WHEN 'unowned_thread' THEN notified_ms <= ?3 - 604800000
+                     ELSE notified_ms <= ?3 - 86400000 END",
+                params![account, MAX_NOTIF_STATE_ROWS_PER_ACCOUNT as i64, now_ms],
+            )?;
+            // Rolling back is safer than forgetting a cycle that can still notify.
+            if tx.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM main.reminder_notification_state WHERE account_id = ?1
+                     LIMIT 1 OFFSET ?2
+                 )",
+                params![account, MAX_NOTIF_STATE_ROWS_PER_ACCOUNT as i64],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+        tx.execute(
+            "INSERT INTO main.mail_schema_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![REMINDER_BUDGET_KEY, json!({
+                "localDate": today.to_string(),
+                "count": count + 1,
+                "lastNotifiedMs": now_ms,
+            }).to_string()],
+        )?;
+    }
+    Ok((eligible, next))
+}
+
+fn run_due_reminder_pass<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    conn: &mut Connection,
+    now: Timestamp,
+    zone: Option<&TimeZone>,
+    verify_target: impl Fn() -> Option<String>,
+) -> rusqlite::Result<Option<i64>> {
+    use morrow_compose_reply::{
+        followup_settings_snapshot, list_push_eligible_unowned_threads_for_target,
+        try_list_due_manual_followups, with_current_followup_settings,
+    };
+
+    let now_ms = now.as_millisecond();
+    let data_version = |conn: &Connection| conn.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0));
+    let version = data_version(conn)?;
+    let snoozes = recent_snooze_reminders(conn, now_ms)?;
+    let since = core.with_state(|state| state.last_snooze_check_ms.replace(now_ms));
+    let woke: HashSet<_> = snoozes.iter()
+        .filter(|(item, _)| item.due_ms <= now_ms && since.is_none_or(|ms| item.due_ms > ms))
+        .map(|(item, _)| &item.target.account_id)
+        .collect();
+    if !woke.is_empty() {
+        core.with_session(|session| {
+            let _ = session.broadcast("mail:accountsUpdated", json!({ "source": "local" }));
+            for account in woke {
+                let _ = session.broadcast("mail:emailsUpdated", json!({ "accountId": account }));
+            }
+        });
+        core.notify_event_wake();
+    }
+    let next_snooze = snoozes.iter().map(|(item, _)| item.due_ms).filter(|due| *due > now_ms).min();
+    let next = |wake| [next_snooze, wake].into_iter().flatten().min();
+    let notifications_enabled = || core.read_settings_store().ok().is_some_and(|store| {
+        store["mailNotificationsEnabled"] == true
+    }) && core.with_state(|state| state.last_notification_status != Some(NotificationStatusState::StorageError));
+    if !notifications_enabled() || !core.with_effects(|effects| effects.mail_notifications_supported()) {
+        return Ok(next_snooze);
+    }
+    let profile = &core.directory;
+    let safety_poll = now_ms + morrow_mail_engine::idle::SAFETY_POLL_MS as i64;
+    let snapshot = followup_settings_snapshot(profile);
+    let settings = &snapshot.0;
+    let notice = &settings.proactive_notifications;
+    let cap = notice.daily_cap;
+    let unowned_enabled = notice.unowned_threads_enabled && settings.proactive_enabled;
+    if cap == 0 || !(notice.due_reminders_enabled || unowned_enabled) {
+        return Ok(next_snooze);
+    }
+    let retry = now_ms + 1_000;
+    let Some(today) = device_date(conn, now, zone) else {
+        return Ok(next(Some(safety_poll)));
+    };
+    let Some(quiet) = quiet_hours_end(conn, zone, today, now_ms, notice) else {
+        return Ok(next(Some(safety_poll)));
+    };
+    if quiet.is_some() {
+        return Ok(next(quiet));
+    }
+    let midnight = |conn: &Connection| today.tomorrow().ok()
+        .and_then(|tomorrow| local_reminder_boundary(conn, zone, tomorrow, Time::midnight(), false))
+        .filter(|time| *time > now_ms).unwrap_or(safety_poll);
+    if reminder_budget_count(conn, today, now_ms)?.is_none_or(|count| count >= cap) {
+        return Ok(next(Some(midnight(conn))));
+    }
+
+    let verified = (unowned_enabled && settings.semantic_check_enabled).then(&verify_target).flatten();
+    let unowned = if unowned_enabled {
+        list_push_eligible_unowned_threads_for_target(conn, profile, now_ms, verified.as_deref())
+    } else {
+        Vec::new()
+    };
+    let unowned = if !unowned.is_empty() && settings.semantic_check_enabled && verify_target() != verified {
+        Vec::new()
+    } else {
+        unowned
+    };
+    let Some(result) = with_current_followup_settings(profile, &snapshot, || -> rusqlite::Result<_> {
+        core.release_cached_db_for_write();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if data_version(&tx)? != version || !notifications_enabled() {
+            return Ok((Vec::new(), Some(retry)));
+        }
+        let Some(count) = reminder_budget_count(&tx, today, now_ms)?.filter(|count| *count < cap) else {
+            return Ok((Vec::new(), Some(midnight(&tx))));
+        };
+        super::mail_schema::ensure_reminder_notification_tables(&tx)?;
+        let mut candidates: Vec<_> = unowned.into_iter().map(|row| DueReminder {
+            kind: "unowned_thread",
+            key: row.thread_key,
+            due_ms: row.received_at.saturating_add(i64::from(settings.awaiting_reply_hours) * 3_600_000),
+            target: NotificationTarget {
+                account_id: row.account_id,
+                folder_id: row.folder_id,
+                message_id: Some(row.email_id),
+            },
+            participant: row.participant,
+            subject: row.subject,
+        }).collect();
+        let mut next_manual = None;
+        if notice.due_reminders_enabled {
+            let (manual, deadline) = try_list_due_manual_followups(&tx, now_ms)?;
+            next_manual = deadline;
+            candidates.extend(manual.into_iter().map(|row| DueReminder {
+                kind: if row.sent { "sent_followup" } else { "personal_followup" },
+                key: row.item_key,
+                due_ms: row.due_ms,
+                target: NotificationTarget {
+                    account_id: row.account_id,
+                    folder_id: row.folder_id,
+                    message_id: Some(row.email_id),
+                },
+                participant: row.participant,
+                subject: row.subject,
+            }));
+            candidates.extend(snoozes.into_iter().filter_map(|(item, connected)| {
+                (connected && item.due_ms <= now_ms).then_some(item)
+            }));
+        }
+        let (eligible, cooldown) = reserve_due_reminders(&tx, now_ms, today, count, candidates)?;
+        let next_due = if !eligible.is_empty() && count + 1 == cap {
+            Some(midnight(&tx))
+        } else {
+            let next_unowned = if unowned_enabled {
+                let await_ms = i64::from(settings.awaiting_reply_hours) * 3_600_000;
+                Some(next_unowned_deadline(&tx, now_ms, await_ms)?.unwrap_or(safety_poll))
+            } else {
+                None
+            };
+            [next_manual, cooldown, next_unowned].into_iter().flatten().min()
+        };
+        tx.commit()?;
+        Ok((eligible, next_due))
+    }) else {
+        return Ok(next(Some(retry)));
+    };
+    let (eligible, next_due) = result?;
+    if let Some(lead) = eligible.iter().min_by_key(|item| {
+        (item.kind == "unowned_thread", item.due_ms, item.kind, &item.target.account_id, &item.key)
+    }) {
+        if let Ok(store) = core.read_settings_store() {
+            if store["mailNotificationsEnabled"] == true {
+                let (title, body) = format_reminder_notification(
+                    store["mailNotificationPreview"].as_str().unwrap_or("hidden"),
+                    lead,
+                    eligible.len(),
+                );
+                show_mail_notification(core, lead.target.clone(), title, body, None);
+            }
+        }
+    }
+    Ok(next(next_due))
+}
+
+fn process_due_reminder_notifications<E: PlatformEffects>(core: &LiveCore<E>) -> Option<u64> {
+    // The calendar helper uses the system zoneinfo on Unix. Windows supplies its clock via SQLite.
+    let zone = (!cfg!(windows)).then(local_timezone);
+    process_due_reminder_notifications_at(core, Timestamp::now(), zone.as_ref(), || {
+        morrow_ai_assistant::verified_followup_target_fp(&CoreSpokeHost::new(core, WindowKey::Main))
+    })
+}
+
+pub(super) fn process_due_reminder_notifications_at<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    now: Timestamp,
+    zone: Option<&TimeZone>,
+    verify_target: impl Fn() -> Option<String>,
+) -> Option<u64> {
+    core.admit_unless_quiescent().ok()?;
+    let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+    let open_file = |dir: &Path, name: &str| {
+        core.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+    };
+    let result = match db::open_mail_db_rw_with_mode_and_opener(
+        &open_file, &core.directory, core.sidecar_mode, true, true,
+    ) {
+        Ok(None) if !core.directory.join(super::MAIL_DB).exists() => return None,
+        Ok(Some(mut conn)) => run_due_reminder_pass(core, &mut conn, now, zone, verify_target),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    };
+    match result {
+        Ok(wake) => wake.and_then(|ms| u64::try_from(ms).ok()),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(error.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) =>
+        {
+            u64::try_from(now.as_millisecond().saturating_add(1_000)).ok()
+        }
+        Err(_) => {
+            core.with_state(|state| state.last_notification_status = Some(NotificationStatusState::StorageError));
+            None
+        }
+    }
 }
 
 pub(crate) fn record_notification_delivery_result<E: PlatformEffects>(
@@ -6007,14 +6524,14 @@ pub(crate) fn record_notification_delivery_result<E: PlatformEffects>(
     unsupported: bool,
 ) {
     core.with_state(|state| {
-        if ok {
-            if state.last_notification_status != Some(NotificationStatusState::StorageError) {
-                state.last_notification_status = Some(NotificationStatusState::Ready);
-            }
-        } else if unsupported {
-            state.last_notification_status = Some(NotificationStatusState::Unsupported);
-        } else if state.last_notification_status != Some(NotificationStatusState::StorageError) {
-            state.last_notification_status = Some(NotificationStatusState::Failed);
+        if state.last_notification_status != Some(NotificationStatusState::StorageError) {
+            state.last_notification_status = Some(if ok {
+                NotificationStatusState::Ready
+            } else if unsupported {
+                NotificationStatusState::Unsupported
+            } else {
+                NotificationStatusState::Failed
+            });
         }
     });
 }
@@ -7017,8 +7534,9 @@ pub(crate) fn background_sync_loop<E: PlatformEffects>(core: LiveCore<E>) {
         return;
     }
     run_deferred_mail_schema_maintenance(&core);
+    let mut reminders_next_ts = Some(0);
     loop {
-        {
+        let dirty = {
             let mut guard = match core.bg_sync_wake.state.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
@@ -7026,16 +7544,18 @@ pub(crate) fn background_sync_loop<E: PlatformEffects>(core: LiveCore<E>) {
             if guard.stop {
                 break;
             }
-            guard.dirty = false;
-        }
+            std::mem::take(&mut guard.dirty)
+        };
 
         let fts_next_ts = run_background_fts_catch_up(&core);
+        let now_ms = now_epoch_ms();
+        if dirty || reminders_next_ts.is_some_and(|deadline| deadline <= now_ms) {
+            let poll = now_ms.saturating_add(morrow_mail_engine::idle::SAFETY_POLL_MS);
+            reminders_next_ts = process_due_reminder_notifications(&core).map(|deadline| deadline.min(poll));
+        }
         let sync_next_ts = run_background_sync_tick(&core);
-        let next_ts = match (fts_next_ts, sync_next_ts) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let next_ts = [fts_next_ts, reminders_next_ts, sync_next_ts]
+            .into_iter().flatten().min();
 
         let mut guard = match core.bg_sync_wake.state.lock() {
             Ok(guard) => guard,

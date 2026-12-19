@@ -51,18 +51,31 @@
     group.append(make("h4", "Follow-up detection"));
     const controls = new Map();
     let saved, busy = false;
-    function field(parent, key, id, title, hint, choices) {
+    const notificationSettings = () => saved?.proactiveNotifications && {
+      dueRemindersEnabled: true,
+      unownedThreadsEnabled: true,
+      dailyCap: 2,
+      quietHoursEnabled: false,
+      quietHoursStart: "22:00",
+      quietHoursEnd: "08:00",
+      ...saved.proactiveNotifications,
+    };
+    function field(parent, key, id, title, hint, choices, inputType = "checkbox") {
       const row = make("div");
-      const label = make("label", choices ? title : "", choices ? "" : "check");
+      const isCheck = !choices && inputType === "checkbox";
+      const label = make("label", isCheck ? "" : title, isCheck ? "check" : "");
       label.htmlFor = id;
       const control = make(choices ? "select" : "input");
       control.id = id;
       control.disabled = true;
       if (choices) {
         for (const [value, text] of choices) control.append(new Option(text, value));
+      } else {
+        control.type = inputType;
+      }
+      if (!isCheck) {
         row.append(label, control);
       } else {
-        control.type = "checkbox";
         label.append(control, document.createTextNode(" " + title));
         row.append(label);
       }
@@ -71,15 +84,26 @@
       control.setAttribute("aria-describedby", help.id);
       row.append(help);
       parent.append(row);
-      controls.set(key, control);
+      const notification = parent === reserved;
+      controls.set(key, { control, notification });
       control.addEventListener("change", async () => {
         if (busy || !saved) return;
-        const value = choices ? Number(control.value) : control.checked;
+        const value = choices ? Number(control.value) : isCheck ? control.checked : control.value;
+        if (notification) {
+          const next = { ...notificationSettings(), [key]: value };
+          if ((inputType === "time" && !value) ||
+              (next.quietHoursEnabled && next.quietHoursStart === next.quietHoursEnd)) {
+            status.textContent = "Choose different start and end times for Quiet Hours.";
+            paint();
+            return;
+          }
+        }
+        const patch = { [key]: value };
         busy = true;
         paint();
         status.textContent = "Saving follow-up settings…";
         try {
-          saved = await request("saveSettings", { settings: { [key]: value } });
+          saved = await request("saveSettings", { settings: notification ? { proactiveNotifications: patch } : patch });
           status.textContent = "Follow-up settings saved.";
           refresh();
         } catch (error) {
@@ -103,13 +127,36 @@
     group.append(details, reserved, status);
     anchor.after(group);
 
+    function mountNotificationFields() {
+      reserved.append(make("h4", "Proactive notifications"));
+      field(reserved, "dueRemindersEnabled", "pref-proactive-notif-due",
+        "Notify when snoozed mail wakes or a manual follow-up is due",
+        "Includes Sent reminders and private incoming follow-ups.");
+      field(reserved, "unownedThreadsEnabled", "pref-proactive-notif-unowned",
+        "Notify for overdue direct-To conversations with no one else handling",
+        "Requires unanswered conversation detection above.");
+      field(reserved, "dailyCap", "pref-proactive-notif-cap", "Daily proactive notification limit",
+        "Use Off to pause all proactive notifications.", [[0, "Off"], [1, "1 per day"], [2, "2 per day (default)"],
+          ...[3, 4, 5].map(count => [count, `${count} per day`])]);
+      field(reserved, "quietHoursEnabled", "pref-proactive-quiet-enabled", "Pause proactive notifications during Quiet Hours",
+        "Reminders still due afterward merge into one notification using the Notification preview setting above.");
+      field(reserved, "quietHoursStart", "pref-proactive-quiet-start", "Quiet Hours start",
+        "Local time on this device.", undefined, "time");
+      field(reserved, "quietHoursEnd", "pref-proactive-quiet-end", "Quiet Hours end",
+        "Local time on this device.", undefined, "time");
+      reserved.hidden = false;
+    }
+
     function paint() {
-      for (const [key, control] of controls) {
-        if (saved) {
-          if (control.type === "checkbox") control.checked = saved[key] === true;
-          else control.value = saved[key];
+      const notices = notificationSettings();
+      if (reserved.hidden && notices) mountNotificationFields();
+      for (const [key, { control, notification }] of controls) {
+        const prefs = notification ? notices : saved;
+        if (prefs) {
+          if (control.type === "checkbox") control.checked = prefs[key] === true;
+          else control.value = prefs[key];
         }
-        control.disabled = busy || !saved;
+        control.disabled = busy || !prefs || (control.type === "time" && !notices.quietHoursEnabled);
       }
     }
     async function hydrate() {
@@ -464,14 +511,16 @@
             status.textContent = "";
           }
         } else {
-          rows = await request("list");
+          const result = await request("list", { includePersonal: true });
+          rows = Array.isArray(result) ? result : Array.isArray(result?.sent) ? result.sent : [];
+          personal = Array.isArray(result?.personal) ? result.personal : [];
         }
-        const attention = rows.filter(row => row.state !== "waiting").length;
+        const reminders = [...rows, ...personal];
+        const attention = reminders.filter(row => row.state !== "waiting").length;
         shortcut.textContent = attention ? `Follow-ups (${attention})` : "Follow-ups";
         if (dialog.open && page === "list") paintList();
-        const waiting = rows.find(row => row.state === "waiting")?.dueAt ?? Infinity;
-        const personalDue = dialog.open && page === "list" ? personal.find(row => row.state === "waiting")?.dueAt : undefined;
-        const next = Math.min(waiting, personalDue ?? Infinity);
+        const next = reminders.reduce((deadline, row) => row.state === "waiting" && Number.isFinite(row.dueAt)
+          ? Math.min(deadline, row.dueAt) : deadline, Infinity);
         if (Number.isFinite(next)) timer = setTimeout(refresh, Math.max(100, Math.min(2 ** 31 - 1, next - Date.now() + 20)));
       } catch (error) { if (dialog.open && page === "list") fail(error); }
       finally {

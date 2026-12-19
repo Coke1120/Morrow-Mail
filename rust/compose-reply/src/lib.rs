@@ -18,8 +18,9 @@ pub mod storage;
 pub mod templates_signatures;
 
 pub use forward_dsn_followups::{
-    cache_followup_verdicts, collect_followup_semantic_threads, list_push_eligible_unowned_threads,
-    list_push_eligible_unowned_threads_for_target, update_followup_ownership,
+    cache_followup_verdicts, collect_followup_semantic_threads, list_due_manual_followups,
+    list_push_eligible_unowned_threads, list_push_eligible_unowned_threads_for_target,
+    try_list_due_manual_followups, update_followup_ownership, DueManualFollowup,
     FollowupSemanticThread, PushEligibleUnownedThread,
 };
 pub use storage::{

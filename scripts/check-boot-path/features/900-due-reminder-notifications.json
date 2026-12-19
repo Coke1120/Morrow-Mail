@@ -1,0 +1,6 @@
+[
+  "due-reminder-notifications",
+  "Quiet-first reminder and follow-up notifications",
+  "Mail",
+  "While Morrow Mail is running, Windows and macOS system notifications cover waking snoozed conversations, due Sent reminders and private incoming follow-ups, and confirmed overdue direct-To conversations with no colleague handling them. Due private follow-ups also count in the sidebar Follow-ups badge. Cc-only mail, colleague replies, forwards, polite closures and uncertain items stay quiet. Simultaneous reminders merge into one notification with a +N more count and use your Notification preview setting. Message bodies stay hidden. Snoozes notify once per cycle, manual reminders have a 24-hour cooldown and unanswered conversations have a seven-day cooldown. The app saves delivery attempts before showing them so they do not replay after a crash. In Settings → Mail & Sync, choose which reminders can notify, set a daily limit of 1–5 (2 by default) or Off, and set Quiet Hours to defer and merge reminders that still need attention. The app uses its existing background worker."
+]

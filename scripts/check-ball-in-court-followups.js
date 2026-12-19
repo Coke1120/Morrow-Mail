@@ -104,11 +104,13 @@ async function nodeFixture() {
     doc.querySelector("#settings-mail-panel").hidden = false;
     await tick();
     const fields = doc.querySelectorAll("#mail-followup-settings input, #mail-followup-settings select");
-    assert.equal(fields.length, 5);
+    const slot = doc.querySelector("#mail-followup-notification-slot");
+    assert.equal(Array.from(fields).filter(field => !slot.contains(field)).length, 5);
+    assert.equal(slot.querySelectorAll("input, select").length, 6);
     for (const field of fields) {
       assert.equal(field.labels[0].htmlFor, field.id);
       assert.ok(doc.getElementById(field.getAttribute("aria-describedby")).textContent);
-      assert.equal(field.disabled, false);
+      assert.equal(field.disabled, slot.contains(field) && field.type === "time");
     }
     const hours = doc.querySelector("#pref-followup-awaiting-hours");
     assert.equal(hours.value, "24");
@@ -118,7 +120,7 @@ async function nodeFixture() {
     const saved = fixture.calls.find(call => call.action === "saveSettings");
     assert.deepEqual(JSON.parse(JSON.stringify(saved.settings)), { awaitingReplyHours: 48 });
     assert.equal(doc.querySelector("#mail-followup-settings-status").textContent, "Follow-up settings saved.");
-    assert.equal(doc.querySelector("#mail-followup-notification-slot").hidden, true);
+    assert.equal(slot.hidden, false);
   } finally {
     window.close();
   }
