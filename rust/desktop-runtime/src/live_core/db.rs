@@ -36,7 +36,8 @@ use super::{
 
 const READONLY_BUSY_TIMEOUT_MS: u64 = 5_000;
 const TRANSIENT_SIDECAR_MAX_WAIT: Duration = Duration::from_millis(5_000);
-const READONLY_CACHE_SIZE_KIB: i64 = -16_384;
+pub(crate) const FAST_READONLY_CACHE_SIZE_KIB: i64 = -16_384;
+pub(crate) const SLOW_READONLY_CACHE_SIZE_KIB: i64 = -8_192;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 const LIST_COUNT_CACHE_CAPACITY: usize = 16;
 pub(crate) const QUERY_INTERRUPTED_CODE: &str = "__query_interrupted__";
@@ -267,6 +268,8 @@ pub(crate) struct CachedDb {
     pub(crate) conn: Connection,
     fingerprint: FileFingerprint,
     pub(crate) data_version: i64,
+    schema_version: i64,
+    opened_epoch: u64,
     count_cache: Vec<(ListCountScope, CachedCount)>,
     pub(crate) summary_cols: SummaryColumns,
     pub(crate) db_identity: Option<DbIdentity>,
@@ -321,6 +324,13 @@ impl CachedDb {
             self.count_cache.clear();
             self.fts_doc_complete = None;
             self.data_version = dv;
+            let sv: i64 = self
+                .conn
+                .pragma_query_value(None, "schema_version", |row| row.get(0))
+                .map_err(|_| ())?;
+            if sv != self.schema_version {
+                return Err(());
+            }
         }
         Ok(())
     }
@@ -338,14 +348,29 @@ impl CachedDb {
     }
 }
 
-#[derive(Default)]
 pub struct DbCache {
     mail: Option<CachedDb>,
     templates: Option<CachedDb>,
     sidecar_mode: SidecarMode,
+    cache_size_kib: i64,
+}
+
+impl Default for DbCache {
+    fn default() -> Self {
+        Self::with_cache_size_kib(SidecarMode::default(), FAST_READONLY_CACHE_SIZE_KIB)
+    }
 }
 
 impl DbCache {
+    pub(crate) fn with_cache_size_kib(sidecar_mode: SidecarMode, cache_size_kib: i64) -> Self {
+        Self {
+            mail: None,
+            templates: None,
+            sidecar_mode,
+            cache_size_kib,
+        }
+    }
+
     pub fn set_sidecar_mode(&mut self, mode: SidecarMode) {
         self.sidecar_mode = mode;
     }
@@ -360,6 +385,7 @@ impl DbCache {
         self.mail.is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_slot_once<'a>(
         slot: &'a mut Option<CachedDb>,
         open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
@@ -367,6 +393,8 @@ impl DbCache {
         filename: &str,
         register_functions: bool,
         mode: SidecarMode,
+        cache_size_kib: i64,
+        current_epoch: u64,
     ) -> Result<&'a mut CachedDb, (Value, bool)> {
         if let Err((err, transient)) =
             check_db_sidecars_with_mode_and_opener(open_file, directory, filename, mode)
@@ -377,7 +405,11 @@ impl DbCache {
         let Ok(fp) = file_fingerprint(&directory.join(filename)) else {
             *slot = None;
             let db = open_readonly_db_after_sidecar_check_with_opener(
-                open_file, directory, filename, mode,
+                open_file,
+                directory,
+                filename,
+                mode,
+                cache_size_kib,
             )?;
             drop(db);
             return Err((
@@ -386,13 +418,19 @@ impl DbCache {
             ));
         };
         let hit = match slot.as_mut() {
-            Some(cached) if cached.fingerprint == fp => cached.refresh_data_version().is_ok(),
+            Some(cached) if cached.opened_epoch == current_epoch && cached.fingerprint == fp => {
+                cached.refresh_data_version().is_ok()
+            }
             _ => false,
         };
         if !hit {
             *slot = None;
             let db = open_readonly_db_after_sidecar_check_with_opener(
-                open_file, directory, filename, mode,
+                open_file,
+                directory,
+                filename,
+                mode,
+                cache_size_kib,
             )?;
             if register_functions {
                 register_sqlite_functions(&db).map_err(|_| {
@@ -404,6 +442,9 @@ impl DbCache {
             }
             let dv = db
                 .pragma_query_value(None, "data_version", |row| row.get(0))
+                .unwrap_or(0);
+            let sv = db
+                .pragma_query_value(None, "schema_version", |row| row.get(0))
                 .unwrap_or(0);
             let (summary_cols, db_identity, has_fts, has_fts_doc) = if filename == MAIL_DB {
                 (
@@ -419,6 +460,8 @@ impl DbCache {
                 conn: db,
                 fingerprint: fp,
                 data_version: dv,
+                schema_version: sv,
+                opened_epoch: current_epoch,
                 count_cache: Vec::new(),
                 summary_cols,
                 db_identity,
@@ -430,6 +473,7 @@ impl DbCache {
         Ok(slot.as_mut().expect("cached database slot populated"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_slot_with_opener<'a>(
         slot: &'a mut Option<CachedDb>,
         open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
@@ -438,6 +482,8 @@ impl DbCache {
         filename: &str,
         register_functions: bool,
         mode: SidecarMode,
+        cache_size_kib: i64,
+        current_epoch: u64,
     ) -> Result<&'a mut CachedDb, Value> {
         let is_active = || active_spokes.is_some_and(|c| c.load(Ordering::SeqCst) > 0);
         let mut saw_active = is_active();
@@ -451,6 +497,8 @@ impl DbCache {
                 filename,
                 register_functions,
                 mode,
+                cache_size_kib,
+                current_epoch,
             ) {
                 Ok(_) => return Ok(slot.as_mut().expect("cached database slot populated")),
                 Err((err, true)) => {
@@ -482,6 +530,7 @@ impl DbCache {
     ) -> Result<T, Value> {
         let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             &open_file,
@@ -490,10 +539,13 @@ impl DbCache {
             MAIL_DB,
             true,
             mode,
+            cache_size_kib,
+            0,
         )?;
         f(cached)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_mail_db_shared<T>(
         &mut self,
         open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
@@ -501,7 +553,19 @@ impl DbCache {
         directory: &Path,
         f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
+        self.with_mail_db_shared_at_epoch(open_file, active_spokes, directory, 0, f)
+    }
+
+    pub(crate) fn with_mail_db_shared_at_epoch<T>(
+        &mut self,
+        open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
+        active_spokes: &AtomicUsize,
+        directory: &Path,
+        current_epoch: u64,
+        f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             open_file,
@@ -510,6 +574,8 @@ impl DbCache {
             MAIL_DB,
             true,
             mode,
+            cache_size_kib,
+            current_epoch,
         )?;
         f(cached)
     }
@@ -523,6 +589,7 @@ impl DbCache {
     ) -> T {
         let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             &open_file,
@@ -531,19 +598,23 @@ impl DbCache {
             MAIL_DB,
             true,
             mode,
+            cache_size_kib,
+            0,
         )
         .ok();
         f(cached)
     }
 
-    pub(crate) fn with_optional_mail_db_shared<T>(
+    pub(crate) fn with_optional_mail_db_shared_at_epoch<T>(
         &mut self,
         open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
         active_spokes: &AtomicUsize,
         directory: &Path,
+        current_epoch: u64,
         f: impl FnOnce(Option<&mut CachedDb>) -> T,
     ) -> T {
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.mail,
             open_file,
@@ -552,6 +623,8 @@ impl DbCache {
             MAIL_DB,
             true,
             mode,
+            cache_size_kib,
+            current_epoch,
         )
         .ok();
         f(cached)
@@ -566,6 +639,7 @@ impl DbCache {
     ) -> Result<T, Value> {
         let open_file = |dir: &Path, name: &str| effects.open_regular_profile_file(dir, name);
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.templates,
             &open_file,
@@ -574,18 +648,22 @@ impl DbCache {
             TEMPLATES_DB,
             false,
             mode,
+            cache_size_kib,
+            0,
         )?;
         f(cached)
     }
 
-    pub(crate) fn with_templates_db_shared<T>(
+    pub(crate) fn with_templates_db_shared_at_epoch<T>(
         &mut self,
         open_file: &dyn Fn(&Path, &str) -> io::Result<fs::File>,
         active_spokes: &AtomicUsize,
         directory: &Path,
+        current_epoch: u64,
         f: impl FnOnce(&mut CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
         let mode = self.sidecar_mode;
+        let cache_size_kib = self.cache_size_kib;
         let cached = Self::ensure_slot_with_opener(
             &mut self.templates,
             open_file,
@@ -594,6 +672,8 @@ impl DbCache {
             TEMPLATES_DB,
             false,
             mode,
+            cache_size_kib,
+            current_epoch,
         )?;
         f(cached)
     }
@@ -781,6 +861,7 @@ fn open_readonly_db_after_sidecar_check_with_opener(
     directory: &Path,
     filename: &str,
     mode: SidecarMode,
+    cache_size_kib: i64,
 ) -> Result<Connection, (Value, bool)> {
     let db_path = directory.join(filename);
     let file = open_file(directory, filename).map_err(|err| {
@@ -845,7 +926,7 @@ fn open_readonly_db_after_sidecar_check_with_opener(
                 false,
             )
         })?;
-    db.pragma_update(None, "cache_size", READONLY_CACHE_SIZE_KIB)
+    db.pragma_update(None, "cache_size", cache_size_kib)
         .map_err(|_| {
             (
                 error_envelope("mail_db", "Synthetic database configuration failed."),
@@ -867,6 +948,7 @@ fn open_readonly_db_after_sidecar_check(
         directory,
         filename,
         SidecarMode::StrictSynthetic,
+        FAST_READONLY_CACHE_SIZE_KIB,
     )
     .map_err(|(err, _)| err)
 }
@@ -3609,6 +3691,8 @@ pub fn handle_list_from_cache(
             nlink: 1,
         },
         data_version: 0,
+        schema_version: 0,
+        opened_epoch: 0,
         count_cache: Vec::new(),
         summary_cols,
         db_identity: None,
@@ -7027,6 +7111,8 @@ mod inbox_attachment_review_tests {
                 nlink: 1,
             },
             data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
             count_cache: Vec::new(),
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -7122,6 +7208,8 @@ mod inbox_attachment_review_tests {
                 nlink: 1,
             },
             data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
             count_cache: Vec::new(),
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -7220,6 +7308,8 @@ mod inbox_attachment_review_tests {
                 nlink: 1,
             },
             data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
             count_cache: Vec::new(),
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -7434,6 +7524,8 @@ mod inbox_attachment_review_tests {
                 nlink: 1,
             },
             data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
             count_cache: Vec::new(),
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -7704,6 +7796,8 @@ mod inbox_attachment_review_tests {
                 nlink: 1,
             },
             data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
             count_cache: Vec::new(),
             summary_cols: SummaryColumns::default(),
             db_identity: None,
@@ -7763,6 +7857,8 @@ mod inbox_attachment_review_tests {
                 nlink: 1,
             },
             data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
             count_cache: Vec::new(),
             summary_cols: SummaryColumns::default(),
             db_identity: None,

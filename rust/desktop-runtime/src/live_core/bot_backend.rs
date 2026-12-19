@@ -1418,7 +1418,7 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
 
         let _user_permit = self.core.sync_coordinator.acquire_user(account_id);
         let _active_guard = ActiveSpokeGuard::enter(&self.core.active_spokes);
-        self.core.close_cached_db();
+        self.core.release_cached_db_for_write();
 
         let from_used = req
             .from_address
@@ -1451,7 +1451,7 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
 
         let mut host = CoreSpokeHost::new(&self.core, WindowKey::Main);
         let reply = morrow_mail_engine::transport::send_mail(&mut host, &payload);
-        self.core.close_cached_db();
+        self.core.release_cached_db_for_write();
 
         if reply["value"]["success"] == true {
             fts_sync::sync_after_write(&self.core, "mail:send", &payload, &reply);
@@ -1500,7 +1500,7 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
     ) -> Result<MailActionOutcome, BotOpError> {
         self.ensure_not_quiescent()?;
         let _active_guard = ActiveSpokeGuard::enter(&self.core.active_spokes);
-        self.core.close_cached_db();
+        self.core.release_cached_db_for_write();
 
         let (channel, payload) = match action {
             MailActionKind::Archive => (
@@ -1531,7 +1531,7 @@ impl<E: PlatformEffects> HostMailOps for LiveBotMailOps<E> {
         let mut host = CoreSpokeHost::new(&self.core, WindowKey::Main);
         let reply = morrow_mailbox_state::ipc::dispatch(&mut host, channel, &payload)
             .ok_or_else(BotOpError::unsupported_operation)?;
-        self.core.close_cached_db();
+        self.core.release_cached_db_for_write();
 
         if reply["value"]["success"] != true {
             let err_code = reply["value"]["error"]["code"].as_str().unwrap_or("");

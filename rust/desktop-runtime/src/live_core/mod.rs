@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Condvar, LazyLock, Mutex,
+        Arc, Condvar, LazyLock, Mutex, MutexGuard, TryLockError,
     },
     thread::{self, JoinHandle},
 };
@@ -693,6 +693,97 @@ impl QueryInterrupts {
     pub(crate) fn is_stale(&self, lane: QueryLane, gen: u64) -> bool {
         self.slot(lane).generation.load(Ordering::SeqCst) != gen
     }
+
+    pub(crate) fn interrupt_slow_lanes(&self) {
+        for lane in [
+            QueryLane::Search,
+            QueryLane::SearchSender,
+            QueryLane::SuggestRecipients,
+        ] {
+            let _ = self.begin(lane);
+        }
+    }
+}
+
+const SLOW_READONLY_SLOTS: usize = 2;
+
+pub(crate) struct SlowDbPool {
+    slots: [Mutex<db::DbCache>; SLOW_READONLY_SLOTS],
+    rr: AtomicUsize,
+}
+
+impl SlowDbPool {
+    fn new(sidecar_mode: db::SidecarMode) -> Self {
+        Self {
+            slots: std::array::from_fn(|_| {
+                Mutex::new(db::DbCache::with_cache_size_kib(
+                    sidecar_mode,
+                    db::SLOW_READONLY_CACHE_SIZE_KIB,
+                ))
+            }),
+            rr: AtomicUsize::new(0),
+        }
+    }
+
+    fn lock_slot(&self) -> MutexGuard<'_, db::DbCache> {
+        for slot in &self.slots {
+            match slot.try_lock() {
+                Ok(guard) => return guard,
+                Err(TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => {}
+            }
+        }
+        let idx = self.rr.fetch_add(1, Ordering::Relaxed) % SLOW_READONLY_SLOTS;
+        match self.slots[idx].lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn try_close_idle(&self) {
+        for slot in &self.slots {
+            match slot.try_lock() {
+                Ok(mut guard) => guard.close_all(),
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().close_all(),
+                Err(TryLockError::WouldBlock) => {}
+            }
+        }
+    }
+
+    fn close_all_blocking(&self) {
+        for slot in &self.slots {
+            let mut guard = match slot.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.close_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn has_cached_mail(&self) -> bool {
+        self.slots.iter().any(|slot| {
+            let guard = match slot.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.has_cached_mail()
+        })
+    }
+}
+
+struct SlotEpochGuard<'a> {
+    cache: MutexGuard<'a, db::DbCache>,
+    epoch_counter: &'a AtomicU64,
+    entry_epoch: u64,
+}
+
+impl Drop for SlotEpochGuard<'_> {
+    fn drop(&mut self) {
+        if self.epoch_counter.load(Ordering::SeqCst) != self.entry_epoch {
+            self.cache.close_all();
+        }
+    }
 }
 
 struct ActiveQueryGuard<'a> {
@@ -733,7 +824,9 @@ pub struct LiveCore<E: PlatformEffects> {
     pub session: Arc<Mutex<IpcSession>>,
     pub(crate) state: Arc<Mutex<LiveState>>,
     pub(crate) debug_lines: Arc<Mutex<Vec<Value>>>,
-    pub(crate) db_cache: Arc<Mutex<db::DbCache>>,
+    pub(crate) fast_db_cache: Arc<Mutex<db::DbCache>>,
+    pub(crate) slow_db_pool: Arc<SlowDbPool>,
+    pub(crate) db_cache_epoch: Arc<AtomicU64>,
     pub(crate) recipient_index: Arc<Mutex<recipient_index::RecipientIndex>>,
     pub(crate) query_interrupts: Arc<QueryInterrupts>,
     pub(crate) active_spokes: Arc<AtomicUsize>,
@@ -776,7 +869,9 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             session: Arc::clone(&self.session),
             state: Arc::clone(&self.state),
             debug_lines: Arc::clone(&self.debug_lines),
-            db_cache: Arc::clone(&self.db_cache),
+            fast_db_cache: Arc::clone(&self.fast_db_cache),
+            slow_db_pool: Arc::clone(&self.slow_db_pool),
+            db_cache_epoch: Arc::clone(&self.db_cache_epoch),
             recipient_index: Arc::clone(&self.recipient_index),
             query_interrupts: Arc::clone(&self.query_interrupts),
             active_spokes: Arc::clone(&self.active_spokes),
@@ -879,8 +974,9 @@ impl<E: PlatformEffects> LiveCore<E> {
         .with_live_profile(directory.clone(), live_sqlite, sandboxed);
         let mut session = IpcSession::default();
         session.open_window(WindowKey::Main);
-        let mut db_cache = db::DbCache::default();
-        db_cache.set_sidecar_mode(sidecar_mode);
+        let fast_db_cache =
+            db::DbCache::with_cache_size_kib(sidecar_mode, db::FAST_READONLY_CACHE_SIZE_KIB);
+        let slow_db_pool = SlowDbPool::new(sidecar_mode);
         let body_session = morrow_mail_engine::storage::random_hex(16);
         let now_ms = now_epoch_ms();
         let body_started_at = i64::try_from(now_ms).unwrap_or(i64::MAX);
@@ -920,7 +1016,9 @@ impl<E: PlatformEffects> LiveCore<E> {
                 notification_targets: VecDeque::new(),
             })),
             debug_lines: Arc::new(Mutex::new(Vec::new())),
-            db_cache: Arc::new(Mutex::new(db_cache)),
+            fast_db_cache: Arc::new(Mutex::new(fast_db_cache)),
+            slow_db_pool: Arc::new(slow_db_pool),
+            db_cache_epoch: Arc::new(AtomicU64::new(0)),
             recipient_index: Arc::new(Mutex::new(recipient_index::RecipientIndex::default())),
             query_interrupts: Arc::new(QueryInterrupts::default()),
             active_spokes: Arc::new(AtomicUsize::new(0)),
@@ -1064,7 +1162,9 @@ impl<E: PlatformEffects> LiveCore<E> {
             session: Arc::clone(&self.session),
             state: Arc::clone(&self.state),
             debug_lines: Arc::clone(&self.debug_lines),
-            db_cache: Arc::clone(&self.db_cache),
+            fast_db_cache: Arc::clone(&self.fast_db_cache),
+            slow_db_pool: Arc::clone(&self.slow_db_pool),
+            db_cache_epoch: Arc::clone(&self.db_cache_epoch),
             recipient_index: Arc::clone(&self.recipient_index),
             query_interrupts: Arc::clone(&self.query_interrupts),
             active_spokes: Arc::clone(&self.active_spokes),
@@ -1345,18 +1445,63 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.with_session(|session| session.drain_all())
     }
 
+    fn lock_fast_cache(&self) -> SlotEpochGuard<'_> {
+        let entry_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
+        let cache = match self.fast_db_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        SlotEpochGuard {
+            cache,
+            epoch_counter: &self.db_cache_epoch,
+            entry_epoch,
+        }
+    }
+
+    fn lock_slow_cache(&self) -> SlotEpochGuard<'_> {
+        let entry_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
+        let cache = self.slow_db_pool.lock_slot();
+        SlotEpochGuard {
+            cache,
+            epoch_counter: &self.db_cache_epoch,
+            entry_epoch,
+        }
+    }
+
     pub(crate) fn with_mail_db<T>(
         &self,
         f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
-        let mut cache = match self.db_cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.lock_fast_cache();
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        cache.with_mail_db_shared(&open_file, &self.active_spokes, &self.directory, f)
+        guard.cache.with_mail_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            f,
+        )
+    }
+
+    pub(crate) fn with_slow_mail_db<T>(
+        &self,
+        f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let mut guard = self.lock_slow_cache();
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
+        let open_file = |dir: &Path, name: &str| {
+            self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+        };
+        guard.cache.with_mail_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            f,
+        )
     }
 
     pub(crate) fn begin_cancellable_query(&self, lane: QueryLane) -> u64 {
@@ -1373,43 +1518,55 @@ impl<E: PlatformEffects> LiveCore<E> {
         if self.query_interrupts.is_stale(lane, gen) {
             return Ok(on_interrupt());
         }
-        let mut cache = match self.db_cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        let mut guard = match lane {
+            QueryLane::List => self.lock_fast_cache(),
+            QueryLane::Search | QueryLane::SearchSender | QueryLane::SuggestRecipients => {
+                self.lock_slow_cache()
+            }
         };
         if self.query_interrupts.is_stale(lane, gen) {
             return Ok(on_interrupt());
         }
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        cache.with_mail_db_shared(&open_file, &self.active_spokes, &self.directory, |cached| {
-            if self.query_interrupts.is_stale(lane, gen) {
-                return Ok(on_interrupt());
-            }
-            let slot = self.query_interrupts.slot(lane);
-            let handle = cached.conn.get_interrupt_handle();
-            {
-                let mut guard = match slot.active.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                *guard = Some((gen, handle));
-            }
-            let _active_guard = ActiveQueryGuard { slot, gen };
-            let res = f(cached);
-            drop(_active_guard);
-            if self.query_interrupts.is_stale(lane, gen) {
-                // Drain any late sqlite3_interrupt flag that landed after the statement stepped
-                // so the shared cached connection starts clean for the next query.
-                let _ = cached.conn.query_row("SELECT 1", [], |_| Ok(()));
-                return Ok(on_interrupt());
-            }
-            match res {
-                Err(err) if db::is_query_interrupted_envelope(&err) => Ok(on_interrupt()),
-                other => other,
-            }
-        })
+        guard.cache.with_mail_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            |cached| {
+                if self.query_interrupts.is_stale(lane, gen) {
+                    return Ok(on_interrupt());
+                }
+                let slot = self.query_interrupts.slot(lane);
+                let handle = cached.conn.get_interrupt_handle();
+                {
+                    let mut active = match slot.active.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if self.query_interrupts.is_stale(lane, gen) {
+                        return Ok(on_interrupt());
+                    }
+                    *active = Some((gen, handle));
+                }
+                let _active_guard = ActiveQueryGuard { slot, gen };
+                let res = f(cached);
+                drop(_active_guard);
+                if self.query_interrupts.is_stale(lane, gen) {
+                    // Drain any late sqlite3_interrupt flag that landed after the statement stepped
+                    // so the cached connection starts clean for the next query.
+                    let _ = cached.conn.query_row("SELECT 1", [], |_| Ok(()));
+                    return Ok(on_interrupt());
+                }
+                match res {
+                    Err(err) if db::is_query_interrupted_envelope(&err) => Ok(on_interrupt()),
+                    other => other,
+                }
+            },
+        )
     }
 
     pub(crate) fn with_recipient_index<R>(
@@ -1427,37 +1584,73 @@ impl<E: PlatformEffects> LiveCore<E> {
         &self,
         f: impl FnOnce(Option<&mut db::CachedDb>) -> T,
     ) -> T {
-        let mut cache = match self.db_cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.lock_fast_cache();
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        cache.with_optional_mail_db_shared(&open_file, &self.active_spokes, &self.directory, f)
+        guard.cache.with_optional_mail_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            f,
+        )
+    }
+
+    pub(crate) fn with_slow_optional_mail_db<T>(
+        &self,
+        f: impl FnOnce(Option<&mut db::CachedDb>) -> T,
+    ) -> T {
+        let mut guard = self.lock_slow_cache();
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
+        let open_file = |dir: &Path, name: &str| {
+            self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+        };
+        guard.cache.with_optional_mail_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            f,
+        )
     }
 
     pub(crate) fn with_templates_db<T>(
         &self,
         f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
-        let mut cache = match self.db_cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.lock_fast_cache();
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        cache.with_templates_db_shared(&open_file, &self.active_spokes, &self.directory, f)
+        guard.cache.with_templates_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            f,
+        )
     }
 
     #[cfg(test)]
-    pub(crate) fn has_cached_mail(&self) -> bool {
-        let guard = match self.db_cache.lock() {
+    pub(crate) fn has_fast_cached_mail(&self) -> bool {
+        let guard = match self.fast_db_cache.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.has_cached_mail()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_slow_cached_mail(&self) -> bool {
+        self.slow_db_pool.has_cached_mail()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_mail(&self) -> bool {
+        self.has_fast_cached_mail() || self.has_slow_cached_mail()
     }
 
     pub fn debug_lines(&self) -> Vec<Value> {
@@ -1503,12 +1696,29 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.with_state(|state| state.live_reads)
     }
 
+    pub(crate) fn release_cached_db_for_write(&self) {
+        self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut guard = match self.fast_db_cache.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.close_all();
+        }
+        self.slow_db_pool.try_close_idle();
+    }
+
     pub fn close_cached_db(&self) {
-        let mut guard = match self.db_cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.close_all();
+        self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
+        self.query_interrupts.interrupt_slow_lanes();
+        {
+            let mut guard = match self.fast_db_cache.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.close_all();
+        }
+        self.slow_db_pool.close_all_blocking();
     }
 
     pub(crate) fn mark_fts_dirty_ids(&self, ids: &[String]) {
