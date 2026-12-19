@@ -1452,13 +1452,21 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     }];
 }
 
-- (void)openExternalLinkURL:(NSURL *)url {
-    NSString *raw = url.absoluteString ?: @"";
-    if (!raw.length) return;
-    [self rustReply:@{
+- (void)openExternalLink:(NSString *)raw pending:(PendingWebReply *)pending {
+    if (!raw.length || raw.length > 4096) {
+        if (pending.replyHandler) pending.replyHandler(nil, @"Invalid external link address.");
+        return;
+    }
+    NSDictionary *request = @{
         @"source": @"openExternalLink",
         @"request": @{@"url": raw}
-    }];
+    };
+    if (pending) {
+        [self sendAsyncRequest:request pending:pending];
+    } else {
+        NSDictionary *result = [self rustReply:request];
+        if (![result[@"value"] isEqual:@YES]) fprintf(stderr, "External link rejected by host\n");
+    }
 }
 
 - (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message
@@ -1580,7 +1588,7 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 - (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(__unused WKWebViewConfiguration *)configuration
     forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(__unused WKWindowFeatures *)windowFeatures {
     if ([self isTrustedUIWebView:webView frame:navigationAction.sourceFrame]) {
-        [self openExternalLinkURL:navigationAction.request.URL];
+        [self openExternalLink:navigationAction.request.URL.absoluteString pending:nil];
     }
     return nil;
 }
@@ -1610,7 +1618,7 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     }
     if (!trusted && action.navigationType == WKNavigationTypeLinkActivated
         && [self isTrustedUIWebView:webView frame:action.sourceFrame]) {
-        [self openExternalLinkURL:action.request.URL];
+        [self openExternalLink:action.request.URL.absoluteString pending:nil];
     }
     decide(trusted ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
@@ -3158,6 +3166,11 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
 
     id rawPayload = message.body[@"payload"];
     NSDictionary *payloadDict = [rawPayload isKindOfClass:NSDictionary.class] ? (NSDictionary *)rawPayload : nil;
+    if ((main || reader) && invoke && [channel isEqual:@"reader:openExternalLink"]) {
+        NSString *raw = [payloadDict[@"url"] isKindOfClass:NSString.class] ? payloadDict[@"url"] : nil;
+        [self openExternalLink:raw pending:pending];
+        return;
+    }
     if ([pending.channel isEqualToString:@"mail:revealSavedAttachment"] && payloadDict) {
         pending.revealToken = [payloadDict[@"token"] isKindOfClass:NSString.class] ? payloadDict[@"token"] : nil;
     }
