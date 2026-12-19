@@ -567,3 +567,76 @@ test('collapsed thread and compose quote blocks declare content-visibility: auto
   assert.match(css, /\.compose-quote-message\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto\s+180px;/s);
   assert.doesNotMatch(css, /\.reader-quote-fold/);
 });
+
+test('paintMailListColumns defers automatic column width measurement to requestAnimationFrame', t => {
+  const f = uiFixture(t);
+  const queuedFrames = [];
+  let frameSeq = 0;
+  f.window.requestAnimationFrame = cb => {
+    const id = ++frameSeq;
+    queuedFrames.push({ id, cb });
+    return id;
+  };
+  f.window.cancelAnimationFrame = id => {
+    const idx = queuedFrames.findIndex(item => item.id === id);
+    if (idx >= 0) queuedFrames.splice(idx, 1);
+  };
+  let rectReads = 0;
+  const senderCell = f.document.querySelector('[data-sort-key="sender"]');
+  const subjectCell = f.document.querySelector('[data-sort-key="subject"]');
+  senderCell.getBoundingClientRect = () => { rectReads++; return { width: 215 }; };
+  subjectCell.getBoundingClientRect = () => { rectReads++; return { width: 420 }; };
+
+  f.ui.run("state.mailColumnWidths = { sender: 240 }; paintMailListColumns($('message-list'));");
+  assert.equal(rectReads, 0, 'synchronous paintMailListColumns must not force layout via getBoundingClientRect');
+  assert.equal(senderCell.querySelector('[data-resize-column]').getAttribute('aria-valuenow'), '240');
+  assert.equal(queuedFrames.length, 1, 'automatic column measurements queue in requestAnimationFrame');
+
+  // Re-painting before the frame fires cancels the stale frame and coalesces to 1 rAF.
+  f.ui.run("paintMailListColumns($('message-list'));");
+  assert.equal(rectReads, 0);
+  assert.equal(queuedFrames.length, 1);
+
+  const [{ cb }] = queuedFrames.splice(0, 1);
+  cb(16);
+  assert.ok(rectReads > 0, 'rAF callback measures automatic columns');
+  assert.equal(subjectCell.querySelector('[data-resize-column]').getAttribute('aria-valuenow'), '420');
+  assert.equal(senderCell.querySelector('[data-resize-column]').getAttribute('aria-valuenow'), '240');
+});
+
+test('main-shell boot deduplicates theme/accent/layoutPanes reads and defers presets/oauthStatus after loadAccounts', async t => {
+  const f = uiFixture(t);
+  const invokeCounts = new Map();
+  const order = [];
+  f.window.morrow.invoke = async channel => {
+    invokeCounts.set(channel, (invokeCounts.get(channel) || 0) + 1);
+    if (channel === 'config:getTheme') return 'dark';
+    if (channel === 'morrow:configGetAccent') return '#193C34';
+    if (channel === 'morrow:configGetLayoutPanes') return { sidebar: 240, list: 360 };
+    return null;
+  };
+  f.ui.context.bootOrder = order;
+  f.ui.run(`
+    wire = () => {};
+    watchMailListDates = () => {};
+    setNavCollapsed = () => {};
+    watchNetwork = () => {};
+    call = async channel => { bootOrder.push('call:' + channel); return null; };
+    loadPresets = async () => { bootOrder.push('presets'); };
+    loadOauthStatus = async () => { bootOrder.push('oauth'); };
+    loadMailView = async () => {};
+    loadMailColumnOrder = async () => {};
+    loadAccounts = async () => { bootOrder.push('accounts'); };
+    onMailNotificationClick = applyFeaturesHash = startSetupGuide = async () => {};
+    loadScheduled = async () => { bootOrder.push('scheduled'); };
+  `);
+  await f.ui.run('boot()');
+  await settle();
+  assert.equal(invokeCounts.get('config:getTheme'), 1, 'config:getTheme must be read once during boot');
+  assert.equal(invokeCounts.get('morrow:configGetAccent'), 1, 'morrow:configGetAccent must be read once during boot');
+  assert.equal(invokeCounts.get('morrow:configGetLayoutPanes'), 1, 'morrow:configGetLayoutPanes must be read once during boot');
+  const accountsIdx = order.indexOf('accounts');
+  assert.ok(accountsIdx >= 0, 'loadAccounts must run');
+  assert.ok(order.indexOf('presets') > accountsIdx, 'loadPresets must run after loadAccounts');
+  assert.ok(order.indexOf('oauth') > accountsIdx, 'loadOauthStatus must run after loadAccounts');
+});

@@ -256,7 +256,11 @@ async function testReaderFind() {
     const status = form.querySelector('[role="status"]');
     const [prevBtn, nextBtn] = form.querySelectorAll("button");
 
-    // 1. Typing 6 chars in one frame coalesces into 1 rAF and skips getComputedStyle on plain inline tags.
+    // 1. Typing 6 chars in one frame coalesces into 1 rAF and skips getComputedStyle on plain inline tags,
+    // even when an unrelated <style> exists outside the email body (e.g. in document.head).
+    const shellStyle = document.createElement("style");
+    shellStyle.textContent = "body { font-family: sans-serif; }";
+    document.head.append(shellStyle);
     computedStyleCalls = 0;
     for (const prefix of ["n", "ne", "nee", "need", "needl", "needle"]) {
       input.value = prefix;
@@ -267,7 +271,7 @@ async function testReaderFind() {
     raf.flush();
     assert.equal(status.textContent, "1 of 101");
     // 1,000 <p> + #body + unicode <p> = 1,002 blocks (4,000 plain inline tags skipped!).
-    assert.ok(computedStyleCalls <= 1050, `expected plain inline tags to skip getComputedStyle, got ${computedStyleCalls}`);
+    assert.ok(computedStyleCalls <= 1050, `expected plain inline tags to skip getComputedStyle even with outer <style>, got ${computedStyleCalls}`);
 
     // 2. Sync flush on Enter / Shift+Enter / Next / Previous.
     input.value = "needleMatch";

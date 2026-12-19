@@ -21,6 +21,7 @@ use std::{
         Arc, Condvar, LazyLock, Mutex,
     },
     thread::{self, JoinHandle},
+    time::SystemTime,
 };
 
 use morrow_attachment_store::body_progress::BodyProgress;
@@ -715,6 +716,33 @@ impl Drop for ActiveQueryGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SettingsFileStamp {
+    Missing,
+    Regular {
+        len: u64,
+        modified: SystemTime,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+        #[cfg(unix)]
+        ctime: i64,
+        #[cfg(unix)]
+        ctime_nsec: i64,
+        #[cfg(windows)]
+        creation_time: u64,
+        #[cfg(windows)]
+        last_write_time: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SettingsCacheEntry {
+    stamp: SettingsFileStamp,
+    value: Value,
+}
+
 pub struct LiveCore<E: PlatformEffects> {
     pub directory: PathBuf,
     pub effects: Arc<Mutex<E>>,
@@ -733,7 +761,7 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) fts_dirty_ids: Arc<Mutex<Vec<String>>>,
     pub(crate) scheduled_wake: Arc<ScheduledWake>,
     pub(crate) scheduled_send_gate: Arc<Mutex<()>>,
-    pub(crate) settings_lock: Arc<Mutex<()>>,
+    pub(crate) settings_lock: Arc<Mutex<Option<SettingsCacheEntry>>>,
     pub(crate) checklists_lock: Arc<Mutex<()>>,
     pub(crate) window_state_lock: Arc<Mutex<()>>,
     scheduled_thread: Arc<Option<ScheduledThreadGuard>>,
@@ -920,7 +948,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             fts_dirty_ids: Arc::new(Mutex::new(Vec::new())),
             scheduled_wake: Arc::new(ScheduledWake::default()),
             scheduled_send_gate: Arc::new(Mutex::new(())),
-            settings_lock: Arc::new(Mutex::new(())),
+            settings_lock: Arc::new(Mutex::new(None)),
             checklists_lock: Arc::new(Mutex::new(())),
             window_state_lock: Arc::new(Mutex::new(())),
             scheduled_thread: Arc::new(None),
@@ -1927,14 +1955,85 @@ impl<E: PlatformEffects> LiveCore<E> {
         Ok(seed)
     }
 
-    pub fn read_settings_store(&self) -> io::Result<Value> {
-        let _guard = lock_mutex(&self.settings_lock);
-        self.read_settings_store_unlocked()
+    fn probe_settings_file_stamp(&self) -> Option<SettingsFileStamp> {
+        let dir_meta = fs::symlink_metadata(&self.directory).ok()?;
+        if !dir_meta.is_dir() || updater::is_reparse_or_symlink_meta(&dir_meta) {
+            return None;
+        }
+        let path = self.directory.join(SETTINGS_FILE);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Some(SettingsFileStamp::Missing);
+            }
+            Err(_) => return None,
+        };
+        if !meta.file_type().is_file() || updater::is_reparse_or_symlink_meta(&meta) {
+            return None;
+        }
+        if meta.len() > MAX_SETTINGS_BYTES {
+            return None;
+        }
+        #[cfg(unix)]
+        let (dev, ino, ctime, ctime_nsec) = {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.nlink() != 1 {
+                return None;
+            }
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        #[cfg(windows)]
+        let (creation_time, last_write_time) = {
+            use std::os::windows::fs::MetadataExt as _;
+            (meta.creation_time(), meta.last_write_time())
+        };
+        let modified = meta.modified().ok()?;
+        Some(SettingsFileStamp::Regular {
+            len: meta.len(),
+            modified,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+            #[cfg(unix)]
+            ctime,
+            #[cfg(unix)]
+            ctime_nsec,
+            #[cfg(windows)]
+            creation_time,
+            #[cfg(windows)]
+            last_write_time,
+        })
     }
 
-    fn read_settings_store_unlocked(&self) -> io::Result<Value> {
+    pub fn read_settings_store(&self) -> io::Result<Value> {
+        let mut cache = lock_mutex(&self.settings_lock);
+        self.read_settings_store_unlocked(&mut cache)
+    }
+
+    fn read_settings_store_unlocked(
+        &self,
+        cache: &mut Option<SettingsCacheEntry>,
+    ) -> io::Result<Value> {
+        let stamp = self.probe_settings_file_stamp();
+        if let (Some(current), Some(entry)) = (stamp.as_ref(), cache.as_ref()) {
+            if &entry.stamp == current {
+                return Ok(entry.value.clone());
+            }
+        }
+        *cache = None;
         let contents = self.read_optional_text(SETTINGS_FILE, MAX_SETTINGS_BYTES)?;
-        Ok(settings::recover(contents.as_deref()))
+        let value = settings::recover(contents.as_deref());
+        let after_stamp = self.probe_settings_file_stamp();
+        if let (Some(before), Some(after)) = (stamp, after_stamp) {
+            if before == after {
+                *cache = Some(SettingsCacheEntry {
+                    stamp: after,
+                    value: value.clone(),
+                });
+            }
+        }
+        Ok(value)
     }
 
     pub(crate) fn update_settings_store<F, T, ErrT>(
@@ -1944,13 +2043,21 @@ impl<E: PlatformEffects> LiveCore<E> {
     where
         F: FnOnce(&mut Value) -> Result<(Value, T), ErrT>,
     {
-        let _guard = lock_mutex(&self.settings_lock);
+        let mut cache = lock_mutex(&self.settings_lock);
         let mut store = self
-            .read_settings_store_unlocked()
+            .read_settings_store_unlocked(&mut cache)
             .map_err(StoreUpdateError::Io)?;
         let (normalized, output) = mutate(&mut store).map_err(StoreUpdateError::Rejected)?;
+        *cache = None;
         self.write_json_atomic(SETTINGS_FILE, &normalized)
             .map_err(StoreUpdateError::Io)?;
+        if let Some(stamp) = self.probe_settings_file_stamp() {
+            let cached_value = settings::recover(Some(&normalized.to_string()));
+            *cache = Some(SettingsCacheEntry {
+                stamp,
+                value: cached_value,
+            });
+        }
         Ok(output)
     }
 
@@ -2082,7 +2189,7 @@ pub(crate) enum StoreUpdateError<E> {
     Rejected(E),
 }
 
-fn lock_mutex(mutex: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -2245,3 +2352,152 @@ pub fn is_allowed_readable_file(filename: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod settings_cache_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingEffects {
+        secrets: MemorySandboxSecrets,
+        settings_opens: Arc<AtomicUsize>,
+    }
+
+    impl CountingEffects {
+        fn new(settings_opens: Arc<AtomicUsize>) -> Self {
+            Self {
+                secrets: MemorySandboxSecrets::default(),
+                settings_opens,
+            }
+        }
+    }
+
+    impl PlatformEffects for CountingEffects {
+        fn platform_tag(&self) -> &'static str {
+            "macos-test"
+        }
+        fn update_nonce_prefix(&self) -> &'static str {
+            "test"
+        }
+        fn manual_update_message(&self) -> &'static str {
+            "manual"
+        }
+        fn write_clipboard(&mut self, _text: &str) -> Result<ClipboardOutput, String> {
+            Ok(ClipboardOutput::InMemory)
+        }
+        fn smoke_clipboard_text(&self) -> Option<&str> {
+            None
+        }
+        fn open_external_url(&mut self, _url: &str) -> Result<ExternalUrlOutput, String> {
+            Ok(ExternalUrlOutput::Recorded)
+        }
+        fn smoke_external_urls(&self) -> &[String] {
+            &[]
+        }
+        fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
+            Ok(directory.to_path_buf())
+        }
+        fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
+            if filename == SETTINGS_FILE {
+                self.settings_opens.fetch_add(1, Ordering::SeqCst);
+            }
+            if !is_allowed_readable_file(filename) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid profile file",
+                ));
+            }
+            let path = directory.join(filename);
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.file_type().is_file() || updater::is_reparse_or_symlink_meta(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Profile file must be a regular file",
+                ));
+            }
+            OpenOptions::new().read(true).open(path)
+        }
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            self.secrets.get_raw(account)
+        }
+        fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            self.secrets.set_raw(account, secret_json)
+        }
+        fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            self.secrets.delete_raw(account)
+        }
+        fn secrets_service(&self) -> &str {
+            self.secrets.service()
+        }
+        fn secrets_status(&self) -> Value {
+            json!({ "mode": "memory" })
+        }
+    }
+
+    #[test]
+    fn settings_cache_avoids_repeated_disk_reads_and_refreshes_on_write_and_external_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let core = LiveCore::new(dir.path().to_path_buf(), CountingEffects::new(Arc::clone(&opens)))
+            .unwrap();
+
+        // Missing file: first read hits disk (NotFound -> defaults), repeated reads hit memory cache.
+        let first = core.read_settings_store().unwrap();
+        assert_eq!(first["theme"], json!("light"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        for _ in 0..10 {
+            let cached = core.read_settings_store().unwrap();
+            assert_eq!(cached["theme"], json!("light"));
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Internal update_settings_store refreshes cache immediately without re-opening on next read.
+        assert!(core
+            .update_settings_store(|store| {
+                store["theme"] = json!("dark");
+                let normalized = settings::recover(Some(&store.to_string()));
+                Ok::<_, &'static str>((normalized, ()))
+            })
+            .is_ok());
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        let after_write = core.read_settings_store().unwrap();
+        assert_eq!(after_write["theme"], json!("dark"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // External file replacement (even via atomic rename or overwrite) invalidates cache immediately.
+        let settings_path = dir.path().join(SETTINGS_FILE);
+        let tmp_path = dir.path().join("settings.external.tmp");
+        fs::write(&tmp_path, r##"{"theme":"light","accent":"#2563EB"}"##).unwrap();
+        fs::rename(&tmp_path, &settings_path).unwrap();
+
+        let after_external = core.read_settings_store().unwrap();
+        assert_eq!(after_external["theme"], json!("light"));
+        assert_eq!(after_external["accent"], json!("#2563EB"));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // Subsequent reads after external edit hit cache again.
+        let after_external_cached = core.read_settings_store().unwrap();
+        assert_eq!(after_external_cached["accent"], json!("#2563EB"));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // External deletion reverts cleanly to defaults and refreshes cache.
+        fs::remove_file(&settings_path).unwrap();
+        let after_delete = core.read_settings_store().unwrap();
+        assert_eq!(after_delete["theme"], json!("light"));
+        assert_eq!(after_delete["accent"], json!("#193C34"));
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+
+        // Replacing settings.json with a symlink must bypass cache and fail through open_regular_profile_file.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside.json");
+            fs::write(&target, r#"{"theme":"dark"}"#).unwrap();
+            std::os::unix::fs::symlink(&target, &settings_path).unwrap();
+            let err = core.read_settings_store().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(opens.load(Ordering::SeqCst), 4);
+        }
+    }
+}

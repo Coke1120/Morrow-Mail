@@ -2217,10 +2217,12 @@ function applyMailColumnWidths(list = $("message-list"), deferMeasurements = fal
     return;
   }
   paintMailColumnWidthValues(handles.filter(handle => Object.hasOwn(saved, handle.dataset.resizeColumn)), saved);
+  const automaticHandles = handles.filter(handle => !Object.hasOwn(saved, handle.dataset.resizeColumn));
+  if (!automaticHandles.length) return;
   // Layout can settle between frames before measuring the automatic columns.
   mailColumnMeasureFrame = window.requestAnimationFrame(() => {
     mailColumnMeasureFrame = null;
-    paintMailColumnWidthValues(handles.filter(handle => !Object.hasOwn(saved, handle.dataset.resizeColumn)), saved);
+    paintMailColumnWidthValues(automaticHandles, saved);
   });
 }
 async function loadMailColumnWidths() {
@@ -2630,7 +2632,7 @@ function paintMailListColumns(list) {
     button.title = state.outbox ? "Outbox uses scheduled send order. Right-click a header to change the layout." : "Click to sort by " + button.dataset.label.toLowerCase() + "." + sortHelp + " Drag to reorder, or press Alt + Left / Right.";
     button.setAttribute("aria-label", button.dataset.label + (active ? (ascending ? ", ascending. Sort descending" : ", descending. Sort ascending") : ". Sort " + (timestampColumn ? "descending" : "ascending")) + sortHelp);
   }
-  applyMailColumnWidths(list);
+  applyMailColumnWidths(list, true);
   return header;
 }
 
@@ -26747,27 +26749,36 @@ async function loadLook() {
   }
 }
 
+const DEFAULT_SHELL_PREF_CHANNELS = [
+  ...Object.keys(SHELL_PREFS),
+  "config:getTheme",
+  "morrow:configGetAccent",
+  "morrow:configGetTranslateTargetLanguage",
+  ...Object.keys(READER_PREFS),
+  "morrow:configGetSidebarCollapsedFolders",
+  "morrow:configGetSidebarAccountFoldersExpanded",
+  "morrow:configGetUndoSendDelaySeconds",
+  "morrow:configGetComposeQuoteWidth",
+  "morrow:configGetSyncHorizonDays",
+  "morrow:configGetMailNotificationPreview",
+  "morrow:configGetDefaultScheduleDelayMinutes",
+  "morrow:configGetLayoutPanes",
+  "morrow:configGetTimeFormat",
+  "morrow:configGetDateFormat",
+];
+
+// Main-shell boot already reads theme/accent via loadLook() and layout panes early.
+const BOOT_SHELL_PREFS = DEFAULT_SHELL_PREF_CHANNELS.filter(
+  (channel) => channel !== "config:getTheme"
+    && channel !== "morrow:configGetAccent"
+    && channel !== "morrow:configGetLayoutPanes"
+);
+
 async function loadShellPrefs(selectedChannels = null) {
   const expansionRevision = accountExpansionRevision;
   const shellEntries = Object.entries(SHELL_PREFS);
   const readerEntries = Object.entries(READER_PREFS);
-  const channels = Array.isArray(selectedChannels) ? selectedChannels : [
-    ...shellEntries.map(([channel]) => channel),
-    "config:getTheme",
-    "morrow:configGetAccent",
-    "morrow:configGetTranslateTargetLanguage",
-    ...readerEntries.map(([channel]) => channel),
-    "morrow:configGetSidebarCollapsedFolders",
-    "morrow:configGetSidebarAccountFoldersExpanded",
-    "morrow:configGetUndoSendDelaySeconds",
-    "morrow:configGetComposeQuoteWidth",
-    "morrow:configGetSyncHorizonDays",
-    "morrow:configGetMailNotificationPreview",
-    "morrow:configGetDefaultScheduleDelayMinutes",
-    "morrow:configGetLayoutPanes",
-    "morrow:configGetTimeFormat",
-    "morrow:configGetDateFormat",
-  ];
+  const channels = Array.isArray(selectedChannels) ? selectedChannels : DEFAULT_SHELL_PREF_CHANNELS;
   const settled = await Promise.allSettled(channels.map((channel) => api.invoke(channel)));
   const byChannel = new Map();
   let firstError = null;
@@ -26845,7 +26856,7 @@ async function loadShellPrefs(selectedChannels = null) {
   state.prefs = next;
   if (has("config:getTheme") || has("morrow:configGetAccent")) applyLook(next);
   if (has("morrow:configGetLayoutPanes")) applyLayoutPanes(next.layout);
-  if (has("morrow:configGetComposeQuoteWidth") || !selectedChannels) {
+  if (has("morrow:configGetComposeQuoteWidth") || !selectedChannels || selectedChannels === BOOT_SHELL_PREFS) {
     document.documentElement.style.setProperty("--compose-quote", state.prefs.quoteWidth + "px");
   }
 }
@@ -38253,7 +38264,7 @@ async function boot() {
     return;
   }
   sentFollowups?.installList(document.querySelector(".sidebar-mail-actions"));
-  api.invoke("morrow:configGetLayoutPanes").then((value) => {
+  const bootLayoutPanesTask = api.invoke("morrow:configGetLayoutPanes").then((value) => {
     const panes = layoutPanesPref(value);
     state.prefs.layout = panes;
     applyLayoutPanes(panes);
@@ -38308,13 +38319,12 @@ async function boot() {
   api.on("emailBrain:scheduleFired", onScheduleFired);
   window.addEventListener("focus", () => { refreshBodySyncStatus().catch(() => {}); });
   await Promise.allSettled([
+    bootLayoutPanesTask,
     loadBootUpdateState(),
     loadLook(),
     refreshBodySyncStatus(),
     loadBootSyncStatus(),
-    loadPresets(),
-    loadOauthStatus(),
-    loadShellPrefs(),
+    loadShellPrefs(BOOT_SHELL_PREFS),
     loadMailView(),
     loadMailColumnOrder(),
   ]);
@@ -38324,6 +38334,8 @@ async function boot() {
   await onMailNotificationClick().catch(() => {});
   applyFeaturesHash();
   await startSetupGuide().catch(() => {});
+  loadPresets().catch(() => {});
+  loadOauthStatus().catch(() => {});
   loadScheduled().catch(() => {});
   if (typeof api.reportUpdateReady === "function") api.reportUpdateReady();
 }

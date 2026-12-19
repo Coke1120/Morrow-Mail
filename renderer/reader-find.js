@@ -25,7 +25,7 @@
   function textIndex(root) {
     const doc = root.ownerDocument;
     const win = doc.defaultView;
-    const hasCustomStyle = Boolean(doc.querySelector?.("style"));
+    const hasCustomStyle = Boolean(root.querySelector?.("style"));
     const parts = [];
     let length = 0;
     let pendingSpace;
