@@ -2313,6 +2313,117 @@ fn should_route_folder_management_to_mail_engine<E: PlatformEffects>(
     .unwrap_or(false)
 }
 
+fn review_followup_overview<E: PlatformEffects>(
+    host: &CoreSpokeHost<'_, E>,
+    payload: &Value,
+    data: &mut Value,
+) {
+    use morrow_ai_assistant::followup_semantic::{
+        authorize_followup_target, classify_followup_candidates,
+    };
+    use morrow_compose_reply::{
+        cache_followup_verdicts, collect_followup_semantic_threads, followup_settings_snapshot,
+        storage, update_followup_ownership, with_current_followup_settings,
+    };
+
+    static ACTIVE_REVIEW: Mutex<()> = Mutex::new(());
+    let profile = &host.core.directory;
+    let settings = followup_settings_snapshot(profile);
+    if !settings.0.proactive_enabled
+        || !settings.0.semantic_check_enabled
+        || !data["awaitingReply"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["ownershipReason"] == "direct_to"))
+    {
+        return;
+    }
+    let Some(target) = authorize_followup_target(host) else {
+        return;
+    };
+    let _review = ACTIVE_REVIEW.try_lock().ok();
+    let authorized = || {
+        morrow_ai_assistant::verified_followup_target_fp(host).as_deref()
+            == Some(target.fingerprint())
+    };
+    let plan = if _review.is_some()
+        && payload["semanticCheck"] != false
+        && authorized()
+        && with_current_followup_settings(profile, &settings, || ()).is_some()
+    {
+        storage::open_mail_ro_if_present(profile)
+            .ok()
+            .flatten()
+            .and_then(|conn| {
+                let read = conn.unchecked_transaction().ok()?;
+                Some(collect_followup_semantic_threads(
+                    &read,
+                    profile,
+                    &settings.0,
+                    now_epoch_ms() as i64,
+                    target.fingerprint(),
+                ))
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let checked: Vec<_> = if !plan.is_empty()
+        && with_current_followup_settings(profile, &settings, || ()).is_some()
+    {
+        let messages: Vec<_> = plan
+            .iter()
+            .map(|thread| thread.messages.as_slice())
+            .collect();
+        let verdicts = classify_followup_candidates(&target, &messages).unwrap_or_default();
+        plan.into_iter()
+            .zip(verdicts)
+            .map(|(thread, verdict)| (thread, verdict.as_str().to_owned()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let verified = authorized();
+    let applied = with_current_followup_settings(profile, &settings, || {
+        let target = verified.then(|| target.fingerprint());
+        if let (Some(target), false) = (target, checked.is_empty()) {
+            if let Ok(mut conn) = storage::open_mail_rw(profile) {
+                let _ = cache_followup_verdicts(
+                    &mut conn,
+                    profile,
+                    &settings.0,
+                    now_epoch_ms() as i64,
+                    target,
+                    &checked,
+                );
+            }
+        }
+        if let Ok(Some(conn)) = storage::open_mail_ro_if_present(profile) {
+            update_followup_ownership(
+                &conn,
+                profile,
+                &settings.0,
+                now_epoch_ms() as i64,
+                target,
+                data,
+            );
+        }
+    });
+    if applied.is_none() {
+        let current = followup_settings_snapshot(profile);
+        if let Ok(Some(conn)) = storage::open_mail_ro_if_present(profile) {
+            update_followup_ownership(
+                &conn,
+                profile,
+                &current.0,
+                now_epoch_ms() as i64,
+                None,
+                data,
+            );
+        }
+    }
+}
+
 fn dispatch_spoke<E: PlatformEffects>(
     core: &LiveCore<E>,
     window_key: WindowKey,
@@ -2545,6 +2656,17 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
             morrow_bot_server::ipc::dispatch,
         ];
         let mut res = dispatch_spoke_with(&mut host, &dispatches, channel, payload);
+        if window == Window::Main
+            && channel == "mail:sentFollowups"
+            && payload["action"] == "overview"
+        {
+            if let Some(reply) = res
+                .as_mut()
+                .filter(|reply| reply["value"]["success"] == true)
+            {
+                review_followup_overview(&host, payload, &mut reply["value"]["data"]);
+            }
+        }
         if channel == "mail:upsertDraft" && matches!(window, Window::Main | Window::Compose) {
             if let Some(ref mut reply) = res {
                 maybe_sync_saved_draft_remote(&mut host, payload, reply);

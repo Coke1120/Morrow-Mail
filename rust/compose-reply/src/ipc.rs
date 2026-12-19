@@ -38,6 +38,9 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
     } else if !matches!(window, Window::Main | Window::Compose) {
         return None;
     }
+    if channel == "mail:sentFollowups" && window == Window::Compose {
+        return None;
+    }
     if matches!(channel, "mail:saveTemplate" | "mail:deleteTemplate") && window != Window::Main {
         return None;
     }
@@ -139,6 +142,9 @@ fn check_reader_scope(host: &dyn SpokeHost, channel: &str, payload: &Value) -> R
             if !base_ok {
                 false
             } else if action == "save" {
+                if payload.get("threadReminder").is_some() {
+                    return Err(deny("invalid", "Action does not belong to this reader."));
+                }
                 if let Some(raw_msg_id) = payload.get("messageId") {
                     let Some(req_rfc) =
                         forward_dsn_followups::normalize_message_id(Some(raw_msg_id))

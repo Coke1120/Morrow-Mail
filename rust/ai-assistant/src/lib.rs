@@ -6,6 +6,7 @@ mod agent;
 mod agent_handlers;
 mod brain_handlers;
 mod consent_client;
+pub mod followup_semantic;
 mod learning;
 mod mailbox;
 mod store;
@@ -13,6 +14,7 @@ mod timeline;
 
 pub use agent::normalize_skill_result;
 pub use consent_client::{load_ai_config, verify_automatic_consent, AiConfig};
+pub use followup_semantic::verified_followup_target_fp;
 pub use timeline::{Completed, EventSummary, Selection, TimelineJob, TimelineOutput};
 
 /// Read saved writing rules from `<profile_dir>/brain.json` without modifying the store.

@@ -17,6 +17,16 @@ pub mod reply;
 pub mod storage;
 pub mod templates_signatures;
 
+pub use forward_dsn_followups::{
+    cache_followup_verdicts, collect_followup_semantic_threads, list_push_eligible_unowned_threads,
+    list_push_eligible_unowned_threads_for_target, update_followup_ownership,
+    FollowupSemanticThread, PushEligibleUnownedThread,
+};
+pub use storage::{
+    followup_settings_snapshot, load_followup_settings, save_followup_settings,
+    with_current_followup_settings, FollowupSettings, ProactiveNotificationSettings,
+};
+
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashSet;
