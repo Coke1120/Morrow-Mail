@@ -769,6 +769,10 @@ impl AgentStore {
         write_json_atomic(&ai_dir.join("agent.json"), &val, false)
     }
 
+    pub(crate) fn has_load_error(&self) -> bool {
+        self.load_error.is_some()
+    }
+
     fn next_run_sequence(&self) -> u64 {
         self.runs
             .iter()

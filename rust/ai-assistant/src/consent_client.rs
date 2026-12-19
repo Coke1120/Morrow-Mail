@@ -4,15 +4,47 @@ use serde_json::{json, Value};
 use std::{
     env,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.x.ai/v1";
 pub const DEFAULT_MODEL: &str = "grok-4.7";
 pub const CONSENT_REQUIRED_CODE: &str = "ai-consent-required";
+pub(crate) const CANCELLED_ERR: &str = "ai-request-cancelled";
 pub const AUTO_BLOCKED_MSG: &str =
     "Automatic processing is off. Choose Run background AI under Automatic processing in Settings -> AI.";
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
+
+async fn await_or_cancel<T, F: std::future::Future<Output = T>>(
+    fut: F,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<T, String> {
+    let Some(flag) = cancel else {
+        return Ok(fut.await);
+    };
+    if flag.load(Ordering::Acquire) {
+        return Err(CANCELLED_ERR.to_owned());
+    }
+    tokio::pin!(fut);
+    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = tick.tick() => {
+                if flag.load(Ordering::Acquire) {
+                    return Err(CANCELLED_ERR.to_owned());
+                }
+            }
+            res = &mut fut => return Ok(res),
+        }
+    }
+}
 
 async fn read_bounded_bytes(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
     if resp
@@ -612,6 +644,10 @@ pub fn chat_completions(
     if model.is_empty() {
         return Err("Model id is required.".into());
     }
+    let cancel = host.active_request_cancellation();
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(CANCELLED_ERR.to_owned());
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -661,12 +697,11 @@ pub fn chat_completions(
         if is_chatgpt {
             req = req.header("accept", "text/event-stream, application/json");
         }
-        let resp = req
-            .send()
-            .await
+        let resp = await_or_cancel(req.send(), cancel.as_ref())
+            .await?
             .map_err(|e| format!("AI request failed: {e}"))?;
         let status = resp.status();
-        let bytes = read_bounded_bytes(resp).await?;
+        let bytes = await_or_cancel(read_bounded_bytes(resp), cancel.as_ref()).await??;
         if !status.is_success() {
             let lossy = String::from_utf8_lossy(&bytes);
             let preview: String = lossy.chars().take(240).collect();

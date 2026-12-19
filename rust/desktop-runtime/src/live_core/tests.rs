@@ -14713,3 +14713,310 @@ fn original_eml_export_across_mailboxes_preserves_bytes_and_local_store() {
     gmail_thread.join().unwrap();
     imap_thread.join().unwrap();
 }
+
+#[test]
+fn skill_scheduler_fires_due_dedups_blocks_and_aborts_cleanly() {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let sha256_hex = |bytes: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    };
+
+    let seed_mail = |dir: &Path| {
+        let conn = Connection::open(dir.join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+             CREATE TABLE IF NOT EXISTS folders (account_id TEXT, path TEXT, name TEXT);
+             CREATE TABLE IF NOT EXISTS messages (
+               id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT,
+               sender TEXT, from_email TEXT, from_name TEXT, to_json TEXT, date TEXT,
+               unread INTEGER, thread_id TEXT, snippet TEXT, date_ts INTEGER
+             );
+             INSERT INTO accounts (id, email, label, profile) VALUES ('acc-1', 'me@example.test', 'Work', 'work');
+             INSERT INTO folders (account_id, path, name) VALUES ('acc-1', 'INBOX', 'Inbox');
+             INSERT INTO messages VALUES ('m-1', 'acc-1', 'INBOX', 'Budget Review', 'ada@example.test', 'ada@example.test', 'Ada', '[\"me@example.test\"]', '2026-12-01T09:00:00Z', 1, 'th-1', 'Please check Q4 budget.', 1796115600000);",
+        )
+        .unwrap();
+    };
+
+    let write_consent = |dir: &Path, base_url: &str| {
+        let dest = format!("{base_url}/chat/completions");
+        let fp = sha256_hex(
+            json!(["scoped-ai-use-v1", "api_key", dest, "live-fixture", "", "live-key"])
+                .to_string()
+                .as_bytes(),
+        );
+        std::fs::write(
+            dir.join("ai-consent.json"),
+            json!({
+                "id": "grant-live",
+                "format": "ai-background-v1",
+                "background": true,
+                "manual": true,
+                "scopes": { "core": 1, "timeline": 1, "case": 1, "background": 1 },
+                "fingerprint": fp
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+
+    let write_due_schedule = |dir: &Path, offset_ms: i64| {
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let target_ms = (now_s + offset_ms).max(0) as u64;
+        let days = (target_ms / 1000) / 86_400;
+        let sod = ((target_ms / 1000) % 86_400) as u32;
+        let z = days as i64 + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = y + i64::from(m <= 2);
+        let iso = format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+            sod / 3600,
+            (sod % 3600) / 60,
+            sod % 60,
+            target_ms % 1000
+        );
+        let agent_path = dir.join("agent.json");
+        let mut agent: Value = std::fs::read_to_string(&agent_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({ "installedSkillIds": ["organize-inbox"], "runs": [], "precheckRuns": [], "proposals": [], "todos": {}, "schedules": [] }));
+        if agent["schedules"].as_array().is_none_or(|a| a.is_empty()) {
+            agent["schedules"] = json!([{
+                "skillId": "organize-inbox",
+                "kind": "interval",
+                "everyMinutes": 15,
+                "cron": "",
+                "paused": false,
+                "nextRunAt": iso,
+                "lastRunAt": "",
+                "lastError": "",
+                "contactEmail": "",
+                "revision": "rev-live-1"
+            }]);
+        } else {
+            agent["schedules"][0]["nextRunAt"] = json!(iso);
+        }
+        std::fs::write(agent_path, agent.to_string()).unwrap();
+    };
+
+    // 1. Read-only smoke mode creates zero files and spawns no scheduler work.
+    let ro_dir = tempfile::tempdir().unwrap();
+    let ro_core = LiveCore::new_with_options(
+        ro_dir.path().to_path_buf(),
+        TestEffects::default(),
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(std::fs::read_dir(ro_dir.path()).unwrap().next().is_none());
+    drop(ro_core);
+
+    // 2. LiveCore automatically fires due schedule, skips unchanged tick, and blocks without consent.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let hits_c = Arc::clone(&hits);
+    let stop_c = Arc::clone(&stop_srv);
+    let srv = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let content = json!({
+                        "title": "Organize Inbox",
+                        "summary": "Move Q4 mail.",
+                        "sections": [],
+                        "drafts": [],
+                        "moves": [{ "messageId": "m-1", "labelName": "Planning", "reason": "Budget" }],
+                        "followUps": []
+                    })
+                    .to_string();
+                    let body = json!({ "choices": [{ "message": { "content": content } }] }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let live_dir = tempfile::tempdir().unwrap();
+    seed_mail(live_dir.path());
+    std::fs::write(
+        live_dir.path().join("ai.json"),
+        json!({ "authMode": "api_key", "baseUrl": base_url, "model": "live-fixture", "apiKey": "live-key" }).to_string(),
+    )
+    .unwrap();
+    write_consent(live_dir.path(), &base_url);
+    write_due_schedule(live_dir.path(), -60_000);
+
+    let core = LiveCore::new_with_options(
+        live_dir.path().to_path_buf(),
+        TestEffects::default(),
+        false,
+        true,
+    )
+    .unwrap();
+    core.with_session(|session| {
+        session
+            .subscribe(WindowKey::Main, "emailBrain:scheduleFired")
+            .unwrap();
+    });
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:updateStartupReady", "payload": {} }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut fired_events = Vec::new();
+    while Instant::now() < deadline {
+        for (wk, evs) in core.drain_all_events() {
+            if wk == WindowKey::Main {
+                for ev in evs {
+                    if ev["channel"] == "emailBrain:scheduleFired" {
+                        fired_events.push(ev);
+                    }
+                }
+            }
+        }
+        if !fired_events.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let dbg_agent = std::fs::read_to_string(live_dir.path().join("agent.json")).unwrap_or_default();
+    let dbg_lines = core.debug_lines();
+    assert_eq!(
+        fired_events.len(),
+        1,
+        "expected 1 scheduleFired event; hits={}; agent={dbg_agent}; debug={dbg_lines:?}",
+        hits.load(Ordering::SeqCst)
+    );
+    assert_eq!(fired_events[0]["payload"]["name"], json!("Organize Inbox"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Trigger second due tick with unchanged cache -> 0 extra HTTP hits, 0 extra events.
+    write_due_schedule(live_dir.path(), -60_000);
+    core.notify_skill_schedule_wake();
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let mut saw_unchanged = false;
+    while Instant::now() < deadline2 {
+        let agent: Value =
+            serde_json::from_str(&std::fs::read_to_string(live_dir.path().join("agent.json")).unwrap())
+                .unwrap();
+        if agent["precheckRuns"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| r["reason"] == "unchanged_cache"))
+        {
+            saw_unchanged = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saw_unchanged, "expected unchanged_cache precheck run");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .all(|ev| ev["channel"] != "emailBrain:scheduleFired"));
+
+    // Remove consent -> consent_required, 0 extra HTTP hits.
+    std::fs::remove_file(live_dir.path().join("ai-consent.json")).unwrap();
+    write_due_schedule(live_dir.path(), -60_000);
+    core.notify_skill_schedule_wake();
+    let deadline3 = Instant::now() + Duration::from_secs(5);
+    let mut saw_consent_block = false;
+    while Instant::now() < deadline3 {
+        let agent: Value =
+            serde_json::from_str(&std::fs::read_to_string(live_dir.path().join("agent.json")).unwrap())
+                .unwrap();
+        if agent["precheckRuns"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| r["reason"] == "consent_required"))
+        {
+            saw_consent_block = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saw_consent_block, "expected consent_required precheck run");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    drop(core);
+    stop_srv.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+
+    // 3. Dropping LiveCore aborts a hanging scheduled HTTP request in <500ms.
+    let hang_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let hang_port = hang_listener.local_addr().unwrap().port();
+    let hang_url = format!("http://127.0.0.1:{hang_port}/v1");
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
+    let hang_srv = std::thread::spawn(move || {
+        if let Ok((_stream, _)) = hang_listener.accept() {
+            let _ = seen_tx.send(());
+            let _ = rel_rx.recv_timeout(Duration::from_secs(5));
+        }
+    });
+    let hang_dir = tempfile::tempdir().unwrap();
+    seed_mail(hang_dir.path());
+    std::fs::write(
+        hang_dir.path().join("ai.json"),
+        json!({ "authMode": "api_key", "baseUrl": hang_url, "model": "live-fixture", "apiKey": "live-key" }).to_string(),
+    )
+    .unwrap();
+    write_consent(hang_dir.path(), &hang_url);
+    write_due_schedule(hang_dir.path(), -60_000);
+    let hang_core = LiveCore::new_with_options(
+        hang_dir.path().to_path_buf(),
+        TestEffects::default(),
+        false,
+        true,
+    )
+    .unwrap();
+    let _ = hang_core.reply(
+        Window::Main,
+        &json!({ "channel": "host:updateStartupReady", "payload": {} }),
+    );
+    seen_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let drop_start = Instant::now();
+    drop(hang_core);
+    let drop_elapsed = drop_start.elapsed();
+    assert!(
+        drop_elapsed < Duration::from_millis(500),
+        "LiveCore drop hung waiting for scheduled skill HTTP: {drop_elapsed:?}"
+    );
+    let _ = rel_tx.send(());
+    let _ = hang_srv.join();
+}

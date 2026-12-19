@@ -1229,8 +1229,10 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                 core.notify_action_wake();
                 core.notify_bg_sync_wake();
                 core.notify_idle_wake();
+                core.notify_skill_schedule_wake();
                 core.sync_bot_controller();
             } else {
+                core.cancel_in_flight_skill_schedule();
                 core.notify_updater_gate_watch();
             }
             reply
@@ -1242,6 +1244,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             });
             core.notify_bg_sync_wake();
             core.notify_idle_wake();
+            core.notify_skill_schedule_wake();
             json!({ "value": Value::Null })
         }
         _ => {
@@ -2785,6 +2788,32 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
                 .is_some_and(|arr| !arr.is_empty())
         {
             core.notify_action_wake();
+        }
+        if core.live_sqlite {
+            if (matches!(
+                channel,
+                "emailBrain:setSkillSchedule"
+                    | "emailBrain:setSkillTrigger"
+                    | "emailBrain:deleteSkillSchedule"
+                    | "emailBrain:installSkill"
+                    | "emailBrain:removeSkill"
+                    | "emailBrain:saveCustomSkill"
+                    | "emailBrain:deleteCustomSkill"
+            ) && reply_val["value"]["success"] == true)
+                || (channel == "host:aiConsentGrant" && reply_val.get("error").is_none())
+            {
+                core.notify_skill_schedule_wake();
+            } else if matches!(
+                channel,
+                "host:aiConsentRevoke"
+                    | "host:aiSaveConfig"
+                    | "host:chatgptSignOut"
+                    | "host:chatgptSelect"
+                    | "host:chatgptPreferences"
+            ) && reply_val.get("error").is_none()
+            {
+                core.cancel_in_flight_skill_schedule();
+            }
         }
     }
     reply
