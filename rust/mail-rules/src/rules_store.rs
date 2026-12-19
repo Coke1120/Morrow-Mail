@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOCAL_RULES: i64 = 100;
 const MAX_REMOTE_RULES: usize = 200;
+const MAX_GMAIL_RULE_LABELS: usize = 1;
 static RULE_NONCE: AtomicU64 = AtomicU64::new(1);
 
 fn is_unsafe_path_meta(meta: &fs::Metadata) -> bool {
@@ -440,14 +441,14 @@ pub fn normalize_draft(input: &Value, backend: &str) -> Result<NormalizedRule, A
     match action_src.get("addLabelIds") {
         None | Some(Value::Null) => {}
         Some(Value::Array(items)) => {
-            if items.len() > 5 {
-                return Err(ApiError::new("invalid", "A rule can add up to 5 labels."));
-            }
             if backend != "gmail" && !items.is_empty() {
                 return Err(ApiError::new(
                     "invalid",
                     "Only Gmail rules can add a label.",
                 ));
+            }
+            if items.len() > 5 {
+                return Err(ApiError::new("invalid", "A rule can add at most 1 label."));
             }
             for item in items {
                 let raw = item.as_str().unwrap_or("");
@@ -461,16 +462,20 @@ pub fn normalize_draft(input: &Value, backend: &str) -> Result<NormalizedRule, A
     }
 
     let move_to_id = clean_move_id(action_src["moveToId"].as_str().unwrap_or(""), backend)?;
-    if backend == "gmail" {
-        add_label_ids.retain(|l| l != &move_to_id);
-    } else {
-        add_label_ids.clear();
-    }
-
     let mark_read = action_src["markRead"].as_bool() == Some(true);
     let star = backend != "microsoft" && action_src["star"].as_bool() == Some(true);
     let archive = action_src["archive"].as_bool() == Some(true);
     let trash = action_src["trash"].as_bool() == Some(true);
+    if backend == "gmail" {
+        add_label_ids.retain(|l| l != &move_to_id);
+        let total_gmail_labels =
+            add_label_ids.len() + usize::from(!trash && !move_to_id.is_empty());
+        if total_gmail_labels > MAX_GMAIL_RULE_LABELS {
+            return Err(ApiError::new("invalid", "A rule can add at most 1 label."));
+        }
+    } else {
+        add_label_ids.clear();
+    }
     let stop_processing =
         backend != "gmail" && action_src["stopProcessing"].as_bool() != Some(false);
 
@@ -1305,7 +1310,7 @@ pub fn from_gmail_filter(filter: &Value) -> Option<Value> {
         .filter(|l| !is_gmail_reserved(l) && !l.starts_with("CATEGORY_"))
         .cloned()
         .collect();
-    if unsupported.is_empty() && user_adds.len() > 1 {
+    if unsupported.is_empty() && user_adds.len() > MAX_GMAIL_RULE_LABELS {
         unsupported = "custom";
     }
     if unsupported.is_empty() && add.is_empty() && remove.is_empty() {
@@ -1851,5 +1856,96 @@ pub fn delete_graph_rule(
         Ok(_) => Ok(()),
         Err(err) if err.status == 404 => Ok(()),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn gmail_single_label_and_same_move_to_id_round_trip_as_editable() {
+        // 1 user label via addLabelIds round-trips as editable and re-normalizes cleanly.
+        let single_draft = json!({
+            "match": { "from": "billing@example.com" },
+            "actions": { "addLabelIds": ["Label_1"] }
+        });
+        let single_norm = normalize_draft(&single_draft, "gmail").expect("1 label should normalize");
+        let mut single_body = gmail_body(&single_norm).expect("gmail body should build");
+        single_body["id"] = json!("flt-1");
+        let single_parsed = from_gmail_filter(&single_body).expect("filter should parse");
+        assert_eq!(single_parsed["editable"], json!(true), "{single_parsed}");
+        assert_eq!(single_parsed["unsupported"], json!(""));
+        assert_eq!(single_parsed["actions"]["archive"], json!(false));
+        assert_eq!(single_parsed["actions"]["addLabelIds"], json!(["Label_1"]));
+        let single_renorm =
+            normalize_draft(&single_parsed, "gmail").expect("round-trip draft should normalize");
+        assert_eq!(single_renorm.add_label_ids, vec!["Label_1".to_owned()]);
+
+        // moveToId with identical addLabelIds deduplicates to 1 user label -> editable on readback.
+        let move_same_draft = json!({
+            "match": { "from": "invoices@example.com" },
+            "actions": {
+                "moveToId": "Label_Dest",
+                "addLabelIds": ["Label_Dest"]
+            }
+        });
+        let move_norm = normalize_draft(&move_same_draft, "gmail")
+            .expect("moveToId + same addLabelIds should normalize");
+        assert_eq!(move_norm.move_to_id, "Label_Dest");
+        assert!(move_norm.add_label_ids.is_empty());
+        let mut move_body = gmail_body(&move_norm).expect("gmail body should build");
+        move_body["id"] = json!("flt-move-same");
+        let move_parsed = from_gmail_filter(&move_body).expect("filter should parse");
+        assert_eq!(move_parsed["editable"], json!(true), "{move_parsed}");
+        assert_eq!(move_parsed["unsupported"], json!(""));
+        assert_eq!(move_parsed["actions"]["archive"], json!(true));
+        assert_eq!(
+            move_parsed["actions"]["addLabelIds"],
+            json!(["Label_Dest"])
+        );
+        normalize_draft(&move_parsed, "gmail")
+            .expect("parsed moveToId filter should re-normalize");
+    }
+
+    #[test]
+    fn gmail_multi_label_writes_rejected_and_external_multi_label_filters_stay_readonly() {
+        // Reject 2+ distinct user labels in addLabelIds.
+        let multi_labels = json!({
+            "match": { "from": "billing@example.com" },
+            "actions": { "addLabelIds": ["Label_1", "Label_2"] }
+        });
+        let err = normalize_draft(&multi_labels, "gmail").expect_err("2 labels must be rejected");
+        assert_eq!(err.code, "invalid");
+
+        // Reject moveToId combined with a different label in addLabelIds.
+        let move_plus_other = json!({
+            "match": { "from": "invoices@example.com" },
+            "actions": {
+                "moveToId": "Label_Dest",
+                "addLabelIds": ["Label_1"]
+            }
+        });
+        let err = normalize_draft(&move_plus_other, "gmail")
+            .expect_err("moveToId + distinct addLabelIds must be rejected");
+        assert_eq!(err.code, "invalid");
+
+        // External Gmail filters with 2+ user labels remain read-only so editing cannot drop labels.
+        for labels in [
+            vec!["L1", "L2"],
+            vec!["L1", "L2", "L3", "L4", "L5"],
+            vec!["L1", "L2", "L3", "L4", "L5", "L6"],
+        ] {
+            let external = json!({
+                "id": format!("flt-ext-{}", labels.len()),
+                "criteria": { "from": "ext@example.com" },
+                "action": { "addLabelIds": labels }
+            });
+            let parsed = from_gmail_filter(&external).expect("external filter should parse");
+            assert_eq!(parsed["editable"], json!(false), "{parsed}");
+            assert_eq!(parsed["unsupported"], json!("custom"), "{parsed}");
+            assert_eq!(parsed["actions"]["addLabelIds"], json!(labels));
+        }
     }
 }
