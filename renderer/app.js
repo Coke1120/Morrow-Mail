@@ -21250,8 +21250,13 @@ async function previewComposeReplyScope() {
     const policy = window.morrowComposePolicy;
     const bcc = [preview.bcc, preview.bccEntry].filter(Boolean).join(", ");
     const bccAddresses = new Set(policy.addresses(bcc));
-    const baseCc = policy.splitAddresses(context.seed.cc)
-      .filter(recipient => !bccAddresses.has(policy.address(recipient))).join(", ");
+    let baseCc = context.seed.cc ?? "";
+    if (bccAddresses.size) {
+      baseCc = policy.splitAddresses(baseCc).filter(recipient => {
+        const address = policy.address(recipient);
+        return address && !bccAddresses.has(address);
+      }).join(", ");
+    }
     const parties = { to: context.seed.to ?? "", cc: baseCc };
     const cc = policy.seedRecipients(baseCc, context.defaultCc, [parties.to, bcc], context.selfAddresses);
     const review = window.morrowComposeRecipientReview;

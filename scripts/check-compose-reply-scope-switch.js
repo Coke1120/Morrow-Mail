@@ -122,6 +122,12 @@ test("rendered round trip preserves authored content and reanchors Preview Send"
   assert.match(authored.html, /data-compose-signature/);
   assert.equal(authored.inReplyTo, "<original@fixture.invalid>");
   assert.deepEqual(authored.references, ["<ancestor@fixture.invalid>", "<original@fixture.invalid>"]);
+  await page.evaluate(() => {
+    replyOverride = context => ({
+      ...context,
+      seed: { ...context.seed, cc: context.seed.cc.replace("private@fixture.invalid", "Doe, Jane <private@fixture.invalid>") },
+    });
+  });
   await toggle.press("Enter");
   await preview.waitFor();
   assert.deepEqual(await diff.locator("li").allTextContents(), [
@@ -134,6 +140,7 @@ test("rendered round trip preserves authored content and reanchors Preview Send"
   await apply.click();
   assert.equal(await toggle.textContent(), "Switch to Reply");
   assert.equal(await get("compose-cc-chips").getByRole("listitem").count(), 3);
+  assert.doesNotMatch(await get("compose-cc").inputValue(), /Doe|private@fixture\.invalid/);
   assert.deepEqual(await preserved(), authored);
   await page.evaluate(() => openComposePreview(null));
   assert.equal(await get("compose-preview-recipient-changes").isHidden(), true);
