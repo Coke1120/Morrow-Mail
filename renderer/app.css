@@ -4129,8 +4129,8 @@ button.account.favorites-section-heading .name {
   color: #fff;
 }
 
-button.favorite-folder:not(.is-unavailable):hover,
-button.favorite-folder:not(.is-unavailable):focus-visible {
+button.favorite-folder:not(.is-unavailable):not([aria-current="true"]):hover,
+button.favorite-folder:not(.is-unavailable):not([aria-current="true"]):focus-visible {
   background: var(--sidebar-pill-hover);
   transition-duration: var(--motion-fast);
 }
@@ -7866,7 +7866,7 @@ button svg,
 }
 
 /* OpenBot-style stationary pill surfaces: fast 140ms enter, 180ms holdover settle, 0px container jump. */
-:is(
+:where(
   button.primary,
   .btn.primary,
   button.ghost,
@@ -8011,7 +8011,7 @@ button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[ar
 
 /* Fine-pointer restrained inner icon micro-motion (never moves outer button box). */
 @media (hover: hover) and (pointer: fine) {
-  :is(
+  :where(
     .rail-btn,
     button.icon-label,
     .icon-btn,
@@ -8043,12 +8043,12 @@ button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[ar
     #next-unread,
     #calendar-prev,
     #calendar-next
-  ):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching):hover svg {
+  ):where(:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):hover svg {
     scale: 1.045;
     transition: scale var(--motion-fast) var(--ease-icon-spring), translate var(--motion-fast) var(--ease-out), rotate var(--motion-fast) var(--ease-out);
   }
 
-  :is(.row-action, .folder-filter-clear, button.favorite-unpin, .recipient-chip-remove):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching):hover svg {
+  :where(.row-action, .folder-filter-clear, button.favorite-unpin, .recipient-chip-remove):where(:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):hover svg {
     scale: 1.06;
     transition: scale var(--motion-fast) var(--ease-icon-spring), translate var(--motion-fast) var(--ease-out), rotate var(--motion-fast) var(--ease-out);
   }
@@ -8130,7 +8130,7 @@ body:not(.is-folder-drag) :is(button.folder, button.favorite-folder:not(.is-unav
   transition-duration: var(--motion-press);
 }
 
-:is(button.ghost, .btn:not(.primary), button.chip, .rail-btn, .compact-trigger, .folder-collapse-all, .local-folder-action, .select-visible, .selection-action, .agent-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-ai-modes button, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .reader-actions .icon-btn, #reader .reader-history-btn, .attachment-zip, .attachment-toggle, #status-chip, #compose button.field-toggle, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle):active:not(:disabled):not([aria-disabled="true"]) {
+:where(button.ghost, .btn:not(.primary), button.chip, .rail-btn, .compact-trigger, .folder-collapse-all, .local-folder-action, .select-visible, .selection-action, .agent-action, .features-tabs button, .section-nav button, .agent-view-switch button, .agent-tabs button, .brain-tab, .compose-ai-modes button, .compose-format button, .compose-color, #agent-skill-chips button, .compose-suggestions .suggest-list button, .calendar-bar .icon-btn, .mini-bar .icon-btn, .reader-actions .icon-btn, #reader .reader-history-btn, .attachment-zip, .attachment-toggle, #status-chip, #compose button.field-toggle, #compose-quote-toggle, #compose-quote-collapse, .fold-toggle):active:not(:disabled):not([aria-disabled="true"]) {
   transition-duration: var(--motion-press);
 }
 

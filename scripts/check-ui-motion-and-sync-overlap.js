@@ -597,7 +597,10 @@ async function checkHoverHoldoverCdp() {
         },
       }];
       state.prefs.collapsedFolders = { a: ["ARCHIVE"] };
-      state.favoriteFolders = [{ accountId: "a", folderId: "PROJECTS", name: "Projects" }];
+      writeFavoriteFolders([
+        { accountId: "a", folderId: "INBOX" },
+        { accountId: "a", folderId: "PROJECTS" },
+      ]);
       state.emails = [
         { id: "m1", accountId: "a", folderId: "INBOX", from: "alice@fixture.invalid", to: ["alpha@fixture.invalid"], subject: "Hover motion test", date: "2026-12-19T00:00:00Z", unread: true, snippet: "Synthetic preview" },
         { id: "m2", accountId: "a", folderId: "INBOX", from: "bob@fixture.invalid", to: ["alpha@fixture.invalid"], subject: "Second row", date: "2026-12-18T00:00:00Z", unread: false, snippet: "Second row preview" },
@@ -652,12 +655,68 @@ async function checkHoverHoldoverCdp() {
       }
     }
 
-    // C1 across rail, folder, compose-open, mail-view-open, reader-actions.
+    // C1 across rail, folder, compose-open, mail-view-open, reader-actions, semantic icons & favorites.
     await checkC1Target("#rail-calendar", "svg", "1.045");
     await checkC1Target('button.folder[data-folder-id="PROJECTS"]', ".folder-icon", "1.05", "1px");
     await checkC1Target("#side-mail #compose-open", "svg", "1.045", "0.5px");
     await checkC1Target("#mail-view-open", "svg", "1.045");
     await checkC1Target('.reader-actions button[data-action="reply"]', "svg", "1.045", "-1px");
+
+    // Semantic icon specificity regression: .reader-actions star -> 1.08, #list-prev -> 1.03 + -1.5px, #selection-star -> 1.08.
+    const starMenuId = await page.locator('.reader-actions button[data-action="star"]').first().evaluate((el) => el.closest(".compact-menu")?.id || null);
+    if (starMenuId) {
+      await page.locator(`button[aria-controls="${starMenuId}"]`).first().click();
+      await page.waitForTimeout(160);
+    }
+    await checkC1Target('.reader-actions button[data-action="star"]', "svg", "1.08");
+    if (starMenuId) {
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(160);
+    }
+
+    await page.evaluate(() => {
+      document.getElementById("list-prev").disabled = false;
+    });
+    await checkC1Target("#list-prev", "svg", "1.03", "-1.5px");
+    await page.evaluate(() => {
+      commitSelection({ ids: ["m1"], anchor: "m1" });
+    });
+    await page.waitForTimeout(120);
+    await checkC1Target("#selection-star", "svg", "1.08");
+    await page.evaluate(() => {
+      commitSelection(clearListSelection());
+    });
+    await page.waitForTimeout(120);
+
+    // Active favorite-folder hover must keep rgba(255, 255, 255, 0.16) (must not dim to 0.11); non-current favorite gets hover pill.
+    const activeFavSel = 'button.favorite-folder[data-folder-id="INBOX"][aria-current="true"]';
+    const inactiveFavSel = 'button.favorite-folder[data-folder-id="PROJECTS"]:not([aria-current="true"])';
+    assert.equal(await page.locator(activeFavSel).count(), 1, "Expected rendered active button.favorite-folder via writeFavoriteFolders");
+    assert.equal(await page.locator(inactiveFavSel).count(), 1, "Expected rendered non-current button.favorite-folder via writeFavoriteFolders");
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(220);
+    const activeFavRestBg = await page.locator(activeFavSel).evaluate((el) => getComputedStyle(el).backgroundColor);
+    assert.equal(activeFavRestBg, "rgba(255, 255, 255, 0.16)", `Active favorite rest bg mismatch: ${activeFavRestBg}`);
+    await page.locator(activeFavSel).hover();
+    await page.waitForTimeout(200);
+    const activeFavHoverBg = await page.locator(activeFavSel).evaluate((el) => getComputedStyle(el).backgroundColor);
+    assert.equal(activeFavHoverBg, activeFavRestBg, `Active favorite hover dimmed bg: ${activeFavRestBg} -> ${activeFavHoverBg}`);
+    await checkC1Target(inactiveFavSel, ".folder-icon", "1.05", "1px");
+
+    // :hover:active press-duration regression: must resolve to 0.08s (--motion-press), not 0.14s (--motion-fast).
+    for (const sel of ["#mail-view-open", "#rail-calendar", "#side-mail #compose-open"]) {
+      await page.mouse.move(10, 10);
+      await page.waitForTimeout(120);
+      const box = await page.locator(sel).first().boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.waitForTimeout(30);
+      const activeDur = await page.locator(sel).first().evaluate((el) => getComputedStyle(el).transitionDuration);
+      await page.mouse.move(10, 10);
+      await page.mouse.up();
+      await page.waitForTimeout(160);
+      assert.ok(activeDur.includes("0.08s"), `${sel} :hover:active transitionDuration must resolve to 0.08s (got ${activeDur})`);
+    }
 
     // C2: Popup holdover (#mail-view-open) vs tree aria-expanded isolation (button.folder[aria-expanded="true"]).
     await page.mouse.move(10, 10);
@@ -753,7 +812,54 @@ async function checkHoverHoldoverCdp() {
     const clsTotal = await page.evaluate(() => window.__clsTotal);
     assert.equal(clsTotal, 0, `Expected CLS === 0, got ${clsTotal}`);
 
-    // C1 + C3 for .compose-format button inside open compose dialog.
+    // C1 + C3 for .compose-format button inside open compose dialog, plus #reader .body & #compose-editor button.btn isolation.
+    async function checkContentIsolation(containerSel) {
+      await page.evaluate((sel) => {
+        const host = document.querySelector(sel);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn";
+        btn.dataset.motionIsolationProbe = "1";
+        btn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M4 12h16"/></svg><span>Probe</span>';
+        host.prepend(btn);
+      }, containerSel);
+      const probeSel = `${containerSel} button.btn[data-motion-isolation-probe="1"]`;
+      await page.locator(probeSel).hover();
+      await page.waitForTimeout(180);
+      const hoverIso = await page.locator(probeSel).evaluate((el) => {
+        const cs = getComputedStyle(el);
+        const svgCs = getComputedStyle(el.querySelector("svg"));
+        return {
+          btnProp: cs.transitionProperty,
+          btnDur: cs.transitionDuration,
+          btnScale: cs.scale,
+          svgProp: svgCs.transitionProperty,
+          svgDur: svgCs.transitionDuration,
+          svgScale: svgCs.scale,
+        };
+      });
+      assert.equal(hoverIso.btnProp, "none", `${probeSel} hover transitionProperty must stay none`);
+      assert.equal(hoverIso.btnDur, "0s", `${probeSel} hover transitionDuration must stay 0s`);
+      assert.equal(hoverIso.btnScale, "none", `${probeSel} hover scale must stay none`);
+      assert.equal(hoverIso.svgProp, "none", `${probeSel} svg hover transitionProperty must stay none`);
+      assert.equal(hoverIso.svgDur, "0s", `${probeSel} svg hover transitionDuration must stay 0s`);
+      assert.equal(hoverIso.svgScale, "none", `${probeSel} svg hover scale must stay none`);
+
+      const box = await page.locator(probeSel).boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.waitForTimeout(30);
+      const activeDur = await page.locator(probeSel).evaluate((el) => getComputedStyle(el).transitionDuration);
+      await page.mouse.move(10, 10);
+      await page.mouse.up();
+      assert.equal(activeDur, "0s", `${probeSel} :hover:active transitionDuration must stay 0s`);
+      await page.evaluate((sel) => {
+        document.querySelector(`${sel} button.btn[data-motion-isolation-probe="1"]`)?.remove();
+      }, containerSel);
+    }
+
+    await checkContentIsolation("#reader .body");
+
     await page.evaluate(() => {
       state.composeMeta = { accountId: "a", kind: "new", fromAddress: "alpha@fixture.invalid" };
       state.composeSession = 1;
@@ -761,6 +867,7 @@ async function checkHoverHoldoverCdp() {
     });
     await page.waitForTimeout(260);
     await checkC1Target(".compose-format button", "svg", "1.045");
+    await checkContentIsolation("#compose-editor");
     await page.evaluate(() => {
       state.composeBaseline = composeSnapshot();
       closeDialog("compose");
@@ -828,6 +935,7 @@ async function checkHoverHoldoverCdp() {
         twistTransform: collapsedTwistSvg ? getComputedStyle(collapsedTwistSvg).transform : null,
       };
     });
+    await page.evaluate(() => { document.getElementById("rail-mail")?.focus(); });
     await page.keyboard.press("Tab");
     const focusOutlineStyle = await page.evaluate(() => {
       const active = document.activeElement;
