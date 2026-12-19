@@ -141,8 +141,13 @@ async function runPhase({ profileDir, homeDir, waitCond, label }) {
         }
       } catch {}
       return false;
-    }, 10_000, `${label}: morrow-webview child`);
+    }, 10_000, `${label}: morrow-webview child`).catch((err) => {
+      throw new Error(`${err.message}${stderr ? ` (stderr: ${stderr.trim()})` : ""}`);
+    });
     await waitFor(waitCond, 15_000, label);
+  } catch (err) {
+    if (stderr) process.stderr.write(`[${label} stderr]\n${stderr}\n`);
+    throw err;
   } finally {
     try { proc.kill("SIGTERM"); } catch {}
     await new Promise((resolve) => {
@@ -190,11 +195,8 @@ async function main() {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}/v1`;
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-sched-live-"));
-  const profileDir = path.join(tempRoot, "profile");
-  const homeDir = path.join(tempRoot, "home");
-  fs.mkdirSync(profileDir, { mode: 0o700 });
-  fs.mkdirSync(homeDir, { mode: 0o700 });
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-dev-profile-sched-"));
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-sched-home-"));
   const storeUuid = storeUuidFor(profileDir);
 
   try {
@@ -254,7 +256,8 @@ async function main() {
     console.log(JSON.stringify({ ok: true, hits, phases: 3, profileCleaned: true }));
   } finally {
     server.close();
-    fs.rmSync(tempRoot, { recursive: true, force: true });
+    fs.rmSync(profileDir, { recursive: true, force: true });
+    fs.rmSync(homeDir, { recursive: true, force: true });
     const storeDir = path.join(os.homedir(), "Library", "WebKit", "morrow-webview", "WebsiteDataStore", storeUuid.toUpperCase());
     if (fs.existsSync(storeDir)) fs.rmSync(storeDir, { recursive: true, force: true });
     const storeDirLower = path.join(os.homedir(), "Library", "WebKit", "morrow-webview", "WebsiteDataStore", storeUuid.toLowerCase());
