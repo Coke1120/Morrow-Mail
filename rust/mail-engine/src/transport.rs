@@ -9,11 +9,12 @@ use crate::oauth_google::{
 };
 use crate::storage::{
     account_by_email, account_by_id, account_view, account_views, bare_address,
-    check_regular_file_metadata, cleanup_submitted_draft_with_remote, ensure_folder_sync_columns,
-    ensure_gmail_sync_table, ensure_messages_sync_columns, fail, fail_redacted, fail_send,
-    fail_with, file_sent_message_locally, folders_for, gmail_migration_blockers, list_from_cache,
+    check_regular_file_metadata, cleanup_submitted_draft_with_remote,
+    ensure_and_get_messages_sync_columns, ensure_folder_sync_columns, ensure_gmail_sync_table,
+    ensure_messages_sync_columns, fail, fail_redacted, fail_send, fail_with,
+    file_sent_message_locally, folders_for, gmail_migration_blockers, list_from_cache,
     load_gmail_folder_sync_state, now_iso_utc, now_ms, ok, open_mail_db, random_hex,
-    read_bounded_regular_file, reconcile_gmail_folder_sync, reconcile_imap_folder_list,
+    read_bounded_regular_file, reconcile_gmail_folder_page, reconcile_imap_folder_list,
     record_unknown_delivery_recovery, save_gmail_folder_sync_state, set_auth_error,
     set_folder_provider_id, sha256_hex, table_columns, table_exists, upsert_account_and_folders,
     validate_outgoing_from, AccountRecord, FolderSpec, OutboxJournal, OutboxState,
@@ -3782,7 +3783,19 @@ fn upsert_attachment_bytes_batch(
         return;
     }
     ensure_attachment_bytes_table(db);
-    let Ok(mut stmt) = db.prepare(
+    write_attachment_bytes(db, account_id, email_id, items);
+}
+
+fn write_attachment_bytes(
+    db: &rusqlite::Connection,
+    account_id: &str,
+    email_id: &str,
+    items: &[DecodedAttachmentBytes],
+) {
+    if items.is_empty() || account_id.trim().is_empty() || email_id.trim().is_empty() {
+        return;
+    }
+    let Ok(mut stmt) = db.prepare_cached(
         "INSERT INTO main.attachment_bytes (account_id, email_id, attachment_id, filename, mime, data)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(account_id, email_id, attachment_id) DO UPDATE SET
@@ -5302,6 +5315,7 @@ fn persist_gmail_details_batch(
     deleted_gids: Vec<String>,
     details: Vec<(String, Value)>,
     overrides: &TestLoopbackEndpoints,
+    pruned_data_version: &mut Option<i64>,
 ) -> Result<(), SyncError> {
     let uid_validity = account.gmail_generation.unwrap_or(1);
     let mut rows: Vec<OwnedSyncedRow> = Vec::with_capacity(details.len());
@@ -5453,7 +5467,7 @@ fn persist_gmail_details_batch(
         })
         .collect();
 
-    reconcile_gmail_folder_sync(
+    reconcile_gmail_folder_page(
         db,
         &account.id,
         folder_id,
@@ -5464,6 +5478,7 @@ fn persist_gmail_details_batch(
         &excluded_gids,
         &label_updates,
         &batch,
+        pruned_data_version,
     )
     .map_err(|_| SyncError::sync("Could not persist synced messages."))?;
     Ok(())
@@ -5516,6 +5531,7 @@ fn sync_gmail_folder(
         f.well_known.as_deref() == Some("all") || f.provider_id.as_deref() == Some("__gmail_all__")
     });
     let mut refreshed_401 = false;
+    let mut pruned_data_version = None;
     let mut resolved_from_labels = false;
     let label_id = if is_all_mail {
         "__gmail_all__".to_owned()
@@ -5826,6 +5842,7 @@ fn sync_gmail_folder(
                 deleted_gids,
                 details,
                 &overrides,
+                &mut pruned_data_version,
             )?;
 
             if is_inbox_folder && !arrival_received_ms.is_empty() && table_exists(db, "messages") {
@@ -6104,6 +6121,7 @@ fn sync_gmail_folder(
             deleted_gids,
             details,
             &overrides,
+            &mut pruned_data_version,
         )?;
 
         // Lock the initial watermark once from getProfile or the first page that yields one;
@@ -10042,11 +10060,19 @@ fn mark_body_source_limited(
     email_id: &str,
 ) -> Result<(), Value> {
     let db = open_mail_db(profile_dir)?;
-    ensure_messages_sync_columns(&db);
-    if !table_exists(&db, "messages") {
+    let mcols = ensure_and_get_messages_sync_columns(&db);
+    write_source_limited_body(&db, &mcols, account_id, email_id)
+}
+
+fn write_source_limited_body(
+    db: &rusqlite::Connection,
+    mcols: &HashSet<String>,
+    account_id: &str,
+    email_id: &str,
+) -> Result<(), Value> {
+    if mcols.is_empty() {
         return Ok(());
     }
-    let mcols = table_columns(&db, "messages");
     let mut sets = Vec::new();
     let mut vals: Vec<rusqlite::types::Value> = Vec::new();
     if mcols.contains("body_retry_blocked") {
@@ -10088,11 +10114,21 @@ fn persist_malformed_incomplete_body(
     html_body: Option<&str>,
 ) -> Result<(), Value> {
     let db = open_mail_db(profile_dir)?;
-    ensure_messages_sync_columns(&db);
-    if !table_exists(&db, "messages") {
+    let mcols = ensure_and_get_messages_sync_columns(&db);
+    write_malformed_body(&db, &mcols, account_id, email_id, text_body, html_body)
+}
+
+fn write_malformed_body(
+    db: &rusqlite::Connection,
+    mcols: &HashSet<String>,
+    account_id: &str,
+    email_id: &str,
+    text_body: &str,
+    html_body: Option<&str>,
+) -> Result<(), Value> {
+    if mcols.is_empty() {
         return Ok(());
     }
-    let mcols = table_columns(&db, "messages");
     let mut vals: Vec<rusqlite::types::Value> = vec![text_body.to_owned().into()];
     let mut sets = vec!["text_body = COALESCE(NULLIF(?1, ''), text_body)".to_owned()];
     if mcols.contains("html_body") {
@@ -10146,8 +10182,28 @@ fn persist_completed_full_body(
     cache_ordinary_attachments: bool,
 ) -> Result<(), Value> {
     let db = open_mail_db(profile_dir)?;
-    ensure_messages_sync_columns(&db);
-    let mcols = table_columns(&db, "messages");
+    let mcols = ensure_and_get_messages_sync_columns(&db);
+    if cache_ordinary_attachments && !fetched.decoded_attachments.is_empty() {
+        ensure_attachment_bytes_table(&db);
+    }
+    write_completed_body(
+        &db,
+        &mcols,
+        account_id,
+        email_id,
+        fetched,
+        cache_ordinary_attachments,
+    )
+}
+
+fn write_completed_body(
+    db: &rusqlite::Connection,
+    mcols: &HashSet<String>,
+    account_id: &str,
+    email_id: &str,
+    fetched: FetchedBodyResult,
+    cache_ordinary_attachments: bool,
+) -> Result<(), Value> {
     let has_body = i64::from(
         !fetched.text_body.is_empty() || fetched.html_body.as_ref().is_some_and(|h| !h.is_empty()),
     );
@@ -10228,10 +10284,11 @@ fn persist_completed_full_body(
         "UPDATE messages SET {} WHERE id = ?{id_p} AND account_id = ?{acct_p} {pending_guard}",
         sets.join(", ")
     );
-    db.execute(&update_sql, rusqlite::params_from_iter(vals))
+    db.prepare_cached(&update_sql)
+        .and_then(|mut stmt| stmt.execute(rusqlite::params_from_iter(vals)))
         .map_err(|_| fail("mail_db", "Could not persist downloaded message body."))?;
     if cache_ordinary_attachments && !fetched.decoded_attachments.is_empty() {
-        upsert_attachment_bytes_batch(&db, account_id, email_id, &fetched.decoded_attachments);
+        write_attachment_bytes(db, account_id, email_id, &fetched.decoded_attachments);
     }
     Ok(())
 }
@@ -10831,6 +10888,109 @@ pub fn fetch_full_email_body(
     persist_completed_full_body(host.profile_dir(), account_id, email_id, fetched, true)
 }
 
+enum BackgroundBodyWrite {
+    Completed(FetchedBodyResult),
+    SourceLimited,
+    Malformed {
+        text_body: String,
+        html_body: Option<String>,
+    },
+}
+
+fn persist_background_body_writes(
+    profile_dir: Option<&Path>,
+    account_id: &str,
+    outcomes: &mut [BodyBatchItemOutcome],
+    writes: Vec<(usize, BackgroundBodyWrite)>,
+    cache_ordinary_attachments: bool,
+) -> Result<(), Value> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let mut db = open_mail_db(profile_dir)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| {
+            fail(
+                "mail_db",
+                "Could not start background message body transaction.",
+            )
+        })?;
+    let mcols = ensure_and_get_messages_sync_columns(&tx);
+    if cache_ordinary_attachments && writes.iter().any(|(_, write)| {
+        matches!(write, BackgroundBodyWrite::Completed(fetched) if !fetched.decoded_attachments.is_empty())
+    }) {
+        ensure_attachment_bytes_table(&tx);
+    }
+    // Recheck the identities after fetching so a delayed batch cannot overwrite a
+    // message that moved or whose provider identity or draft state changed.
+    let has_column = |name, preferred, fallback| {
+        if mcols.contains(name) {
+            preferred
+        } else {
+            fallback
+        }
+    };
+    let uid = has_column("uid", "COALESCE(uid, 0)", "0");
+    let uv = has_column("uid_validity", "COALESCE(uid_validity, 0)", "0");
+    let gid = has_column("gmail_id", "gmail_id", "NULL");
+    let pending = has_column("draft_pending", "COALESCE(draft_pending, 0) = 0", "1 = 1");
+    let sql = format!(
+        "SELECT 1 FROM messages
+         WHERE account_id = ?1 AND id = ?2 AND COALESCE(folder_path, '') = ?3
+           AND {uid} = ?4 AND {uv} = ?5 AND {gid} IS ?6 AND {pending}"
+    );
+    {
+        let mut lookup = tx
+            .prepare_cached(&sql)
+            .map_err(|_| fail("mail_db", "Message lookup failed."))?;
+        for (idx, write) in writes {
+            let outcome = &mut outcomes[idx];
+            let present = lookup
+                .exists(params![
+                    account_id,
+                    outcome.email_id,
+                    outcome.folder_path,
+                    outcome.uid,
+                    outcome.uid_validity,
+                    outcome.gmail_id,
+                ])
+                .map_err(|_| fail("mail_db", "Message lookup failed."))?;
+            if !present {
+                outcome.status = BodyBatchStatus::GoneOrChanged;
+                continue;
+            }
+            let email_id = &outcome.email_id;
+            match write {
+                BackgroundBodyWrite::Completed(fetched) => write_completed_body(
+                    &tx,
+                    &mcols,
+                    account_id,
+                    email_id,
+                    fetched,
+                    cache_ordinary_attachments,
+                )?,
+                BackgroundBodyWrite::SourceLimited => {
+                    let _ = write_source_limited_body(&tx, &mcols, account_id, email_id);
+                }
+                BackgroundBodyWrite::Malformed {
+                    text_body,
+                    html_body,
+                } => write_malformed_body(
+                    &tx,
+                    &mcols,
+                    account_id,
+                    email_id,
+                    &text_body,
+                    html_body.as_deref(),
+                )?,
+            }
+        }
+    }
+    tx.commit()
+        .map_err(|_| fail("mail_db", "Could not commit background message bodies."))
+}
+
 /// Micro-batch background full body sync (`BG-BODY-1`):
 /// reuses a single Gmail `HttpSession` or single TLS IMAP connection (`SELECT` grouped by folder),
 /// honors `cache_ordinary_attachments`, read spacing, `body_retry_blocked`, and yields between messages.
@@ -10888,7 +11048,6 @@ where
                 })
                 .collect());
         }
-        ensure_messages_sync_columns(&db);
         let mcols = table_columns(&db, "messages");
         let gid_expr = if mcols.contains("gmail_id") {
             "gmail_id"
@@ -11012,6 +11171,9 @@ where
         ));
     }
 
+    // The desktop worker sends eight items. Bound buffering for larger callers too.
+    const MAX_BUFFERED_BODY_WRITES: usize = 8;
+    let mut writes = Vec::new();
     if account.mail_transport == "gmail_api" {
         let (key, blob_opt) = select_secret_key(host, &account, "imap", cid);
         let Some(mut blob) = blob_opt else {
@@ -11085,6 +11247,15 @@ where
         let http_cap = cap.saturating_add(cap / 2).saturating_add(65_536);
 
         for (idx, target) in targets.into_iter().enumerate() {
+            if writes.len() == MAX_BUFFERED_BODY_WRITES {
+                persist_background_body_writes(
+                    host.profile_dir(),
+                    account_id,
+                    &mut outcomes,
+                    std::mem::take(&mut writes),
+                    opts.cache_ordinary_attachments,
+                )?;
+            }
             if idx > 0 {
                 if sleep_with_yield(opts.gmail_read_spacing_ms, &mut should_yield) {
                     break;
@@ -11127,11 +11298,7 @@ where
                         "rate-limit" | "rate_limited" => (BodyBatchStatus::RateLimited, true),
                         "needs_auth" | "scope_missing" => (BodyBatchStatus::NeedsAuth, true),
                         "source-limit" => {
-                            let _ = mark_body_source_limited(
-                                host.profile_dir(),
-                                account_id,
-                                &target.email_id,
-                            );
+                            writes.push((outcomes.len(), BackgroundBodyWrite::SourceLimited));
                             (BodyBatchStatus::SourceLimited, false)
                         }
                         _ => (BodyBatchStatus::TransientError(se.message), false),
@@ -11167,31 +11334,24 @@ where
             );
             let status = match outcome_res {
                 Ok(GmailDetailProcessOutcome::Complete(fetched)) => {
-                    persist_completed_full_body(
-                        host.profile_dir(),
-                        account_id,
-                        &target.email_id,
-                        fetched,
-                        opts.cache_ordinary_attachments,
-                    )?;
+                    writes.push((outcomes.len(), BackgroundBodyWrite::Completed(fetched)));
                     BodyBatchStatus::Completed
                 }
                 Ok(GmailDetailProcessOutcome::SourceLimited) => {
-                    let _ =
-                        mark_body_source_limited(host.profile_dir(), account_id, &target.email_id);
+                    writes.push((outcomes.len(), BackgroundBodyWrite::SourceLimited));
                     BodyBatchStatus::SourceLimited
                 }
                 Ok(GmailDetailProcessOutcome::MalformedIncomplete {
                     text_body,
                     html_body,
                 }) => {
-                    persist_malformed_incomplete_body(
-                        host.profile_dir(),
-                        account_id,
-                        &target.email_id,
-                        &text_body,
-                        html_body.as_deref(),
-                    )?;
+                    writes.push((
+                        outcomes.len(),
+                        BackgroundBodyWrite::Malformed {
+                            text_body,
+                            html_body,
+                        },
+                    ));
                     BodyBatchStatus::MalformedIncomplete
                 }
                 Err(se) => {
@@ -11227,6 +11387,13 @@ where
                 status,
             });
         }
+        persist_background_body_writes(
+            host.profile_dir(),
+            account_id,
+            &mut outcomes,
+            writes,
+            opts.cache_ordinary_attachments,
+        )?;
         return Ok(outcomes);
     }
 
@@ -11350,6 +11517,15 @@ where
     let mut connection_broken = false;
 
     for idx in 0..targets.len() {
+        if writes.len() == MAX_BUFFERED_BODY_WRITES {
+            persist_background_body_writes(
+                host.profile_dir(),
+                account_id,
+                &mut outcomes,
+                std::mem::take(&mut writes),
+                opts.cache_ordinary_attachments,
+            )?;
+        }
         if should_yield() {
             break;
         }
@@ -11469,7 +11645,7 @@ where
             .copied()
             .is_some_and(|sz| sz > cap)
         {
-            let _ = mark_body_source_limited(host.profile_dir(), account_id, &target.email_id);
+            writes.push((outcomes.len(), BackgroundBodyWrite::SourceLimited));
             outcomes.push(BodyBatchItemOutcome {
                 email_id: target.email_id.clone(),
                 folder_path: target.folder_path.clone(),
@@ -11524,8 +11700,7 @@ where
             Err(m) => {
                 connection_broken = true;
                 let status = if m.contains("exceeded size limit") {
-                    let _ =
-                        mark_body_source_limited(host.profile_dir(), account_id, &target.email_id);
+                    writes.push((outcomes.len(), BackgroundBodyWrite::SourceLimited));
                     BodyBatchStatus::SourceLimited
                 } else {
                     BodyBatchStatus::TransientError(m)
@@ -11554,7 +11729,7 @@ where
             continue;
         };
         if item.rfc822_size > cap || item.full_bytes.len() > cap {
-            let _ = mark_body_source_limited(host.profile_dir(), account_id, &target.email_id);
+            writes.push((outcomes.len(), BackgroundBodyWrite::SourceLimited));
             outcomes.push(BodyBatchItemOutcome {
                 email_id: target.email_id.clone(),
                 folder_path: target.folder_path.clone(),
@@ -11594,13 +11769,13 @@ where
             opts.cache_ordinary_attachments,
         );
         if converted.malformed_mime {
-            persist_malformed_incomplete_body(
-                host.profile_dir(),
-                account_id,
-                &target.email_id,
-                &converted.text_body,
-                converted.html_body.as_deref(),
-            )?;
+            writes.push((
+                outcomes.len(),
+                BackgroundBodyWrite::Malformed {
+                    text_body: converted.text_body,
+                    html_body: converted.html_body,
+                },
+            ));
             outcomes.push(BodyBatchItemOutcome {
                 email_id: target.email_id.clone(),
                 folder_path: target.folder_path.clone(),
@@ -11636,13 +11811,7 @@ where
             list_unsubscribe_json: converted.list_unsubscribe_json,
             decoded_attachments: converted.decoded_attachments,
         };
-        persist_completed_full_body(
-            host.profile_dir(),
-            account_id,
-            &target.email_id,
-            fetched,
-            opts.cache_ordinary_attachments,
-        )?;
+        writes.push((outcomes.len(), BackgroundBodyWrite::Completed(fetched)));
         outcomes.push(BodyBatchItemOutcome {
             email_id: target.email_id.clone(),
             folder_path: target.folder_path.clone(),
@@ -11653,10 +11822,17 @@ where
         });
     }
 
+    let persisted = persist_background_body_writes(
+        host.profile_dir(),
+        account_id,
+        &mut outcomes,
+        writes,
+        opts.cache_ordinary_attachments,
+    );
     if !connection_broken {
         rt.block_on(send_imap_logout_best_effort(&mut wr, &mut tag_num));
     }
-
+    persisted?;
     Ok(outcomes)
 }
 
@@ -18844,6 +19020,159 @@ mod tests {
         db
     }
 
+    #[test]
+    fn gmail_page_pruning_preserves_labels_and_rechecks_after_other_writers() {
+        let dir = std::env::temp_dir().join(format!("morrow-gmail-prune-{}", random_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let mut db = init_test_mail_db(&dir);
+        db.execute_batch(
+            r#"CREATE TABLE gmail_messages (
+                account_id TEXT, provider_id TEXT, local_uid INTEGER, labels_json TEXT,
+                PRIMARY KEY (account_id, provider_id)
+            );
+            INSERT INTO gmail_messages VALUES ('g','move',40,'["INBOX","Work"]'),
+                ('g','external',41,'["INBOX"]'), ('g','local-draft',42,'["INBOX"]'),
+                ('g','invalid',43,'not JSON'), ('other','other',999,'["INBOX"]');
+            INSERT INTO messages (id,account_id,folder_path,gmail_id,date_iso,list_sort_ts,draft_pending)
+            VALUES ('move','g','INBOX','move','',0,0), ('work','g','Work','move','',0,0),
+                ('external','g','INBOX','external','',0,0), ('draft','g','INBOX','local-draft','',0,1),
+                ('invalid','g','INBOX','invalid','',0,0), ('other','other','INBOX','move','',0,0);"#,
+        ).unwrap();
+        let mut prune = None;
+        let mut page = |db: &mut rusqlite::Connection, updates: &[(String, String)]| {
+            reconcile_gmail_folder_page(
+                db,
+                "g",
+                "INBOX",
+                "INBOX",
+                false,
+                false,
+                &HashSet::new(),
+                &[],
+                updates,
+                &[],
+                &mut prune,
+            )
+            .unwrap();
+            assert!(prune.is_some());
+        };
+        page(&mut db, &[]);
+        page(
+            &mut db,
+            &[
+                ("new-one".into(), r#"["INBOX"]"#.into()),
+                ("move".into(), r#"["Work"]"#.into()),
+                ("new-two".into(), r#"["INBOX"]"#.into()),
+                ("local-draft".into(), r#"["TRASH"]"#.into()),
+            ],
+        );
+        let uids: (i64, i64) = db
+            .query_row(
+                "SELECT MIN(local_uid), MAX(local_uid) FROM gmail_messages
+             WHERE account_id = 'g' AND provider_id LIKE 'new-%'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(uids, (44, 45));
+        let other = open_mail_db(Some(&dir)).unwrap();
+        other.execute(
+            r#"UPDATE gmail_messages SET labels_json = '["SPAM"]' WHERE provider_id = 'external'"#,
+            [],
+        ).unwrap();
+        page(&mut db, &[]);
+        let ids: String = db
+            .query_row(
+                "SELECT group_concat(id, ',') FROM (SELECT id FROM messages ORDER BY id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ids, "draft,invalid,other,work");
+        drop(other);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn body_write_fixture() -> FetchedBodyResult {
+        FetchedBodyResult {
+            text_body: "body".to_owned(),
+            html_body: None,
+            has_attachments: true,
+            attachments_json: r#"[{"id":"att"}]"#.to_owned(),
+            cid_attachments_filtered: false,
+            cc_json: "[]".to_owned(),
+            in_reply_to: None,
+            recipient_headers_json: "{}".to_owned(),
+            list_unsubscribe_json: None,
+            decoded_attachments: vec![DecodedAttachmentBytes {
+                attachment_id: "att".to_owned(),
+                filename: "note.txt".to_owned(),
+                mime: "text/plain".to_owned(),
+                data: vec![7; 4096],
+            }],
+        }
+    }
+
+    #[test]
+    fn background_body_transaction_rolls_back_and_skips_changed_identity() {
+        let dir = std::env::temp_dir().join(format!("morrow-body-write-{}", random_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let db = init_test_mail_db(&dir);
+        db.execute_batch(
+            "INSERT INTO messages (id,account_id,folder_path,uid,date_iso,list_sort_ts,body_complete)
+             VALUES ('one','a','INBOX',1,'',0,0), ('two','a','INBOX',2,'',0,0);
+             CREATE TRIGGER fail_body BEFORE UPDATE OF text_body ON messages
+             WHEN NEW.id = 'two' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        ).unwrap();
+        let mut outcomes = ["one", "two"]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, id)| BodyBatchItemOutcome {
+                email_id: id.to_owned(),
+                folder_path: "INBOX".to_owned(),
+                uid: if idx == 0 { 1 } else { 2 },
+                uid_validity: 1,
+                gmail_id: None,
+                status: BodyBatchStatus::Completed,
+            })
+            .collect::<Vec<_>>();
+        let writes = || {
+            (0..2)
+                .map(|i| (i, BackgroundBodyWrite::Completed(body_write_fixture())))
+                .collect()
+        };
+        assert!(
+            persist_background_body_writes(Some(&dir), "a", &mut outcomes, writes(), true).is_err()
+        );
+        assert!(!table_exists(&db, "attachment_bytes"));
+        let complete_count = || {
+            db.query_row(
+                "SELECT count(*) FROM messages WHERE body_complete = 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(complete_count(), 0);
+
+        db.execute("UPDATE messages SET uid = 20 WHERE id = 'two'", [])
+            .unwrap();
+        persist_background_body_writes(Some(&dir), "a", &mut outcomes, writes(), true).unwrap();
+        assert_eq!(outcomes[1].status, BodyBatchStatus::GoneOrChanged);
+        assert_eq!(complete_count(), 1);
+        let attachment: (String, i64) = db
+            .query_row(
+                "SELECT email_id, length(data) FROM attachment_bytes",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(attachment, ("one".to_owned(), 4096));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn read_http_req_raw(stream: &mut std::net::TcpStream) -> (String, String) {
         use std::io::Read as _;
         let mut buf = Vec::new();
@@ -21062,7 +21391,7 @@ mod tests {
                 list_unsubscribe_json: None,
             },
         ];
-        reconcile_gmail_folder_sync(
+        crate::storage::reconcile_gmail_folder_sync(
             &mut db_mut,
             "g-1",
             "INBOX",
@@ -21078,7 +21407,7 @@ mod tests {
             &g_msgs,
         )
         .unwrap();
-        reconcile_gmail_folder_sync(
+        crate::storage::reconcile_gmail_folder_sync(
             &mut db_mut,
             "g-1",
             "Trash",
@@ -25440,6 +25769,7 @@ mod tests {
             Vec::new(),
             vec![("gm-shared".to_owned(), inbox_detail)],
             &overrides,
+            &mut None,
         )
         .unwrap();
 
@@ -25490,6 +25820,7 @@ mod tests {
                 ("gm-arch-only".to_owned(), archive_only_detail),
             ],
             &overrides,
+            &mut None,
         )
         .unwrap();
 
