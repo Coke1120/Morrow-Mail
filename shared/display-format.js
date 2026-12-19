@@ -6,6 +6,77 @@
 })(typeof window === "object" ? window : globalThis, function () {
   const TIME_FORMATS = ["system", "12h", "24h"];
   const DATE_FORMATS = ["system", "dd/mm/yyyy", "dd/mmmm/yyyy", "mm/dd/yyyy", "yyyy-mm-dd", "d mmm yyyy"];
+  const DEFAULT_DATETIME_OPTIONS = {
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  };
+  const FORMATTER_CACHE_LIMIT = 64;
+  let cachedDtfCtor = null;
+  const formatterCache = new Map();
+  let cachedZoneKey = "";
+  let cachedZoneValue = "";
+  let cachedZoneAt = 0;
+
+  function ambientZoneKey() {
+    const envTz = typeof process === "object" && process && process.env && typeof process.env.TZ === "string"
+      ? process.env.TZ
+      : "";
+    const jan = new Date(2026, 0, 1).getTimezoneOffset();
+    const jul = new Date(2026, 6, 1).getTimezoneOffset();
+    return envTz + "|" + jan + "|" + jul;
+  }
+
+  function ensureFormatterCache() {
+    if (cachedDtfCtor !== Intl.DateTimeFormat) {
+      cachedDtfCtor = Intl.DateTimeFormat;
+      formatterCache.clear();
+      cachedZoneKey = "";
+      cachedZoneValue = "";
+      cachedZoneAt = 0;
+    }
+  }
+
+  function explicitTimeZone(options) {
+    return options && typeof options.timeZone === "string" ? options.timeZone.trim() : "";
+  }
+
+  function getFormatter(locales, dtfOptions, options) {
+    ensureFormatterCache();
+    const tz = explicitTimeZone(options);
+    const opts = tz ? Object.assign({}, dtfOptions || {}, { timeZone: tz }) : dtfOptions;
+    const localeKey = Array.isArray(locales) ? locales.join(",") : String(locales || "");
+    const zoneKey = tz ? "tz:" + tz : ambientZoneKey();
+    const optKey = opts ? JSON.stringify(opts) : "";
+    const key = localeKey + "\0" + zoneKey + "\0" + optKey;
+    let fmt = formatterCache.get(key);
+    if (!fmt) {
+      fmt = opts ? new Intl.DateTimeFormat(locales, opts) : new Intl.DateTimeFormat(locales);
+      if (formatterCache.size >= FORMATTER_CACHE_LIMIT) formatterCache.clear();
+      formatterCache.set(key, fmt);
+    }
+    return fmt;
+  }
+
+  function localTimeZone() {
+    ensureFormatterCache();
+    const key = ambientZoneKey();
+    const now = Date.now();
+    if (key === cachedZoneKey && now - cachedZoneAt < 60000) return cachedZoneValue;
+    let zone = "";
+    try {
+      zone = new Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch {
+      zone = "";
+    }
+    cachedZoneKey = key;
+    cachedZoneValue = zone;
+    cachedZoneAt = now;
+    return zone;
+  }
 
   function token(value) {
     return typeof value === "string" ? value.trim() : "";
@@ -37,7 +108,7 @@
   }
 
   function monthName(date, style, options) {
-    return new Intl.DateTimeFormat(localeList(options), { month: style }).format(date);
+    return getFormatter(localeList(options), { month: style }, options).format(date);
   }
 
   function presetDate(date, format, options) {
@@ -58,7 +129,7 @@
     const opts = { hour: "numeric", minute: "2-digit" };
     if (timeFormat === "12h") opts.hour12 = true;
     else if (timeFormat === "24h") opts.hour12 = false;
-    return date.toLocaleTimeString(localeList(options), opts);
+    return getFormatter(localeList(options), opts, options).format(date);
   }
 
   function formatDate(date, prefs, options) {
@@ -67,17 +138,17 @@
     if (dateFormat !== "system") return presetDate(date, dateFormat, options);
     const locales = localeList(options);
     if (options && options.omitYear) {
-      return date.toLocaleDateString(locales, { month: "short", day: "numeric" });
+      return getFormatter(locales, { month: "short", day: "numeric" }, options).format(date);
     }
     if (options && options.weekday) {
-      return date.toLocaleDateString(locales, {
+      return getFormatter(locales, {
         weekday: "short",
         month: "short",
         day: "numeric",
         year: "numeric",
-      });
+      }, options).format(date);
     }
-    return date.toLocaleDateString(locales);
+    return getFormatter(locales, undefined, options).format(date);
   }
 
   function formatDateTime(date, prefs, options) {
@@ -87,21 +158,21 @@
     const locales = localeList(options);
     if (dateFormat === "system" && timeFormat === "system") {
       if (options && options.compact) {
-        return date.toLocaleString(locales, {
+        return getFormatter(locales, {
           month: "short",
           day: "numeric",
           hour: "numeric",
           minute: "2-digit",
-        });
+        }, options).format(date);
       }
       if (options && options.medium) {
         try {
-          return new Intl.DateTimeFormat(locales, { dateStyle: "medium", timeStyle: "short" }).format(date);
+          return getFormatter(locales, { dateStyle: "medium", timeStyle: "short" }, options).format(date);
         } catch {
-          return date.toLocaleString(locales);
+          return getFormatter(locales, DEFAULT_DATETIME_OPTIONS, options).format(date);
         }
       }
-      return date.toLocaleString(locales);
+      return getFormatter(locales, DEFAULT_DATETIME_OPTIONS, options).format(date);
     }
     const dateText = formatDate(date, prefs, options);
     const timeText = formatTime(date, prefs, options);
@@ -126,10 +197,10 @@
     const dateFormat = castDateFormat(prefs && prefs.dateFormat, true);
     const locales = localeList(options);
     if (dateFormat === "system" || dateFormat === "dd/mmmm/yyyy") {
-      return date.toLocaleDateString(locales, { month: "long", year: "numeric" });
+      return getFormatter(locales, { month: "long", year: "numeric" }, options).format(date);
     }
     if (dateFormat === "d mmm yyyy") {
-      return date.toLocaleDateString(locales, { month: "short", year: "numeric" });
+      return getFormatter(locales, { month: "short", year: "numeric" }, options).format(date);
     }
     const month = pad2(date.getMonth() + 1);
     const year = String(date.getFullYear());
@@ -139,7 +210,7 @@
 
   function weekdayLabels(options) {
     const style = options && options.narrow ? "narrow" : "short";
-    const fmt = new Intl.DateTimeFormat(localeList(options), { weekday: style });
+    const fmt = getFormatter(localeList(options), { weekday: style }, options);
     const labels = [];
     for (let i = 0; i < 7; i += 1) labels.push(fmt.format(new Date(2023, 0, 1 + i)));
     return labels;
@@ -156,5 +227,6 @@
     formatListWhen,
     formatMonthLabel,
     weekdayLabels,
+    localTimeZone,
   };
 });
