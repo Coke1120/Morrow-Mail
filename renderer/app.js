@@ -13432,10 +13432,81 @@ function attachmentPreviewKind(file) {
 
 function attachmentBytes(data) {
   if (!data) return new Uint8Array();
-  if (data instanceof Uint8Array) return new Uint8Array(data);
+  if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   if (typeof data === "object" && data.type === "Buffer" && Array.isArray(data.data)) return Uint8Array.from(data.data);
+  if (typeof data === "object" && (data.encoding === "base64" || data.type === "Buffer") && typeof data.data === "string") {
+    let s = data.data;
+    if (!s.length) return new Uint8Array();
+    if (s.length % 4 !== 0 || /[-_\s]/.test(s)) {
+      s = s.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+      if (!s.length) return new Uint8Array();
+      if (s.length % 4 !== 0) {
+        if (s.includes("=") || s.length % 4 === 1) return new Uint8Array();
+        s += s.length % 4 === 2 ? "==" : "=";
+      }
+    }
+    if (typeof Uint8Array.fromBase64 === "function") {
+      try {
+        return Uint8Array.fromBase64(s);
+      } catch {
+        return new Uint8Array();
+      }
+    }
+    const len = s.length;
+    let pad = 0;
+    if (s.charCodeAt(len - 1) === 61) {
+      pad = 1;
+      if (len >= 2 && s.charCodeAt(len - 2) === 61) pad = 2;
+    }
+    const outLen = (len / 4) * 3 - pad;
+    if (typeof atob === "function") {
+      const out = new Uint8Array(outLen);
+      const chunkChars = 65536;
+      let offset = 0;
+      try {
+        for (let i = 0; i < len; i += chunkChars) {
+          const end = Math.min(i + chunkChars, len);
+          const bin = atob(s.slice(i, end));
+          const expected = end < len ? (chunkChars / 4) * 3 : outLen - offset;
+          if (bin.length !== expected) return new Uint8Array();
+          for (let j = 0; j < bin.length; j += 1) {
+            out[offset++] = bin.charCodeAt(j);
+          }
+        }
+      } catch {
+        return new Uint8Array();
+      }
+      return offset === outLen ? out : new Uint8Array();
+    }
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const table = new Int8Array(128).fill(-1);
+    for (let i = 0; i < alphabet.length; i += 1) {
+      table[alphabet.charCodeAt(i)] = i;
+    }
+    const out = new Uint8Array(outLen);
+    let outPos = 0;
+    for (let i = 0; i < len; i += 4) {
+      const c0 = s.charCodeAt(i);
+      const c1 = s.charCodeAt(i + 1);
+      const c2 = s.charCodeAt(i + 2);
+      const c3 = s.charCodeAt(i + 3);
+      const a = c0 < 128 ? table[c0] : -1;
+      const b = c1 < 128 ? table[c1] : -1;
+      const isLast = i + 4 === len;
+      const pad2 = isLast && pad === 2 && c2 === 61;
+      const pad3 = isLast && pad >= 1 && c3 === 61;
+      const c = pad2 ? 0 : (c2 < 128 ? table[c2] : -1);
+      const d = pad3 ? 0 : (c3 < 128 ? table[c3] : -1);
+      if ((a | b | c | d) < 0) return new Uint8Array();
+      const n = (a << 18) | (b << 12) | (c << 6) | d;
+      out[outPos++] = (n >> 16) & 255;
+      if (!pad2) out[outPos++] = (n >> 8) & 255;
+      if (!pad3) out[outPos++] = n & 255;
+    }
+    return out;
+  }
   return new Uint8Array();
 }
 

@@ -1023,8 +1023,28 @@ assert.strictEqual(attachmentPreviewKind({ mimeType: "text/csv", filename: "rows
 assert.strictEqual(attachmentPreviewKind({ mimeType: "application/octet-stream", filename: "rows.tsv" }), "tsv");
 const attachmentBytes = extractFunction(appJs, "attachmentBytes");
 assert.deepStrictEqual(Array.from(attachmentBytes(null)), []);
-assert.deepStrictEqual(Array.from(attachmentBytes(Uint8Array.from([1, 2]))), [1, 2]);
+const directBytes = Uint8Array.from([1, 2]);
+assert.strictEqual(attachmentBytes(directBytes), directBytes, "attachmentBytes must return Uint8Array zero-copy");
+assert.deepStrictEqual(Array.from(attachmentBytes(Uint8Array.from([3, 4, 5]).buffer)), [3, 4, 5]);
+assert.deepStrictEqual(Array.from(attachmentBytes(new DataView(Uint8Array.from([6, 7, 8, 9]).buffer, 1, 2))), [7, 8]);
 assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", data: [9, 8] })), [9, 8]);
+assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", encoding: "base64", data: "SGVsbG8=" })), [72, 101, 108, 108, 111]);
+assert.deepStrictEqual(Array.from(attachmentBytes({ encoding: "base64", data: "AQIDBA==" })), [1, 2, 3, 4]);
+assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", encoding: "base64", data: "" })), []);
+assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", encoding: "base64", data: "!!!invalid!!!" })), []);
+assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", encoding: "base64", data: "AA==AA==" })), []);
+assert.deepStrictEqual(Array.from(attachmentBytes({ type: "Buffer", encoding: "base64", data: "A" })), []);
+{
+  const vmMod = require("node:vm");
+  const attachSrc = functionSource(appJs, "attachmentBytes");
+  for (const tier of ["atob", "table"]) {
+    const ctx = tier === "atob" ? { atob } : {};
+    const fn = vmMod.runInNewContext(`delete Uint8Array.fromBase64; ${attachSrc}; attachmentBytes`, ctx);
+    assert.deepStrictEqual(Array.from(fn({ type: "Buffer", encoding: "base64", data: "SGVsbG8=" })), [72, 101, 108, 108, 111], tier);
+    assert.deepStrictEqual(Array.from(fn({ type: "Buffer", encoding: "base64", data: "!!!bad!!!" })), [], tier);
+    assert.deepStrictEqual(Array.from(fn({ type: "Buffer", encoding: "base64", data: "AA==AA==" })), [], tier);
+  }
+}
 const attachmentUi = functionSource(appJs, "renderAttachments");
 assert.ok(attachmentUi.includes("attachment-card"), "attachments stay in a card");
 assert.ok(attachmentUi.includes("Save as ZIP") && attachmentUi.includes("saveAttachmentsZip"));

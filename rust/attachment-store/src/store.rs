@@ -1220,6 +1220,16 @@ fn decode_upload_bytes(payload: &Value) -> Result<Vec<u8>, Error> {
             }
             buf
         }
+        Value::Object(map) if map.get("encoding").and_then(Value::as_str) == Some("base64") => {
+            let text = map
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err("invalid", "Invalid base64 attachment bytes."))?;
+            STANDARD
+                .decode(text.as_bytes())
+                .or_else(|_| URL_SAFE_NO_PAD.decode(text.as_bytes()))
+                .map_err(|_| err("invalid", "Invalid base64 attachment bytes."))?
+        }
         Value::Object(map) if map.get("type").and_then(Value::as_str) == Some("Buffer") => {
             let arr = map
                 .get("data")
@@ -1408,14 +1418,14 @@ pub fn handle_fetch_attachment_bytes(
                             .optional()
                         {
                             guard.check_cancelled()?;
-                            return Ok(json!({ "type": "Buffer", "data": data }));
+                            return Ok(crate::encode_ipc_bytes(&data));
                         }
                     }
                 }
                 let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = lock.uploads.get(storage_url) {
                     guard.check_cancelled()?;
-                    return Ok(json!({ "type": "Buffer", "data": entry.bytes }));
+                    return Ok(crate::encode_ipc_bytes(&entry.bytes));
                 }
             }
         }
@@ -1446,7 +1456,7 @@ pub fn handle_fetch_attachment_bytes(
     let bytes = resolve_file_bytes(&rt, Some(&c), &snap, selected, max_bytes, false)?;
     guard.check_cancelled()?;
     guard.emit_progress(host, "ready", json!({ "loaded": bytes.len() }));
-    Ok(json!({ "type": "Buffer", "data": bytes }))
+    Ok(crate::encode_ipc_bytes(&bytes))
 }
 
 pub fn handle_preview_attached_message(
@@ -3146,7 +3156,15 @@ mod tests {
         let fetched =
             handle_fetch_attachment_bytes(&mut compose_host, &json!({ "storageUrl": storage_url }))
                 .unwrap();
-        assert_eq!(fetched["data"].as_array().unwrap().len(), ATTACHMENT_CAP);
+        assert_eq!(fetched["type"], "Buffer");
+        assert_eq!(fetched["encoding"], "base64");
+        assert_eq!(
+            STANDARD
+                .decode(fetched["data"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            ATTACHMENT_CAP
+        );
 
         let over_cap = vec![0x5au8; ATTACHMENT_CAP + 1];
         let err = handle_upload_attachment(

@@ -293,8 +293,8 @@ if (location.search === "?role=compose") {
     assert(attachedMeta?.storageUrl?.startsWith("local:") && attachedMeta.size > 0,
       `Missing compose attachment metadata: ${JSON.stringify(attachedMeta)}`);
     const fetchedReadme = await morrow.invoke("mail:fetchAttachmentBytes", { storageUrl: attachedMeta.storageUrl });
-    assert(fetchedReadme?.success === true && fetchedReadme.data?.type === "Buffer" &&
-      Array.isArray(fetchedReadme.data?.data) && fetchedReadme.data.data.length === attachedMeta.size,
+    assert(fetchedReadme?.success === true && fetchedReadme.data instanceof Uint8Array &&
+      fetchedReadme.data.byteLength === attachedMeta.size,
       `mail:fetchAttachmentBytes failed for README.md: ${JSON.stringify(fetchedReadme?.error || fetchedReadme?.success)}`);
 
     const chunkedLen = 131077;
@@ -309,10 +309,11 @@ if (location.search === "?role=compose") {
       chunkedUp.data?.storageUrl?.startsWith("local:"),
       `Compose >64KB Uint8Array upload failed: ${JSON.stringify(chunkedUp)}`);
     const fetchedChunked = await morrow.invoke("mail:fetchAttachmentBytes", { storageUrl: chunkedUp.data.storageUrl });
-    assert(fetchedChunked?.success === true && fetchedChunked.data?.data?.length === chunkedLen,
+    assert(fetchedChunked?.success === true && fetchedChunked.data instanceof Uint8Array &&
+      fetchedChunked.data.byteLength === chunkedLen,
       "Compose >64KB Uint8Array fetch length mismatch");
     for (let i = 0; i < chunkedLen; i += 4093) {
-      assert(fetchedChunked.data.data[i] === chunkedBytes[i], `Byte mismatch at offset ${i}`);
+      assert(fetchedChunked.data[i] === chunkedBytes[i], `Byte mismatch at offset ${i}`);
     }
 
     const capBytes = 25 * 1024 * 1024;
