@@ -5644,7 +5644,12 @@ fn w2_2_local_folders_rw_mark_read_toggle_star_and_attachments() {
             "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m1", "attachmentId": "a-csv" }
         }),
     );
-    assert_eq!(fetched["value"]["data"]["data"], json!(csv_bytes.to_vec()));
+    assert_eq!(fetched["value"]["data"]["type"], "Buffer");
+    assert_eq!(fetched["value"]["data"]["encoding"], "base64");
+    assert_eq!(
+        bu4_decode_base64(fetched["value"]["data"]["data"].as_str().unwrap()),
+        csv_bytes
+    );
 
     let csv_prev = core.reply(
         Window::Main,

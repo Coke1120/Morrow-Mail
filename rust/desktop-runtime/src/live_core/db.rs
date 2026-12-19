@@ -7380,10 +7380,8 @@ mod inbox_attachment_review_tests {
         assert_eq!(att["mimeType"], "application/pdf");
         assert_eq!(att["size"], 7);
         assert_eq!(att["bytes"]["type"], "Buffer");
-        assert_eq!(
-            att["bytes"]["data"],
-            json!([102, 105, 120, 116, 117, 114, 101])
-        );
+        assert_eq!(att["bytes"]["encoding"], "base64");
+        assert_eq!(att["bytes"]["data"], "Zml4dHVyZQ==");
 
         // Fail-closed checks: tampered proof, tampered contentProof, oversize existingBytes, Window::Reader, and mutated blob bytes.
         let bad_proof = format!("0{}", &proof[1..]);

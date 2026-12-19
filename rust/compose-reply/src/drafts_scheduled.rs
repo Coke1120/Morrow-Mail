@@ -185,6 +185,19 @@ mod blob_ownership_tests {
     use super::*;
 
     #[test]
+    fn encodes_standard_rfc4648_base64() {
+        assert_eq!(encode_standard_base64(b""), "");
+        assert_eq!(encode_standard_base64(b"f"), "Zg==");
+        assert_eq!(encode_standard_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_standard_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_standard_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_standard_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_standard_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_standard_base64(b"fixture"), "Zml4dHVyZQ==");
+        assert_eq!(encode_standard_base64(&[0x00, 0xfb, 0xff]), "APv/");
+    }
+
+    #[test]
     fn checks_legacy_and_explicit_attachment_owners() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -2930,11 +2943,49 @@ fn handle_prepare_draft_inbox_attachments(host: &mut dyn SpokeHost, payload: &Va
                 "filename": sel.filename,
                 "mimeType": sel.mime_type,
                 "size": bytes.len(),
-                "bytes": { "type": "Buffer", "data": bytes },
+                "bytes": {
+                    "type": "Buffer",
+                    "encoding": "base64",
+                    "data": encode_standard_base64(&bytes),
+                },
                 "contentProof": content_proof,
             }));
         }
     }
 
     ok(json!({ "attachments": attachments }))
+}
+
+fn encode_standard_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match remainder {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
 }
