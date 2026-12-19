@@ -8,16 +8,18 @@ use crate::{
         address_in, clean_collapsed, clip_str, default_categories, installed_skill_ids,
         is_user_skill_id, list_home_skills, list_library_skills, load_custom_document,
         next_cron_ms, now_iso, now_ms, parse_iso_opt, public_skill, read_memory,
-        read_setting_cadence, save_custom_document, skill_by_id, strip_controls, AgentStore,
-        BrainCategory, BrainStore, DAY_MS, MAX_CUSTOM_SKILLS, MAX_INTERVAL_MINUTES,
-        MAX_SKILL_DESCRIPTION, MAX_SKILL_INSTRUCTION, MAX_SKILL_NAME, MIN_INTERVAL_MINUTES,
+        read_setting_cadence, save_custom_document, skill_by_id, skill_input_fingerprint,
+        strip_controls, AgentStore, BrainCategory, BrainStore, DAY_MS, MAX_CUSTOM_SKILLS,
+        MAX_INTERVAL_MINUTES, MAX_SKILL_DESCRIPTION, MAX_SKILL_INSTRUCTION, MAX_SKILL_NAME,
+        MIN_INTERVAL_MINUTES,
     },
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
 };
 use uuid::Uuid;
 
@@ -913,6 +915,7 @@ pub fn fix_item(
 
 pub fn install_skill(ai_dir: &Path, params: &Value) -> Value {
     let skill_id = params["skillId"].as_str().unwrap_or("").trim().to_owned();
+    let _guard = AgentStore::lock();
     if skill_by_id(ai_dir, &skill_id).is_none() {
         return fail("ai-error", "That skill is not on this host.");
     }
@@ -936,6 +939,7 @@ pub fn delete_custom_skill(ai_dir: &Path, params: &Value) -> Value {
     if !is_user_skill_id(skill_id) {
         return fail("ai-error", "Built-in skills stay in the catalog.");
     }
+    let _guard = AgentStore::lock();
     let (meta, raw_skills) = match load_custom_document(ai_dir) {
         Ok(doc) => doc,
         Err(e) => return fail("ai-error", &e),
@@ -980,6 +984,7 @@ pub fn remove_skill(ai_dir: &Path, params: &Value) -> Value {
     if is_user_skill_id(skill_id) {
         return delete_custom_skill(ai_dir, params);
     }
+    let _guard = AgentStore::lock();
     if skill_by_id(ai_dir, skill_id).is_none() {
         return fail("ai-error", "That skill is not on this host.");
     }
@@ -1002,6 +1007,7 @@ pub fn remove_skill(ai_dir: &Path, params: &Value) -> Value {
 }
 
 pub fn save_custom_skill(ai_dir: &Path, params: &Value) -> Value {
+    let _guard = AgentStore::lock();
     let (meta, mut raw_skills) = match load_custom_document(ai_dir) {
         Ok(doc) => doc,
         Err(e) => return fail("ai-error", &e),
@@ -1095,6 +1101,13 @@ pub fn save_custom_skill(ai_dir: &Path, params: &Value) -> Value {
         ids.push(saved_id.clone());
     }
     store.installed_skill_ids = Some(ids);
+    for sched in store
+        .schedules
+        .iter_mut()
+        .filter(|row| row["skillId"].as_str() == Some(&saved_id))
+    {
+        invalidate_schedule_input(sched);
+    }
     if let Err(e) = store.save(ai_dir) {
         return fail("ai-error", &e);
     }
@@ -1113,8 +1126,19 @@ pub fn save_custom_skill(ai_dir: &Path, params: &Value) -> Value {
     }))
 }
 
+fn invalidate_schedule_input(schedule: &mut Value) {
+    if let Some(row) = schedule.as_object_mut() {
+        row.remove("lastScheduledInputHash");
+        row.insert(
+            "revision".into(),
+            json!(Uuid::new_v4().simple().to_string()),
+        );
+    }
+}
+
 pub fn set_skill_schedule(ai_dir: &Path, params: &Value) -> Value {
     let skill_id = params["skillId"].as_str().unwrap_or("").trim();
+    let _guard = AgentStore::lock();
     let Some(skill) = skill_by_id(ai_dir, skill_id) else {
         return fail("ai-error", "That skill is not on this host.");
     };
@@ -1143,6 +1167,7 @@ pub fn set_skill_schedule(ai_dir: &Path, params: &Value) -> Value {
         };
         store.schedules[pos]["paused"] = json!(paused);
         store.schedules[pos]["updatedAt"] = json!(now_iso());
+        invalidate_schedule_input(&mut store.schedules[pos]);
         let saved = store.schedules[pos].clone();
         if let Err(e) = store.save(ai_dir) {
             return fail("ai-error", &e);
@@ -1214,7 +1239,7 @@ pub fn set_skill_schedule(ai_dir: &Path, params: &Value) -> Value {
                 .and_then(|s| s["paused"].as_bool())
                 .unwrap_or(false)
         });
-    let row = json!({
+    let mut row = json!({
         "skillId": skill_id,
         "kind": kind,
         "everyMinutes": every_minutes,
@@ -1226,6 +1251,7 @@ pub fn set_skill_schedule(ai_dir: &Path, params: &Value) -> Value {
         "contactEmail": contact_email,
         "updatedAt": crate::store::iso_from_ms(now),
     });
+    invalidate_schedule_input(&mut row);
     if let Some(pos) = idx {
         store.schedules[pos] = row.clone();
     } else {
@@ -1242,6 +1268,7 @@ pub fn set_skill_schedule(ai_dir: &Path, params: &Value) -> Value {
 
 pub fn delete_skill_schedule(ai_dir: &Path, params: &Value) -> Value {
     let skill_id = params["skillId"].as_str().unwrap_or("").trim();
+    let _guard = AgentStore::lock();
     if skill_by_id(ai_dir, skill_id).is_none() {
         return fail("ai-error", "That skill is not on this host.");
     }
@@ -1283,6 +1310,47 @@ fn plain_text_from_skill(result: &Value) -> String {
     clip_str(&lines.join("\n"), 4000)
 }
 
+type SkillSlot = (PathBuf, String);
+static ACTIVE_SKILLS: LazyLock<Mutex<HashSet<SkillSlot>>> = LazyLock::new(Mutex::default);
+
+struct ActiveSkill(SkillSlot);
+
+impl ActiveSkill {
+    fn acquire(ai_dir: &Path, skill_id: &str) -> Option<Self> {
+        let key = (
+            ai_dir
+                .canonicalize()
+                .unwrap_or_else(|_| ai_dir.to_path_buf()),
+            skill_id.to_owned(),
+        );
+        let mut active = ACTIVE_SKILLS.lock().unwrap_or_else(|err| err.into_inner());
+        if !active.insert(key.clone()) {
+            return None;
+        }
+        Some(Self(key))
+    }
+}
+
+impl Drop for ActiveSkill {
+    fn drop(&mut self) {
+        ACTIVE_SKILLS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&self.0);
+    }
+}
+
+fn current_schedule<'a>(
+    store: &'a mut AgentStore,
+    original: Option<&Value>,
+) -> Option<&'a mut Value> {
+    let original = original?;
+    // A completed attempt must not write its fingerprint back into an edited schedule.
+    store.schedules.iter_mut().find(|row| {
+        row["skillId"] == original["skillId"] && row["revision"] == original["revision"]
+    })
+}
+
 pub fn execute_skill(
     host: &mut dyn SpokeHost,
     ai_dir: &Path,
@@ -1294,45 +1362,99 @@ pub fn execute_skill(
     if skill_id.is_empty() {
         return Err(("ai-error".into(), "A skill id is required.".into()));
     }
-    let Some(skill) = skill_by_id(ai_dir, skill_id) else {
-        return Err(("ai-error".into(), "That skill is not on this host.".into()));
-    };
     let scheduled = params["source"].as_str() == Some("schedule");
     let run_mode = if scheduled { "scheduled" } else { "on_demand" };
     let schedule_state = if scheduled { "fired" } else { "disabled" };
+    let trigger_source = if scheduled { "scheduled" } else { "manual" };
+    let slot = ActiveSkill::acquire(ai_dir, skill_id);
+    let (skill, schedule) = {
+        let _guard = AgentStore::lock();
+        let Some(skill) = skill_by_id(ai_dir, skill_id) else {
+            return Err(("ai-error".into(), "That skill is not on this host.".into()));
+        };
+        let schedule = if scheduled {
+            AgentStore::load(ai_dir)
+                .schedules
+                .into_iter()
+                .find(|row| row["skillId"].as_str() == Some(skill_id))
+        } else {
+            None
+        };
+        (skill, schedule)
+    };
+
+    let blocked = |reason: &str, message: &str, code: Option<&str>| {
+        let _guard = AgentStore::lock();
+        let mut store = AgentStore::load(ai_dir);
+        let at = now_iso();
+        store.remember_precheck_block(
+            skill_id,
+            reason,
+            json!({
+                "id": format!("run-{}", Uuid::new_v4().simple()),
+                "kind": "skill",
+                "skillId": skill_id,
+                "name": skill.name,
+                "triggerSource": trigger_source,
+                "status": "not_started",
+                "reason": reason,
+                "summary": message,
+                "at": at,
+                "accepted": false,
+            }),
+        );
+        if let Some(row) = current_schedule(&mut store, schedule.as_ref()) {
+            row["lastError"] = json!(if reason == "unchanged_cache" {
+                String::new()
+            } else {
+                clip_str(message, 300)
+            });
+        }
+        store.save(ai_dir).map_err(|err| ("ai-error".into(), err))?;
+        let mut reply = json!({
+            "accepted": false,
+            "skillId": skill_id,
+            "name": skill.name,
+            "runMode": run_mode,
+            "schedule": schedule_state,
+            "triggerSource": trigger_source,
+            "status": "not_started",
+            "reason": reason,
+            "error": message,
+        });
+        if let Some(code) = code {
+            reply["errorCode"] = json!(code);
+        }
+        Ok(reply)
+    };
 
     if !cfg.is_configured(host) {
-        return Ok(json!({
-            "accepted": false,
-            "skillId": skill_id,
-            "runMode": run_mode,
-            "schedule": schedule_state,
-            "error": "Choose ChatGPT or add an API key in Settings -> AI.",
-        }));
+        return blocked(
+            "needs_key",
+            "Choose ChatGPT or add an API key in Settings -> AI.",
+            None,
+        );
     }
     if !mailbox::has_accounts(profile_dir) {
-        return Ok(json!({
-            "accepted": false,
-            "skillId": skill_id,
-            "runMode": run_mode,
-            "schedule": schedule_state,
-            "error": "Connect a mailbox. Sample mail is not used.",
-        }));
+        return blocked(
+            "needs_mailbox",
+            "Connect a mailbox. Sample mail is not used.",
+            None,
+        );
     }
 
     if scheduled {
         if let Err(err) = verify_automatic_consent(host, ai_dir, cfg) {
-            return Ok(json!({
-                "accepted": false,
-                "skillId": skill_id,
-                "runMode": run_mode,
-                "schedule": schedule_state,
-                "reason": "consent_required",
-                "errorCode": CONSENT_REQUIRED_CODE,
-                "error": err,
-            }));
+            return blocked("consent_required", &err, Some(CONSENT_REQUIRED_CODE));
         }
     }
+    let Some(_slot) = slot else {
+        return blocked(
+            "already_running",
+            "This skill is already running.",
+            Some("ai-busy"),
+        );
+    };
 
     let selected = params
         .get("messageId")
@@ -1354,13 +1476,11 @@ pub fn execute_skill(
 
     let mut scoped = if skill.person {
         if person.is_empty() {
-            return Ok(json!({
-                "accepted": false,
-                "skillId": skill_id,
-                "runMode": run_mode,
-                "schedule": schedule_state,
-                "error": "Select a message or pass a contact email.",
-            }));
+            return blocked(
+                "needs_contact",
+                "Select a message or pass a contact email.",
+                None,
+            );
         }
         mailbox::person_messages(profile_dir, &person, 24)
     } else {
@@ -1378,13 +1498,7 @@ pub fn execute_skill(
         } else {
             "The inbox cache is empty. Refresh mail, then run this skill again."
         };
-        return Ok(json!({
-            "accepted": false,
-            "skillId": skill_id,
-            "runMode": run_mode,
-            "schedule": schedule_state,
-            "error": msg,
-        }));
+        return blocked("empty_cache", msg, None);
     }
 
     let note = if skill.calendar {
@@ -1414,7 +1528,7 @@ pub fn execute_skill(
             })
         })
         .collect();
-    let user_content = serde_json::to_string(&json!({
+    let input = json!({
         "skill": skill.name,
         "instruction": clip_str(&skill.instruction, MAX_SKILL_INSTRUCTION),
         "movesAllowed": skill.moves,
@@ -1425,21 +1539,40 @@ pub fn execute_skill(
         "calendarNote": note,
         "events": [],
         "messages": msg_json,
-    }))
-    .unwrap_or_default();
+    });
+    let input_hash = scheduled.then(|| {
+        skill_input_fingerprint(
+            &input,
+            &skill,
+            scoped
+                .iter()
+                .map(|message| message.folder_path.as_str())
+                .collect(),
+        )
+    });
+    if let (Some(hash), Some(schedule)) = (&input_hash, &schedule) {
+        if params["force"].as_bool() != Some(true)
+            && schedule["lastScheduledInputHash"].as_str() == Some(hash)
+        {
+            return blocked(
+                "unchanged_cache",
+                "Skipped scheduled run: cached mail and skill inputs are unchanged since the last completed scheduled run.",
+                None,
+            );
+        }
+    }
 
     let model_res = chat_completions(
         host,
         cfg,
         vec![
             json!({ "role": "system", "content": system_prompt }),
-            json!({ "role": "user", "content": user_content }),
+            json!({ "role": "user", "content": input.to_string() }),
         ],
         0.2,
     )
     .and_then(|t| extract_json(&t));
 
-    let mut store = AgentStore::load(ai_dir);
     match model_res {
         Ok(raw_json) => {
             let mut accounts_map = BTreeMap::new();
@@ -1451,6 +1584,7 @@ pub fn execute_skill(
             let normalized =
                 normalize_skill_result(&raw_json, &skill.name, skill.moves, &accounts_map);
             let run_id = format!("run-{}", Uuid::new_v4().simple());
+            let at = now_iso();
             let mut created_proposals = Vec::new();
             if let Some(moves) = normalized["moves"].as_array() {
                 for mv in moves {
@@ -1465,12 +1599,10 @@ pub fn execute_skill(
                         "labelName": mv["labelName"].as_str().unwrap_or(""),
                         "reason": mv["reason"].as_str().unwrap_or(""),
                         "status": "pending",
-                        "createdAt": now_iso(),
+                        "createdAt": at,
                     });
-                    created_proposals.push(prop.clone());
-                    store.proposals.insert(0, prop);
+                    created_proposals.push(prop);
                 }
-                store.proposals.truncate(40);
             }
 
             let mut result = json!({
@@ -1479,6 +1611,10 @@ pub fn execute_skill(
                 "name": skill.name,
                 "runMode": run_mode,
                 "schedule": schedule_state,
+                "runId": run_id,
+                "triggerSource": trigger_source,
+                "status": "completed",
+                "createdProposalCount": created_proposals.len(),
                 "title": normalized["title"],
                 "summary": normalized["summary"],
                 "note": note,
@@ -1488,6 +1624,14 @@ pub fn execute_skill(
                 "proposals": created_proposals,
             });
             result["text"] = json!(plain_text_from_skill(&result));
+            let guard = AgentStore::lock();
+            let mut store = AgentStore::load(ai_dir);
+            if !created_proposals.is_empty() {
+                store
+                    .proposals
+                    .splice(0..0, created_proposals.into_iter().rev());
+                store.proposals.truncate(40);
+            }
             store.remember_run(json!({
                 "id": run_id,
                 "kind": "skill",
@@ -1495,21 +1639,23 @@ pub fn execute_skill(
                 "name": skill.name,
                 "summary": result["summary"],
                 "note": note,
-                "at": now_iso(),
+                "at": at,
                 "accepted": true,
+                "triggerSource": trigger_source,
+                "status": "completed",
+                "createdProposalCount": result["createdProposalCount"],
                 "sections": result["sections"],
                 "drafts": result["drafts"],
                 "followUps": result["followUps"],
             }));
-            if scheduled {
-                for sched in &mut store.schedules {
-                    if sched["skillId"].as_str() == Some(skill_id) {
-                        sched["lastRunAt"] = json!(now_iso());
-                        sched["lastError"] = json!("");
-                    }
-                }
+            if let Some(row) = current_schedule(&mut store, schedule.as_ref()) {
+                row["lastRunAt"] = json!(at);
+                row["lastError"] = json!("");
+                row["lastScheduledInputHash"] = json!(input_hash);
             }
-            if let Err(e) = store.save(ai_dir) {
+            let saved = store.save(ai_dir);
+            drop(guard);
+            if let Err(e) = saved {
                 if scheduled {
                     host.emit_event(
                         "emailBrain:scheduleFired",
@@ -1527,6 +1673,8 @@ pub fn execute_skill(
             Ok(result)
         }
         Err(err) => {
+            let guard = AgentStore::lock();
+            let mut store = AgentStore::load(ai_dir);
             store.remember_run(json!({
                 "id": format!("run-{}", Uuid::new_v4().simple()),
                 "kind": "skill",
@@ -1535,15 +1683,16 @@ pub fn execute_skill(
                 "summary": err,
                 "at": now_iso(),
                 "accepted": false,
+                "triggerSource": trigger_source,
+                "status": "failed",
+                "reason": "execution_failed",
             }));
-            if scheduled {
-                for sched in &mut store.schedules {
-                    if sched["skillId"].as_str() == Some(skill_id) {
-                        sched["lastError"] = json!(clip_str(&err, 300));
-                    }
-                }
+            if let Some(row) = current_schedule(&mut store, schedule.as_ref()) {
+                row["lastError"] = json!(clip_str(&err, 300));
             }
-            if let Err(save_err) = store.save(ai_dir) {
+            let saved = store.save(ai_dir);
+            drop(guard);
+            if let Err(save_err) = saved {
                 let msg = format!("{err} (failed to save skill run: {save_err})");
                 if scheduled {
                     host.emit_event(
@@ -1564,6 +1713,9 @@ pub fn execute_skill(
                 "skillId": skill_id,
                 "runMode": run_mode,
                 "schedule": schedule_state,
+                "triggerSource": trigger_source,
+                "status": "failed",
+                "reason": "execution_failed",
                 "error": err,
             }))
         }
@@ -1584,6 +1736,7 @@ pub fn run_skill(
 }
 
 pub fn reconcile_filing_store(ai_dir: &Path, profile_dir: &Path) {
+    let _guard = AgentStore::lock();
     let mut store = AgentStore::load(ai_dir);
     let has_pending = store
         .proposals
@@ -1661,6 +1814,7 @@ pub fn confirm_proposal(
         .unwrap_or("")
         .trim()
         .to_owned();
+    let guard = AgentStore::lock();
     let mut store = AgentStore::load(ai_dir);
     let pending = |s: &AgentStore| -> Vec<Value> {
         s.proposals
@@ -1774,6 +1928,7 @@ pub fn confirm_proposal(
                 if let Err(e) = store.save(ai_dir) {
                     return fail("ai-error", &e);
                 }
+                drop(guard);
                 let cfg = crate::consent_client::load_ai_config(host, ai_dir);
                 let home =
                     crate::agent_handlers::home_payload(host, ai_dir, profile_dir, &cfg, None);
@@ -1903,6 +2058,7 @@ pub fn confirm_proposal(
     if let Err(e) = store.save(ai_dir) {
         return fail("ai-error", &e);
     }
+    drop(guard);
     let cfg = crate::consent_client::load_ai_config(host, ai_dir);
     let home = crate::agent_handlers::home_payload(host, ai_dir, profile_dir, &cfg, None);
     host.emit_event("nativeAgent:homeUpdated", home);
@@ -1918,6 +2074,7 @@ pub fn confirm_proposal(
 
 pub fn dismiss_proposal(ai_dir: &Path, params: &Value) -> Value {
     let proposal_id = params["proposalId"].as_str().unwrap_or("").trim();
+    let _guard = AgentStore::lock();
     let mut store = AgentStore::load(ai_dir);
     let mut found = false;
     for prop in &mut store.proposals {

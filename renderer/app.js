@@ -466,6 +466,9 @@ let agentChatBusy = false;
 let agentTurns = [];
 let agentPaintPayload = null;
 let agentProposalIds = null;
+let latestAgentRuns = [];
+let latestAgentProposals = [];
+let activeProposalRunFilter = "";
 let agentPoll = null;
 let brainDragIndex = -1;
 let listMotionKey = "";
@@ -31333,6 +31336,36 @@ function historyLine(run) {
   return name || summary;
 }
 
+function historyTriggerLabel(run) {
+  switch (run?.triggerSource || run?.source || run?.runMode) {
+    case "scheduled":
+    case "schedule": return "Scheduled";
+    case "manual":
+    case "on_demand": return "Manual";
+    default: return "Unknown source";
+  }
+}
+
+function historyOutcomeLabel(run) {
+  switch (run?.status) {
+    case "completed": return "Completed";
+    case "not_started": return "Not started";
+    case "failed": return "Failed";
+  }
+  if (run?.accepted !== false) return "Completed";
+  return ["needs_key", "needs_mailbox", "consent_required", "already_running", "needs_contact", "empty_cache", "unchanged_cache"].includes(run.reason)
+    ? "Not started" : "Failed";
+}
+
+function historyRunMeta(run) {
+  return {
+    at: typeof run?.at === "string" ? run.at : "",
+    trigger: historyTriggerLabel(run),
+    outcome: historyOutcomeLabel(run),
+    repeated: Number.isInteger(run?.collapsedCount) && run.collapsedCount > 1 ? `Repeated ×${run.collapsedCount}` : "",
+  };
+}
+
 function proposalLine(proposal) {
   if (!proposal || typeof proposal !== "object") return "";
   const subject = String(proposal.subject || proposal.messageId || "").trim();
@@ -31689,25 +31722,82 @@ function paintSkillBlocks(root, data) {
   paintProposals(root, data.proposals, true);
 }
 
+const agentProposalDisclaimer = "Having no pending proposals only means no folder or label moves are waiting for confirmation. Important mail may still be in your inbox.";
+
+function pendingMoveProposals(proposals) {
+  return Array.isArray(proposals) ? proposals.filter(item => item && (!item.status || item.status === "pending")) : [];
+}
+
+function focusAgentProposals(root) {
+  const action = root.querySelector(".proposal-row button:not(:disabled)") || root.querySelector(".proposal-run-reset");
+  if (!action) root.tabIndex = -1;
+  (action || root).focus({ preventScroll: true });
+}
+
 function paintProposals(root, proposals, append) {
   if (!root) return;
-  const stamp = JSON.stringify([proposals, learningApplyStamp(state.agentLearning)]);
+  const agentReview = !append && root.id === "agent-proposals";
+  const filter = agentReview ? activeProposalRunFilter : "";
+  const pending = pendingMoveProposals(proposals);
+  const visible = pending.filter(item => !suggestionSuppressed(item.labelName || "Filing"));
+  const rows = filter ? pending.filter(item => item.runId === filter) : visible;
+  const runLabel = (runId) => {
+    if (!agentReview || !runId) return "";
+    const run = latestAgentRuns.find(item => item.id === runId);
+    if (!run) return "";
+    const meta = historyRunMeta(run);
+    return [run.name || run.skillId || "Run", meta.trigger, formatBrainTime(meta.at)].filter(Boolean).join(" · ");
+  };
+  const filterLabel = runLabel(filter);
+  const attributions = rows.map(item => runLabel(item.runId));
+  const stamp = JSON.stringify([proposals, learningApplyStamp(state.agentLearning), filter, filterLabel, attributions]);
   if (!append && root.morrowProposalStamp === stamp) return;
   if (!append) root.morrowProposalStamp = stamp;
   if (!append && root.isConnected) agentSuggestionSurfaces.set(root, { kind: "proposal", data: proposals });
   if (!append) root.replaceChildren();
-  const rows = Array.isArray(proposals) ? proposals.filter((item) => item && item.status !== "dismissed" && item.status !== "confirmed" && !suggestionSuppressed(item.labelName || "Filing")) : [];
+  if (filter) {
+    const banner = document.createElement("div");
+    banner.className = "row";
+    const label = document.createElement("p");
+    label.className = "hint";
+    label.textContent = filterLabel ? `Pending proposals for ${filterLabel}` : "Pending proposals for this run";
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "ghost proposal-run-reset";
+    reset.textContent = `Show all pending (${visible.length})`;
+    reset.addEventListener("click", () => {
+      activeProposalRunFilter = "";
+      paintProposals(root, latestAgentProposals);
+      focusAgentProposals(root);
+    });
+    banner.append(label, reset);
+    root.appendChild(banner);
+  }
   if (!rows.length) {
     if (append) return;
     const note = document.createElement("p");
     note.className = "hint";
-    note.textContent = "No moves waiting.";
+    note.textContent = !agentReview ? "No moves waiting." : filter
+      ? "No pending move proposals for this run."
+      : pending.length ? "No pending move proposals in this view." : "No pending move proposals.";
     root.appendChild(note);
+    if (agentReview) {
+      const hint = document.createElement("p");
+      hint.className = "hint";
+      hint.textContent = agentProposalDisclaimer;
+      root.appendChild(hint);
+    }
     return;
   }
-  for (const proposal of rows) {
+  for (const [index, proposal] of rows.entries()) {
     const wrap = document.createElement("div");
     wrap.className = "proposal-row";
+    if (attributions[index]) {
+      const attribution = document.createElement("p");
+      attribution.className = "hint";
+      attribution.textContent = attributions[index];
+      wrap.appendChild(attribution);
+    }
     const line = document.createElement("p");
     line.textContent = proposalContext(proposal, "filing");
     line.className = "preserve-lines";
@@ -31981,9 +32071,16 @@ function paintStoredRun(run) {
   });
 }
 
-function paintHistory(root, runs) {
+function paintHistory(root, runs, proposals) {
   if (!root) return;
-  const rows = Array.isArray(runs) ? runs : [];
+  if (!$("agent-history-disclaimer")) {
+    const hint = document.createElement("p");
+    hint.id = "agent-history-disclaimer";
+    hint.className = "hint";
+    hint.textContent = agentProposalDisclaimer;
+    root.after(hint);
+  }
+  const rows = Array.isArray(runs) ? runs.filter(run => run && typeof run === "object" && !Array.isArray(run)) : [];
   if (!rows.length) {
     const note = document.createElement("p");
     note.className = "hint";
@@ -31991,17 +32088,87 @@ function paintHistory(root, runs) {
     root.replaceChildren(note);
     return;
   }
-  reconcileRows(root, rows.slice(0, 12), (run, index) => run.id || run.runId || `${run.at || ""}:${index}`,
-    run => JSON.stringify([run.id, historyLine(run)]), run => {
-    const line = document.createElement("button");
-    line.type = "button";
-    line.className = "history-row";
-    line.textContent = historyLine(run) || "Run";
-    line.addEventListener("click", () => {
-      showStoredRun(run).catch((error) => setAgentSkillStatus(error instanceof Error ? error.message : String(error), true));
-    });
-    return line;
+  const pending = pendingMoveProposals(proposals);
+  const entries = rows.map(run => {
+    const meta = historyRunMeta(run);
+    const at = meta.at && !Number.isNaN(Date.parse(meta.at)) ? formatBrainTime(meta.at) : "";
+    const count = run.id ? pending.filter(item => item.runId === run.id).length : 0;
+    return { run, meta, at, count };
   });
+  reconcileRows(root, entries, ({ run }, index) => run.id || run.runId || `${run.at || ""}:${index}`,
+    entry => JSON.stringify(entry), ({ run, meta, at, count }) => {
+      const entry = document.createElement("div");
+      entry.className = "history-entry";
+      if (run.id) entry.dataset.runId = run.id;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "history-row";
+      const header = document.createElement("span");
+      header.className = "row";
+      const time = document.createElement(at ? "time" : "span");
+      if (at) time.dateTime = meta.at;
+      time.textContent = at || "Time not recorded";
+      header.appendChild(time);
+      for (const label of [meta.trigger, meta.outcome, meta.repeated].filter(Boolean)) {
+        const chip = document.createElement("span");
+        chip.className = "brain-skill-chip";
+        chip.textContent = label;
+        header.appendChild(chip);
+      }
+      const summary = historyLine(run) || "Run";
+      button.append(header, document.createTextNode(summary));
+      button.addEventListener("click", () => {
+        if (meta.outcome === "Not started") {
+          setAgentSkillStatus(summary, run.reason !== "unchanged_cache", run);
+          const status = $("agent-skill-status");
+          if (status) {
+            status.tabIndex = -1;
+            status.scrollIntoView({ block: "nearest" });
+            status.focus({ preventScroll: true });
+          }
+          return;
+        }
+        showStoredRun(run).catch(error => setAgentSkillStatus(error instanceof Error ? error.message : String(error), true));
+      });
+      entry.appendChild(button);
+      if (count) {
+        const review = document.createElement("button");
+        review.type = "button";
+        review.className = "ghost history-proposals-link";
+        review.dataset.runId = run.id;
+        review.setAttribute("aria-controls", "agent-proposals");
+        review.textContent = `Review ${count} pending ${count === 1 ? "proposal" : "proposals"}`;
+        review.addEventListener("click", () => {
+          const proposalsRoot = $("agent-proposals");
+          if (!proposalsRoot) return;
+          activeProposalRunFilter = run.id;
+          paintProposals(proposalsRoot, latestAgentProposals);
+          $("agent-proposals-wrap")?.scrollIntoView({ block: "start" });
+          focusAgentProposals(proposalsRoot);
+        });
+        entry.appendChild(review);
+      }
+      return entry;
+    });
+}
+
+function paintAgentHistory(data) {
+  if (Array.isArray(data?.runs)) latestAgentRuns = data.runs;
+  if (Array.isArray(data?.proposals)) {
+    latestAgentProposals = data.proposals;
+    agentProposalIds = data.proposals.map(item => item && item.id).filter(Boolean);
+  }
+  if (agentPaintPayload) {
+    agentPaintPayload.runs = latestAgentRuns;
+    agentPaintPayload.proposals = latestAgentProposals;
+  }
+  paintProposals($("agent-proposals"), latestAgentProposals);
+  paintHistory($("agent-history"), latestAgentRuns, latestAgentProposals);
+}
+
+async function refreshAgentHistory() {
+  paintAgentHistory(await call("nativeAgent:history"));
+  paintThread();
 }
 
 function scheduleChoice(row) {
@@ -32142,18 +32309,16 @@ function scheduleEditorFocused() {
 }
 
 function onScheduleFired(payload) {
-  const name = payload && payload.name ? String(payload.name) : "Skill";
+  const name = String(payload?.name || payload?.result?.name || "Skill");
   const accepted = !!(payload && payload.accepted === true);
-  const summary = payload && payload.summary ? String(payload.summary) : "";
+  const summary = String(payload?.summary || payload?.result?.summary || "");
   const text = accepted
     ? name + " finished in the background." + (summary ? " " + summary : "")
     : String((payload && payload.error) || (name + " did not finish."));
   setSkillStatus(text, !accepted, payload);
   const panel = $("agent-panel");
   if (panel && !panel.hidden) {
-    call("nativeAgent:history").then((history) => {
-      paintHistory($("agent-history"), history && history.runs);
-    }).catch(() => {});
+    refreshAgentHistory().catch(() => {});
   }
   if (scheduleEditorFocused()) return;
   Promise.all([loadBrainSkills(), loadStudio()]).catch(() => {});
@@ -32716,11 +32881,7 @@ async function runBrainSkill(row) {
       paintSkillBlocks($("brain-skill-dialog-result"), data);
     }
     paintSkillBlocks($("agent-result"), data);
-    if (data && Array.isArray(data.proposals)) paintProposals($("agent-proposals"), data.proposals);
-    if ($("agent-panel") && !$("agent-panel").hidden) {
-      const history = await call("nativeAgent:history");
-      paintHistory($("agent-history"), history && history.runs);
-    }
+    await refreshAgentHistory();
   } catch (error) {
     setSkillStatus(error instanceof Error ? error.message : String(error), true);
   } finally {
@@ -32799,7 +32960,7 @@ async function confirmProposal(proposal) {
   if (!answer?.ok) return null;
 
   const prep = await call("emailBrain:confirmProposal", { proposalId: proposal && proposal.id, phase: "prepare" });
-  paintProposals($("agent-proposals"), prep && prep.proposals);
+  paintAgentHistory(prep);
   if (prep && prep.accepted === false) throw new Error(prep.error || "That move was not applied.");
 
   const accountId = String(prep?.accountId || proposal?.accountId || "").trim();
@@ -32911,7 +33072,7 @@ async function confirmProposal(proposal) {
     labelName,
     filing,
   });
-  paintProposals($("agent-proposals"), data && data.proposals);
+  paintAgentHistory(data);
   if (data && data.accepted === false && !data.pending) throw new Error(data.error || "That move was not applied.");
   if (proposal && data?.accepted === true) proposal.status = "confirmed";
   showStatus(data?.pending ? data.error || "Waiting for mailbox confirmation." : (data && data.detail) || "Move confirmed.", false);
@@ -32923,7 +33084,7 @@ async function confirmProposal(proposal) {
 async function dismissProposal(proposal) {
   const data = await call("emailBrain:dismissProposal", { proposalId: proposal && proposal.id });
   if (proposal) proposal.status = "dismissed";
-  paintProposals($("agent-proposals"), data && data.proposals);
+  paintAgentHistory(data);
   if ($("agent-panel") && !$("agent-panel").hidden) await loadAgent();
 }
 
@@ -33140,11 +33301,7 @@ function paintAgent(payload, errorText) {
   );
   const context = $("agent-context");
   if (context) context.textContent = agentContextCopy(state.email);
-  if (payload && Array.isArray(payload.proposals)) {
-    agentProposalIds = payload.proposals.map((item) => item && item.id).filter(Boolean);
-  }
-  paintProposals($("agent-proposals"), payload && payload.proposals);
-  paintHistory($("agent-history"), payload && payload.runs);
+  paintAgentHistory(payload);
   paintAgentHome(payload);
   paintThread();
 }
@@ -34168,13 +34325,9 @@ function applyChatPayload(data, memoryVersion = agentMemoryVersion) {
       status.classList.remove("error");
     }
     syncAutomaticProcessingButton("agent-open-ai-settings", false);
-    if (data.result && Array.isArray(data.result.proposals)) {
-      agentProposalIds = data.result.proposals.map((item) => item && item.id).filter(Boolean);
-      paintProposals($("agent-proposals"), data.result.proposals);
-    }
     paintThread();
   }
-  if (data.turn) setAgentSkillStatus(data.turn.text || "", !!data.turn.error, data.turn);
+  if (data.turn) setAgentSkillStatus(data.turn.text || "", !!data.turn.error, data.result || data.turn);
 }
 
 function agentChatRequest(text) {
@@ -34241,8 +34394,7 @@ async function sendAgentText(text, skillId) {
     const data = await call("nativeAgent:chat", request);
     applyChatPayload(data, memoryVersion);
     if (data && (data.intent === "skill" || data.intent === "triage")) {
-      const history = await call("nativeAgent:history");
-      paintHistory($("agent-history"), history && history.runs);
+      await refreshAgentHistory();
     }
   } finally {
     setAgentBusy(false);
@@ -34298,7 +34450,8 @@ async function loadAgent(options) {
     agentTurns = chat && Array.isArray(chat.turns) ? chat.turns : [];
     if (memoryVersion === agentMemoryVersion) applyAgentMemory((chat && chat.memory && chat.memory.notes) || "");
     const runs = history && Array.isArray(history.runs) ? history.runs : triage && triage.runs;
-    const payload = Object.assign({}, triage, { runs });
+    const proposals = history && Array.isArray(history.proposals) ? history.proposals : triage && triage.proposals;
+    const payload = Object.assign({}, triage, { runs, proposals });
     paintAgent(payload, "");
     agentLoaded = true;
     if (agentTab === "tools") loadStudio().catch(error => setAgentSkillStatus(error.message, true));
@@ -34315,7 +34468,7 @@ async function loadAgent(options) {
     if (!agentTriageLoad) agentTriageLoad = call("nativeAgent:triage", { source: "open" }).finally(() => { agentTriageLoad = null; });
     const fresh = await agentTriageLoad;
     if (gen !== agentGen || state.view !== "agent") return;
-    paintAgent(Object.assign({}, fresh, { runs }), "");
+    paintAgent(fresh, "");
   } catch (error) {
     if (gen === agentGen && state.view === "agent") paintAgent(agentPaintPayload, error.message || String(error));
     throw error;

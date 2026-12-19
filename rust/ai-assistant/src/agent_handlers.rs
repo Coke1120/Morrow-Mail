@@ -169,6 +169,16 @@ pub fn home_payload(
     extra: Option<Map<String, Value>>,
 ) -> Value {
     crate::brain_handlers::reconcile_filing_store(ai_dir, profile_dir);
+    project_home_payload(host, ai_dir, profile_dir, cfg, extra)
+}
+
+fn project_home_payload(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    profile_dir: &Path,
+    cfg: &AiConfig,
+    extra: Option<Map<String, Value>>,
+) -> Value {
     let brain = BrainStore::load(ai_dir);
     let store = AgentStore::load(ai_dir);
     let blocked = gate(host, cfg, profile_dir);
@@ -198,12 +208,7 @@ pub fn home_payload(
         .and_then(|s| s["updatedAt"].as_str())
         .map(ToOwned::to_owned);
     let stale = blocked.is_none() && triage_is_stale(snapshot);
-    let proposals: Vec<Value> = store
-        .proposals
-        .into_iter()
-        .filter(|p| p["status"].as_str() == Some("pending"))
-        .collect();
-    let runs: Vec<Value> = store.runs.into_iter().take(30).collect();
+    let (runs, proposals) = project_runs_with_proposals(&store);
 
     let mut payload = json!({
         "accepted": blocked.is_none(),
@@ -243,6 +248,7 @@ pub fn refresh_taxonomy(
     profile_dir: &Path,
     cfg: &AiConfig,
 ) -> Value {
+    let guard = AgentStore::lock();
     let mut store = AgentStore::load(ai_dir);
     if let Some(triage) = store.triage.as_mut().and_then(Value::as_object_mut) {
         triage.insert("stale".into(), json!(true));
@@ -250,6 +256,7 @@ pub fn refresh_taxonomy(
             return fail("ai-error", &e);
         }
     }
+    drop(guard);
     ok(home_payload(host, ai_dir, profile_dir, cfg, None))
 }
 
@@ -282,6 +289,7 @@ pub fn todo_update(
         return fail("ai-error", "That todo needs a message and a status.");
     }
 
+    let guard = AgentStore::lock();
     let mut store = AgentStore::load(ai_dir);
     if !account_id.is_empty() {
         if let Some(snap) = store.triage.as_ref() {
@@ -291,6 +299,7 @@ pub fn todo_update(
             {
                 let item_acc = clip_str(existing["accountId"].as_str().unwrap_or(""), 120);
                 if !item_acc.is_empty() && item_acc != account_id {
+                    drop(guard);
                     return ok(home_payload(host, ai_dir, profile_dir, cfg, None));
                 }
             }
@@ -308,6 +317,7 @@ pub fn todo_update(
     if let Err(e) = store.save(ai_dir) {
         return fail("ai-error", &e);
     }
+    drop(guard);
     let payload = home_payload(host, ai_dir, profile_dir, cfg, None);
     host.emit_event("nativeAgent:homeUpdated", payload.clone());
     ok(payload)
@@ -383,6 +393,7 @@ pub fn move_category(
         );
     }
     let account_id = clip_str(params["accountId"].as_str().unwrap_or(""), 120);
+    let guard = AgentStore::lock();
     let mut store = AgentStore::load(ai_dir);
     let Some(triage) = store.triage.as_mut() else {
         return fail("ai-error", "That message is not in the current triage.");
@@ -435,6 +446,7 @@ pub fn move_category(
         return fail("ai-error", "Move between Needs You, FYI, and Other.");
     };
     if !account_id.is_empty() && !stored_account.is_empty() && account_id != stored_account {
+        drop(guard);
         return ok(home_payload(host, ai_dir, profile_dir, cfg, None));
     }
 
@@ -459,6 +471,7 @@ pub fn move_category(
     if let Err(e) = store.save(ai_dir) {
         return fail("ai-error", &e);
     }
+    drop(guard);
 
     let from_name = clip_str(
         params["fromName"]
@@ -532,21 +545,35 @@ pub fn execute_triage(
     cfg: &AiConfig,
     params: &Value,
 ) -> Value {
-    if gate(host, cfg, profile_dir).is_some() {
-        return home_payload(host, ai_dir, profile_dir, cfg, None);
-    }
-
     let automatic =
         params["source"].as_str() == Some("open") || params["automatic"].as_bool() == Some(true);
-    if automatic {
-        if let Err(err) = verify_automatic_consent(host, ai_dir, cfg) {
-            let mut extra = Map::new();
-            extra.insert("accepted".into(), json!(false));
-            extra.insert("reason".into(), json!("consent_required"));
+    let trigger_source = if automatic { "scheduled" } else { "manual" };
+    let refusal = match gate(host, cfg, profile_dir) {
+        Some((reason, message)) => Some((reason, message.to_owned())),
+        None if automatic => verify_automatic_consent(host, ai_dir, cfg)
+            .err()
+            .map(|err| ("consent_required", err)),
+        None => None,
+    };
+    if let Some((reason, message)) = refusal {
+        let guard = AgentStore::lock();
+        let mut store = AgentStore::load(ai_dir);
+        remember_triage_precheck(&mut store, trigger_source, reason, &message, &now_iso());
+        let save_error = store.save(ai_dir).err();
+        drop(guard);
+        let mut extra = Map::new();
+        extra.insert("accepted".into(), json!(false));
+        extra.insert("reason".into(), json!(reason));
+        extra.insert("status".into(), json!("not_started"));
+        if reason == "consent_required" {
             extra.insert("errorCode".into(), json!(CONSENT_REQUIRED_CODE));
-            extra.insert("error".into(), json!(err));
-            return home_payload(host, ai_dir, profile_dir, cfg, Some(extra));
         }
+        let message = save_error.map_or_else(
+            || message.clone(),
+            |err| format!("{message} (failed to save triage run: {err})"),
+        );
+        extra.insert("error".into(), json!(message));
+        return project_home_payload(host, ai_dir, profile_dir, cfg, Some(extra));
     }
 
     let brain = BrainStore::load(ai_dir);
@@ -556,6 +583,7 @@ pub fn execute_triage(
 
     if messages.is_empty() {
         let sections = blank_sections(categories);
+        let guard = AgentStore::lock();
         let mut store = AgentStore::load(ai_dir);
         store.triage = Some(json!({
             "reason": "empty",
@@ -564,18 +592,16 @@ pub fn execute_triage(
             "items": [],
             "sections": sections,
         }));
-        store.remember_run(json!({
-            "id": format!("run-{}", Uuid::new_v4().simple()),
-            "kind": "triage",
-            "name": "Inbox triage",
-            "summary": "The inbox cache is empty.",
-            "at": updated_at,
-            "accepted": true,
-        }));
+        remember_triage_precheck(
+            &mut store,
+            trigger_source,
+            "empty_cache",
+            "The inbox cache is empty.",
+            &updated_at,
+        );
         let _ = store.save(ai_dir);
-        let payload = home_payload(host, ai_dir, profile_dir, cfg, None);
-        host.emit_event("nativeAgent:homeUpdated", payload.clone());
-        return payload;
+        drop(guard);
+        return project_home_payload(host, ai_dir, profile_dir, cfg, None);
     }
 
     let msg_json: Vec<Value> = messages
@@ -703,6 +729,7 @@ pub fn execute_triage(
                 }
             }
 
+            let guard = AgentStore::lock();
             let mut store = AgentStore::load(ai_dir);
             store.triage = Some(json!({
                 "reason": "ready",
@@ -718,14 +745,18 @@ pub fn execute_triage(
                 "summary": format!("Sorted {} inbox messages.", flat_items.len()),
                 "at": updated_at,
                 "accepted": true,
+                "triggerSource": trigger_source,
+                "status": "completed",
                 "sections": sections,
             }));
             let _ = store.save(ai_dir);
+            drop(guard);
             let payload = home_payload(host, ai_dir, profile_dir, cfg, None);
             host.emit_event("nativeAgent:homeUpdated", payload.clone());
             payload
         }
         Err(err) => {
+            let guard = AgentStore::lock();
             let mut store = AgentStore::load(ai_dir);
             store.remember_run(json!({
                 "id": format!("run-{}", Uuid::new_v4().simple()),
@@ -734,8 +765,12 @@ pub fn execute_triage(
                 "summary": err,
                 "at": now_iso(),
                 "accepted": false,
+                "triggerSource": trigger_source,
+                "status": "failed",
+                "reason": "execution_failed",
             }));
             let _ = store.save(ai_dir);
+            drop(guard);
             let mut extra = Map::new();
             extra.insert("accepted".into(), json!(false));
             extra.insert("reason".into(), json!("error"));
@@ -743,6 +778,30 @@ pub fn execute_triage(
             home_payload(host, ai_dir, profile_dir, cfg, Some(extra))
         }
     }
+}
+
+fn remember_triage_precheck(
+    store: &mut AgentStore,
+    source: &str,
+    reason: &str,
+    message: &str,
+    at: &str,
+) {
+    store.remember_precheck_block(
+        "triage",
+        reason,
+        json!({
+            "id": format!("run-{}", Uuid::new_v4().simple()),
+            "kind": "triage",
+            "name": "Inbox triage",
+            "triggerSource": source,
+            "status": "not_started",
+            "reason": reason,
+            "summary": message,
+            "at": at,
+            "accepted": false,
+        }),
+    );
 }
 
 pub fn triage(
@@ -755,10 +814,37 @@ pub fn triage(
     ok(execute_triage(host, ai_dir, profile_dir, cfg, params))
 }
 
-pub fn history(ai_dir: &Path) -> Value {
+fn project_runs_with_proposals(store: &AgentStore) -> (Vec<Value>, Vec<&Value>) {
+    let proposals: Vec<_> = store
+        .proposals
+        .iter()
+        .filter(|row| row["status"].as_str() == Some("pending"))
+        .collect();
+    let runs = store
+        .recent_runs()
+        .into_iter()
+        .filter(|run| run.is_object())
+        .cloned()
+        .map(|mut run| {
+            let run_id = run["id"].as_str().filter(|id| !id.is_empty());
+            let ids: Vec<_> = proposals
+                .iter()
+                .filter(|row| run_id.is_some() && row["runId"].as_str() == run_id)
+                .filter_map(|row| row["id"].as_str())
+                .collect();
+            run["pendingProposalCount"] = json!(ids.len());
+            run["pendingProposalIds"] = json!(ids);
+            run
+        })
+        .collect();
+    (runs, proposals)
+}
+
+pub fn history(ai_dir: &Path, profile_dir: &Path) -> Value {
+    crate::brain_handlers::reconcile_filing_store(ai_dir, profile_dir);
     let store = AgentStore::load(ai_dir);
-    let runs: Vec<Value> = store.runs.into_iter().take(30).collect();
-    ok(json!({ "runs": runs }))
+    let (runs, proposals) = project_runs_with_proposals(&store);
+    ok(json!({ "runs": runs, "proposals": proposals }))
 }
 
 fn route_chat_intent(
@@ -1217,6 +1303,9 @@ pub fn chat(
                 skill_params = json!({});
             }
             skill_params["skillId"] = json!(sid);
+            if skill_params.get("source").is_none() {
+                skill_params["source"] = json!("manual");
+            }
             if let Some(c) = matched_contact {
                 skill_params["contactEmail"] = json!(c);
             }
@@ -1502,6 +1591,12 @@ pub fn chat_show(ai_dir: &Path, params: &Value) -> Value {
     else {
         return fail("ai-error", "That run is not in history.");
     };
+    if run["status"].as_str() == Some("not_started") {
+        return fail(
+            "ai-error",
+            "This run did not start. Review its status in Skills.",
+        );
+    }
     let turn_payload = json!({
         "role": "agent",
         "kind": run["kind"].as_str().unwrap_or("skill"),

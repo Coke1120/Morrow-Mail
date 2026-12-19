@@ -48,6 +48,7 @@ const syntax = [
   "scripts/check-agent-actions.js",
   "renderer/agent-actions.js",
   "scripts/check-agent-card-view.js",
+  "scripts/check-agent-run-history.js",
   "shared/translate-lang.js",
   "scripts/morrow-mcp.js",
   "scripts/bundle-mcp.js",
@@ -2616,6 +2617,9 @@ const agentUi = loadFunctions(appJs, [
   "agentStatusCopy",
   "sectionEmptyCopy",
   "historyLine",
+  "historyTriggerLabel",
+  "historyOutcomeLabel",
+  "historyRunMeta",
   "proposalLine",
   "runModeLabel",
   "skillStatusChip",
@@ -2635,6 +2639,14 @@ assert.strictEqual(agentUi.sectionEmptyCopy("ready"), "Nothing in this section."
 assert.strictEqual(agentUi.sectionEmptyCopy("needs_key"), "");
 assert.strictEqual(agentUi.sectionEmptyCopy("idle"), "Nothing suggested yet.");
 assert.strictEqual(agentUi.historyLine({ name: "Morning Brief", summary: "Two notes" }), "Morning Brief — Two notes");
+assert.strictEqual(agentUi.historyTriggerLabel({}), "Unknown source");
+assert.strictEqual(agentUi.historyTriggerLabel({ source: "schedule" }), "Scheduled");
+assert.strictEqual(agentUi.historyTriggerLabel({ runMode: "on_demand" }), "Manual");
+assert.strictEqual(agentUi.historyOutcomeLabel({ accepted: false, reason: "consent_required" }), "Not started");
+assert.strictEqual(agentUi.historyOutcomeLabel({ accepted: false }), "Failed");
+assert.deepStrictEqual(agentUi.historyRunMeta({ triggerSource: "scheduled", status: "completed", at: "2026-12-19T14:25:00.000Z", collapsedCount: 3 }), {
+  at: "2026-12-19T14:25:00.000Z", trigger: "Scheduled", outcome: "Completed", repeated: "Repeated ×3",
+});
 assert.strictEqual(agentUi.proposalLine({ subject: "Hello", labelName: "FYI" }), "Hello → FYI");
 assert.match(agentUi.runModeLabel({ schedule: "disabled", runMode: "on_demand" }), /Auto-run is off/);
 assert.match(agentUi.runModeLabel({ schedule: "interval", everyMinutes: 30 }), /Every 30 min/);
@@ -5522,6 +5534,7 @@ checkFetchedModelChooser()
   .then(() => checkSecondaryWindowBootAllowlists())
   .then(() => require("./check-project-license").run())
   .then(() => require("./check-ux-workflows").run())
+  .then(() => require("./check-agent-run-history").run())
   .then(() => require("./check-compose-recovery").run())
   .then(() => require("./check-dialog-feedback").run())
   .then(() => require("./check-search-scope").run())
