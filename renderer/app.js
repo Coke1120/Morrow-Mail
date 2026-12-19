@@ -36417,24 +36417,148 @@ function paintBotDrafts(rows) {
   }
 }
 
-function paintBotAudit(rows) {
+let lastBotAuditRows = [];
+const botAuditActions = {
+  "bridge.describe": "Describe bridge capabilities",
+  "accounts.list": "List granted mailboxes",
+  "health.get": "Check sync health",
+  "mail.list_cached": "List cached mail",
+  "mail.get_cached": "Read cached message",
+  "mail.search_cached": "Search cached mail",
+  "mail.attachment.get": "Read cached attachment metadata",
+  "agent.proposals.list": "List pending proposals",
+  "draft.proposals.list": "List draft proposals",
+  "draft.proposals.create": "Create draft proposal",
+  "draft.proposals.submit": "Submit draft proposal",
+  "mail.mark_read": "Mark read or unread",
+  "mail.archive": "Archive message",
+  "mail.trash": "Move message to Trash",
+  "mail.send": "Send mail",
+  "mail.archive_batch": "Archive messages",
+  "mail.mark_read_batch": "Mark messages read or unread",
+  "proactive.mail_digest": "Proactive webhook delivery",
+};
+
+function botAuditOutcome(operation, code) {
+  if (/(^|_)(?:HTTP[_ ])?202$/.test(code)) {
+    return ["unverified", code === "HERMES_HTTP_202" ? botDeliveryResult(code) : "HTTP 202 accepted for handling; agent completion unverified"];
+  }
+  if (operation === "proactive.mail_digest") {
+    if (/^HERMES_HTTP_2\d\d$/.test(code)) return ["unverified", botDeliveryResult(code)];
+    if (!code || code === "OK" || /^(?:(?:WEBHOOK_)?HTTP[_ ])?2\d\d$/.test(code)) {
+      return ["unverified", botDeliveryResult("OK")];
+    }
+  }
+  if (code === "PENDING" || /_(UNKNOWN|UNCONFIRMED)$/.test(code)) {
+    return ["unverified", `Outcome unverified — check receipts above (${code})`];
+  }
+  if (code && code !== "OK") {
+    const labels = {
+      UNAUTHORIZED: "Authentication rejected",
+      FORBIDDEN: "Permission denied",
+      RATE_LIMITED: "Rate limit reached",
+      BODY_NOT_CACHED: "Body not downloaded locally",
+      INVALID_REQUEST: "Invalid request",
+      SEND_REJECTED: "Send rejected",
+      STATE_UNAVAILABLE: "Local state unavailable",
+    };
+    return ["failed", `${Object.hasOwn(labels, code) ? labels[code] : "Failed"} (${code})`];
+  }
+  const write = /^(draft\.proposals\.(create|submit)|mail\.(mark_read|archive|trash|send|mark_read_batch|archive_batch))$/.test(operation);
+  return ["routine", write ? "Accepted locally — check receipts above for mailbox confirmation (OK)" : "Completed from local cache (OK)"];
+}
+
+function paintBotAudit(rows, access = state.botAccess) {
+  lastBotAuditRows = rows || [];
   const list = $("bot-audit");
   if (!list || typeof list.replaceChildren !== "function") return;
-  list.replaceChildren();
-  const items = rows || [];
-  if (!items.length) {
+  const botFilter = $("bot-audit-filter-bot");
+  const outcome = $("bot-audit-filter-outcome")?.value || "";
+  const selected = botFilter?.value || "";
+  const grants = access?.grants || [];
+  const labelCounts = new Map();
+  for (const grant of grants) {
+    const label = (grant.label || "").trim();
+    labelCounts.set(label, (labelCounts.get(label) || 0) + 1);
+  }
+  const bots = new Map([["", "All bots"]]);
+  for (const grant of grants) {
+    if (!grant.clientId) continue;
+    const label = (grant.label || "").trim();
+    const status = grant.revokedAt ? "revoked" : grant.expired ? "expired" : "active";
+    const suffix = labelCounts.get(label) > 1 ? ` (${status} · ${grant.clientId.slice(0, 8)})` : "";
+    bots.set(grant.clientId, `${label} · ${botPlatformLabel(grant.platform)}${suffix}`);
+  }
+  const unattributed = "__unattributed__";
+  for (const row of lastBotAuditRows) {
+    const id = row?.clientId || unattributed;
+    if (id !== unattributed && !bots.has(id)) bots.set(id, `Deleted bot (${id.slice(0, 8)})`);
+  }
+  if (selected === unattributed || lastBotAuditRows.some(row => !row?.clientId)) {
+    bots.set(unattributed, "Unattributed (legacy entries)");
+  }
+  const bot = bots.has(selected) ? selected : "";
+  if (botFilter) {
+    botFilter.replaceChildren();
+    for (const [id, label] of bots) {
+      const option = document.createElement("option");
+      option.value = id;
+      option.textContent = label;
+      botFilter.append(option);
+    }
+    botFilter.value = bot;
+  }
+
+  const accounts = new Map((access?.accounts || []).map(account => [account.accountId, account.email || account.displayName]));
+  const filtered = [];
+  for (const row of lastBotAuditRows) {
+    const id = row?.clientId || unattributed;
+    if (bot && id !== bot) continue;
+    const operation = row?.operation || "call";
+    const [bucket, result] = botAuditOutcome(operation, row?.code || "");
+    if (outcome === "attention" ? bucket === "routine" : outcome && outcome !== bucket) continue;
+    const action = Object.hasOwn(botAuditActions, operation) ? `${botAuditActions[operation]} (${operation})` : operation;
+    const name = id === unattributed ? "Unattributed (legacy entry)" : bots.get(id);
+    const accountId = row?.accountId;
+    const address = accounts.get(accountId);
+    const mailbox = !accountId ? "no mailbox" : address && address !== accountId ? `${address} (${accountId})` : accountId;
+    const time = Number.isNaN(Date.parse(row?.at)) ? row?.at || "Time not recorded" : shownWhen(new Date(row.at));
     const item = document.createElement("li");
-    item.textContent = "No recent bot calls.";
+    const audit = row?.auditId ? `${row.auditId} · ` : "";
+    item.textContent = `${audit}${time} · ${name} · ${action} · ${result} · ${mailbox}`;
+    filtered.push({ bucket, item, time });
+  }
+
+  const count = lastBotAuditRows.length;
+  const caption = $("bot-audit-window");
+  if (caption) caption.textContent = count
+    ? `${filtered.length} matching of ${count} recent calls (window: latest 8 entries).`
+    : "Showing up to the latest 8 recent calls on this computer.";
+  list.replaceChildren();
+  if (!filtered.length) {
+    const item = document.createElement("li");
+    item.textContent = count ? "No matches in current window (latest 8 recent calls)." : "No recent bot calls.";
     list.append(item);
     return;
   }
-  for (const row of items) {
-    const item = document.createElement("li");
-    const audit = row.auditId ? `${row.auditId} · ` : "";
-    const result = row.operation === "proactive.mail_digest" ? botDeliveryResult(row.code) : row.code || "ok";
-    item.textContent = `${audit}${row.at || ""} · ${row.operation || "call"} · ${result} · ${row.accountId || "no account"}`;
-    list.append(item);
+  const routineRows = filtered.filter(row => row.bucket === "routine");
+  if (outcome === "routine" || routineRows.length < 2) {
+    list.append(...filtered.map(row => row.item));
+    return;
   }
+  list.append(...filtered.filter(row => row.bucket !== "routine").map(row => row.item));
+  const group = document.createElement("li");
+  group.className = "bot-audit-routine-group";
+  const details = document.createElement("details");
+  details.className = "settings-disclosure";
+  details.id = "bot-audit-routine-fold";
+  const summary = document.createElement("summary");
+  summary.textContent = `Routine completed calls (${routineRows.length}) · latest ${routineRows[0].time}`;
+  const routineList = document.createElement("ul");
+  routineList.append(...routineRows.map(row => row.item));
+  details.append(summary, routineList);
+  group.append(details);
+  list.append(group);
 }
 
 function paintBotSends(rows) {
@@ -36578,7 +36702,7 @@ function paintBotAccess(data) {
   paintBotGrants(grants);
   if (typeof paintBotMcp === "function") paintBotMcp();
   paintBotDrafts(access.draftsAvailable === false ? null : (access.drafts || []));
-  if (typeof paintBotAudit === "function") paintBotAudit(access.audit || []);
+  if (typeof paintBotAudit === "function") paintBotAudit(access.audit, access);
   if (typeof paintBotSends === "function") paintBotSends(access.sends || []);
   if (typeof paintBotMailActions === "function") paintBotMailActions(access.mailActions || [], access.mailActionsAvailable !== false);
   paintBotProbe(access);
@@ -36799,6 +36923,9 @@ function wireBotSections() {
 
 function wireBot() {
   wireBotSections();
+  for (const id of ["bot-audit-filter-bot", "bot-audit-filter-outcome"]) {
+    $(id)?.addEventListener("change", () => paintBotAudit(lastBotAuditRows));
+  }
   for (const id of ["bot-mcp-node", "bot-mcp-token-file"]) $(id)?.addEventListener("input", paintBotMcp);
   $("bot-setup-client")?.addEventListener("change", paintBotMcp);
   $("bot-mcp-copy")?.addEventListener("click", async () => {
