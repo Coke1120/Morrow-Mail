@@ -201,11 +201,14 @@ async function main() {
 
   try {
     seedMailDb(profileDir);
-    fs.writeFileSync(
-      path.join(profileDir, "ai.json"),
-      JSON.stringify({ authMode: "api_key", baseUrl, model: "live-smoke", apiKey: "smoke-key" }),
-      { mode: 0o600 },
-    );
+    const writeAiJson = () => {
+      fs.writeFileSync(
+        path.join(profileDir, "ai.json"),
+        JSON.stringify({ authMode: "api_key", baseUrl, model: "live-smoke", apiKey: "smoke-key" }),
+        { mode: 0o600 },
+      );
+    };
+    writeAiJson();
     writeConsent(profileDir, baseUrl, true);
     setDueSchedule(profileDir, -60_000);
 
@@ -228,6 +231,8 @@ async function main() {
     assert.equal(after1.proposals[0].runId, after1.runs[0].id);
 
     // Phase 2: unchanged repeat tick skips model (0 extra hits).
+    // Re-seed ai.json because MORROW_MAIL_SECRETS=memory is process-scoped across restarts.
+    writeAiJson();
     setDueSchedule(profileDir, -60_000);
     await runPhase({
       profileDir,
@@ -241,6 +246,7 @@ async function main() {
     assert.equal(hits, 1, `expected still 1 model hit after unchanged_cache, got ${hits}`);
 
     // Phase 3: background consent off blocks with 0 extra hits.
+    writeAiJson();
     writeConsent(profileDir, baseUrl, false);
     setDueSchedule(profileDir, -60_000);
     await runPhase({
