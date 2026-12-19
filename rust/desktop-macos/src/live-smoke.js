@@ -73,6 +73,66 @@ const rejection = (channel, payload) => morrow.invoke(channel, payload).then(
 
 if (location.search === "?role=reader") {
   const seed = await morrow.pullReaderSeed();
+  if (seed?.accountId === "__morrow_local__") {
+    assert(typeof seed?.messageId === "string" && seed.messageId.startsWith("local-message:"), "Live local Reader seed mismatch");
+    const localOpened = await morrow.invoke("mail:openEmail", { accountId: "__morrow_local__", emailId: seed.messageId });
+    assert(localOpened?.success === true && localOpened.data?.email?.subject?.includes("Local Reader Smoke"),
+      `Live local Reader openEmail failed: ${JSON.stringify(localOpened)}`);
+
+    const bogusPath = await morrow.invoke("live:smokeWindowAction", {
+      action: "smokeScratchPath",
+      filename: "bogus-bypass.eml",
+    });
+    assert(typeof bogusPath === "string" && bogusPath.endsWith("bogus-bypass.eml"),
+      `Failed to resolve scratch bogus path: ${JSON.stringify(bogusPath)}`);
+    const savedRes = await morrow.invoke("mail:exportLocalMessage", {
+      accountId: "__morrow_local__",
+      emailId: seed.messageId,
+      filename: "reader-saved.eml",
+      filePath: bogusPath,
+      destination: bogusPath,
+      path: bogusPath,
+    });
+    assert(savedRes?.success === true && savedRes.data?.saved === true,
+      `Reader mail:exportLocalMessage failed: ${JSON.stringify(savedRes)}`);
+
+    const cancelRes = await morrow.invoke("mail:exportLocalMessage", {
+      accountId: "__morrow_local__",
+      emailId: seed.messageId,
+      filename: "reader-cancelled.eml",
+      filePath: bogusPath,
+      destination: bogusPath,
+      path: bogusPath,
+    });
+    assert(cancelRes?.success === true && cancelRes.data?.cancelled === true,
+      `Reader cancelled mail:exportLocalMessage failed: ${JSON.stringify(cancelRes)}`);
+
+    const preCancelledRes = await morrow.invoke("mail:exportLocalMessage", {
+      accountId: "__morrow_local__",
+      emailId: seed.messageId,
+      cancelled: true,
+      filePath: bogusPath,
+      destination: bogusPath,
+      path: bogusPath,
+    });
+    assert(preCancelledRes?.success === true && preCancelledRes.data?.cancelled === true,
+      `Reader pre-cancelled mail:exportLocalMessage failed: ${JSON.stringify(preCancelledRes)}`);
+
+    assert(
+      await rejection("mail:exportLocalMbox", { accountId: "__morrow_local__", action: "save", folderId: "local-folder:archive" }) === "Unsupported channel",
+      "Reader admitted mail:exportLocalMbox",
+    );
+
+    const mismatchErr = await rejection("mail:exportLocalMessage", {
+      accountId: "__morrow_local__",
+      emailId: "local-message:mismatch",
+      filename: "reader-mismatch.eml",
+    });
+    assert(mismatchErr === "Unknown message",
+      `Reader mail:exportLocalMessage accepted mismatched emailId: ${JSON.stringify(mismatchErr)}`);
+
+    return "Live local Reader Save EML passed";
+  }
   assert(seed?.accountId === "syn-live" && seed?.messageId === "msg-1", "Live Reader seed mismatch");
   const opened = await morrow.invoke("mail:openEmail", { accountId: "syn-live", emailId: "msg-1" });
   assert(opened?.success === true && opened.data?.email?.subject?.includes("Quarterly Invoice") &&
@@ -233,8 +293,8 @@ if (location.search === "?role=compose") {
     assert(attachedMeta?.storageUrl?.startsWith("local:") && attachedMeta.size > 0,
       `Missing compose attachment metadata: ${JSON.stringify(attachedMeta)}`);
     const fetchedReadme = await morrow.invoke("mail:fetchAttachmentBytes", { storageUrl: attachedMeta.storageUrl });
-    assert(fetchedReadme?.success === true && fetchedReadme.data?.type === "Buffer" &&
-      Array.isArray(fetchedReadme.data?.data) && fetchedReadme.data.data.length === attachedMeta.size,
+    assert(fetchedReadme?.success === true && fetchedReadme.data instanceof Uint8Array &&
+      fetchedReadme.data.byteLength === attachedMeta.size,
       `mail:fetchAttachmentBytes failed for README.md: ${JSON.stringify(fetchedReadme?.error || fetchedReadme?.success)}`);
 
     const chunkedLen = 131077;
@@ -249,10 +309,11 @@ if (location.search === "?role=compose") {
       chunkedUp.data?.storageUrl?.startsWith("local:"),
       `Compose >64KB Uint8Array upload failed: ${JSON.stringify(chunkedUp)}`);
     const fetchedChunked = await morrow.invoke("mail:fetchAttachmentBytes", { storageUrl: chunkedUp.data.storageUrl });
-    assert(fetchedChunked?.success === true && fetchedChunked.data?.data?.length === chunkedLen,
+    assert(fetchedChunked?.success === true && fetchedChunked.data instanceof Uint8Array &&
+      fetchedChunked.data.byteLength === chunkedLen,
       "Compose >64KB Uint8Array fetch length mismatch");
     for (let i = 0; i < chunkedLen; i += 4093) {
-      assert(fetchedChunked.data.data[i] === chunkedBytes[i], `Byte mismatch at offset ${i}`);
+      assert(fetchedChunked.data[i] === chunkedBytes[i], `Byte mismatch at offset ${i}`);
     }
 
     const capBytes = 25 * 1024 * 1024;
@@ -726,6 +787,109 @@ await wait(async () => {
 }, "Reader window did not close via window.close()", 120);
 assert((await morrow.invoke("live:smokeWindowAction", { action: "secondaryClosedCount" })) >= 2,
   "Expected both Translate and Reader to close via host:closeSecondaryWindow");
+
+// Seed a Local Folders (__morrow_local__) message and verify independent Reader Save EML dialog gate + path stripping
+const localRawEml = [
+  "From: local@example.invalid",
+  "To: user@example.invalid",
+  "Subject: Local Reader Smoke",
+  "Date: Fri, 18 Dec 2026 10:00:00 +0000",
+  "Message-ID: <loc-smoke@example.invalid>",
+  "MIME-Version: 1.0",
+  "Content-Type: text/plain; charset=utf-8",
+  "",
+  "Hello local reader.",
+  "",
+].join("\r\n");
+const seedEmlExport = await morrow.invoke("live:smokeWindowAction", {
+  action: "writeSmokeScratchFile",
+  filename: "seed-local.eml",
+  content: localRawEml,
+});
+assert(seedEmlExport?.ok === true && typeof seedEmlExport.path === "string",
+  `Failed to stage seed-local.eml: ${JSON.stringify(seedEmlExport)}`);
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", paths: [seedEmlExport.path] });
+const emlPicked = await morrow.invoke("mail:emlPick");
+assert(emlPicked?.success === true && typeof emlPicked.data?.id === "string",
+  `mail:emlPick failed for local Reader smoke: ${JSON.stringify(emlPicked)}`);
+let emlJob = await morrow.invoke("mail:mboxStart", {
+  jobId: emlPicked.data.id,
+  folderId: "local-folder:archive",
+});
+assert(emlJob?.success === true, `mail:mboxStart failed: ${JSON.stringify(emlJob)}`);
+if (emlJob.data?.running === true) {
+  await wait(async () => {
+    const st = await morrow.invoke("mail:mboxStatus", { jobId: emlPicked.data.id });
+    if (st?.success === true && st.data?.running === false) {
+      emlJob = st;
+      return true;
+    }
+    return false;
+  }, "mail:mboxStart did not finish for local Reader smoke", 120);
+}
+assert(emlJob.data?.status === "completed" && emlJob.data?.imported === 1,
+  `Local EML import did not complete: ${JSON.stringify(emlJob)}`);
+const localList = await morrow.invoke("mail:listFromCache", {
+  accountId: "__morrow_local__",
+  folderId: "local-folder:archive",
+});
+assert(localList?.success === true && localList.data?.emails?.length >= 1,
+  `mail:listFromCache missing imported local message: ${JSON.stringify(localList)}`);
+const localMsgId = localList.data.emails[0].id;
+const bogusEmlPath = seedEmlExport.path.slice(0, -"seed-local.eml".length) + "bogus-bypass.eml";
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", scratchFilename: "reader-saved.eml" });
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", cancelled: true });
+await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", scratchFilename: "reader-mismatch.eml" });
+const localReaderOpen = await morrow.openReaderWindow({
+  accountId: "__morrow_local__",
+  messageId: localMsgId,
+});
+assert(localReaderOpen?.ok === true, `Failed to open local Reader window: ${JSON.stringify(localReaderOpen)}`);
+await wait(async () => {
+  const st = await morrow.invoke("live:smokeWindowAction", { action: "receiptState" });
+  return st?.readersClosed === 6 && st?.childWindowCount === 0;
+}, "Local Reader Save EML smoke did not complete", 320);
+const savedEmlFile = await morrow.invoke("live:smokeWindowAction", {
+  action: "readSmokeScratchFile",
+  filename: "reader-saved.eml",
+});
+assert(savedEmlFile?.ok === true && savedEmlFile.exists === true && savedEmlFile.content === localRawEml,
+  `Reader Save EML did not write exact raw EML bytes: ${JSON.stringify(savedEmlFile)}`);
+const bogusBypassFile = await morrow.invoke("live:smokeWindowAction", {
+  action: "readSmokeScratchFile",
+  filename: "bogus-bypass.eml",
+});
+assert(bogusBypassFile?.ok === true && bogusBypassFile.exists === false,
+  `Pre-filled filePath bypassed Save panel and wrote bogus file: ${JSON.stringify(bogusBypassFile)}`);
+const cancelledEmlFile = await morrow.invoke("live:smokeWindowAction", {
+  action: "readSmokeScratchFile",
+  filename: "reader-cancelled.eml",
+});
+assert(cancelledEmlFile?.ok === true && cancelledEmlFile.exists === false,
+  `Cancelled Reader Save EML created file unexpectedly: ${JSON.stringify(cancelledEmlFile)}`);
+const mismatchEmlFile = await morrow.invoke("live:smokeWindowAction", {
+  action: "readSmokeScratchFile",
+  filename: "reader-mismatch.eml",
+});
+assert(mismatchEmlFile?.ok === true && mismatchEmlFile.exists === false,
+  `Mismatched Reader emailId wrote file unexpectedly: ${JSON.stringify(mismatchEmlFile)}`);
+
+// Verify non-panel fallthrough (empty queue) strips renderer-supplied path keys on mail:exportLocalMessage
+const fallthroughCancel = await morrow.invoke("mail:exportLocalMessage", {
+  accountId: "__morrow_local__",
+  emailId: localMsgId,
+  filePath: bogusEmlPath,
+  destination: bogusEmlPath,
+  path: bogusEmlPath,
+});
+assert(fallthroughCancel?.success === true && fallthroughCancel.data?.cancelled === true,
+  `Non-panel fallthrough mail:exportLocalMessage leaked renderer path: ${JSON.stringify(fallthroughCancel)}`);
+const fallthroughBogusFile = await morrow.invoke("live:smokeWindowAction", {
+  action: "readSmokeScratchFile",
+  filename: "bogus-bypass.eml",
+});
+assert(fallthroughBogusFile?.ok === true && fallthroughBogusFile.exists === false,
+  `Non-panel fallthrough wrote bogus file: ${JSON.stringify(fallthroughBogusFile)}`);
 
 // Verify macOS attachment reveal/external-open fail-closed shell guards and attachedSheet close guard
 await morrow.invoke("live:smokeWindowAction", { action: "queueNativePanel", scratchFilename: "saved-notes.txt" });

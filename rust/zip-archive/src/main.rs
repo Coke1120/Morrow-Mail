@@ -5,6 +5,7 @@ use std::{
     io::{self, BufReader, BufWriter, Cursor, Read, Write},
     process::ExitCode,
 };
+use unicode_normalization::UnicodeNormalization;
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 const FILE: usize = 64 * 1024 * 1024;
@@ -48,8 +49,28 @@ fn frame(input: &mut impl Read, limit: usize, wire_remaining: &mut usize) -> Res
     Ok(data)
 }
 
+fn is_stripped_control(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
 fn forbidden(c: char) -> bool {
-    c <= '\u{1f}' || r#"\/:*?"<>|"#.contains(c)
+    is_stripped_control(c) || r#"\/:*?"<>|"#.contains(c)
+}
+
+fn dedup_key(name: &str) -> String {
+    name.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .nfc()
+        .collect()
 }
 
 fn device(name: &str) -> bool {
@@ -99,11 +120,11 @@ fn export_name(raw: &str, used: &mut HashSet<String>, next: &mut HashMap<String,
         .unwrap_or("");
     let cleaned: String = raw_base
         .chars()
-        .filter(|&c| c > '\u{1f}')
+        .filter(|&c| !is_stripped_control(c))
         .map(|c| if forbidden(c) { '_' } else { c })
         .collect();
     let mut base = cleaned
-        .trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+        .trim_matches(|c: char| c.is_whitespace())
         .trim_end_matches([' ', '.'])
         .to_owned();
     if base.is_empty() {
@@ -130,7 +151,7 @@ fn export_name(raw: &str, used: &mut HashSet<String>, next: &mut HashMap<String,
             candidate
         };
     }
-    let key = base.to_lowercase();
+    let key = dedup_key(&base);
     if used.insert(key.clone()) {
         return base;
     }
@@ -140,12 +161,12 @@ fn export_name(raw: &str, used: &mut HashSet<String>, next: &mut HashMap<String,
     loop {
         let suffix = format!("-{index}");
         *index += 1;
-        let remaining = NAME_UNITS - suffix.len();
-        let ext = clip(ext, remaining - 1);
-        let stem = clip(stem, remaining - ext.encode_utf16().count());
+        let remaining = NAME_UNITS.saturating_sub(suffix.len());
+        let ext = clip(ext, remaining.saturating_sub(1));
+        let stem = clip(stem, remaining.saturating_sub(ext.encode_utf16().count()));
         let mut candidate = format!("{stem}{suffix}{ext}");
         candidate.truncate(candidate.trim_end_matches([' ', '.']).len());
-        if used.insert(candidate.to_lowercase()) {
+        if used.insert(dedup_key(&candidate)) {
             return candidate;
         }
     }
@@ -264,7 +285,7 @@ fn import(input: impl Read, mut output: impl Write) -> Result<()> {
             || name.ends_with([' ', '.'])
             || name.chars().any(forbidden)
             || device(name)
-            || !used.insert(name.to_lowercase())
+            || !used.insert(dedup_key(name))
         {
             return Err(Error::Invalid);
         }
@@ -427,5 +448,56 @@ mod tests {
 
         let mut out = Vec::new();
         assert!(matches!(import(&buf[..], &mut out), Err(Error::Invalid)));
+    }
+
+    #[test]
+    fn r18_export_and_import_filter_bidi_del_and_dedup_nfc_nfd() {
+        let mut used = HashSet::new();
+        let mut next = HashMap::new();
+        assert_eq!(
+            export_name("inv\u{202e}fdp.exe", &mut used, &mut next),
+            "invfdp.exe"
+        );
+        assert_eq!(export_name("a\x7fb.txt", &mut used, &mut next), "ab.txt");
+        assert_eq!(
+            export_name("C\u{202e}ON\x7f.txt", &mut used, &mut next),
+            "_CON.txt"
+        );
+
+        let nfc = export_name("caf\u{00e9}.txt", &mut used, &mut next);
+        let nfd = export_name("cafe\u{0301}.txt", &mut used, &mut next);
+        assert_eq!(nfc, "caf\u{00e9}.txt");
+        assert!(nfd.ends_with("-2.txt"), "expected NFD dedup, got {nfd}");
+
+        // import rejects BiDi control char in entry name
+        for bad_name in ["inv\u{202e}fdp.exe", "notes\x7f.txt", "a\u{2066}b.txt"] {
+            let mut buf = Vec::new();
+            let mut writer = ZipWriter::new(Cursor::new(&mut buf));
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file(bad_name, options).unwrap();
+            writer.write_all(b"x").unwrap();
+            writer.finish().unwrap();
+            let mut out = Vec::new();
+            assert!(
+                matches!(import(&buf[..], &mut out), Err(Error::Invalid)),
+                "import must reject {bad_name:?}"
+            );
+        }
+
+        // import rejects NFC/NFD colliding entries
+        let mut buf = Vec::new();
+        let mut writer = ZipWriter::new(Cursor::new(&mut buf));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("caf\u{00e9}.txt", options).unwrap();
+        writer.write_all(b"1").unwrap();
+        writer.start_file("cafe\u{0301}.txt", options).unwrap();
+        writer.write_all(b"2").unwrap();
+        writer.finish().unwrap();
+        let mut out = Vec::new();
+        assert!(
+            matches!(import(&buf[..], &mut out), Err(Error::Invalid)),
+            "import must reject NFC/NFD colliding entries"
+        );
     }
 }

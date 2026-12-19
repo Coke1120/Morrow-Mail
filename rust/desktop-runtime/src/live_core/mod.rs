@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Condvar, LazyLock, Mutex,
+        Arc, Condvar, LazyLock, Mutex, MutexGuard, TryLockError,
     },
     thread::{self, JoinHandle},
 };
@@ -693,6 +693,97 @@ impl QueryInterrupts {
     pub(crate) fn is_stale(&self, lane: QueryLane, gen: u64) -> bool {
         self.slot(lane).generation.load(Ordering::SeqCst) != gen
     }
+
+    pub(crate) fn interrupt_slow_lanes(&self) {
+        for lane in [
+            QueryLane::Search,
+            QueryLane::SearchSender,
+            QueryLane::SuggestRecipients,
+        ] {
+            let _ = self.begin(lane);
+        }
+    }
+}
+
+const SLOW_READONLY_SLOTS: usize = 2;
+
+pub(crate) struct SlowDbPool {
+    slots: [Mutex<db::DbCache>; SLOW_READONLY_SLOTS],
+    rr: AtomicUsize,
+}
+
+impl SlowDbPool {
+    fn new(sidecar_mode: db::SidecarMode) -> Self {
+        Self {
+            slots: std::array::from_fn(|_| {
+                Mutex::new(db::DbCache::with_cache_size_kib(
+                    sidecar_mode,
+                    db::SLOW_READONLY_CACHE_SIZE_KIB,
+                ))
+            }),
+            rr: AtomicUsize::new(0),
+        }
+    }
+
+    fn lock_slot(&self) -> MutexGuard<'_, db::DbCache> {
+        for slot in &self.slots {
+            match slot.try_lock() {
+                Ok(guard) => return guard,
+                Err(TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => {}
+            }
+        }
+        let idx = self.rr.fetch_add(1, Ordering::Relaxed) % SLOW_READONLY_SLOTS;
+        match self.slots[idx].lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn try_close_idle(&self) {
+        for slot in &self.slots {
+            match slot.try_lock() {
+                Ok(mut guard) => guard.close_all(),
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().close_all(),
+                Err(TryLockError::WouldBlock) => {}
+            }
+        }
+    }
+
+    fn close_all_blocking(&self) {
+        for slot in &self.slots {
+            let mut guard = match slot.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.close_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn has_cached_mail(&self) -> bool {
+        self.slots.iter().any(|slot| {
+            let guard = match slot.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.has_cached_mail()
+        })
+    }
+}
+
+struct SlotEpochGuard<'a> {
+    cache: MutexGuard<'a, db::DbCache>,
+    epoch_counter: &'a AtomicU64,
+    entry_epoch: u64,
+}
+
+impl Drop for SlotEpochGuard<'_> {
+    fn drop(&mut self) {
+        if self.epoch_counter.load(Ordering::SeqCst) != self.entry_epoch {
+            self.cache.close_all();
+        }
+    }
 }
 
 struct ActiveQueryGuard<'a> {
@@ -715,13 +806,27 @@ impl Drop for ActiveQueryGuard<'_> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SettingsFileStamp {
+    Missing,
+    Regular(morrow_attachment_store::saved_location::FileIdentity),
+}
+
+#[derive(Debug)]
+pub(crate) struct SettingsCacheEntry {
+    stamp: SettingsFileStamp,
+    value: Value,
+}
+
 pub struct LiveCore<E: PlatformEffects> {
     pub directory: PathBuf,
     pub effects: Arc<Mutex<E>>,
     pub session: Arc<Mutex<IpcSession>>,
     pub(crate) state: Arc<Mutex<LiveState>>,
     pub(crate) debug_lines: Arc<Mutex<Vec<Value>>>,
-    pub(crate) db_cache: Arc<Mutex<db::DbCache>>,
+    pub(crate) fast_db_cache: Arc<Mutex<db::DbCache>>,
+    pub(crate) slow_db_pool: Arc<SlowDbPool>,
+    pub(crate) db_cache_epoch: Arc<AtomicU64>,
     pub(crate) recipient_index: Arc<Mutex<recipient_index::RecipientIndex>>,
     pub(crate) query_interrupts: Arc<QueryInterrupts>,
     pub(crate) active_spokes: Arc<AtomicUsize>,
@@ -733,7 +838,7 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) fts_dirty_ids: Arc<Mutex<Vec<String>>>,
     pub(crate) scheduled_wake: Arc<ScheduledWake>,
     pub(crate) scheduled_send_gate: Arc<Mutex<()>>,
-    pub(crate) settings_lock: Arc<Mutex<()>>,
+    pub(crate) settings_lock: Arc<Mutex<Option<SettingsCacheEntry>>>,
     pub(crate) checklists_lock: Arc<Mutex<()>>,
     pub(crate) window_state_lock: Arc<Mutex<()>>,
     scheduled_thread: Arc<Option<ScheduledThreadGuard>>,
@@ -764,7 +869,9 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             session: Arc::clone(&self.session),
             state: Arc::clone(&self.state),
             debug_lines: Arc::clone(&self.debug_lines),
-            db_cache: Arc::clone(&self.db_cache),
+            fast_db_cache: Arc::clone(&self.fast_db_cache),
+            slow_db_pool: Arc::clone(&self.slow_db_pool),
+            db_cache_epoch: Arc::clone(&self.db_cache_epoch),
             recipient_index: Arc::clone(&self.recipient_index),
             query_interrupts: Arc::clone(&self.query_interrupts),
             active_spokes: Arc::clone(&self.active_spokes),
@@ -867,8 +974,9 @@ impl<E: PlatformEffects> LiveCore<E> {
         .with_live_profile(directory.clone(), live_sqlite, sandboxed);
         let mut session = IpcSession::default();
         session.open_window(WindowKey::Main);
-        let mut db_cache = db::DbCache::default();
-        db_cache.set_sidecar_mode(sidecar_mode);
+        let fast_db_cache =
+            db::DbCache::with_cache_size_kib(sidecar_mode, db::FAST_READONLY_CACHE_SIZE_KIB);
+        let slow_db_pool = SlowDbPool::new(sidecar_mode);
         let body_session = morrow_mail_engine::storage::random_hex(16);
         let now_ms = now_epoch_ms();
         let body_started_at = i64::try_from(now_ms).unwrap_or(i64::MAX);
@@ -908,7 +1016,9 @@ impl<E: PlatformEffects> LiveCore<E> {
                 notification_targets: VecDeque::new(),
             })),
             debug_lines: Arc::new(Mutex::new(Vec::new())),
-            db_cache: Arc::new(Mutex::new(db_cache)),
+            fast_db_cache: Arc::new(Mutex::new(fast_db_cache)),
+            slow_db_pool: Arc::new(slow_db_pool),
+            db_cache_epoch: Arc::new(AtomicU64::new(0)),
             recipient_index: Arc::new(Mutex::new(recipient_index::RecipientIndex::default())),
             query_interrupts: Arc::new(QueryInterrupts::default()),
             active_spokes: Arc::new(AtomicUsize::new(0)),
@@ -920,7 +1030,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             fts_dirty_ids: Arc::new(Mutex::new(Vec::new())),
             scheduled_wake: Arc::new(ScheduledWake::default()),
             scheduled_send_gate: Arc::new(Mutex::new(())),
-            settings_lock: Arc::new(Mutex::new(())),
+            settings_lock: Arc::new(Mutex::new(None)),
             checklists_lock: Arc::new(Mutex::new(())),
             window_state_lock: Arc::new(Mutex::new(())),
             scheduled_thread: Arc::new(None),
@@ -1052,7 +1162,9 @@ impl<E: PlatformEffects> LiveCore<E> {
             session: Arc::clone(&self.session),
             state: Arc::clone(&self.state),
             debug_lines: Arc::clone(&self.debug_lines),
-            db_cache: Arc::clone(&self.db_cache),
+            fast_db_cache: Arc::clone(&self.fast_db_cache),
+            slow_db_pool: Arc::clone(&self.slow_db_pool),
+            db_cache_epoch: Arc::clone(&self.db_cache_epoch),
             recipient_index: Arc::clone(&self.recipient_index),
             query_interrupts: Arc::clone(&self.query_interrupts),
             active_spokes: Arc::clone(&self.active_spokes),
@@ -1333,18 +1445,63 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.with_session(|session| session.drain_all())
     }
 
+    fn lock_fast_cache(&self) -> SlotEpochGuard<'_> {
+        let entry_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
+        let cache = match self.fast_db_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        SlotEpochGuard {
+            cache,
+            epoch_counter: &self.db_cache_epoch,
+            entry_epoch,
+        }
+    }
+
+    fn lock_slow_cache(&self) -> SlotEpochGuard<'_> {
+        let entry_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
+        let cache = self.slow_db_pool.lock_slot();
+        SlotEpochGuard {
+            cache,
+            epoch_counter: &self.db_cache_epoch,
+            entry_epoch,
+        }
+    }
+
     pub(crate) fn with_mail_db<T>(
         &self,
         f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
-        let mut cache = match self.db_cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.lock_fast_cache();
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        cache.with_mail_db_shared(&open_file, &self.active_spokes, &self.directory, f)
+        guard.cache.with_mail_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            f,
+        )
+    }
+
+    pub(crate) fn with_slow_mail_db<T>(
+        &self,
+        f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
+    ) -> Result<T, Value> {
+        let mut guard = self.lock_slow_cache();
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
+        let open_file = |dir: &Path, name: &str| {
+            self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+        };
+        guard.cache.with_mail_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            f,
+        )
     }
 
     pub(crate) fn begin_cancellable_query(&self, lane: QueryLane) -> u64 {
@@ -1361,43 +1518,55 @@ impl<E: PlatformEffects> LiveCore<E> {
         if self.query_interrupts.is_stale(lane, gen) {
             return Ok(on_interrupt());
         }
-        let mut cache = match self.db_cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        let mut guard = match lane {
+            QueryLane::List => self.lock_fast_cache(),
+            QueryLane::Search | QueryLane::SearchSender | QueryLane::SuggestRecipients => {
+                self.lock_slow_cache()
+            }
         };
         if self.query_interrupts.is_stale(lane, gen) {
             return Ok(on_interrupt());
         }
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        cache.with_mail_db_shared(&open_file, &self.active_spokes, &self.directory, |cached| {
-            if self.query_interrupts.is_stale(lane, gen) {
-                return Ok(on_interrupt());
-            }
-            let slot = self.query_interrupts.slot(lane);
-            let handle = cached.conn.get_interrupt_handle();
-            {
-                let mut guard = match slot.active.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                *guard = Some((gen, handle));
-            }
-            let _active_guard = ActiveQueryGuard { slot, gen };
-            let res = f(cached);
-            drop(_active_guard);
-            if self.query_interrupts.is_stale(lane, gen) {
-                // Drain any late sqlite3_interrupt flag that landed after the statement stepped
-                // so the shared cached connection starts clean for the next query.
-                let _ = cached.conn.query_row("SELECT 1", [], |_| Ok(()));
-                return Ok(on_interrupt());
-            }
-            match res {
-                Err(err) if db::is_query_interrupted_envelope(&err) => Ok(on_interrupt()),
-                other => other,
-            }
-        })
+        guard.cache.with_mail_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            |cached| {
+                if self.query_interrupts.is_stale(lane, gen) {
+                    return Ok(on_interrupt());
+                }
+                let slot = self.query_interrupts.slot(lane);
+                let handle = cached.conn.get_interrupt_handle();
+                {
+                    let mut active = match slot.active.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if self.query_interrupts.is_stale(lane, gen) {
+                        return Ok(on_interrupt());
+                    }
+                    *active = Some((gen, handle));
+                }
+                let _active_guard = ActiveQueryGuard { slot, gen };
+                let res = f(cached);
+                drop(_active_guard);
+                if self.query_interrupts.is_stale(lane, gen) {
+                    // Drain any late sqlite3_interrupt flag that landed after the statement stepped
+                    // so the cached connection starts clean for the next query.
+                    let _ = cached.conn.query_row("SELECT 1", [], |_| Ok(()));
+                    return Ok(on_interrupt());
+                }
+                match res {
+                    Err(err) if db::is_query_interrupted_envelope(&err) => Ok(on_interrupt()),
+                    other => other,
+                }
+            },
+        )
     }
 
     pub(crate) fn with_recipient_index<R>(
@@ -1415,37 +1584,73 @@ impl<E: PlatformEffects> LiveCore<E> {
         &self,
         f: impl FnOnce(Option<&mut db::CachedDb>) -> T,
     ) -> T {
-        let mut cache = match self.db_cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.lock_fast_cache();
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        cache.with_optional_mail_db_shared(&open_file, &self.active_spokes, &self.directory, f)
+        guard.cache.with_optional_mail_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            f,
+        )
+    }
+
+    pub(crate) fn with_slow_optional_mail_db<T>(
+        &self,
+        f: impl FnOnce(Option<&mut db::CachedDb>) -> T,
+    ) -> T {
+        let mut guard = self.lock_slow_cache();
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
+        let open_file = |dir: &Path, name: &str| {
+            self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+        };
+        guard.cache.with_optional_mail_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            f,
+        )
     }
 
     pub(crate) fn with_templates_db<T>(
         &self,
         f: impl FnOnce(&mut db::CachedDb) -> Result<T, Value>,
     ) -> Result<T, Value> {
-        let mut cache = match self.db_cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.lock_fast_cache();
+        let current_epoch = self.db_cache_epoch.load(Ordering::SeqCst);
         let open_file = |dir: &Path, name: &str| {
             self.with_effects(|effects| effects.open_regular_profile_file(dir, name))
         };
-        cache.with_templates_db_shared(&open_file, &self.active_spokes, &self.directory, f)
+        guard.cache.with_templates_db_shared_at_epoch(
+            &open_file,
+            &self.active_spokes,
+            &self.directory,
+            current_epoch,
+            f,
+        )
     }
 
     #[cfg(test)]
-    pub(crate) fn has_cached_mail(&self) -> bool {
-        let guard = match self.db_cache.lock() {
+    pub(crate) fn has_fast_cached_mail(&self) -> bool {
+        let guard = match self.fast_db_cache.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.has_cached_mail()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_slow_cached_mail(&self) -> bool {
+        self.slow_db_pool.has_cached_mail()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_mail(&self) -> bool {
+        self.has_fast_cached_mail() || self.has_slow_cached_mail()
     }
 
     pub fn debug_lines(&self) -> Vec<Value> {
@@ -1491,12 +1696,29 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.with_state(|state| state.live_reads)
     }
 
+    pub(crate) fn release_cached_db_for_write(&self) {
+        self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut guard = match self.fast_db_cache.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.close_all();
+        }
+        self.slow_db_pool.try_close_idle();
+    }
+
     pub fn close_cached_db(&self) {
-        let mut guard = match self.db_cache.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.close_all();
+        self.db_cache_epoch.fetch_add(1, Ordering::SeqCst);
+        self.query_interrupts.interrupt_slow_lanes();
+        {
+            let mut guard = match self.fast_db_cache.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.close_all();
+        }
+        self.slow_db_pool.close_all_blocking();
     }
 
     pub(crate) fn mark_fts_dirty_ids(&self, ids: &[String]) {
@@ -1927,14 +2149,61 @@ impl<E: PlatformEffects> LiveCore<E> {
         Ok(seed)
     }
 
-    pub fn read_settings_store(&self) -> io::Result<Value> {
-        let _guard = lock_mutex(&self.settings_lock);
-        self.read_settings_store_unlocked()
+    fn probe_settings_file_stamp(&self) -> Option<SettingsFileStamp> {
+        let dir_meta = fs::symlink_metadata(&self.directory).ok()?;
+        if !dir_meta.is_dir() || updater::is_reparse_or_symlink_meta(&dir_meta) {
+            return None;
+        }
+        let path = self.directory.join(SETTINGS_FILE);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file()
+                    || updater::is_reparse_or_symlink_meta(&meta)
+                    || meta.len() > MAX_SETTINGS_BYTES
+                {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Some(SettingsFileStamp::Missing);
+            }
+            Err(_) => return None,
+        }
+        let identity = morrow_attachment_store::fs_nofollow::stat_regular_nofollow(&path).ok()?;
+        if identity.size > MAX_SETTINGS_BYTES {
+            return None;
+        }
+        Some(SettingsFileStamp::Regular(identity))
     }
 
-    fn read_settings_store_unlocked(&self) -> io::Result<Value> {
+    pub fn read_settings_store(&self) -> io::Result<Value> {
+        let mut cache = lock_mutex(&self.settings_lock);
+        self.read_settings_store_unlocked(&mut cache)
+    }
+
+    fn read_settings_store_unlocked(
+        &self,
+        cache: &mut Option<SettingsCacheEntry>,
+    ) -> io::Result<Value> {
+        let stamp = self.probe_settings_file_stamp();
+        if let (Some(current), Some(entry)) = (stamp.as_ref(), cache.as_ref()) {
+            if &entry.stamp == current {
+                return Ok(entry.value.clone());
+            }
+        }
+        *cache = None;
         let contents = self.read_optional_text(SETTINGS_FILE, MAX_SETTINGS_BYTES)?;
-        Ok(settings::recover(contents.as_deref()))
+        let value = settings::recover(contents.as_deref());
+        let after_stamp = self.probe_settings_file_stamp();
+        if let (Some(before), Some(after)) = (stamp, after_stamp) {
+            if before == after {
+                *cache = Some(SettingsCacheEntry {
+                    stamp: after,
+                    value: value.clone(),
+                });
+            }
+        }
+        Ok(value)
     }
 
     pub(crate) fn update_settings_store<F, T, ErrT>(
@@ -1944,11 +2213,12 @@ impl<E: PlatformEffects> LiveCore<E> {
     where
         F: FnOnce(&mut Value) -> Result<(Value, T), ErrT>,
     {
-        let _guard = lock_mutex(&self.settings_lock);
+        let mut cache = lock_mutex(&self.settings_lock);
         let mut store = self
-            .read_settings_store_unlocked()
+            .read_settings_store_unlocked(&mut cache)
             .map_err(StoreUpdateError::Io)?;
         let (normalized, output) = mutate(&mut store).map_err(StoreUpdateError::Rejected)?;
+        *cache = None;
         self.write_json_atomic(SETTINGS_FILE, &normalized)
             .map_err(StoreUpdateError::Io)?;
         Ok(output)
@@ -2082,7 +2352,7 @@ pub(crate) enum StoreUpdateError<E> {
     Rejected(E),
 }
 
-fn lock_mutex(mutex: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -2245,3 +2515,174 @@ pub fn is_allowed_readable_file(filename: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod settings_cache_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingEffects {
+        secrets: MemorySandboxSecrets,
+        settings_opens: Arc<AtomicUsize>,
+    }
+
+    impl CountingEffects {
+        fn new(settings_opens: Arc<AtomicUsize>) -> Self {
+            Self {
+                secrets: MemorySandboxSecrets::default(),
+                settings_opens,
+            }
+        }
+    }
+
+    impl PlatformEffects for CountingEffects {
+        fn platform_tag(&self) -> &'static str {
+            "macos-test"
+        }
+        fn update_nonce_prefix(&self) -> &'static str {
+            "test"
+        }
+        fn manual_update_message(&self) -> &'static str {
+            "manual"
+        }
+        fn write_clipboard(&mut self, _text: &str) -> Result<ClipboardOutput, String> {
+            Ok(ClipboardOutput::InMemory)
+        }
+        fn smoke_clipboard_text(&self) -> Option<&str> {
+            None
+        }
+        fn open_external_url(&mut self, _url: &str) -> Result<ExternalUrlOutput, String> {
+            Ok(ExternalUrlOutput::Recorded)
+        }
+        fn smoke_external_urls(&self) -> &[String] {
+            &[]
+        }
+        fn validate_profile_dir(&self, directory: &Path) -> io::Result<PathBuf> {
+            Ok(directory.to_path_buf())
+        }
+        fn open_regular_profile_file(&self, directory: &Path, filename: &str) -> io::Result<File> {
+            if filename == SETTINGS_FILE {
+                self.settings_opens.fetch_add(1, Ordering::SeqCst);
+            }
+            if !is_allowed_readable_file(filename) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid profile file",
+                ));
+            }
+            let path = directory.join(filename);
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.file_type().is_file() || updater::is_reparse_or_symlink_meta(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Profile file must be a regular file",
+                ));
+            }
+            morrow_attachment_store::fs_nofollow::stat_regular_nofollow(&path)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?;
+            OpenOptions::new().read(true).open(path)
+        }
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            self.secrets.get_raw(account)
+        }
+        fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            self.secrets.set_raw(account, secret_json)
+        }
+        fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            self.secrets.delete_raw(account)
+        }
+        fn secrets_service(&self) -> &str {
+            self.secrets.service()
+        }
+        fn secrets_status(&self) -> Value {
+            json!({ "mode": "memory" })
+        }
+    }
+
+    #[test]
+    fn settings_cache_avoids_repeated_disk_reads_and_refreshes_on_write_and_external_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let core = LiveCore::new(dir.path().to_path_buf(), CountingEffects::new(Arc::clone(&opens)))
+            .unwrap();
+
+        // Missing file: first read hits disk (NotFound -> defaults), repeated reads hit memory cache.
+        let first = core.read_settings_store().unwrap();
+        assert_eq!(first["theme"], json!("light"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        for _ in 0..10 {
+            let cached = core.read_settings_store().unwrap();
+            assert_eq!(cached["theme"], json!("light"));
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Internal update_settings_store leaves cache invalidated so the next read double-verifies and refills.
+        assert!(core
+            .update_settings_store(|store| {
+                store["theme"] = json!("dark");
+                let normalized = settings::recover(Some(&store.to_string()));
+                Ok::<_, &'static str>((normalized, ()))
+            })
+            .is_ok());
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        let after_write = core.read_settings_store().unwrap();
+        assert_eq!(after_write["theme"], json!("dark"));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        let after_write_cached = core.read_settings_store().unwrap();
+        assert_eq!(after_write_cached["theme"], json!("dark"));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // External file replacement (even via atomic rename or overwrite) invalidates cache immediately.
+        let settings_path = dir.path().join(SETTINGS_FILE);
+        let tmp_path = dir.path().join("settings.external.tmp");
+        fs::write(&tmp_path, r##"{"theme":"light","accent":"#2563EB"}"##).unwrap();
+        fs::rename(&tmp_path, &settings_path).unwrap();
+
+        let after_external = core.read_settings_store().unwrap();
+        assert_eq!(after_external["theme"], json!("light"));
+        assert_eq!(after_external["accent"], json!("#2563EB"));
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+
+        // Subsequent reads after external edit hit cache again.
+        let after_external_cached = core.read_settings_store().unwrap();
+        assert_eq!(after_external_cached["accent"], json!("#2563EB"));
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+
+        // Adding a hardlink must bypass cache (nlink != 1) and fail through open_regular_profile_file.
+        let hardlink_path = dir.path().join("settings.hardlink.json");
+        fs::hard_link(&settings_path, &hardlink_path).unwrap();
+        let hardlink_err = core.read_settings_store().unwrap_err();
+        assert_eq!(hardlink_err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(opens.load(Ordering::SeqCst), 4);
+        fs::remove_file(&hardlink_path).unwrap();
+
+        // Removing the extra hardlink restores clean single-link caching.
+        let after_unlink = core.read_settings_store().unwrap();
+        assert_eq!(after_unlink["accent"], json!("#2563EB"));
+        assert_eq!(opens.load(Ordering::SeqCst), 5);
+        let after_unlink_cached = core.read_settings_store().unwrap();
+        assert_eq!(after_unlink_cached["accent"], json!("#2563EB"));
+        assert_eq!(opens.load(Ordering::SeqCst), 5);
+
+        // External deletion reverts cleanly to defaults and refreshes cache.
+        fs::remove_file(&settings_path).unwrap();
+        let after_delete = core.read_settings_store().unwrap();
+        assert_eq!(after_delete["theme"], json!("light"));
+        assert_eq!(after_delete["accent"], json!("#193C34"));
+        assert_eq!(opens.load(Ordering::SeqCst), 6);
+
+        // Replacing settings.json with a symlink must bypass cache and fail through open_regular_profile_file.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside.json");
+            fs::write(&target, r#"{"theme":"dark"}"#).unwrap();
+            std::os::unix::fs::symlink(&target, &settings_path).unwrap();
+            let err = core.read_settings_store().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(opens.load(Ordering::SeqCst), 7);
+        }
+    }
+}

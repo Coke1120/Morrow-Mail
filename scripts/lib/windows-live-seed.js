@@ -51,8 +51,8 @@ function seedWindowsLiveExtras(profileDir, { includeSecondAccount = false, inclu
   ];
   const msg2ListUnsubscribe = JSON.stringify({
     urls: [
-      "https://unsubscribe.example.invalid/optout",
-      "mailto:leave@example.invalid?subject=Bye",
+      "https://unsubscribe.example.com/optout",
+      "mailto:leave@example.com?subject=Bye",
     ],
     oneClick: true,
   });

@@ -114,6 +114,123 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
 
   const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const B64_CHUNK_BYTES = 12288;
+  const B64_DECODE_CHUNK_CHARS = 65536;
+  const B64_DECODE_TABLE = (() => {
+    const table = new Int8Array(128).fill(-1);
+    for (let i = 0; i < B64_ALPHABET.length; i += 1) {
+      table[B64_ALPHABET.charCodeAt(i)] = i;
+    }
+    return table;
+  })();
+
+  function base64ToBytes(raw) {
+    if (typeof raw !== "string") throw new Error("Invalid base64 attachment payload");
+    if (!raw.length) return new Uint8Array(0);
+    let s = raw;
+    if (s.length % 4 !== 0 || /[-_\s]/.test(s)) {
+      s = s.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+      if (!s.length) return new Uint8Array(0);
+      if (s.length % 4 !== 0) {
+        if (s.includes("=") || s.length % 4 === 1) {
+          throw new Error("Invalid base64 attachment payload");
+        }
+        s += s.length % 4 === 2 ? "==" : "=";
+      }
+    }
+    if (typeof Uint8Array.fromBase64 === "function") {
+      try {
+        return Uint8Array.fromBase64(s);
+      } catch {
+        throw new Error("Invalid base64 attachment payload");
+      }
+    }
+    const len = s.length;
+    let pad = 0;
+    if (s.charCodeAt(len - 1) === 61) {
+      pad = 1;
+      if (len >= 2 && s.charCodeAt(len - 2) === 61) pad = 2;
+    }
+    const outLen = (len / 4) * 3 - pad;
+    if (typeof atob === "function") {
+      const out = new Uint8Array(outLen);
+      let offset = 0;
+      try {
+        for (let i = 0; i < len; i += B64_DECODE_CHUNK_CHARS) {
+          const end = Math.min(i + B64_DECODE_CHUNK_CHARS, len);
+          const bin = atob(s.slice(i, end));
+          const expected = end < len ? (B64_DECODE_CHUNK_CHARS / 4) * 3 : outLen - offset;
+          if (bin.length !== expected) {
+            throw new Error("Invalid base64 attachment payload");
+          }
+          for (let j = 0; j < bin.length; j += 1) {
+            out[offset++] = bin.charCodeAt(j);
+          }
+        }
+      } catch {
+        throw new Error("Invalid base64 attachment payload");
+      }
+      if (offset !== outLen) throw new Error("Invalid base64 attachment payload");
+      return out;
+    }
+    const out = new Uint8Array(outLen);
+    let outPos = 0;
+    for (let i = 0; i < len; i += 4) {
+      const c0 = s.charCodeAt(i);
+      const c1 = s.charCodeAt(i + 1);
+      const c2 = s.charCodeAt(i + 2);
+      const c3 = s.charCodeAt(i + 3);
+      const a = c0 < 128 ? B64_DECODE_TABLE[c0] : -1;
+      const b = c1 < 128 ? B64_DECODE_TABLE[c1] : -1;
+      const isLast = i + 4 === len;
+      const pad2 = isLast && pad === 2 && c2 === 61;
+      const pad3 = isLast && pad >= 1 && c3 === 61;
+      const c = pad2 ? 0 : (c2 < 128 ? B64_DECODE_TABLE[c2] : -1);
+      const d = pad3 ? 0 : (c3 < 128 ? B64_DECODE_TABLE[c3] : -1);
+      if ((a | b | c | d) < 0) {
+        throw new Error("Invalid base64 attachment payload");
+      }
+      const n = (a << 18) | (b << 12) | (c << 6) | d;
+      out[outPos++] = (n >> 16) & 255;
+      if (!pad2) out[outPos++] = (n >> 8) & 255;
+      if (!pad3) out[outPos++] = n & 255;
+    }
+    return out;
+  }
+
+  function isBase64BufferEnvelope(value) {
+    return Boolean(
+      value &&
+      typeof value === "object" &&
+      value.encoding === "base64" &&
+      typeof value.data === "string",
+    );
+  }
+
+  function decodeBridgeReply(channel, reply) {
+    if (!reply || typeof reply !== "object" || reply.success !== true) {
+      return reply;
+    }
+    if (channel === "mail:fetchAttachmentBytes") {
+      if (isBase64BufferEnvelope(reply.data)) {
+        return { ...reply, data: base64ToBytes(reply.data.data) };
+      }
+      return reply;
+    }
+    if (channel === "mail:prepareDraft") {
+      const attachments = reply.data?.attachments;
+      if (!Array.isArray(attachments)) return reply;
+      let changed = false;
+      const decoded = attachments.map(att => {
+        if (att && typeof att === "object" && isBase64BufferEnvelope(att.bytes)) {
+          changed = true;
+          return { ...att, bytes: base64ToBytes(att.bytes.data) };
+        }
+        return att;
+      });
+      return changed ? { ...reply, data: { ...reply.data, attachments: decoded } } : reply;
+    }
+    return reply;
+  }
 
   function bytesToBase64(bytes) {
     if (!bytes.length) return "";
@@ -207,7 +324,7 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
         reject(new Error("Invalid bridge request"));
         return;
       }
-      pending.set(id, { resolve, reject });
+      pending.set(id, { resolve, reject, operation, channel });
       try {
         window.ipc.postMessage(message);
       } catch (error) {
@@ -234,8 +351,19 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
       const request = pending.get(id);
       if (!request) return;
       pending.delete(id);
-      if ("error" in reply) request.reject(new Error(reply.error));
-      else request.resolve(reply.value);
+      if ("error" in reply) {
+        request.reject(new Error(reply.error));
+        return;
+      }
+      if (request.operation === "invoke" && (request.channel === "mail:fetchAttachmentBytes" || request.channel === "mail:prepareDraft")) {
+        try {
+          request.resolve(decodeBridgeReply(request.channel, reply.value));
+        } catch (error) {
+          request.reject(error);
+        }
+        return;
+      }
+      request.resolve(reply.value);
     },
   });
 

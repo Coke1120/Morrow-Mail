@@ -25,7 +25,8 @@ pub struct DateEvidence {
 pub fn date_evidence(date: Option<&str>, source: Option<&str>) -> DateEvidence {
     let parsed = date
         .filter(|date| {
-            date.ends_with('Z') || matches!(date.as_bytes(), [.., b'+' | b'-', _, _, b':', _, _])
+            date.ends_with(['Z', 'z'])
+                || matches!(date.as_bytes(), [.., b'+' | b'-', _, _, b':', _, _])
         })
         .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
         .filter(|date| date.timestamp_subsec_nanos() < 1_000_000_000);
@@ -245,4 +246,38 @@ pub fn merge_parts<'a>(
 fn unique<'a>(items: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     let mut seen = std::collections::HashSet::new();
     items.filter(|item| seen.insert(*item)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_date_evidence_preserves_rfc3339_boundaries() {
+        for input in [
+            "2026-12-18T09:30:00Z",
+            "2026-12-18t09:30:00Z",
+            "2026-12-18T09:30:00+00:00",
+            "2026-12-18T17:30:00+08:00",
+            "2026-12-18T09:30:00z",
+            "2026-12-18t09:30:00z",
+        ] {
+            let evidence = date_evidence(Some(input), Some("header"));
+            assert_eq!(
+                evidence.date.as_deref(),
+                Some("2026-12-18T09:30:00.000Z"),
+                "{input}"
+            );
+            assert_eq!(evidence.date_source, SourceDate::Header, "{input}");
+        }
+        for input in [
+            "2026-12-18T09:30:00",
+            "2026-12-18T09:30:00+0000",
+            "2026-12-18T09:30:60z",
+        ] {
+            let evidence = date_evidence(Some(input), Some("header"));
+            assert_eq!(evidence.date, None, "{input}");
+            assert_eq!(evidence.date_source, SourceDate::Unknown, "{input}");
+        }
+    }
 }

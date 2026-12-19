@@ -2356,6 +2356,67 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             reply(@YES, nil);
             return;
         }
+        if (reader && [action isEqual:@"smokeScratchPath"]) {
+            NSString *rawName = [payload[@"filename"] isKindOfClass:NSString.class] ? payload[@"filename"] : @"";
+            NSString *safeName = sanitizePanelFilename(rawName, @"");
+            if (!safeName.length || ![safeName isEqualToString:rawName]) {
+                reply(NSNull.null, nil);
+                return;
+            }
+            NSString *scratchDir = [self ensureSmokeScratchDir];
+            reply(scratchDir.length ? [scratchDir stringByAppendingPathComponent:safeName] : NSNull.null, nil);
+            return;
+        }
+        if (main && [action isEqual:@"writeSmokeScratchFile"]) {
+            NSString *rawName = [payload[@"filename"] isKindOfClass:NSString.class] ? payload[@"filename"] : @"";
+            NSString *safeName = sanitizePanelFilename(rawName, @"");
+            NSString *content = [payload[@"content"] isKindOfClass:NSString.class] ? payload[@"content"] : nil;
+            if (!safeName.length || ![safeName isEqualToString:rawName] || !content) {
+                reply(@{@"ok": @NO, @"error": @"Invalid scratch write"}, nil);
+                return;
+            }
+            NSString *scratchDir = [self ensureSmokeScratchDir];
+            NSString *target = scratchDir.length ? [scratchDir stringByAppendingPathComponent:safeName] : nil;
+            if (!target.length) {
+                reply(@{@"ok": @NO, @"error": @"Missing scratch dir"}, nil);
+                return;
+            }
+            NSData *bytes = [content dataUsingEncoding:NSUTF8StringEncoding];
+            NSError *writeErr = nil;
+            if (!bytes || ![bytes writeToFile:target options:NSDataWritingAtomic error:&writeErr]) {
+                reply(@{@"ok": @NO, @"error": writeErr.localizedDescription ?: @"Scratch write failed"}, nil);
+                return;
+            }
+            reply(@{@"ok": @YES, @"path": target}, nil);
+            return;
+        }
+        if (main && [action isEqual:@"readSmokeScratchFile"]) {
+            NSString *rawName = [payload[@"filename"] isKindOfClass:NSString.class] ? payload[@"filename"] : @"";
+            NSString *safeName = sanitizePanelFilename(rawName, @"");
+            if (!safeName.length || ![safeName isEqualToString:rawName]) {
+                reply(@{@"ok": @NO, @"error": @"Invalid scratch filename"}, nil);
+                return;
+            }
+            NSString *scratchDir = [self ensureSmokeScratchDir];
+            NSString *target = scratchDir.length ? [scratchDir stringByAppendingPathComponent:safeName] : nil;
+            if (!target.length || ![NSFileManager.defaultManager fileExistsAtPath:target]) {
+                reply(@{@"ok": @YES, @"exists": @NO}, nil);
+                return;
+            }
+            if (!isSafeRegularSingleLinkFile(target)) {
+                reply(@{@"ok": @NO, @"error": @"Unsafe scratch target"}, nil);
+                return;
+            }
+            NSData *bytes = [NSData dataWithContentsOfFile:target];
+            NSString *text = bytes ? [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding] : nil;
+            reply(@{
+                @"ok": @YES,
+                @"exists": @YES,
+                @"content": text ?: NSNull.null,
+                @"size": @(bytes ? bytes.length : 0)
+            }, nil);
+            return;
+        }
         if (main && [action isEqual:@"lastShellAction"]) {
             id lastAction = self.smokeLastShellAction;
             self.smokeLastShellAction = nil;
@@ -3013,8 +3074,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             && !p[@"targetPath"] && !p[@"path"] && !p[@"filePath"] && !p[@"directory"] && !isCancelled;
         BOOL isSaveZip = (main || reader) && [channel isEqual:@"mail:downloadAttachmentsZip"]
             && !p[@"targetPath"] && !p[@"path"] && !p[@"filePath"] && !p[@"directory"] && !isCancelled;
-        BOOL isSaveEml = main && [channel isEqual:@"mail:exportLocalMessage"]
-            && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
+        BOOL isSaveEml = (main || reader) && [channel isEqual:@"mail:exportLocalMessage"] && !isCancelled;
         BOOL isSaveMbox = main && [channel isEqual:@"mail:exportLocalMbox"]
             && [p[@"action"] isEqual:@"save"] && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
         BOOL isSaveTimeline = (main || reader) && [channel isEqual:@"timeline:export"];
@@ -3027,6 +3087,13 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             WKWebView *originView = message.webView;
             NSMutableDictionary *nextBody = [message.body mutableCopy];
             NSMutableDictionary *nextPayload = [p mutableCopy];
+            if (isSaveEml) {
+                [nextPayload removeObjectForKey:@"filePath"];
+                [nextPayload removeObjectForKey:@"destination"];
+                [nextPayload removeObjectForKey:@"path"];
+                [nextPayload removeObjectForKey:@"cancelled"];
+                [nextPayload removeObjectForKey:@"canceled"];
+            }
             if (isSaveTimeline) {
                 [nextPayload removeObjectForKey:@"targetPath"];
                 [nextPayload removeObjectForKey:@"path"];
@@ -3282,12 +3349,21 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     }
 
     id bodyToSend = message.body;
-    if ((main || reader) && invoke && [channel isEqual:@"timeline:export"] && [bodyToSend isKindOfClass:NSDictionary.class]) {
+    BOOL stripTimelineExport = (main || reader) && invoke && [channel isEqual:@"timeline:export"];
+    BOOL stripSaveEml = (main || reader) && invoke && [channel isEqual:@"mail:exportLocalMessage"];
+    if ((stripTimelineExport || stripSaveEml) && [bodyToSend isKindOfClass:NSDictionary.class]) {
         NSMutableDictionary *sanitizedBody = [bodyToSend mutableCopy];
         if (payloadDict) {
             NSMutableDictionary *sanitizedPayload = [payloadDict mutableCopy];
-            [sanitizedPayload removeObjectForKey:@"targetPath"];
-            [sanitizedPayload removeObjectForKey:@"path"];
+            if (stripTimelineExport) {
+                [sanitizedPayload removeObjectForKey:@"targetPath"];
+                [sanitizedPayload removeObjectForKey:@"path"];
+            }
+            if (stripSaveEml) {
+                [sanitizedPayload removeObjectForKey:@"filePath"];
+                [sanitizedPayload removeObjectForKey:@"destination"];
+                [sanitizedPayload removeObjectForKey:@"path"];
+            }
             sanitizedBody[@"payload"] = sanitizedPayload;
         }
         bodyToSend = sanitizedBody;

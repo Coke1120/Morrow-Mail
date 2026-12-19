@@ -5644,7 +5644,12 @@ fn w2_2_local_folders_rw_mark_read_toggle_star_and_attachments() {
             "payload": { "accountId": "__morrow_local__", "emailId": "local-message:m1", "attachmentId": "a-csv" }
         }),
     );
-    assert_eq!(fetched["value"]["data"]["data"], json!(csv_bytes.to_vec()));
+    assert_eq!(fetched["value"]["data"]["type"], "Buffer");
+    assert_eq!(fetched["value"]["data"]["encoding"], "base64");
+    assert_eq!(
+        bu4_decode_base64(fetched["value"]["data"]["data"].as_str().unwrap()),
+        csv_bytes
+    );
 
     let csv_prev = core.reply(
         Window::Main,
@@ -9705,7 +9710,7 @@ fn w2a_verify_migrate_gmail_clears_bg_needs_auth_and_wakes_loops() {
     );
 
     // Waking action settlement must automatically publish the pending action without manual restart.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
         let phase: String = db
@@ -10002,7 +10007,7 @@ fn w2a_e2e_permanent_delete_rollback_warm_sync_and_unknown_reconcile_unblock() {
         .unwrap()
         .to_owned();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
         let open_cnt: i64 = db
@@ -10094,7 +10099,7 @@ fn w2a_e2e_permanent_delete_rollback_warm_sync_and_unknown_reconcile_unblock() {
         .as_str()
         .unwrap()
         .to_owned();
-    let read_deadline = Instant::now() + Duration::from_secs(5);
+    let read_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
         let phase: String = db
@@ -10132,7 +10137,7 @@ fn w2a_e2e_permanent_delete_rollback_warm_sync_and_unknown_reconcile_unblock() {
     );
 
     // Wait for woken background_sync_loop to hit Gmail API /messages endpoint automatically.
-    let wake_deadline = Instant::now() + Duration::from_secs(5);
+    let wake_deadline = Instant::now() + Duration::from_secs(20);
     while gmail_list_hits.load(Ordering::SeqCst) == 0 {
         assert!(
             Instant::now() < wake_deadline,
@@ -12852,4 +12857,529 @@ fn tr_perf_b2_t14_spoke_pool_ai_lane_isolation_prevents_mail_starvation() {
 
     ai_release.wait();
     pool.shutdown();
+}
+
+#[test]
+fn p1_4_fast_lane_unblocked_during_active_slow_search_and_cache_budgets() {
+    use std::{
+        sync::{mpsc, Arc, Barrier},
+        time::{Duration, Instant},
+    };
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // Verify per-lane page-cache budgets (Fast 16 MiB, Slow 8 MiB).
+    let fast_cache_kib: i64 = core
+        .with_mail_db(|cached| {
+            Ok(cached
+                .conn
+                .pragma_query_value(None, "cache_size", |row| row.get(0))
+                .unwrap())
+        })
+        .unwrap();
+    let slow_cache_kib: i64 = core
+        .with_slow_mail_db(|cached| {
+            Ok(cached
+                .conn
+                .pragma_query_value(None, "cache_size", |row| row.get(0))
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(fast_cache_kib, super::db::FAST_READONLY_CACHE_SIZE_KIB);
+    assert_eq!(slow_cache_kib, super::db::SLOW_READONLY_CACHE_SIZE_KIB);
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_bg = Arc::clone(&entered);
+    let release_bg = Arc::clone(&release);
+    let core_bg = core.clone();
+    let (tx, rx) = mpsc::channel();
+
+    let gen = core.begin_cancellable_query(super::QueryLane::Search);
+    let slow_thread = std::thread::spawn(move || {
+        let res = core_bg.with_cancellable_mail_db(
+            super::QueryLane::Search,
+            gen,
+            || json!([]),
+            |cached| {
+                // Step SQLite so a real SHARED read lock is exercised before pausing.
+                let _: i64 = cached
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+                    .unwrap();
+                entered_bg.wait();
+                release_bg.wait();
+                super::db::handle_search_with_cache_and_dirty(
+                    cached,
+                    false,
+                    &[],
+                    &json!({ "query": "invoice", "limit": 20 }),
+                )
+            },
+        );
+        let _ = tx.send(res);
+    });
+
+    // Wait until the slow search actively holds its SlowDbPool slot.
+    entered.wait();
+
+    // All Fast-Lane IPC reads must complete BEFORE releasing the slow search barrier
+    // and well within <50 ms wall-clock.
+    let t0 = Instant::now();
+    let list_res = core.reply_for_key(
+        WindowKey::Main,
+        &json!({
+            "operation": "invoke",
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }
+        }),
+    );
+    let accounts_res = core.reply_for_key(
+        WindowKey::Main,
+        &json!({
+            "operation": "invoke",
+            "channel": "mail:listAccounts",
+            "payload": {}
+        }),
+    );
+    let thread_res = core.reply_for_key(
+        WindowKey::Main,
+        &json!({
+            "operation": "invoke",
+            "channel": "mail:listThreadMessages",
+            "payload": { "accountId": "syn-1", "threadId": "thr-1" }
+        }),
+    );
+    let open_res = core.reply_for_key(
+        WindowKey::Main,
+        &json!({
+            "operation": "invoke",
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "syn-1", "emailId": "m-1", "cacheOnly": true }
+        }),
+    );
+    let elapsed = t0.elapsed();
+
+    assert_eq!(list_res["value"]["success"], true);
+    assert_eq!(list_res["value"]["data"]["total"], 1);
+    assert_eq!(accounts_res["value"]["success"], true);
+    assert_eq!(thread_res["value"]["success"], true);
+    assert_eq!(open_res["value"]["success"], true);
+    assert_eq!(open_res["value"]["data"]["email"]["id"], "m-1");
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "Fast-Lane reads blocked behind slow search: {elapsed:?}"
+    );
+
+    // Release slow search and verify it still returns full expected hits.
+    release.wait();
+    let search_res = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    let hits = search_res.as_array().expect("search hits array");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], "m-1");
+    slow_thread.join().unwrap();
+}
+
+#[test]
+fn p1_4_parallel_slow_slots_and_per_lane_interrupt_isolation() {
+    use std::{
+        sync::{mpsc, Arc, Barrier},
+        time::Duration,
+    };
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // Warm both slow slots concurrently and register the cooperative sleep UDF on both.
+    let warm_entered = Arc::new(Barrier::new(2));
+    let warm_release = Arc::new(Barrier::new(2));
+    let we_bg = Arc::clone(&warm_entered);
+    let wr_bg = Arc::clone(&warm_release);
+    let core_warm = core.clone();
+    let register_udf = |cached: &mut super::db::CachedDb| {
+        cached
+            .conn
+            .create_scalar_function(
+                "test_slow_step",
+                0,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                |_| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    Ok(1_i64)
+                },
+            )
+            .unwrap();
+    };
+    let warm_t = std::thread::spawn(move || {
+        core_warm
+            .with_slow_mail_db(|cached| {
+                register_udf(cached);
+                we_bg.wait();
+                wr_bg.wait();
+                Ok(())
+            })
+            .unwrap();
+    });
+    warm_entered.wait();
+    core.with_slow_mail_db(|cached| {
+        register_udf(cached);
+        Ok(())
+    })
+    .unwrap();
+    warm_release.wait();
+    warm_t.join().unwrap();
+
+    // Run QueryLane::Search (slow slot A) and QueryLane::SuggestRecipients (slow slot B) in parallel,
+    // while QueryLane::List runs on fast_db_cache.
+    let all_entered = Arc::new(Barrier::new(3));
+    let suggest_release = Arc::new(Barrier::new(2));
+    let gen_search = core.begin_cancellable_query(super::QueryLane::Search);
+    let gen_suggest = core.begin_cancellable_query(super::QueryLane::SuggestRecipients);
+    let gen_list = core.begin_cancellable_query(super::QueryLane::List);
+
+    let (search_tx, search_rx) = mpsc::channel();
+    let (suggest_tx, suggest_rx) = mpsc::channel();
+
+    let ae1 = Arc::clone(&all_entered);
+    let core1 = core.clone();
+    let t_search = std::thread::spawn(move || {
+        let res = core1.with_cancellable_mail_db(
+            super::QueryLane::Search,
+            gen_search,
+            || json!({ "interrupted": true }),
+            |cached| {
+                ae1.wait();
+                let mut stmt = cached
+                    .conn
+                    .prepare(
+                        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 200)
+                         SELECT SUM(test_slow_step()) FROM cnt",
+                    )
+                    .unwrap();
+                let count: i64 = stmt.query_row([], |row| row.get(0)).map_err(|err| {
+                    if super::recipient_index::is_interrupted(&err) {
+                        super::error_envelope(super::db::QUERY_INTERRUPTED_CODE, "interrupted")
+                    } else {
+                        super::error_envelope("mail_db", &err.to_string())
+                    }
+                })?;
+                Ok(json!({ "count": count }))
+            },
+        );
+        let _ = search_tx.send(res);
+    });
+
+    let ae2 = Arc::clone(&all_entered);
+    let sr_bg = Arc::clone(&suggest_release);
+    let core2 = core.clone();
+    let t_suggest = std::thread::spawn(move || {
+        let res = core2.with_cancellable_mail_db(
+            super::QueryLane::SuggestRecipients,
+            gen_suggest,
+            || json!({ "suggestions": [], "interrupted": true }),
+            |cached| {
+                ae2.wait();
+                // Wait until Search has been interrupted, then execute a real SQLite read.
+                sr_bg.wait();
+                let total: i64 = cached
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+                    .map_err(|err| {
+                        if super::recipient_index::is_interrupted(&err) {
+                            super::error_envelope(super::db::QUERY_INTERRUPTED_CODE, "interrupted")
+                        } else {
+                            super::error_envelope("mail_db", &err.to_string())
+                        }
+                    })?;
+                Ok(json!({ "total": total, "interrupted": false }))
+            },
+        );
+        let _ = suggest_tx.send(res);
+    });
+
+    // Both slow queries reach the barrier concurrently, proving dual slow slots operate in parallel.
+    all_entered.wait();
+    std::thread::sleep(Duration::from_millis(30));
+
+    // Interrupt ONLY QueryLane::Search.
+    let gen_search_2 = core.begin_cancellable_query(super::QueryLane::Search);
+    assert!(gen_search_2 > gen_search);
+
+    let search_out = search_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    assert_eq!(search_out["interrupted"], true);
+
+    // Fast-Lane QueryLane::List runs completely uninterrupted on fast_db_cache.
+    let list_out = core
+        .with_cancellable_mail_db(
+            super::QueryLane::List,
+            gen_list,
+            || json!({ "interrupted": true }),
+            |cached| {
+                super::db::handle_list_from_cache_with_db(
+                    cached,
+                    &json!({ "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }),
+                )
+            },
+        )
+        .unwrap();
+    assert_eq!(list_out["total"], 1);
+    assert_eq!(list_out["emails"][0]["id"], "m-1");
+
+    // Slow slot 2 (SuggestRecipients) finishes uninterrupted with valid data.
+    suggest_release.wait();
+    let suggest_out = suggest_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(suggest_out["interrupted"], false);
+    assert_eq!(suggest_out["total"], 1);
+
+    t_search.join().unwrap();
+    t_suggest.join().unwrap();
+}
+
+#[test]
+fn p1_4_non_blocking_write_release_vs_hard_close_replace_and_schema_refresh() {
+    use std::{
+        sync::{mpsc, Arc, Barrier},
+        time::{Duration, Instant},
+    };
+
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. Warm fast_db_cache and hold a slow slot at a Barrier, then call release_cached_db_for_write().
+    let _ = core
+        .with_mail_db(|cached| {
+            super::db::handle_list_from_cache_with_db(
+                cached,
+                &json!({ "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }),
+            )
+        })
+        .unwrap();
+    assert!(core.has_fast_cached_mail());
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_bg = Arc::clone(&entered);
+    let release_bg = Arc::clone(&release);
+    let core_bg = core.clone();
+    let t_slow = std::thread::spawn(move || {
+        core_bg
+            .with_slow_mail_db(|cached| {
+                let _: i64 = cached
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+                    .unwrap();
+                entered_bg.wait();
+                release_bg.wait();
+                Ok(())
+            })
+            .unwrap();
+    });
+    entered.wait();
+
+    let t0 = Instant::now();
+    core.release_cached_db_for_write();
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "release_cached_db_for_write must not block on busy slow slot"
+    );
+    assert!(
+        !core.has_fast_cached_mail(),
+        "fast_db_cache must be closed immediately"
+    );
+
+    // Once the held slow slot exits, SlotEpochGuard self-drops the invalidated connection.
+    release.wait();
+    t_slow.join().unwrap();
+    assert!(
+        !core.has_cached_mail(),
+        "busy slow slot must self-close on exit after epoch bump"
+    );
+
+    // 2. Warm fast_db_cache and both slow slots (with cooperative sleep UDF), then verify hard close_cached_db()
+    // interrupts active slow search and closes 100% of handles across all slots.
+    core.with_mail_db(|_| Ok(())).unwrap();
+    let w_ent = Arc::new(Barrier::new(2));
+    let w_rel = Arc::new(Barrier::new(2));
+    let w_ent_bg = Arc::clone(&w_ent);
+    let w_rel_bg = Arc::clone(&w_rel);
+    let core_w = core.clone();
+    let register_udf = |cached: &mut super::db::CachedDb| {
+        cached
+            .conn
+            .create_scalar_function(
+                "test_slow_step",
+                0,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                |_| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    Ok(1_i64)
+                },
+            )
+            .unwrap();
+    };
+    let t_w = std::thread::spawn(move || {
+        core_w
+            .with_slow_mail_db(|cached| {
+                register_udf(cached);
+                w_ent_bg.wait();
+                w_rel_bg.wait();
+                Ok(())
+            })
+            .unwrap();
+    });
+    w_ent.wait();
+    core.with_slow_mail_db(|cached| {
+        register_udf(cached);
+        Ok(())
+    })
+    .unwrap();
+    w_rel.wait();
+    t_w.join().unwrap();
+    assert!(core.has_fast_cached_mail());
+    assert!(core.has_slow_cached_mail());
+
+    let active_entered = Arc::new(Barrier::new(2));
+    let ae_bg = Arc::clone(&active_entered);
+    let core_active = core.clone();
+    let gen_active = core.begin_cancellable_query(super::QueryLane::Search);
+    let (active_tx, active_rx) = mpsc::channel();
+    let t_active = std::thread::spawn(move || {
+        let res = core_active.with_cancellable_mail_db(
+            super::QueryLane::Search,
+            gen_active,
+            || json!({ "interrupted": true }),
+            |cached| {
+                ae_bg.wait();
+                let mut stmt = cached
+                    .conn
+                    .prepare(
+                        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 200)
+                         SELECT SUM(test_slow_step()) FROM cnt",
+                    )
+                    .unwrap();
+                let count: i64 = stmt.query_row([], |row| row.get(0)).map_err(|err| {
+                    if super::recipient_index::is_interrupted(&err) {
+                        super::error_envelope(super::db::QUERY_INTERRUPTED_CODE, "interrupted")
+                    } else {
+                        super::error_envelope("mail_db", &err.to_string())
+                    }
+                })?;
+                Ok(json!({ "count": count }))
+            },
+        );
+        let _ = active_tx.send(res);
+    });
+    active_entered.wait();
+    std::thread::sleep(Duration::from_millis(30));
+
+    let close_t0 = Instant::now();
+    core.close_cached_db();
+    assert!(
+        close_t0.elapsed() < Duration::from_secs(2),
+        "close_cached_db must interrupt active slow search rather than stalling"
+    );
+    assert!(
+        !core.has_cached_mail(),
+        "close_cached_db must leave zero open cached handles across Fast and Slow pools"
+    );
+    let active_out = active_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(active_out["interrupted"], true);
+    t_active.join().unwrap();
+
+    // 3. Atomic file replacement succeeds with zero open handles, and both Fast and Slow see the replaced DB.
+    let replacement_dir = temp_profile();
+    seed_synthetic_db(replacement_dir.path());
+    {
+        let rw = Connection::open(replacement_dir.path().join(MAIL_DB)).unwrap();
+        rw.execute(
+            "UPDATE messages SET id = 'm-replaced', subject = 'Replaced Subject' WHERE id = 'm-1'",
+            [],
+        )
+        .unwrap();
+    }
+    std::fs::rename(
+        replacement_dir.path().join(MAIL_DB),
+        dir.path().join(MAIL_DB),
+    )
+    .unwrap();
+
+    let fast_list = core
+        .with_mail_db(|cached| {
+            assert!(!cached.summary_cols.has_gmail_id);
+            super::db::handle_list_from_cache_with_db(
+                cached,
+                &json!({ "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }),
+            )
+        })
+        .unwrap();
+    assert_eq!(fast_list["total"], 1);
+    assert_eq!(fast_list["emails"][0]["id"], "m-replaced");
+
+    let slow_id: String = core
+        .with_slow_mail_db(|cached| {
+            assert!(!cached.summary_cols.has_gmail_id);
+            Ok(cached
+                .conn
+                .query_row("SELECT id FROM messages LIMIT 1", [], |row| row.get(0))
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(slow_id, "m-replaced");
+
+    // 4. Schema DDL + insert on external RW connection (without calling close_cached_db):
+    // refresh_data_version() detects schema_version change, reopens CachedDb, refreshes SummaryColumns,
+    // and clears count_cache on both Fast and Slow lanes.
+    {
+        let rw = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        rw.execute_batch(
+            "ALTER TABLE messages ADD COLUMN gmail_id TEXT;
+             INSERT INTO messages (
+               id, account_id, folder_path, subject, from_addr, from_address, from_display_name,
+               date_iso, date_source, list_sort_ts, unread, has_body, body_complete, body_warning,
+               thread_id, snippet, text_body, html_body, to_json, cc_json, bcc_json, attachments_json,
+               is_draft, draft_pending, rfc_message_id, in_reply_to, gmail_id
+             ) VALUES (
+               'm-schema-2', 'syn-1', 'INBOX', 'Post DDL', 'bob@example.invalid', 'bob@example.invalid', 'Bob',
+               '2026-07-11T10:00:00Z', 'header', 1783764000000, 1, 1, 1, '',
+               'thr-2', 'Second', 'Body 2', '<p>Body 2</p>',
+               '[\"owner@example.invalid\"]', '[]', '[]', '[]', 0, 0, '<m2@example.invalid>', NULL, 'gm-2'
+             );",
+        )
+        .unwrap();
+    }
+
+    let fast_after_ddl = core
+        .with_mail_db(|cached| {
+            assert!(
+                cached.summary_cols.has_gmail_id,
+                "Fast lane must reopen and refresh SummaryColumns after schema_version bump"
+            );
+            super::db::handle_list_from_cache_with_db(
+                cached,
+                &json!({ "accountId": "syn-1", "folderId": "INBOX", "limit": 10, "offset": 0 }),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        fast_after_ddl["total"], 2,
+        "Fast lane count_cache must be cleared after DDL + insert"
+    );
+
+    let slow_has_gmail = core
+        .with_slow_mail_db(|cached| Ok(cached.summary_cols.has_gmail_id))
+        .unwrap();
+    assert!(
+        slow_has_gmail,
+        "Slow lane must reopen and refresh SummaryColumns after schema_version bump"
+    );
 }

@@ -163,15 +163,6 @@ pub fn native_dialog_spec(
             "mail:importGoogleOauth" if !has_non_null_field(p, &["json", "raw", "filePath"]) => {
                 return Some(NativeDialogKind::OpenJsonFile);
             }
-            "mail:exportLocalMessage"
-                if !has_non_null_field(p, &["filePath", "destination", "path"]) =>
-            {
-                return Some(NativeDialogKind::SaveFile {
-                    default_name: sanitize_panel_filename(p.get("filename"), "message.eml"),
-                    target_key: SaveTargetKey::FilePath,
-                    allow_cancelled_flag: true,
-                });
-            }
             "mail:exportLocalMbox"
                 if action == Some("save")
                     && !has_non_null_field(p, &["filePath", "destination", "path"]) =>
@@ -222,19 +213,27 @@ pub fn native_dialog_spec(
                 allow_cancelled_flag: true,
             })
         }
+        "mail:exportLocalMessage" => Some(NativeDialogKind::SaveFile {
+            default_name: sanitize_panel_filename(p.get("filename"), "message.eml"),
+            target_key: SaveTargetKey::FilePath,
+            allow_cancelled_flag: true,
+        }),
         _ => None,
     }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn sanitize_unhandled_timeline_export_request(channel: &str, request: &Value) -> Value {
-    if channel != "timeline:export" {
-        return request.clone();
-    }
+    let keys: &[&str] = match channel {
+        "timeline:export" => &["targetPath", "path"],
+        "mail:exportLocalMessage" => &["filePath", "destination", "path"],
+        _ => return request.clone(),
+    };
     let mut next_req = request.clone();
     if let Some(payload) = next_req.get_mut("payload").and_then(Value::as_object_mut) {
-        payload.remove("targetPath");
-        payload.remove("path");
+        for key in keys {
+            payload.remove(*key);
+        }
     }
     next_req
 }
@@ -337,6 +336,9 @@ pub fn apply_dialog_outcome(
             next_payload.remove("canceled");
         }
         (_, NativeDialogOutcome::Cancelled) => {
+            for key in ["filePath", "destination", "path", "targetPath"] {
+                next_payload.remove(key);
+            }
             next_payload.insert("cancelled".to_owned(), json!(true));
         }
         (
@@ -393,8 +395,14 @@ pub fn apply_dialog_outcome(
             let clean = normalize_clean_path(&path)
                 .and_then(|p| p.to_str().map(str::to_owned))
                 .ok_or_else(|| "Refusing to write to a symbolic or hard link.".to_owned())?;
-            if *target_key == SaveTargetKey::TargetPath {
-                next_payload.remove("path");
+            match target_key {
+                SaveTargetKey::TargetPath => {
+                    next_payload.remove("path");
+                }
+                SaveTargetKey::FilePath => {
+                    next_payload.remove("destination");
+                    next_payload.remove("path");
+                }
             }
             if !allow_cancelled_flag {
                 next_payload.remove("cancelled");
@@ -1313,6 +1321,151 @@ mod tests {
         .unwrap();
         assert!(tl_bypass_cancelled["payload"].get("targetPath").is_none());
         assert!(tl_bypass_cancelled["payload"].get("path").is_none());
+    }
+
+    #[test]
+    fn reader_save_eml_gate_and_path_stripping_match_design() {
+        let local_payload = json!({
+            "accountId": "__morrow_local__",
+            "emailId": "local-message:1",
+            "filename": "Quarterly:Report?.eml"
+        });
+        assert_eq!(
+            native_dialog_spec(
+                Window::Reader,
+                "invoke",
+                "mail:exportLocalMessage",
+                &local_payload
+            ),
+            Some(NativeDialogKind::SaveFile {
+                default_name: "Quarterly_Report_.eml".to_owned(),
+                target_key: SaveTargetKey::FilePath,
+                allow_cancelled_flag: true,
+            })
+        );
+        assert_eq!(
+            native_dialog_spec(
+                Window::Main,
+                "invoke",
+                "mail:exportLocalMessage",
+                &local_payload
+            ),
+            Some(NativeDialogKind::SaveFile {
+                default_name: "Quarterly_Report_.eml".to_owned(),
+                target_key: SaveTargetKey::FilePath,
+                allow_cancelled_flag: true,
+            })
+        );
+        for forbidden_win in [
+            Window::Compose,
+            Window::Translate,
+            Window::ReceiptPdf,
+            Window::AiSetup,
+        ] {
+            assert!(
+                native_dialog_spec(
+                    forbidden_win,
+                    "invoke",
+                    "mail:exportLocalMessage",
+                    &local_payload
+                )
+                .is_none(),
+                "{forbidden_win:?} must not open native Save dialog for mail:exportLocalMessage"
+            );
+        }
+        assert!(native_dialog_spec(
+            Window::Reader,
+            "invoke",
+            "mail:exportLocalMbox",
+            &json!({ "accountId": "__morrow_local__", "action": "save" })
+        )
+        .is_none());
+        assert!(native_dialog_spec(
+            Window::Reader,
+            "invoke",
+            "mail:exportLocalMessage",
+            &json!({
+                "accountId": "__morrow_local__",
+                "emailId": "local-message:1",
+                "cancelled": true,
+                "filePath": r"C:\Users\ada\evil.eml"
+            })
+        )
+        .is_none());
+
+        // Pre-filled filePath / destination / path MUST NOT bypass Save dialog on Main or Reader.
+        let bypass_attempt = json!({
+            "accountId": "__morrow_local__",
+            "emailId": "local-message:1",
+            "filePath": r"C:\Users\ada\evil-filepath.eml",
+            "destination": r"C:\Users\ada\evil-dest.eml",
+            "path": r"C:\Users\ada\evil-path.eml",
+        });
+        for window in [Window::Main, Window::Reader] {
+            let forced_spec = native_dialog_spec(
+                window,
+                "invoke",
+                "mail:exportLocalMessage",
+                &bypass_attempt,
+            )
+            .expect("pre-filled path must still open native Save dialog");
+            let cancelled = apply_dialog_outcome(
+                &forced_spec,
+                &json!({
+                    "operation": "invoke",
+                    "channel": "mail:exportLocalMessage",
+                    "payload": bypass_attempt.clone()
+                }),
+                NativeDialogOutcome::Cancelled,
+            )
+            .unwrap();
+            assert_eq!(cancelled["payload"]["cancelled"], true);
+            for key in ["filePath", "destination", "path", "targetPath"] {
+                assert!(
+                    cancelled["payload"].get(key).is_none(),
+                    "cancelled mail:exportLocalMessage leaked {key}: {cancelled}"
+                );
+            }
+
+            let tmp = tempfile::Builder::new()
+                .prefix("morrow-eml-gate-")
+                .tempdir()
+                .unwrap();
+            let chosen_path = tmp.path().join("chosen.eml");
+            let confirmed = apply_dialog_outcome(
+                &forced_spec,
+                &json!({
+                    "operation": "invoke",
+                    "channel": "mail:exportLocalMessage",
+                    "payload": bypass_attempt.clone()
+                }),
+                NativeDialogOutcome::SinglePath(chosen_path),
+            )
+            .unwrap();
+            let chosen_str = confirmed["payload"]["filePath"].as_str().unwrap();
+            assert!(
+                chosen_str.ends_with("chosen.eml"),
+                "expected dialog path, got {chosen_str}"
+            );
+            assert!(confirmed["payload"].get("destination").is_none());
+            assert!(confirmed["payload"].get("path").is_none());
+        }
+
+        let sanitized = sanitize_unhandled_timeline_export_request(
+            "mail:exportLocalMessage",
+            &json!({
+                "operation": "invoke",
+                "channel": "mail:exportLocalMessage",
+                "payload": bypass_attempt
+            }),
+        );
+        for key in ["filePath", "destination", "path"] {
+            assert!(
+                sanitized["payload"].get(key).is_none(),
+                "unhandled fallthrough leaked {key}: {sanitized}"
+            );
+        }
+        assert_eq!(sanitized["payload"]["emailId"], "local-message:1");
     }
 
     #[test]

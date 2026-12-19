@@ -98,7 +98,7 @@ db.close()
   execFileSync("python3", ["-c", py, dbPath], { stdio: "inherit" });
 }
 
-function loadMacOsPreload(href, { reply } = {}) {
+function loadMacOsPreload(href, { reply, disableFromBase64 = false, provideAtob = false } = {}) {
   const preload = ["rust/desktop-fixture/events.js", "rust/desktop-macos/src/preload.js"]
     .map(file => fs.readFileSync(path.join(root, file), "utf8")).join("\n");
   const listeners = new Map();
@@ -125,7 +125,10 @@ function loadMacOsPreload(href, { reply } = {}) {
     },
   };
   window.top = window;
-  vm.runInNewContext(preload, { window, location: { href }, reportError: assert.fail });
+  const prefix = disableFromBase64 ? "delete Uint8Array.fromBase64;\n" : "";
+  const sandbox = { window, location: { href }, reportError: assert.fail };
+  if (provideAtob) sandbox.atob = atob;
+  vm.runInNewContext(prefix + preload, sandbox);
   return { window, calls };
 }
 
@@ -241,6 +244,84 @@ async function checkMacOsPreload() {
     filename: "big.bin", mimeType: "application/octet-stream", fileBytes: bigBytes,
   });
   assert.ok(Buffer.from(composeDoc.calls.at(-1).payload.fileBytes, "base64").equals(Buffer.from(bigBytes)));
+
+  // Verify channel-scoped Base64 -> Uint8Array hydration, fail-closed rejection, and non-binary passthrough
+  const bigB64 = Buffer.from(bigBytes).toString("base64");
+  for (const tier of [
+    { name: "native", disableFromBase64: false, provideAtob: true },
+    { name: "atob", disableFromBase64: true, provideAtob: true },
+    { name: "table", disableFromBase64: true, provideAtob: false },
+  ]) {
+    const rawEnvelope = { type: "Buffer", encoding: "base64", data: "SGVsbG8=" };
+    const decodeDoc = loadMacOsPreload(entry, {
+      ...tier,
+      reply(body) {
+        if (body.channel === "mail:fetchAttachmentBytes") {
+          if (body.payload?.mode === "big") {
+            return { success: true, data: { type: "Buffer", encoding: "base64", data: bigB64 } };
+          }
+          if (body.payload?.mode === "empty") {
+            return { success: true, data: { type: "Buffer", encoding: "base64", data: "" } };
+          }
+          if (body.payload?.mode === "legacy") {
+            return { success: true, data: { type: "Buffer", data: [9, 8] } };
+          }
+          if (body.payload?.mode === "bad") {
+            return { success: true, data: { type: "Buffer", encoding: "base64", data: "!!!bad!!!" } };
+          }
+          return { success: true, data: rawEnvelope };
+        }
+        if (body.channel === "mail:prepareDraft") {
+          return {
+            success: true,
+            data: {
+              subject: "Re: Hi",
+              attachments: [
+                { filename: "a.bin", bytes: { type: "Buffer", encoding: "base64", data: "AQID" } },
+                { filename: "legacy.bin", bytes: { type: "Buffer", data: [4, 5] } },
+              ],
+            },
+          };
+        }
+        if (body.channel === "mail:openEmail") {
+          return { success: true, data: { type: "Buffer", encoding: "base64", data: "SGVsbG8=" } };
+        }
+        return { success: true };
+      },
+    });
+    const hydrated = await decodeDoc.window.morrow.invoke("mail:fetchAttachmentBytes", { mode: "small" });
+    assert.equal(Object.prototype.toString.call(hydrated.data), "[object Uint8Array]", tier.name);
+    assert.deepEqual(Array.from(hydrated.data), [72, 101, 108, 108, 111], tier.name);
+    assert.equal(rawEnvelope.data, "SGVsbG8=", "preload must not mutate original reply envelope");
+
+    const bigReply = await decodeDoc.window.morrow.invoke("mail:fetchAttachmentBytes", { mode: "big" });
+    assert.equal(Object.prototype.toString.call(bigReply.data), "[object Uint8Array]", tier.name);
+    assert.ok(Buffer.from(bigReply.data).equals(Buffer.from(bigBytes)), `big decode mismatch (${tier.name})`);
+
+    const emptyReply = await decodeDoc.window.morrow.invoke("mail:fetchAttachmentBytes", { mode: "empty" });
+    assert.equal(Object.prototype.toString.call(emptyReply.data), "[object Uint8Array]", tier.name);
+    assert.equal(emptyReply.data.byteLength, 0, tier.name);
+
+    const legacyReply = await decodeDoc.window.morrow.invoke("mail:fetchAttachmentBytes", { mode: "legacy" });
+    assert.deepEqual(legacyReply, { success: true, data: { type: "Buffer", data: [9, 8] } }, tier.name);
+
+    await assert.rejects(
+      decodeDoc.window.morrow.invoke("mail:fetchAttachmentBytes", { mode: "bad" }),
+      /Invalid base64 attachment payload/,
+      tier.name,
+    );
+
+    const draftReply = await decodeDoc.window.morrow.invoke("mail:prepareDraft", {});
+    assert.equal(Object.prototype.toString.call(draftReply.data.attachments[0].bytes), "[object Uint8Array]", tier.name);
+    assert.deepEqual(Array.from(draftReply.data.attachments[0].bytes), [1, 2, 3], tier.name);
+    assert.deepEqual(draftReply.data.attachments[1].bytes, { type: "Buffer", data: [4, 5] }, tier.name);
+
+    const nonBinary = await decodeDoc.window.morrow.invoke("mail:openEmail", {});
+    assert.deepEqual(nonBinary, {
+      success: true,
+      data: { type: "Buffer", encoding: "base64", data: "SGVsbG8=" },
+    }, `non-binary channel must pass through untouched (${tier.name})`);
+  }
 }
 
 async function main() {

@@ -22,6 +22,38 @@ static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static LITERAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{([0-9]+)\+?\}$").unwrap());
+static STANDALONE_LITERAL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\{([0-9]+)\+?\}$").unwrap());
+
+fn valid_iso_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = value[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = value[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = value[8..10].parse::<u32>() else {
+        return false;
+    };
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Vacation {
@@ -62,18 +94,50 @@ pub fn parse_vacation(script: &str) -> Option<Vacation> {
     } else {
         (normalized.strip_prefix(DATED)?, true)
     };
-    let dates: Vec<_> = DATES.captures_iter(body).take(3).collect();
-    let command = if dated {
-        if !(1..=2).contains(&dates.len()) {
+    let (start, end, command) = if dated {
+        let caps = BLOCK.captures(body)?;
+        let block_match = caps.get(1)?;
+        let header = &body[..block_match.start()];
+        let expected_dates = if header.starts_with("if allof (") {
+            2
+        } else {
+            1
+        };
+        let dates: Vec<_> = DATES.captures_iter(header).collect();
+        if dates.len() != expected_dates {
             return None;
         }
-        let block = BLOCK.captures(body)?.get(1)?.as_str();
-        block.strip_prefix("  ").unwrap_or(block)
+        let mut start = None;
+        let mut end = None;
+        for m in &dates {
+            let op = &m[1];
+            let raw_date = &m[2];
+            if !valid_iso_date(raw_date) {
+                return None;
+            }
+            let iso = format!("{raw_date}T00:00:00.000Z");
+            match op {
+                "ge" => {
+                    if start.replace(iso).is_some() {
+                        return None;
+                    }
+                }
+                "lt" => {
+                    if end.replace(iso).is_some() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let block = block_match.as_str();
+        (
+            start.unwrap_or_default(),
+            end.unwrap_or_default(),
+            block.strip_prefix("  ").unwrap_or(block),
+        )
     } else {
-        if !dates.is_empty() {
-            return None;
-        }
-        body
+        (String::new(), String::new(), body)
     };
     let mut rest = command.strip_prefix("vacation :days 1 ")?;
     let mut subject = String::new();
@@ -110,19 +174,12 @@ pub fn parse_vacation(script: &str) -> Option<Vacation> {
         }
         message
     };
-    let date = |op| {
-        dates
-            .iter()
-            .find(|m| &m[1] == op)
-            .map(|m| format!("{}T00:00:00.000Z", &m[2]))
-            .unwrap_or_default()
-    };
     Some(Vacation {
         mode: if dated { "scheduled" } else { "always" },
         subject,
         message,
-        start: date("ge"),
-        end: date("lt"),
+        start,
+        end,
     })
 }
 
@@ -168,6 +225,7 @@ pub fn parse_response(source: &[u8]) -> Result<Response, ResponseError> {
         rest = &rest[end + 2..];
         let is_terminal = terminal(&line);
         if let Some(matched) = LITERAL.captures(&line) {
+            let leading_literal = matched.get(0).is_some_and(|m| m.start() == 0);
             let length: usize = matched[1]
                 .parse()
                 .map_err(|_| ResponseError::OversizedScript)?;
@@ -192,6 +250,30 @@ pub fn parse_response(source: &[u8]) -> Result<Response, ResponseError> {
                     consumed: source.len() - rest.len(),
                 });
             }
+            if !rest.starts_with(b"\r\n") {
+                if rest.is_empty() || rest == b"\r" {
+                    return Err(ResponseError::Incomplete);
+                }
+                if leading_literal && rest.starts_with(b" ") {
+                    let Some(tail_end) = rest.windows(2).position(|pair| pair == b"\r\n") else {
+                        return Err(if rest.len() > 8192 {
+                            ResponseError::InvalidResponse
+                        } else {
+                            ResponseError::Incomplete
+                        });
+                    };
+                    let tail = String::from_utf8_lossy(&rest[..tail_end]);
+                    let valid_continuation = tail == " ACTIVE"
+                        || (tail.starts_with(" \"")
+                            && quoted(&tail[1..]).is_some_and(|(_, after)| after.is_empty()))
+                        || STANDALONE_LITERAL.is_match(&tail[1..]);
+                    if !valid_continuation {
+                        return Err(ResponseError::InvalidResponse);
+                    }
+                } else {
+                    return Err(ResponseError::InvalidResponse);
+                }
+            }
         } else {
             lines.push(line.into_owned());
             if is_terminal {
@@ -213,18 +295,45 @@ pub struct Script {
 
 /// Interpret the LISTSCRIPTS payload, rejecting unreadable rows.
 pub fn parse_scripts(lines: &[String]) -> Option<Vec<Script>> {
-    lines
-        .iter()
-        .filter(|line| !terminal(line))
-        .map(|line| {
-            let (name, tail) = quoted(line)?;
-            match tail {
-                "" | " ACTIVE" => Some(Script {
-                    name,
-                    active: !tail.is_empty(),
-                }),
-                _ => None,
+    let mut scripts = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = &lines[i];
+        if terminal(line) {
+            i += if LITERAL.is_match(line) { 2 } else { 1 };
+            continue;
+        }
+        if let Some(matched) = STANDALONE_LITERAL.captures(line) {
+            let length: usize = matched[1].parse().ok()?;
+            if length > MAX_SCRIPT {
+                return None;
             }
-        })
-        .collect()
+            let name = lines.get(i + 1)?;
+            if name.len() != length {
+                return None;
+            }
+            let tail = lines.get(i + 2)?;
+            let active = match tail.as_str() {
+                "" => false,
+                " ACTIVE" => true,
+                _ => return None,
+            };
+            scripts.push(Script {
+                name: name.clone(),
+                active,
+            });
+            i += 3;
+            continue;
+        }
+        let (name, tail) = quoted(line)?;
+        match tail {
+            "" | " ACTIVE" => scripts.push(Script {
+                name,
+                active: !tail.is_empty(),
+            }),
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(scripts)
 }

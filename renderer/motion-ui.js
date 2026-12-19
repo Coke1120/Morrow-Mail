@@ -15,7 +15,7 @@ const SUBTLE_MENU_PULSE = ".mail-view-menu button, .mail-column-menu button, .or
 let sequence = 0;
 
 function reduced() {
-  return media.matches;
+  return media.matches || (typeof document !== "undefined" && document.documentElement?.dataset?.reducedMotion === "1");
 }
 
 function token(el) {
@@ -306,7 +306,7 @@ function currentPressScale(el, fallback) {
 function pressDownButton(el) {
   if (!isInteractiveButton(el) || reduced()) return;
   cancelPendingRelease(el);
-  const downScale = isSubtleMenuButton(el) ? 0.975 : 0.945;
+  const downScale = isSubtleMenuButton(el) ? 0.982 : 0.965;
   reset(el);
   token(el);
   try {
@@ -323,8 +323,8 @@ function releasePressButton(el) {
     reset(el);
     return;
   }
-  const fromScale = currentPressScale(el, isSubtleMenuButton(el) ? 0.975 : 0.945);
-  run(el, { scale: [fromScale, 1] }, { type: spring, visualDuration: 0.16, bounce: 0.18 });
+  const fromScale = currentPressScale(el, isSubtleMenuButton(el) ? 0.982 : 0.965);
+  run(el, { scale: [fromScale, 1] }, { type: spring, visualDuration: 0.16, bounce: 0.12 });
 }
 
 function pulseButton(el) {
@@ -334,11 +334,11 @@ function pulseButton(el) {
   if (previousTimer) clearTimeout(previousTimer);
   el.classList.remove("is-btn-activated");
   const subtle = isSubtleMenuButton(el);
-  const fromScale = subtle ? 0.975 : 0.945;
+  const fromScale = subtle ? 0.982 : 0.965;
   run(
     el,
     { scale: [fromScale, 1] },
-    { type: spring, visualDuration: subtle ? 0.16 : 0.22, bounce: subtle ? 0.12 : 0.26 },
+    { type: spring, visualDuration: subtle ? 0.14 : 0.18, bounce: subtle ? 0.08 : 0.14 },
   );
   const start = () => {
     if (!el.isConnected || reduced()) return;

@@ -2193,7 +2193,7 @@ function paintMailColumnWidthValues(handles, saved) {
 }
 function applyMailColumnWidths(list = $("message-list"), deferMeasurements = false) {
   if (mailColumnMeasureFrame !== null) {
-    window.cancelAnimationFrame(mailColumnMeasureFrame);
+    if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(mailColumnMeasureFrame);
     mailColumnMeasureFrame = null;
   }
   if (!list) return;
@@ -2212,15 +2212,17 @@ function applyMailColumnWidths(list = $("message-list"), deferMeasurements = fal
   list.style.setProperty("--mail-columns", visible.map(key => Object.hasOwn(saved, key) ? saved[key] + "px" : defaults[key]).join(" "));
   list.style.setProperty("--mail-columns-min", (visible.reduce((sum, key) => sum + (saved[key] ?? minWidths[key]), 54) + (visible.length - 1) * 10) + "px");
   const handles = [...list.querySelectorAll("[data-resize-column]")];
-  if (!deferMeasurements) {
+  if (!deferMeasurements || typeof window.requestAnimationFrame !== "function") {
     paintMailColumnWidthValues(handles, saved);
     return;
   }
   paintMailColumnWidthValues(handles.filter(handle => Object.hasOwn(saved, handle.dataset.resizeColumn)), saved);
+  const automaticHandles = handles.filter(handle => !Object.hasOwn(saved, handle.dataset.resizeColumn));
+  if (!automaticHandles.length) return;
   // Layout can settle between frames before measuring the automatic columns.
   mailColumnMeasureFrame = window.requestAnimationFrame(() => {
     mailColumnMeasureFrame = null;
-    paintMailColumnWidthValues(handles.filter(handle => !Object.hasOwn(saved, handle.dataset.resizeColumn)), saved);
+    paintMailColumnWidthValues(automaticHandles, saved);
   });
 }
 async function loadMailColumnWidths() {
@@ -2630,7 +2632,7 @@ function paintMailListColumns(list) {
     button.title = state.outbox ? "Outbox uses scheduled send order. Right-click a header to change the layout." : "Click to sort by " + button.dataset.label.toLowerCase() + "." + sortHelp + " Drag to reorder, or press Alt + Left / Right.";
     button.setAttribute("aria-label", button.dataset.label + (active ? (ascending ? ", ascending. Sort descending" : ", descending. Sort ascending") : ". Sort " + (timestampColumn ? "descending" : "ascending")) + sortHelp);
   }
-  applyMailColumnWidths(list);
+  applyMailColumnWidths(list, true);
   return header;
 }
 
@@ -3729,7 +3731,7 @@ function confirmsBefore(channel) {
     || channel === "mail:moveFolder";
 }
 
-function calendarMode(payload) {
+function calendarMode(payload, year, month) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload.api !== true) {
     return {
       mode: "needs-auth",
@@ -3738,7 +3740,9 @@ function calendarMode(payload) {
       calendars: [],
     };
   }
-  const events = (Array.isArray(payload.events) ? payload.events : []).filter((event) => event && event.id && event.start);
+  const filterMonth = Number.isInteger(year) && Number.isInteger(month) && month >= 0 && month <= 11;
+  const events = (Array.isArray(payload.events) ? payload.events : [])
+    .filter((event) => event && event.id && event.start && (!filterMonth || eventCoversMonth(event, year, month)));
   const calendars = (Array.isArray(payload.calendars) ? payload.calendars : []).filter((calendar) => calendar && calendar.id);
   return { mode: events.length ? "events" : "empty", reason: "", events, calendars };
 }
@@ -3770,8 +3774,8 @@ function calendarConnection(status, account, listed, reauthorize = false) {
   };
 }
 
-function calendarView(payload) {
-  const mode = calendarMode(payload);
+function calendarView(payload, year, month) {
+  const mode = calendarMode(payload, year, month);
   if (mode.mode === "needs-auth") {
     const hostMessage = mode.reason === "error" && payload && payload.message ? String(payload.message) : "";
     return {
@@ -3857,6 +3861,30 @@ function eventCoversDay(event, key) {
   return startKey === key;
 }
 
+function eventCoversMonth(event, year, month) {
+  const searchApi = globalThis.morrowCalendarSearch || (typeof window === "object" ? window?.morrowCalendarSearch : null);
+  if (searchApi && typeof searchApi.eventCoversMonth === "function") {
+    return searchApi.eventCoversMonth(event, year, month);
+  }
+  if (!event || !event.start || !Number.isInteger(year) || !Number.isInteger(month) || month < 0 || month > 11) return false;
+  const first = new Date(year, month, 1);
+  const after = new Date(year, month + 1, 1);
+  const firstStamp = dayKey(year, month, 1);
+  const afterStamp = dayKey(after.getFullYear(), after.getMonth(), after.getDate());
+  if (event.allDay) {
+    const startDay = String(event.start).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDay)) return false;
+    const endDay = String(event.end || "").slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(endDay) && endDay > startDay) return startDay < afterStamp && endDay > firstStamp;
+    return startDay >= firstStamp && startDay < afterStamp;
+  }
+  const startMs = Date.parse(event.start);
+  if (!Number.isFinite(startMs)) return false;
+  const endMs = Date.parse(event.end);
+  if (Number.isFinite(endMs) && endMs > startMs) return startMs < after.getTime() && endMs > first.getTime();
+  return startMs >= first.getTime() && startMs < after.getTime();
+}
+
 function allDayContinues(event, key) {
   if (!event || !event.allDay || !key) return false;
   const startKey = eventDay(event);
@@ -3900,7 +3928,21 @@ function formatEventDetailWhen(event) {
   }
   const startMs = Date.parse(event.start);
   if (!Number.isFinite(startMs)) return formatEventWhen(event);
-  const date = displayStamp(new Date(startMs), "date", { weekday: true });
+  const startDate = new Date(startMs);
+  const endMs = Date.parse(event.end);
+  if (Number.isFinite(endMs) && endMs > startMs) {
+    const endDate = new Date(endMs);
+    if (localDateStamp(startDate) !== localDateStamp(endDate)) {
+      const startDay = displayStamp(startDate, "date", { weekday: true });
+      const endDay = displayStamp(endDate, "date", { weekday: true });
+      const startTime = clockLabel(event.start);
+      const endTime = clockLabel(event.end);
+      const startPart = startTime ? startDay + " · " + startTime : startDay;
+      const endPart = endTime ? endDay + " · " + endTime : endDay;
+      return startPart + " – " + endPart;
+    }
+  }
+  const date = displayStamp(startDate, "date", { weekday: true });
   const when = formatEventWhen(event);
   return when ? date + " · " + when : date;
 }
@@ -3912,8 +3954,10 @@ function eventChip(event) {
   return when ? `${when} ${title}` : title;
 }
 
-function agendaEvents(events) {
-  return (Array.isArray(events) ? events : []).slice().sort((left, right) => {
+function agendaEvents(events, year, month) {
+  const filterMonth = Number.isInteger(year) && Number.isInteger(month) && month >= 0 && month <= 11;
+  const rows = (Array.isArray(events) ? events : []).filter((event) => !filterMonth || eventCoversMonth(event, year, month));
+  return rows.slice().sort((left, right) => {
     return compareCalendarStarts(left, right);
   });
 }
@@ -6400,8 +6444,20 @@ function applyDraftEvent(view, event) {
   return view;
 }
 
+let pendingConnectProfile = "";
+
+function setConnectProfileSelection(profile) {
+  const target = profile || "custom";
+  pendingConnectProfile = target;
+  const select = $("profile");
+  if (!select) return;
+  select.value = target;
+  if (select.value === target) pendingConnectProfile = "";
+}
+
 function fillPresets(cards) {
   const select = $("profile");
+  const preserved = select.value || pendingConnectProfile;
   select.replaceChildren();
   for (const card of cards) {
     const option = document.createElement("option");
@@ -6413,6 +6469,11 @@ function fillPresets(cards) {
   custom.value = "custom";
   custom.textContent = "Custom IMAP / SMTP";
   select.appendChild(custom);
+  if (preserved) {
+    if ([...select.options].some((option) => option.value === preserved)) select.value = preserved;
+    else select.value = "custom";
+  }
+  pendingConnectProfile = "";
   syncCustomFields();
 }
 
@@ -6458,7 +6519,8 @@ function yahooPasswordAccount(profile, email) {
 function syncPasswordHint() {
   const hint = $("password-hint");
   if (!hint) return;
-  const on = yahooPasswordAccount($("profile") && $("profile").value, $("email") && $("email").value);
+  const selectedProfile = ($("profile") && $("profile").value) || pendingConnectProfile;
+  const on = yahooPasswordAccount(selectedProfile, $("email") && $("email").value);
   hint.hidden = !on;
   hint.textContent = on
     ? "Yahoo needs an app password. In Yahoo Account Security, choose Generate app password, then paste it here. The regular account password is rejected."
@@ -6468,7 +6530,8 @@ function syncPasswordHint() {
 function syncCustomFields() {
   const custom = $("custom-fields");
   const profile = $("profile");
-  if (custom && profile) custom.hidden = profile.value !== "custom";
+  const selectedProfile = (profile && profile.value) || pendingConnectProfile;
+  if (custom && profile) custom.hidden = selectedProfile !== "custom";
   syncPasswordHint();
 }
 
@@ -6532,7 +6595,12 @@ function chooseYahoo() {
   clearDiscoveredEndpoints();
   discoveredProfile = "";
   const select = $("profile");
-  if (select && select.options && [...select.options].some((option) => option.value === "yahoo")) select.value = "yahoo";
+  if (select && select.options && [...select.options].some((option) => option.value === "yahoo")) {
+    select.value = "yahoo";
+    pendingConnectProfile = "";
+  } else if (select && (!select.options || !select.options.length)) {
+    pendingConnectProfile = "yahoo";
+  }
   syncCustomFields();
   setConnectStatus("Yahoo Mail uses your full email address and an app password.");
   const focus = $("email") && $("email").value.trim() ? $("password") : $("email");
@@ -13364,10 +13432,81 @@ function attachmentPreviewKind(file) {
 
 function attachmentBytes(data) {
   if (!data) return new Uint8Array();
-  if (data instanceof Uint8Array) return new Uint8Array(data);
+  if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   if (typeof data === "object" && data.type === "Buffer" && Array.isArray(data.data)) return Uint8Array.from(data.data);
+  if (typeof data === "object" && (data.encoding === "base64" || data.type === "Buffer") && typeof data.data === "string") {
+    let s = data.data;
+    if (!s.length) return new Uint8Array();
+    if (s.length % 4 !== 0 || /[-_\s]/.test(s)) {
+      s = s.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+      if (!s.length) return new Uint8Array();
+      if (s.length % 4 !== 0) {
+        if (s.includes("=") || s.length % 4 === 1) return new Uint8Array();
+        s += s.length % 4 === 2 ? "==" : "=";
+      }
+    }
+    if (typeof Uint8Array.fromBase64 === "function") {
+      try {
+        return Uint8Array.fromBase64(s);
+      } catch {
+        return new Uint8Array();
+      }
+    }
+    const len = s.length;
+    let pad = 0;
+    if (s.charCodeAt(len - 1) === 61) {
+      pad = 1;
+      if (len >= 2 && s.charCodeAt(len - 2) === 61) pad = 2;
+    }
+    const outLen = (len / 4) * 3 - pad;
+    if (typeof atob === "function") {
+      const out = new Uint8Array(outLen);
+      const chunkChars = 65536;
+      let offset = 0;
+      try {
+        for (let i = 0; i < len; i += chunkChars) {
+          const end = Math.min(i + chunkChars, len);
+          const bin = atob(s.slice(i, end));
+          const expected = end < len ? (chunkChars / 4) * 3 : outLen - offset;
+          if (bin.length !== expected) return new Uint8Array();
+          for (let j = 0; j < bin.length; j += 1) {
+            out[offset++] = bin.charCodeAt(j);
+          }
+        }
+      } catch {
+        return new Uint8Array();
+      }
+      return offset === outLen ? out : new Uint8Array();
+    }
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const table = new Int8Array(128).fill(-1);
+    for (let i = 0; i < alphabet.length; i += 1) {
+      table[alphabet.charCodeAt(i)] = i;
+    }
+    const out = new Uint8Array(outLen);
+    let outPos = 0;
+    for (let i = 0; i < len; i += 4) {
+      const c0 = s.charCodeAt(i);
+      const c1 = s.charCodeAt(i + 1);
+      const c2 = s.charCodeAt(i + 2);
+      const c3 = s.charCodeAt(i + 3);
+      const a = c0 < 128 ? table[c0] : -1;
+      const b = c1 < 128 ? table[c1] : -1;
+      const isLast = i + 4 === len;
+      const pad2 = isLast && pad === 2 && c2 === 61;
+      const pad3 = isLast && pad >= 1 && c3 === 61;
+      const c = pad2 ? 0 : (c2 < 128 ? table[c2] : -1);
+      const d = pad3 ? 0 : (c3 < 128 ? table[c3] : -1);
+      if ((a | b | c | d) < 0) return new Uint8Array();
+      const n = (a << 18) | (b << 12) | (c << 6) | d;
+      out[outPos++] = (n >> 16) & 255;
+      if (!pad2) out[outPos++] = (n >> 8) & 255;
+      if (!pad3) out[outPos++] = n & 255;
+    }
+    return out;
+  }
   return new Uint8Array();
 }
 
@@ -19887,7 +20026,7 @@ function onAccountsUpdated(payload) {
 }
 
 function connectPayload() {
-  const profile = $("profile").value;
+  const profile = $("profile").value || pendingConnectProfile;
   const payload = {
     profile,
     email: $("email").value.trim(),
@@ -20184,7 +20323,15 @@ function updateComposeSignatureNode(text, html) {
   const markup = String(html || "");
   let node = editor.querySelector("[data-compose-signature]");
   if (!next && !markup.trim()) {
-    if (node) node.remove();
+    if (node) {
+      const secondBr = node.previousSibling;
+      const firstBr = secondBr && secondBr.nodeName === "BR" ? secondBr.previousSibling : null;
+      if (firstBr && firstBr.nodeName === "BR") {
+        firstBr.remove();
+        secondBr.remove();
+      }
+      node.remove();
+    }
     return;
   }
   if (!node) {
@@ -20192,8 +20339,9 @@ function updateComposeSignatureNode(text, html) {
     // Formatting may wrap the quote in a span/blockquote. Insert before its
     // top-level container rather than assuming the quote is a direct child.
     while (quote && quote.parentNode !== editor) quote = quote.parentNode;
-    if (editor.childNodes.length) {
-      editor.insertBefore(document.createElement("br"), quote);
+    const prev = quote ? quote.previousSibling : editor.lastChild;
+    if (prev && !(prev.nodeName === "BR" && prev.previousSibling && prev.previousSibling.nodeName === "BR")) {
+      if (prev.nodeName !== "BR") editor.insertBefore(document.createElement("br"), quote);
       editor.insertBefore(document.createElement("br"), quote);
     }
     node = document.createElement("div");
@@ -20210,9 +20358,10 @@ function commitComposeSignature(previous, next, html) {
   const committed = commitPickerSignature(current, previous, next);
   if (body) body.value = committed.body;
   state.signatureText = committed.previous;
-  state.signatureHtml = next ? String(html || toHtml(next)) : "";
-  if (composeEditorLive() && signatureUntouched(current, previous)) {
+  state.signatureHtml = (next || String(html || "").trim()) ? String(html || toHtml(next)) : "";
+  if (composeEditorLive()) {
     updateComposeSignatureNode(next, state.signatureHtml);
+    if (!signatureUntouched(current, previous)) syncComposePlainFromEditor();
     return;
   }
   writeComposeBody(committed.body, "");
@@ -21742,14 +21891,22 @@ function setScheduledLoading(on) {
   list.replaceChildren(item);
 }
 
-function renderScheduled(rows) {
-  const list = $("scheduled");
-  const summary = $("scheduled-summary");
-  const reviewCount = rows.filter(row => ["unknown", "sent", "partial"].includes(row.status)).length;
+function scheduledNeedsReview(row) {
+  return !!row && ["unknown", "sent", "partial", "failed"].includes(row.status);
+}
+
+function paintScheduledReviewNotice(count) {
+  const reviewCount = Number(count) || 0;
   const attention = $("scheduled-review-count");
   if (attention) { attention.textContent = reviewCount ? ` (${reviewCount} need review)` : ""; attention.hidden = !reviewCount; }
   const open = $("scheduled-open");
   if (open) open.title = reviewCount ? "Check Sent and review saved delivery records. These messages will not resend automatically." : "Scheduled mail";
+}
+
+function renderScheduled(rows) {
+  const list = $("scheduled");
+  const summary = $("scheduled-summary");
+  paintScheduledReviewNotice(rows.filter(scheduledNeedsReview).length);
   if (!$("scheduled-dialog")?.open) return;
   const hadPending = !!list.querySelector(":scope > .scheduled-pending-item");
   setScheduledLoading(false);
@@ -21860,6 +22017,17 @@ function onSignatureChange() {
   if (state.composeQueued || state.composePending) return;
   const row = state.signatures.find((item) => String(item.id) === $("signature").value);
   const text = signaturePlain(row);
+  if (composeEditorLive()) {
+    const signature = $("compose-editor").querySelector("[data-compose-signature]");
+    if (signature) {
+      const sigText = plainFromComposeHtml(signature.innerHTML);
+      if (sigText) state.signatureText = sigText;
+      syncComposePlainFromEditor();
+    } else if (row) {
+      state.signatureText = "";
+      syncComposePlainFromEditor();
+    }
+  }
   commitComposeSignature(state.signatureText, text, row ? signatureMarkup(row) : "");
   paintComposeNote();
 }
@@ -24147,9 +24315,8 @@ async function readScheduled(request) {
       const more = $("scheduled-more");
       if (more) more.hidden = !scheduledMore;
     }
-    const attention = $("scheduled-review-count");
-    const reviews = Array.isArray(data) ? scheduledRows(rows).filter(row => ["unknown", "sent", "partial"].includes(row.status)).length : data.reviewCount;
-    if (attention) { attention.textContent = reviews ? ` (${reviews} need review)` : ""; attention.hidden = !reviews; }
+    const reviews = Array.isArray(data) ? scheduledRows(rows).filter(scheduledNeedsReview).length : data.reviewCount;
+    paintScheduledReviewNotice(reviews);
     const nav = $("folders");
     if (nav && typeof nav.querySelector === "function") applyOutboxChrome(nav.querySelector(".outbox-mail"));
     if (state.view === "mail" && state.outbox && request.outbox) {
@@ -24177,18 +24344,32 @@ async function readScheduled(request) {
       let bannerRows = Array.isArray(data)
         ? outboxRowsFrom(data)
         : (request.includeRows && request.outbox ? state.outboxRows : []);
-      if (!Array.isArray(data) && !request.outbox && state.outboxCount > 0) {
-        const outboxData = await call("mail:listScheduled", {
-          summary: true,
-          outbox: true,
-          includeRows: true,
-          offset: 0,
-          selectedId: "",
-          limit: 200,
-        });
-        if (gen !== scheduledGen) return;
-        const listedRows = Array.isArray(outboxData) ? outboxData : outboxData?.rows || [];
-        bannerRows = outboxRowsFrom(listedRows);
+      if (Array.isArray(data) && !request.outbox) {
+        state.outboxRows = bannerRows;
+        outboxMore = false;
+      } else if (!Array.isArray(data) && !request.outbox) {
+        if (state.outboxCount > 0) {
+          const outboxData = await call("mail:listScheduled", {
+            summary: true,
+            outbox: true,
+            includeRows: true,
+            offset: 0,
+            selectedId: "",
+            limit: 200,
+          });
+          if (gen !== scheduledGen) return;
+          const listedRows = Array.isArray(outboxData) ? outboxData : outboxData?.rows || [];
+          bannerRows = outboxRowsFrom(listedRows);
+          state.outboxRows = bannerRows;
+          outboxMore = !!outboxData?.hasMore;
+          if (!Array.isArray(outboxData) && typeof outboxData?.outboxTotal === "number") {
+            state.outboxCount = outboxData.outboxTotal;
+            if (nav && typeof nav.querySelector === "function") applyOutboxChrome(nav.querySelector(".outbox-mail"));
+          }
+        } else {
+          state.outboxRows = [];
+          outboxMore = false;
+        }
       }
       syncOutboxUndoBanner(bannerRows);
     }
@@ -25184,6 +25365,7 @@ async function undoOutboxItem(row) {
     recovered = await call("mail:cancelScheduled", { id: row.id, recoverDraft: true });
   } catch (error) {
     showStatus(error.message || "Delivery has started. It can no longer be canceled. Check Sent before retrying.", true);
+    loadScheduled({ invalidate: true }).catch(() => {});
     return;
   }
   state.outboxRows = (state.outboxRows || []).filter((item) => item && item.id !== row.id);
@@ -25202,6 +25384,7 @@ async function undoOutboxItem(row) {
     renderList();
     renderReader(false);
   }
+  loadScheduled({ invalidate: true }).catch(() => {});
   const status = "Send canceled. A recovery copy is saved in local Drafts; nothing sends automatically.";
   try {
     await resumeDraft({ id: recovered.emailId, accountId: recovered.accountId }, {
@@ -26661,27 +26844,36 @@ async function loadLook() {
   }
 }
 
+const DEFAULT_SHELL_PREF_CHANNELS = [
+  ...Object.keys(SHELL_PREFS),
+  "config:getTheme",
+  "morrow:configGetAccent",
+  "morrow:configGetTranslateTargetLanguage",
+  ...Object.keys(READER_PREFS),
+  "morrow:configGetSidebarCollapsedFolders",
+  "morrow:configGetSidebarAccountFoldersExpanded",
+  "morrow:configGetUndoSendDelaySeconds",
+  "morrow:configGetComposeQuoteWidth",
+  "morrow:configGetSyncHorizonDays",
+  "morrow:configGetMailNotificationPreview",
+  "morrow:configGetDefaultScheduleDelayMinutes",
+  "morrow:configGetLayoutPanes",
+  "morrow:configGetTimeFormat",
+  "morrow:configGetDateFormat",
+];
+
+// Main-shell boot already reads theme/accent via loadLook() and layout panes early.
+const BOOT_SHELL_PREFS = DEFAULT_SHELL_PREF_CHANNELS.filter(
+  (channel) => channel !== "config:getTheme"
+    && channel !== "morrow:configGetAccent"
+    && channel !== "morrow:configGetLayoutPanes"
+);
+
 async function loadShellPrefs(selectedChannels = null) {
   const expansionRevision = accountExpansionRevision;
   const shellEntries = Object.entries(SHELL_PREFS);
   const readerEntries = Object.entries(READER_PREFS);
-  const channels = Array.isArray(selectedChannels) ? selectedChannels : [
-    ...shellEntries.map(([channel]) => channel),
-    "config:getTheme",
-    "morrow:configGetAccent",
-    "morrow:configGetTranslateTargetLanguage",
-    ...readerEntries.map(([channel]) => channel),
-    "morrow:configGetSidebarCollapsedFolders",
-    "morrow:configGetSidebarAccountFoldersExpanded",
-    "morrow:configGetUndoSendDelaySeconds",
-    "morrow:configGetComposeQuoteWidth",
-    "morrow:configGetSyncHorizonDays",
-    "morrow:configGetMailNotificationPreview",
-    "morrow:configGetDefaultScheduleDelayMinutes",
-    "morrow:configGetLayoutPanes",
-    "morrow:configGetTimeFormat",
-    "morrow:configGetDateFormat",
-  ];
+  const channels = Array.isArray(selectedChannels) ? selectedChannels : DEFAULT_SHELL_PREF_CHANNELS;
   const settled = await Promise.allSettled(channels.map((channel) => api.invoke(channel)));
   const byChannel = new Map();
   let firstError = null;
@@ -26759,7 +26951,7 @@ async function loadShellPrefs(selectedChannels = null) {
   state.prefs = next;
   if (has("config:getTheme") || has("morrow:configGetAccent")) applyLook(next);
   if (has("morrow:configGetLayoutPanes")) applyLayoutPanes(next.layout);
-  if (has("morrow:configGetComposeQuoteWidth") || !selectedChannels) {
+  if (has("morrow:configGetComposeQuoteWidth") || !selectedChannels || selectedChannels === BOOT_SHELL_PREFS) {
     document.documentElement.style.setProperty("--compose-quote", state.prefs.quoteWidth + "px");
   }
 }
@@ -28872,7 +29064,7 @@ function openConnectFor(account) {
     customEndpointEdits.add("smtp");
   }
   if (account) {
-    $("profile").value = account.imapSmtpProfile || "custom";
+    setConnectProfileSelection(account.imapSmtpProfile || "custom");
     const custom = account.imapSmtpCustom;
     if (custom) for (const kind of ["imap", "smtp"]) {
       $(kind + "-host").value = custom[kind].host;
@@ -28881,7 +29073,7 @@ function openConnectFor(account) {
     }
     syncCustomFields();
   } else {
-    $("profile").value = "custom";
+    setConnectProfileSelection("custom");
     syncCustomFields();
   }
   setConnectStatus("");
@@ -28960,6 +29152,7 @@ function inboxRuleFormMode(backend) {
     name: kind !== "gmail",
     enabled: kind !== "gmail",
     star: kind !== "microsoft",
+    move: kind !== "gmail",
     label: kind === "gmail",
     stop: kind !== "gmail",
   };
@@ -28985,7 +29178,7 @@ function readInboxRuleForm(fields, backend) {
       star: mode.star ? row.star === true : false,
       archive: row.archive === true,
       trash: row.trash === true,
-      moveToId: String(row.moveToId || "").trim(),
+      moveToId: mode.move ? String(row.moveToId || "").trim() : "",
       addLabelIds: labelId ? [labelId] : [],
       stopProcessing: mode.stop ? row.stopProcessing !== false : false,
     },
@@ -29181,6 +29374,12 @@ function paintInboxRuleForm() {
   $("inbox-rule-enabled-field").hidden = !mode.enabled;
   $("inbox-rule-star-field").hidden = !mode.star;
   $("inbox-rule-stop-field").hidden = !mode.stop;
+  if ($("inbox-rule-move-field")) $("inbox-rule-move-field").hidden = !mode.move;
+  if ($("inbox-rule-move")) $("inbox-rule-move").hidden = !mode.move;
+  const moveLabel = typeof document !== "undefined" && typeof document.querySelector === "function"
+    ? document.querySelector('label[for="inbox-rule-move"]')
+    : null;
+  if (moveLabel) moveLabel.hidden = !mode.move;
   $("inbox-rule-label-field").hidden = !mode.label;
   $("inbox-rule-form").hidden = !granted;
   $("inbox-rule-save").textContent = inboxRuleEditId ? "Save rule" : "Add rule";
@@ -33799,9 +33998,9 @@ function calendarEventKey(event) {
   return JSON.stringify([String(event.calendarId || ""), String(event.id)]);
 }
 
-function selectedCalendarEvent(payload) {
-  const events = payload && Array.isArray(payload.events) ? payload.events : [];
-  return events.find((event) => calendarEventKey(event) === state.calendarEventId) || null;
+function selectedCalendarEvent(payload, events) {
+  const list = Array.isArray(events) ? events : (payload && Array.isArray(payload.events) ? payload.events : []);
+  return list.find((event) => calendarEventKey(event) === state.calendarEventId) || null;
 }
 
 function checkedCalendarEvents(events) {
@@ -33904,17 +34103,17 @@ function paintCalendarDetail(event, calendarName) {
   remove.className = "ghost";
   remove.textContent = "Delete";
   remove.addEventListener("click", () => {
-    guard(() => deleteCalendarEvent(event));
+    runGuardedCalendarDelete(event);
   });
   actions.append(edit, remove);
   root.appendChild(actions);
   motionApi()?.menuIn?.(root, "top");
 }
 
-function paintAgenda(events) {
+function paintAgenda(events, year, month) {
   const root = $("calendar-agenda");
   if (!root) return;
-  const rows = agendaEvents(events);
+  const rows = agendaEvents(events, year, month);
   if (!rows.length) {
     const note = document.createElement("p");
     note.className = "hint";
@@ -33947,13 +34146,13 @@ function selectCalendarEvent(event) {
   if (state.calendarPayload) paintCalendarSelection(state.calendarPayload);
 }
 
-function paintCalendarSelection(payload) {
+function paintCalendarSelection(payload, events) {
   for (const node of $("calendar-layout").querySelectorAll("[data-event-key]")) {
     const selected = node.dataset.eventKey === state.calendarEventId;
     node.classList.toggle("is-selected", selected);
     node.setAttribute("aria-pressed", String(selected));
   }
-  const selected = selectedCalendarEvent(payload);
+  const selected = selectedCalendarEvent(payload, events);
   paintCalendarDetail(selected, calendarNameOf(payload?.calendars || [], selected?.calendarId || state.calendarId));
 }
 
@@ -34011,7 +34210,7 @@ function currentCalendarSearchMatches() {
   if (!searchApi || !input || !account || !(cursor instanceof Date) || Number.isNaN(cursor.getTime())) {
     return { canSearch: false, query: "", results: [] };
   }
-  const view = calendarView(payload);
+  const view = calendarView(payload, cursor.getFullYear(), cursor.getMonth());
   const scopeMatches = calendarLoadedScopeKey === currentCalendarScopeKey();
   const canSearch = Boolean(
     view.showGrid &&
@@ -34234,10 +34433,10 @@ function calendarBuckets(events, year, month) {
 function paintCalendar(payload) {
   calendarPaintedAccountId = calendarAccount()?.id || "";
   syncCalendarSearchScope();
-  const view = calendarView(payload);
   const cursor = state.calendarCursor || new Date();
   const year = cursor.getFullYear();
   const month = cursor.getMonth();
+  const view = calendarView(payload, year, month);
   const range = monthRange(year, month);
   const account = calendarAccount();
   const connection = calendarConnection(state.calendarStatus || state.oauthStatus, account, payload, calendarAuthFailures.has(account?.id));
@@ -34273,7 +34472,7 @@ function paintCalendar(payload) {
   paintCalendarList(view.calendars);
   paintMiniMonth(year, month);
   ensureCalendarGrid(year, month);
-  const events = checkedCalendarEvents(view.events);
+  const events = checkedCalendarEvents(view.events).filter((event) => eventCoversMonth(event, year, month));
   calendarEventRecords.clear();
   for (const event of events) calendarEventRecords.set(calendarEventKey(event), event);
   const eventsKey = JSON.stringify([account?.id, state.calendarIds, events.map(calendarDisplayedRevision)]);
@@ -34290,9 +34489,9 @@ function paintCalendar(payload) {
   paintCalendarFocus(year, month);
   if (changed) {
     calendarEventsKey = eventsKey;
-    paintAgenda(events);
+    paintAgenda(events, year, month);
   }
-  paintCalendarSelection(payload);
+  paintCalendarSelection(payload, events);
   calendarLoadedScopeKey = (!payload?.accountId || payload.accountId === account?.id) ? currentCalendarScopeKey() : "";
   paintCalendarSearch();
 }
@@ -34647,8 +34846,11 @@ function openCalendarEditorFromSelection(email, text, current) {
 
 function openCalendarEditor(event, dayStamp) {
   const account = calendarAccount();
-  if (event?.id && state.calendarPayload?.accountId && state.calendarPayload.accountId !== account?.id) {
-    showStatus("Wait for this mailbox's calendar to finish loading before editing an event.", true);
+  const payload = state.calendarPayload;
+  if (!account || !payload || payload.api !== true || payload.accountId !== account.id
+      || !Array.isArray(payload.calendars) || !payload.calendars.some((row) => row && row.id)
+      || (event?.id && event.accountId && event.accountId !== account.id)) {
+    showStatus("Wait for this mailbox's calendar to finish loading before creating or editing an event.", true);
     return;
   }
   calendarEditorGeneration += 1;
@@ -34762,6 +34964,32 @@ function paintCalendarOverlaps() {
   if (status.textContent !== message) status.textContent = message;
 }
 
+function showCalendarFormError(message) {
+  const status = $("calendar-form-status");
+  if (!status) return;
+  status.textContent = message;
+  status.classList.add("error");
+  if (typeof status.focus === "function") status.focus();
+}
+
+function runGuardedCalendarDelete(event) {
+  if (calendarWritePending) {
+    const message = "A calendar change is still being confirmed.";
+    if ($("calendar-event-dialog")?.open) showCalendarFormError(message);
+    showStatus(message, true);
+    return Promise.resolve();
+  }
+  return guard(async () => {
+    try {
+      await deleteCalendarEvent(event);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if ($("calendar-event-dialog")?.open) showCalendarFormError(message);
+      throw error;
+    }
+  });
+}
+
 async function deleteCalendarEvent(event) {
   const identity = event?.id ? event : calendarEditingIdentity;
   const id = identity?.id;
@@ -34852,9 +35080,10 @@ function beginCalendarRequest(account) {
   const key = calendarCacheKey(account, range, requestedIds);
   return { range, requestedIds, key, cached: calendarCache.get(key) || null };
 }
-function calendarKeepsMonth(cached) {
-  if (cached && cached.payload && cached.payload.api === true) return true;
-  return !!(state.calendarPayload && state.calendarPayload.api === true && calendarMonthVisible());
+function calendarKeepsMonth(cached, account = calendarAccount()) {
+  const accountId = account?.id || "";
+  if (cached && cached.payload && cached.payload.api === true && (!cached.payload.accountId || cached.payload.accountId === accountId)) return true;
+  return !!(state.calendarPayload && state.calendarPayload.api === true && state.calendarPayload.accountId === accountId && calendarMonthVisible());
 }
 function calendarBusyLabel(keepMonth) {
   return keepMonth ? "Updating calendar…" : "Loading…";
@@ -34911,8 +35140,27 @@ function ensureCalendarGrid(year, month) {
     motionApi()?.swapContent?.(grid, { y: 3, duration: 0.14 });
   }
 }
+function clearCalendarPendingAccountView() {
+  calendarPaintedAccountId = "";
+  calendarEventRecords.clear();
+  calendarEventsKey = "";
+  paintCalendarDetail(null, "");
+  const add = $("calendar-add");
+  if (add) {
+    add.disabled = true;
+    add.title = "Shown when this month has a calendar.";
+  }
+  const pick = $("calendar-pick");
+  if (pick) {
+    if (pick.dataset) delete pick.dataset.optionsKey;
+    if (typeof pick.replaceChildren === "function") pick.replaceChildren();
+    pick.value = "";
+  }
+}
+
 function paintCalendarShell() {
   calendarLoadedScopeKey = "";
+  clearCalendarPendingAccountView();
   clearCalendarSearch();
   paintCalendarSearch();
   const cursor = state.calendarCursor || new Date();
@@ -34928,19 +35176,25 @@ function paintCalendarShell() {
   }
   const layout = $("calendar-layout");
   if (layout) layout.hidden = false;
-  const add = $("calendar-add");
-  if (add) {
-    add.disabled = true;
-    add.title = "Shown when this month has a calendar.";
+  const list = $("calendar-list");
+  if (list) {
+    if (list.dataset) delete list.dataset.key;
+    if (typeof list.replaceChildren === "function") list.replaceChildren();
   }
+  const agenda = $("calendar-agenda");
+  if (agenda && typeof agenda.replaceChildren === "function") agenda.replaceChildren();
   paintMiniMonth(year, month);
   ensureCalendarGrid(year, month);
+  const body = $("calendar-body");
+  if (body) {
+    for (const bucket of body.querySelectorAll(".calendar-day-events")) bucket.replaceChildren();
+  }
   paintCalendarFocus(year, month);
 }
 function prepareCalendarLoad(account, preferCache) {
   const request = beginCalendarRequest(account);
   const freshHit = !!(preferCache && request.cached && Date.now() - request.cached.at < 60000 && !calendarPending.has(request.key));
-  const keepMonth = calendarKeepsMonth(request.cached);
+  const keepMonth = calendarKeepsMonth(request.cached, account);
   if (state.view !== "calendar") return Object.assign({}, request, { freshHit, keepMonth });
   if (freshHit) {
     setPageBusy("calendar-panel", false);
@@ -35084,6 +35338,12 @@ async function grantCalendar() {
 
 async function submitCalendarForm(event) {
   event.preventDefault();
+  if (calendarWritePending) {
+    const message = "A calendar change is still being confirmed.";
+    showCalendarFormError(message + " Your changes are still here.");
+    showStatus(message, true);
+    return;
+  }
   const generation = calendarEditorGeneration;
   const accountId = calendarAccount()?.id;
   return guard(async () => {
@@ -35092,10 +35352,7 @@ async function submitCalendarForm(event) {
     } catch (error) {
       if (generation !== calendarEditorGeneration || calendarAccount()?.id !== accountId
           || !$("calendar-event-dialog").open) return;
-      const status = $("calendar-form-status");
-      status.textContent = (error instanceof Error ? error.message : String(error)) + " Your changes are still here.";
-      status.classList.add("error");
-      status.focus();
+      showCalendarFormError((error instanceof Error ? error.message : String(error)) + " Your changes are still here.");
     }
   });
 }
@@ -37076,7 +37333,7 @@ function wire() {
   });
   $("calendar-start").addEventListener("input", paintCalendarOverlaps);
   $("calendar-end").addEventListener("input", paintCalendarOverlaps);
-  $("calendar-delete").addEventListener("click", () => guard(() => deleteCalendarEvent(calendarEditingIdentity)));
+  $("calendar-delete").addEventListener("click", () => runGuardedCalendarDelete(calendarEditingIdentity));
   $("calendar-cancel").addEventListener("click", () => {
     calendarEditingId = "";
     calendarEditingIdentity = null;
@@ -37095,6 +37352,7 @@ function wire() {
     state.calendarId = "";
     state.calendarEventId = "";
     state.calendarFocusDay = "";
+    clearCalendarPendingAccountView();
     syncCalendarSearchScope();
     loadCalendar().catch((error) => showStatus(error.message, true));
   });
@@ -37133,6 +37391,7 @@ function wire() {
   $("profile").addEventListener("change", () => {
     cancelDiscovery();
     discoveredProfile = "";
+    pendingConnectProfile = "";
     if ($("profile").value !== "custom") {
       customEndpointEdits.clear();
       clearDiscoveredEndpoints();
@@ -38101,7 +38360,7 @@ async function boot() {
     return;
   }
   sentFollowups?.installList(document.querySelector(".sidebar-mail-actions"));
-  api.invoke("morrow:configGetLayoutPanes").then((value) => {
+  const bootLayoutPanesTask = api.invoke("morrow:configGetLayoutPanes").then((value) => {
     const panes = layoutPanesPref(value);
     state.prefs.layout = panes;
     applyLayoutPanes(panes);
@@ -38156,13 +38415,12 @@ async function boot() {
   api.on("emailBrain:scheduleFired", onScheduleFired);
   window.addEventListener("focus", () => { refreshBodySyncStatus().catch(() => {}); });
   await Promise.allSettled([
+    bootLayoutPanesTask,
     loadBootUpdateState(),
     loadLook(),
     refreshBodySyncStatus(),
     loadBootSyncStatus(),
-    loadPresets(),
-    loadOauthStatus(),
-    loadShellPrefs(),
+    loadShellPrefs(BOOT_SHELL_PREFS),
     loadMailView(),
     loadMailColumnOrder(),
   ]);
@@ -38172,6 +38430,8 @@ async function boot() {
   await onMailNotificationClick().catch(() => {});
   applyFeaturesHash();
   await startSetupGuide().catch(() => {});
+  loadPresets().catch(() => {});
+  loadOauthStatus().catch(() => {});
   loadScheduled().catch(() => {});
   if (typeof api.reportUpdateReady === "function") api.reportUpdateReady();
 }

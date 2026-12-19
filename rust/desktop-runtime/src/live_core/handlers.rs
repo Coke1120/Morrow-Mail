@@ -165,7 +165,7 @@ impl<E: PlatformEffects> SpokeHost for CoreSpokeHost<'_, E> {
 
     fn list_accounts(&self) -> Result<Value, String> {
         self.core
-            .with_mail_db(|cached| {
+            .with_slow_mail_db(|cached| {
                 db::list_spoke_accounts_with_db(&cached.conn)
                     .map_err(|msg| super::error_envelope("mail_db", &msg))
             })
@@ -635,12 +635,12 @@ fn reply_compose<E: PlatformEffects>(
         "aiDraftWrite:start" => handle_draft_write_start(core, window_key, payload),
         "aiDraftWrite:cancel" => handle_draft_write_cancel(core, window_key, payload),
         "mail:listThreadMessages" => {
-            let res = core.with_mail_db(|cached| {
+            let res = core.with_slow_mail_db(|cached| {
                 db::handle_list_thread_messages_with_db(&cached.conn, payload)
             });
             core.wrap_result(res)
         }
-        "mail:readCachedBody" => handle_read_cached_body_live(core, payload),
+        "mail:readCachedBody" => handle_read_cached_body_live(core, window_key, payload),
         "mail:openEmail" => handle_open_email_live(core, window_key, payload, true),
         "mail:previewAttachmentData" => {
             handle_preview_attachment_data_live(core, window_key, None, payload)
@@ -698,7 +698,7 @@ fn reply_reader<E: PlatformEffects>(
             if !matches_reader_email(&seed, payload, "emailId") {
                 return json!({ "error": "Unknown message" });
             }
-            handle_read_cached_body_live(core, payload)
+            handle_read_cached_body_live(core, window_key, payload)
         }
         "mail:previewAttachmentData" => {
             handle_preview_attachment_data_live(core, window_key, Some(&seed), payload)
@@ -963,7 +963,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             core.wrap_result(res)
         }
         "mail:openEmail" => handle_open_email_live(core, WindowKey::Main, payload, true),
-        "mail:readCachedBody" => handle_read_cached_body_live(core, payload),
+        "mail:readCachedBody" => handle_read_cached_body_live(core, WindowKey::Main, payload),
         "mail:previewAttachmentData" => {
             handle_preview_attachment_data_live(core, WindowKey::Main, None, payload)
         }
@@ -997,8 +997,8 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             core.wrap_result(res)
         }
         "mail:listSnoozed" => spoke_or(core, WindowKey::Main, channel, payload, |core| {
-            let res =
-                core.with_mail_db(|cached| db::handle_list_snoozed_with_db(&cached.conn, payload));
+            let res = core
+                .with_slow_mail_db(|cached| db::handle_list_snoozed_with_db(&cached.conn, payload));
             core.wrap_result(res)
         }),
         "mail-list:copyAsTable" => handle_mail_list_copy_as_table(core, payload),
@@ -1026,7 +1026,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                 }
             });
             let data = mem_status.or_else(|| {
-                core.with_optional_mail_db(|cached_opt| {
+                core.with_slow_optional_mail_db(|cached_opt| {
                     cached_opt.and_then(|c| db::read_sync_boot_fallback(&c.conn))
                 })
             });
@@ -1054,7 +1054,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
         }),
         "bot:getAccess" => spoke_or(core, WindowKey::Main, channel, payload, |core| {
             core.with_state(|state| state.live_reads += 1);
-            core.with_optional_mail_db(|cached_opt| {
+            core.with_slow_optional_mail_db(|cached_opt| {
                 db::handle_bot_get_access_with_db(cached_opt.map(|c| &c.conn))
             })
         }),
@@ -1350,7 +1350,7 @@ fn sync_scope_labels_and_prev<E: PlatformEffects>(
         .map(str::to_owned);
     let db_meta = if existing_acct.is_none() || existing_folder.is_none() || prev_success.is_none()
     {
-        core.with_optional_mail_db(|cached_opt| {
+        core.with_slow_optional_mail_db(|cached_opt| {
             cached_opt.and_then(|c| {
                 db::read_sync_scope_labels_and_synced_at(&c.conn, account_id, folder_id)
             })
@@ -1370,7 +1370,7 @@ fn sync_scope_labels_and_prev<E: PlatformEffects>(
 
 fn mail_account_exists<E: PlatformEffects>(core: &LiveCore<E>, account_id: &str) -> bool {
     !account_id.is_empty()
-        && core.with_optional_mail_db(|cached_opt| {
+        && core.with_slow_optional_mail_db(|cached_opt| {
             cached_opt.is_some_and(|c| {
                 morrow_mail_engine::storage::account_by_id(&c.conn, account_id).is_some()
             })
@@ -1464,7 +1464,7 @@ fn handle_get_incomplete_body_target_live<E: PlatformEffects>(
     let horizon_now_ms = TestLoopbackEndpoints::from_env()
         .now_ms
         .unwrap_or_else(|| i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX));
-    let target = core.with_optional_mail_db(|cached_opt| {
+    let target = core.with_slow_optional_mail_db(|cached_opt| {
         let tracked = core.with_state(|state| {
             state.live_reads += 1;
             state
@@ -1503,7 +1503,7 @@ fn build_body_progress_snapshot<E: PlatformEffects>(core: &LiveCore<E>) -> Value
         .unwrap_or(0);
     let online = morrow_mail_engine::transport::is_online();
     let night = Timestamp::now().to_zoned(local_timezone()).hour() < 7;
-    core.with_optional_mail_db(|cached_opt| {
+    core.with_slow_optional_mail_db(|cached_opt| {
         let db_accounts = cached_opt
             .as_ref()
             .map(|c| db::read_body_progress_accounts(&c.conn))
@@ -1776,7 +1776,7 @@ fn execute_sync_scope<E: PlatformEffects>(
         }
         // dispatch_spoke has dropped mail-engine's RW db, closed DbCache, and completed fts_sync.
         if let Ok(accounts) =
-            core.with_mail_db(|cached| db::handle_list_accounts_with_db(&cached.conn))
+            core.with_slow_mail_db(|cached| db::handle_list_accounts_with_db(&cached.conn))
         {
             if is_removed() {
                 return removed_reply();
@@ -1936,8 +1936,13 @@ fn handle_open_email_live<E: PlatformEffects>(
     let cache_only = payload["cacheOnly"].as_bool() == Some(true);
     let _fg_guard = (!cache_only).then(|| core.enter_foreground_mail_activity());
 
-    let initial_res = core
-        .with_mail_db(|cached| db::handle_open_email_with_db(&cached.conn, payload, allow_thread));
+    let initial_res = if cache_only && window != Window::Compose {
+        core.with_mail_db(|cached| db::handle_open_email_with_db(&cached.conn, payload, allow_thread))
+    } else {
+        core.with_slow_mail_db(|cached| {
+            db::handle_open_email_with_db(&cached.conn, payload, allow_thread)
+        })
+    };
     let Ok(mut cached_resp) = initial_res else {
         return core.wrap_result(initial_res);
     };
@@ -1951,7 +1956,7 @@ fn handle_open_email_live<E: PlatformEffects>(
         .unwrap_or("")
         .to_owned();
     let needs_reply_headers = if !cache_only && body_complete && !retry && !draft_pending {
-        core.with_mail_db(|cached| {
+        core.with_slow_mail_db(|cached| {
             Ok(!db::email_has_reply_headers(
                 &cached.conn,
                 &acct_id,
@@ -1966,7 +1971,7 @@ fn handle_open_email_live<E: PlatformEffects>(
         return core.wrap_result(Ok(cached_resp));
     }
     let fetch_target = core
-        .with_mail_db(|cached| {
+        .with_slow_mail_db(|cached| {
             Ok(db::email_remote_fetch_target(
                 &cached.conn,
                 &acct_id,
@@ -2009,9 +2014,11 @@ fn handle_open_email_live<E: PlatformEffects>(
 
     const ON_DEMAND_MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
     let _user_permit = core.sync_coordinator.acquire_user(&target_acct);
-    core.close_cached_db();
-    let recheck_res = core
-        .with_mail_db(|cached| db::handle_open_email_with_db(&cached.conn, payload, allow_thread));
+    let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+    core.release_cached_db_for_write();
+    let recheck_res = core.with_slow_mail_db(|cached| {
+        db::handle_open_email_with_db(&cached.conn, payload, allow_thread)
+    });
     let Ok(fresh_resp) = recheck_res else {
         return core.wrap_result(recheck_res);
     };
@@ -2023,7 +2030,7 @@ fn handle_open_email_live<E: PlatformEffects>(
         .unwrap_or(&acct_id);
     let fresh_needs_reply_headers =
         if !cache_only && fresh_body_complete && !retry && !fresh_draft_pending {
-            core.with_mail_db(|cached| {
+            core.with_slow_mail_db(|cached| {
                 Ok(!db::email_has_reply_headers(
                     &cached.conn,
                     fresh_acct_id,
@@ -2045,7 +2052,7 @@ fn handle_open_email_live<E: PlatformEffects>(
         let _ = session.broadcast("mail:bodySyncStatus", start_snap);
     });
 
-    core.close_cached_db();
+    core.release_cached_db_for_write();
     let mut host = CoreSpokeHost::new(core, window_key);
     let fetch_res = morrow_mail_engine::transport::fetch_full_email_body(
         &mut host,
@@ -2083,10 +2090,10 @@ fn handle_open_email_live<E: PlatformEffects>(
 
     match fetch_res {
         Ok(()) => {
-            core.close_cached_db();
+            core.release_cached_db_for_write();
             let ids = vec![email_id.clone()];
             index_completed_bodies_fts(core, &ids);
-            let updated_res = core.with_mail_db(|cached| {
+            let updated_res = core.with_slow_mail_db(|cached| {
                 db::handle_open_email_with_db(&cached.conn, payload, allow_thread)
             });
             if let Ok(ref resp) = updated_res {
@@ -2115,8 +2122,8 @@ fn handle_open_email_live<E: PlatformEffects>(
                 .to_owned();
             let err_code = err["value"]["error"]["code"].as_str().unwrap_or("");
             if err_code != "email-gone" && !retry {
-                core.close_cached_db();
-                if let Ok(fresh_resp) = core.with_mail_db(|cached| {
+                core.release_cached_db_for_write();
+                if let Ok(fresh_resp) = core.with_slow_mail_db(|cached| {
                     db::handle_open_email_with_db(&cached.conn, payload, allow_thread)
                 }) {
                     cached_resp = fresh_resp;
@@ -2284,7 +2291,7 @@ fn should_route_folder_management_to_mail_engine<E: PlatformEffects>(
     if account_id.is_empty() {
         return false;
     }
-    core.with_mail_db(|cached| {
+    core.with_slow_mail_db(|cached| {
         Ok(
             morrow_mail_engine::storage::account_by_id(&cached.conn, account_id).is_some_and(
                 |acc| {
@@ -2340,7 +2347,11 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
         && should_route_folder_management_to_mail_engine(core, payload);
     let release_cache = spoke_requires_db_cache_release(channel);
     if release_cache {
-        core.close_cached_db();
+        if channel == "mail:removeAccount" {
+            core.close_cached_db();
+        } else {
+            core.release_cached_db_for_write();
+        }
     }
     let mut host = CoreSpokeHost::new(core, window_key);
     host.timeline_export_shell_authorized =
@@ -2533,7 +2544,11 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
         res
     };
     if release_cache {
-        core.close_cached_db();
+        if channel == "mail:removeAccount" {
+            core.close_cached_db();
+        } else {
+            core.release_cached_db_for_write();
+        }
     }
     if let Some(ref reply_val) = reply {
         fts_sync::sync_after_write(core, channel, payload, reply_val);
@@ -2597,11 +2612,17 @@ fn plan_imap_rules_json(rules: &Value, messages: &Value) -> Value {
         .unwrap_or_else(|_| Value::Array(Vec::new()))
 }
 
-fn handle_read_cached_body_live<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+fn handle_read_cached_body_live<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    window_key: WindowKey,
+    payload: &Value,
+) -> Value {
     let res = if payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
         core.with_effects(|effects| {
             local_archive_read::handle_local_read_cached_body(effects, &core.directory, payload)
         })
+    } else if window_key.window() == Window::Compose {
+        core.with_slow_mail_db(|cached| db::handle_read_cached_body_with_db(&cached.conn, payload))
     } else {
         core.with_mail_db(|cached| db::handle_read_cached_body_with_db(&cached.conn, payload))
     };
@@ -2631,14 +2652,21 @@ fn handle_preview_attachment_data_live<E: PlatformEffects>(
         });
         return core.wrap_result(res);
     }
-    let res = core.with_mail_db(|cached| {
-        db::handle_preview_attachment_data_with_db(&cached.conn, seed, payload)
-    });
+    let res = if window == Window::Compose {
+        core.with_slow_mail_db(|cached| {
+            db::handle_preview_attachment_data_with_db(&cached.conn, seed, payload)
+        })
+    } else {
+        core.with_mail_db(|cached| {
+            db::handle_preview_attachment_data_with_db(&cached.conn, seed, payload)
+        })
+    };
     if let Err(ref err) = res {
         if err["error"]["code"].as_str() == Some("not-found") && core.live_sqlite && is_online() {
             if let Ok(query) = domain::parse_preview_attachment_request(seed, payload) {
                 let _fg_guard = core.enter_foreground_mail_activity();
-                core.close_cached_db();
+                let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+                core.release_cached_db_for_write();
                 let mut host = CoreSpokeHost::new(core, window_key);
                 let att_id = query.attachment_id.to_owned();
                 let _ = ensure_attachment_bytes_cached(
@@ -2647,7 +2675,7 @@ fn handle_preview_attachment_data_live<E: PlatformEffects>(
                     query.email_id,
                     Some(slice::from_ref(&att_id)),
                 );
-                let retry = core.with_mail_db(|cached| {
+                let retry = core.with_slow_mail_db(|cached| {
                     db::handle_preview_attachment_data_with_db(&cached.conn, seed, payload)
                 });
                 return core.wrap_result(retry);
@@ -2688,7 +2716,8 @@ fn handle_reader_grant_rules<E: PlatformEffects>(
             "Action does not belong to this reader.",
         )));
     }
-    core.close_cached_db();
+    let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
+    core.release_cached_db_for_write();
     let mut host = CoreSpokeHost::new(core, window_key);
     let reply = grant_rules(&mut host, payload);
     core.with_state(|state| state.live_reads += 1);
@@ -2946,7 +2975,7 @@ fn prefetch_remote_attachments_if_needed<E: PlatformEffects>(
         && matches!(channel, "mail:prepareForward" | "mail:prepareDraft")
     {
         host.core
-            .with_mail_db(|cached| {
+            .with_slow_mail_db(|cached| {
                 if !db::has_table(&cached.conn, "messages") {
                     return Ok(None);
                 }
@@ -3002,7 +3031,7 @@ fn prefetch_remote_attachments_if_needed<E: PlatformEffects>(
                 .map(|s| vec![s.to_owned()])
         });
     let _fg_guard = host.core.enter_foreground_mail_activity();
-    host.core.close_cached_db();
+    host.core.release_cached_db_for_write();
     let cancel_flag = host.cancellation.clone();
     let _ = ensure_attachment_bytes_cached_cancellable(
         host,
@@ -3034,7 +3063,7 @@ fn dispatch_unsubscribe_live<E: PlatformEffects>(
         let unavailable =
             || UnsubscribeError::Unavailable("This message has no supported unsubscribe option.");
         let row = core
-            .with_mail_db(|cached| {
+            .with_slow_mail_db(|cached| {
                 if !db::has_table(&cached.conn, "messages")
                     || !db::has_table(&cached.conn, "accounts")
                     || !db::has_column(&cached.conn, "messages", "list_unsubscribe_json")
@@ -3116,7 +3145,7 @@ fn dispatch_unsubscribe_live<E: PlatformEffects>(
         if record.dkim_verify_endpoint.is_none() || !core.live_sqlite || !is_online() {
             return None;
         }
-        core.close_cached_db();
+        core.release_cached_db_for_write();
         let mut raw_host = CoreSpokeHost::new(core, window_key);
         fetch_raw_message_for_unsubscribe(&mut raw_host, &record.account_id, &record.email_id).ok()
     };
@@ -3157,7 +3186,7 @@ fn maybe_sync_saved_draft_remote<E: PlatformEffects>(
     else {
         return;
     };
-    host.core.close_cached_db();
+    host.core.release_cached_db_for_write();
     if sync_saved_draft_remote(host, account_id, &email_id).is_ok() {
         if let Some(data_obj) = reply
             .get_mut("value")
@@ -3600,7 +3629,7 @@ pub(crate) fn list_pending_action_accounts<E: PlatformEffects>(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err(()),
     }
-    core.with_optional_mail_db(|cached_opt| {
+    core.with_slow_optional_mail_db(|cached_opt| {
         let Some(cached) = cached_opt else {
             return Err(());
         };
@@ -3660,10 +3689,10 @@ pub(crate) fn settle_pending_actions_pass<E: PlatformEffects>(
         if pending_ids.is_empty() {
             continue;
         }
-        core.close_cached_db();
+        core.release_cached_db_for_write();
         let mut host = CoreSpokeHost::new(core, WindowKey::Main);
         let outcome = settle_pending_action_ids(&mut host, &pending_ids);
-        core.close_cached_db();
+        core.release_cached_db_for_write();
         if !outcome.settled_outcomes.is_empty() {
             let restored_ids: Vec<String> = outcome
                 .settled_outcomes
@@ -4948,7 +4977,7 @@ fn account_incarnation<E: PlatformEffects>(
     core: &LiveCore<E>,
     account_id: &str,
 ) -> Option<(i64, String, String, Vec<String>)> {
-    core.with_mail_db(|cached| {
+    core.with_slow_mail_db(|cached| {
         Ok(
             morrow_mail_engine::storage::account_by_id(&cached.conn, account_id).map(|acc| {
                 let candidates = morrow_mail_engine::oauth_google::secret_candidates(&acc, "organize");
@@ -5055,7 +5084,7 @@ impl<E: PlatformEffects> morrow_mailbox_transfer::ops::FolderSecretProvider
             &latest_raw,
         )?;
 
-        self.core.close_cached_db();
+        self.core.release_cached_db_for_write();
         if let Some((created_before, auth_before, tx_before, _)) = inc_before {
             if let Some((created_after, auth_after, tx_after, _)) =
                 account_incarnation(&self.core, account_id)
@@ -5148,13 +5177,13 @@ pub(super) fn recover_interrupted_mail_actions<E: PlatformEffects>(core: &LiveCo
     if !has_publishing {
         return;
     }
-    core.close_cached_db();
+    core.release_cached_db_for_write();
     match morrow_mailbox_state::actions::recover_interrupted_actions(&core.directory) {
         Ok(restored_remove_ids) => {
             if !restored_remove_ids.is_empty() {
                 fts_sync::index_restored_messages(core, &restored_remove_ids);
             }
-            core.close_cached_db();
+            core.release_cached_db_for_write();
         }
         Err(err) => {
             core.push_debug_line("actions.recover", &err.message);
@@ -5195,7 +5224,7 @@ pub(super) fn recover_interrupted_scheduled_sends<E: PlatformEffects>(core: &Liv
 }
 
 fn next_pending_send_at<E: PlatformEffects>(core: &LiveCore<E>) -> Option<i64> {
-    core.with_optional_mail_db(|cached_opt| {
+    core.with_slow_optional_mail_db(|cached_opt| {
         let cached = cached_opt?;
         if !db::has_table(&cached.conn, "scheduled_sends") {
             return None;
@@ -5347,7 +5376,7 @@ pub(super) fn process_due_scheduled_sends<E: PlatformEffects>(core: &LiveCore<E>
             break;
         }
         let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
-        core.close_cached_db();
+        core.release_cached_db_for_write();
         let now = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
         let Some(claimed) = claim_next_due_scheduled(core, now) else {
             break;
@@ -5381,7 +5410,7 @@ pub(super) fn process_due_scheduled_sends<E: PlatformEffects>(core: &LiveCore<E>
 
         let mut host = CoreSpokeHost::new(core, WindowKey::Main);
         let send_reply = morrow_mail_engine::transport::send_mail(&mut host, &send_payload);
-        core.close_cached_db();
+        core.release_cached_db_for_write();
         settle_scheduled_send(core, &claimed, &send_payload, &send_reply);
     }
 }
@@ -5762,7 +5791,7 @@ pub(crate) fn process_inbox_arrival_notifications<E: PlatformEffects>(
     }
 
     let now_ms = now_epoch_ms();
-    core.close_cached_db();
+    core.release_cached_db_for_write();
     let eligible = {
         let Ok(Some(mut conn)) = core.with_effects(|effects| {
             db::open_mail_db_rw_with_mode(effects, &core.directory, core.sidecar_mode, true, false)
@@ -5942,7 +5971,7 @@ fn read_syncable_accounts_and_folders<E: PlatformEffects>(
     core: &LiveCore<E>,
 ) -> Vec<SyncableAccountInfo> {
     let raw_accounts: Vec<(String, String, String, bool, String)> =
-        core.with_optional_mail_db(|cached_opt| {
+        core.with_slow_optional_mail_db(|cached_opt| {
             let Some(cached) = cached_opt else {
                 return Vec::new();
             };
@@ -6175,7 +6204,7 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
         entry.transient_body_failures.clone()
     });
 
-    let (account_exists, selection) = core.with_optional_mail_db(|cached_opt| {
+    let (account_exists, selection) = core.with_slow_optional_mail_db(|cached_opt| {
         cached_opt.map_or_else(
             || {
                 (
@@ -6266,7 +6295,7 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
         }
     });
     core.notify_event_wake();
-    core.close_cached_db();
+    core.release_cached_db_for_write();
 
     let opts = BodyFetchOptions {
         max_bytes: 3 * 1024 * 1024,
@@ -6280,12 +6309,12 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
         fetch_full_email_bodies_batch(&mut host, account_id, &selection.candidates, opts, || {
             effective_yield()
         });
-    core.close_cached_db();
+    core.release_cached_db_for_write();
 
     let finished_ms = now_epoch_ms();
     let now_i64 = i64::try_from(finished_ms).unwrap_or(i64::MAX);
     let account_still_active = !is_cancelled()
-        && core.with_optional_mail_db(|cached_opt| {
+        && core.with_slow_optional_mail_db(|cached_opt| {
             cached_opt.is_some_and(|c| {
                 morrow_mail_engine::storage::account_by_id(&c.conn, account_id).is_some()
             })
@@ -6365,7 +6394,7 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
 
             let incomplete_valid = !is_cancelled()
                 && last_incomplete.as_ref().is_some_and(|identity| {
-                    core.with_optional_mail_db(|cached_opt| {
+                    core.with_slow_optional_mail_db(|cached_opt| {
                         cached_opt.is_some_and(|c| {
                             db::validate_incomplete_body_identity(&c.conn, account_id, identity)
                         })
@@ -6497,7 +6526,7 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
 
     if broadcast_accounts_updated && !is_cancelled() {
         if let Ok(accounts) =
-            core.with_mail_db(|cached| db::handle_list_accounts_with_db(&cached.conn))
+            core.with_slow_mail_db(|cached| db::handle_list_accounts_with_db(&cached.conn))
         {
             core.with_session(|session| {
                 if !is_cancelled() {
@@ -6795,7 +6824,7 @@ fn run_deferred_mail_schema_maintenance<E: PlatformEffects>(core: &LiveCore<E>) 
         return;
     }
     let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
-    let needs = core.with_optional_mail_db(|cached_opt| {
+    let needs = core.with_slow_optional_mail_db(|cached_opt| {
         cached_opt.is_some_and(|cached| {
             super::mail_schema::needs_deferred_mail_schema_maintenance(&cached.conn)
         })
@@ -6815,11 +6844,16 @@ fn run_deferred_mail_schema_maintenance<E: PlatformEffects>(core: &LiveCore<E>) 
     ) else {
         return;
     };
-    match super::mail_schema::apply_deferred_mail_schema_maintenance(&mut conn) {
-        Ok(true) => core.push_debug_line(
-            "storage.normalize",
-            "Completed deferred legacy message heal and partial indexes.",
-        ),
+    let maintenance_res = super::mail_schema::apply_deferred_mail_schema_maintenance(&mut conn);
+    drop(conn);
+    match maintenance_res {
+        Ok(true) => {
+            core.release_cached_db_for_write();
+            core.push_debug_line(
+                "storage.normalize",
+                "Completed deferred legacy message heal and partial indexes.",
+            );
+        }
         Ok(false) => {}
         Err(err) => core.push_debug_line("storage.normalize", &err),
     }

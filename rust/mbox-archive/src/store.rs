@@ -2,7 +2,9 @@ use crate::{
     export,
     mime::{new_uuid, sha256_hex, ParsedArchive},
 };
-use rusqlite::{functions::FunctionFlags, params, Connection, ErrorCode, OptionalExtension};
+use rusqlite::{
+    functions::FunctionFlags, params, Connection, ErrorCode, OptionalExtension, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -287,6 +289,7 @@ impl LocalStore {
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
         conn.pragma_update(None, "trusted_schema", "OFF")?;
         register_functions(&conn)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -368,6 +371,7 @@ impl LocalStore {
                 | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
                 | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
         let post_meta = fs::symlink_metadata(&db_path)
             .map_err(|e| StoreError::new("local_archive", e.to_string()))?;
         check_regular_single_link(&post_meta)?;
@@ -378,7 +382,10 @@ impl LocalStore {
         }
         conn.pragma_update(None, "trusted_schema", "OFF")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "journal_mode", "DELETE")?;
+        let current_mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        if !current_mode.eq_ignore_ascii_case("delete") {
+            conn.pragma_update(None, "journal_mode", "DELETE")?;
+        }
         conn.pragma_update(None, "synchronous", "EXTRA")?;
         conn.pragma_update(None, "fullfsync", "ON")?;
         register_functions(&conn)?;
@@ -396,6 +403,7 @@ impl LocalStore {
                 "This local archive format could not be recognized. Its files were retained; restore a backup before continuing.",
             ));
         }
+        let mut needs_schema_init = version != 1;
         if version == 1 {
             let table_count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('folders','messages','attachments','transfers')",
@@ -408,44 +416,57 @@ impl LocalStore {
                     "The local archive schema is incomplete. Its files were retained; restore a backup before continuing.",
                 ));
             }
+            let has_jobs_table: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='mbox_import_jobs')",
+                [],
+                |row| row.get(0),
+            )?;
+            let folder_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM folders WHERE id IN (?1, ?2)",
+                params![ARCHIVE_ID, TRASH_ID],
+                |row| row.get(0),
+            )?;
+            needs_schema_init = !has_jobs_table || folder_count < 2;
         }
 
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS folders (
-              id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT REFERENCES folders(id), system INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS local_folder_names ON folders(COALESCE(parent_id,''), name COLLATE NOCASE);
-            CREATE TABLE IF NOT EXISTS messages (
-              id TEXT PRIMARY KEY, folder_id TEXT NOT NULL REFERENCES folders(id), info TEXT NOT NULL, info_sha TEXT NOT NULL,
-              body TEXT NOT NULL, body_sha TEXT NOT NULL, raw BLOB NOT NULL, raw_sha TEXT NOT NULL, raw_size INTEGER NOT NULL,
-              unread INTEGER NOT NULL, starred INTEGER NOT NULL, sort_ts INTEGER NOT NULL, created_at INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS local_message_folder ON messages(folder_id, sort_ts DESC, id);
-            CREATE TABLE IF NOT EXISTS attachments (
-              message_id TEXT NOT NULL REFERENCES messages(id), id TEXT NOT NULL, data BLOB NOT NULL, sha TEXT NOT NULL,
-              PRIMARY KEY(message_id,id)
-            );
-            CREATE TABLE IF NOT EXISTS transfers (
-              source_key TEXT NOT NULL, destination TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES messages(id),
-              status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', PRIMARY KEY(source_key,destination)
-            );
-            CREATE TABLE IF NOT EXISTS mbox_import_jobs (
-              id TEXT PRIMARY KEY, state TEXT NOT NULL, sha TEXT NOT NULL, updated_at INTEGER NOT NULL
-            );",
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO folders(id,name,system) VALUES(?1,?2,1)",
-            params![ARCHIVE_ID, "Archive"],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO folders(id,name,system) VALUES(?1,?2,1)",
-            params![TRASH_ID, "Trash"],
-        )?;
-        tx.pragma_update(None, "user_version", 1i64)?;
-        tx.commit()?;
+        if needs_schema_init {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS folders (
+                  id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT REFERENCES folders(id), system INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS local_folder_names ON folders(COALESCE(parent_id,''), name COLLATE NOCASE);
+                CREATE TABLE IF NOT EXISTS messages (
+                  id TEXT PRIMARY KEY, folder_id TEXT NOT NULL REFERENCES folders(id), info TEXT NOT NULL, info_sha TEXT NOT NULL,
+                  body TEXT NOT NULL, body_sha TEXT NOT NULL, raw BLOB NOT NULL, raw_sha TEXT NOT NULL, raw_size INTEGER NOT NULL,
+                  unread INTEGER NOT NULL, starred INTEGER NOT NULL, sort_ts INTEGER NOT NULL, created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS local_message_folder ON messages(folder_id, sort_ts DESC, id);
+                CREATE TABLE IF NOT EXISTS attachments (
+                  message_id TEXT NOT NULL REFERENCES messages(id), id TEXT NOT NULL, data BLOB NOT NULL, sha TEXT NOT NULL,
+                  PRIMARY KEY(message_id,id)
+                );
+                CREATE TABLE IF NOT EXISTS transfers (
+                  source_key TEXT NOT NULL, destination TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES messages(id),
+                  status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', PRIMARY KEY(source_key,destination)
+                );
+                CREATE TABLE IF NOT EXISTS mbox_import_jobs (
+                  id TEXT PRIMARY KEY, state TEXT NOT NULL, sha TEXT NOT NULL, updated_at INTEGER NOT NULL
+                );",
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO folders(id,name,system) VALUES(?1,?2,1)",
+                params![ARCHIVE_ID, "Archive"],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO folders(id,name,system) VALUES(?1,?2,1)",
+                params![TRASH_ID, "Trash"],
+            )?;
+            tx.pragma_update(None, "user_version", 1i64)?;
+            tx.commit()?;
 
-        sync_dir(profile_dir);
+            sync_dir(profile_dir);
+        }
         Ok(Self { conn })
     }
 
@@ -554,7 +575,9 @@ impl LocalStore {
                 ));
             }
         }
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         match action {
             "create" => {
                 if let Some(pid) = parent_id.filter(|s| !s.is_empty()) {
@@ -985,7 +1008,9 @@ impl LocalStore {
         let now_ms = now_unix_ms();
 
         {
-            let tx = self.conn.transaction()?;
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT INTO messages VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
@@ -1058,7 +1083,9 @@ impl LocalStore {
         }
         let mut results = Vec::with_capacity(ids.len());
         if mode == "move" {
-            let tx = self.conn.transaction()?;
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             for id in ids {
                 let current_folder: String = tx.query_row(
                     "SELECT folder_id FROM messages WHERE id = ?1",

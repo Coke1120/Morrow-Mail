@@ -103,9 +103,15 @@ fn word(input: &str) -> Option<(Charset, u8, &str, &str)> {
         _ => return None,
     };
     let (payload, rest) = rest.split_once("?=")?;
-    if payload.contains('?')
-        || (transfer == b'Q' && payload.bytes().any(|b| b.is_ascii_whitespace()))
-    {
+    let valid_payload = if transfer == b'B' {
+        // Keep libbase64's URL-safe alphabet and independently padded segments for legacy mail.
+        payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
+    } else {
+        !payload.contains('?') && !payload.bytes().any(|b| b.is_ascii_whitespace())
+    };
+    if !valid_payload {
         return None;
     }
     Some((charset(label)?, transfer, payload, rest))
@@ -149,6 +155,9 @@ fn header(input: &str) -> Option<String> {
                 append_transfer_bytes(transfer, &joined, &mut bytes);
                 joined.clear();
                 transfer = next_transfer;
+            } else if transfer == b'B' {
+                // Reset the Base64 bit buffer at each word, even without padding.
+                joined.push('=');
             }
             joined.push_str(payload);
             remaining = tail;
@@ -215,6 +224,24 @@ mod tests {
             header("=?utf-8?Q?=C?= =?UTF-8?Q?3=A9?=").as_deref(),
             Some("é")
         );
+    }
+
+    #[test]
+    fn keeps_unpadded_base64_word_boundaries() {
+        assert_eq!(
+            header("=?UTF-8?B?YWI?= =?UTF-8?B?Yw==?=").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            header("=?UTF-8?B?5Lg?= =?UTF-8?B?rQ?=").as_deref(),
+            Some("中")
+        );
+    }
+
+    #[test]
+    fn defers_malformed_base64_words() {
+        let invalid = ["=?UTF-8?B?bad word with spaces?=", "=?UTF-8?B?YW!Jj?="];
+        assert_eq!(invalid.map(header), [None, None]);
     }
 
     #[test]
