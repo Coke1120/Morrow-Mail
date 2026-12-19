@@ -1,12 +1,13 @@
 use crate::{
     agent::normalize_skill_result,
     consent_client::{
-        chat_completions, extract_json, verify_automatic_consent, AiConfig, CONSENT_REQUIRED_CODE,
+        chat_completions, extract_json, load_ai_config, resolve_ai_dir, resolve_profile_dir,
+        verify_automatic_consent, AiConfig, CANCELLED_ERR, CONSENT_REQUIRED_CODE,
     },
     mailbox,
     store::{
         address_in, clean_collapsed, clip_str, default_categories, installed_skill_ids,
-        is_user_skill_id, list_home_skills, list_library_skills, load_custom_document,
+        is_user_skill_id, iso_from_ms, list_home_skills, list_library_skills, load_custom_document,
         next_cron_ms, now_iso, now_ms, parse_iso_opt, public_skill, read_memory,
         read_setting_cadence, save_custom_document, skill_by_id, skill_input_fingerprint,
         strip_controls, AgentStore, BrainCategory, BrainStore, DAY_MS, MAX_CUSTOM_SKILLS,
@@ -14,12 +15,12 @@ use crate::{
         MIN_INTERVAL_MINUTES,
     },
 };
-use morrow_ipc_dispatcher::spoke::SpokeHost;
+use morrow_ipc_dispatcher::{spoke::SpokeHost, Window};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{atomic::Ordering, LazyLock, Mutex},
 };
 use uuid::Uuid;
 
@@ -1570,8 +1571,28 @@ pub fn execute_skill(
             json!({ "role": "user", "content": input.to_string() }),
         ],
         0.2,
-    )
-    .and_then(|t| extract_json(&t));
+    );
+
+    if scheduled {
+        let latest_cfg = load_ai_config(host, ai_dir);
+        if let Err(consent_err) = verify_automatic_consent(host, ai_dir, &latest_cfg) {
+            return blocked("consent_required", &consent_err, Some(CONSENT_REQUIRED_CODE));
+        }
+        if matches!(&model_res, Err(err) if err == CANCELLED_ERR) {
+            return Ok(json!({
+                "accepted": false,
+                "skillId": skill_id,
+                "name": skill.name,
+                "runMode": run_mode,
+                "schedule": schedule_state,
+                "triggerSource": trigger_source,
+                "status": "cancelled",
+                "reason": "cancelled",
+            }));
+        }
+    }
+
+    let model_res = model_res.and_then(|t| extract_json(&t));
 
     match model_res {
         Ok(raw_json) => {
@@ -1659,7 +1680,7 @@ pub fn execute_skill(
                 if scheduled {
                     host.emit_event(
                         "emailBrain:scheduleFired",
-                        json!({ "skillId": skill_id, "accepted": false, "error": e }),
+                        json!({ "skillId": skill_id, "name": skill.name, "accepted": false, "error": e }),
                     );
                 }
                 return Err(("ai-error".into(), e));
@@ -1667,7 +1688,7 @@ pub fn execute_skill(
             if scheduled {
                 host.emit_event(
                     "emailBrain:scheduleFired",
-                    json!({ "skillId": skill_id, "accepted": true, "result": result }),
+                    json!({ "skillId": skill_id, "name": skill.name, "accepted": true, "result": result }),
                 );
             }
             Ok(result)
@@ -1697,7 +1718,7 @@ pub fn execute_skill(
                 if scheduled {
                     host.emit_event(
                         "emailBrain:scheduleFired",
-                        json!({ "skillId": skill_id, "accepted": false, "error": msg }),
+                        json!({ "skillId": skill_id, "name": skill.name, "accepted": false, "error": msg }),
                     );
                 }
                 return Err(("ai-error".into(), msg));
@@ -1705,7 +1726,7 @@ pub fn execute_skill(
             if scheduled {
                 host.emit_event(
                     "emailBrain:scheduleFired",
-                    json!({ "skillId": skill_id, "accepted": false, "error": err }),
+                    json!({ "skillId": skill_id, "name": skill.name, "accepted": false, "error": err }),
                 );
             }
             Ok(json!({
@@ -1733,6 +1754,268 @@ pub fn run_skill(
         Ok(data) => ok(data),
         Err((code, msg)) => fail(&code, &msg),
     }
+}
+
+const SCHEDULE_BACKOFF_MS: u64 = 60_000;
+const MAX_SCHEDULES_PER_PUMP: usize = 40;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ScheduleTickOutcome {
+    pub attempted: usize,
+    pub fired: usize,
+    pub blocked: usize,
+    pub failed: usize,
+    pub cancelled: bool,
+    pub next_due_ms: Option<u64>,
+}
+
+fn upcoming_schedule_ms(row: &Value, from_ms: u64) -> Result<u64, &'static str> {
+    match row["kind"].as_str().unwrap_or("").trim() {
+        "interval" => {
+            let mins = row["everyMinutes"]
+                .as_u64()
+                .filter(|m| {
+                    (u64::from(MIN_INTERVAL_MINUTES)..=u64::from(MAX_INTERVAL_MINUTES)).contains(m)
+                })
+                .ok_or("That schedule interval is not valid.")?;
+            Ok(from_ms.saturating_add(mins * 60_000))
+        }
+        "cron" => {
+            let cron = row["cron"].as_str().unwrap_or("").trim();
+            next_cron_ms(cron, from_ms).ok_or("That cron has no upcoming time.")
+        }
+        _ => Err("That schedule kind is not valid."),
+    }
+}
+
+fn compute_next_due_in_store(ai_dir: &Path, store: &AgentStore, now: u64) -> Option<u64> {
+    if store.has_load_error() {
+        return Some(now.saturating_add(SCHEDULE_BACKOFF_MS));
+    }
+    let installed = installed_skill_ids(ai_dir, store);
+    let mut earliest: Option<u64> = None;
+    for row in &store.schedules {
+        if row["paused"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(skill_id) = row["skillId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !installed.iter().any(|id| id == skill_id) || skill_by_id(ai_dir, skill_id).is_none() {
+            continue;
+        }
+        let due = parse_iso_opt(row["nextRunAt"].as_str()).unwrap_or(now);
+        earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
+    }
+    earliest
+}
+
+pub fn next_due_schedule_ms(host: &dyn SpokeHost, now: u64) -> Option<u64> {
+    if host.window() != Window::Main {
+        return None;
+    }
+    let ai_dir = resolve_ai_dir(host)?;
+    if !ai_dir.join("agent.json").exists() {
+        return None;
+    }
+    let _guard = AgentStore::lock();
+    let store = AgentStore::load(&ai_dir);
+    compute_next_due_in_store(&ai_dir, &store, now)
+}
+
+pub fn pump_due_schedules(
+    host: &mut dyn SpokeHost,
+    now: u64,
+    should_stop: &dyn Fn() -> bool,
+) -> ScheduleTickOutcome {
+    let mut outcome = ScheduleTickOutcome::default();
+    if host.window() != Window::Main {
+        return outcome;
+    }
+    let (Some(ai_dir), Some(profile_dir)) = (resolve_ai_dir(host), resolve_profile_dir(host)) else {
+        return outcome;
+    };
+    if !ai_dir.join("agent.json").exists() {
+        return outcome;
+    }
+
+    enum ClaimStep {
+        Claimed {
+            skill_id: String,
+            contact_email: String,
+        },
+        Continue,
+        Idle(Option<u64>),
+    }
+
+    let cancel_flag = host.active_request_cancellation();
+    let is_stopped = || should_stop() || cancel_flag.as_ref().is_some_and(|c| c.load(Ordering::Acquire));
+
+    while outcome.attempted < MAX_SCHEDULES_PER_PUMP {
+        if is_stopped() {
+            outcome.cancelled = true;
+            break;
+        }
+        let step = {
+            let _guard = AgentStore::lock();
+            let mut store = AgentStore::load(&ai_dir);
+            if store.has_load_error() {
+                drop(_guard);
+                host.diagnostics_note(
+                    "ai.schedule",
+                    "Skipped scheduled skills because agent.json could not be read.",
+                );
+                outcome.next_due_ms = Some(now.saturating_add(SCHEDULE_BACKOFF_MS));
+                return outcome;
+            }
+            let installed = installed_skill_ids(&ai_dir, &store);
+            let mut heal_idx: Option<usize> = None;
+            let mut due_candidate: Option<(u64, usize)> = None;
+            for (idx, row) in store.schedules.iter().enumerate() {
+                if row["paused"].as_bool() == Some(true) {
+                    continue;
+                }
+                let Some(skill_id) = row["skillId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if !installed.iter().any(|id| id == skill_id)
+                    || skill_by_id(&ai_dir, skill_id).is_none()
+                {
+                    continue;
+                }
+                match parse_iso_opt(row["nextRunAt"].as_str()) {
+                    None => {
+                        heal_idx = Some(idx);
+                        break;
+                    }
+                    Some(due_ms) if due_ms <= now => {
+                        if due_candidate.is_none_or(|(best, _)| due_ms < best) {
+                            due_candidate = Some((due_ms, idx));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Some(idx) = heal_idx {
+                match upcoming_schedule_ms(&store.schedules[idx], now) {
+                    Ok(upcoming) => {
+                        let next_ms = upcoming.max(now.saturating_add(1_000));
+                        store.schedules[idx]["nextRunAt"] = json!(iso_from_ms(next_ms));
+                    }
+                    Err(msg) => {
+                        store.schedules[idx]["paused"] = json!(true);
+                        store.schedules[idx]["lastError"] = json!(msg);
+                        store.schedules[idx]["updatedAt"] = json!(iso_from_ms(now));
+                    }
+                }
+                if let Err(err) = store.save(&ai_dir) {
+                    drop(_guard);
+                    host.diagnostics_note(
+                        "ai.schedule",
+                        &format!("Failed to persist healed schedule: {err}"),
+                    );
+                    outcome.next_due_ms = Some(now.saturating_add(SCHEDULE_BACKOFF_MS));
+                    return outcome;
+                }
+                ClaimStep::Continue
+            } else if let Some((_, idx)) = due_candidate {
+                match upcoming_schedule_ms(&store.schedules[idx], now) {
+                    Err(msg) => {
+                        store.schedules[idx]["paused"] = json!(true);
+                        store.schedules[idx]["lastError"] = json!(msg);
+                        store.schedules[idx]["updatedAt"] = json!(iso_from_ms(now));
+                        if let Err(err) = store.save(&ai_dir) {
+                            drop(_guard);
+                            host.diagnostics_note(
+                                "ai.schedule",
+                                &format!("Failed to persist paused invalid schedule: {err}"),
+                            );
+                            outcome.next_due_ms = Some(now.saturating_add(SCHEDULE_BACKOFF_MS));
+                            return outcome;
+                        }
+                        ClaimStep::Continue
+                    }
+                    Ok(upcoming) => {
+                        let next_ms = upcoming.max(now.saturating_add(1_000));
+                        // Preserve revision and lastScheduledInputHash for #1362 dedup & edit isolation.
+                        store.schedules[idx]["nextRunAt"] = json!(iso_from_ms(next_ms));
+                        let skill_id = store.schedules[idx]["skillId"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let contact_email = store.schedules[idx]["contactEmail"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        if let Err(err) = store.save(&ai_dir) {
+                            drop(_guard);
+                            host.diagnostics_note(
+                                "ai.schedule",
+                                &format!("Failed to persist nextRunAt before running scheduled skill: {err}"),
+                            );
+                            outcome.next_due_ms = Some(now.saturating_add(SCHEDULE_BACKOFF_MS));
+                            return outcome;
+                        }
+                        ClaimStep::Claimed {
+                            skill_id,
+                            contact_email,
+                        }
+                    }
+                }
+            } else {
+                ClaimStep::Idle(compute_next_due_in_store(&ai_dir, &store, now))
+            }
+        };
+
+        match step {
+            ClaimStep::Continue => continue,
+            ClaimStep::Idle(next_due) => {
+                outcome.next_due_ms = next_due;
+                return outcome;
+            }
+            ClaimStep::Claimed {
+                skill_id,
+                contact_email,
+            } => {
+                outcome.attempted += 1;
+                let cfg = load_ai_config(host, &ai_dir);
+                let params = json!({
+                    "skillId": skill_id,
+                    "source": "schedule",
+                    "contactEmail": contact_email,
+                });
+                match execute_skill(host, &ai_dir, &profile_dir, &cfg, &params) {
+                    Ok(reply) => match reply["status"].as_str().unwrap_or("") {
+                        "completed" => outcome.fired += 1,
+                        "cancelled" => {
+                            outcome.cancelled = true;
+                            break;
+                        }
+                        "not_started" => outcome.blocked += 1,
+                        _ => outcome.failed += 1,
+                    },
+                    Err(_) => outcome.failed += 1,
+                }
+            }
+        }
+    }
+
+    if outcome.next_due_ms.is_none() {
+        let _guard = AgentStore::lock();
+        let store = AgentStore::load(&ai_dir);
+        outcome.next_due_ms = compute_next_due_in_store(&ai_dir, &store, now);
+    }
+    outcome
 }
 
 pub fn reconcile_filing_store(ai_dir: &Path, profile_dir: &Path) {

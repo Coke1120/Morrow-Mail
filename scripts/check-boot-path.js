@@ -2904,6 +2904,8 @@ assert.ok(parity.includes("Opening the dialog checks HTML") && parity.includes("
 assert.ok(independentDoc.includes("Opening Signatures checks HTML"));
 assert.ok(parity.includes("mail:cancelScheduled"));
 assert.ok(parity.includes("while the app is open"));
+assert.ok(!parity.includes("Skills stay on demand"));
+assert.ok(parity.includes("Closed-app or OS-daemon skill schedules."));
 assert.ok(parity.includes("mail.sqlite"));
 assert.ok(!parity.includes("imap_signatures_unsupported"));
 assert.ok(!parity.includes("imap_schedule_send_unsupported"));
