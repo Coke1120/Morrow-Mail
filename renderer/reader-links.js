@@ -4,6 +4,44 @@
   let mounted;
   const dialogId = "reader-links-dialog";
   const clipped = /^(hidden|clip)$/;
+  const unsafeLinkText = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+  function mailtoSeed(address) {
+    const invalid = new Error("Invalid email link.");
+    if (address.length > 4096 || /[\s#]/u.test(address)) throw invalid;
+    const decode = text => {
+      let decoded;
+      try { decoded = decodeURIComponent(text); } catch { throw invalid; }
+      if (unsafeLinkText.test(decoded)) throw invalid;
+      return decoded;
+    };
+    const recipients = text => text.split(",").map(part => {
+      const mailbox = decode(part);
+      const policy = window.morrowComposePolicy;
+      const at = mailbox.lastIndexOf("@");
+      if (mailbox.startsWith("//") || policy.address(mailbox) !== mailbox.toLowerCase()
+        || at < 1 || !policy.domain(mailbox.slice(at + 1))) throw invalid;
+      return mailbox;
+    }).join(", ");
+    const target = address.slice("mailto:".length);
+    const queryStart = target.indexOf("?");
+    const path = queryStart < 0 ? target : target.slice(0, queryStart);
+    const params = queryStart < 0 ? [] : target.slice(queryStart + 1).split("&");
+    const fields = { kind: "new", to: path ? recipients(path) : "" };
+    const seen = new Set();
+    for (const param of params) {
+      const separator = param.indexOf("=");
+      if (separator < 1) throw invalid;
+      const name = decode(param.slice(0, separator)).toLowerCase();
+      if (!["to", "cc", "bcc", "subject", "body"].includes(name) || seen.has(name)) throw invalid;
+      seen.add(name);
+      const value = param.slice(separator + 1);
+      if (name === "to") fields.to = [fields.to, recipients(value)].filter(Boolean).join(", ");
+      else fields[name] = name === "cc" || name === "bcc" ? recipients(value) : decode(value);
+    }
+    if (!fields.to && !fields.cc && !fields.bcc) throw invalid;
+    return fields;
+  }
 
   function visibleLinks(root) {
     const doc = root.ownerDocument;
@@ -55,6 +93,7 @@
 
   function clear() {
     mounted?.dismiss(false, true);
+    mounted?.removeLinkHandler();
     mounted?.trigger.remove();
     mounted = undefined;
   }
@@ -77,6 +116,46 @@
     }
 
     let dialog;
+    function showOpenError(status, error) {
+      status.textContent = "Could not open link. " + (error?.message || "The mail host rejected the request.");
+    }
+
+    async function openEmailLink(address) {
+      const seed = mailtoSeed(address);
+      const result = await doc.defaultView.morrow.openComposeWindow(seed);
+      if (result?.ok !== true) throw new Error("Compose could not be opened.");
+    }
+
+    async function openLink(link, address) {
+      if (/^mailto:/i.test(address)) {
+        await openEmailLink(address);
+        return;
+      }
+      if (!/^https?:\/\//i.test(address) || unsafeLinkText.test(address)) {
+        throw new Error("Unsupported link address.");
+      }
+      if (doc.defaultView.webkit?.messageHandlers?.morrow) {
+        await doc.defaultView.morrow.invoke("reader:openExternalLink", { url: address });
+        return;
+      }
+      link.click();
+    }
+
+    async function onBodyLink(event) {
+      const link = event.target.closest?.('a[href][target="_blank"]');
+      const address = link?.getAttribute("href");
+      if (!address || !/^mailto:/i.test(address) || !root.contains(link) || !isCurrent()
+        || event.defaultPrevented) return;
+      event.preventDefault();
+      try {
+        await openEmailLink(address);
+      } catch (error) {
+        inspect();
+        const status = dialog?.querySelector('[role="status"]');
+        if (status && isCurrent()) showOpenError(status, error);
+      }
+    }
+
     function dismiss(restore, immediate = false) {
       if (!dialog) return;
       const modal = dialog;
@@ -142,10 +221,17 @@
             status.textContent = "Could not copy the address. You can select it above.";
           }
         });
-        const open = button("Open", () => {
+        const open = button("Open", async () => {
           if (!isCurrent() || !root.contains(link)) return;
-          // Send this exact sanitized anchor through the Reader's existing external-link handler.
-          link.click();
+          status.textContent = "";
+          open.disabled = true;
+          try {
+            await openLink(link, address);
+          } catch (error) {
+            if (dialog === modal && modal.open && isCurrent()) showOpenError(status, error);
+          } finally {
+            open.disabled = false;
+          }
         });
         for (const control of [copy, open]) {
           control.setAttribute("aria-label", control.textContent + " link " + (index + 1));
@@ -174,7 +260,8 @@
     const trigger = button("Links in this email", inspect);
     trigger.classList.add("reader-links-trigger");
     trigger.setAttribute("aria-haspopup", "dialog");
-    mounted = { trigger, dismiss };
+    root.addEventListener("click", onBodyLink);
+    mounted = { trigger, dismiss, removeLinkHandler: () => root.removeEventListener("click", onBodyLink) };
     if (controls) controls.append(trigger);
     else root.before(trigger);
   }
