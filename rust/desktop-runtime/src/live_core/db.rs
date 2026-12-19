@@ -78,6 +78,9 @@ pub(crate) struct SummaryColumns {
     pub(crate) has_has_attachments: bool,
     pub(crate) has_disposition_json: bool,
     pub(crate) has_gmail_id: bool,
+    has_rfc_message_id: bool,
+    has_date_source: bool,
+    has_draft_pending: bool,
     pub(crate) has_thread_id: bool,
     pub(crate) has_recipient_headers_json: bool,
     pub(crate) has_dsn_redraft_json: bool,
@@ -113,6 +116,9 @@ impl SummaryColumns {
                 "has_attachments" => cols.has_has_attachments = true,
                 "disposition_json" => cols.has_disposition_json = true,
                 "gmail_id" => cols.has_gmail_id = true,
+                "rfc_message_id" => cols.has_rfc_message_id = true,
+                "date_source" => cols.has_date_source = true,
+                "draft_pending" => cols.has_draft_pending = true,
                 "thread_id" => cols.has_thread_id = true,
                 "recipient_headers_json" => cols.has_recipient_headers_json = true,
                 "dsn_redraft_json" => cols.has_dsn_redraft_json = true,
@@ -1889,18 +1895,55 @@ pub fn read_thread(
     account_id: &str,
     thread_id: &str,
 ) -> Result<Vec<Value>, Value> {
-    let select_cols = SummaryColumns::detect(db).select_exprs();
+    let columns = SummaryColumns::detect(db);
+    let select_cols = columns.select_exprs_aliased(Some("m"));
+    let (folder_role, folder_join) =
+        if has_table(db, "folders") && has_column(db, "folders", "well_known") {
+            (
+                "f.well_known",
+                "LEFT JOIN main.folders f ON f.account_id COLLATE BINARY = m.account_id
+                 AND f.path COLLATE BINARY = m.folder_path",
+            )
+        } else {
+            ("NULL", "")
+        };
     let thread_sql = format!(
-        "SELECT {select_cols}
-         FROM main.messages
-         WHERE account_id COLLATE BINARY = ?1 AND thread_id COLLATE BINARY = ?2
-         ORDER BY list_sort_ts ASC, id COLLATE BINARY ASC"
+        "SELECT {select_cols}, {date_source}, {gmail_id}, {rfc_id}, {draft_pending}, {folder_role}
+         FROM main.messages m {folder_join}
+         WHERE m.account_id COLLATE BINARY = ?1 AND m.thread_id COLLATE BINARY = ?2
+         ORDER BY m.list_sort_ts ASC, m.id COLLATE BINARY ASC",
+        date_source = if columns.has_date_source {
+            "m.date_source"
+        } else {
+            "NULL"
+        },
+        gmail_id = if columns.has_gmail_id { "m.gmail_id" } else { "NULL" },
+        rfc_id = if columns.has_rfc_message_id {
+            "m.rfc_message_id"
+        } else {
+            "NULL"
+        },
+        draft_pending = if columns.has_draft_pending {
+            "m.draft_pending"
+        } else {
+            "0"
+        },
     );
     let mut stmt = db
         .prepare_cached(&thread_sql)
         .map_err(|_| error_envelope("mail_db", "Thread query failed."))?;
     let mut rows = stmt
-        .query_map(params![account_id, thread_id], map_summary_row)
+        .query_map(params![account_id, thread_id], |row| {
+            let mut summary = map_summary_row(row)?;
+            summary["fromAddress"] = json!(row.get::<_, Option<String>>(5)?);
+            summary["dateSource"] = json!(row.get::<_, Option<String>>(19)?);
+            summary["gmailId"] = json!(row.get::<_, Option<String>>(20)?);
+            summary["messageId"] = json!(row.get::<_, Option<String>>(21)?);
+            summary["draftPending"] = json!(row.get::<_, Option<i64>>(22)?.unwrap_or(0) != 0);
+            summary["folderWellKnown"] = json!(row.get::<_, Option<String>>(23)?);
+            summary["bodyEpoch"] = json!(0);
+            Ok(summary)
+        })
         .map_err(|_| error_envelope("mail_db", "Thread query failed."))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| error_envelope("mail_db", "Thread query failed."))?;
@@ -7281,6 +7324,75 @@ fn handle_inbox_attachment_review(db: &Connection, payload: &Value) -> Result<Va
         "sources": sources,
         "nextCursor": Value::Null,
     }))
+}
+
+#[cfg(test)]
+mod thread_summary_tests {
+    use super::*;
+
+    #[test]
+    fn thread_headers_include_optional_metadata_and_keep_scope_and_order() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY, account_id TEXT NOT NULL COLLATE NOCASE, folder_path TEXT NOT NULL,
+                thread_id TEXT NOT NULL COLLATE NOCASE, subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                date_iso TEXT NOT NULL DEFAULT '', list_sort_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO messages (id, account_id, folder_path, thread_id, list_sort_ts) VALUES
+                ('z', 'a', 'Missing', 't', 200), ('a', 'a', 'Sent', 't', 200),
+                ('source', 'a', 'INBOX', 't', 100), ('other', 'A', 'Sent', 't', 300),
+                ('other-thread', 'a', 'INBOX', 'T', 400);",
+        )
+        .unwrap();
+        let payload = json!({
+            "accountId": "a", "threadId": "t", "emailId": "source", "headersOnly": true
+        });
+        let legacy = handle_list_thread_messages_with_db(&conn, &payload).unwrap();
+        assert_eq!(legacy.as_array().unwrap().len(), 3);
+        assert_eq!(legacy[0]["id"], "source");
+        for key in [
+            "fromAddress",
+            "dateSource",
+            "gmailId",
+            "messageId",
+            "folderWellKnown",
+        ] {
+            assert_eq!(legacy[0][key], Value::Null);
+        }
+        assert_eq!(legacy[0]["draftPending"], false);
+        assert_eq!(legacy[0]["bodyEpoch"], 0);
+
+        conn.execute_batch(
+            "ALTER TABLE messages ADD COLUMN from_address TEXT;
+             ALTER TABLE messages ADD COLUMN date_source TEXT;
+             ALTER TABLE messages ADD COLUMN gmail_id TEXT;
+             ALTER TABLE messages ADD COLUMN rfc_message_id TEXT;
+             ALTER TABLE messages ADD COLUMN draft_pending INTEGER NOT NULL DEFAULT 0;
+             CREATE TABLE folders (
+                account_id TEXT NOT NULL, path TEXT NOT NULL, well_known TEXT,
+                PRIMARY KEY (account_id, path)
+             );
+             INSERT INTO folders VALUES ('a', 'Sent', 'sentitems'), ('A', 'Sent', 'junkemail'),
+                ('a', 'sent', 'deleteditems');
+             UPDATE messages SET from_address = 'owner@example.invalid', date_source = 'unknown',
+                gmail_id = 'gmail-1', rfc_message_id = '<one@example.invalid>', draft_pending = 1
+                WHERE id = 'a';",
+        )
+        .unwrap();
+        let rows = read_thread(&conn, "a", "t").unwrap();
+        let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["source", "a", "z"]);
+        assert_eq!(rows[1]["fromAddress"], "owner@example.invalid");
+        assert_eq!(rows[1]["dateSource"], "unknown");
+        assert_eq!(rows[1]["gmailId"], "gmail-1");
+        assert_eq!(rows[1]["messageId"], "<one@example.invalid>");
+        assert_eq!(rows[1]["draftPending"], true);
+        assert_eq!(rows[1]["folderWellKnown"], "sentitems");
+        assert_eq!(rows[2]["folderWellKnown"], Value::Null);
+    }
 }
 
 #[cfg(test)]

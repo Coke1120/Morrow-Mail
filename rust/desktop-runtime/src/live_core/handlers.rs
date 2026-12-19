@@ -635,10 +635,19 @@ fn reply_compose<E: PlatformEffects>(
         "aiDraftWrite:start" => handle_draft_write_start(core, window_key, payload),
         "aiDraftWrite:cancel" => handle_draft_write_cancel(core, window_key, payload),
         "mail:listThreadMessages" => {
-            let res = core.with_slow_mail_db(|cached| {
+            let res = core.with_mail_db(|cached| {
                 db::handle_list_thread_messages_with_db(&cached.conn, payload)
             });
             core.wrap_result(res)
+        }
+        "reader:open" => {
+            if payload.get("link").is_some() {
+                return json!({ "error": "Unsupported channel" });
+            }
+            if payload["accountId"].as_str() == Some(LOCAL_ACCOUNT_ID) {
+                return json!({ "error": "Unknown message" });
+            }
+            handle_reader_open_with_mode(core, payload, true, None)
         }
         "mail:readCachedBody" => handle_read_cached_body_live(core, window_key, payload),
         "mail:openEmail" => handle_open_email_live(core, window_key, payload, true),
@@ -12583,6 +12592,58 @@ mod bg_body_2_tests {
         out.extend_from_slice(format!(")\r\n{tag} OK FETCH\r\n").as_bytes());
         let _ = s.write_all(&out);
         let _ = s.flush();
+    }
+
+    #[test]
+    fn compose_reader_open_validates_cached_target_and_replaces_existing_reader() {
+        let profile = tempfile::tempdir().unwrap();
+        let effects = BgTestEffects::new();
+        super::super::mail_schema::ensure_live_mail_db(&effects, profile.path()).unwrap();
+        Connection::open(profile.path().join(super::super::MAIL_DB))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO messages (id, account_id, folder_path, thread_id) VALUES
+                    ('source', 'a', 'INBOX', 't'), ('newer', 'a', 'INBOX', 't'),
+                    ('other', 'b', 'INBOX', 't');",
+            )
+            .unwrap();
+        let core = LiveCore::new(profile.path().to_owned(), effects).unwrap();
+        let open = |window, payload| {
+            core.reply(
+                window,
+                &json!({ "channel": "reader:open", "payload": payload }),
+            )
+        };
+        let source = json!({ "accountId": "a", "messageId": "source" });
+        let newer = json!({ "accountId": "a", "messageId": "newer" });
+        assert_eq!(open(Window::Main, source)["openReader"], true);
+        assert_eq!(
+            open(Window::Main, newer.clone())["error"],
+            "Reader is already open"
+        );
+        for payload in [
+            json!({ "accountId": "a", "messageId": "other" }),
+            json!({ "accountId": "", "messageId": "newer" }),
+            json!({ "accountId": LOCAL_ACCOUNT_ID, "messageId": "newer" }),
+        ] {
+            assert_eq!(open(Window::Compose, payload)["error"], "Unknown message");
+        }
+        assert_eq!(
+            open(
+                Window::Compose,
+                json!({ "accountId": "a", "messageId": "newer", "link": null }),
+            )["error"],
+            "Unsupported channel"
+        );
+        for window in [Window::Translate, Window::ReceiptPdf, Window::AiSetup] {
+            assert!(open(window, newer.clone())["error"].is_string());
+        }
+        let seed = || core.reply(Window::Reader, &json!({ "channel": "reader:pullSeed" }));
+        assert_eq!(seed()["value"]["messageId"], "source");
+        let replaced = open(Window::Compose, newer);
+        assert_eq!(replaced["openReader"], true);
+        assert_eq!(replaced["readerTarget"]["messageId"], "newer");
+        assert_eq!(seed()["value"], replaced["readerTarget"]);
     }
 
     #[test]
