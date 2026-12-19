@@ -13383,3 +13383,475 @@ fn p1_4_non_blocking_write_release_vs_hard_close_replace_and_schema_refresh() {
         "Slow lane must reopen and refresh SummaryColumns after schema_version bump"
     );
 }
+
+#[test]
+fn r20_p1a_cjk_fts_complete_skips_like_fallback_with_zero_recall_regression() {
+    use rusqlite::{params, params_from_iter};
+    use std::time::Duration;
+
+    let dir = temp_profile();
+    super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir.path()).unwrap();
+
+    let all_ids = [
+        "m-cjk-subj",
+        "m-cjk-sender",
+        "m-cjk-text",
+        "m-cjk-html",
+        "m-cjk-mixed",
+        "m-cjk-glued",
+    ];
+    {
+        let mut db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+             VALUES ('r20-1', 'r20@example.invalid', 'r20@example.invalid', 'custom', 'mail.invalid', 993, 1, 'smtp.invalid', 465, 1, '/', 'password', 'imap', 1000);
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('r20-1', 'INBOX', 'Inbox', 'inbox');",
+        )
+        .unwrap();
+
+        struct SeedRow<'a> {
+            id: &'a str,
+            subject: &'a str,
+            from_addr: &'a str,
+            snippet: &'a str,
+            text_body: Option<&'a str>,
+            html_body: Option<&'a str>,
+            ts: i64,
+        }
+        let rows = [
+            SeedRow {
+                id: "m-cjk-subj",
+                subject: "東京特許許可局承認・大阪連絡",
+                from_addr: "Alice <alice@example.invalid>",
+                snippet: "摘要",
+                text_body: Some("季度財務報表摘要 invoice 2026"),
+                html_body: None,
+                ts: 6000,
+            },
+            SeedRow {
+                id: "m-cjk-sender",
+                subject: "一般通知",
+                from_addr: "田中太郎 <tanaka@example.invalid>",
+                snippet: "寄件人測試",
+                text_body: Some("寄件人中文名稱測試"),
+                html_body: None,
+                ts: 5000,
+            },
+            SeedRow {
+                id: "m-cjk-text",
+                subject: "Monthly Memo",
+                from_addr: "Bob <bob@example.invalid>",
+                snippet: "Snippet",
+                text_body: Some("正文包含香港財務報表與第2季度報告"),
+                html_body: None,
+                ts: 4000,
+            },
+            SeedRow {
+                id: "m-cjk-html",
+                subject: "HTML Dispatch",
+                from_addr: "Carol <carol@example.invalid>",
+                snippet: "HtmlSnip",
+                text_body: None,
+                html_body: Some("<div><p>純網頁內容：財報2026與東京-報告歸檔</p></div>"),
+                ts: 3000,
+            },
+            SeedRow {
+                id: "m-cjk-mixed",
+                subject: "Invoice 財務核對",
+                from_addr: "Dave <dave@example.invalid>",
+                snippet: "Mixed",
+                text_body: Some("請查收香港報表摘要"),
+                html_body: None,
+                ts: 2000,
+            },
+            SeedRow {
+                id: "m-cjk-glued",
+                subject: "Glued Token Test",
+                from_addr: "Eve <eve@example.invalid>",
+                snippet: "Glued",
+                text_body: Some("2026年Q1財報 longenglish中文"),
+                html_body: None,
+                ts: 1000,
+            },
+        ];
+        for row in rows {
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, html_body, has_body, body_complete)
+                 VALUES (?1, 'r20-1', 'INBOX', 1, 1, ?1, ?2, ?3, ?4, '2026-12-19T01:00:00Z', ?5, ?6, ?7, 1, 1)",
+                params![
+                    row.id,
+                    row.subject,
+                    row.snippet,
+                    row.from_addr,
+                    row.ts,
+                    row.text_body,
+                    row.html_body
+                ],
+            )
+            .unwrap();
+        }
+        let ids_vec: Vec<String> = all_ids.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            super::fts_sync::index_message_ids(&mut db, &ids_vec).unwrap(),
+            all_ids.len()
+        );
+    }
+
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+
+    let run_query = |payload: Value| -> (Vec<String>, (usize, usize)) {
+        super::db::reset_like_fallback_counters();
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:searchLocal", "payload": payload }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        let ids: Vec<String> = res["value"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(str::to_owned))
+            .collect();
+        (ids, super::db::like_fallback_counters())
+    };
+
+    // 1. All FTS-covered CJK queries with hits < limit (100 / timeline 1001) must skip like_fallback_ids completely.
+    let fts_covered_cases: &[(&str, Value, &[&str])] = &[
+        // Single-char CJK
+        (
+            "single-char",
+            json!({ "query": "局", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-subj"],
+        ),
+        // Two-char CJK across subject + body
+        (
+            "two-char",
+            json!({ "query": "財務", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-mixed", "m-cjk-subj", "m-cjk-text"],
+        ),
+        // Multi-char non-prefix CJK substring
+        (
+            "multi-char",
+            json!({ "query": "特許許可局", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-subj"],
+        ),
+        // Sender display name CJK
+        (
+            "sender-cjk",
+            json!({ "query": "中太", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-sender"],
+        ),
+        // HTML-only body CJK (stripped by fts_sync)
+        (
+            "html-body-cjk",
+            json!({ "query": "歸檔", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-html"],
+        ),
+        // Space-separated mixed CJK + English
+        (
+            "mixed-space-separated",
+            json!({ "query": "invoice 財務", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-mixed", "m-cjk-subj"],
+        ),
+        // CJK-leading mixed CJK + digit
+        (
+            "mixed-cjk-leading",
+            json!({ "query": "第2季度", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-text"],
+        ),
+        // CJK-leading mixed CJK + year in HTML body
+        (
+            "mixed-cjk-year-html",
+            json!({ "query": "財報2026", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-html"],
+        ),
+        // CJK wrapped in / separated by punctuation
+        (
+            "punctuation-wrapped",
+            json!({ "query": "「許可局」", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-subj"],
+        ),
+        (
+            "punctuation-split",
+            json!({ "query": "東京、大阪", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-subj"],
+        ),
+        (
+            "punctuation-slash",
+            json!({ "query": "財務/報表", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-mixed", "m-cjk-subj", "m-cjk-text"],
+        ),
+        // Pure punctuation returns empty without fallback
+        (
+            "pure-punctuation",
+            json!({ "query": "「」、。", "accountId": "r20-1", "limit": 100 }),
+            &[],
+        ),
+        // Zero-hit CJK query on complete index must NOT fall back to full-table LIKE
+        (
+            "zero-hit-cjk",
+            json!({ "query": "絕無此詞", "accountId": "r20-1", "limit": 100 }),
+            &[],
+        ),
+        // Timeline search (limit=1001) with hits < 1001 must also skip LIKE
+        (
+            "timeline-cjk",
+            json!({ "query": "許可局", "accountId": "r20-1", "timeline": true }),
+            &["m-cjk-subj"],
+        ),
+    ];
+
+    for (label, payload, expected) in fts_covered_cases {
+        let (ids, counters) = run_query(payload.clone());
+        let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(ids, expected_vec, "recall mismatch for case {label}");
+        assert_eq!(
+            counters,
+            (0, 0),
+            "case {label} must not trigger like_fallback_ids on complete CJK FTS"
+        );
+    }
+
+    // 2. CachedDb caches fts_cjk_substrings_ready == Some(true) for subsequent CJK queries
+    // and invalidates it cleanly when an external DB write bumps PRAGMA data_version.
+    let cached_ready = core
+        .with_slow_mail_db(|cached| Ok(cached.fts_cjk_substrings_ready))
+        .unwrap();
+    assert_eq!(cached_ready, Some(true));
+    {
+        let rw = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        rw.busy_timeout(Duration::from_secs(5)).unwrap();
+        rw.execute(
+            "UPDATE messages SET snippet = '摘要更新' WHERE id = 'm-cjk-subj'",
+            [],
+        )
+        .unwrap();
+    }
+    let invalidated_ready = core
+        .with_slow_mail_db(|cached| Ok(cached.fts_cjk_substrings_ready))
+        .unwrap();
+    assert_eq!(invalidated_ready, None);
+    let (reprobed_ids, reprobed_counters) =
+        run_query(json!({ "query": "許可局", "accountId": "r20-1", "limit": 100 }));
+    assert_eq!(reprobed_ids, vec!["m-cjk-subj"]);
+    assert_eq!(reprobed_counters, (0, 0));
+    assert_eq!(
+        core.with_slow_mail_db(|cached| Ok(cached.fts_cjk_substrings_ready))
+            .unwrap(),
+        Some(true)
+    );
+
+    // 3. Non-CJK-leading glued tokens (mid-digit / mid-Latin before CJK) and raw punctuated
+    // caller tokens retain the LIKE fallback so zero recall regression occurs.
+    let (mid_digit_ids, mid_digit_counters) =
+        run_query(json!({ "query": "26年", "accountId": "r20-1", "limit": 100 }));
+    assert_eq!(mid_digit_ids, vec!["m-cjk-glued"]);
+    assert_eq!(mid_digit_counters, (1, 1));
+
+    let (mid_latin_ids, mid_latin_counters) =
+        run_query(json!({ "query": "english中文", "accountId": "r20-1", "limit": 100 }));
+    assert_eq!(mid_latin_ids, vec!["m-cjk-glued"]);
+    assert_eq!(mid_latin_counters, (1, 1));
+
+    let (raw_tok_ids, raw_tok_counters) = run_query(json!({
+        "query": "東京-報告",
+        "tokens": ["東京-報告"],
+        "accountId": "r20-1",
+        "limit": 100
+    }));
+    assert_eq!(raw_tok_ids, vec!["m-cjk-html"]);
+    assert_eq!(raw_tok_counters, (1, 1));
+
+    // 4. EXPLAIN QUERY PLAN on planned CJK queries confirms index lookup on message_fts and no full messages table scan.
+    let ro = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    for q in ["局", "財務", "香港 摘要", "invoice 財務"] {
+        let planned = morrow_sqlite_fts::build_query(
+            &morrow_sqlite_fts::Search {
+                query: q,
+                account: Some("r20-1"),
+                ..morrow_sqlite_fts::Search::default()
+            },
+            |sql, bindings| {
+                ro.query_row(sql, params_from_iter(bindings), |row| {
+                    row.get::<_, i64>(0).map(|n| n as u64)
+                })
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let plan: Vec<String> = ro
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", planned.sql))
+            .unwrap()
+            .query_map(params_from_iter(&planned.bindings), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH") && line.contains("message_fts")),
+            "expected indexed SEARCH on message_fts for {q:?}, got {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains("SCAN messages") || line.contains("SCAN m")),
+            "unexpected full scan on messages for {q:?}: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn r20_p1a_cjk_partial_index_and_legacy_fts_preserve_recall_without_redundant_full_scan() {
+    use rusqlite::params;
+    use std::time::Duration;
+
+    // Part A: Partial index (fts_complete = false) with modern CJK-indexed rows + 1 unindexed row
+    // must return both indexed and unindexed hits using ONLY the exclude_indexed=true pass (0 full-table LIKE scans).
+    {
+        let dir = temp_profile();
+        super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir.path()).unwrap();
+        {
+            let mut db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+                 VALUES ('p-acc', 'p@example.invalid', 'p@example.invalid', 'custom', 'mail.invalid', 993, 1, 'smtp.invalid', 465, 1, '/', 'password', 'imap', 1000);
+                 INSERT INTO folders (account_id, path, name, well_known) VALUES ('p-acc', 'INBOX', 'Inbox', 'inbox');",
+            )
+            .unwrap();
+            for (id, subj, body, ts) in [
+                ("m-idx-1", "東京特許許可局承認", "承認本文", 3000i64),
+                ("m-idx-2", "一般郵件", "無關內容", 2000),
+                ("m-unindexed", "新同步許可局通知", "未建索引本文", 1000),
+            ] {
+                db.execute(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, has_body, body_complete)
+                     VALUES (?1, 'p-acc', 'INBOX', 1, 1, ?1, ?2, ?3, 'Sender <s@example.invalid>', '2026-12-19T01:00:00Z', ?4, ?3, 1, 1)",
+                    params![id, subj, body, ts],
+                )
+                .unwrap();
+            }
+            super::fts_sync::index_message_ids(
+                &mut db,
+                &["m-idx-1".to_owned(), "m-idx-2".to_owned()],
+            )
+            .unwrap();
+        }
+        let core =
+            LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), false)
+                .unwrap();
+
+        super::db::reset_like_fallback_counters();
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:searchLocal", "payload": { "query": "許可局", "accountId": "p-acc" } }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        let ids: Vec<&str> = res["value"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["m-idx-1", "m-unindexed"]);
+        assert_eq!(
+            super::db::like_fallback_counters(),
+            (1, 0),
+            "partial modern index must run only exclude_indexed=true fallback and 0 full-table scans"
+        );
+    }
+
+    // Part B1: Legacy complete FTS DB (all rows in message_fts_doc, NO message_fts_meta, full-word-only CJK terms)
+    // must detect missing CJK suffixes and retain LIKE fallback for zero recall regression.
+    {
+        let dir = temp_profile();
+        super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir.path()).unwrap();
+        {
+            let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+                 VALUES ('leg-1', 'leg@example.invalid', 'leg@example.invalid', 'custom', 'mail.invalid', 993, 1, 'smtp.invalid', 465, 1, '/', 'password', 'imap', 1000);
+                 INSERT INTO folders (account_id, path, name, well_known) VALUES ('leg-1', 'INBOX', 'Inbox', 'inbox');
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, has_body, body_complete)
+                 VALUES ('m-legacy-only', 'leg-1', 'INBOX', 1, 1, 'm-legacy-only', '関西特許許可局報告', '舊索引', 'Sender <s@example.invalid>', '2026-12-19T01:00:00Z', 2000, '舊索引本文', 1, 1);
+                 INSERT INTO message_fts_doc (message_id, subject, sender, body)
+                 VALUES ('m-legacy-only', '関西特許許可局報告', 's@example.invalid', '舊索引本文');
+                 INSERT INTO message_fts (term, message_id, field)
+                 VALUES ('関西特許許可局報告', 'm-legacy-only', 'subject');",
+            )
+            .unwrap();
+        }
+        let core =
+            LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), false)
+                .unwrap();
+
+        super::db::reset_like_fallback_counters();
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:searchLocal", "payload": { "query": "許可局", "accountId": "leg-1" } }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        let ids: Vec<&str> = res["value"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["m-legacy-only"]);
+        assert_eq!(super::db::like_fallback_counters(), (1, 1));
+    }
+
+    // Part B2: Legacy Electron DB with message_fts_meta present (even if a newer row has CJK suffixes)
+    // must retain CJK LIKE fallback so pre-upgrade Electron rows are never missed.
+    {
+        let dir = temp_profile();
+        super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir.path()).unwrap();
+        {
+            let mut db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db.execute_batch(
+                "CREATE TABLE message_fts_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL);
+                 INSERT INTO message_fts_meta (meta_key, meta_value) VALUES ('version', '1');
+                 INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+                 VALUES ('el-1', 'el@example.invalid', 'el@example.invalid', 'custom', 'mail.invalid', 993, 1, 'smtp.invalid', 465, 1, '/', 'password', 'imap', 1000);
+                 INSERT INTO folders (account_id, path, name, well_known) VALUES ('el-1', 'INBOX', 'Inbox', 'inbox');
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, has_body, body_complete)
+                 VALUES
+                   ('m-el-new', 'el-1', 'INBOX', 1, 1, 'm-el-new', '東京特許許可局承認', '新索引', 'Sender <s@example.invalid>', '2026-12-19T02:00:00Z', 3000, '新索引本文', 1, 1),
+                   ('m-el-old', 'el-1', 'INBOX', 2, 1, 'm-el-old', '大阪特許許可局通達', '舊索引', 'Sender <s@example.invalid>', '2026-12-19T01:00:00Z', 2000, '舊索引本文', 1, 1);",
+            )
+            .unwrap();
+            super::fts_sync::index_message_ids(&mut db, &["m-el-new".to_owned()]).unwrap();
+            db.execute_batch(
+                "INSERT INTO message_fts_doc (message_id, subject, sender, body)
+                 VALUES ('m-el-old', '大阪特許許可局通達', 's@example.invalid', '舊索引本文');
+                 INSERT INTO message_fts (term, message_id, field)
+                 VALUES ('大阪特許許可局通達', 'm-el-old', 'subject');",
+            )
+            .unwrap();
+        }
+        let core =
+            LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), false)
+                .unwrap();
+
+        super::db::reset_like_fallback_counters();
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:searchLocal", "payload": { "query": "許可局", "accountId": "el-1" } }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        let ids: Vec<&str> = res["value"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["m-el-new", "m-el-old"]);
+        assert_eq!(super::db::like_fallback_counters(), (1, 1));
+    }
+}

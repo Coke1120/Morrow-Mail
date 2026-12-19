@@ -275,7 +275,9 @@ pub(crate) struct CachedDb {
     pub(crate) db_identity: Option<DbIdentity>,
     pub(crate) has_fts: bool,
     pub(crate) has_fts_doc: bool,
+    pub(crate) has_fts_meta: bool,
     pub(crate) fts_doc_complete: Option<bool>,
+    pub(crate) fts_cjk_substrings_ready: Option<bool>,
 }
 
 impl CachedDb {
@@ -323,6 +325,7 @@ impl CachedDb {
         if dv != self.data_version {
             self.count_cache.clear();
             self.fts_doc_complete = None;
+            self.fts_cjk_substrings_ready = None;
             self.data_version = dv;
             let sv: i64 = self
                 .conn
@@ -446,16 +449,18 @@ impl DbCache {
             let sv = db
                 .pragma_query_value(None, "schema_version", |row| row.get(0))
                 .unwrap_or(0);
-            let (summary_cols, db_identity, has_fts, has_fts_doc) = if filename == MAIL_DB {
-                (
-                    SummaryColumns::detect(&db),
-                    recipient_index::read_db_identity(&db, &directory.join(filename)),
-                    has_table(&db, "message_fts"),
-                    has_table(&db, "message_fts_doc"),
-                )
-            } else {
-                (SummaryColumns::default(), None, false, false)
-            };
+            let (summary_cols, db_identity, has_fts, has_fts_doc, has_fts_meta) =
+                if filename == MAIL_DB {
+                    (
+                        SummaryColumns::detect(&db),
+                        recipient_index::read_db_identity(&db, &directory.join(filename)),
+                        has_table(&db, "message_fts"),
+                        has_table(&db, "message_fts_doc"),
+                        has_table(&db, "message_fts_meta"),
+                    )
+                } else {
+                    (SummaryColumns::default(), None, false, false, false)
+                };
             *slot = Some(CachedDb {
                 conn: db,
                 fingerprint: fp,
@@ -467,7 +472,9 @@ impl DbCache {
                 db_identity,
                 has_fts,
                 has_fts_doc,
+                has_fts_meta,
                 fts_doc_complete: None,
+                fts_cjk_substrings_ready: None,
             });
         }
         Ok(slot.as_mut().expect("cached database slot populated"))
@@ -3678,6 +3685,7 @@ pub fn handle_list_from_cache(
     let summary_cols = SummaryColumns::detect(&db);
     let has_fts = has_table(&db, "message_fts");
     let has_fts_doc = has_table(&db, "message_fts_doc");
+    let has_fts_meta = has_table(&db, "message_fts_meta");
     let mut cache = CachedDb {
         conn: db,
         fingerprint: FileFingerprint {
@@ -3698,7 +3706,9 @@ pub fn handle_list_from_cache(
         db_identity: None,
         has_fts,
         has_fts_doc,
+        has_fts_meta,
         fts_doc_complete: None,
+        fts_cjk_substrings_ready: None,
     };
     handle_list_from_cache_with_db(&mut cache, payload)
 }
@@ -4574,13 +4584,17 @@ pub(crate) fn handle_search_with_db(db: &Connection, payload: &Value) -> Result<
     let cols = SummaryColumns::detect(db);
     let has_fts = has_table(db, "message_fts");
     let has_fts_doc = has_table(db, "message_fts_doc");
+    let has_fts_meta = has_table(db, "message_fts_meta");
     let fts_complete = has_fts && has_fts_doc && !has_missing_fts_doc(db);
+    let mut fts_cjk_substrings_ready = None;
     handle_search_inner(
         db,
         cols,
         has_fts,
         has_fts_doc,
+        has_fts_meta,
         fts_complete,
+        &mut fts_cjk_substrings_ready,
         false,
         &[],
         payload,
@@ -4610,7 +4624,9 @@ pub(crate) fn handle_search_with_cache_and_dirty(
         cached.summary_cols,
         cached.has_fts,
         cached.has_fts_doc,
+        cached.has_fts_meta,
         fts_complete,
+        &mut cached.fts_cjk_substrings_ready,
         pending_fts_resync,
         dirty_ids,
         payload,
@@ -4623,7 +4639,9 @@ fn handle_search_inner(
     cols: SummaryColumns,
     has_fts: bool,
     has_fts_doc: bool,
+    has_fts_meta: bool,
     fts_complete: bool,
+    fts_cjk_substrings_ready: &mut Option<bool>,
     pending_fts_resync: bool,
     dirty_ids: &[String],
     payload: &Value,
@@ -4791,8 +4809,12 @@ fn handle_search_inner(
     if !dirty_set.is_empty() {
         ids.retain(|id| !dirty_set.contains(id.as_str()));
     }
+    let mut ran_full_like_fallback = false;
     if !fts_complete {
         let exclude_indexed = !pending_fts_resync || !dirty_ids.is_empty();
+        if !exclude_indexed || dirty_ids.len() > 500 || !has_fts {
+            ran_full_like_fallback = true;
+        }
         let fallback_ids = like_fallback_ids(
             &tx,
             cols,
@@ -4816,29 +4838,48 @@ fn handle_search_inner(
             limit,
         )?;
     }
-    if query_has_cjk(options.query, &search_terms) && ids.len() < limit {
-        let cjk_ids = like_fallback_ids(
-            &tx,
-            cols,
-            has_fts,
-            has_fts_doc,
-            &options,
-            &search_terms,
-            false,
-            &[],
-            100,
-        )?;
-        merge_fallback_search_ids(
-            &tx,
-            cols,
-            has_fts,
-            &dirty_set,
-            &mut ids,
-            cjk_ids,
-            &options,
-            &search_terms,
-            limit,
-        )?;
+    if query_has_cjk(options.query, &search_terms)
+        && ids.len() < limit
+        && !ran_full_like_fallback
+    {
+        let query_covered = cjk_query_fully_fts_covered(&options, &search_terms);
+        let fts_cjk_ready = if query_covered {
+            match *fts_cjk_substrings_ready {
+                Some(ready) => ready,
+                None => {
+                    let ready =
+                        has_fts && !has_fts_meta && has_cjk_substring_fts_coverage(&tx)?;
+                    *fts_cjk_substrings_ready = Some(ready);
+                    ready
+                }
+            }
+        } else {
+            false
+        };
+        if !fts_cjk_ready {
+            let cjk_ids = like_fallback_ids(
+                &tx,
+                cols,
+                has_fts,
+                has_fts_doc,
+                &options,
+                &search_terms,
+                false,
+                &[],
+                100,
+            )?;
+            merge_fallback_search_ids(
+                &tx,
+                cols,
+                has_fts,
+                &dirty_set,
+                &mut ids,
+                cjk_ids,
+                &options,
+                &search_terms,
+                limit,
+            )?;
+        }
     }
     if ids.is_empty() {
         return Ok(json!([]));
@@ -5039,6 +5080,257 @@ fn contains_cjk_char(ch: char) -> bool {
 fn query_has_cjk(query: &str, terms: &[&str]) -> bool {
     query.chars().any(contains_cjk_char)
         || terms.iter().any(|term| term.chars().any(contains_cjk_char))
+}
+
+const FTS_TERM_UTF16_LIMIT: usize = 80;
+const FTS_FIELD_INDEX_CAP: i64 = 4000;
+const CJK_COVERAGE_SAMPLES_PER_DIR: usize = 8;
+const CJK_COVERAGE_STEPS_PER_DIR: usize = 24;
+const CJK_BLOCKS: &[(char, char, &str, &str)] = &[
+    ('\u{3040}', '\u{30FF}', "\u{3040}", "\u{3100}"),
+    ('\u{3400}', '\u{4DBF}', "\u{3400}", "\u{4DC0}"),
+    ('\u{4E00}', '\u{9FFF}', "\u{4E00}", "\u{A000}"),
+    ('\u{F900}', '\u{FAFF}', "\u{F900}", "\u{FB00}"),
+    ('\u{20000}', '\u{2FA1F}', "\u{20000}", "\u{2FA20}"),
+];
+
+fn cjk_query_fully_fts_covered(options: &Search<'_>, search_terms: &[&str]) -> bool {
+    if search_terms.is_empty() {
+        return false;
+    }
+    if options.tokens.is_some()
+        && !search_terms.iter().all(|term| {
+            let inspected = inspect_terms(term);
+            inspected.overlong == 0 && inspected.tokens.len() == 1 && inspected.tokens[0] == *term
+        })
+    {
+        return false;
+    }
+    // `morrow_sqlite_fts::index_terms_with_cjk_substrings` emits a suffix token at every CJK
+    // character (`is_cjk_char(ch) == true`), so any folded query term starting with a CJK char
+    // (<= 80 UTF-16 units) matches at every position via `term >= q AND term < prefix_upper(q)`.
+    // Glued terms containing CJK that begin with a non-CJK letter or digit (e.g. "26年" inside
+    // "2026年" or "english中文" inside "longenglish中文") may appear mid-alnum without a suffix
+    // boundary, so retain the CJK LIKE fallback for them to guarantee zero recall regression.
+    search_terms.iter().all(|term| {
+        !term.chars().any(contains_cjk_char) || term.chars().next().is_some_and(contains_cjk_char)
+    })
+}
+
+fn next_char_after(ch: char) -> Option<char> {
+    match ch {
+        '\u{D7FF}' => Some('\u{E000}'),
+        char::MAX => None,
+        _ => char::from_u32(ch as u32 + 1),
+    }
+}
+
+fn prefix_upper_str(term: &str) -> String {
+    for (index, ch) in term.char_indices().rev() {
+        if let Some(next) = next_char_after(ch) {
+            let mut upper = term[..index].to_owned();
+            upper.push(next);
+            return upper;
+        }
+    }
+    format!("{term}\u{10FFFF}")
+}
+
+fn next_cjk_block_start(ch: char) -> Option<&'static str> {
+    CJK_BLOCKS
+        .iter()
+        .find(|&&(lo, _, _, _)| lo > ch)
+        .map(|&(_, _, lo_str, _)| lo_str)
+}
+
+fn prev_cjk_block_upper(ch: char) -> Option<&'static str> {
+    CJK_BLOCKS
+        .iter()
+        .rev()
+        .find(|&&(_, hi, _, _)| hi < ch)
+        .map(|&(_, _, _, hi_excl)| hi_excl)
+}
+
+fn verify_cjk_term_has_suffix(
+    tx: &rusqlite::Transaction<'_>,
+    term: &str,
+    message_id: &str,
+    field: &str,
+) -> Result<bool, Value> {
+    let Some(c0) = term.chars().next() else {
+        return Ok(true);
+    };
+    let suffix = &term[c0.len_utf8()..];
+    if suffix.is_empty() {
+        return Ok(true);
+    }
+    let has_suffix: bool = if term.encode_utf16().count() < FTS_TERM_UTF16_LIMIT {
+        tx.prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM main.message_fts
+                 WHERE term = ?1 AND message_id = ?2 AND field = ?3
+             )",
+        )
+        .map_err(|err| map_db_err(err, "search_index", "Search index coverage check failed."))?
+        .query_row(params![suffix, message_id, field], |row| row.get(0))
+        .map_err(|err| map_db_err(err, "search_index", "Search index coverage check failed."))?
+    } else {
+        let upper = prefix_upper_str(suffix);
+        tx.prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM main.message_fts
+                 WHERE message_id = ?1 AND term >= ?2 AND term < ?3 AND field = ?4
+             )",
+        )
+        .map_err(|err| map_db_err(err, "search_index", "Search index coverage check failed."))?
+        .query_row(params![message_id, suffix, upper, field], |row| row.get(0))
+        .map_err(|err| map_db_err(err, "search_index", "Search index coverage check failed."))?
+    };
+    if has_suffix {
+        return Ok(true);
+    }
+    // A single field that reached INDEX_CAP (4000) can legitimately truncate trailing suffixes;
+    // any non-capped (message_id, field) missing its immediate CJK suffix proves a legacy index.
+    let field_count: i64 = tx
+        .prepare_cached(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM main.message_fts
+                 WHERE message_id = ?1 AND field = ?2
+                 LIMIT ?3
+             )",
+        )
+        .map_err(|err| map_db_err(err, "search_index", "Search index coverage check failed."))?
+        .query_row(params![message_id, field, FTS_FIELD_INDEX_CAP], |row| {
+            row.get(0)
+        })
+        .map_err(|err| map_db_err(err, "search_index", "Search index coverage check failed."))?;
+    Ok(field_count >= FTS_FIELD_INDEX_CAP)
+}
+
+fn has_cjk_substring_fts_coverage(tx: &rusqlite::Transaction<'_>) -> Result<bool, Value> {
+    let min_cjk = CJK_BLOCKS[0].2;
+    let max_cjk_excl = CJK_BLOCKS[CJK_BLOCKS.len() - 1].3;
+
+    // Bounded ascending B-tree probe across distinct leading CJK characters.
+    let mut lower = min_cjk.to_owned();
+    let mut strict = false;
+    let mut verified = 0usize;
+    for _ in 0..CJK_COVERAGE_STEPS_PER_DIR {
+        if verified >= CJK_COVERAGE_SAMPLES_PER_DIR {
+            break;
+        }
+        let sql = if strict {
+            "SELECT term, message_id, field FROM main.message_fts
+             WHERE term > ?1 AND term < ?2 ORDER BY term ASC LIMIT 1"
+        } else {
+            "SELECT term, message_id, field FROM main.message_fts
+             WHERE term >= ?1 AND term < ?2 ORDER BY term ASC LIMIT 1"
+        };
+        let row: Option<(String, String, String)> = tx
+            .prepare_cached(sql)
+            .map_err(|err| map_db_err(err, "search_index", "Search index coverage check failed."))?
+            .query_row(params![&lower, max_cjk_excl], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()
+            .map_err(|err| {
+                map_db_err(err, "search_index", "Search index coverage check failed.")
+            })?;
+        let Some((term, message_id, field)) = row else {
+            break;
+        };
+        let Some(c0) = term.chars().next() else {
+            break;
+        };
+        if !contains_cjk_char(c0) {
+            let Some(next_start) = next_cjk_block_start(c0) else {
+                break;
+            };
+            lower = next_start.to_owned();
+            strict = false;
+            continue;
+        }
+        if term.len() == c0.len_utf8() {
+            lower = term;
+            strict = true;
+            continue;
+        }
+        if !verify_cjk_term_has_suffix(tx, &term, &message_id, &field)? {
+            return Ok(false);
+        }
+        verified += 1;
+        let Some(next_ch) = next_char_after(c0) else {
+            break;
+        };
+        lower = next_ch.to_string();
+        strict = false;
+    }
+
+    // Bounded descending B-tree probe from the upper CJK end.
+    let mut upper = max_cjk_excl.to_owned();
+    let mut verified_desc = 0usize;
+    for _ in 0..CJK_COVERAGE_STEPS_PER_DIR {
+        if verified_desc >= CJK_COVERAGE_SAMPLES_PER_DIR {
+            break;
+        }
+        let row: Option<(String, String, String)> = tx
+            .prepare_cached(
+                "SELECT term, message_id, field FROM main.message_fts
+                 WHERE term >= ?1 AND term < ?2 ORDER BY term DESC LIMIT 1",
+            )
+            .map_err(|err| map_db_err(err, "search_index", "Search index coverage check failed."))?
+            .query_row(params![min_cjk, &upper], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()
+            .map_err(|err| {
+                map_db_err(err, "search_index", "Search index coverage check failed.")
+            })?;
+        let Some((term, message_id, field)) = row else {
+            break;
+        };
+        let Some(c0) = term.chars().next() else {
+            break;
+        };
+        if !contains_cjk_char(c0) {
+            let Some(prev_upper) = prev_cjk_block_upper(c0) else {
+                break;
+            };
+            upper = prev_upper.to_owned();
+            continue;
+        }
+        if term.len() == c0.len_utf8() {
+            upper = term;
+            continue;
+        }
+        if !verify_cjk_term_has_suffix(tx, &term, &message_id, &field)? {
+            return Ok(false);
+        }
+        verified_desc += 1;
+        upper = c0.to_string();
+    }
+
+    Ok(true)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LIKE_FALLBACK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_LIKE_FALLBACK_FULL_SCAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_like_fallback_counters() {
+    TEST_LIKE_FALLBACK_CALLS.with(|c| c.set(0));
+    TEST_LIKE_FALLBACK_FULL_SCAN_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn like_fallback_counters() -> (usize, usize) {
+    (
+        TEST_LIKE_FALLBACK_CALLS.with(|c| c.get()),
+        TEST_LIKE_FALLBACK_FULL_SCAN_CALLS.with(|c| c.get()),
+    )
 }
 
 fn cmp_ascii_nocase(a: &str, b: &str) -> std::cmp::Ordering {
@@ -5278,6 +5570,13 @@ fn like_fallback_ids(
     dirty_ids: &[String],
     limit: i64,
 ) -> Result<Vec<String>, Value> {
+    #[cfg(test)]
+    {
+        TEST_LIKE_FALLBACK_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+        if !(exclude_indexed && dirty_ids.len() <= 500 && has_fts) {
+            TEST_LIKE_FALLBACK_FULL_SCAN_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+        }
+    }
     let mut bindings: Vec<morrow_sqlite_fts::Value> = Vec::new();
     let push_param =
         |bindings: &mut Vec<morrow_sqlite_fts::Value>, val: morrow_sqlite_fts::Value| -> String {
@@ -7118,7 +7417,9 @@ mod inbox_attachment_review_tests {
             db_identity: None,
             has_fts: false,
             has_fts_doc: false,
+            has_fts_meta: false,
             fts_doc_complete: None,
+            fts_cjk_substrings_ready: None,
         };
         cache.summary_cols = SummaryColumns::detect(&cache.conn);
 
@@ -7215,7 +7516,9 @@ mod inbox_attachment_review_tests {
             db_identity: None,
             has_fts: false,
             has_fts_doc: false,
+            has_fts_meta: false,
             fts_doc_complete: None,
+            fts_cjk_substrings_ready: None,
         };
         cache.summary_cols = SummaryColumns::detect(&cache.conn);
 
@@ -7315,7 +7618,9 @@ mod inbox_attachment_review_tests {
             db_identity: None,
             has_fts: false,
             has_fts_doc: false,
+            has_fts_meta: false,
             fts_doc_complete: None,
+            fts_cjk_substrings_ready: None,
         };
         cache.summary_cols = SummaryColumns::detect(&cache.conn);
 
@@ -7529,7 +7834,9 @@ mod inbox_attachment_review_tests {
             db_identity: None,
             has_fts: false,
             has_fts_doc: false,
+            has_fts_meta: false,
             fts_doc_complete: None,
+            fts_cjk_substrings_ready: None,
         };
         cache.summary_cols = SummaryColumns::detect(&cache.conn);
 
@@ -7801,7 +8108,9 @@ mod inbox_attachment_review_tests {
             db_identity: None,
             has_fts: true,
             has_fts_doc: false,
+            has_fts_meta: false,
             fts_doc_complete: None,
+            fts_cjk_substrings_ready: None,
         };
         cache.summary_cols = SummaryColumns::detect(&cache.conn);
         let res = handle_list_from_cache_with_db(
@@ -7862,7 +8171,9 @@ mod inbox_attachment_review_tests {
             db_identity: None,
             has_fts: false,
             has_fts_doc: false,
+            has_fts_meta: false,
             fts_doc_complete: None,
+            fts_cjk_substrings_ready: None,
         };
         cache.summary_cols = SummaryColumns::detect(&cache.conn);
         let inbox_req =
