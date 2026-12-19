@@ -3306,6 +3306,8 @@ struct RunningListener {
 /// Starts zero threads and binds zero sockets until `sync_state` observes `enabled: true` with a live grant.
 pub struct ListenerController {
     lifecycle: Mutex<Option<RunningListener>>,
+    #[cfg(test)]
+    sync_state_count: std::sync::atomic::AtomicUsize,
     status: Arc<Mutex<ListenStatus>>,
 }
 
@@ -3319,6 +3321,8 @@ impl ListenerController {
     pub fn new() -> Self {
         Self {
             lifecycle: Mutex::new(None),
+            #[cfg(test)]
+            sync_state_count: std::sync::atomic::AtomicUsize::new(0),
             status: Arc::new(Mutex::new(ListenStatus::default())),
         }
     }
@@ -3331,6 +3335,9 @@ impl ListenerController {
     }
 
     pub fn sync_state(&self, profile_dir: &Path, ops: Arc<dyn HostMailOps>) -> ListenStatus {
+        #[cfg(test)]
+        self.sync_state_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let should_listen = should_listen_for_profile(profile_dir);
         let mut guard = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
 
@@ -4073,6 +4080,127 @@ mod tests {
             .ok_or_else(|| io::Error::other("missing HTTP status"))?;
         let json_val: Value = serde_json::from_str(body_text).map_err(io::Error::other)?;
         Ok((status, json_val))
+    }
+
+    #[test]
+    fn readiness_only_observes_listener_and_redacts_grants_without_persisting_v1_migration() {
+        let dir = TempDir::new("readiness");
+        let mut host = SmokeHost::new(&dir.0);
+        let controller = ListenerController::new();
+        let ops_impl = Arc::new(MockMailOps::default());
+        let ops: Arc<dyn HostMailOps> = ops_impl.clone();
+        let mut ids = Vec::new();
+
+        for (cap, expires, revoked) in [
+            ("mail.headers.read", "2099-01-01T00:00:00Z", false),
+            ("draft.proposals.create", "2099-01-01T00:00:00Z", false),
+            ("mail.archive", "2099-01-01T00:00:00Z", false),
+            ("mail.headers.read", "2000-01-01T00:00:00Z", false),
+            ("mail.headers.read", "2099-01-01T00:00:00Z", true),
+        ] {
+            let minted = manage::mint_grant(
+                &host,
+                &dir.0,
+                &json!({
+                    "label": "Triage",
+                    "platform": "mcp_agent",
+                    "accountIds": ["acct-1"],
+                    "capabilities": [cap],
+                    "mailActionConsent": { "accountIds": ["acct-1"], "capabilities": [cap] },
+                }),
+            )
+            .unwrap();
+            ids.push((minted["grant"]["clientId"].clone(), expires, revoked));
+        }
+        let mut legacy = manage::load_store(&dir.0).store.unwrap();
+        legacy["version"] = json!(1);
+        legacy["enabled"] = json!(true);
+        for (index, grant) in legacy["grants"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            let (_, expires, revoked) = ids[index];
+            grant.as_object_mut().unwrap().remove("expiry");
+            grant["expiresAt"] = json!(expires);
+            if revoked {
+                grant["revokedAt"] = json!("2026-01-01T00:00:00Z");
+            }
+            grant["proactive"] = json!({ "secretKey": "fixture-redaction-canary" });
+        }
+        legacy["grants"][2]["accountIds"] = json!(["acct-1", "disconnected"]);
+        manage::save_store(&dir.0, &legacy).unwrap();
+        let store_path = dir.0.join("bot-access.json");
+        let before = fs::read(&store_path).unwrap();
+        let expected = [
+            ("active", "read_only"),
+            ("active", "draft_proposals"),
+            ("active", "write_enabled"),
+            ("expired", "read_only"),
+            ("revoked", "read_only"),
+        ];
+
+        for (index, ((id, _, _), (status, tier))) in ids.iter().zip(expected).enumerate() {
+            let check = dispatch_bot_ipc(
+                &mut host,
+                "bot:getAccess",
+                &json!({ "mode": "readiness", "clientId": id }),
+                &controller,
+                Arc::clone(&ops),
+            )
+            .unwrap();
+            assert_eq!(check["value"]["success"], true);
+            let data = &check["value"]["data"];
+            assert_eq!(data["enabled"], true);
+            assert_eq!(data["readOnly"], true);
+            assert_eq!(data["listen"]["listening"], false);
+            assert_eq!(data["selectedGrant"]["status"], status);
+            assert_eq!(data["selectedGrant"]["accessTier"], tier);
+            if index == 2 {
+                assert_eq!(
+                    data["selectedGrant"]["writeCapabilities"],
+                    json!(["mail.archive"])
+                );
+                assert_eq!(
+                    data["selectedGrant"]["disconnectedAccountIds"],
+                    json!(["disconnected"])
+                );
+            }
+            for field in ["audit", "sends", "mailActions", "drafts"] {
+                assert!(data.get(field).is_none());
+            }
+            let serialized = data.to_string();
+            for private in ["fixture-redaction-canary", "verifier", "secretKey"] {
+                assert!(!serialized.contains(private));
+            }
+        }
+        assert_eq!(fs::read(&store_path).unwrap(), before);
+        assert!(!dir.0.join("bot-audit.log").exists());
+        assert_eq!(controller.sync_state_count.load(AtomicOrdering::Relaxed), 0);
+        assert!(controller.lifecycle.lock().unwrap().is_none());
+        assert_eq!(ops_impl.send_count.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(ops_impl.action_count.load(AtomicOrdering::Relaxed), 0);
+
+        *controller.status.lock().unwrap() = ListenStatus {
+            listening: false,
+            error: Some("port_in_use".to_owned()),
+            port: PORT,
+        };
+        let result = dispatch_bot_ipc(
+            &mut host,
+            "bot:getAccess",
+            &json!({ "mode": "readiness", "clientId": "missing" }),
+            &controller,
+            ops,
+        )
+        .unwrap();
+        assert_eq!(result["value"]["data"]["listen"]["error"], "port_in_use");
+        assert_eq!(
+            result["value"]["data"]["selectedGrant"]["status"],
+            "not_found"
+        );
+        assert_eq!(controller.sync_state_count.load(AtomicOrdering::Relaxed), 0);
     }
 
     #[test]

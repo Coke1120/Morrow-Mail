@@ -13,6 +13,15 @@ successes fold together. HTTP 202 and webhook acknowledgements show agent
 completion as unverified. Use **Send receipts** and **Mail change receipts**
 to check provider confirmation.
 
+In **Connect MCP**, use **Check local readiness** to refresh the selected bot’s
+granted mailboxes (including disconnected ones), access tier and expiry or
+revocation status. It also shows the global switch, loopback listener and port
+conflicts, adapter type and current config format. **Open Turn on access**
+takes you to the listener controls when access is off or blocked. Checking
+leaves the listener and grants untouched. The external client handshake, private
+secret-file existence, permissions and contents, and external Node executable
+remain unverified.
+
 ## What actually runs
 
 This iteration provides **local stdio**, on the computer running Morrow. The MCP

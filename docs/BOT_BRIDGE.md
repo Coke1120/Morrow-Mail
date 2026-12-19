@@ -18,6 +18,15 @@ Morrow owns OAuth credentials, Keychain or DPAPI secrets, and `mail.sqlite`. New
 
 The listener defaults to off. When a grant exists and Settings turns it on, it binds `127.0.0.1:47831` only. There is no public bind and no Tailscale Funnel.
 
+In **Connect MCP**, use **Check local readiness** to refresh the selected bot’s
+granted mailboxes (including disconnected ones), access tier and expiry or
+revocation status. It also shows the global switch, loopback listener and port
+conflicts, adapter type and current config format. **Open Turn on access**
+takes you to the listener controls when access is off or blocked. Checking
+leaves the listener and grants untouched. The external client handshake, private
+secret-file existence, permissions and contents, and external Node executable
+remain unverified.
+
 ## Enable on the MacBook Air
 
 1. Open Morrow → Settings → Agent access / MCP. The page follows **1 Create bot**, **2 Turn on access**, **3 Connect MCP**, optional **4 Compatibility**, then Activity. Connect MCP supplies the local stdio command/args; API/CLI prompts are in its compatibility disclosure. **Create bot** names the bot, selects its mailboxes, and creates its secret. **Turn on access** is the listener, including refresh. If port 47831 is taken, the page keeps that error and says to quit the other program or restart Morrow. **Compatibility** retains the copyable Tailscale Serve command, the saved hostname, the HTTPS endpoint, and a check you start yourself. Saving a hostname does not configure Serve, and the check does not run `tailscale`. If the saved HTTPS address answers like another app, the page says another app is using the address, shows a short safe snippet, and gives two recoveries: free that HTTPS port and re-run the Serve command, or pick another HTTPS port, save, copy the updated command, and check again. If the check cannot run safely, the status stays Not checked. **Existing API / CLI setup** copies or downloads the compatibility prompt for this installation. **Activity** keeps draft proposals, send receipts, and recent bot calls separate from setup. Revoke invalidates the secret and stops access. Delete removes the bot row after you confirm. A saved Tailscale hostname is not a connectivity check.

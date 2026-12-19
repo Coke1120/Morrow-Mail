@@ -36255,10 +36255,14 @@ function paintBotGrants(grants) {
   if (chooser) {
     const selected = chooser.value;
     chooser.replaceChildren();
+    const labelCounts = new Map();
+    for (const { label } of grants) labelCounts.set(label, (labelCounts.get(label) || 0) + 1);
     for (const grant of grants) {
       const option = document.createElement("option");
       option.value = grant.clientId;
-      option.textContent = `${grant.label} · ${botPlatformLabel(grant.platform)}`;
+      const identity = labelCounts.get(grant.label) > 1 ? ` · ${grant.clientId}` : "";
+      const status = grant.revokedAt ? " (revoked)" : grant.expired ? " (expired)" : "";
+      option.textContent = `${grant.label} · ${botPlatformLabel(grant.platform)}${identity}${status}`;
       chooser.append(option);
     }
     if (grants.some(grant => grant.clientId === selected)) chooser.value = selected;
@@ -36621,6 +36625,116 @@ function botMcpConfiguration(access, selectedId, nodeCommand, tokenFile) {
   return { mcpServers: { "morrow-mail": { command, args } } };
 }
 
+function botCapabilityTierSummary(capabilities) {
+  const writes = capabilities.filter(cap => ["mail.read_state.write", "mail.archive", "mail.trash", "mail.send"].includes(cap));
+  const drafts = capabilities.includes("draft.proposals.create");
+  if (writes.length) {
+    const reads = botPermissionNames(capabilities.filter(cap => cap.endsWith(".read")));
+    const actions = botPermissionNames(writes).replace("send mail as you", "send mail immediately as you");
+    return `Write-enabled · Can ${actions}.${reads ? ` Can also read ${reads}.` : ""}${drafts ? " Draft proposals require desktop review." : ""}`;
+  }
+  const names = botPermissionNames(capabilities);
+  return drafts
+    ? `Read + inert draft proposals · ${names}. Draft proposals require desktop review. Direct mail changes and sends are blocked.`
+    : `Read-only · ${names}. Draft creation, mail changes and sends are blocked.`;
+}
+
+function buildBotMcpReadiness(access, selectedId, configFormat) {
+  const grant = access.grants?.find(row => row.clientId === selectedId);
+  let selected = "None. Create a bot in step 1 (Create bot).";
+  if (grant) {
+    const label = `${grant.label} · ${botPlatformLabel(grant.platform)}`;
+    const expiry = shownWhen(new Date(grant.expiry?.expiresAt)) || "Unknown time";
+    if (grant.revokedAt) {
+      selected = `${label} · Revoked (${shownWhen(new Date(grant.revokedAt)) || "Unknown time"}). This bot cannot connect.`;
+    } else if (grant.expired) {
+      selected = `${label} · Expired (${expiry}). Create a new bot to connect.`;
+    } else {
+      selected = `${label} · Active (${grant.expiry?.kind === "never" ? "No expiry" : `Expires ${expiry}`})`;
+    }
+  }
+  const accounts = (grant?.accountIds || []).map(id => {
+    const account = access.accounts?.find(row => row.accountId === id);
+    return account ? account.email || account.displayName || id : `Disconnected mailbox (${id})`;
+  });
+  const listen = access.listen || {};
+  const mcp = access.mcp;
+  const switchStatus = access.available === false ? "Bot access storage is unavailable."
+    : access.enabled === true ? "On."
+    : access.enabled === false ? "Off. Turn on access in step 2 to allow MCP calls."
+    : "Local status has not loaded yet.";
+  let listener = access.enabled === undefined ? "Local status has not loaded yet."
+    : "Not listening yet. Open Turn on access to check the switch and active bots.";
+  if (listen.listening) {
+    listener = `Listening on ${listen.address || "127.0.0.1"}:${listen.port || 47831}.`;
+  } else if (listen.error === "port_in_use") {
+    listener = "Port conflict. Port 47831 is in use. Quit the conflicting program or restart Morrow, then retry in Turn on access.";
+  } else if (listen.error) {
+    listener = `Not listening (${listen.error}).`;
+  } else if (mcp?.launcherAvailable === false) {
+    listener = "Disabled in this standalone build (no MCP adapter).";
+  }
+  const adapter = !mcp?.launcherAvailable ? "MCP adapter unavailable."
+    : isNativeMcpInfo(mcp) ? "Native stdio adapter included. Node.js is unnecessary."
+    : `${mcp.sourceCheckout ? "Source" : "Bundled"} stdio adapter. Requires Node.js 20+.`;
+  const unverified = "External MCP client handshake, private secret-file existence, permissions and contents, and the external Node.js executable.";
+  return [
+    ["Selected bot", selected],
+    ["Granted mailboxes", accounts.join(", ") || "No mailboxes granted."],
+    ["Effective permissions", grant
+      ? botCapabilityTierSummary(grant.capabilities || []) + (grant.live ? "" : " These permissions are inactive.")
+      : "Choose a bot to see its permissions."],
+    ["Access switch on this computer", switchStatus],
+    ["Local listener (127.0.0.1:47831)", listener],
+    ["MCP adapter & config format", `${adapter} ${configFormat}`],
+    ["Not checked", unverified],
+  ];
+}
+
+function paintBotMcpReadiness(configFormat) {
+  const list = $("bot-mcp-readiness-list");
+  if (!list) return;
+  const access = state.botAccess || {};
+  list.replaceChildren();
+  for (const [label, value] of buildBotMcpReadiness(access, $("bot-setup-client").value, configFormat)) {
+    const row = document.createElement("div");
+    const term = document.createElement("dt");
+    const detail = document.createElement("dd");
+    term.textContent = label;
+    detail.textContent = value;
+    row.append(term, detail);
+    list.append(row);
+  }
+  $("bot-mcp-open-local").hidden = access.enabled !== false && !!access.listen?.listening;
+  $("bot-mcp-readiness-summary").textContent = access.checkedAt
+    ? `Local status checked at ${shownWhen(new Date(access.checkedAt))}.`
+    : "Showing local status from Settings. Use the check to refresh it.";
+}
+
+async function checkBotMcpReadiness() {
+  const version = botAccessVersion;
+  const check = $("bot-mcp-check-readiness");
+  const summary = $("bot-mcp-readiness-summary");
+  check.disabled = true;
+  summary.textContent = "Checking local MCP readiness…";
+  try {
+    const data = await call("bot:getAccess", {
+      mode: "readiness",
+      clientId: $("bot-setup-client").value || "",
+    });
+    if (version !== botAccessVersion || botMutationCount > 0) {
+      summary.textContent = "Bot settings changed during the check. Check again for current readiness.";
+      return;
+    }
+    const { available, enabled, installationId, bindHost, port, listen, mcp, accounts, grants, checkedAt } = data;
+    paintBotAccess({ ...state.botAccess, available, enabled, installationId, bindHost, port, listen, mcp, accounts, grants, checkedAt });
+  } catch (error) {
+    summary.textContent = `Could not check local MCP readiness. ${error.message}`;
+  } finally {
+    check.disabled = false;
+  }
+}
+
 function paintBotMcp() {
   const config = $("bot-mcp-config"), status = $("bot-mcp-status"), button = $("bot-mcp-copy");
   if (!config || !status || !button) return;
@@ -36648,13 +36762,21 @@ function paintBotMcp() {
       launcher.textContent = `${info.sourceCheckout ? "Source-checkout adapter (npm ci required)" : "Adapter included with this installed app"}: ${info.launcherPath}. A separate Node.js 20+ runtime is required; its availability is not checked.`;
     }
   }
+  const tokenPath = $("bot-mcp-token-file").value;
+  let configFormat = "Config snippet valid and ready to copy.";
   try {
-    const value = botMcpConfiguration(state.botAccess, $("bot-setup-client").value, nodeInput ? nodeInput.value : "", $("bot-mcp-token-file").value);
+    const value = botMcpConfiguration(state.botAccess, $("bot-setup-client").value, nodeInput ? nodeInput.value : "", tokenPath);
     config.textContent = JSON.stringify(value, null, 2); button.disabled = false;
     status.textContent = isNativeMcp
       ? "Configuration ready (zero-Node native adapter). Your MCP client launches this binary over local stdio while Morrow is open with bot access listening."
       : "Configuration only; connection and Node runtime are not tested. Your client launches this on the Morrow computer.";
-  } catch (error) { config.textContent = ""; button.disabled = true; status.textContent = error.message; }
+  } catch (error) {
+    config.textContent = ""; button.disabled = true; status.textContent = error.message;
+    configFormat = !tokenPath.trim() && error.message.startsWith("Enter an absolute")
+      ? "Waiting for an absolute private secret-file path."
+      : error.message;
+  }
+  paintBotMcpReadiness(configFormat);
 }
 
 function paintBotAccess(data) {
@@ -36891,6 +37013,7 @@ function showBotSection(name) {
       if (motion && motion.fadePane) motion.fadePane(panel, "y");
     }
   }
+  if (name === "agent") paintBotMcp();
 }
 
 function botSetupChoice() {
@@ -36923,6 +37046,11 @@ function wireBotSections() {
 
 function wireBot() {
   wireBotSections();
+  $("bot-mcp-check-readiness")?.addEventListener("click", checkBotMcpReadiness);
+  $("bot-mcp-open-local")?.addEventListener("click", () => {
+    showBotSection("local");
+    $("bot-enabled")?.focus({ preventScroll: true });
+  });
   for (const id of ["bot-audit-filter-bot", "bot-audit-filter-outcome"]) {
     $(id)?.addEventListener("change", () => paintBotAudit(lastBotAuditRows));
   }
