@@ -54,10 +54,43 @@ async function verifyInputs({ artifactDirectory, version, sha, runId, runAttempt
   }
   return assets;
 }
+const DEFAULT_UPLOAD_RETRY_DELAYS_MS = [1000, 3000];
+const TRANSIENT_UPLOAD_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'ECONNABORTED',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+function isTransientUploadError(error) {
+  const status = error && (error.status ?? error.response?.status);
+  if (status !== undefined && status !== null) {
+    const code = Number(status);
+    return code >= 500 && code <= 599;
+  }
+  const errCode = error && (error.code ?? error.cause?.code);
+  return typeof errCode === 'string' && TRANSIENT_UPLOAD_ERROR_CODES.has(errCode);
+}
+async function uploadAssetWithRetry(call, { delaysMs = DEFAULT_UPLOAD_RETRY_DELAYS_MS, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await call();
+    } catch (error) {
+      if (attempt >= delaysMs.length || !isTransientUploadError(error)) throw error;
+      await sleep(delaysMs[attempt]);
+    }
+  }
+}
 async function maybe(call) { try { return (await call()).data; } catch (error) { if (error.status === 404) return null; throw error; } }
 async function publishRelease({ github, context, artifactDirectory = 'staging',
   version = require('../package.json').version, publicKey = require('./lib/update-trust').publicKey,
-  runId = process.env.GITHUB_RUN_ID, runAttempt = process.env.GITHUB_RUN_ATTEMPT, platformRunAttempts }) {
+  runId = process.env.GITHUB_RUN_ID, runAttempt = process.env.GITHUB_RUN_ATTEMPT, platformRunAttempts,
+  uploadRetryDelaysMs = DEFAULT_UPLOAD_RETRY_DELAYS_MS, sleep }) {
   const { owner, repo } = context.repo;
   if (owner !== 'Coke1120' || repo !== 'Morrow-Mail' || !/^[a-f0-9]{40}$/.test(context.sha || '') ||
       !['push', 'workflow_dispatch'].includes(context.eventName) ||
@@ -87,7 +120,10 @@ async function publishRelease({ github, context, artifactDirectory = 'staging',
   for (const asset of assets) {
     const data = await fs.readFile(asset.path);
     if (data.length !== asset.size || crypto.createHash('sha256').update(data).digest('hex') !== asset.hash) throw Error('Release asset changed before upload.');
-    const remote = (await github.rest.repos.uploadReleaseAsset({ owner, repo, release_id: release.id, name: asset.name, data, headers: { 'content-type': 'application/octet-stream', 'content-length': data.length } })).data;
+    const remote = (await uploadAssetWithRetry(
+      () => github.rest.repos.uploadReleaseAsset({ owner, repo, release_id: release.id, name: asset.name, data, headers: { 'content-type': 'application/octet-stream', 'content-length': data.length } }),
+      { delaysMs: uploadRetryDelaysMs, ...(sleep ? { sleep } : {}) },
+    )).data;
     if (remote.name !== asset.name || remote.size !== asset.size) throw Error('Uploaded asset metadata mismatch.');
     uploaded.push({ ...asset, id: remote.id });
   }
@@ -105,3 +141,5 @@ async function publishRelease({ github, context, artifactDirectory = 'staging',
 }
 module.exports = publishRelease;
 module.exports.verifyInputs = verifyInputs;
+module.exports.isTransientUploadError = isTransientUploadError;
+module.exports.uploadAssetWithRetry = uploadAssetWithRetry;

@@ -1306,6 +1306,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
                             bg.backoff_until_ms = 0;
                             bg.paused_until_ms = 0;
                             bg.last_poll_at_ms = 0;
+                            bg.idle_requested_inbox = true;
                             bg.body_caught_up = false;
                             bg.next_body_fill_at_ms = 0;
                             bg.transient_body_failures.clear();
@@ -6671,83 +6672,96 @@ struct SyncableAccountInfo {
 fn read_syncable_accounts_and_folders<E: PlatformEffects>(
     core: &LiveCore<E>,
 ) -> Vec<SyncableAccountInfo> {
-    let raw_accounts: Vec<(String, String, String, bool, String)> =
-        core.with_slow_optional_mail_db(|cached_opt| {
+    read_syncable_accounts_and_folders_checked(core).unwrap_or_default()
+}
+
+fn read_syncable_accounts_and_folders_checked<E: PlatformEffects>(
+    core: &LiveCore<E>,
+) -> Option<Vec<SyncableAccountInfo>> {
+    let raw_accounts = core.with_slow_optional_mail_db(|cached_opt| {
             let Some(cached) = cached_opt else {
-                return Vec::new();
+                if core.live_sqlite && core.directory.join(super::MAIL_DB).exists() {
+                    return None;
+                }
+                return Some(Vec::new());
             };
             if !db::has_table(&cached.conn, "accounts") {
-                return Vec::new();
+                return Some(Vec::new());
             }
             let accts = morrow_mail_engine::storage::list_accounts(&cached.conn);
-            accts
-                .into_iter()
-                .map(|acct| {
-                    let needs_auth = acct.auth_error.as_deref().is_some_and(|s| !s.is_empty());
-                    let mut folders: Vec<String> =
-                        morrow_mail_engine::storage::folders_for(&cached.conn, &acct.id)
-                            .into_iter()
-                            .map(|f| f.path)
-                            .filter(|p| !p.starts_with("__morrow_"))
-                            .collect();
-                    if folders.is_empty() {
-                        folders.push("INBOX".to_owned());
-                    }
-                    (
-                        acct.id,
-                        acct.imap_host,
-                        acct.mail_transport,
-                        needs_auth,
-                        folders,
-                    )
-                })
-                .map(|(id, host, tr, na, folders)| (id, host, tr, na, folders.join("\n")))
-                .collect()
-        });
-    let overrides = morrow_mail_engine::transport::TestLoopbackEndpoints::from_env();
-    raw_accounts
-        .into_iter()
-        .filter_map(
-            |(id, imap_host, mail_transport, needs_auth, folders_joined)| {
-                let has_creds = if mail_transport == "gmail_api" {
-                    core.with_effects(|effects| {
-                        effects
-                            .read_secret(&format!("oauth:imap:{id}"))
-                            .ok()
-                            .flatten()
-                            .is_some()
-                            || effects.read_secret(&id).ok().flatten().is_some()
+            Some(
+                accts
+                    .into_iter()
+                    .map(|acct| {
+                        let needs_auth = acct.auth_error.as_deref().is_some_and(|s| !s.is_empty());
+                        let mut folders: Vec<String> =
+                            morrow_mail_engine::storage::folders_for(&cached.conn, &acct.id)
+                                .into_iter()
+                                .map(|f| f.path)
+                                .filter(|p| !p.starts_with("__morrow_"))
+                                .collect();
+                        if folders.is_empty() {
+                            folders.push("INBOX".to_owned());
+                        }
+                        (
+                            acct.id,
+                            acct.imap_host,
+                            acct.mail_transport,
+                            needs_auth,
+                            folders,
+                        )
                     })
-                } else {
-                    let has_host = !imap_host.trim().is_empty() || overrides.imap_port.is_some();
-                    let has_secret = core.with_effects(|effects| {
-                        effects.read_secret(&id).ok().flatten().is_some()
-                            || effects
+                    .map(|(id, host, tr, na, folders)| (id, host, tr, na, folders.join("\n")))
+                    .collect(),
+            )
+        });
+    let raw_accounts = raw_accounts?;
+    let overrides = morrow_mail_engine::transport::TestLoopbackEndpoints::from_env();
+    Some(
+        raw_accounts
+            .into_iter()
+            .filter_map(
+                |(id, imap_host, mail_transport, needs_auth, folders_joined)| {
+                    let has_creds = if mail_transport == "gmail_api" {
+                        core.with_effects(|effects| {
+                            effects
                                 .read_secret(&format!("oauth:imap:{id}"))
                                 .ok()
                                 .flatten()
                                 .is_some()
-                    });
-                    has_host && has_secret
-                };
-                if !has_creds {
-                    return None;
-                }
-                let folders: Vec<String> = folders_joined
-                    .split('\n')
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                Some(SyncableAccountInfo {
-                    id,
-                    imap_host,
-                    mail_transport,
-                    needs_auth,
-                    folders,
-                })
-            },
-        )
-        .collect()
+                                || effects.read_secret(&id).ok().flatten().is_some()
+                        })
+                    } else {
+                        let has_host = !imap_host.trim().is_empty() || overrides.imap_port.is_some();
+                        let has_secret = core.with_effects(|effects| {
+                            effects.read_secret(&id).ok().flatten().is_some()
+                                || effects
+                                    .read_secret(&format!("oauth:imap:{id}"))
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                        });
+                        has_host && has_secret
+                    };
+                    if !has_creds {
+                        return None;
+                    }
+                    let folders: Vec<String> = folders_joined
+                        .split('\n')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    Some(SyncableAccountInfo {
+                        id,
+                        imap_host,
+                        mail_transport,
+                        needs_auth,
+                        folders,
+                    })
+                },
+            )
+            .collect(),
+    )
 }
 
 const BG_BODY_BATCH_MAX: usize = 8;
@@ -7247,6 +7261,8 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
     core.notify_event_wake();
 }
 
+const BG_SYNC_DB_RETRY_MS: u64 = 500;
+
 pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -> Option<u64> {
     if !morrow_mail_engine::transport::is_online() {
         return None;
@@ -7254,7 +7270,9 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
     if core.admit_unless_quiescent().is_err() {
         return None;
     }
-    let accounts = read_syncable_accounts_and_folders(core);
+    let Some(accounts) = read_syncable_accounts_and_folders_checked(core) else {
+        return Some(now_epoch_ms().saturating_add(BG_SYNC_DB_RETRY_MS));
+    };
     if accounts.is_empty() {
         return None;
     }
@@ -12939,6 +12957,43 @@ mod w3_s4_tests {
             "Gmail sync failed (HTTP 429)."
         ));
         assert!(is_rate_limit_sync_error("rate_limited", "Too fast"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bg_sync_retries_when_mail_db_unavailable_instead_of_sleeping() {
+        let _env_guard = super::transfer_to_local_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev_online = morrow_mail_engine::transport::is_online();
+        morrow_mail_engine::transport::set_online(true);
+        struct RestoreOnline(bool);
+        impl Drop for RestoreOnline {
+            fn drop(&mut self) {
+                morrow_mail_engine::transport::set_online(self.0);
+            }
+        }
+        let _restore = RestoreOnline(prev_online);
+
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-bg-sync-retry-{}",
+            morrow_mail_engine::storage::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let effects = NotifTestEffects::new(true);
+        super::super::mail_schema::ensure_live_mail_db(&effects, &dir).unwrap();
+        let core = LiveCore::new_with_settlement(dir.clone(), effects, true).unwrap();
+
+        // Simulate an unopenable mail.sqlite (non-SQLite bytes) while the file exists.
+        std::fs::write(dir.join(super::super::MAIL_DB), b"not-a-sqlite-database").unwrap();
+        core.release_cached_db_for_write();
+
+        assert!(read_syncable_accounts_and_folders_checked(&core).is_none());
+        let before = now_epoch_ms();
+        let retry_at = run_background_sync_tick(&core)
+            .expect("transient DB open failure must schedule retry rather than sleep indefinitely");
+        assert!(retry_at >= before && retry_at <= before.saturating_add(2_000));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

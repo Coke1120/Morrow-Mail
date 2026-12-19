@@ -5291,6 +5291,7 @@ fn w1_a_live_sqlite_empty_profile_creates_mail_db_0600_and_17_tables_and_lists_e
 
 #[test]
 fn w1_a_strict_synthetic_and_smoke_never_create_or_mutate_mail_db() {
+    let _env_guard = super::handlers::lock_test_env();
     use sha2::{Digest, Sha256};
 
     // 1. Empty directory under live_sqlite == false (smoke / readonly) creates zero files.
