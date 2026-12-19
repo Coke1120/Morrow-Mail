@@ -10527,7 +10527,7 @@ function unreadRetainIds() {
 function shownEmails() {
   const query = state.listLoading && !state.query && !state.outbox ? displayedListFilter : currentListFilter();
   const emails = state.emails.filter((email) => !optimisticRemovals.has(email.id));
-  if (state.outbox) return visibleList(emails, query, null);
+  if (state.query || state.outbox) return visibleList(emails, query, null);
   const folder = state.allInbox
     ? (state.allInboxUnreadOnly ? { view: { unread: true } } : state.allInboxStarredOnly ? { view: { flagged: true } } : null)
     : selectedFolderNode();
@@ -10769,6 +10769,12 @@ function searchScopeAvailable(accountId, folderId) {
   return !!account && (!folderId || storableFolders(foldersOf(account)).some(folder => folder.id === folderId));
 }
 
+function canSaveSearch() {
+  return !!state.query && !!state.searchAccountId && !pendingSavedScope && !state.listLoading
+    && !state.listSearchError && completedSearchScope === currentMailListScope()
+    && searchScopeAvailable(state.searchAccountId, state.searchFolderId);
+}
+
 function paintSavedSearchControls() {
   if (!$("saved-search")) return;
   const accountId = pendingSavedScope?.accountId ?? state.searchAccountId;
@@ -10797,8 +10803,7 @@ function paintSavedSearchControls() {
     ? entries.map(entry => [entry.id, entry.name]) : [["", "No saved searches"]], savedSearchId, savedSearchOptionsKey);
   $("saved-search").disabled = !entries.length;
   for (const id of ["saved-search-run", "saved-search-rename", "saved-search-delete"]) $(id).disabled = !savedSearchId;
-  $("saved-search-add").hidden = !state.query || !state.searchAccountId || !!pendingSavedScope
-    || state.listLoading || completedSearchScope !== currentMailListScope();
+  $("saved-search-add").hidden = !canSaveSearch();
 }
 
 function setSavedSearches(entries, message) {
@@ -10829,7 +10834,7 @@ function finishSavedSearchEdit() {
   const name = $("saved-search-name").value.trim().replace(/\s+/g, " ");
   if (!name) { retrievalNotice("Enter a name for this search."); return; }
   const existing = savedSearches.find(item => item.id === form.dataset.rename);
-  if (!existing && $("saved-search-add").hidden) return;
+  if (!existing && !canSaveSearch()) return;
   if (!existing && (savedSearches.length >= 200 || savedSearches.filter(item => item.accountId === state.searchAccountId).length >= 50)) {
     retrievalNotice("Delete a saved search before adding another.");
     return;
@@ -10913,6 +10918,23 @@ async function showSearchResultInFolder(email) {
   }
 }
 
+function changeSearchScope(changes) {
+  const previous = pendingSavedScope;
+  const scope = { accountId: state.searchAccountId, folderId: state.searchFolderId, ...previous, ...changes };
+  pendingSavedScope = scope;
+  $("saved-search-form").hidden = true;
+  if (previous || !searchScopeAvailable(scope.accountId, scope.folderId)) {
+    paintSavedSearchControls();
+  } else if (state.query) {
+    applySearch();
+  } else {
+    state.searchAccountId = scope.accountId;
+    state.searchFolderId = scope.folderId;
+    pendingSavedScope = null;
+    paintSearchCoverage(state.emails);
+  }
+}
+
 function wireSavedSearch() {
   $("retrieval-cancel-reveal")?.addEventListener("click", () => {
     ++revealGeneration;
@@ -10922,29 +10944,10 @@ function wireSavedSearch() {
     retrievalNotice("Stopped looking. Search results are still open.");
   });
   $("search-account").addEventListener("change", () => {
-    const accountId = $("search-account").value;
-    if (pendingSavedScope || !searchScopeAvailable(accountId, "")) {
-      pendingSavedScope = { ...pendingSavedScope, accountId, folderId: "" };
-      paintSavedSearchControls();
-      return;
-    }
-    state.searchAccountId = accountId;
-    state.searchFolderId = "";
-    $("saved-search-form").hidden = true;
-    if (localFilterSearchOrigin) {
-      localFilterSearchOrigin.searchAccountId = accountId;
-      localFilterSearchOrigin.searchFolderId = "";
-    }
-    if (state.query) applySearch();
-    else paintSearchCoverage(state.emails);
+    changeSearchScope({ accountId: $("search-account").value, folderId: "", rememberAccount: true });
   });
   $("search-folder").addEventListener("change", () => {
-    const folderId = $("search-folder").value;
-    if (pendingSavedScope) pendingSavedScope = { ...pendingSavedScope, folderId };
-    else {
-      state.searchFolderId = folderId;
-      if (state.query) applySearch();
-    }
+    changeSearchScope({ folderId: $("search-folder").value });
   });
   $("saved-search").addEventListener("change", () => { savedSearchId = $("saved-search").value; $("saved-search-form").hidden = true; });
   $("saved-search").addEventListener("keydown", event => {
@@ -16523,8 +16526,8 @@ async function loadList(fromNetwork, requestedOffset, options) {
     if (state.query) {
       const request = mailListRequest(state, state.searchAccountId !== LOCAL_ACCOUNT_ID && $("search-match-previews")?.checked === true);
       const data = await call(request.channel, request.params);
-      if (gen !== listGen) return null;
-      completedSearchScope = currentMailListScope();
+      if (gen !== listGen || scope !== currentMailListScope()) return null;
+      completedSearchScope = scope;
       if (listFilterEditPending && state.selectedIds.length) {
         for (const email of selectedMessages()) filterSelection.set(String(email.id), email);
       }
@@ -19197,8 +19200,6 @@ async function selectOutbox() {
   clearSearchDateRange();
   ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
-  ++listGen;
-  state.listLoading = false;
   invalidateReaderOpen();
   state.outbox = true;
   clearSnoozeExpiryTimer();
@@ -19219,13 +19220,7 @@ async function selectOutbox() {
   state.listScope = "";
   renderAccounts();
   renderReader(false);
-  await loadScheduled();
-  if (!state.outbox) return;
-  state.emails = outboxEmails(state.outboxRows);
-  state.listOffset = 0;
-  state.listTotal = state.outboxCount ?? state.emails.length;
-  state.listSyncDone = true;
-  renderList();
+  await loadList(false);
 }
 
 function selectAllInbox(unreadOnly, starredOnly = false) {
@@ -19984,6 +19979,7 @@ async function applySearch() {
   if (error) error.textContent = "";
   if (query && dateFrom && dateThrough && dateFrom > dateThrough) {
     if (error) error.textContent = "Start date must be on or before end date.";
+    paintSavedSearchControls();
     $("search-date-through").focus();
     return;
   }
@@ -19997,6 +19993,10 @@ async function applySearch() {
     state.searchAccountId = scope.accountId;
     state.searchFolderId = scope.folderId;
     if (typeof scope.toMeOnly === "boolean") state.toMeOnly = scope.toMeOnly;
+    if (scope.rememberAccount && localFilterSearchOrigin) {
+      localFilterSearchOrigin.searchAccountId = scope.accountId;
+      localFilterSearchOrigin.searchFolderId = "";
+    }
   }
   pendingSavedScope = null;
   completedSearchScope = "";
