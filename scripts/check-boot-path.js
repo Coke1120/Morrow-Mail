@@ -130,6 +130,7 @@ const syntax = [
   "scripts/check-r10-w1-s2-ui-fixes.js",
   "scripts/check-r15-w1a-attachment-preview-ux.js",
   "scripts/check-r16-w3-calendar-fixes.js",
+  "scripts/check-r20-w1-renderer-ux-perf.js",
 ];
 for (const file of syntax) {
   const result = spawnSync(process.execPath, ["--check", path.join(root, file)], { stdio: "inherit" });
@@ -3985,7 +3986,7 @@ assert.strictEqual(shortcuts.mailShortcut({ key: "-", ctrlKey: true }, openMail)
 assert.strictEqual(shortcuts.mailShortcut({ key: "0", metaKey: true }, openMail), "");
 assert.strictEqual(shortcuts.mailShortcut({ key: "r", repeat: true }, openMail), "");
 assert.strictEqual(shortcuts.mailShortcut({ key: "a", metaKey: true }, openMail), "");
-assert.ok(appJs.includes('readerButton("trash", readerDeleteLabel(), () => deleteFromReader(email))'));
+assert.ok(appJs.includes('readerButton("trash", readerDeleteLabel(), () => deleteFromReader(current()))'));
 assert.strictEqual(selection.modifierBlocksDrag(null), false);
 assert.strictEqual(selection.modifierBlocksDrag({}), false);
 assert.strictEqual(selection.modifierBlocksDrag({ altKey: true }), false);
@@ -5528,6 +5529,7 @@ checkFetchedModelChooser()
   .then(() => require("./check-ui-motion-and-sync-overlap").run())
   .then(() => require("./check-rules-context").run())
   .then(() => require("./check-ux-remainder").run())
+  .then(() => require("./check-r20-w1-renderer-ux-perf").run())
   .catch((error) => {
     console.error(error);
     process.exit(1);
