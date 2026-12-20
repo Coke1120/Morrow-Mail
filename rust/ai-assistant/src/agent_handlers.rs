@@ -1298,16 +1298,34 @@ pub fn chat(
     match intent {
         "skill" => {
             let sid = matched_skill_id.unwrap_or_default();
-            let mut skill_params = params.clone();
-            if !skill_params.is_object() {
-                skill_params = json!({});
+            let mut skill_params = json!({
+                "skillId": sid,
+                "source": "manual",
+            });
+            if let Some(limit) = params.get("limit").filter(|v| v.is_u64() || v.is_i64()) {
+                skill_params["limit"] = limit.clone();
             }
-            skill_params["skillId"] = json!(sid);
-            if skill_params.get("source").is_none() {
-                skill_params["source"] = json!("manual");
+            if let Some(message_id) = params
+                .get("messageId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                skill_params["messageId"] = json!(message_id);
             }
             if let Some(c) = matched_contact {
                 skill_params["contactEmail"] = json!(c);
+            } else if let Some(contact_email) = params
+                .get("contactEmail")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                skill_params["contactEmail"] = json!(contact_email);
+            } else if let Some(email) = params
+                .get("email")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                skill_params["email"] = json!(email);
             }
             let data = execute_skill(host, ai_dir, profile_dir, cfg, &skill_params).unwrap_or_else(
                 |(_, msg)| json!({ "accepted": false, "skillId": sid, "error": msg }),
@@ -1623,5 +1641,266 @@ pub fn memory_set(ai_dir: &Path, params: &Value) -> Value {
     match write_memory(ai_dir, params["notes"].as_str().unwrap_or("")) {
         Ok(doc) => ok(doc),
         Err(e) => fail("ai-error", &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::AgentStore;
+    use morrow_ipc_dispatcher::Window;
+
+    struct ChatTestHost {
+        profile: std::path::PathBuf,
+        events: Vec<(String, Value)>,
+        api_key: Option<String>,
+    }
+
+    impl SpokeHost for ChatTestHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.profile)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, channel: &str, payload: Value) {
+            self.events.push((channel.to_owned(), payload));
+        }
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            if account == "ai:api_key" {
+                return Ok(self.api_key.clone());
+            }
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn chat_skill_dispatch_allowlists_params_and_forces_manual_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = ChatTestHost {
+            profile: dir.path().to_owned(),
+            events: Vec::new(),
+            api_key: None,
+        };
+        let cfg = AiConfig {
+            auth_mode: "api_key".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "test-model".into(),
+            api_key: "sk-test".into(),
+            chatgpt_model: String::new(),
+            chatgpt_endpoint: String::new(),
+        };
+
+        // Attempting to hijack chat with action=cancelDryRun must NOT return cancelled dry-run payload.
+        let cancel_attempt = chat(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({
+                "skillId": "organize-inbox",
+                "text": "Run organize",
+                "action": "cancelDryRun",
+                "reqId": "spoofed-req",
+                "source": "schedule",
+                "dryRun": true,
+            }),
+        );
+        assert_eq!(cancel_attempt["value"]["data"]["intent"], json!("skill"));
+        let res = &cancel_attempt["value"]["data"]["result"];
+        assert_eq!(res["triggerSource"], json!("manual"));
+        assert_eq!(res["runMode"], json!("on_demand"));
+        assert!(res.get("dryRun").is_none());
+        assert!(res.get("cancelled").is_none());
+        assert!(
+            host.events
+                .iter()
+                .all(|(ch, _)| ch != "emailBrain:scheduleFired"),
+            "chat must never emit scheduleFired"
+        );
+        let _ = AgentStore::load(dir.path());
+    }
+
+    #[test]
+    fn chat_skill_forwards_contact_email_and_message_id_without_needs_contact() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AiConfig {
+            auth_mode: "api_key".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "test-model".into(),
+            api_key: "sk-test".into(),
+            chatgpt_model: String::new(),
+            chatgpt_endpoint: String::new(),
+        };
+        std::fs::write(
+            dir.path().join("ai.json"),
+            json!({
+                "authMode": cfg.auth_mode,
+                "baseUrl": cfg.base_url,
+                "model": cfg.model,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let dest = format!("{}/chat/completions", cfg.base_url);
+        let fp_input = json!([
+            "scoped-ai-use-v1",
+            "api_key",
+            dest,
+            cfg.model,
+            "",
+            cfg.api_key
+        ])
+        .to_string();
+        let fp = crate::consent_client::sha256_hex(fp_input.as_bytes());
+        std::fs::write(
+            dir.path().join("ai-consent.json"),
+            json!({
+                "id": "grant-1",
+                "format": "ai-background-v1",
+                "background": true,
+                "manual": true,
+                "scopes": { "core": 1, "timeline": 1, "case": 1, "background": 1 },
+                "fingerprint": fp
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             INSERT INTO accounts VALUES ('acct-1', 'owner@example.invalid');
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                 snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                 to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+                 bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+                 has_attachments INTEGER NOT NULL DEFAULT 0,
+                 html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
+                 from_display_name TEXT, from_address TEXT
+             );
+             INSERT INTO messages (
+                 id, account_id, folder_path, uid, uid_validity, thread_id,
+                 subject, snippet, from_addr, to_json, date_iso, list_sort_ts,
+                 from_display_name, from_address
+             ) VALUES (
+                 'm-1', 'acct-1', 'INBOX', 1, 1, 'th-1',
+                 'Project timeline', 'Can we confirm Tuesday?', 'Sender <sender@example.invalid>',
+                 '[\"owner@example.invalid\"]', '2026-12-10T09:00:00Z', 1765357200000,
+                 'Sender', 'sender@example.invalid'
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut host = ChatTestHost {
+            profile: dir.path().to_owned(),
+            events: Vec::new(),
+            api_key: Some(cfg.api_key.clone()),
+        };
+
+        // 1. Caller contactEmail passes needs_contact and empty_cache while keeping source=manual.
+        let by_contact = chat(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({
+                "skillId": "brief-this-person",
+                "text": "Brief this contact",
+                "contactEmail": "sender@example.invalid",
+                "source": "schedule",
+                "action": "cancelDryRun",
+                "dryRun": true,
+            }),
+        );
+        let res_contact = &by_contact["value"]["data"]["result"];
+        assert_ne!(res_contact["reason"], json!("needs_contact"));
+        assert_ne!(res_contact["reason"], json!("empty_cache"));
+        assert_eq!(res_contact["accepted"], json!(false));
+        assert!(res_contact.get("cancelled").is_none());
+
+        // 2. Caller messageId resolves sender without needs_contact or empty_cache.
+        let by_message = chat(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({
+                "skillId": "brief-this-person",
+                "text": "Brief this message",
+                "messageId": "m-1",
+            }),
+        );
+        let res_message = &by_message["value"]["data"]["result"];
+        assert_ne!(res_message["reason"], json!("needs_contact"));
+        assert_ne!(res_message["reason"], json!("empty_cache"));
+        assert_eq!(res_message["accepted"], json!(false));
+
+        // 3. String email fallback works when contactEmail is blank.
+        let by_email = chat(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({
+                "skillId": "brief-this-person",
+                "text": "Brief this email",
+                "contactEmail": "  ",
+                "email": "sender@example.invalid",
+            }),
+        );
+        let res_email = &by_email["value"]["data"]["result"];
+        assert_ne!(res_email["reason"], json!("needs_contact"));
+        assert_ne!(res_email["reason"], json!("empty_cache"));
+        assert_eq!(res_email["accepted"], json!(false));
+
+        // 4. Non-string email object is ignored and still fails needs_contact.
+        let non_string_email = chat(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({
+                "skillId": "brief-this-person",
+                "text": "Brief this person",
+                "email": { "id": "m-1" },
+            }),
+        );
+        assert_eq!(
+            non_string_email["value"]["data"]["result"]["reason"],
+            json!("needs_contact")
+        );
+
+        // 5. matched_contact from chat text takes precedence over caller contactEmail.
+        let matched_wins = chat(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({
+                "text": "Brief this person about matched@example.invalid",
+                "contactEmail": "sender@example.invalid",
+            }),
+        );
+        assert_eq!(matched_wins["value"]["data"]["intent"], json!("skill"));
+        assert_eq!(
+            matched_wins["value"]["data"]["result"]["reason"],
+            json!("empty_cache")
+        );
     }
 }
