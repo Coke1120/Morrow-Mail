@@ -63,7 +63,8 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
             }
             !matches!(
                 channel,
-                "reader:pullSeed"
+                "reader:open"
+                    | "reader:pullSeed"
                     | "reader:arrangePair"
                     | "reader:privateChecklist"
                     | "mail:readCachedBody"
@@ -383,6 +384,14 @@ mod tests {
                 &json!({ "channel": channel })
             ));
         }
+    }
+
+    #[test]
+    fn issue_1381_reader_open_uses_reader_fast_lane() {
+        assert!(!is_slow_spoke_channel(
+            Window::Reader,
+            &json!({ "channel": "reader:open" })
+        ));
     }
 
     #[test]

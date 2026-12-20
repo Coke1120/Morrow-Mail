@@ -71,7 +71,7 @@ impl SkillScheduleWake {
         guard.stop
     }
 
-    fn arm_cancel(&self) -> Option<Arc<AtomicBool>> {
+    pub(super) fn arm_cancel(&self) -> Option<Arc<AtomicBool>> {
         let mut guard = match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
