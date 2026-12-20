@@ -2243,9 +2243,28 @@ pub(super) fn spoke_or<E: PlatformEffects>(
     dispatch_spoke(core, window_key, channel, payload).unwrap_or_else(|| fallback(core))
 }
 
+pub(super) fn should_cancel_skill_schedule_on_reply(
+    channel: &str,
+    payload: &Value,
+    reply_val: &Value,
+) -> bool {
+    reply_val["value"]["success"] == true
+        && (matches!(
+            channel,
+            "emailBrain:deleteSkillSchedule"
+                | "emailBrain:removeSkill"
+                | "emailBrain:deleteCustomSkill"
+        ) || (matches!(
+            channel,
+            "emailBrain:setSkillSchedule" | "emailBrain:setSkillTrigger"
+        ) && (reply_val["value"]["data"]["schedule"]["paused"] == true
+            || payload["paused"] == true
+            || payload["enabled"] == false)))
+}
+
 pub(super) type SpokeDispatch = fn(&mut dyn SpokeHost, &str, &Value) -> Option<Value>;
 
-fn spoke_requires_db_cache_release(channel: &str) -> bool {
+pub(super) fn spoke_requires_db_cache_release(channel: &str) -> bool {
     matches!(
         channel,
         // mailbox_state (all write mail.sqlite)
@@ -2291,6 +2310,7 @@ fn spoke_requires_db_cache_release(channel: &str) -> bool {
             | "mail:reviewForwardOriginals"
             | "mail:prepareDraft"
             | "mail:prepareForward"
+            | "mail:sentFollowups"
             // mailbox_transfer writes
             | "mail:createProviderFolder"
             | "mail:renameProviderFolder"
@@ -2790,15 +2810,14 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
             core.notify_action_wake();
         }
         if core.live_sqlite {
-            if (matches!(
+            if should_cancel_skill_schedule_on_reply(channel, payload, reply_val) {
+                core.cancel_in_flight_skill_schedule();
+            } else if (matches!(
                 channel,
                 "emailBrain:setSkillSchedule"
                     | "emailBrain:setSkillTrigger"
-                    | "emailBrain:deleteSkillSchedule"
                     | "emailBrain:installSkill"
-                    | "emailBrain:removeSkill"
                     | "emailBrain:saveCustomSkill"
-                    | "emailBrain:deleteCustomSkill"
             ) && reply_val["value"]["success"] == true)
                 || (channel == "host:aiConsentGrant" && reply_val.get("error").is_none())
             {
@@ -4230,6 +4249,7 @@ fn handle_reader_open_with_mode<E: PlatformEffects>(
         "messageId": message_id,
         "keepUnread": keep_unread,
     });
+    let mut replaced_existing = false;
     let rejected = core.with_state(|state| {
         if let Some((exp_acc, exp_msg)) = expected_reader_seed {
             let matches_current = state.reader_seed.as_ref().is_some_and(|cur| {
@@ -4243,12 +4263,19 @@ fn handle_reader_open_with_mode<E: PlatformEffects>(
         if state.reader_seed.is_some() && !replace_existing {
             return Some("Reader is already open");
         }
+        if state.reader_seed.is_some() {
+            replaced_existing = true;
+            state.receipts.cancel();
+        }
         state.reader_seed = Some(seed.clone());
         state.live_reads += 1;
         None
     });
     if let Some(err) = rejected {
         return json!({ "error": err });
+    }
+    if replaced_existing {
+        ai_summary_translate::cancel_reader_tasks(core);
     }
     core.with_effects(|effects| effects.on_reader_open(&seed));
     json!({
@@ -5168,19 +5195,105 @@ struct ClaimedScheduled {
     payload_json: String,
 }
 
+const SCHEDULED_SETTLE_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+];
+
+pub(super) enum OpenScheduledOutcome {
+    Ready(rusqlite::Connection),
+    MissingTable,
+    Unavailable(String),
+}
+
+fn open_mail_rw_for_scheduled_outcome<E: PlatformEffects>(
+    core: &LiveCore<E>,
+) -> OpenScheduledOutcome {
+    match core.with_effects(|effects| {
+        db::open_mail_db_rw_with_mode(effects, &core.directory, core.sidecar_mode, true, false)
+    }) {
+        Ok(Some(conn)) => {
+            if !db::has_table(&conn, "scheduled_sends") {
+                OpenScheduledOutcome::MissingTable
+            } else {
+                OpenScheduledOutcome::Ready(conn)
+            }
+        }
+        Ok(None) => OpenScheduledOutcome::Unavailable("database unavailable or busy".to_owned()),
+        Err(_) => OpenScheduledOutcome::Unavailable("failed to open database".to_owned()),
+    }
+}
+
 fn open_mail_rw_for_scheduled<E: PlatformEffects>(
     core: &LiveCore<E>,
 ) -> Option<rusqlite::Connection> {
-    let conn = core
-        .with_effects(|effects| {
-            db::open_mail_db_rw_with_mode(effects, &core.directory, core.sidecar_mode, true, false)
-        })
-        .ok()
-        .flatten()?;
-    if !db::has_table(&conn, "scheduled_sends") {
-        return None;
+    match open_mail_rw_for_scheduled_outcome(core) {
+        OpenScheduledOutcome::Ready(conn) => Some(conn),
+        OpenScheduledOutcome::MissingTable | OpenScheduledOutcome::Unavailable(_) => None,
     }
-    Some(conn)
+}
+
+pub(super) fn settle_scheduled_send_row_with_retry<O, R>(
+    id: &str,
+    success: bool,
+    delivery: &str,
+    err_msg: &str,
+    retry_delays: &[Duration],
+    mut open_conn: O,
+    mut before_retry: R,
+) -> Result<(), String>
+where
+    O: FnMut() -> OpenScheduledOutcome,
+    R: FnMut(),
+{
+    let mut last_err = String::new();
+    for attempt in 0..=retry_delays.len() {
+        match open_conn() {
+            OpenScheduledOutcome::MissingTable => return Ok(()),
+            OpenScheduledOutcome::Ready(mut conn) => {
+                let res = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .and_then(|tx| {
+                        if success {
+                            tx.execute(
+                                "DELETE FROM scheduled_sends WHERE id = ?1 AND status = 'sending'",
+                                [id],
+                            )?;
+                        } else if delivery == "unknown" {
+                            tx.execute(
+                                "UPDATE scheduled_sends SET status = 'unknown', error = ?1 WHERE id = ?2 AND status = 'sending'",
+                                params![err_msg, id],
+                            )?;
+                        } else {
+                            tx.execute(
+                                "UPDATE scheduled_sends SET status = 'failed', error = ?1 WHERE id = ?2 AND status = 'sending'",
+                                params![err_msg, id],
+                            )?;
+                        }
+                        tx.commit()
+                    });
+                match res {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        last_err = err.to_string();
+                    }
+                }
+            }
+            OpenScheduledOutcome::Unavailable(reason) => {
+                last_err = reason;
+            }
+        }
+        if let Some(delay) = retry_delays.get(attempt) {
+            before_retry();
+            if !delay.is_zero() {
+                std::thread::sleep(*delay);
+            }
+        }
+    }
+    Err(redact_sync_message(&last_err))
 }
 
 struct LiveCoreFolderSecretProvider<E: PlatformEffects> {
@@ -5529,26 +5642,28 @@ fn settle_scheduled_send<E: PlatformEffects>(
         .unwrap_or("Scheduled send failed.");
     let err_msg = redact_sync_message(raw_err);
 
-    if let Some(mut conn) = open_mail_rw_for_scheduled(core) {
-        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-            if success {
-                let _ = tx.execute(
-                    "DELETE FROM scheduled_sends WHERE id = ?1 AND status = 'sending'",
-                    [&claimed.id],
-                );
-            } else if delivery == "unknown" {
-                let _ = tx.execute(
-                    "UPDATE scheduled_sends SET status = 'unknown', error = ?1 WHERE id = ?2 AND status = 'sending'",
-                    params![err_msg, claimed.id],
-                );
-            } else {
-                let _ = tx.execute(
-                    "UPDATE scheduled_sends SET status = 'failed', error = ?1 WHERE id = ?2 AND status = 'sending'",
-                    params![err_msg, claimed.id],
-                );
-            }
-            let _ = tx.commit();
-        }
+    if let Err(err) = settle_scheduled_send_row_with_retry(
+        &claimed.id,
+        success,
+        delivery,
+        &err_msg,
+        &SCHEDULED_SETTLE_RETRY_DELAYS,
+        || open_mail_rw_for_scheduled_outcome(core),
+        || core.release_cached_db_for_write(),
+    ) {
+        let outcome = if success {
+            "sent-delete"
+        } else if delivery == "unknown" {
+            "unknown-update"
+        } else {
+            "failed-update"
+        };
+        eprintln!(
+            "morrow: failed to settle scheduled send {} ({outcome}) after {} retries: {}",
+            claimed.id,
+            SCHEDULED_SETTLE_RETRY_DELAYS.len(),
+            err
+        );
     }
 
     if success {

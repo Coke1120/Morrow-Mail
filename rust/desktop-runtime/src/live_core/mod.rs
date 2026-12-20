@@ -2186,10 +2186,18 @@ impl<E: PlatformEffects> LiveCore<E> {
             "messageId": target.message_id,
             "keepUnread": true,
         });
+        let mut replaced_existing = false;
         self.with_state(|state| {
+            if state.reader_seed.is_some() {
+                replaced_existing = true;
+                state.receipts.cancel();
+            }
             state.reader_seed = Some(seed.clone());
             state.last_link_notice = None;
         });
+        if replaced_existing {
+            ai_summary_translate::cancel_reader_tasks(self);
+        }
         self.with_effects(|effects| effects.on_reader_open(&seed));
         Ok(seed)
     }

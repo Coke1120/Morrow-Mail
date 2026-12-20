@@ -2498,12 +2498,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 match shell_lifecycle.handle_second_instance(link_arg.is_some()) {
                     SecondInstanceAction::OpenMessageLink => {
                         let link_opt = link_arg.expect("message link argument");
-                        close_reader(
+                        if !close_reader(
                             &mut reader,
                             &mut backend,
                             &active_dialogs,
                             !shell_lifecycle.is_shell_closed(),
-                        );
+                        ) {
+                            pending_second_instance = Some(args);
+                            let _ = active_dialogs.cancel_slot(
+                                DialogSlot::Reader,
+                                crate::os_dialogs_ffi::cancel_owned_dialog,
+                            );
+                            return;
+                        }
                         let open_res = match &mut backend {
                             Backend::Live(live) => Some(live.open_local_message_link(link_opt.as_deref())),
                             Backend::Fixture(_) => None,
@@ -2926,10 +2933,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Source::Main | Source::ReceiptPdf(_) | Source::Reader(_)
                 ) && request["operation"] == "invoke"
                     && request["channel"].as_str() == Some("reader:open")
-                    && active_dialogs.cancel_slot(
+                    && (active_dialogs.cancel_slot(
                         DialogSlot::Reader,
                         crate::os_dialogs_ffi::cancel_owned_dialog,
-                    )
+                    ) || active_dialogs.is_slot_occupied(DialogSlot::Reader))
                 {
                     pending_reader_open = Some((source, id, bridge));
                     return;
