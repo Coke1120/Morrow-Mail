@@ -52,14 +52,21 @@ fn dispatch_inner(
     };
 
     let result = if channel == "bot:getAccess" {
-        let listen = runtime
-            .as_ref()
-            .map(|(controller, ops)| controller.sync_state(&profile_dir, Arc::clone(ops)));
-        Ok(manage::snapshot_with_listen(
-            host,
-            &profile_dir,
-            listen.as_ref(),
-        ))
+        if manage::is_readiness_request(payload) {
+            let listen = runtime.as_ref().map(|(controller, _)| controller.status());
+            manage::readiness_snapshot_with_listen(host, &profile_dir, payload, listen.as_ref())
+        } else if !payload["mode"].is_null() {
+            Err("Unsupported bot access read mode.".to_owned())
+        } else {
+            let listen = runtime
+                .as_ref()
+                .map(|(controller, ops)| controller.sync_state(&profile_dir, Arc::clone(ops)));
+            Ok(manage::snapshot_with_listen(
+                host,
+                &profile_dir,
+                listen.as_ref(),
+            ))
+        }
     } else {
         let mut outcome = match channel {
             "bot:setupText" => manage::setup_text(host, &profile_dir, payload),
@@ -519,6 +526,33 @@ mod tests {
 
         let mut main_host = TestHost::new(&profile.0, Window::Main);
         assert!(dispatch(&mut main_host, "bot:unknownChannel", &Value::Null).is_none());
+    }
+
+    #[test]
+    fn readiness_rejects_unknown_mode_and_non_main_windows() {
+        let profile = TempProfile::new("readiness-window");
+        for window in [
+            Window::Reader,
+            Window::Compose,
+            Window::Translate,
+            Window::AiSetup,
+            Window::ReceiptPdf,
+        ] {
+            let mut host = TestHost::new(&profile.0, window);
+            let denied = host.call("bot:getAccess", json!({ "mode": "readiness" }));
+            assert_eq!(denied["value"]["success"], false);
+            assert_eq!(
+                denied["value"]["error"]["message"],
+                "Bot access is managed only from Morrow Settings."
+            );
+        }
+        let mut host = TestHost::new(&profile.0, Window::Main);
+        let denied = host.call("bot:getAccess", json!({ "mode": "other" }));
+        assert_eq!(denied["value"]["success"], false);
+        assert_eq!(
+            denied["value"]["error"]["message"],
+            "Unsupported bot access read mode."
+        );
     }
 
     #[test]

@@ -563,7 +563,7 @@ mod tests {
         });
 
         let a_handle = thread::spawn(move || {
-            for _ in 0..7 {
+            for _ in 0..8 {
                 let (mut s, _) = api_srv.accept().unwrap();
                 let mut reader = BufReader::new(s.try_clone().unwrap());
                 let mut req_line = String::new();
@@ -591,6 +591,9 @@ mod tests {
                         r#"{"mail":"bob@outlook.com","displayName":"Bob"}"#
                     }
                     ("POST", "/gmail/v1/users/me/messages/send") => r#"{"id":"gmail-sent-1"}"#,
+                    ("GET", "/gmail/v1/users/me/profile?fields=historyId") => {
+                        r#"{"emailAddress":"ada@gmail.com","historyId":"500"}"#
+                    }
                     ("GET", "/gmail/v1/users/me/messages?labelIds=INBOX&maxResults=25") => {
                         r#"{"messages":[{"id":"gm-1"}]}"#
                     }
@@ -1091,7 +1094,7 @@ mod tests {
         let api_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let api_port = api_srv.local_addr().unwrap().port();
         let server_handle = thread::spawn(move || {
-            for _ in 0..26 {
+            for _ in 0..27 {
                 let (mut s, _) = api_srv.accept().unwrap();
                 let mut reader = BufReader::new(s.try_clone().unwrap());
                 let mut req_line = String::new();
@@ -1104,7 +1107,9 @@ mod tests {
                     }
                 }
                 let target = req_line.split_whitespace().nth(1).unwrap_or("");
-                let resp = if target.starts_with("/gmail/v1/users/me/messages?") {
+                let resp = if target.starts_with("/gmail/v1/users/me/profile") {
+                    json!({ "emailAddress": "batch@gmail.com", "historyId": "2500" }).to_string()
+                } else if target.starts_with("/gmail/v1/users/me/messages?") {
                     let ids: Vec<Value> = (0..25)
                         .map(|i| json!({ "id": format!("gm-{i}") }))
                         .collect();

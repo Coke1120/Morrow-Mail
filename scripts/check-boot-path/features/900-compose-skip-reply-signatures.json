@@ -1,0 +1,6 @@
+[
+  "compose-skip-reply-signatures",
+  "Skip automatic signatures in replies",
+  "Compose",
+  "In Settings → Compose, enable Skip automatic signature in replies for a mailbox. Reply and Reply All start with No signature, and new messages still use the domain or mailbox default. When you switch From to another mailbox, an untouched automatic signature follows that mailbox’s preference. Manual selections and saved draft text stay as written."
+]

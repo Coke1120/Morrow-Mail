@@ -1,0 +1,6 @@
+[
+  "send-preview-newer-replies",
+  "Check for newer replies before sending",
+  "Compose",
+  "Send and scheduled send previews for Reply and Reply All check messages saved on this computer in the same mailbox and conversation. See the latest newer message’s sender, subject and time. Choose Read newer message to open it in Reader and keep your draft, or select Send anyway without reading to continue. The check skips drafts, your own sent mail, Trash, Spam and duplicate message copies, including Gmail labels. If this computer can’t confirm whether there are newer replies, the preview says so and you can continue. The check uses the local mailbox cache."
+]

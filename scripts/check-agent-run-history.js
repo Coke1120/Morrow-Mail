@@ -1,0 +1,134 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { JSDOM } = require("jsdom");
+const { renderer } = require("./check-ux-workflows");
+
+async function run() {
+  const html = fs.readFileSync(path.join(__dirname, "../renderer/index.html"), "utf8");
+  const dom = new JSDOM(html, { runScripts: "outside-only", url: "https://morrow.test/agent" });
+  const { window } = dom;
+  const { document } = window;
+  const id = name => document.getElementById(name);
+  const calls = [];
+  const scrolls = [];
+  let snapshot;
+  window.HTMLElement.prototype.scrollIntoView = function () { scrolls.push(this.id); };
+  window.morrow = {
+    async invoke(channel, payload) {
+      calls.push([channel, payload]);
+      return { success: true, data: channel === "nativeAgent:history" ? snapshot : { turns: [] } };
+    },
+  };
+  const ui = renderer({ document, window, morrowDisplayFormat: require("../shared/display-format") });
+  ui.run(`
+    state.view = "agent";
+    $("agent-panel").hidden = false;
+    loadStudio = async () => {};
+    loadBrainSkills = async () => {};
+    showAgentTab("tools");
+  `);
+  const history = id("agent-history");
+  const proposals = id("agent-proposals");
+  const at = "2026-12-19T14:25:00.000Z";
+  const rows = () => [...proposals.querySelectorAll(".proposal-row")];
+  const entry = runId => history.querySelector(`.history-entry[data-run-id="${runId}"]`);
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+
+  try {
+    const refusal = {
+      id: "refusal", name: "Morning Brief", triggerSource: "scheduled", status: "not_started",
+      reason: "consent_required", summary: "Run background AI in Settings → AI.", at, collapsedCount: 5,
+    };
+    const legacy = { id: "legacy", name: "Earlier skill", summary: "<img src=fixture>", accepted: true };
+    const failed = { id: "failed", name: "Morning Brief", triggerSource: "manual", status: "failed", summary: "Model unavailable", at, accepted: false };
+    ui.run(`paintAgentHistory(${JSON.stringify({ runs: [refusal, failed, legacy], proposals: [] })})`);
+    assert.deepEqual([...entry("refusal").querySelectorAll(".brain-skill-chip")].map(node => node.textContent), ["Scheduled", "Not started", "Repeated ×5"]);
+    assert.equal(entry("refusal").querySelector("time").dateTime, at);
+    assert.equal(entry("refusal").querySelector("time").textContent, ui.run(`formatBrainTime(${JSON.stringify(at)})`));
+    assert.match(entry("failed").textContent, /Manual.*Failed/);
+    assert.match(entry("legacy").textContent, /Time not recorded.*Unknown source.*Completed/);
+    assert.match(entry("legacy").textContent, /<img src=fixture>/);
+    assert.equal(entry("legacy").querySelector("img"), null);
+    assert.match(proposals.textContent, /No pending move proposals.*Important mail/);
+    assert.match(id("agent-history-disclaimer").textContent, /Important mail/);
+
+    const blocked = entry("refusal").querySelector("button");
+    blocked.focus();
+    assert.equal(document.activeElement, blocked);
+    blocked.click();
+    assert.equal(document.activeElement, id("agent-skill-status"));
+    assert.equal(scrolls.at(-1), "agent-skill-status");
+    assert.match(id("agent-skill-status").textContent, /Run background AI/);
+    assert.equal(id("agent-skill-open-ai-settings").hidden, false);
+    assert.equal(id("agent-panel").dataset.agentPane, "tools");
+    assert.deepEqual(calls, []);
+
+    const finished = ["scheduled", "manual"].map(source => ({
+      id: source, name: "Organize Inbox", status: "completed", triggerSource: source, at, pendingProposalCount: 1,
+    }));
+    const moves = ["Scheduled budget", "Manual project"].map((subject, i) => ({
+      id: `proposal-${i}`, runId: finished[i].id, subject, labelName: "Planning", status: "pending",
+    }));
+    snapshot = { runs: [refusal, ...finished, failed, legacy], proposals: moves };
+    id("agent-input").value = "Draft question";
+    ui.run('onScheduleFired({ accepted: true, result: { name: "Organize Inbox" } })');
+    await tick();
+    assert.equal(id("agent-input").value, "Draft question");
+    assert.deepEqual(calls.map(([channel]) => channel), ["nativeAgent:history"]);
+    assert.equal(rows().length, 2);
+    assert.equal(entry("refusal").querySelector("button"), blocked, "unchanged rows keep their nodes");
+
+    for (const [i, item] of finished.entries()) {
+      const jump = entry(item.id).querySelector(".history-proposals-link");
+      assert.equal(jump.textContent, "Review 1 pending proposal");
+      assert.equal(jump.getAttribute("aria-controls"), proposals.id);
+      jump.focus();
+      assert.equal(document.activeElement, jump);
+      jump.click();
+      assert.equal(scrolls.at(-1), "agent-proposals-wrap");
+      assert.equal(rows().length, 1);
+      assert.ok(rows()[0].textContent.includes(moves[i].subject));
+      assert.ok(rows()[0].querySelector(".hint").textContent.includes(i ? "Manual" : "Scheduled"));
+      assert.ok(rows()[0].contains(document.activeElement));
+      const reset = proposals.querySelector(".proposal-run-reset");
+      assert.equal(reset.textContent, "Show all pending (2)");
+      reset.click();
+      assert.equal(rows().length, 2);
+      assert.ok(proposals.contains(document.activeElement));
+    }
+
+    let axePath;
+    try {
+      axePath = require.resolve(process.env.MORROW_AXE_MODULE || "axe-core/axe.min.js");
+    } catch (error) {
+      if (process.env.MORROW_AXE_MODULE || error.code !== "MODULE_NOT_FOUND") throw error;
+    }
+    if (axePath) {
+      window.eval(fs.readFileSync(axePath, "utf8"));
+      const audit = await window.axe.run(id("agent-tools"), {
+        rules: { "color-contrast": { enabled: false } }, // WKWebView covers computed contrast.
+        runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },
+      });
+      assert.deepEqual(Array.from(audit.violations, item => item.id), []);
+    }
+
+    ui.run(`paintAgentHistory({ proposals: ${JSON.stringify(moves.slice(1))} })`);
+    assert.equal(entry("scheduled").querySelector(".history-proposals-link"), null);
+    assert.equal(rows().length, 1);
+    entry("failed").querySelector("button").click();
+    await tick();
+    assert.equal(id("agent-panel").dataset.agentPane, "conversation");
+    assert.equal(calls.at(-1)[0], "nativeAgent:chatShow");
+    assert.equal(calls.at(-1)[1].runId, "failed");
+    console.log(`Agent run history renderer checks passed${axePath ? " with axe-core" : ""}.`);
+  } finally {
+    window.close();
+  }
+}
+
+if (require.main === module) {
+  run().catch(error => { console.error(error); process.exitCode = 1; });
+}
+
+module.exports = { run };

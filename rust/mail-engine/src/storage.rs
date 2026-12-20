@@ -3,7 +3,9 @@
 use crate::credential_commit::{AccountIdentity, LoginType};
 use morrow_ipc_dispatcher::recipients::validate_bare_email;
 use morrow_mail_client::redacted_diag::RedactedError;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1266,6 +1268,9 @@ pub fn remove_account(db: &mut Connection, account_id: &str) -> Result<(), Value
         "sent_followups",
         "personal_followups",
         "sent_followup_history",
+        "followup_thread_closures",
+        "followup_semantic_cache",
+        "reminder_notification_state",
         "gmail_messages",
         "gmail_aliases",
         "gmail_sync",
@@ -1279,10 +1284,16 @@ pub fn remove_account(db: &mut Connection, account_id: &str) -> Result<(), Value
         "zip_attachments",
     ] {
         if table_exists(&tx, table) {
-            let _ = tx.execute(
+            let deletion = tx.execute(
                 &format!("DELETE FROM {table} WHERE account_id = ?1"),
                 [account_id],
             );
+            if matches!(
+                table,
+                "followup_thread_closures" | "followup_semantic_cache" | "reminder_notification_state"
+            ) {
+                deletion.map_err(|_| fail("mail_db", "Could not remove account follow-ups."))?;
+            }
         }
     }
     tx.execute("DELETE FROM accounts WHERE id = ?1", [account_id])
@@ -1531,8 +1542,12 @@ impl GmailFolderSyncState {
 }
 
 pub fn ensure_messages_sync_columns(db: &Connection) {
+    ensure_and_get_messages_sync_columns(db);
+}
+
+pub(crate) fn ensure_and_get_messages_sync_columns(db: &Connection) -> HashSet<String> {
     if !table_exists(db, "messages") {
-        return;
+        return HashSet::new();
     }
     let mut cols = table_columns(db, "messages");
     for (col, def) in [
@@ -1608,6 +1623,7 @@ pub fn ensure_messages_sync_columns(db: &Connection) {
             let _ = db.execute(sql, []);
         }
     }
+    cols
 }
 
 pub fn ensure_folder_sync_columns(db: &Connection) {
@@ -2217,21 +2233,30 @@ pub(crate) fn delete_matching_ids_unless_protected(
     select_sql: &str,
     params_slice: &[&dyn rusqlite::ToSql],
     protected_ids: &HashSet<String>,
-) {
-    let Ok(mut stmt) = tx.prepare(select_sql) else {
-        return;
+) -> bool {
+    let Ok(mut stmt) = tx.prepare_cached(select_sql) else {
+        return false;
     };
-    let ids: Vec<String> = stmt
-        .query_map(params_slice, |r| r.get::<_, String>(0))
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|id| !protected_ids.contains(id))
+    let Ok(rows) = stmt.query_map(params_slice, |r| r.get::<_, String>(0)) else {
+        return false;
+    };
+    let mut all_removed = true;
+    let ids: Vec<String> = rows
+        .filter_map(|row| match row {
+            Ok(id) if !protected_ids.contains(&id) => Some(id),
+            _ => {
+                all_removed = false;
+                None
+            }
+        })
         .collect();
+    let Ok(mut delete) = tx.prepare_cached("DELETE FROM messages WHERE id = ?1") else {
+        return false;
+    };
     for id in ids {
-        let _ = tx.execute("DELETE FROM messages WHERE id = ?1", [id]);
+        all_removed &= matches!(delete.execute([id]), Ok(1));
     }
+    all_removed
 }
 
 struct GmailActionCandidate {
@@ -2412,6 +2437,35 @@ pub fn reconcile_gmail_folder_sync(
     label_updates: &[(String, String)],
     msgs: &[SyncedMessage<'_>],
 ) -> Result<(), Value> {
+    reconcile_gmail_folder_page(
+        db,
+        account_id,
+        folder_id,
+        label_id,
+        is_all_mail,
+        complete_list,
+        listed_gids,
+        excluded_gids,
+        label_updates,
+        msgs,
+        &mut None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_gmail_folder_page(
+    db: &mut Connection,
+    account_id: &str,
+    folder_id: &str,
+    label_id: &str,
+    is_all_mail: bool,
+    complete_list: bool,
+    listed_gids: &HashSet<String>,
+    excluded_gids: &[String],
+    label_updates: &[(String, String)],
+    msgs: &[SyncedMessage<'_>],
+    pruned_data_version: &mut Option<i64>,
+) -> Result<(), Value> {
     if !table_exists(db, "messages") {
         return Ok(());
     }
@@ -2429,41 +2483,63 @@ pub fn reconcile_gmail_folder_sync(
     };
 
     let tx = db
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| fail("mail_db", "Could not start Gmail sync transaction."))?;
+    let data_version = tx
+        .query_row("PRAGMA main.data_version", [], |row| row.get::<_, i64>(0))
+        .ok();
+    let mut prune_verified = false;
     let guards = load_pending_action_guards(&tx, account_id, folder_id);
     let action_candidates = load_unreconciled_gmail_candidates(&tx, account_id);
 
     if has_gmail_messages && !label_updates.is_empty() {
         let has_local_uid = gcols.contains("local_uid");
+        if has_local_uid {
+            let _ = tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_gmail_messages_account_local_uid
+                 ON gmail_messages(account_id, local_uid)",
+                [],
+            );
+        }
+        let mut max_uid = None;
+        let mut update_labels = tx.prepare_cached(
+            "UPDATE gmail_messages SET labels_json = ?3 WHERE account_id = ?1 AND provider_id = ?2",
+        ).ok();
+        let insert_sql = if has_local_uid {
+            "INSERT INTO gmail_messages (account_id, provider_id, labels_json, local_uid) VALUES (?1, ?2, ?3, ?4)"
+        } else {
+            "INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES (?1, ?2, ?3)"
+        };
+        let mut insert_labels = tx.prepare_cached(insert_sql).ok();
         for (gid, labels_json) in label_updates {
             if guards.protected_label_gmail_ids.contains(gid) {
                 continue;
             }
-            let updated = tx
-                .execute(
-                    "UPDATE gmail_messages SET labels_json = ?3 WHERE account_id = ?1 AND provider_id = ?2",
-                    params![account_id, gid, labels_json],
-                )
+            let updated = update_labels
+                .as_mut()
+                .and_then(|stmt| stmt.execute(params![account_id, gid, labels_json]).ok())
                 .unwrap_or(0);
-            if updated == 0 {
+            if updated != 0 {
+                continue;
+            }
+            if let Some(stmt) = insert_labels.as_mut() {
                 if has_local_uid {
-                    let next_uid: i64 = tx
-                        .query_row(
-                            "SELECT COALESCE(MAX(local_uid), 0) + 1 FROM gmail_messages WHERE account_id = ?1",
+                    let max = max_uid.get_or_insert_with(|| {
+                        tx.query_row(
+                            "SELECT COALESCE(MAX(local_uid), 0) FROM gmail_messages WHERE account_id = ?1",
                             [account_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(1);
-                    let _ = tx.execute(
-                        "INSERT INTO gmail_messages (account_id, provider_id, local_uid, labels_json) VALUES (?1, ?2, ?3, ?4)",
-                        params![account_id, gid, next_uid, labels_json],
-                    );
+                            |r| r.get::<_, i64>(0),
+                        ).unwrap_or(0)
+                    });
+                    let next_uid = max.checked_add(1).unwrap_or(1);
+                    if matches!(
+                        stmt.execute(params![account_id, gid, labels_json, next_uid]),
+                        Ok(1)
+                    ) {
+                        *max = (*max).max(next_uid);
+                    }
                 } else {
-                    let _ = tx.execute(
-                        "INSERT INTO gmail_messages (account_id, provider_id, labels_json) VALUES (?1, ?2, ?3)",
-                        params![account_id, gid, labels_json],
-                    );
+                    let _ = stmt.execute(params![account_id, gid, labels_json]);
                 }
             }
         }
@@ -2729,78 +2805,57 @@ pub fn reconcile_gmail_folder_sync(
             }
         }
         if has_gmail_messages {
-            if is_all_mail {
-                let prune_sql = format!(
-                    "SELECT id FROM messages
-                     WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}
-                       AND gmail_id IS NOT NULL AND gmail_id != ''
-                       AND EXISTS (
-                           SELECT 1 FROM gmail_messages gm
-                           WHERE gm.account_id = messages.account_id
-                             AND gm.provider_id = messages.gmail_id
-                             AND json_valid(gm.labels_json)
-                             AND json_type(gm.labels_json) = 'array'
-                             AND EXISTS (
-                                 SELECT 1 FROM json_each(gm.labels_json) jl
-                                 WHERE jl.value IN ('TRASH', 'SPAM')
-                             )
-                       )"
-                );
-                delete_matching_ids_unless_protected(
-                    &tx,
-                    &prune_sql,
-                    params![account_id, folder_id],
-                    &guards.protected_move_ids,
-                );
+            let membership = "EXISTS (SELECT 1 FROM json_each(gm.labels_json) WHERE value = ?3)";
+            let trashed =
+                "EXISTS (SELECT 1 FROM json_each(gm.labels_json) WHERE value IN ('TRASH', 'SPAM'))";
+            let mismatch = if is_all_mail {
+                format!("?3 IS NOT NULL AND {trashed}")
             } else if label_id == "TRASH" || label_id == "SPAM" {
-                let prune_sql = format!(
-                    "SELECT id FROM messages
-                     WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}
-                       AND gmail_id IS NOT NULL AND gmail_id != ''
-                       AND EXISTS (
-                           SELECT 1 FROM gmail_messages gm
-                           WHERE gm.account_id = messages.account_id
-                             AND gm.provider_id = messages.gmail_id
-                             AND json_valid(gm.labels_json)
-                             AND json_type(gm.labels_json) = 'array'
-                             AND NOT EXISTS (
-                                 SELECT 1 FROM json_each(gm.labels_json) jl
-                                 WHERE jl.value = ?3
-                             )
-                       )"
-                );
-                delete_matching_ids_unless_protected(
-                    &tx,
-                    &prune_sql,
-                    params![account_id, folder_id, label_id],
-                    &guards.protected_move_ids,
-                );
+                format!("NOT {membership}")
             } else {
-                let prune_sql = format!(
-                    "SELECT id FROM messages
-                     WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}
-                       AND gmail_id IS NOT NULL AND gmail_id != ''
-                       AND EXISTS (
-                           SELECT 1 FROM gmail_messages gm
-                           WHERE gm.account_id = messages.account_id
-                             AND gm.provider_id = messages.gmail_id
-                             AND json_valid(gm.labels_json)
-                             AND json_type(gm.labels_json) = 'array'
-                             AND (
-                                 NOT EXISTS (
-                                     SELECT 1 FROM json_each(gm.labels_json) jl
-                                     WHERE jl.value = ?3
-                                 )
-                                 OR EXISTS (
-                                     SELECT 1 FROM json_each(gm.labels_json) jl
-                                     WHERE jl.value IN ('TRASH', 'SPAM')
-                                 )
-                             )
-                       )"
+                format!("NOT {membership} OR {trashed}")
+            };
+            // shortcut: whole-folder prune on a new connection or after another writer;
+            // cross-run narrowing needs durable tracking of all writers.
+            // Between pages on this connection, only Gmail checkpoints are written.
+            let incremental = data_version.is_some() && data_version == *pruned_data_version;
+            let prune_sql = |source, gid_filter| format!(
+                "SELECT id FROM {source}
+                 WHERE account_id = ?1 AND folder_path = ?2 AND {not_pending}
+                   AND gmail_id IS NOT NULL AND gmail_id != '' {gid_filter}
+                   AND EXISTS (
+                       SELECT 1 FROM gmail_messages gm
+                       WHERE gm.account_id = messages.account_id
+                         AND gm.provider_id = messages.gmail_id
+                         AND json_valid(gm.labels_json)
+                         AND json_type(gm.labels_json) = 'array'
+                         AND ({mismatch})
+                   )"
+            );
+            if incremental {
+                let by_gid = prune_sql(
+                    "messages INDEXED BY idx_messages_account_gmail",
+                    "AND gmail_id = ?4",
                 );
-                delete_matching_ids_unless_protected(
+                let affected_gids: HashSet<&str> = label_updates
+                    .iter()
+                    .map(|(gid, _)| gid.as_str())
+                    .chain(msgs.iter().map(|msg| msg.gmail_id.unwrap_or(msg.id)))
+                    .collect();
+                prune_verified = true;
+                for gid in affected_gids {
+                    prune_verified &= delete_matching_ids_unless_protected(
+                        &tx,
+                        &by_gid,
+                        params![account_id, folder_id, label_id, gid],
+                        &guards.protected_move_ids,
+                    );
+                }
+            }
+            if !prune_verified {
+                prune_verified = delete_matching_ids_unless_protected(
                     &tx,
-                    &prune_sql,
+                    &prune_sql("messages", ""),
                     params![account_id, folder_id, label_id],
                     &guards.protected_move_ids,
                 );
@@ -2889,6 +2944,7 @@ pub fn reconcile_gmail_folder_sync(
 
     tx.commit()
         .map_err(|_| fail("mail_db", "Could not commit Gmail sync transaction."))?;
+    *pruned_data_version = if prune_verified { data_version } else { None };
     Ok(())
 }
 
@@ -3646,19 +3702,21 @@ pub fn file_sent_message_locally(db: &Connection, info: &SentMessageLocal<'_>) -
         gmail_id: info.gmail_id,
         list_unsubscribe_json: None,
     };
-    if upsert_synced_message(db, &msg).is_err() {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).ok()?;
+    let mcols = table_columns(&tx, "messages");
+    let sql = build_compact_upsert_synced_sql(&mcols);
+    if prepare_and_run_upsert(&tx, &sql, &msg, &mcols).is_err() {
         return None;
     }
-    let mcols = table_columns(db, "messages");
     if mcols.contains("html_body") {
         let html_val = (!info.html_body.is_empty()).then_some(info.html_body);
-        let _ = db.execute(
+        let _ = tx.execute(
             "UPDATE messages SET html_body = ?1 WHERE id = ?2",
             params![html_val, email_id],
         );
     }
     if mcols.contains("has_attachments") {
-        let _ = db.execute(
+        let _ = tx.execute(
             "UPDATE messages SET has_attachments = ?1 WHERE id = ?2",
             params![i64::from(info.has_attachments), email_id],
         );
@@ -3669,36 +3727,37 @@ pub fn file_sent_message_locally(db: &Connection, info: &SentMessageLocal<'_>) -
         } else {
             info.attachments_json
         };
-        let _ = db.execute(
+        let _ = tx.execute(
             "UPDATE messages SET attachments_json = ?1 WHERE id = ?2",
             params![att_json, email_id],
         );
     }
     if mcols.contains("cc_json") {
-        let _ = db.execute(
+        let _ = tx.execute(
             "UPDATE messages SET cc_json = ?1 WHERE id = ?2",
             params![cc_json, email_id],
         );
     }
     if mcols.contains("bcc_json") {
-        let _ = db.execute(
+        let _ = tx.execute(
             "UPDATE messages SET bcc_json = ?1 WHERE id = ?2",
             params![bcc_json, email_id],
         );
     }
     if mcols.contains("in_reply_to") && info.in_reply_to.is_some() {
-        let _ = db.execute(
+        let _ = tx.execute(
             "UPDATE messages SET in_reply_to = ?1 WHERE id = ?2",
             params![info.in_reply_to, email_id],
         );
     }
     if mcols.contains("has_body") {
-        let _ = db.execute(
+        let _ = tx.execute(
             "UPDATE messages SET has_body = 1 WHERE id = ?1",
             [&email_id],
         );
     }
-    refresh_folder_total(db, info.account_id, &sent_path);
+    refresh_folder_total(&tx, info.account_id, &sent_path);
+    tx.commit().ok()?;
     Some(email_id)
 }
 

@@ -200,7 +200,8 @@
       const preferred = value.preferredFromAddress ? address(value.preferredFromAddress) : "";
       const defaultDomain = value.defaultDomain ? domain(value.defaultDomain) : "";
       if ((value.preferredFromAddress && !preferred) || (value.defaultDomain && !defaultDomain)) throw new Error("Enter a valid preferred From address and default CC domain.");
-      result.accounts[id] = { aliases: mapped, preferredFromAddress: preferred, defaultDomain };
+      if (value.skipReplySignatures != null && typeof value.skipReplySignatures !== "boolean") throw new Error("Expected true or false for skipping automatic reply signatures.");
+      result.accounts[id] = { aliases: mapped, preferredFromAddress: preferred, defaultDomain, skipReplySignatures: value.skipReplySignatures === true };
       if (value.senderNames != null) {
         if (typeof value.senderNames !== "object" || Array.isArray(value.senderNames)) throw new Error("Expected sender names by exact email address.");
         const entries = Object.entries(value.senderNames);

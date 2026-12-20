@@ -475,23 +475,17 @@ pub(crate) fn find_header_divider(bytes: &[u8]) -> Option<(usize, usize)> {
 
 fn has_closing_boundary(raw: &[u8], boundary: &str) -> bool {
     let marker = format!("--{boundary}--");
-    let needle = marker.as_bytes();
-    if needle.is_empty() || raw.len() < needle.len() {
-        return false;
+    raw.split(|&b| b == b'\n')
+        .any(|line| trim_boundary_line(line) == marker.as_bytes())
+}
+
+fn trim_boundary_line(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let mut end = line.len();
+    while end > 0 && matches!(line[end - 1], b' ' | b'\t') {
+        end -= 1;
     }
-    let mut offset = 0;
-    while offset + needle.len() <= raw.len() {
-        if &raw[offset..offset + needle.len()] == needle {
-            let line_start = offset == 0 || raw[offset - 1] == b'\n';
-            let after = offset + needle.len();
-            let line_end = after == raw.len() || matches!(raw[after], b'\r' | b'\n' | b' ' | b'\t');
-            if line_start && line_end {
-                return true;
-            }
-        }
-        offset += 1;
-    }
-    false
+    &line[..end]
 }
 
 #[derive(Default)]
@@ -604,17 +598,11 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
             .iter()
             .position(|&b| b == b'\n')
             .map_or(body.len(), |rel| pos + rel + 1);
-        let mut trimmed = &body[pos..line_end];
-        trimmed = trimmed.strip_suffix(b"\n").unwrap_or(trimmed);
-        trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        let line = &body[pos..line_end];
+        let trimmed = trim_boundary_line(line.strip_suffix(b"\n").unwrap_or(line));
         if trimmed == delim_bytes {
             boundaries.push((pos, line_end, false));
-        } else if trimmed.starts_with(delim_bytes)
-            && trimmed[delim_bytes.len()..].starts_with(b"--")
-            && trimmed[delim_bytes.len() + 2..]
-                .iter()
-                .all(|b| matches!(b, b' ' | b'\t'))
-        {
+        } else if trimmed.strip_prefix(delim_bytes) == Some(b"--") {
             boundaries.push((pos, line_end, true));
         }
         pos = line_end;
@@ -1586,6 +1574,25 @@ mod tests {
         let parsed = parse_archive(raw.as_bytes(), &SourceHint::default()).unwrap();
         assert_eq!(parsed.body["textBody"], "Plain body");
         assert_eq!(parsed.body["htmlBody"], "<p>Tail HTML</p>");
+    }
+
+    #[test]
+    fn archive_preserves_body_and_attachment_with_boundary_padding() {
+        for padding in ["", " \t"] {
+            let raw = format!(
+                "From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+                 --b{padding}\r\nContent-Type: text/plain\r\n\r\nBody\r\n\
+                 --b{padding}\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Disposition: attachment; filename=note.txt\r\n\r\nAttachment\r\n\
+                 --b--{padding}\r\n"
+            );
+            let parsed = parse_archive(raw.as_bytes(), &SourceHint::default()).unwrap();
+            assert_eq!(parsed.body["textBody"], "Body");
+            assert_eq!(parsed.files.len(), 1);
+            assert_eq!(parsed.files[0].filename, "note.txt");
+            assert_eq!(parsed.files[0].data, b"Attachment");
+        }
+        assert!(!has_closing_boundary(b"--b-- \textra\r\n", "b"));
     }
 
     fn build_many_attachments_eml(count: usize) -> Vec<u8> {

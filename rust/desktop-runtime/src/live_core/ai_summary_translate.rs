@@ -78,6 +78,7 @@ const PROMISE_INSTRUCTIONS: &str = "Identify attachment commitments in this outg
 pub(crate) struct ActiveSummaryHandle {
     pub(crate) window_key: WindowKey,
     pub(crate) from_reader: bool,
+    pub(crate) account_id: String,
     pub(crate) cancelled: Arc<AtomicBool>,
 }
 
@@ -266,7 +267,7 @@ fn scope_matches_removed_account(
         || reader_email.is_some_and(|(acct, _)| acct == trimmed_acct)
 }
 
-pub(crate) fn invalidate_account_translate_cache<E: PlatformEffects>(
+pub(crate) fn invalidate_account_ai_tasks<E: PlatformEffects>(
     core: &LiveCore<E>,
     account_id: &str,
 ) {
@@ -277,6 +278,17 @@ pub(crate) fn invalidate_account_translate_cache<E: PlatformEffects>(
     let acct_tag = format!("acct:{trimmed}");
     let (cancelled_origins, cancel_snap) = core.with_state(|state| {
         state.translate_piece_cache.invalidate_account(trimmed);
+        state.active_summaries.retain(|_, handle| {
+            if handle.account_id.trim() == trimmed {
+                handle.cancelled.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+        state
+            .summary_plans
+            .retain(|_, plan| plan.account_id.trim() != trimmed);
         let mut removed_reqs = Vec::new();
         state.translate_sources.retain(|req_id, src| {
             let remove = scope_matches_removed_account(
@@ -868,23 +880,30 @@ pub(crate) fn handle_summarize_email<E: PlatformEffects>(
             .values()
             .any(|handle| handle.window_key == window_key)
         {
-            return false;
+            return Err(super::error_envelope(
+                "summary-busy",
+                "A summary is still stopping. Try again in a moment.",
+            ));
         }
-        state.summary_plans.remove(plan_id);
+        if state.summary_plans.remove(plan_id).is_none() {
+            return Err(super::error_envelope(
+                "summary-review-expired",
+                "This summary review has expired or changed. Choose Summary again.",
+            ));
+        }
         state.active_summaries.insert(
             req_id.to_owned(),
             ActiveSummaryHandle {
                 window_key,
                 from_reader,
+                account_id: account_id.to_owned(),
                 cancelled: Arc::clone(&cancelled),
             },
         );
-        true
+        Ok(())
     });
-    if !registered {
-        return json!({
-            "value": super::error_envelope("summary-busy", "A summary is still stopping. Try again in a moment.")
-        });
+    if let Err(envelope) = registered {
+        return json!({ "value": envelope });
     }
     let _active_guard = SummaryActiveGuard {
         core,
@@ -5519,5 +5538,259 @@ mod tests {
         assert_eq!(cancel["value"]["cancelled"], true);
         srv.join().unwrap();
         assert!(aborted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn remove_account_cancels_active_summaries_and_clears_plans_without_affecting_other_accounts() {
+        let dir = temp_profile();
+        seed_test_mail_db(dir.path());
+        {
+            let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            conn.execute_batch(
+                "INSERT INTO accounts VALUES ('acc-del', 'del@example.invalid', 'gmail');
+                 INSERT INTO accounts VALUES ('acc-keep', 'keep@example.invalid', 'gmail');
+                 INSERT INTO messages (id, account_id, folder_path, subject, text_body) VALUES
+                    ('msg-del-main', 'acc-del', 'INBOX', 'Del Main', 'HOLD_DEL_MAIN active main summary.'),
+                    ('msg-del-reader', 'acc-del', 'INBOX', 'Del Reader', 'HOLD_DEL_READER active reader summary.'),
+                    ('msg-del-plan', 'acc-del', 'INBOX', 'Del Plan', 'Pending plan for removed account.'),
+                    ('msg-keep-active', 'acc-keep', 'INBOX', 'Keep Active', 'HOLD_KEEP active summary.'),
+                    ('msg-keep-plan', 'acc-keep', 'INBOX', 'Keep Plan', 'Pending plan for surviving account.');",
+            )
+            .unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let (del_main_tx, del_main_rx) = mpsc::channel();
+        let (del_reader_tx, del_reader_rx) = mpsc::channel();
+        let (keep_entered_tx, keep_entered_rx) = mpsc::channel();
+        let (release_keep_tx, release_keep_rx) = mpsc::channel();
+        let release_keep_rx = Arc::new(std::sync::Mutex::new(Some(release_keep_rx)));
+        let del_main_aborted = Arc::new(AtomicBool::new(false));
+        let del_reader_aborted = Arc::new(AtomicBool::new(false));
+        let del_main_aborted_srv = Arc::clone(&del_main_aborted);
+        let del_reader_aborted_srv = Arc::clone(&del_reader_aborted);
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            let mut workers = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let dm_tx = del_main_tx.clone();
+                let dr_tx = del_reader_tx.clone();
+                let kp_tx = keep_entered_tx.clone();
+                let rel_kp = Arc::clone(&release_keep_rx);
+                let dm_ab = Arc::clone(&del_main_aborted_srv);
+                let dr_ab = Arc::clone(&del_reader_aborted_srv);
+                workers.push(thread::spawn(move || {
+                    let Some((_hdr, req_body)) = try_read_http_request(&mut stream) else {
+                        return;
+                    };
+                    if req_body.contains("HOLD_DEL_MAIN") || req_body.contains("HOLD_DEL_READER") {
+                        let is_main = req_body.contains("HOLD_DEL_MAIN");
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                        if is_main {
+                            let _ = dm_tx.send(());
+                        } else {
+                            let _ = dr_tx.send(());
+                        }
+                        let mut probe = [0u8; 32];
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(50)))
+                            .ok();
+                        while Instant::now() < deadline {
+                            if stream.write_all(b": wait\n\n").is_err()
+                                || matches!(stream.read(&mut probe), Ok(0))
+                            {
+                                if is_main {
+                                    dm_ab.store(true, Ordering::SeqCst);
+                                } else {
+                                    dr_ab.store(true, Ordering::SeqCst);
+                                }
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        return;
+                    }
+                    if req_body.contains("HOLD_KEEP") {
+                        let _ = kp_tx.send(());
+                        if let Some(rx) = rel_kp.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                        let chunk = json!({
+                            "choices": [{
+                                "delta": {
+                                    "content": "{\"mainPoint\":\"Keep account summary survived.\",\"bullets\":[\"Other account unaffected.\"]}"
+                                },
+                                "finish_reason": "stop"
+                            }]
+                        });
+                        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let core = LiveCore::new(dir.path().to_owned(), AiTestEffects::default()).unwrap();
+        core.enable_live_draft_worker();
+        write_api_key_config(&core, &format!("http://{addr}/v1"), "test-model");
+
+        let prepare = |window, req_id, account_id, email_id| {
+            if matches!(window, WindowKey::Reader(_)) {
+                core.with_state(|state| {
+                    state.reader_seed =
+                        Some(json!({ "accountId": account_id, "messageId": email_id }));
+                });
+            }
+            let payload = json!({
+                "reqId": req_id, "accountId": account_id, "emailId": email_id, "bodyEpoch": 0
+            });
+            let prepared = core.reply_for_key(
+                window,
+                &json!({ "channel": "mail:prepareSummary", "payload": payload }),
+            );
+            assert_eq!(prepared["value"]["success"], true, "{prepared}");
+            let plan_id = prepared["value"]["data"]["planId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            (payload, plan_id)
+        };
+        let start = |window, req_id, account_id, email_id, entered: &mpsc::Receiver<()>| {
+            let (mut payload, plan_id) = prepare(window, req_id, account_id, email_id);
+            payload["planId"] = json!(plan_id);
+            payload["scope"] = json!("full");
+            payload["accepted"] = json!(true);
+            let worker_core = core.clone();
+            let worker = thread::spawn(move || {
+                worker_core.reply_for_key(
+                    window,
+                    &json!({ "channel": "mail:summarizeEmail", "payload": payload }),
+                )
+            });
+            entered.recv_timeout(Duration::from_secs(3)).unwrap();
+            worker
+        };
+        let del_main_join = start(
+            WindowKey::Main,
+            "sum-del-main",
+            "acc-del",
+            "msg-del-main",
+            &del_main_rx,
+        );
+        let del_reader_join = start(
+            WindowKey::Reader(11),
+            "sum-del-reader",
+            "acc-del",
+            "msg-del-reader",
+            &del_reader_rx,
+        );
+        let (_, stale_del_plan_id) = prepare(
+            WindowKey::Reader(12),
+            "sum-del-plan",
+            "acc-del",
+            "msg-del-plan",
+        );
+        let keep_active_join = start(
+            WindowKey::Reader(13),
+            "sum-keep-active",
+            "acc-keep",
+            "msg-keep-active",
+            &keep_entered_rx,
+        );
+        let (_, keep_plan_id) = prepare(
+            WindowKey::Reader(14),
+            "sum-keep-plan",
+            "acc-keep",
+            "msg-keep-plan",
+        );
+
+        // Sanity-check state before removeAccount.
+        core.with_state(|s| {
+            assert_eq!(s.active_summaries.len(), 3);
+            assert!(s.summary_plans.contains_key(&stale_del_plan_id));
+            assert!(s.summary_plans.contains_key(&keep_plan_id));
+        });
+
+        // 6. Remove acc-del: cancels both active summaries for acc-del and drops acc-del's plan,
+        //    leaving acc-keep's active summary and pending plan intact.
+        let t0 = Instant::now();
+        let rm = core.reply_for_key(
+            WindowKey::Main,
+            &json!({ "channel": "mail:removeAccount", "payload": { "accountId": "acc-del" } }),
+        );
+        assert_eq!(rm["value"]["success"], true, "{rm}");
+
+        core.with_state(|s| {
+            assert!(!s.active_summaries.contains_key("sum-del-main"));
+            assert!(!s.active_summaries.contains_key("sum-del-reader"));
+            let keep_handle = s
+                .active_summaries
+                .get("sum-keep-active")
+                .expect("acc-keep active summary must remain");
+            assert_eq!(keep_handle.account_id, "acc-keep");
+            assert!(
+                !keep_handle.cancelled.load(Ordering::Acquire),
+                "acc-keep active summary must not be cancelled"
+            );
+            assert!(!s.summary_plans.contains_key(&stale_del_plan_id));
+            assert!(s.summary_plans.contains_key(&keep_plan_id));
+        });
+
+        let del_main_res = del_main_join.join().unwrap();
+        let del_reader_res = del_reader_join.join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "cancelled summaries took too long: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(del_main_res["value"]["success"], false, "{del_main_res}");
+        assert_eq!(del_main_res["value"]["error"]["code"], "summary-cancelled");
+        assert_eq!(
+            del_reader_res["value"]["success"], false,
+            "{del_reader_res}"
+        );
+        assert_eq!(
+            del_reader_res["value"]["error"]["code"],
+            "summary-cancelled"
+        );
+
+        // 7. Release acc-keep summary and verify it succeeds cleanly while its pending plan stays valid.
+        release_keep_tx.send(()).unwrap();
+        let keep_res = keep_active_join.join().unwrap();
+        assert_eq!(keep_res["value"]["success"], true, "{keep_res}");
+        assert_eq!(
+            keep_res["value"]["data"]["summary"]["mainPoint"],
+            "Keep account summary survived."
+        );
+        assert!(core.with_state(|s| {
+            s.active_summaries.is_empty() && s.summary_plans.contains_key(&keep_plan_id)
+        }));
+
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+        assert!(del_main_aborted.load(Ordering::SeqCst));
+        assert!(del_reader_aborted.load(Ordering::SeqCst));
     }
 }

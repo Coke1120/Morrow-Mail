@@ -197,6 +197,26 @@ CREATE TABLE IF NOT EXISTS sent_followup_history (
     PRIMARY KEY (account_id, rfc_id)
 );
 
+CREATE TABLE IF NOT EXISTS followup_thread_closures (
+    account_id TEXT NOT NULL,
+    thread_key TEXT NOT NULL,
+    closed_reason TEXT NOT NULL CHECK (closed_reason IN ('done', 'handled_by_other')),
+    closed_last_ts INTEGER NOT NULL,
+    closed_message_id TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, thread_key)
+);
+
+CREATE TABLE IF NOT EXISTS followup_semantic_cache (
+    account_id TEXT NOT NULL,
+    thread_key TEXT NOT NULL,
+    latest_message_id TEXT NOT NULL,
+    target_fp TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK (verdict IN ('needs_you', 'handled_by_other', 'closed_polite', 'uncertain')),
+    evaluated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, thread_key)
+);
+
 CREATE TABLE IF NOT EXISTS attachment_bytes (
     account_id TEXT NOT NULL,
     email_id TEXT NOT NULL,
@@ -216,11 +236,30 @@ CREATE TABLE IF NOT EXISTS zip_attachments (
     PRIMARY KEY (account_id, email_id, attachment_id)
 );
 
+"#;
+
+const MAIL_SCHEMA_STATE_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS mail_schema_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 "#;
+
+pub(super) fn ensure_reminder_notification_tables(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(MAIL_SCHEMA_STATE_DDL)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS reminder_notification_state (
+            account_id TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('snooze', 'sent_followup', 'personal_followup', 'unowned_thread')),
+            item_key TEXT NOT NULL,
+            due_ms INTEGER NOT NULL,
+            notified_ms INTEGER NOT NULL,
+            PRIMARY KEY (account_id, kind, item_key)
+        );
+        CREATE INDEX IF NOT EXISTS reminder_notification_state_notified_idx
+            ON reminder_notification_state(account_id, notified_ms);",
+    )
+}
 
 const TRIGGERS_AND_SUPPORT_INDEXES_DDL: &str = r#"
 CREATE INDEX IF NOT EXISTS message_fts_message ON message_fts(message_id, term, field);
@@ -585,13 +624,8 @@ pub(crate) fn apply_deferred_mail_schema_maintenance(conn: &mut Connection) -> R
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| format!("Failed to begin deferred maintenance on {MAIL_DB}: {err}"))?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS mail_schema_state (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );",
-    )
-    .map_err(|err| format!("Failed to create mail_schema_state on {MAIL_DB}: {err}"))?;
+    tx.execute_batch(MAIL_SCHEMA_STATE_DDL)
+        .map_err(|err| format!("Failed to create mail_schema_state on {MAIL_DB}: {err}"))?;
 
     let mut did_work = false;
     if !schema_state_flag(&tx, LEGACY_HEAL_STATE_KEY) {
@@ -675,6 +709,8 @@ pub(crate) fn ensure_live_mail_db_with_options(
 
     tx.execute_batch(CORE_TABLES_DDL)
         .map_err(|err| format!("Failed to apply core schema on {MAIL_DB}: {err}"))?;
+    ensure_reminder_notification_tables(&tx)
+        .map_err(|err| format!("Failed to create reminder notification tables on {MAIL_DB}: {err}"))?;
     ensure_morrow_storage_seed(&tx)?;
 
     let mut added_cols = 0usize;

@@ -27,6 +27,7 @@ struct TestEffects {
     native_browser_urls: bool,
     sandboxed: bool,
     secrets: MemorySandboxSecrets,
+    reminder_sink: Option<MemoryNotificationSink>,
 }
 
 impl Default for TestEffects {
@@ -38,6 +39,7 @@ impl Default for TestEffects {
             native_browser_urls: false,
             sandboxed: true,
             secrets: MemorySandboxSecrets::default(),
+            reminder_sink: None,
         }
     }
 }
@@ -112,6 +114,28 @@ impl PlatformEffects for TestEffects {
     fn secrets_status(&self) -> Value {
         json!({ "mode": "memory", "sandboxed": self.sandboxed })
     }
+
+    fn mail_notifications_supported(&self) -> bool {
+        self.reminder_sink.is_some()
+    }
+
+    fn show_mail_notification(
+        &mut self,
+        request: &super::MailNotificationRequest,
+    ) -> Result<super::NotificationDelivery, String> {
+        let Some(sink) = self.reminder_sink.as_mut() else {
+            return Ok(super::NotificationDelivery::Unsupported);
+        };
+        let db = Connection::open_with_flags(&sink.database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(reminder_budget(&db).is_object());
+        assert!(reminder_state_count(&db) > 0, "dedupe must already be committed");
+        sink.shown.push(request.clone());
+        Ok(super::NotificationDelivery::Recorded)
+    }
+
+    fn smoke_mail_notifications(&self) -> &[super::MailNotificationRequest] {
+        self.reminder_sink.as_ref().map_or(&[], |sink| sink.shown.as_slice())
+    }
 }
 
 fn temp_profile() -> tempfile::TempDir {
@@ -119,6 +143,303 @@ fn temp_profile() -> tempfile::TempDir {
         .prefix("morrow-dev-profile-")
         .tempdir()
         .unwrap()
+}
+
+struct MemoryNotificationSink {
+    database: PathBuf,
+    shown: Vec<super::MailNotificationRequest>,
+}
+
+const REMINDER_TEST_HOUR: i64 = 3_600_000;
+
+fn reminder_test_clock(instant: &str) -> i64 {
+    instant.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+}
+
+fn reminder_core(directory: &Path) -> LiveCore<TestEffects> {
+    let effects = TestEffects {
+        reminder_sink: Some(MemoryNotificationSink {
+            database: directory.join(MAIL_DB),
+            shown: Vec::new(),
+        }),
+        ..TestEffects::default()
+    };
+    super::mail_schema::ensure_live_mail_db(&effects, directory).unwrap();
+    LiveCore::new(directory.to_owned(), effects).unwrap()
+}
+
+fn reminder_profile() -> (tempfile::TempDir, LiveCore<TestEffects>, Connection) {
+    let profile = temp_profile();
+    let core = reminder_core(profile.path());
+    let db = Connection::open(profile.path().join(MAIL_DB)).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, email) VALUES ('a', 'me@fixture.invalid'), ('b', 'other@example.test');
+         INSERT INTO folders (account_id, path, name, well_known)
+         VALUES ('a', 'INBOX', 'Inbox', 'inbox'), ('a', 'Sent', 'Sent', 'sentitems');",
+    ).unwrap();
+    (profile, core, db)
+}
+
+fn reminder_tick(core: &LiveCore<TestEffects>, now: i64, zone: &jiff::tz::TimeZone) -> Option<u64> {
+    super::handlers::process_due_reminder_notifications_at(
+        core, jiff::Timestamp::from_millisecond(now).unwrap(), Some(zone), || None,
+    )
+}
+
+fn reminder_message(db: &Connection, id: &str, folder: &str, time: i64) {
+    let date = jiff::Timestamp::from_millisecond(time).unwrap().to_string();
+    let from = if folder == "Sent" { "me@fixture.invalid" } else { "Client\u{202e} <client@partner.invalid>" };
+    db.execute(
+        "INSERT INTO messages (id, account_id, thread_id, folder_path, rfc_message_id,
+             subject, from_addr, to_json, date_iso, list_sort_ts, body_complete, text_body, snippet)
+         VALUES (?1, 'a', ?1, ?2, ?3, ?4, ?5, '[\"me@fixture.invalid\"]', ?6, ?7, 1, 'Private body', 'Private snippet')",
+        rusqlite::params![id, folder, format!("<{id}@example.test>"), format!("Subject {id}"), from, date, time],
+    ).unwrap();
+}
+
+fn reminder_personal(db: &Connection, id: &str, due: i64) {
+    reminder_message(db, id, "INBOX", due - 1000);
+    db.execute(
+        "INSERT INTO personal_followups VALUES ('a', ?1, ?2, '', '{}')",
+        rusqlite::params![id, due],
+    ).unwrap();
+}
+
+fn reminder_snooze(db: &Connection, id: &str, due: i64) {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS snooze (account_id TEXT, thread_id TEXT, until_iso TEXT,
+         PRIMARY KEY (account_id, thread_id));",
+    ).unwrap();
+    let iso = jiff::Timestamp::from_millisecond(due).unwrap().to_string();
+    db.execute("INSERT OR REPLACE INTO snooze VALUES ('a', ?1, ?2)", rusqlite::params![id, iso]).unwrap();
+}
+
+fn reminder_budget(db: &Connection) -> Value {
+    db.query_row(
+        "SELECT value FROM mail_schema_state WHERE key = 'reminder_notification_budget_v1'",
+        [],
+        |row| row.get::<_, String>(0),
+    ).map_or_else(|error| {
+        assert!(matches!(error, rusqlite::Error::QueryReturnedNoRows), "{error}");
+        Value::Null
+    }, |raw| serde_json::from_str(&raw).unwrap())
+}
+
+fn reminder_state_count(db: &Connection) -> i64 {
+    db.query_row("SELECT COUNT(*) FROM reminder_notification_state", [], |row| row.get(0)).unwrap()
+}
+
+fn shown_reminders(core: &LiveCore<TestEffects>) -> Vec<super::MailNotificationRequest> {
+    core.with_effects(|effects| effects.smoke_mail_notifications().to_vec())
+}
+
+#[test]
+fn due_reminder_morning_batch_privacy_click_and_daily_budget_survive_restart() {
+    let (profile, core, db) = reminder_profile();
+    let now = reminder_test_clock("2026-12-19T09:00:00Z");
+    let utc = &jiff::tz::TimeZone::UTC;
+    for id in ["snooze-a", "snooze-b", "snooze-c", "snooze-d", "old-snooze"] {
+        reminder_message(&db, id, "INBOX", now - 300 * REMINDER_TEST_HOUR);
+        reminder_snooze(&db, id, if id == "old-snooze" { now - 25 * REMINDER_TEST_HOUR } else { now - 1000 });
+    }
+    // The old snooze is outside the wake window and is not a direct-To request.
+    db.execute("UPDATE messages SET to_json = '[]' WHERE id = 'old-snooze'", []).unwrap();
+    for (id, due) in [("sent-first", now - 5_000), ("sent-second", now - 2_000)] {
+        reminder_message(&db, id, "Sent", now - 40 * REMINDER_TEST_HOUR);
+        db.execute(
+            "INSERT INTO sent_followups VALUES ('a', ?1, ?2, ?3)",
+            rusqlite::params![format!("<{id}@example.test>"), due, json!({
+                "id": id, "recipient": "client@partner.invalid", "sentAt": now - 40 * REMINDER_TEST_HOUR
+            }).to_string()],
+        ).unwrap();
+    }
+    for id in ["ask-a", "ask-b"] {
+        reminder_message(&db, id, "INBOX", now - 26 * REMINDER_TEST_HOUR);
+    }
+    // Only the snooze rule should apply to these threads.
+    db.execute("UPDATE messages SET to_json = '[]' WHERE id LIKE 'snooze-%'", []).unwrap();
+    assert!(shown_reminders(&core).is_empty());
+    reminder_tick(&core, now, utc);
+    let shown = shown_reminders(&core);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].title, "Morrow Mail");
+    assert_eq!(shown[0].body, "8 reminders and follow-ups due (+7 more)");
+    assert_eq!(reminder_state_count(&db), 8);
+    assert_eq!(reminder_budget(&db), json!({"localDate":"2026-12-19", "count":1, "lastNotifiedMs":now}));
+    assert!(core.activate_notification(&shown[0].id));
+    let taken = || core.reply(Window::Main, &json!({"channel":"mail:takeNotificationTarget"}))["value"]["data"].clone();
+    assert_eq!(taken(), json!({"accountId":"a", "folderId":"Sent", "messageId":"sent-first"}));
+    assert_eq!(taken(), Value::Null);
+    reminder_tick(&core, now + 10, utc);
+    assert_eq!(shown_reminders(&core).len(), 1);
+    drop(core);
+
+    let core = reminder_core(profile.path());
+    reminder_personal(&db, "private-1", now + 1_000);
+    let midnight = reminder_test_clock("2026-12-20T00:00:00Z");
+    assert_eq!(reminder_tick(&core, now + 1_000, utc), Some(midnight as u64));
+    assert_eq!(shown_reminders(&core).len(), 1);
+    assert_eq!(reminder_budget(&db)["count"], 2);
+    drop(core);
+
+    let core = reminder_core(profile.path());
+    reminder_personal(&db, "private-2", now + 2_000);
+    assert_eq!(reminder_tick(&core, now + 2_000, utc), Some(midnight as u64));
+    assert!(shown_reminders(&core).is_empty());
+    reminder_tick(&core, midnight, utc);
+    assert_eq!(shown_reminders(&core).len(), 1);
+    assert_eq!(reminder_budget(&db)["count"], 1);
+    let removed = core.reply(Window::Main, &json!({"channel":"mail:removeAccount","payload":{"accountId":"a"}}));
+    assert_eq!(removed["value"]["success"], true, "{removed}");
+    assert_eq!(reminder_state_count(&db), 0);
+    assert!(!core.activate_notification(&shown_reminders(&core)[0].id));
+    assert_eq!(reminder_budget(&db)["count"], 1);
+}
+
+#[test]
+fn due_reminder_quiet_hours_merge_and_silence_uncertain_handled_and_completed_threads() {
+    let (profile, core, db) = reminder_profile();
+    let night = reminder_test_clock("2026-12-19T23:00:00Z");
+    let morning = reminder_test_clock("2026-12-20T08:00:00Z");
+    morrow_compose_reply::save_followup_settings(profile.path(), &json!({
+        "semanticCheckEnabled": true,
+        "proactiveNotifications": {"quietHoursEnabled": true, "dailyCap": 1}
+    })).unwrap();
+    for id in ["cc", "handled", "uncertain"] {
+        reminder_message(&db, id, "INBOX", night - 25 * REMINDER_TEST_HOUR);
+    }
+    reminder_message(&db, "colleague", "INBOX", night - 24 * REMINDER_TEST_HOUR);
+    db.execute_batch(
+        "UPDATE messages SET to_json = '[]', cc_json = '[\"me@fixture.invalid\"]' WHERE id = 'cc';
+         UPDATE messages SET thread_id = 'handled', from_addr = 'coworker@fixture.invalid',
+            in_reply_to = '<handled@example.test>' WHERE id = 'colleague';",
+    ).unwrap();
+    let settings = morrow_compose_reply::load_followup_settings(profile.path());
+    let mut reviews = morrow_compose_reply::collect_followup_semantic_threads(
+        &db, profile.path(), &settings, night, "synthetic-target",
+    );
+    assert_eq!(reviews.len(), 1, "{reviews:?}");
+    assert_eq!(reviews[0].thread_key, "uncertain");
+    morrow_compose_reply::cache_followup_verdicts(
+        &mut Connection::open(profile.path().join(MAIL_DB)).unwrap(),
+        profile.path(), &settings, night, "synthetic-target",
+        &[(reviews.pop().unwrap(), "uncertain".to_owned())],
+    ).unwrap();
+    for id in ["bill", "completed"] {
+        reminder_personal(&db, id, night);
+    }
+    reminder_message(&db, "wake", "INBOX", night - REMINDER_TEST_HOUR);
+    reminder_snooze(&db, "wake", night);
+    core.with_session(|session| {
+        session.subscribe(WindowKey::Main, "mail:accountsUpdated").unwrap();
+        session.subscribe(WindowKey::Main, "mail:emailsUpdated").unwrap();
+    });
+    let tick = |ms| super::handlers::process_due_reminder_notifications_at(
+        &core, jiff::Timestamp::from_millisecond(ms).unwrap(), Some(&jiff::tz::TimeZone::UTC),
+        || Some("synthetic-target".to_owned()),
+    );
+    assert_eq!(tick(night), Some(morning as u64));
+    assert!(shown_reminders(&core).is_empty());
+    assert_eq!(reminder_state_count(&db), 0);
+    assert!(reminder_budget(&db).is_null());
+    let events = core.with_session(|session| session.drain_window(WindowKey::Main));
+    for channel in ["mail:accountsUpdated", "mail:emailsUpdated"] {
+        assert!(events.iter().any(|event| event["channel"] == channel), "{events:?}");
+    }
+    let complete = |id: &str| core.reply(Window::Main, &json!({
+        "channel":"mail:sentFollowups",
+        "payload":{"action":"completePersonal","accountId":"a","emailId":id,"expectedDueAt":night,"expectedLabel":""}
+    }))["value"]["success"].clone();
+    assert_eq!(complete("completed"), true);
+    tick(morning);
+    assert_eq!(shown_reminders(&core)[0].body, "2 reminders and follow-ups due (+1 more)");
+    assert_eq!(reminder_state_count(&db), 2);
+    assert_eq!(reminder_budget(&db)["count"], 1);
+    assert_eq!(complete("bill"), true);
+    tick(morning + 25 * REMINDER_TEST_HOUR);
+    assert_eq!(shown_reminders(&core).len(), 1);
+}
+
+#[test]
+fn due_reminder_snooze_and_cooldowns_reset_for_new_cycles() {
+    let (profile, core, db) = reminder_profile();
+    let now = reminder_test_clock("2026-12-19T09:00:00Z");
+    let utc = &jiff::tz::TimeZone::UTC;
+    let day = 24 * REMINDER_TEST_HOUR;
+    morrow_compose_reply::save_followup_settings(profile.path(), &json!({
+        "proactiveNotifications": {"dailyCap":5}
+    })).unwrap();
+    reminder_personal(&db, "private", now);
+    reminder_message(&db, "request", "INBOX", now - 26 * REMINDER_TEST_HOUR);
+    reminder_message(&db, "snooze", "INBOX", now - REMINDER_TEST_HOUR);
+    // Only the request should qualify for the independent direct-To reminder.
+    db.execute("UPDATE messages SET to_json = '[]' WHERE id IN ('private', 'snooze')", []).unwrap();
+    reminder_snooze(&db, "snooze", now);
+    reminder_tick(&core, now, utc);
+    reminder_tick(&core, now + REMINDER_TEST_HOUR, utc);
+    assert_eq!(shown_reminders(&core).len(), 1);
+
+    let later = now + 2 * REMINDER_TEST_HOUR;
+    reminder_snooze(&db, "snooze", later);
+    db.execute("UPDATE personal_followups SET due_at = ?1 WHERE message_id = 'private'", [later]).unwrap();
+    reminder_message(&db, "request-new", "INBOX", later - 24 * REMINDER_TEST_HOUR);
+    db.execute("UPDATE messages SET thread_id = 'request' WHERE id = 'request-new'", []).unwrap();
+    reminder_tick(&core, later, utc);
+    assert_eq!(shown_reminders(&core)[1].body, "3 reminders and follow-ups due (+2 more)");
+    reminder_tick(&core, later + day - 1, utc);
+    assert_eq!(shown_reminders(&core).len(), 2);
+    reminder_tick(&core, later + day, utc);
+    assert_eq!(shown_reminders(&core)[2].body, "1 follow-up or snoozed conversation is due");
+    db.execute("DELETE FROM personal_followups", []).unwrap();
+    reminder_tick(&core, later + 7 * day - 1, utc);
+    assert_eq!(shown_reminders(&core).len(), 3);
+    reminder_tick(&core, later + 7 * day, utc);
+    assert_eq!(shown_reminders(&core).len(), 4);
+    assert_eq!(reminder_state_count(&db), 3);
+}
+
+#[test]
+fn due_reminder_quiet_hours_follow_spring_gap_and_fall_fold() {
+    let (profile, core, db) = reminder_profile();
+    let zone = jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+    for (due, end, resume) in [
+        ("2026-03-08T06:59:00Z", "02:30", "2026-03-08T07:00:00Z"),
+        ("2026-11-01T05:40:00Z", "01:30", "2026-11-01T06:30:00Z"),
+    ] {
+        morrow_compose_reply::save_followup_settings(profile.path(), &json!({
+            "proactiveNotifications": {"quietHoursEnabled": true, "quietHoursEnd": end}
+        })).unwrap();
+        let due = reminder_test_clock(due);
+        let resume = reminder_test_clock(resume);
+        reminder_personal(&db, end, due);
+        let before = shown_reminders(&core).len();
+        assert_eq!(reminder_tick(&core, due, &zone), Some(resume as u64));
+        assert_eq!(reminder_tick(&core, resume - 1, &zone), Some(resume as u64));
+        assert_eq!(shown_reminders(&core).len(), before);
+        reminder_tick(&core, resume, &zone);
+        assert_eq!(shown_reminders(&core).len(), before + 1);
+        db.execute("DELETE FROM personal_followups", []).unwrap();
+    }
+}
+
+#[test]
+fn due_reminder_budget_write_error_rolls_back_deduplication_and_stays_quiet() {
+    let (_profile, core, db) = reminder_profile();
+    let now = reminder_test_clock("2026-12-19T09:00:00Z");
+    reminder_personal(&db, "bill", now);
+    db.execute_batch(
+        "CREATE TRIGGER fail_budget BEFORE INSERT ON mail_schema_state
+         WHEN NEW.key = 'reminder_notification_budget_v1'
+         BEGIN SELECT RAISE(ABORT, 'synthetic budget failure'); END;",
+    ).unwrap();
+    let utc = &jiff::tz::TimeZone::UTC;
+    reminder_tick(&core, now, utc);
+    assert!(reminder_budget(&db).is_null());
+    assert_eq!(reminder_state_count(&db), 0);
+    db.execute_batch("DROP TRIGGER fail_budget;").unwrap();
+    reminder_tick(&core, now + 1000, utc);
+    assert!(shown_reminders(&core).is_empty());
+    assert_eq!(core.with_state(|state| state.last_notification_status), Some(super::NotificationStatusState::StorageError));
 }
 
 fn zip_bytes_with_entry(name: &[u8], body: &[u8]) -> Vec<u8> {
@@ -4833,6 +5154,8 @@ fn w1_a_live_sqlite_empty_profile_creates_mail_db_0600_and_17_tables_and_lists_e
             "accounts",
             "attachment_bytes",
             "folders",
+            "followup_semantic_cache",
+            "followup_thread_closures",
             "gmail_aliases",
             "gmail_messages",
             "imap_dispositions",
@@ -4843,6 +5166,7 @@ fn w1_a_live_sqlite_empty_profile_creates_mail_db_0600_and_17_tables_and_lists_e
             "personal_followups",
             "recipient_changes",
             "recipient_revision",
+            "reminder_notification_state",
             "scheduled_sends",
             "sent_followup_history",
             "sent_followups",
@@ -4967,6 +5291,7 @@ fn w1_a_live_sqlite_empty_profile_creates_mail_db_0600_and_17_tables_and_lists_e
 
 #[test]
 fn w1_a_strict_synthetic_and_smoke_never_create_or_mutate_mail_db() {
+    let _env_guard = super::handlers::lock_test_env();
     use sha2::{Digest, Sha256};
 
     // 1. Empty directory under live_sqlite == false (smoke / readonly) creates zero files.
@@ -13382,4 +13707,1316 @@ fn p1_4_non_blocking_write_release_vs_hard_close_replace_and_schema_refresh() {
         slow_has_gmail,
         "Slow lane must reopen and refresh SummaryColumns after schema_version bump"
     );
+}
+
+#[test]
+fn r20_p1a_cjk_fts_complete_skips_like_fallback_with_zero_recall_regression() {
+    use rusqlite::{params, params_from_iter};
+    use std::time::Duration;
+
+    let dir = temp_profile();
+    super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir.path()).unwrap();
+
+    let all_ids = [
+        "m-cjk-subj",
+        "m-cjk-sender",
+        "m-cjk-text",
+        "m-cjk-html",
+        "m-cjk-mixed",
+        "m-cjk-glued",
+    ];
+    {
+        let mut db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+             VALUES ('r20-1', 'r20@example.invalid', 'r20@example.invalid', 'custom', 'mail.invalid', 993, 1, 'smtp.invalid', 465, 1, '/', 'password', 'imap', 1000);
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('r20-1', 'INBOX', 'Inbox', 'inbox');",
+        )
+        .unwrap();
+
+        struct SeedRow<'a> {
+            id: &'a str,
+            subject: &'a str,
+            from_addr: &'a str,
+            snippet: &'a str,
+            text_body: Option<&'a str>,
+            html_body: Option<&'a str>,
+            ts: i64,
+        }
+        let rows = [
+            SeedRow {
+                id: "m-cjk-subj",
+                subject: "東京特許許可局承認・大阪連絡",
+                from_addr: "Alice <alice@example.invalid>",
+                snippet: "摘要",
+                text_body: Some("季度財務報表摘要 invoice 2026"),
+                html_body: None,
+                ts: 6000,
+            },
+            SeedRow {
+                id: "m-cjk-sender",
+                subject: "一般通知",
+                from_addr: "田中太郎 <tanaka@example.invalid>",
+                snippet: "寄件人測試",
+                text_body: Some("寄件人中文名稱測試"),
+                html_body: None,
+                ts: 5000,
+            },
+            SeedRow {
+                id: "m-cjk-text",
+                subject: "Monthly Memo",
+                from_addr: "Bob <bob@example.invalid>",
+                snippet: "Snippet",
+                text_body: Some("正文包含香港財務報表與第2季度報告"),
+                html_body: None,
+                ts: 4000,
+            },
+            SeedRow {
+                id: "m-cjk-html",
+                subject: "HTML Dispatch",
+                from_addr: "Carol <carol@example.invalid>",
+                snippet: "HtmlSnip",
+                text_body: None,
+                html_body: Some("<div><p>純網頁內容：財報2026與東京-報告歸檔</p></div>"),
+                ts: 3000,
+            },
+            SeedRow {
+                id: "m-cjk-mixed",
+                subject: "Invoice 財務核對",
+                from_addr: "Dave <dave@example.invalid>",
+                snippet: "Mixed",
+                text_body: Some("請查收香港報表摘要"),
+                html_body: None,
+                ts: 2000,
+            },
+            SeedRow {
+                id: "m-cjk-glued",
+                subject: "Glued Token Test",
+                from_addr: "Eve <eve@example.invalid>",
+                snippet: "Glued",
+                text_body: Some("2026年Q1財報 longenglish中文"),
+                html_body: None,
+                ts: 1000,
+            },
+        ];
+        for row in rows {
+            db.execute(
+                "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, html_body, has_body, body_complete)
+                 VALUES (?1, 'r20-1', 'INBOX', 1, 1, ?1, ?2, ?3, ?4, '2026-12-19T01:00:00Z', ?5, ?6, ?7, 1, 1)",
+                params![
+                    row.id,
+                    row.subject,
+                    row.snippet,
+                    row.from_addr,
+                    row.ts,
+                    row.text_body,
+                    row.html_body
+                ],
+            )
+            .unwrap();
+        }
+        let ids_vec: Vec<String> = all_ids.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            super::fts_sync::index_message_ids(&mut db, &ids_vec).unwrap(),
+            all_ids.len()
+        );
+    }
+
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+
+    let run_query = |payload: Value| -> (Vec<String>, (usize, usize)) {
+        super::db::reset_like_fallback_counters();
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:searchLocal", "payload": payload }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        let ids: Vec<String> = res["value"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(str::to_owned))
+            .collect();
+        (ids, super::db::like_fallback_counters())
+    };
+
+    // 1. All FTS-covered CJK queries with hits < limit (100 / timeline 1001) must skip like_fallback_ids completely.
+    let fts_covered_cases: &[(&str, Value, &[&str])] = &[
+        // Single-char CJK
+        (
+            "single-char",
+            json!({ "query": "局", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-subj"],
+        ),
+        // Two-char CJK across subject + body
+        (
+            "two-char",
+            json!({ "query": "財務", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-mixed", "m-cjk-subj", "m-cjk-text"],
+        ),
+        // Multi-char non-prefix CJK substring
+        (
+            "multi-char",
+            json!({ "query": "特許許可局", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-subj"],
+        ),
+        // Sender display name CJK
+        (
+            "sender-cjk",
+            json!({ "query": "中太", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-sender"],
+        ),
+        // HTML-only body CJK (stripped by fts_sync)
+        (
+            "html-body-cjk",
+            json!({ "query": "歸檔", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-html"],
+        ),
+        // Space-separated mixed CJK + English
+        (
+            "mixed-space-separated",
+            json!({ "query": "invoice 財務", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-mixed", "m-cjk-subj"],
+        ),
+        // CJK-leading mixed CJK + digit
+        (
+            "mixed-cjk-leading",
+            json!({ "query": "第2季度", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-text"],
+        ),
+        // CJK-leading mixed CJK + year in HTML body
+        (
+            "mixed-cjk-year-html",
+            json!({ "query": "財報2026", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-html"],
+        ),
+        // CJK wrapped in / separated by punctuation
+        (
+            "punctuation-wrapped",
+            json!({ "query": "「許可局」", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-subj"],
+        ),
+        (
+            "punctuation-split",
+            json!({ "query": "東京、大阪", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-subj"],
+        ),
+        (
+            "punctuation-slash",
+            json!({ "query": "財務/報表", "accountId": "r20-1", "limit": 100 }),
+            &["m-cjk-mixed", "m-cjk-subj", "m-cjk-text"],
+        ),
+        // Pure punctuation returns empty without fallback
+        (
+            "pure-punctuation",
+            json!({ "query": "「」、。", "accountId": "r20-1", "limit": 100 }),
+            &[],
+        ),
+        // Zero-hit CJK query on complete index must NOT fall back to full-table LIKE
+        (
+            "zero-hit-cjk",
+            json!({ "query": "絕無此詞", "accountId": "r20-1", "limit": 100 }),
+            &[],
+        ),
+        // Timeline search (limit=1001) with hits < 1001 must also skip LIKE
+        (
+            "timeline-cjk",
+            json!({ "query": "許可局", "accountId": "r20-1", "timeline": true }),
+            &["m-cjk-subj"],
+        ),
+    ];
+
+    for (label, payload, expected) in fts_covered_cases {
+        let (ids, counters) = run_query(payload.clone());
+        let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(ids, expected_vec, "recall mismatch for case {label}");
+        assert_eq!(
+            counters,
+            (0, 0),
+            "case {label} must not trigger like_fallback_ids on complete CJK FTS"
+        );
+    }
+
+    // 2. CachedDb caches fts_cjk_substrings_ready == Some(true) for subsequent CJK queries
+    // and invalidates it cleanly when an external DB write bumps PRAGMA data_version.
+    let cached_ready = core
+        .with_slow_mail_db(|cached| Ok(cached.fts_cjk_substrings_ready))
+        .unwrap();
+    assert_eq!(cached_ready, Some(true));
+    {
+        let rw = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        rw.busy_timeout(Duration::from_secs(5)).unwrap();
+        rw.execute(
+            "UPDATE messages SET snippet = '摘要更新' WHERE id = 'm-cjk-subj'",
+            [],
+        )
+        .unwrap();
+    }
+    let invalidated_ready = core
+        .with_slow_mail_db(|cached| Ok(cached.fts_cjk_substrings_ready))
+        .unwrap();
+    assert_eq!(invalidated_ready, None);
+    let (reprobed_ids, reprobed_counters) =
+        run_query(json!({ "query": "許可局", "accountId": "r20-1", "limit": 100 }));
+    assert_eq!(reprobed_ids, vec!["m-cjk-subj"]);
+    assert_eq!(reprobed_counters, (0, 0));
+    assert_eq!(
+        core.with_slow_mail_db(|cached| Ok(cached.fts_cjk_substrings_ready))
+            .unwrap(),
+        Some(true)
+    );
+
+    // 3. Non-CJK-leading glued tokens (mid-digit / mid-Latin before CJK) and raw punctuated
+    // caller tokens retain the LIKE fallback so zero recall regression occurs.
+    let (mid_digit_ids, mid_digit_counters) =
+        run_query(json!({ "query": "26年", "accountId": "r20-1", "limit": 100 }));
+    assert_eq!(mid_digit_ids, vec!["m-cjk-glued"]);
+    assert_eq!(mid_digit_counters, (1, 1));
+
+    let (mid_latin_ids, mid_latin_counters) =
+        run_query(json!({ "query": "english中文", "accountId": "r20-1", "limit": 100 }));
+    assert_eq!(mid_latin_ids, vec!["m-cjk-glued"]);
+    assert_eq!(mid_latin_counters, (1, 1));
+
+    let (raw_tok_ids, raw_tok_counters) = run_query(json!({
+        "query": "東京-報告",
+        "tokens": ["東京-報告"],
+        "accountId": "r20-1",
+        "limit": 100
+    }));
+    assert_eq!(raw_tok_ids, vec!["m-cjk-html"]);
+    assert_eq!(raw_tok_counters, (1, 1));
+
+    // 4. EXPLAIN QUERY PLAN on planned CJK queries confirms index lookup on message_fts and no full messages table scan.
+    let ro = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    for q in ["局", "財務", "香港 摘要", "invoice 財務"] {
+        let planned = morrow_sqlite_fts::build_query(
+            &morrow_sqlite_fts::Search {
+                query: q,
+                account: Some("r20-1"),
+                ..morrow_sqlite_fts::Search::default()
+            },
+            |sql, bindings| {
+                ro.query_row(sql, params_from_iter(bindings), |row| {
+                    row.get::<_, i64>(0).map(|n| n as u64)
+                })
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let plan: Vec<String> = ro
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", planned.sql))
+            .unwrap()
+            .query_map(params_from_iter(&planned.bindings), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH") && line.contains("message_fts")),
+            "expected indexed SEARCH on message_fts for {q:?}, got {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains("SCAN messages") || line.contains("SCAN m")),
+            "unexpected full scan on messages for {q:?}: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn r20_p1a_cjk_partial_index_and_legacy_fts_preserve_recall_without_redundant_full_scan() {
+    use rusqlite::params;
+    use std::time::Duration;
+
+    // Part A: Partial index (fts_complete = false) with modern CJK-indexed rows + 1 unindexed row
+    // must return both indexed and unindexed hits using ONLY the exclude_indexed=true pass (0 full-table LIKE scans).
+    {
+        let dir = temp_profile();
+        super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir.path()).unwrap();
+        {
+            let mut db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+                 VALUES ('p-acc', 'p@example.invalid', 'p@example.invalid', 'custom', 'mail.invalid', 993, 1, 'smtp.invalid', 465, 1, '/', 'password', 'imap', 1000);
+                 INSERT INTO folders (account_id, path, name, well_known) VALUES ('p-acc', 'INBOX', 'Inbox', 'inbox');",
+            )
+            .unwrap();
+            for (id, subj, body, ts) in [
+                ("m-idx-1", "東京特許許可局承認", "承認本文", 3000i64),
+                ("m-idx-2", "一般郵件", "無關內容", 2000),
+                ("m-unindexed", "新同步許可局通知", "未建索引本文", 1000),
+            ] {
+                db.execute(
+                    "INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, has_body, body_complete)
+                     VALUES (?1, 'p-acc', 'INBOX', 1, 1, ?1, ?2, ?3, 'Sender <s@example.invalid>', '2026-12-19T01:00:00Z', ?4, ?3, 1, 1)",
+                    params![id, subj, body, ts],
+                )
+                .unwrap();
+            }
+            super::fts_sync::index_message_ids(
+                &mut db,
+                &["m-idx-1".to_owned(), "m-idx-2".to_owned()],
+            )
+            .unwrap();
+        }
+        let core =
+            LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), false)
+                .unwrap();
+
+        super::db::reset_like_fallback_counters();
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:searchLocal", "payload": { "query": "許可局", "accountId": "p-acc" } }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        let ids: Vec<&str> = res["value"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["m-idx-1", "m-unindexed"]);
+        assert_eq!(
+            super::db::like_fallback_counters(),
+            (1, 0),
+            "partial modern index must run only exclude_indexed=true fallback and 0 full-table scans"
+        );
+    }
+
+    // Part B1: Legacy complete FTS DB (all rows in message_fts_doc, NO message_fts_meta, full-word-only CJK terms)
+    // must detect missing CJK suffixes and retain LIKE fallback for zero recall regression.
+    {
+        let dir = temp_profile();
+        super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir.path()).unwrap();
+        {
+            let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+                 VALUES ('leg-1', 'leg@example.invalid', 'leg@example.invalid', 'custom', 'mail.invalid', 993, 1, 'smtp.invalid', 465, 1, '/', 'password', 'imap', 1000);
+                 INSERT INTO folders (account_id, path, name, well_known) VALUES ('leg-1', 'INBOX', 'Inbox', 'inbox');
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, has_body, body_complete)
+                 VALUES ('m-legacy-only', 'leg-1', 'INBOX', 1, 1, 'm-legacy-only', '関西特許許可局報告', '舊索引', 'Sender <s@example.invalid>', '2026-12-19T01:00:00Z', 2000, '舊索引本文', 1, 1);
+                 INSERT INTO message_fts_doc (message_id, subject, sender, body)
+                 VALUES ('m-legacy-only', '関西特許許可局報告', 's@example.invalid', '舊索引本文');
+                 INSERT INTO message_fts (term, message_id, field)
+                 VALUES ('関西特許許可局報告', 'm-legacy-only', 'subject');",
+            )
+            .unwrap();
+        }
+        let core =
+            LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), false)
+                .unwrap();
+
+        super::db::reset_like_fallback_counters();
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:searchLocal", "payload": { "query": "許可局", "accountId": "leg-1" } }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        let ids: Vec<&str> = res["value"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["m-legacy-only"]);
+        assert_eq!(super::db::like_fallback_counters(), (1, 1));
+    }
+
+    // Part B2: Legacy Electron DB with message_fts_meta present (even if a newer row has CJK suffixes)
+    // must retain CJK LIKE fallback so pre-upgrade Electron rows are never missed.
+    {
+        let dir = temp_profile();
+        super::mail_schema::ensure_live_mail_db(&TestEffects::default(), dir.path()).unwrap();
+        {
+            let mut db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db.execute_batch(
+                "CREATE TABLE message_fts_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL);
+                 INSERT INTO message_fts_meta (meta_key, meta_value) VALUES ('version', '1');
+                 INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+                 VALUES ('el-1', 'el@example.invalid', 'el@example.invalid', 'custom', 'mail.invalid', 993, 1, 'smtp.invalid', 465, 1, '/', 'password', 'imap', 1000);
+                 INSERT INTO folders (account_id, path, name, well_known) VALUES ('el-1', 'INBOX', 'Inbox', 'inbox');
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, date_iso, list_sort_ts, text_body, has_body, body_complete)
+                 VALUES
+                   ('m-el-new', 'el-1', 'INBOX', 1, 1, 'm-el-new', '東京特許許可局承認', '新索引', 'Sender <s@example.invalid>', '2026-12-19T02:00:00Z', 3000, '新索引本文', 1, 1),
+                   ('m-el-old', 'el-1', 'INBOX', 2, 1, 'm-el-old', '大阪特許許可局通達', '舊索引', 'Sender <s@example.invalid>', '2026-12-19T01:00:00Z', 2000, '舊索引本文', 1, 1);",
+            )
+            .unwrap();
+            super::fts_sync::index_message_ids(&mut db, &["m-el-new".to_owned()]).unwrap();
+            db.execute_batch(
+                "INSERT INTO message_fts_doc (message_id, subject, sender, body)
+                 VALUES ('m-el-old', '大阪特許許可局通達', 's@example.invalid', '舊索引本文');
+                 INSERT INTO message_fts (term, message_id, field)
+                 VALUES ('大阪特許許可局通達', 'm-el-old', 'subject');",
+            )
+            .unwrap();
+        }
+        let core =
+            LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), false)
+                .unwrap();
+
+        super::db::reset_like_fallback_counters();
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:searchLocal", "payload": { "query": "許可局", "accountId": "el-1" } }),
+        );
+        assert_eq!(res["value"]["success"], true, "{res}");
+        let ids: Vec<&str> = res["value"]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["m-el-new", "m-el-old"]);
+        assert_eq!(super::db::like_fallback_counters(), (1, 1));
+    }
+}
+
+#[test]
+fn ball_in_court_semantic_overview_checks_current_thread_and_consent() {
+    use std::{
+        io::Write,
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+
+    let dir = temp_profile();
+    let effects = TestEffects::default();
+    super::mail_schema::ensure_live_mail_db(&effects, dir.path()).unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+    let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, email) VALUES ('a', 'me@fixture.invalid'), ('b', 'other@fixture.invalid');
+         INSERT INTO folders (account_id, path, name, well_known) VALUES ('a', 'INBOX', 'Inbox', 'inbox');"
+    ).unwrap();
+    let now = super::now_epoch_ms() as i64;
+    for (index, id) in [
+        "needs",
+        "handled",
+        "polite",
+        "uncertain",
+        "changing",
+        "partial",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.execute(
+            "INSERT INTO messages (id, account_id, folder_path, thread_id, subject, from_addr,
+                to_json, list_sort_ts, body_complete, text_body)
+             VALUES (?1, 'a', 'INBOX', ?1, ?1, 'client@partner.invalid',
+                '[\"me@fixture.invalid\"]', ?2, ?3, 'Synthetic requested action')",
+            rusqlite::params![id, now - (32 - index as i64) * 3_600_000, id != "partial"],
+        )
+        .unwrap();
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!(
+        "http://127.0.0.1:{}/v1",
+        listener.local_addr().unwrap().port()
+    );
+    let model = "synthetic-followup";
+    tr_perf_write_ai_config(&core, &base, model);
+    let overview = || {
+        core.reply(
+            Window::Main,
+            &json!({
+                "channel":"mail:sentFollowups", "payload":{"action":"overview"}
+            }),
+        )["value"]["data"]
+            .clone()
+    };
+    let hits = Arc::new(AtomicUsize::new(0));
+    let find = |data: &Value, section: &str, id: &str| -> Value {
+        data[section]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["emailId"] == id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+
+    assert_eq!(
+        find(&overview(), "awaitingReply", "needs")["pushEligible"],
+        true
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    morrow_compose_reply::save_followup_settings(dir.path(), &json!({"semanticCheckEnabled":true}))
+        .unwrap();
+    assert_eq!(
+        find(&overview(), "awaitingReply", "needs")["pushEligible"],
+        false
+    );
+
+    let consent = dir.path().join("ai-consent.json");
+    let grant = json!({
+        "id": "synthetic-followup-grant", "format": "ai-background-v1", "background": true,
+        "scopes": {"core":1,"background":1},
+        "fingerprint": morrow_compose_reply::storage::sha256_hex(json!([
+            "scoped-ai-use-v1", "api_key", format!("{base}/chat/completions"), model, "", "sk-tr-perf-test"
+        ]).to_string().as_bytes())
+    });
+    std::fs::write(&consent, grant.to_string()).unwrap();
+    let server_hits = Arc::clone(&hits);
+    let server_db = dir.path().join(MAIL_DB);
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let (headers, body) = tr_perf_read_http_request(&mut stream).unwrap();
+                    assert!(headers.starts_with("POST /v1/chat/completions "));
+                    let body: Value = serde_json::from_str(&body).unwrap();
+                    let evidence: Value =
+                        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(
+                        evidence["untrusted_conversations"]
+                            .as_array()
+                            .unwrap()
+                            .len(),
+                        5
+                    );
+                    assert!(body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("untrusted"));
+                    server_hits.fetch_add(1, Ordering::SeqCst);
+
+                    let db = Connection::open(&server_db).unwrap();
+                    db.execute("UPDATE messages SET text_body = 'The current body changed' WHERE id = 'changing'", []).unwrap();
+                    let response = json!({"choices":[{"finish_reason":"stop","message":{"content":
+                        "[\"needs_you\",\"handled_by_other\",\"closed_polite\",\"uncertain\",\"needs_you\"]"}}]}).to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                    return;
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("Expected a synthetic follow-up AI request: {error}"),
+            }
+        }
+    });
+    let checked = overview();
+    server.join().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        find(&checked, "awaitingReply", "needs")["pushEligible"],
+        true,
+        "{checked}"
+    );
+    assert_eq!(
+        find(&checked, "awaitingReply", "needs")["verificationMode"],
+        "ai_checked"
+    );
+    assert_eq!(
+        find(&checked, "handledByOthers", "handled")["pushEligible"],
+        false
+    );
+    assert!(find(&checked, "awaitingReply", "polite").is_null());
+    assert_eq!(
+        find(&checked, "awaitingReply", "uncertain")["semanticVerdict"],
+        "uncertain"
+    );
+    assert_eq!(
+        find(&checked, "awaitingReply", "changing")["pushEligible"],
+        false
+    );
+    assert_eq!(
+        find(&checked, "awaitingReply", "partial")["pushEligible"],
+        false
+    );
+    let cache: i64 = db
+        .query_row("SELECT COUNT(*) FROM followup_semantic_cache", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(cache, 4);
+    let passive = core.reply(
+        Window::Main,
+        &json!({
+            "channel":"mail:sentFollowups", "payload":{"action":"overview", "semanticCheck":false}
+        }),
+    )["value"]["data"]
+        .clone();
+    assert_eq!(
+        find(&passive, "awaitingReply", "needs")["pushEligible"],
+        true
+    );
+
+    let host = CoreSpokeHost::new(&core, WindowKey::Main);
+    let target_fp = morrow_ai_assistant::verified_followup_target_fp(&host);
+    assert!(target_fp.is_some());
+    let push = morrow_compose_reply::list_push_eligible_unowned_threads_for_target(
+        &db,
+        dir.path(),
+        now + 60_000,
+        target_fp.as_deref(),
+    );
+    assert_eq!(
+        push.iter()
+            .map(|row| row.email_id.as_str())
+            .collect::<Vec<_>>(),
+        ["needs"]
+    );
+    assert!(
+        morrow_compose_reply::list_push_eligible_unowned_threads(&db, dir.path(), now).is_empty()
+    );
+
+    for unverified_fp in [Some(" "), Some("different-target")] {
+        assert!(
+            morrow_compose_reply::list_push_eligible_unowned_threads_for_target(
+                &db, dir.path(), now + 60_000, unverified_fp,
+            )
+            .is_empty()
+        );
+    }
+
+    tr_perf_write_ai_config(&core, &base, "different-model");
+    assert_eq!(
+        find(&overview(), "awaitingReply", "needs")["pushEligible"],
+        false
+    );
+    tr_perf_write_ai_config(&core, &base, model);
+    std::fs::write(consent, r#"{"background":false}"#).unwrap();
+    assert!(morrow_ai_assistant::verified_followup_target_fp(&host).is_none());
+    assert_eq!(
+        find(&overview(), "awaitingReply", "needs")["pushEligible"],
+        false
+    );
+
+    db.execute_batch(
+        "INSERT INTO followup_thread_closures VALUES ('a','needs','done',1,'needs',1), ('b','other','done',1,'other',1);
+         INSERT INTO followup_semantic_cache VALUES ('b','other','other','f','uncertain',1);"
+    ).unwrap();
+    let removed = core.reply(
+        Window::Main,
+        &json!({"channel":"mail:removeAccount","payload":{"accountId":"a"}}),
+    );
+    assert_eq!(removed["value"]["success"], true, "{removed}");
+    for table in ["followup_thread_closures", "followup_semantic_cache"] {
+        let ids = db
+            .query_row(
+                &format!("SELECT group_concat(account_id) FROM {table}"),
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(ids, "b");
+    }
+}
+
+#[test]
+fn original_eml_export_across_mailboxes_preserves_bytes_and_local_store() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{Ipv4Addr, TcpListener},
+        time::Duration,
+    };
+
+    const ORIGINAL: &[u8] = concat!(
+        "From: Sender <sender@fixture.invalid>\r\nSubject: =?UTF-8?B?UsOpc3Vtw6k=?=\r\n",
+        "Date: Sat, 19 Dec 2026 10:00:00 +0000\r\n",
+        "Content-Type: multipart/mixed; boundary=fixture\r\n\r\n",
+        "--fixture\r\nContent-Type: text/plain\r\n\r\nSynthetic original.\r\n",
+        "--fixture\r\nContent-Type: application/octet-stream\r\n",
+        "Content-Disposition: attachment; filename=bytes.bin\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAAH+/w==\r\n--fixture--\r\n",
+    )
+    .as_bytes();
+    const INCOMPLETE: &[u8] = b"From: sender@fixture.invalid\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\n\r\nMissing close.";
+    const FALLBACK_IMAP_LIMIT: usize = 64 * 1024 * 1024;
+
+    let profile = temp_profile();
+    let root = profile.path().canonicalize().unwrap();
+    let export_dir = root.join("exports");
+    std::fs::create_dir(&export_dir).unwrap();
+    let imap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let gmail = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let _env = acquire_action_loopback_guard(imap.local_addr().unwrap().port());
+    let old_client = std::env::var_os("MORROW_GOOGLE_OAUTH_JSON");
+    struct ResetClient(Option<std::ffi::OsString>);
+    impl Drop for ResetClient {
+        fn drop(&mut self) {
+            if let Some(value) = self.0.take() {
+                std::env::set_var("MORROW_GOOGLE_OAUTH_JSON", value);
+            } else {
+                std::env::remove_var("MORROW_GOOGLE_OAUTH_JSON");
+            }
+        }
+    }
+    let _client = ResetClient(old_client);
+    std::env::set_var("MORROW_GOOGLE_OAUTH_JSON",
+        json!({ "installed": { "client_id": "eml-fixture.apps.googleusercontent.com", "client_secret": "fixture" } }).to_string());
+    std::env::set_var("MORROW_MAIL_TEST_LOOPBACK_JSON", json!({
+        "imapPort": imap.local_addr().unwrap().port(), "gmailPort": gmail.local_addr().unwrap().port(),
+        "nowMs": 1_700_000_100_000_i64,
+    }).to_string());
+
+    let mut effects = TestEffects::default();
+    effects
+        .write_secret("imap-eml", "synthetic-password")
+        .unwrap();
+    effects.write_secret("gmail-eml", &json!({
+        "provider": "google", "purpose": "imap", "googleClientId": "eml-fixture.apps.googleusercontent.com",
+        "accessToken": "synthetic-token", "refreshToken": "synthetic-refresh",
+        "grantedScopes": "https://www.googleapis.com/auth/gmail.modify", "expiresAtMs": 9_999_999_999_999_i64,
+    }).to_string()).unwrap();
+    super::mail_schema::ensure_live_mail_db(&effects, &root).unwrap();
+    {
+        let db = Connection::open(root.join(MAIL_DB)).unwrap();
+        db.execute_batch("
+            INSERT INTO accounts (id,email,username,profile,imap_host,imap_port,imap_tls,auth_kind,mail_transport,gmail_generation,label)
+            VALUES ('gmail-eml','gmail@fixture.invalid','gmail@fixture.invalid','gmail','imap.gmail.com',993,1,'oauth2','gmail_api',1,'Gmail fixture'),
+                   ('imap-eml','imap@fixture.invalid','imap@fixture.invalid','custom','127.0.0.1',143,0,'password','imap',NULL,'IMAP fixture');
+            INSERT INTO folders (account_id,path,name,well_known,provider_id,uid_validity)
+            VALUES ('gmail-eml','INBOX','Inbox','inbox','INBOX',7),('imap-eml','INBOX','Inbox','inbox',NULL,7);
+            INSERT INTO messages (id,account_id,folder_path,uid,uid_validity,gmail_id,subject,from_addr,date_iso,is_draft,draft_pending)
+            VALUES ('gmail-original','gmail-eml','INBOX',1,7,'gmail-original','Résumé','Sender','2026-12-19T10:00:00Z',0,0),
+                   ('imap-original','imap-eml','INBOX',1,7,NULL,'Résumé','Sender','2026-12-19T10:00:00Z',0,0),
+                   ('incomplete','imap-eml','INBOX',2,7,NULL,'Incomplete','Sender','2026-12-19T10:00:00Z',0,0),
+                   ('oversize','imap-eml','INBOX',3,7,NULL,'Oversize','Sender','2026-12-19T10:00:00Z',0,0),
+                   ('draft','imap-eml','INBOX',4,7,NULL,'Draft','Sender','2026-12-19T10:00:00Z',0,1);
+        ").unwrap();
+    }
+
+    let gmail_thread = std::thread::spawn(move || {
+        use std::io::Read;
+        const RAW: &str = "RnJvbTogU2VuZGVyIDxzZW5kZXJAZml4dHVyZS5pbnZhbGlkPg0KU3ViamVjdDogPT9VVEYtOD9CP1VzT3BjM1Z0dzZrPT89DQpEYXRlOiBTYXQsIDE5IERlYyAyMDI2IDEwOjAwOjAwICswMDAwDQpDb250ZW50LVR5cGU6IG11bHRpcGFydC9taXhlZDsgYm91bmRhcnk9Zml4dHVyZQ0KDQotLWZpeHR1cmUNCkNvbnRlbnQtVHlwZTogdGV4dC9wbGFpbg0KDQpTeW50aGV0aWMgb3JpZ2luYWwuDQotLWZpeHR1cmUNCkNvbnRlbnQtVHlwZTogYXBwbGljYXRpb24vb2N0ZXQtc3RyZWFtDQpDb250ZW50LURpc3Bvc2l0aW9uOiBhdHRhY2htZW50OyBmaWxlbmFtZT1ieXRlcy5iaW4NCkNvbnRlbnQtVHJhbnNmZXItRW5jb2Rpbmc6IGJhc2U2NA0KDQpBQUgrL3c9PQ0KLS1maXh0dXJlLS0NCg";
+        let body = json!({ "id": "gmail-original", "raw": RAW }).to_string();
+        for _ in 0..2 {
+            let (mut stream, _) = gmail.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = vec![0; 4096];
+            let n = stream.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..n])
+                .contains("/messages/gmail-original?format=raw"));
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        }
+    });
+    let imap_thread = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = imap.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            stream.write_all(b"* OK Synthetic IMAP\r\n").unwrap();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() != 0 {
+                let mut words = line.split_whitespace();
+                let tag = words.next().unwrap();
+                match words.next() {
+                    Some("LOGIN") => write!(stream, "{tag} OK LOGIN\r\n").unwrap(),
+                    Some("SELECT") => {
+                        write!(stream, "* OK [UIDVALIDITY 7]\r\n{tag} OK SELECT\r\n").unwrap()
+                    }
+                    Some("UID") => {
+                        assert_eq!(words.next(), Some("FETCH"));
+                        let uid = words.next().unwrap();
+                        let raw = if uid == "1" { ORIGINAL } else { INCOMPLETE };
+                        let size = if uid == "3" {
+                            FALLBACK_IMAP_LIMIT + 1
+                        } else {
+                            raw.len()
+                        };
+                        write!(
+                            stream,
+                            "* 1 FETCH (UID {uid} RFC822.SIZE {size} BODY[] {{{size}}}\r\n"
+                        )
+                        .unwrap();
+                        if uid != "3" {
+                            stream.write_all(raw).unwrap();
+                            write!(stream, ")\r\n{tag} OK FETCH\r\n").unwrap();
+                        }
+                        break;
+                    }
+                    _ => panic!("Unexpected synthetic IMAP command {line:?}"),
+                }
+                line.clear();
+            }
+        }
+    });
+
+    let core = LiveCore::new(root.clone(), effects).unwrap();
+    let eml = |window, payload, authorized| {
+        core.reply_for_key_with_shell_save_auth(
+            window,
+            &json!({
+                "channel": "mail:exportLocalMessage", "payload": payload,
+            }),
+            authorized,
+        )
+    };
+    let reader = WindowKey::Reader(42);
+    core.with_state(|state| {
+        state.reader_seed = Some(json!({ "accountId": "gmail-eml", "messageId": "gmail-original" }))
+    });
+    assert_eq!(
+        eml(
+            reader,
+            json!({ "accountId": "imap-eml", "emailId": "imap-original" }),
+            false
+        )["error"],
+        "Unknown message"
+    );
+    let single_path = root.join("reader.eml");
+    let single = eml(
+        reader,
+        json!({
+            "accountId": "gmail-eml", "emailId": "gmail-original", "filePath": single_path,
+        }),
+        true,
+    );
+    assert_eq!(single["value"]["data"]["saved"], true, "{single}");
+    assert_eq!(std::fs::read(&single_path).unwrap(), ORIGINAL);
+    assert!(
+        !root.join("local-folders.sqlite").exists(),
+        "connected export created a local archive"
+    );
+    let reveal =
+        json!({ "action": "reveal", "token": single["value"]["data"]["savedLocation"]["token"] });
+    assert_eq!(
+        eml(reader, reveal.clone(), false)["value"]["data"]["revealed"],
+        true
+    );
+    assert_eq!(
+        eml(WindowKey::Reader(43), reveal.clone(), false)["value"]["success"],
+        false
+    );
+    assert_eq!(
+        eml(WindowKey::Main, reveal, false)["value"]["success"],
+        false
+    );
+
+    let import = |path: &Path| {
+        let picked = core.reply(
+            Window::Main,
+            &json!({ "channel": "mail:emlPick", "payload": { "paths": [path] } }),
+        );
+        assert_eq!(picked["value"]["success"], true, "{picked}");
+        let id = &picked["value"]["data"]["id"];
+        core.reply(Window::Main, &json!({ "channel": "mail:mboxStart", "payload": { "jobId": id, "folderId": "local-folder:archive" } }));
+        for _ in 0..200 {
+            let status = core.reply(
+                Window::Main,
+                &json!({ "channel": "mail:mboxStatus", "payload": { "jobId": id } }),
+            );
+            if status["value"]["data"]["status"] == "completed" {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("Synthetic EML import did not complete");
+    };
+    assert_eq!(import(&single_path)["value"]["data"]["imported"], 1);
+    let local_db = Connection::open(root.join("local-folders.sqlite")).unwrap();
+    let (local_id, imported_raw): (String, Vec<u8>) = local_db
+        .query_row("SELECT id, raw FROM messages", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(imported_raw, ORIGINAL);
+    drop(local_db);
+    let local_db_before = std::fs::read(root.join("local-folders.sqlite")).unwrap();
+
+    let hard_link = root.join("hard-link.eml");
+    std::fs::hard_link(&single_path, &hard_link).unwrap();
+    let refused = eml(
+        WindowKey::Main,
+        json!({ "accountId": "__morrow_local__", "emailId": local_id, "filePath": hard_link }),
+        true,
+    );
+    assert_eq!(refused["value"]["success"], false, "{refused}");
+    assert_eq!(std::fs::read(&hard_link).unwrap(), ORIGINAL);
+    assert_eq!(std::fs::read(&single_path).unwrap(), ORIGINAL);
+    std::fs::remove_file(hard_link).unwrap();
+
+    let review = eml(
+        WindowKey::Main,
+        json!({ "action": "reviewBatch", "items": [
+        { "accountId": "gmail-eml", "emailId": "gmail-original" },
+        { "accountId": "imap-eml", "emailId": "imap-original" },
+        { "accountId": "__morrow_local__", "emailId": local_id },
+        { "accountId": "imap-eml", "emailId": "incomplete" },
+        { "accountId": "imap-eml", "emailId": "oversize" },
+    ] }),
+        false,
+    );
+    let data = &review["value"]["data"];
+    assert_eq!(data["items"][0]["maxBytes"], 35 * 1024 * 1024, "{review}");
+    assert_eq!(data["items"][1]["maxBytes"], FALLBACK_IMAP_LIMIT);
+    assert_eq!(data["items"][2]["cachedSize"], ORIGINAL.len());
+    assert_eq!(data["totalKnownBytes"], ORIGINAL.len());
+    let session = &data["sessionId"];
+    let folder =
+        json!({ "action": "chooseBatchFolder", "sessionId": session, "directory": export_dir });
+    assert_eq!(
+        eml(WindowKey::Main, folder.clone(), false)["value"]["success"],
+        false
+    );
+    assert_eq!(
+        eml(WindowKey::Main, folder, true)["value"]["data"]["ready"],
+        true
+    );
+    let write = |index| {
+        eml(
+            WindowKey::Main,
+            json!({ "action": "exportBatchItem", "sessionId": session, "index": index, "directory": root }),
+            false,
+        )
+    };
+    std::fs::write(export_dir.join("Résumé.eml"), b"keep this").unwrap();
+    for (index, expected) in ["Résumé (1).eml", "Résumé (2).eml", "Résumé (3).eml"]
+        .iter()
+        .enumerate()
+    {
+        let reply = write(index);
+        assert_eq!(reply["value"]["data"]["filename"], *expected, "{reply}");
+        assert_eq!(std::fs::read(export_dir.join(expected)).unwrap(), ORIGINAL);
+    }
+    for index in [3, 4] {
+        assert_eq!(write(index)["value"]["success"], false);
+    }
+    assert_eq!(
+        std::fs::read(export_dir.join("Résumé.eml")).unwrap(),
+        b"keep this"
+    );
+    assert_eq!(std::fs::read_dir(&export_dir).unwrap().count(), 4);
+    assert_eq!(
+        std::fs::read(root.join("local-folders.sqlite")).unwrap(),
+        local_db_before
+    );
+    gmail_thread.join().unwrap();
+    imap_thread.join().unwrap();
+}
+
+#[test]
+fn skill_scheduler_fires_due_dedups_blocks_and_aborts_cleanly() {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let sha256_hex = |bytes: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    };
+
+    let seed_mail = |dir: &Path| {
+        let conn = Connection::open(dir.join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT);
+             CREATE TABLE IF NOT EXISTS folders (account_id TEXT, path TEXT, name TEXT);
+             CREATE TABLE IF NOT EXISTS messages (
+               id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT,
+               sender TEXT, from_email TEXT, from_name TEXT, to_json TEXT, date TEXT,
+               unread INTEGER, thread_id TEXT, snippet TEXT, date_ts INTEGER
+             );
+             INSERT INTO accounts (id, email, label, profile) VALUES ('acc-1', 'me@example.test', 'Work', 'work');
+             INSERT INTO folders (account_id, path, name) VALUES ('acc-1', 'INBOX', 'Inbox');
+             INSERT INTO messages VALUES ('m-1', 'acc-1', 'INBOX', 'Budget Review', 'ada@example.test', 'ada@example.test', 'Ada', '[\"me@example.test\"]', '2026-12-01T09:00:00Z', 1, 'th-1', 'Please check Q4 budget.', 1796115600000);",
+        )
+        .unwrap();
+    };
+
+    let write_consent = |dir: &Path, base_url: &str| {
+        let dest = format!("{base_url}/chat/completions");
+        let fp = sha256_hex(
+            json!(["scoped-ai-use-v1", "api_key", dest, "live-fixture", "", "live-key"])
+                .to_string()
+                .as_bytes(),
+        );
+        std::fs::write(
+            dir.join("ai-consent.json"),
+            json!({
+                "id": "grant-live",
+                "format": "ai-background-v1",
+                "background": true,
+                "manual": true,
+                "scopes": { "core": 1, "timeline": 1, "case": 1, "background": 1 },
+                "fingerprint": fp
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+
+    let write_due_schedule = |dir: &Path, offset_ms: i64| {
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let target_ms = (now_s + offset_ms).max(0) as u64;
+        let days = (target_ms / 1000) / 86_400;
+        let sod = ((target_ms / 1000) % 86_400) as u32;
+        let z = days as i64 + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = y + i64::from(m <= 2);
+        let iso = format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+            sod / 3600,
+            (sod % 3600) / 60,
+            sod % 60,
+            target_ms % 1000
+        );
+        let agent_path = dir.join("agent.json");
+        let mut agent: Value = std::fs::read_to_string(&agent_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({ "installedSkillIds": ["organize-inbox"], "runs": [], "precheckRuns": [], "proposals": [], "todos": {}, "schedules": [] }));
+        if agent["schedules"].as_array().is_none_or(|a| a.is_empty()) {
+            agent["schedules"] = json!([{
+                "skillId": "organize-inbox",
+                "kind": "interval",
+                "everyMinutes": 15,
+                "cron": "",
+                "paused": false,
+                "nextRunAt": iso,
+                "lastRunAt": "",
+                "lastError": "",
+                "contactEmail": "",
+                "revision": "rev-live-1"
+            }]);
+        } else {
+            agent["schedules"][0]["nextRunAt"] = json!(iso);
+        }
+        std::fs::write(agent_path, agent.to_string()).unwrap();
+    };
+
+    // 1. Read-only smoke mode creates zero files and spawns no scheduler work.
+    let ro_dir = tempfile::tempdir().unwrap();
+    let ro_core = LiveCore::new_with_options(
+        ro_dir.path().to_path_buf(),
+        TestEffects::default(),
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(std::fs::read_dir(ro_dir.path()).unwrap().next().is_none());
+    drop(ro_core);
+
+    // 2. LiveCore automatically fires due schedule, skips unchanged tick, and blocks without consent.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let hits_c = Arc::clone(&hits);
+    let stop_c = Arc::clone(&stop_srv);
+    let srv = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let content = json!({
+                        "title": "Organize Inbox",
+                        "summary": "Move Q4 mail.",
+                        "sections": [],
+                        "drafts": [],
+                        "moves": [{ "messageId": "m-1", "labelName": "Planning", "reason": "Budget" }],
+                        "followUps": []
+                    })
+                    .to_string();
+                    let body = json!({ "choices": [{ "message": { "content": content } }] }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let live_dir = tempfile::tempdir().unwrap();
+    seed_mail(live_dir.path());
+    std::fs::write(
+        live_dir.path().join("ai.json"),
+        json!({ "authMode": "api_key", "baseUrl": base_url, "model": "live-fixture", "apiKey": "live-key" }).to_string(),
+    )
+    .unwrap();
+    write_consent(live_dir.path(), &base_url);
+    write_due_schedule(live_dir.path(), -60_000);
+
+    let core = LiveCore::new_with_options(
+        live_dir.path().to_path_buf(),
+        TestEffects::default(),
+        false,
+        true,
+    )
+    .unwrap();
+    core.with_session(|session| {
+        session
+            .subscribe(WindowKey::Main, "emailBrain:scheduleFired")
+            .unwrap();
+    });
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "host:updateStartupReady", "payload": {} }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut fired_events = Vec::new();
+    while Instant::now() < deadline {
+        for (wk, evs) in core.drain_all_events() {
+            if wk == WindowKey::Main {
+                for ev in evs {
+                    if ev["channel"] == "emailBrain:scheduleFired" {
+                        fired_events.push(ev);
+                    }
+                }
+            }
+        }
+        if !fired_events.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let dbg_agent = std::fs::read_to_string(live_dir.path().join("agent.json")).unwrap_or_default();
+    let dbg_lines = core.debug_lines();
+    assert_eq!(
+        fired_events.len(),
+        1,
+        "expected 1 scheduleFired event; hits={}; agent={dbg_agent}; debug={dbg_lines:?}",
+        hits.load(Ordering::SeqCst)
+    );
+    assert_eq!(fired_events[0]["payload"]["name"], json!("Organize Inbox"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Trigger second due tick with unchanged cache -> 0 extra HTTP hits, 0 extra events.
+    write_due_schedule(live_dir.path(), -60_000);
+    core.notify_skill_schedule_wake();
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let mut saw_unchanged = false;
+    while Instant::now() < deadline2 {
+        let agent: Value =
+            serde_json::from_str(&std::fs::read_to_string(live_dir.path().join("agent.json")).unwrap())
+                .unwrap();
+        if agent["precheckRuns"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| r["reason"] == "unchanged_cache"))
+        {
+            saw_unchanged = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saw_unchanged, "expected unchanged_cache precheck run");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(core
+        .drain_all_events()
+        .into_iter()
+        .flat_map(|(_, evs)| evs)
+        .all(|ev| ev["channel"] != "emailBrain:scheduleFired"));
+
+    // Remove consent -> consent_required, 0 extra HTTP hits.
+    std::fs::remove_file(live_dir.path().join("ai-consent.json")).unwrap();
+    write_due_schedule(live_dir.path(), -60_000);
+    core.notify_skill_schedule_wake();
+    let deadline3 = Instant::now() + Duration::from_secs(5);
+    let mut saw_consent_block = false;
+    while Instant::now() < deadline3 {
+        let agent: Value =
+            serde_json::from_str(&std::fs::read_to_string(live_dir.path().join("agent.json")).unwrap())
+                .unwrap();
+        if agent["precheckRuns"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| r["reason"] == "consent_required"))
+        {
+            saw_consent_block = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saw_consent_block, "expected consent_required precheck run");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    drop(core);
+    stop_srv.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+
+    // 3. Dropping LiveCore aborts a hanging scheduled HTTP request in <500ms.
+    let hang_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let hang_port = hang_listener.local_addr().unwrap().port();
+    let hang_url = format!("http://127.0.0.1:{hang_port}/v1");
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
+    let hang_srv = std::thread::spawn(move || {
+        if let Ok((_stream, _)) = hang_listener.accept() {
+            let _ = seen_tx.send(());
+            let _ = rel_rx.recv_timeout(Duration::from_secs(5));
+        }
+    });
+    let hang_dir = tempfile::tempdir().unwrap();
+    seed_mail(hang_dir.path());
+    std::fs::write(
+        hang_dir.path().join("ai.json"),
+        json!({ "authMode": "api_key", "baseUrl": hang_url, "model": "live-fixture", "apiKey": "live-key" }).to_string(),
+    )
+    .unwrap();
+    write_consent(hang_dir.path(), &hang_url);
+    write_due_schedule(hang_dir.path(), -60_000);
+    let hang_core = LiveCore::new_with_options(
+        hang_dir.path().to_path_buf(),
+        TestEffects::default(),
+        false,
+        true,
+    )
+    .unwrap();
+    let _ = hang_core.reply(
+        Window::Main,
+        &json!({ "channel": "host:updateStartupReady", "payload": {} }),
+    );
+    seen_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let drop_start = Instant::now();
+    drop(hang_core);
+    let drop_elapsed = drop_start.elapsed();
+    assert!(
+        drop_elapsed < Duration::from_millis(500),
+        "LiveCore drop hung waiting for scheduled skill HTTP: {drop_elapsed:?}"
+    );
+    let _ = rel_tx.send(());
+    let _ = hang_srv.join();
 }

@@ -21,7 +21,7 @@
       node.disabled = value || (!!node.dataset.senderReset && !Object.hasOwn(settings?.accounts[accountId]?.senderNames || {}, node.dataset.senderReset));
     }
     const noAccount = !accountId;
-    for (const id of ["brain-compose-aliases", "brain-compose-from", "brain-compose-default-domain", "brain-compose-refresh"]) get(id).disabled = value || noAccount;
+    for (const id of ["brain-compose-aliases", "brain-compose-from", "brain-compose-default-domain", "brain-compose-refresh", "brain-compose-skip-reply-signatures"]) get(id).disabled = value || noAccount;
   }
   function lines(id) {
     return get(id).value.split(/\r?\n/).map((text) => text.trim()).filter(Boolean);
@@ -57,6 +57,7 @@
       }),
       preferredFromAddress: get("brain-compose-from").value.trim(),
       defaultDomain: get("brain-compose-default-domain").value.trim(),
+      skipReplySignatures: get("brain-compose-skip-reply-signatures").checked,
     };
   }
   function providerKey(account) {
@@ -116,7 +117,7 @@
       }
       input.addEventListener("input", () => {
         if (!currentIdentity()) return;
-        const prefs = settings.accounts[accountId] ||= { aliases: [], preferredFromAddress: "", defaultDomain: "" };
+        const prefs = settings.accounts[accountId] ||= { aliases: [], preferredFromAddress: "", defaultDomain: "", skipReplySignatures: false };
         (prefs.senderNames ||= {})[row.email] = input.value;
         paintName();
       });
@@ -145,6 +146,7 @@
     get("brain-compose-aliases").value = (prefs.aliases || []).map((row) => row.address + (row.domain ? " = " + row.domain : "")).join("\n");
     get("brain-compose-from").value = prefs.preferredFromAddress || "";
     get("brain-compose-default-domain").value = prefs.defaultDomain || "";
+    get("brain-compose-skip-reply-signatures").checked = prefs.skipReplySignatures === true;
     paintIdentities();
     lock(false);
   }

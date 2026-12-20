@@ -578,7 +578,7 @@ fn open_regular_file_for_read_bounded(
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     let path = dir.join(filename);
@@ -604,7 +604,7 @@ fn open_regular_file_for_read_bounded(
 
     let dir_file = OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(dir)
         .map_err(|_| {
@@ -631,7 +631,7 @@ fn open_regular_file_for_read_bounded(
         filename,
         CapOpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .follow(FollowSymlinks::No)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
     ) {
@@ -1954,5 +1954,60 @@ mod tests {
         );
         assert!(store.delete(&key_b).unwrap());
         assert!(store.get(&key_b).unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_store_windows_read_handle_allows_concurrent_set_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
+        let key = SecretKey::new("win:concurrent-share".into()).unwrap();
+        let filename = key.dpapi_filename_for(SERVICE);
+
+        store
+            .set(&key, &VaultRecord::from_storage("v1-secret".into()))
+            .unwrap();
+
+        // Hold an active reader handle opened through `open_regular_file_for_read_bounded`
+        // while `set()` atomically replaces the file via rename.
+        let mut reader_during_set =
+            open_regular_file_for_read_bounded(dir.path(), &filename, MAX_CIPHERTEXT_BYTES)
+                .unwrap()
+                .expect("expected existing secret file handle");
+
+        store
+            .set(&key, &VaultRecord::from_storage("v2-secret".into()))
+            .unwrap();
+
+        let mut old_bytes = Vec::new();
+        reader_during_set.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(
+            SyntheticXorCodec.unseal(&old_bytes).unwrap().as_slice(),
+            b"v1-secret".as_slice()
+        );
+        drop(reader_during_set);
+
+        assert_eq!(store.get(&key).unwrap().unwrap().as_storage(), "v2-secret");
+
+        // Hold an active reader handle while `delete()` unlinks the file.
+        let mut reader_during_delete =
+            open_regular_file_for_read_bounded(dir.path(), &filename, MAX_CIPHERTEXT_BYTES)
+                .unwrap()
+                .expect("expected updated secret file handle");
+
+        assert!(store.delete(&key).unwrap());
+
+        let mut deleted_bytes = Vec::new();
+        reader_during_delete
+            .read_to_end(&mut deleted_bytes)
+            .unwrap();
+        assert_eq!(
+            SyntheticXorCodec.unseal(&deleted_bytes).unwrap().as_slice(),
+            b"v2-secret".as_slice()
+        );
+        drop(reader_during_delete);
+
+        assert!(store.get(&key).unwrap().is_none());
     }
 }

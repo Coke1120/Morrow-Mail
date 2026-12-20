@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.13": [
+      "Surface mail conversations that need follow-up (unowned requests and overdue sent threads with local closures and opt-in semantic checks), deliver quiet-first due reminder notifications, and wire a background skill schedule timer with Agent history tracking scheduled and manual skill outcomes alongside pending filing proposals.",
+      "Preview Reply and Reply All changes directly inside the same draft, flag newer conversation messages in reply previews, add per-mailbox options to skip automatic reply signatures, and export original EML files from any mailbox.",
+      "Show selected bot access and local MCP readiness, filter recent bot activity by bot and outcome, open mailto links from the Reader in Compose with clear error feedback, and fix search result scope and Outbox navigation.",
+      "Speed up everyday browsing with batched Gmail label and background body writes, CJK FTS fast-path search, reduced native WebView IPC overhead, cached date formatting, and Reader metadata fast-patching, while hardening MIME/reply references, Gmail Bcc and IMAP rule boundaries, archive write contention, calendar PKCE, updater rollback journals, Windows secret share modes, background sync DB-open retries, and transient release upload retries.",
+    ],
     "2.3.12": [
       "Speed up everyday mail browsing, search, and attachment handling with SQLite covering and partial indexes, a snooze-aware count cache, a split fast/slow read-only database pool that keeps searches from blocking the interface, Base64 attachment IPC with 3-tier preload decoding across connected accounts, Local Folders archives, and Compose inbox attachments, deferred message list column layout with cached startup settings, and bounded HTML style budgets for large incoming messages.",
       "Add subtle stationary pill hover and holdover micro-motion for toolbar buttons and icons, and run MBOX/EML archive imports asynchronously with live progress updates and cancellation.",

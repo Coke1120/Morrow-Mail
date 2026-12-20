@@ -428,6 +428,7 @@ let scheduleUndoTimer = null;
 let scheduleUndoBusy = false;
 let scheduleUndoEpoch = 0;
 let previewDraftState = null;
+let previewNewerCheckSerial = 0;
 let layoutSaveTimer = null;
 let sendTimer = null;
 let sendGen = 0;
@@ -465,6 +466,9 @@ let agentChatBusy = false;
 let agentTurns = [];
 let agentPaintPayload = null;
 let agentProposalIds = null;
+let latestAgentRuns = [];
+let latestAgentProposals = [];
+let activeProposalRunFilter = "";
 let agentPoll = null;
 let brainDragIndex = -1;
 let listMotionKey = "";
@@ -520,6 +524,8 @@ function paintStatusChrome(expanded) {
   const hasText = !!(status && status.textContent);
   const open = !!expanded && hasText;
   statusExpanded = open;
+  const revealEml = $("eml-export-show");
+  if (revealEml) revealEml.hidden = !open || !revealEml.onclick;
   if (notice && notice.classList) {
     notice.classList.toggle("collapsed", hasText && !open);
     notice.classList.toggle("error", hasText && statusIsError);
@@ -580,6 +586,8 @@ function expandStatus(pin) {
 function showStatus(text, isError) {
   const el = $("status");
   if (!el) return;
+  const revealEml = $("eml-export-show");
+  if (revealEml) revealEml.onclick = null;
   if (undoKind === "read" && text !== undoReceipt) clearUndo();
   const kept = undoKind === "removal" && undoOpIds && undoReceipt;
   el.textContent = kept && text !== undoReceipt ? undoReceipt + (text ? "\n" + text : "") : (text || "");
@@ -747,7 +755,7 @@ function openLocalMessageMenu(messages, x, y, origin, selection, readerBody) {
   appendMenuAction(menu, "Labels…", null, "Local Folders uses folders, not Gmail labels.");
   appendMessageFlagActions(menu, messages);
   appendMenuAction(menu, "Move to trash", () => guard(() => trashLocalMessages(messages)), contextTrashReason(messages));
-  if (messages.length === 1) appendMenuAction(menu, "Save original EML…", () => guard(() => exportLocalMessage(messages[0])));
+  appendEmlExportAction(menu, messages, selection);
   const exportReason = selection && selection.ids.length !== messages.length
     ? "A selected message is unavailable. Select the originals again."
     : messages.length > 50 ? "Select up to 50 local messages." : "";
@@ -821,7 +829,8 @@ function handleMboxImportCancel(event) {
   if (mboxReview) mboxReview.openingDestination = null;
   if (mboxReview?.job?.running || mboxReview?.starting) {
     event.preventDefault();
-    if (mboxReview?.job?.running) guard(closeMboxImport);
+    if (mboxReview.starting) void closeMboxImport();
+    else guard(closeMboxImport);
     return true;
   }
   return false;
@@ -949,6 +958,7 @@ function paintMboxImport() {
   }));
   $("mbox-start").disabled = !job || running || !!session.starting || !!space?.insufficient || (!review && !job.canContinue);
   $("mbox-start").textContent = job?.status === "review" ? "Import" : "Continue";
+  $("mbox-close").disabled = !!session.starting;
   $("mbox-close").textContent = running ? "Stop import" : "Close";
   $("mbox-discard").hidden = eml || !job || running || job.status === "review" || job.status === "discarded";
 }
@@ -1005,12 +1015,31 @@ async function startMboxImport() {
   const session = mboxReview, previous = session?.job;
   if (!previous || previous.running || previous.space?.insufficient || session.starting || !mboxJobSelected(session, previous)) return;
   session.starting = true;
-  $("mbox-start").disabled = $("mbox-history").disabled = $("mbox-pick").disabled = true;
+  session.cancelAfterStart = false;
+  $("mbox-start").disabled = $("mbox-history").disabled = $("mbox-pick").disabled = $("mbox-close").disabled = true;
   try {
     const job = await call("mail:mboxStart", { jobId: previous.id, folderId: $("mbox-folder").value, variant: $("mbox-variant").value });
-    if (!mboxJobSelected(session, previous)) return;
-    session.job = job; paintMboxImport(); scheduleMboxPoll(session);
-  } finally { session.starting = false; if (mboxDialogActive(session)) paintMboxImport(); }
+    const cancelRequested = !!session.cancelAfterStart;
+    session.cancelAfterStart = false;
+    if (!mboxJobSelected(session, previous)) {
+      if (cancelRequested && job?.running) call("mail:mboxCancel", { jobId: job.id }).catch(() => {});
+      return;
+    }
+    session.job = job;
+    session.starting = false;
+    paintMboxImport();
+    if (cancelRequested && job?.running) {
+      await closeMboxImport();
+      return;
+    }
+    scheduleMboxPoll(session);
+  } finally {
+    if (session.starting) {
+      session.starting = false;
+      session.cancelAfterStart = false;
+      if (mboxDialogActive(session)) paintMboxImport();
+    }
+  }
 }
 
 function scheduleMboxPoll(session) {
@@ -1038,6 +1067,13 @@ function scheduleMboxPoll(session) {
 async function closeMboxImport() {
   const session = mboxReview; if (!session) return;
   session.openingDestination = null;
+  if (session.starting) {
+    session.cancelAfterStart = true;
+    if (mboxDialogActive(session)) {
+      $("mbox-status").textContent = "Stopping at a safe checkpoint once the import starts. Previously committed messages stay saved.";
+    }
+    return;
+  }
   const job = session.job;
   if (job?.running) {
     await call("mail:mboxCancel", { jobId: job.id });
@@ -1816,9 +1852,24 @@ async function exportLocalMbox(messages) {
   if (result?.saved) showStatus(`${result.count} ${result.count === 1 ? "message" : "messages"} saved as MBOX.`);
 }
 
-async function exportLocalMessage(email) {
-  const result = await call("mail:exportLocalMessage", { accountId: LOCAL_ACCOUNT_ID, emailId: email.id });
-  if (result?.saved) showStatus("Original message saved as EML.");
+function appendEmlExportAction(menu, messages, selection, current = () => true) {
+  const unavailable = selection && selection.ids.length !== messages.length;
+  const reason = unavailable ? "A selected message is unavailable. Select the originals again."
+    : messages.length > 50 ? "Select up to 50 messages."
+    : messages.some(row => row.isDraft || row.outbox) ? "Drafts and Outbox messages cannot be exported." : "";
+  const selectionGuard = () => {
+    if (!current() || (selection && (selection.view !== mailboxViewKey()
+        || state.selectedIds.length !== selection.ids.length
+        || selection.ids.some((id, i) => id !== state.selectedIds[i])))) {
+      throw new Error("The selection changed. Select the originals again.");
+    }
+  };
+  const single = messages.length === 1 && !unavailable;
+  appendMenuAction(menu, single ? "Save original EML…" : "Export selected as EML files…", () => guard(() => {
+    selectionGuard();
+    return single ? window.morrowEmlExport.saveSingle(messages[0])
+      : window.morrowEmlExport.openBatchExport(messages, selectionGuard);
+  }), reason);
 }
 
 function composeAccount() {
@@ -4808,7 +4859,11 @@ function displayStamp(date, kind, extra) {
   } else text = date.toLocaleString();
   if (options.withZone && text) {
     let zone = "";
-    try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { zone = ""; }
+    if (api && typeof api.localTimeZone === "function") {
+      zone = api.localTimeZone();
+    } else {
+      try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { zone = ""; }
+    }
     if (zone) text += " (" + zone + ")";
   }
   return text;
@@ -5718,12 +5773,17 @@ function commitPickerSignature(body, previous, next) {
   return { body: applySignature(body, previous, text), previous: text ? text : String(previous || "") };
 }
 
+function shouldSkipAutoReplySignature(accountId, kind, settings) {
+  return (kind === "reply" || kind === "all")
+    && window.morrowComposePolicy.accountSettings(settings, { id: accountId }).skipReplySignatures === true;
+}
+
 function applyFromSignature(input) {
   const source = input || {};
   const body = String(source.body || "");
   const previous = String(source.previous || "");
   if (!source.follows || !source.pack) return { body, previous, applied: false, pickerId: null };
-  const id = chosenSignatureId(source.pack, source.accountId, source.policyDomain);
+  const id = source.skipAuto ? "" : chosenSignatureId(source.pack, source.accountId, source.policyDomain);
   const rows = Array.isArray(source.rows) ? source.rows : signatureRows(source.pack);
   const match = id ? rows.find((row) => String(row.id) === String(id)) : null;
   const next = match ? signaturePlain(match) : "";
@@ -10299,7 +10359,7 @@ function syncRowOpeningState(row, emailId) {
   return opening;
 }
 
-function messageRow(email, mailbox = null, columns = visibleMailColumns(), location = "") {
+function messageRow(email, mailbox = null, columns = visibleMailColumns(), location = "", now = new Date()) {
   ensureMailListDelegation($("message-list"));
   const row = document.createElement("div");
   row.className = "message-row" + (email.outbox ? " outbox-row" : "");
@@ -10353,7 +10413,7 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
   const validStamp = stamp && !Number.isNaN(stamp.getTime());
   const stampTitle = validStamp ? shownWhen(stamp, true) + " · " + stamp.toISOString() : "No date or time";
   if (validStamp) when.dateTime = stamp.toISOString();
-  when.textContent = validStamp ? mailListDateText(stamp) : "";
+  when.textContent = validStamp ? mailListDateText(stamp, now) : "";
   subject.title = subject.textContent;
   when.title = stampTitle;
   when.setAttribute("aria-label", validStamp ? stampTitle : "Date and time unavailable");
@@ -10495,7 +10555,7 @@ function unreadRetainIds() {
 function shownEmails() {
   const query = state.listLoading && !state.query && !state.outbox ? displayedListFilter : currentListFilter();
   const emails = state.emails.filter((email) => !optimisticRemovals.has(email.id));
-  if (state.outbox) return visibleList(emails, query, null);
+  if (state.query || state.outbox) return visibleList(emails, query, null);
   const folder = state.allInbox
     ? (state.allInboxUnreadOnly ? { view: { unread: true } } : state.allInboxStarredOnly ? { view: { flagged: true } } : null)
     : selectedFolderNode();
@@ -10737,6 +10797,12 @@ function searchScopeAvailable(accountId, folderId) {
   return !!account && (!folderId || storableFolders(foldersOf(account)).some(folder => folder.id === folderId));
 }
 
+function canSaveSearch() {
+  return !!state.query && !!state.searchAccountId && !pendingSavedScope && !state.listLoading
+    && !state.listSearchError && completedSearchScope === currentMailListScope()
+    && searchScopeAvailable(state.searchAccountId, state.searchFolderId);
+}
+
 function paintSavedSearchControls() {
   if (!$("saved-search")) return;
   const accountId = pendingSavedScope?.accountId ?? state.searchAccountId;
@@ -10765,8 +10831,7 @@ function paintSavedSearchControls() {
     ? entries.map(entry => [entry.id, entry.name]) : [["", "No saved searches"]], savedSearchId, savedSearchOptionsKey);
   $("saved-search").disabled = !entries.length;
   for (const id of ["saved-search-run", "saved-search-rename", "saved-search-delete"]) $(id).disabled = !savedSearchId;
-  $("saved-search-add").hidden = !state.query || !state.searchAccountId || !!pendingSavedScope
-    || state.listLoading || completedSearchScope !== currentMailListScope();
+  $("saved-search-add").hidden = !canSaveSearch();
 }
 
 function setSavedSearches(entries, message) {
@@ -10797,7 +10862,7 @@ function finishSavedSearchEdit() {
   const name = $("saved-search-name").value.trim().replace(/\s+/g, " ");
   if (!name) { retrievalNotice("Enter a name for this search."); return; }
   const existing = savedSearches.find(item => item.id === form.dataset.rename);
-  if (!existing && $("saved-search-add").hidden) return;
+  if (!existing && !canSaveSearch()) return;
   if (!existing && (savedSearches.length >= 200 || savedSearches.filter(item => item.accountId === state.searchAccountId).length >= 50)) {
     retrievalNotice("Delete a saved search before adding another.");
     return;
@@ -10881,6 +10946,23 @@ async function showSearchResultInFolder(email) {
   }
 }
 
+function changeSearchScope(changes) {
+  const previous = pendingSavedScope;
+  const scope = { accountId: state.searchAccountId, folderId: state.searchFolderId, ...previous, ...changes };
+  pendingSavedScope = scope;
+  $("saved-search-form").hidden = true;
+  if (previous || !searchScopeAvailable(scope.accountId, scope.folderId)) {
+    paintSavedSearchControls();
+  } else if (state.query) {
+    applySearch();
+  } else {
+    state.searchAccountId = scope.accountId;
+    state.searchFolderId = scope.folderId;
+    pendingSavedScope = null;
+    paintSearchCoverage(state.emails);
+  }
+}
+
 function wireSavedSearch() {
   $("retrieval-cancel-reveal")?.addEventListener("click", () => {
     ++revealGeneration;
@@ -10890,29 +10972,10 @@ function wireSavedSearch() {
     retrievalNotice("Stopped looking. Search results are still open.");
   });
   $("search-account").addEventListener("change", () => {
-    const accountId = $("search-account").value;
-    if (pendingSavedScope || !searchScopeAvailable(accountId, "")) {
-      pendingSavedScope = { ...pendingSavedScope, accountId, folderId: "" };
-      paintSavedSearchControls();
-      return;
-    }
-    state.searchAccountId = accountId;
-    state.searchFolderId = "";
-    $("saved-search-form").hidden = true;
-    if (localFilterSearchOrigin) {
-      localFilterSearchOrigin.searchAccountId = accountId;
-      localFilterSearchOrigin.searchFolderId = "";
-    }
-    if (state.query) applySearch();
-    else paintSearchCoverage(state.emails);
+    changeSearchScope({ accountId: $("search-account").value, folderId: "", rememberAccount: true });
   });
   $("search-folder").addEventListener("change", () => {
-    const folderId = $("search-folder").value;
-    if (pendingSavedScope) pendingSavedScope = { ...pendingSavedScope, folderId };
-    else {
-      state.searchFolderId = folderId;
-      if (state.query) applySearch();
-    }
+    changeSearchScope({ folderId: $("search-folder").value });
   });
   $("saved-search").addEventListener("change", () => { savedSearchId = $("saved-search").value; $("saved-search-form").hidden = true; });
   $("saved-search").addEventListener("keydown", event => {
@@ -11118,6 +11181,7 @@ function renderList() {
     const mailboxes = new Map(mailAccounts().map(mailbox => [mailbox.id, mailbox]));
     const locations = columns.includes("location") ? new Map([...mailboxes].map(([id, mailbox]) =>
       [id, retrievalFolderPaths(mailbox)])) : null;
+    const listNow = new Date();
     for (const email of shown) {
       const key = email.accountId + "\0" + email.id;
       // Compare displayed fields only: bodies and attachments can be large.
@@ -11134,7 +11198,7 @@ function renderList() {
         state.prefs.timeFormat, state.prefs.dateFormat]);
       let cached = messageRows.get(key);
       if (!cached || cached.stamp !== stamp) {
-        const row = messageRow(email, mailbox, columns, location);
+        const row = messageRow(email, mailbox, columns, location, listNow);
         if (cached) {
           const previousRow = cached.row;
           previousRow.replaceWith(row);
@@ -11334,15 +11398,24 @@ function openInNewWindowButton(email) {
 
 let sentFollowups;
 
+function liveReaderEmail(email) {
+  return state.email && email && String(state.email.id) === String(email.id) && state.email.accountId === email.accountId
+    ? state.email
+    : email;
+}
+
 function renderActions(pane, email) {
+  const current = () => liveReaderEmail(email);
+  const saveEml = () => readerButton("export-local", "Save EML", () => window.morrowEmlExport.saveSingle(current()),
+    strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"]));
   if (isLocalMail(email)) {
     const bar = document.createElement("div"); bar.className = "reader-actions";
-    bar.append(readerButton("star", email.isStarred ? "Unstar" : "Star", () => toggleStar(email), starIcon(!!email.isStarred)),
-      readerButton("move", "Move locally", () => openLocalTransfer([email], "move")),
-      readerButton("copy-local", "Copy locally", () => openLocalTransfer([email], "copy"), strokeIcon(["M9 9h12v12H9z", "M5 15H3V3h12v2"])),
-      readerButton("export-local", "Save EML", () => exportLocalMessage(email), strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"])));
+    bar.append(readerButton("star", email.isStarred ? "Unstar" : "Star", () => toggleStar(current()), starIcon(!!email.isStarred)),
+      readerButton("move", "Move locally", () => openLocalTransfer([current()], "move")),
+      readerButton("copy-local", "Copy locally", () => openLocalTransfer([current()], "copy"), strokeIcon(["M9 9h12v12H9z", "M5 15H3V3h12v2"])),
+      saveEml());
     if (!isReaderWindow()) bar.appendChild(openInNewWindowButton(email));
-    bar.appendChild(readerButton("trash", readerDeleteLabel(), () => deleteFromReader(email)));
+    bar.appendChild(readerButton("trash", readerDeleteLabel(), () => deleteFromReader(current())));
     if (window.morrowCompactMail) {
       const reading = document.createElement("div");
       reading.className = "reader-summary-actions";
@@ -11357,7 +11430,7 @@ function renderActions(pane, email) {
   const bar = document.createElement("div");
   bar.className = "reader-actions";
   const starredOn = !!email.isStarred;
-  const star = readerButton("star", starredOn ? "Unstar" : "Star", () => toggleStar(email), starIcon(starredOn));
+  const star = readerButton("star", starredOn ? "Unstar" : "Star", () => toggleStar(current()), starIcon(starredOn));
   star.classList.toggle("is-starred", starredOn);
   star.setAttribute("aria-pressed", starredOn ? "true" : "false");
   star.addEventListener("click", (event) => {
@@ -11365,10 +11438,10 @@ function renderActions(pane, email) {
     event.stopImmediatePropagation();
     showStatus("Still finishing the last change.", true);
   }, true);
-  const archive = readerButton("archive", "Archive", () => archiveOpen(email));
-  const trash = readerButton("trash", readerDeleteLabel(), () => deleteFromReader(email));
+  const archive = readerButton("archive", "Archive", () => archiveOpen(current()));
+  const trash = readerButton("trash", readerDeleteLabel(), () => deleteFromReader(current()));
   trash.setAttribute("aria-keyshortcuts", "Delete Backspace");
-  const move = readerButton("move", "Move", () => openMessageMovePicker(email, "imap"));
+  const move = readerButton("move", "Move", () => openMessageMovePicker(current(), "imap"));
   move.setAttribute("aria-label", "Move to folder");
   let snooze = null;
   if (state.prefs.snooze !== false) {
@@ -11383,7 +11456,8 @@ function renderActions(pane, email) {
       const preset = snooze.value;
       snooze.value = "";
       if (!preset) return;
-      guard(() => (preset === "clear" ? unsnoozeOpen(email) : snoozeOpen(email, preset)));
+      const target = current();
+      guard(() => (preset === "clear" ? unsnoozeOpen(target) : snoozeOpen(target, preset)));
     });
   }
   const reply = readerButton("reply", "Reply", () => openReaderCompose("reply"));
@@ -11415,7 +11489,7 @@ function renderActions(pane, email) {
   menus.append(move, organizeButton(email));
   if (!isReaderWindow()) {
     const localCopy = document.createElement("button"); localCopy.type = "button"; localCopy.className = "ghost";
-    localCopy.textContent = "Local Folders…"; localCopy.addEventListener("click", () => openLocalTransfer([email], isLocalMail(email) ? "copy" : "move"));
+    localCopy.textContent = "Local Folders…"; localCopy.addEventListener("click", () => openLocalTransfer([current()], "move"));
     localCopy.disabled = !!email.isDraft;
     menus.appendChild(localCopy);
   }
@@ -11456,6 +11530,7 @@ function renderActions(pane, email) {
   }
   if (!email.isDraft && !isReaderWindow()) bar.appendChild(openInNewWindowButton(email));
   bar.append(besideStar, archive, trash);
+  if (!email.isDraft && !email.outbox) bar.append(saveEml());
   window.morrowSpamBlock?.appendReaderButtons?.(bar, email, { readerButton, strokeIcon });
   bar.append(menus);
   if (email.dsnRedraftAvailable) {
@@ -11854,12 +11929,12 @@ function organizeButton(email) {
   button.appendChild(text);
   button.addEventListener("click", () => {
     const rect = button.getBoundingClientRect();
-    openOrganizeMenu(email, rect.left, rect.bottom + 4, button, { reader: true });
+    openOrganizeMenu(liveReaderEmail(email), rect.left, rect.bottom + 4, button, { reader: true });
   });
   button.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    openOrganizeMenu(email, event.clientX, event.clientY, button, { reader: true });
+    openOrganizeMenu(liveReaderEmail(email), event.clientX, event.clientY, button, { reader: true });
   });
   return button;
 }
@@ -11880,7 +11955,7 @@ function appendLabelActions(bar, email) {
   const labels = providerLabelTree(view.folders);
   if (payload.source === "gmail" || payload.provider === "google") {
     if (!labels.some((folder) => folder.editable)) return;
-    const button = readerButton("labels", "Labels", () => openLabelPicker([email], false), strokeIcon(LABEL_ICON));
+    const button = readerButton("labels", "Labels", () => openLabelPicker([liveReaderEmail(email)], false), strokeIcon(LABEL_ICON));
     button.title = "Edit Gmail labels";
     button.setAttribute("aria-haspopup", "dialog");
     placeReaderMenu(bar, button, "organize");
@@ -11893,7 +11968,7 @@ function appendLabelActions(bar, email) {
     outlookMove.dataset.action = "move-outlook";
     outlookMove.setAttribute("aria-label", "Move in Outlook");
     outlookMove.textContent = "Move in Outlook";
-    outlookMove.addEventListener("click", () => openMessageMovePicker(email, "outlook"));
+    outlookMove.addEventListener("click", () => openMessageMovePicker(liveReaderEmail(email), "outlook"));
     placeReaderMenu(bar, outlookMove, "snooze");
   }
 }
@@ -12380,6 +12455,73 @@ function syncReaderStickyMetrics(pane) {
 
 if (typeof window !== "undefined") window.morrowReaderSticky = { sync: syncReaderStickyMetrics };
 
+function patchReaderMetadata(pane, email, focus) {
+  if (!pane || !email || typeof pane.querySelector !== "function") return false;
+  const bar = pane.querySelector(":scope > .reader-actions");
+  if (!bar) return false;
+  const star = bar.querySelector('button[data-action="star"]');
+  if (star) {
+    const starredOn = !!email.isStarred;
+    const label = starredOn ? "Unstar" : "Star";
+    star.setAttribute("aria-label", label);
+    star.title = label;
+    const textNode = star.querySelector("span");
+    if (textNode) textNode.textContent = label;
+    const oldIcon = star.querySelector("svg.star-icon");
+    if (oldIcon) oldIcon.replaceWith(starIcon(starredOn));
+    if (!isLocalMail(email)) {
+      star.classList.toggle("is-starred", starredOn);
+      star.setAttribute("aria-pressed", starredOn ? "true" : "false");
+    }
+  }
+  const until = snoozedUntilOf(email);
+  const snoozeSelect = bar.querySelector('select[data-action="snooze"]');
+  if (snoozeSelect) {
+    snoozeSelect.replaceChildren();
+    snoozeSelect.append(option("", until ? "Snoozed" : "Snooze"));
+    if (until) snoozeSelect.append(option("clear", "Unsnooze"));
+    snoozeSelect.append(option("1h", "1 hour"), option("tonight", "Tonight"), option("morning", "Tomorrow morning"));
+  }
+  const untilDate = until ? new Date(until) : null;
+  const showSnooze = state.prefs.snooze !== false && untilDate && !Number.isNaN(untilDate.getTime());
+  const existingSnooze = pane.querySelector(":scope > [data-reader-snooze]");
+  if (showSnooze) {
+    const text = `Snoozed until ${shownWhen(untilDate)}`;
+    if (existingSnooze) {
+      existingSnooze.textContent = text;
+    } else {
+      const snoozeLine = document.createElement("p");
+      snoozeLine.className = "meta";
+      snoozeLine.dataset.readerSnooze = "1";
+      snoozeLine.textContent = text;
+      const anchor = pane.querySelector(":scope > details.reader-header-details")
+        || pane.querySelector(":scope > .reader-from");
+      if (anchor) anchor.after(snoozeLine);
+      else pane.appendChild(snoozeLine);
+    }
+  } else if (existingSnooze) {
+    existingSnooze.remove();
+  }
+  if (!isLocalMail(email)) {
+    for (const stale of bar.querySelectorAll('[data-action="labels"], [data-action="move-outlook"]')) {
+      stale.remove();
+    }
+    appendLabelActions(bar, email);
+  }
+  const existingThread = pane.querySelector(":scope > .thread");
+  if (existingThread) existingThread.replaceWith(buildThreadStrip(email, Array.isArray(state.thread) ? state.thread : []));
+  paintReaderDelete(pane, email);
+  syncReaderStickyMetrics(pane);
+  if (focus) {
+    const heading = pane.querySelector(":scope > h2");
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+    }
+  }
+  return true;
+}
+
 function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   if (messageSummary && !summaryMatches(state.email)) {
     clearMessageSummary();
@@ -12399,10 +12541,75 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     emailView?.unsubscribe?.kind, emailView?.unsubscribe?.destination, emailView?.unsubscribeChecked,
     state.thread, state.translate, state.prefs.images, state.prefs.snooze,
     state.remoteAllowed?.[emailView?.id], snoozedUntilOf(emailView), state.accounts.length, readerProviderFolders];
-  if (onlyChanged && pane.morrowReaderSignature?.every((value, index) => value === signature[index])) return;
+  const contentSignature = emailView && !emailView.bodyError && !emailView.outbox ? [
+    String(emailView.id),
+    emailView.accountId ?? null,
+    emailView.bodyEpoch ?? null,
+    emailView.folderId ?? null,
+    !!emailView.isDraft,
+    !!emailView.dsnRedraftAvailable,
+    emailView.htmlBody ?? null,
+    emailView.textBody ?? null,
+    emailView.bodyWarning ?? null,
+    emailView.encodingWarning ?? null,
+    emailView.bodyComplete,
+    emailView.outboxStatus ?? null,
+    emailView.subject ?? null,
+    emailView.from ?? null,
+    emailView.fromAddress ?? null,
+    emailView.date ?? null,
+    emailView.dateSource ?? null,
+    emailView.headerTimes != null,
+    emailView.headerTimes?.sent ?? null,
+    emailView.headerTimes?.received ?? null,
+    JSON.stringify(emailView.replyTo ?? []),
+    people(emailView.to),
+    people(emailView.cc),
+    people(emailView.bcc),
+    emailView.threadId ?? null,
+    emailView.unsubscribe?.kind ?? null,
+    emailView.unsubscribe?.destination ?? null,
+    emailView.unsubscribeChecked,
+    emailView.hasAttachments,
+    emailView.attachments ?? null,
+    Array.isArray(emailView.attachments) ? emailView.attachments.length : 0,
+    state.thread,
+    Array.isArray(state.thread) ? state.thread.length : 0,
+    state.translate,
+    state.suggestions,
+    messageSummary,
+    state.prefs.images,
+    state.prefs.snooze,
+    state.prefs.conversation,
+    state.prefs.timeFormat,
+    state.prefs.dateFormat,
+    state.prefs.mailView?.layout,
+    state.remoteAllowed?.[emailView.id],
+    state.accounts.length,
+    emailAccount?.mailTransport ?? null,
+    !!emailAccount?.needsReauth,
+    emailAccount?.folders ?? null,
+    isReaderWindow(),
+    !!state.outbox,
+    !!pendingOpenId,
+    typeof window !== "undefined" && !!window.reviewMode,
+  ] : null;
+  const previousContent = pane.morrowReaderContentSignature;
+  const sameContent = contentSignature === previousContent || (contentSignature
+    && previousContent?.length === contentSignature.length
+    && previousContent.every((value, index) => value === contentSignature[index]));
+  if (onlyChanged && sameContent && pane.morrowReaderSignature?.every((value, index) => value === signature[index])) return;
   const previous = pane.morrowReaderSignature?.[0];
   const hadPending = !!pane.querySelector?.(":scope > .body-pending");
   const hadEmpty = !!pane.querySelector?.(":scope > .empty-read");
+  if (contentSignature && sameContent && !hadPending && !hadEmpty
+      && pane.querySelector?.(".body")
+      && patchReaderMetadata(pane, emailView, focus)) {
+    pane.morrowReaderSignature = signature;
+    pane.morrowReaderContentSignature = contentSignature;
+    pane.removeAttribute("aria-busy");
+    return;
+  }
   const sameMessage = previous && emailView && String(previous.id) === String(emailView.id)
     && previous.accountId === emailView.accountId && previous.bodyEpoch === emailView.bodyEpoch
     && previous.folderId === emailView.folderId;
@@ -12411,6 +12618,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     ? window.morrowReaderPosition?.capture(pane) : null;
   if (!sameMessage) pane.scrollTop = 0;
   pane.morrowReaderSignature = signature;
+  pane.morrowReaderContentSignature = contentSignature;
   pane.removeAttribute("aria-busy");
   const email = state.email;
   syncReaderLocalTime(email);
@@ -12517,6 +12725,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   if (state.prefs.snooze !== false && untilDate && !Number.isNaN(untilDate.getTime())) {
     const snooze = document.createElement("p");
     snooze.className = "meta";
+    snooze.dataset.readerSnooze = "1";
     snooze.textContent = `Snoozed until ${shownWhen(untilDate)}`;
     pane.appendChild(snooze);
   }
@@ -16348,8 +16557,8 @@ async function loadList(fromNetwork, requestedOffset, options) {
     if (state.query) {
       const request = mailListRequest(state, state.searchAccountId !== LOCAL_ACCOUNT_ID && $("search-match-previews")?.checked === true);
       const data = await call(request.channel, request.params);
-      if (gen !== listGen) return null;
-      completedSearchScope = currentMailListScope();
+      if (gen !== listGen || scope !== currentMailListScope()) return null;
+      completedSearchScope = scope;
       if (listFilterEditPending && state.selectedIds.length) {
         for (const email of selectedMessages()) filterSelection.set(String(email.id), email);
       }
@@ -18029,6 +18238,7 @@ function openOrganizeMenu(email, x, y, origin, { reader = false, body = null } =
   appendMessageFlagActions(menu, context.rows, context.run);
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(context.rows));
   appendMenuAction(menu, "Archive", context.run((rows, current) => contextRemoval(rows, "archive", current)));
+  appendEmlExportAction(menu, context.rows, null, context.current);
   window.morrowSpamBlock?.appendOrganizeActions?.(menu, email, context, { appendMenuAction });
   if (model.outlook.length) appendMenuAction(menu, "Move in Outlook…", context.run((rows, current) => openContextMove(rows, current, "outlook")));
   if (reader) appendGoogleGroupLeaveAction(menu, email);
@@ -18444,6 +18654,7 @@ function openSelectionMenu(x, y, origin) {
   appendMessageFlagActions(menu, messages, context.run);
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(messages));
   appendMenuAction(menu, "Archive", context.run((rows, current) => contextRemoval(rows, "archive", current)));
+  appendEmlExportAction(menu, messages, { ids: state.selectedIds.slice(), view: mailboxViewKey() }, context.current);
   if (oneAccount && model.outlook.length) appendMenuAction(menu, "Move in Outlook…", context.run((rows, current) => openContextMove(rows, current, "outlook")));
   appendMenuAction(menu, "Clear selection", () => commitSelection(clearListSelection()));
   if (model.note && !model.add.length && !model.remove.length && !model.outlook.length) {
@@ -19022,8 +19233,6 @@ async function selectOutbox() {
   clearSearchDateRange();
   ++mailboxNavigationGen;
   cancelCrossMailboxMoveOnNavigation();
-  ++listGen;
-  state.listLoading = false;
   invalidateReaderOpen();
   state.outbox = true;
   clearSnoozeExpiryTimer();
@@ -19044,13 +19253,7 @@ async function selectOutbox() {
   state.listScope = "";
   renderAccounts();
   renderReader(false);
-  await loadScheduled();
-  if (!state.outbox) return;
-  state.emails = outboxEmails(state.outboxRows);
-  state.listOffset = 0;
-  state.listTotal = state.outboxCount ?? state.emails.length;
-  state.listSyncDone = true;
-  renderList();
+  await loadList(false);
 }
 
 function selectAllInbox(unreadOnly, starredOnly = false) {
@@ -19563,7 +19766,10 @@ function pumpBodyRefreshes() {
 function acceptBodyAccounts(accounts) {
   const previous = new Map(state.accounts.map(account => [account.id, account.bodyEpoch || 0]));
   state.accounts = Array.isArray(accounts) ? accounts : [];
-  if (state.composeMeta) syncComposeCalendarSlots();
+  if (state.composeMeta) {
+    syncComposeCalendarSlots();
+    syncComposeReplyScope();
+  }
   if (state.composeInboxDraft) {
     if (state.composeInboxPicker && !currentComposeInboxDraft()) invalidateComposeInboxPicker();
     syncComposeInboxButton();
@@ -19637,6 +19843,7 @@ function paintReaderPending(email) {
   window.morrowReaderLinks?.clear();
   if (!pane) return;
   pane.morrowReaderSignature = null;
+  pane.morrowReaderContentSignature = null;
   if (typeof pane.replaceChildren !== "function") return;
   pane.replaceChildren();
   if (isReaderWindow()) pane.appendChild(readerCloseBar());
@@ -19808,6 +20015,7 @@ async function applySearch() {
   if (error) error.textContent = "";
   if (query && dateFrom && dateThrough && dateFrom > dateThrough) {
     if (error) error.textContent = "Start date must be on or before end date.";
+    paintSavedSearchControls();
     $("search-date-through").focus();
     return;
   }
@@ -19821,6 +20029,10 @@ async function applySearch() {
     state.searchAccountId = scope.accountId;
     state.searchFolderId = scope.folderId;
     if (typeof scope.toMeOnly === "boolean") state.toMeOnly = scope.toMeOnly;
+    if (scope.rememberAccount && localFilterSearchOrigin) {
+      localFilterSearchOrigin.searchAccountId = scope.accountId;
+      localFilterSearchOrigin.searchFolderId = "";
+    }
   }
   pendingSavedScope = null;
   completedSearchScope = "";
@@ -20937,6 +21149,14 @@ function composePayload(account) {
   if (cc) payload.cc = cc;
   if (bcc) payload.bcc = bcc;
   if (meta.inReplyTo) payload.inReplyTo = meta.inReplyTo;
+  if (Array.isArray(meta.references)) {
+    const references = meta.references
+      .filter(id => typeof id === "string" && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(id))
+      .map(id => id.trim())
+      .filter(Boolean)
+      .join(" ");
+    if (references) payload.references = references;
+  }
   if (meta.threadId) payload.threadId = meta.threadId;
   const files = attachmentPayload(state.composeAttachments);
   if (files.length) payload.attachments = files;
@@ -20980,11 +21200,150 @@ function syncComposeActions() {
   }
   syncComposeInboxButton();
   syncComposeCalendarSlots();
+  syncComposeReplyScope();
   window.morrowMailTemplates?.syncComposeButton();
 }
 
 function composeActionsLocked() {
   return state.composePending || state.composeQueued || state.composeInitializing || !!state.draftWrite?.pending || composeFilesPending();
+}
+
+let composeReplyScopePreview = null;
+
+function composeReplyScopeAvailable() {
+  const meta = state.composeMeta;
+  return ["reply", "all"].includes(meta?.kind) && !!meta.sourceMessageId && isLive(composeAccount())
+    && (!state.draftId || !meta.ordinaryDraftResume) && !state.botDraftReview && !state.composePartialReceipt;
+}
+
+function composeReplyRecipientsEdited() {
+  return state.composeInputVersions?.to > 0 || state.composeInputVersions?.cc > 0
+    || state.composeIdentity?.seeds?.cc?.locked === true
+    || !!$("compose-to-entry")?.value.trim() || !!$("compose-cc-entry")?.value.trim();
+}
+
+function canSwitchComposeReplyScope() {
+  return $("compose").open && $("compose").dataset.closing !== "1" && composeReplyScopeAvailable()
+    && !!state.composeIdentity?.seeds && !state.composeIdentityError && !composeActionsLocked()
+    && !composeReplyRecipientsEdited();
+}
+
+function ownsComposeReplyScopePreview(preview) {
+  const account = composeAccount();
+  const meta = state.composeMeta;
+  return composeReplyScopePreview === preview && canSwitchComposeReplyScope()
+    && preview.session === state.composeSession && preview.accountId === account.id
+    && preview.accountEpoch === (account.bodyEpoch ?? 0) && preview.sourceMessageId === meta.sourceMessageId
+    && preview.kind === meta.kind && preview.fromAddress === meta.fromAddress
+    && preview.current.to === $("compose-to").value && preview.current.cc === $("compose-cc").value
+    && preview.bcc === $("compose-bcc").value && preview.bccEntry === $("compose-bcc-entry").value;
+}
+
+function closeComposeReplyScopePreview(restoreFocus = false) {
+  if (!composeReplyScopePreview) return false;
+  composeReplyScopePreview = null;
+  $("compose-reply-scope-preview").hidden = true;
+  const toggle = $("compose-reply-scope-toggle");
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.removeAttribute("aria-busy");
+  if (restoreFocus) toggle.focus();
+  return true;
+}
+
+function syncComposeReplyScope() {
+  const toggle = $("compose-reply-scope-toggle");
+  if (!toggle) return;
+  if (composeReplyScopePreview && !ownsComposeReplyScopePreview(composeReplyScopePreview)) closeComposeReplyScopePreview();
+  toggle.hidden = !composeReplyScopeAvailable();
+  toggle.disabled = !state.composeIdentity?.seeds || !!state.composeIdentityError || composeActionsLocked();
+  toggle.textContent = state.composeMeta?.kind === "all" ? "Switch to Reply" : "Switch to Reply All";
+}
+
+async function previewComposeReplyScope() {
+  if (closeComposeReplyScopePreview(true)) return;
+  const toggle = $("compose-reply-scope-toggle");
+  toggle.focus();
+  if (!canSwitchComposeReplyScope()) {
+    if (composeReplyScopeAvailable() && composeReplyRecipientsEdited()) {
+      setComposeStatus("To or Cc was edited manually. Adjust recipients directly to keep your changes.", true);
+    }
+    return;
+  }
+  takeRecipientSuggestEscape();
+  const account = composeAccount();
+  const { sourceMessageId, kind, fromAddress } = state.composeMeta;
+  const targetKind = kind === "reply" ? "all" : "reply";
+  const label = targetKind === "all" ? "Reply All" : "Reply";
+  const preview = {
+    session: state.composeSession, accountId: account.id, accountEpoch: account.bodyEpoch ?? 0,
+    sourceMessageId, kind, fromAddress, targetKind, label,
+    current: { to: $("compose-to").value, cc: $("compose-cc").value },
+    bcc: $("compose-bcc").value, bccEntry: $("compose-bcc-entry").value,
+  };
+  composeReplyScopePreview = preview;
+  toggle.setAttribute("aria-busy", "true");
+  setComposeStatus("");
+  try {
+    const context = await call("mail:getComposeContext", { accountId: account.id, sourceMessageId, kind: targetKind, fromAddress });
+    if (!ownsComposeReplyScopePreview(preview)) return;
+    if (!context?.seed) throw new Error("Missing reply recipients.");
+    const policy = window.morrowComposePolicy;
+    const bcc = [preview.bcc, preview.bccEntry].filter(Boolean).join(", ");
+    const bccAddresses = new Set(policy.addresses(bcc));
+    let baseCc = context.seed.cc ?? "";
+    if (bccAddresses.size) {
+      baseCc = policy.splitAddresses(baseCc).filter(recipient => {
+        const address = policy.address(recipient);
+        return address && !bccAddresses.has(address);
+      }).join(", ");
+    }
+    const parties = { to: context.seed.to ?? "", cc: baseCc };
+    const cc = policy.seedRecipients(baseCc, context.defaultCc, [parties.to, bcc], context.selfAddresses);
+    const review = window.morrowComposeRecipientReview;
+    const rows = review.diffRecipients(preview.current, { to: parties.to, cc });
+    preview.target = { parties, cc, context, bcc };
+    const list = $("compose-reply-scope-diff-list");
+    review.paintRows(list, rows);
+    list.hidden = !rows.length;
+    const summary = $("compose-reply-scope-summary");
+    summary.textContent = rows.length ? "Recipient changes for " + label
+      : "To and Cc already match " + label + " for this message.";
+    $("compose-reply-scope-preview").hidden = false;
+    toggle.setAttribute("aria-expanded", "true");
+    if (document.activeElement === toggle && topOpenDialog()?.id === "compose") summary.focus();
+  } catch {
+    if (ownsComposeReplyScopePreview(preview)) {
+      setComposeStatus("Original message recipients are no longer available. Current recipients were kept.", true);
+    }
+  } finally {
+    if (composeReplyScopePreview === preview) {
+      if (!preview.target) closeComposeReplyScopePreview();
+      else toggle.removeAttribute("aria-busy");
+    }
+  }
+}
+
+function applyComposeReplyScope() {
+  const preview = composeReplyScopePreview;
+  if (!preview?.target) return;
+  if (!ownsComposeReplyScopePreview(preview)) {
+    closeComposeReplyScopePreview(true);
+    return;
+  }
+  const { parties, cc, context, bcc } = preview.target;
+  $("compose-to").value = parties.to;
+  $("compose-cc").value = cc;
+  state.composeMeta.kind = preview.targetKind;
+  state.composeMeta.baseTitle = preview.label;
+  state.composeIdentity.kind = preview.targetKind;
+  state.composeIdentity.seeds.cc = { base: parties.cc, locked: false };
+  state.composeShowCc = !!cc.trim();
+  const { session, accountId, accountEpoch, sourceMessageId } = preview;
+  window.morrowComposeRecipientReview.reanchorReply({ session, accountId, accountEpoch, sourceMessageId }, parties, context, bcc);
+  syncComposeRecipientRows();
+  if (!cleanComposeSubjectTitle($("compose-subject").value)) syncComposeWindowTitle();
+  closeComposeReplyScopePreview(true);
+  syncComposeReplyScope();
 }
 
 function syncCompose() {
@@ -22004,8 +22363,9 @@ async function fillSignatures(preserveBody, fromChange = false) {
     if (identity) identity.signatureFollowsFrom = false;
     return;
   }
-  const id = chosenSignatureId(pack, accountId, identity && identity.policyDomain);
-  const match = rows.find((row) => String(row.id) === id);
+  const skipAuto = shouldSkipAutoReplySignature(accountId, identity?.kind || state.composeMeta?.kind, identity?.settings);
+  const id = skipAuto ? "" : chosenSignatureId(pack, accountId, identity?.policyDomain);
+  const match = id ? rows.find((row) => String(row.id) === id) : null;
   select.value = match ? String(match.id) : "";
   const text = signaturePlain(match);
   commitComposeSignature(state.signatureText, text, match ? signatureMarkup(match) : "");
@@ -22029,6 +22389,7 @@ function onSignatureChange() {
     }
   }
   commitComposeSignature(state.signatureText, text, row ? signatureMarkup(row) : "");
+  if (state.composeIdentity) state.composeIdentity.signatureFollowsFrom = false;
   paintComposeNote();
 }
 
@@ -22933,7 +23294,7 @@ function paintDraft() {
     error.hidden = !message;
     error.textContent = message;
   }
-  if (view && body) writeComposeBody(shownDraft(view));
+  if (view && body && view.text) writeComposeBody(shownDraft(view));
   paintComposeAi();
 }
 
@@ -23268,7 +23629,7 @@ function toggleComposeQuoteCollapse() {
 }
 
 // shortcut: the same address on two mailboxes stays with the current one; give options distinct values if both copies must be selectable.
-function composeFromChoices(activeSendAs) {
+function composeFromChoices(context) {
   const activeId = state.composeMeta && state.composeMeta.accountId;
   const live = [];
   for (const account of state.accounts) if (isLive(account)) live.push(account);
@@ -23276,7 +23637,9 @@ function composeFromChoices(activeSendAs) {
   const seen = new Set();
   const groups = [];
   for (const account of live) {
-    const source = account.id === activeId && Array.isArray(activeSendAs) ? activeSendAs : (account.sendAs || []);
+    const source = account.id === activeId && Array.isArray(context?.sendAs)
+      ? context.sendAs
+      : account.sendAs?.length ? account.sendAs : window.morrowComposePolicy.identities(account, context?.settings);
     const options = [];
     for (const row of source) {
       const email = row && row.email;
@@ -23289,23 +23652,11 @@ function composeFromChoices(activeSendAs) {
   return groups;
 }
 
-function composeFromAccountId(email) {
-  const activeId = state.composeMeta && state.composeMeta.accountId;
-  const identity = state.composeIdentity && state.composeIdentity.sendAs;
-  if ((identity || []).some((row) => row && row.email === email)) return activeId;
-  for (const account of state.accounts) {
-    if (!isLive(account) || account.id === activeId) continue;
-    if ((account.sendAs || []).some((row) => row && row.email === email)) return account.id;
-  }
-  return activeId;
-}
-
 function paintComposeFromPicker(context) {
   const picker = $("compose-from");
-  const rows = context && context.sendAs || [];
   picker.replaceChildren();
   const listed = new Set();
-  for (const group of composeFromChoices(rows)) {
+  for (const group of composeFromChoices(context)) {
     const shell = document.createElement("optgroup");
     shell.label = group.label;
     const nested = typeof shell.appendChild === "function";
@@ -23360,6 +23711,9 @@ async function initializeComposeIdentity(fields) {
   if (session !== state.composeSession || edits !== state.composeInputVersions) return;
   if (!context || !context.fromAddress) throw new Error("The mailbox did not return a From address.");
   state.composeMeta.fromAddress = context.fromAddress;
+  if ((kind === "reply" || kind === "all") && Array.isArray(context.seed?.references)) {
+    state.composeMeta.references = context.seed.references;
+  }
   state.composeMeta.fromDisplayName = typeof fields.fromDisplayName === "string"
     ? window.morrowComposePolicy.displayName(fields.fromDisplayName) : context.fromDisplayName || "";
   let parties;
@@ -23433,9 +23787,11 @@ function paintComposeIdentity() {
 
 function changeComposeFrom() {
   if (!state.composeIdentity || state.composePending || state.composeQueued || state.composeInitializing) return;
+  closeComposeReplyScopePreview();
   if (composeCalendarPicker) cancelComposeCalendarSlots();
-  const fromAddress = $("compose-from").value;
-  const nextId = composeFromAccountId(fromAddress);
+  const picker = $("compose-from");
+  const fromAddress = picker.value;
+  const nextId = picker.selectedOptions[0]?.dataset.accountId;
   if (nextId && state.composeMeta && nextId !== state.composeMeta.accountId) return switchComposeMailbox(nextId, fromAddress);
   const context = state.composeIdentity;
   state.composeMeta.fromAddress = fromAddress;
@@ -23455,6 +23811,7 @@ function changeComposeFrom() {
   }
   const signature = applyFromSignature({
     follows: context.signatureFollowsFrom && untouched,
+    skipAuto: shouldSkipAutoReplySignature(account?.id, context.kind, context.settings),
     body: $("compose-body").value,
     previous: state.signatureText,
     pack: state.signaturePack,
@@ -23986,6 +24343,7 @@ async function openCompose(seed) {
   window.morrowComposeDraftTools?.close();
   const fields = seed || {};
   state.composeSession = (state.composeSession || 0) + 1;
+  closeComposeReplyScopePreview();
   resetComposeDrop();
   window.morrowComposeRecipientReview?.reset();
   composeCalendarCaret = null;
@@ -24153,6 +24511,7 @@ function setComposeStatus(text, isError) {
 
 function composeSnapshot() {
   return JSON.stringify({ accountId: state.composeMeta && state.composeMeta.accountId,
+    kind: state.composeMeta?.kind,
     fromAddress: state.composeMeta && state.composeMeta.fromAddress,
     fromDisplayName: state.composeMeta && state.composeMeta.fromDisplayName,
     to: $("compose-to").value, cc: $("compose-cc").value, bcc: $("compose-bcc").value,
@@ -24171,6 +24530,7 @@ async function requestComposeClose() {
     return false;
   }
   if (state.composePending) return false;
+  closeComposeReplyScopePreview();
   if (composeCalendarPicker) await cancelComposeCalendarSlots();
   if (state.composeInboxPicker) await closeComposeInboxPicker();
   if (state.composePdfPreview) closeAttachmentPreview();
@@ -25042,6 +25402,130 @@ async function runComposePreviewAttachmentPromise() {
   status.textContent = checked.findings.length ? "Review these attachment findings." : "No attachment issues identified. Review Files before confirming.";
 }
 
+function findComposePreviewNewerReply(members, payload, selfAddresses) {
+  const unverified = { status: "unverified" };
+  if (!Array.isArray(members)) return unverified;
+  const scoped = members.filter(row => row?.id && row.accountId === payload.accountId && row.threadId === payload.threadId);
+  const source = scoped.find(row => row.id === payload.sourceMessageId);
+  const knownDate = row => row.dateSource !== "unknown" && Number.isFinite(row.listSortTs) && row.listSortTs > 0
+    && typeof row.date === "string" && Number.isFinite(Date.parse(row.date));
+  if (!source || !knownDate(source)) return unverified;
+
+  const normalizeId = value => String(value ?? "").trim().replace(/^<(.*)>$/, "$1").trim().toLowerCase();
+  const sourceRfcId = normalizeId(source.messageId || payload.inReplyTo);
+  const laterThan = (row, other) => row.listSortTs > other.listSortTs
+    || (row.listSortTs === other.listSortTs && row.id > other.id);
+  const incoming = new Map();
+  for (const row of scoped) {
+    if (row.id === source.id || row.isDraft || row.draftPending
+        || ["deleteditems", "junkemail", "drafts", "sentitems"].includes(canonicalFolderRole(row.folderWellKnown))) continue;
+    const rfcId = normalizeId(row.messageId);
+    if ((source.gmailId && row.gmailId === source.gmailId) || (sourceRfcId && rfcId === sourceRfcId)) continue;
+    const sender = window.morrowComposePolicy.addresses(row.fromAddress || row.from);
+    if (sender.some(address => selfAddresses.has(address))) continue;
+    const key = row.gmailId || rfcId || row.id;
+    const verified = sender.length > 0 && knownDate(row);
+    const previous = incoming.get(key);
+    if (verified && (!previous || laterThan(row, previous))) incoming.set(key, row);
+    else if (!previous) incoming.set(key, null);
+  }
+
+  let latest = null;
+  let count = 0;
+  let hasUnverifiable = false;
+  for (const row of incoming.values()) {
+    if (!row) hasUnverifiable = true;
+    else if (row.listSortTs > source.listSortTs) {
+      count += 1;
+      if (!latest || laterThan(row, latest)) latest = row;
+    }
+  }
+  if (latest) return { status: "newer", latest, count };
+  return hasUnverifiable ? unverified : { status: "clean" };
+}
+
+function paintComposePreviewNewerReply(check) {
+  const { status, latest, count } = check || {};
+  const section = $("compose-preview-newer-reply");
+  section.hidden = !status || status === "clean";
+  $("compose-preview-confirm").disabled = status === "pending";
+  let message = "";
+  if (status === "pending") message = "Checking this conversation on this computer…";
+  else if (status === "unverified") message = "Newer replies in this conversation could not be confirmed on this computer.";
+  else if (latest) message = count === 1 ? "A newer message arrived in this conversation."
+    : `${count} newer messages arrived in this conversation. The latest is shown below.`;
+  const notice = $("compose-preview-newer-reply-status");
+  if (notice.textContent !== message) notice.textContent = message;
+  $("compose-preview-newer-details").hidden = !latest;
+  $("compose-preview-newer-read").hidden = !latest;
+  $("compose-preview-newer-keep").hidden = !latest;
+  $("compose-preview-newer-from").textContent = latest ? latest.from || latest.fromAddress : "";
+  $("compose-preview-newer-subject").textContent = latest ? latest.subject || "(no subject)" : "";
+  $("compose-preview-newer-date").textContent = latest ? shownWhen(new Date(latest.date), true) : "";
+}
+
+function composePreviewNewerReplyOwnsDraft(draft) {
+  const account = composeAccount();
+  const { accountId, sourceMessageId, threadId } = draft.payload;
+  return draft.session === state.composeSession && isLive(account) && account.id === accountId && !state.composeIdentityError
+    && draft.newerReply.accountEpoch === (account.bodyEpoch ?? 0)
+    && draft.newerReply.accountProof === contextAccountProof(accountId)
+    && sourceMessageId === (state.composeMeta?.sourceMessageId || undefined)
+    && threadId === (state.composeMeta?.threadId || undefined) && draft.snapshot === composeSnapshot();
+}
+
+function composePreviewNewerReplyCurrent(draft) {
+  const dialog = $("compose-preview");
+  return draft === previewDraftState && draft.newerReply.serial === previewNewerCheckSerial
+    && dialog.open && dialog.dataset.closing !== "1" && composePreviewNewerReplyOwnsDraft(draft);
+}
+
+async function checkComposePreviewNewerReply(draft, account) {
+  if (!["reply", "all"].includes(draft.payload.kind)) return;
+  const { accountId, sourceMessageId, threadId, fromAddress } = draft.payload;
+  const selfAddresses = new Set(window.morrowComposePolicy.addresses([account.email, fromAddress, state.composeIdentity?.selfAddresses]));
+  const canCheck = sourceMessageId && threadId && isLive(account) && !state.composeIdentityError && selfAddresses.size > 0;
+  const check = draft.newerReply = {
+    serial: ++previewNewerCheckSerial,
+    accountEpoch: account.bodyEpoch ?? 0,
+    accountProof: contextAccountProof(accountId),
+    status: canCheck ? "pending" : "unverified",
+  };
+  if (!canCheck) return;
+
+  let members;
+  try {
+    members = await call("mail:listThreadMessages", { accountId, threadId, emailId: sourceMessageId, headersOnly: true });
+  } catch {
+    members = null;
+  }
+  if (!composePreviewNewerReplyCurrent(draft)) return;
+  Object.assign(check, findComposePreviewNewerReply(members, draft.payload, selfAddresses));
+  const section = $("compose-preview-newer-reply");
+  const sectionFocused = document.activeElement === section;
+  paintComposePreviewNewerReply(check);
+  if (sectionFocused && section.hidden) $("compose-preview-confirm").focus();
+}
+
+async function readComposePreviewNewerReply() {
+  const draft = previewDraftState;
+  const latest = draft?.newerReply?.latest;
+  if (!latest || !composePreviewNewerReplyCurrent(draft)) return;
+  await cancelComposePreview();
+  if (previewDraftState || !composePreviewNewerReplyOwnsDraft(draft)) return;
+  try {
+    if (typeof api?.openReaderWindow === "function") {
+      await api.openReaderWindow({ accountId: latest.accountId, messageId: latest.id });
+    } else if (!isComposeWindow() && !$("compose").open) {
+      await openMessage(latest.id, true, false, true, { source: latest });
+    } else {
+      setComposeStatus("The newer message could not be opened here. Your draft is still open.", true);
+    }
+  } catch (error) {
+    setComposeStatus(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
 function paintPreview(draft) {
   const schedule = draft && draft.kind === "schedule";
   const payload = draft.payload || draft;
@@ -25077,10 +25561,12 @@ function paintPreview(draft) {
   const content = appendSendPreviewBody(body, draft.payload ? { htmlBody: payload.body || "" } : { textBody: draft.body || "" });
   paintComposePreviewLinks(content);
   $("compose-preview-confirm").textContent = schedule ? "Confirm schedule" : "Confirm send";
+  paintComposePreviewNewerReply(draft.newerReply);
 }
 
 function openComposePreview(when, scheduleDescription) {
   if (!composeReady()) return false;
+  closeComposeReplyScopePreview();
   resetComposePreviewAttachmentPromise();
   window.morrowComposeBccRoster?.reset();
   const fields = composeFields();
@@ -25095,11 +25581,15 @@ function openComposePreview(when, scheduleDescription) {
     : "";
   previewDraftState = { ...draft, scheduleDescription, payload, attachmentReview, attachmentPromiseText, attachmentPromiseOwner: composePreviewAttachmentOwner(),
     session: state.composeSession, snapshot: composeSnapshot() };
+  $("compose-preview-newer-ack").checked = false;
+  void checkComposePreviewNewerReply(previewDraftState, account);
   if ($("compose-preview-attachment-ai")) $("compose-preview-attachment-ai").hidden = !attachmentPromiseText;
   paintPreview(previewDraftState);
   window.morrowComposeRecipientReview?.open(previewDraftState, account.bodyEpoch ?? 0);
   openDialog("compose-preview");
-  const focus = attachmentReview.length ? $("compose-preview-attachment-review") : $("compose-preview-confirm");
+  let focus = $("compose-preview-confirm");
+  if (attachmentReview.length) focus = $("compose-preview-attachment-review");
+  else if (focus.disabled) focus = $("compose-preview-newer-reply");
   if (focus && typeof focus.focus === "function") focus.focus();
   return true;
 }
@@ -25130,14 +25620,18 @@ function requestSchedulePreview() {
 
 async function confirmComposePreview() {
   const draft = previewDraftState;
-  if (!draft || window.morrowComposeRecipientReview?.canConfirm(draft) === false) return false;
-  previewDraftState = null;
-  window.morrowComposeRecipientReview?.close();
-  resetComposePreviewAttachmentPromise();
-  paintComposeAttachmentReview();
-  window.morrowComposeBccRoster?.reset();
+  const dialog = $("compose-preview");
+  if (!draft || !dialog.open || dialog.dataset.closing === "1" || draft.newerReply?.status === "pending") return false;
+  if (draft.newerReply?.status === "newer" && !$("compose-preview-newer-ack").checked) {
+    $("compose-preview-newer-ack").focus();
+    return false;
+  }
+  if (window.morrowComposeRecipientReview?.canConfirm(draft) === false) return false;
+  clearComposePreview();
   await closeDialog("compose-preview");
-  if (draft.session !== state.composeSession || draft.snapshot !== composeSnapshot() || state.draftWrite?.pending || composeFilesPending()) {
+  const current = draft.newerReply ? composePreviewNewerReplyOwnsDraft(draft)
+    : draft.session === state.composeSession && draft.snapshot === composeSnapshot();
+  if (!current || previewDraftState || state.draftWrite?.pending || composeFilesPending()) {
     setComposeStatus("The message changed. Review a new preview before sending or scheduling.", true);
     return false;
   }
@@ -25146,14 +25640,21 @@ async function confirmComposePreview() {
   return true;
 }
 
-function cancelComposePreview() {
+function clearComposePreview() {
   previewDraftState = null;
+  ++previewNewerCheckSerial;
+  $("compose-preview-newer-ack").checked = false;
+  paintComposePreviewNewerReply();
   window.morrowComposeRecipientReview?.close();
   resetComposePreviewAttachmentPromise();
   paintComposeAttachmentReview();
   resetComposePreviewLinks();
   window.morrowComposeBccRoster?.reset();
-  closeDialog("compose-preview");
+}
+
+function cancelComposePreview() {
+  clearComposePreview();
+  return closeDialog("compose-preview");
 }
 
 async function saveDraft() {
@@ -30859,6 +31360,36 @@ function historyLine(run) {
   return name || summary;
 }
 
+function historyTriggerLabel(run) {
+  switch (run?.triggerSource || run?.source || run?.runMode) {
+    case "scheduled":
+    case "schedule": return "Scheduled";
+    case "manual":
+    case "on_demand": return "Manual";
+    default: return "Unknown source";
+  }
+}
+
+function historyOutcomeLabel(run) {
+  switch (run?.status) {
+    case "completed": return "Completed";
+    case "not_started": return "Not started";
+    case "failed": return "Failed";
+  }
+  if (run?.accepted !== false) return "Completed";
+  return ["needs_key", "needs_mailbox", "consent_required", "already_running", "needs_contact", "empty_cache", "unchanged_cache"].includes(run.reason)
+    ? "Not started" : "Failed";
+}
+
+function historyRunMeta(run) {
+  return {
+    at: typeof run?.at === "string" ? run.at : "",
+    trigger: historyTriggerLabel(run),
+    outcome: historyOutcomeLabel(run),
+    repeated: Number.isInteger(run?.collapsedCount) && run.collapsedCount > 1 ? `Repeated ×${run.collapsedCount}` : "",
+  };
+}
+
 function proposalLine(proposal) {
   if (!proposal || typeof proposal !== "object") return "";
   const subject = String(proposal.subject || proposal.messageId || "").trim();
@@ -31215,25 +31746,82 @@ function paintSkillBlocks(root, data) {
   paintProposals(root, data.proposals, true);
 }
 
+const agentProposalDisclaimer = "Having no pending proposals only means no folder or label moves are waiting for confirmation. Important mail may still be in your inbox.";
+
+function pendingMoveProposals(proposals) {
+  return Array.isArray(proposals) ? proposals.filter(item => item && (!item.status || item.status === "pending")) : [];
+}
+
+function focusAgentProposals(root) {
+  const action = root.querySelector(".proposal-row button:not(:disabled)") || root.querySelector(".proposal-run-reset");
+  if (!action) root.tabIndex = -1;
+  (action || root).focus({ preventScroll: true });
+}
+
 function paintProposals(root, proposals, append) {
   if (!root) return;
-  const stamp = JSON.stringify([proposals, learningApplyStamp(state.agentLearning)]);
+  const agentReview = !append && root.id === "agent-proposals";
+  const filter = agentReview ? activeProposalRunFilter : "";
+  const pending = pendingMoveProposals(proposals);
+  const visible = pending.filter(item => !suggestionSuppressed(item.labelName || "Filing"));
+  const rows = filter ? pending.filter(item => item.runId === filter) : visible;
+  const runLabel = (runId) => {
+    if (!agentReview || !runId) return "";
+    const run = latestAgentRuns.find(item => item.id === runId);
+    if (!run) return "";
+    const meta = historyRunMeta(run);
+    return [run.name || run.skillId || "Run", meta.trigger, formatBrainTime(meta.at)].filter(Boolean).join(" · ");
+  };
+  const filterLabel = runLabel(filter);
+  const attributions = rows.map(item => runLabel(item.runId));
+  const stamp = JSON.stringify([proposals, learningApplyStamp(state.agentLearning), filter, filterLabel, attributions]);
   if (!append && root.morrowProposalStamp === stamp) return;
   if (!append) root.morrowProposalStamp = stamp;
   if (!append && root.isConnected) agentSuggestionSurfaces.set(root, { kind: "proposal", data: proposals });
   if (!append) root.replaceChildren();
-  const rows = Array.isArray(proposals) ? proposals.filter((item) => item && item.status !== "dismissed" && item.status !== "confirmed" && !suggestionSuppressed(item.labelName || "Filing")) : [];
+  if (filter) {
+    const banner = document.createElement("div");
+    banner.className = "row";
+    const label = document.createElement("p");
+    label.className = "hint";
+    label.textContent = filterLabel ? `Pending proposals for ${filterLabel}` : "Pending proposals for this run";
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "ghost proposal-run-reset";
+    reset.textContent = `Show all pending (${visible.length})`;
+    reset.addEventListener("click", () => {
+      activeProposalRunFilter = "";
+      paintProposals(root, latestAgentProposals);
+      focusAgentProposals(root);
+    });
+    banner.append(label, reset);
+    root.appendChild(banner);
+  }
   if (!rows.length) {
     if (append) return;
     const note = document.createElement("p");
     note.className = "hint";
-    note.textContent = "No moves waiting.";
+    note.textContent = !agentReview ? "No moves waiting." : filter
+      ? "No pending move proposals for this run."
+      : pending.length ? "No pending move proposals in this view." : "No pending move proposals.";
     root.appendChild(note);
+    if (agentReview) {
+      const hint = document.createElement("p");
+      hint.className = "hint";
+      hint.textContent = agentProposalDisclaimer;
+      root.appendChild(hint);
+    }
     return;
   }
-  for (const proposal of rows) {
+  for (const [index, proposal] of rows.entries()) {
     const wrap = document.createElement("div");
     wrap.className = "proposal-row";
+    if (attributions[index]) {
+      const attribution = document.createElement("p");
+      attribution.className = "hint";
+      attribution.textContent = attributions[index];
+      wrap.appendChild(attribution);
+    }
     const line = document.createElement("p");
     line.textContent = proposalContext(proposal, "filing");
     line.className = "preserve-lines";
@@ -31507,9 +32095,16 @@ function paintStoredRun(run) {
   });
 }
 
-function paintHistory(root, runs) {
+function paintHistory(root, runs, proposals) {
   if (!root) return;
-  const rows = Array.isArray(runs) ? runs : [];
+  if (!$("agent-history-disclaimer")) {
+    const hint = document.createElement("p");
+    hint.id = "agent-history-disclaimer";
+    hint.className = "hint";
+    hint.textContent = agentProposalDisclaimer;
+    root.after(hint);
+  }
+  const rows = Array.isArray(runs) ? runs.filter(run => run && typeof run === "object" && !Array.isArray(run)) : [];
   if (!rows.length) {
     const note = document.createElement("p");
     note.className = "hint";
@@ -31517,17 +32112,87 @@ function paintHistory(root, runs) {
     root.replaceChildren(note);
     return;
   }
-  reconcileRows(root, rows.slice(0, 12), (run, index) => run.id || run.runId || `${run.at || ""}:${index}`,
-    run => JSON.stringify([run.id, historyLine(run)]), run => {
-    const line = document.createElement("button");
-    line.type = "button";
-    line.className = "history-row";
-    line.textContent = historyLine(run) || "Run";
-    line.addEventListener("click", () => {
-      showStoredRun(run).catch((error) => setAgentSkillStatus(error instanceof Error ? error.message : String(error), true));
-    });
-    return line;
+  const pending = pendingMoveProposals(proposals);
+  const entries = rows.map(run => {
+    const meta = historyRunMeta(run);
+    const at = meta.at && !Number.isNaN(Date.parse(meta.at)) ? formatBrainTime(meta.at) : "";
+    const count = run.id ? pending.filter(item => item.runId === run.id).length : 0;
+    return { run, meta, at, count };
   });
+  reconcileRows(root, entries, ({ run }, index) => run.id || run.runId || `${run.at || ""}:${index}`,
+    entry => JSON.stringify(entry), ({ run, meta, at, count }) => {
+      const entry = document.createElement("div");
+      entry.className = "history-entry";
+      if (run.id) entry.dataset.runId = run.id;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "history-row";
+      const header = document.createElement("span");
+      header.className = "row";
+      const time = document.createElement(at ? "time" : "span");
+      if (at) time.dateTime = meta.at;
+      time.textContent = at || "Time not recorded";
+      header.appendChild(time);
+      for (const label of [meta.trigger, meta.outcome, meta.repeated].filter(Boolean)) {
+        const chip = document.createElement("span");
+        chip.className = "brain-skill-chip";
+        chip.textContent = label;
+        header.appendChild(chip);
+      }
+      const summary = historyLine(run) || "Run";
+      button.append(header, document.createTextNode(summary));
+      button.addEventListener("click", () => {
+        if (meta.outcome === "Not started") {
+          setAgentSkillStatus(summary, run.reason !== "unchanged_cache", run);
+          const status = $("agent-skill-status");
+          if (status) {
+            status.tabIndex = -1;
+            status.scrollIntoView({ block: "nearest" });
+            status.focus({ preventScroll: true });
+          }
+          return;
+        }
+        showStoredRun(run).catch(error => setAgentSkillStatus(error instanceof Error ? error.message : String(error), true));
+      });
+      entry.appendChild(button);
+      if (count) {
+        const review = document.createElement("button");
+        review.type = "button";
+        review.className = "ghost history-proposals-link";
+        review.dataset.runId = run.id;
+        review.setAttribute("aria-controls", "agent-proposals");
+        review.textContent = `Review ${count} pending ${count === 1 ? "proposal" : "proposals"}`;
+        review.addEventListener("click", () => {
+          const proposalsRoot = $("agent-proposals");
+          if (!proposalsRoot) return;
+          activeProposalRunFilter = run.id;
+          paintProposals(proposalsRoot, latestAgentProposals);
+          $("agent-proposals-wrap")?.scrollIntoView({ block: "start" });
+          focusAgentProposals(proposalsRoot);
+        });
+        entry.appendChild(review);
+      }
+      return entry;
+    });
+}
+
+function paintAgentHistory(data) {
+  if (Array.isArray(data?.runs)) latestAgentRuns = data.runs;
+  if (Array.isArray(data?.proposals)) {
+    latestAgentProposals = data.proposals;
+    agentProposalIds = data.proposals.map(item => item && item.id).filter(Boolean);
+  }
+  if (agentPaintPayload) {
+    agentPaintPayload.runs = latestAgentRuns;
+    agentPaintPayload.proposals = latestAgentProposals;
+  }
+  paintProposals($("agent-proposals"), latestAgentProposals);
+  paintHistory($("agent-history"), latestAgentRuns, latestAgentProposals);
+}
+
+async function refreshAgentHistory() {
+  paintAgentHistory(await call("nativeAgent:history"));
+  paintThread();
 }
 
 function scheduleChoice(row) {
@@ -31668,18 +32333,16 @@ function scheduleEditorFocused() {
 }
 
 function onScheduleFired(payload) {
-  const name = payload && payload.name ? String(payload.name) : "Skill";
+  const name = String(payload?.name || payload?.result?.name || "Skill");
   const accepted = !!(payload && payload.accepted === true);
-  const summary = payload && payload.summary ? String(payload.summary) : "";
+  const summary = String(payload?.summary || payload?.result?.summary || "");
   const text = accepted
     ? name + " finished in the background." + (summary ? " " + summary : "")
     : String((payload && payload.error) || (name + " did not finish."));
   setSkillStatus(text, !accepted, payload);
   const panel = $("agent-panel");
   if (panel && !panel.hidden) {
-    call("nativeAgent:history").then((history) => {
-      paintHistory($("agent-history"), history && history.runs);
-    }).catch(() => {});
+    refreshAgentHistory().catch(() => {});
   }
   if (scheduleEditorFocused()) return;
   Promise.all([loadBrainSkills(), loadStudio()]).catch(() => {});
@@ -32242,11 +32905,7 @@ async function runBrainSkill(row) {
       paintSkillBlocks($("brain-skill-dialog-result"), data);
     }
     paintSkillBlocks($("agent-result"), data);
-    if (data && Array.isArray(data.proposals)) paintProposals($("agent-proposals"), data.proposals);
-    if ($("agent-panel") && !$("agent-panel").hidden) {
-      const history = await call("nativeAgent:history");
-      paintHistory($("agent-history"), history && history.runs);
-    }
+    await refreshAgentHistory();
   } catch (error) {
     setSkillStatus(error instanceof Error ? error.message : String(error), true);
   } finally {
@@ -32325,7 +32984,7 @@ async function confirmProposal(proposal) {
   if (!answer?.ok) return null;
 
   const prep = await call("emailBrain:confirmProposal", { proposalId: proposal && proposal.id, phase: "prepare" });
-  paintProposals($("agent-proposals"), prep && prep.proposals);
+  paintAgentHistory(prep);
   if (prep && prep.accepted === false) throw new Error(prep.error || "That move was not applied.");
 
   const accountId = String(prep?.accountId || proposal?.accountId || "").trim();
@@ -32437,7 +33096,7 @@ async function confirmProposal(proposal) {
     labelName,
     filing,
   });
-  paintProposals($("agent-proposals"), data && data.proposals);
+  paintAgentHistory(data);
   if (data && data.accepted === false && !data.pending) throw new Error(data.error || "That move was not applied.");
   if (proposal && data?.accepted === true) proposal.status = "confirmed";
   showStatus(data?.pending ? data.error || "Waiting for mailbox confirmation." : (data && data.detail) || "Move confirmed.", false);
@@ -32449,7 +33108,7 @@ async function confirmProposal(proposal) {
 async function dismissProposal(proposal) {
   const data = await call("emailBrain:dismissProposal", { proposalId: proposal && proposal.id });
   if (proposal) proposal.status = "dismissed";
-  paintProposals($("agent-proposals"), data && data.proposals);
+  paintAgentHistory(data);
   if ($("agent-panel") && !$("agent-panel").hidden) await loadAgent();
 }
 
@@ -32666,11 +33325,7 @@ function paintAgent(payload, errorText) {
   );
   const context = $("agent-context");
   if (context) context.textContent = agentContextCopy(state.email);
-  if (payload && Array.isArray(payload.proposals)) {
-    agentProposalIds = payload.proposals.map((item) => item && item.id).filter(Boolean);
-  }
-  paintProposals($("agent-proposals"), payload && payload.proposals);
-  paintHistory($("agent-history"), payload && payload.runs);
+  paintAgentHistory(payload);
   paintAgentHome(payload);
   paintThread();
 }
@@ -33694,13 +34349,9 @@ function applyChatPayload(data, memoryVersion = agentMemoryVersion) {
       status.classList.remove("error");
     }
     syncAutomaticProcessingButton("agent-open-ai-settings", false);
-    if (data.result && Array.isArray(data.result.proposals)) {
-      agentProposalIds = data.result.proposals.map((item) => item && item.id).filter(Boolean);
-      paintProposals($("agent-proposals"), data.result.proposals);
-    }
     paintThread();
   }
-  if (data.turn) setAgentSkillStatus(data.turn.text || "", !!data.turn.error, data.turn);
+  if (data.turn) setAgentSkillStatus(data.turn.text || "", !!data.turn.error, data.result || data.turn);
 }
 
 function agentChatRequest(text) {
@@ -33767,8 +34418,7 @@ async function sendAgentText(text, skillId) {
     const data = await call("nativeAgent:chat", request);
     applyChatPayload(data, memoryVersion);
     if (data && (data.intent === "skill" || data.intent === "triage")) {
-      const history = await call("nativeAgent:history");
-      paintHistory($("agent-history"), history && history.runs);
+      await refreshAgentHistory();
     }
   } finally {
     setAgentBusy(false);
@@ -33824,7 +34474,8 @@ async function loadAgent(options) {
     agentTurns = chat && Array.isArray(chat.turns) ? chat.turns : [];
     if (memoryVersion === agentMemoryVersion) applyAgentMemory((chat && chat.memory && chat.memory.notes) || "");
     const runs = history && Array.isArray(history.runs) ? history.runs : triage && triage.runs;
-    const payload = Object.assign({}, triage, { runs });
+    const proposals = history && Array.isArray(history.proposals) ? history.proposals : triage && triage.proposals;
+    const payload = Object.assign({}, triage, { runs, proposals });
     paintAgent(payload, "");
     agentLoaded = true;
     if (agentTab === "tools") loadStudio().catch(error => setAgentSkillStatus(error.message, true));
@@ -33841,7 +34492,7 @@ async function loadAgent(options) {
     if (!agentTriageLoad) agentTriageLoad = call("nativeAgent:triage", { source: "open" }).finally(() => { agentTriageLoad = null; });
     const fresh = await agentTriageLoad;
     if (gen !== agentGen || state.view !== "agent") return;
-    paintAgent(Object.assign({}, fresh, { runs }), "");
+    paintAgent(fresh, "");
   } catch (error) {
     if (gen === agentGen && state.view === "agent") paintAgent(agentPaintPayload, error.message || String(error));
     throw error;
@@ -35781,10 +36432,14 @@ function paintBotGrants(grants) {
   if (chooser) {
     const selected = chooser.value;
     chooser.replaceChildren();
+    const labelCounts = new Map();
+    for (const { label } of grants) labelCounts.set(label, (labelCounts.get(label) || 0) + 1);
     for (const grant of grants) {
       const option = document.createElement("option");
       option.value = grant.clientId;
-      option.textContent = `${grant.label} · ${botPlatformLabel(grant.platform)}`;
+      const identity = labelCounts.get(grant.label) > 1 ? ` · ${grant.clientId}` : "";
+      const status = grant.revokedAt ? " (revoked)" : grant.expired ? " (expired)" : "";
+      option.textContent = `${grant.label} · ${botPlatformLabel(grant.platform)}${identity}${status}`;
       chooser.append(option);
     }
     if (grants.some(grant => grant.clientId === selected)) chooser.value = selected;
@@ -35943,24 +36598,148 @@ function paintBotDrafts(rows) {
   }
 }
 
-function paintBotAudit(rows) {
+let lastBotAuditRows = [];
+const botAuditActions = {
+  "bridge.describe": "Describe bridge capabilities",
+  "accounts.list": "List granted mailboxes",
+  "health.get": "Check sync health",
+  "mail.list_cached": "List cached mail",
+  "mail.get_cached": "Read cached message",
+  "mail.search_cached": "Search cached mail",
+  "mail.attachment.get": "Read cached attachment metadata",
+  "agent.proposals.list": "List pending proposals",
+  "draft.proposals.list": "List draft proposals",
+  "draft.proposals.create": "Create draft proposal",
+  "draft.proposals.submit": "Submit draft proposal",
+  "mail.mark_read": "Mark read or unread",
+  "mail.archive": "Archive message",
+  "mail.trash": "Move message to Trash",
+  "mail.send": "Send mail",
+  "mail.archive_batch": "Archive messages",
+  "mail.mark_read_batch": "Mark messages read or unread",
+  "proactive.mail_digest": "Proactive webhook delivery",
+};
+
+function botAuditOutcome(operation, code) {
+  if (/(^|_)(?:HTTP[_ ])?202$/.test(code)) {
+    return ["unverified", code === "HERMES_HTTP_202" ? botDeliveryResult(code) : "HTTP 202 accepted for handling; agent completion unverified"];
+  }
+  if (operation === "proactive.mail_digest") {
+    if (/^HERMES_HTTP_2\d\d$/.test(code)) return ["unverified", botDeliveryResult(code)];
+    if (!code || code === "OK" || /^(?:(?:WEBHOOK_)?HTTP[_ ])?2\d\d$/.test(code)) {
+      return ["unverified", botDeliveryResult("OK")];
+    }
+  }
+  if (code === "PENDING" || /_(UNKNOWN|UNCONFIRMED)$/.test(code)) {
+    return ["unverified", `Outcome unverified — check receipts above (${code})`];
+  }
+  if (code && code !== "OK") {
+    const labels = {
+      UNAUTHORIZED: "Authentication rejected",
+      FORBIDDEN: "Permission denied",
+      RATE_LIMITED: "Rate limit reached",
+      BODY_NOT_CACHED: "Body not downloaded locally",
+      INVALID_REQUEST: "Invalid request",
+      SEND_REJECTED: "Send rejected",
+      STATE_UNAVAILABLE: "Local state unavailable",
+    };
+    return ["failed", `${Object.hasOwn(labels, code) ? labels[code] : "Failed"} (${code})`];
+  }
+  const write = /^(draft\.proposals\.(create|submit)|mail\.(mark_read|archive|trash|send|mark_read_batch|archive_batch))$/.test(operation);
+  return ["routine", write ? "Accepted locally — check receipts above for mailbox confirmation (OK)" : "Completed from local cache (OK)"];
+}
+
+function paintBotAudit(rows, access = state.botAccess) {
+  lastBotAuditRows = rows || [];
   const list = $("bot-audit");
   if (!list || typeof list.replaceChildren !== "function") return;
-  list.replaceChildren();
-  const items = rows || [];
-  if (!items.length) {
+  const botFilter = $("bot-audit-filter-bot");
+  const outcome = $("bot-audit-filter-outcome")?.value || "";
+  const selected = botFilter?.value || "";
+  const grants = access?.grants || [];
+  const labelCounts = new Map();
+  for (const grant of grants) {
+    const label = (grant.label || "").trim();
+    labelCounts.set(label, (labelCounts.get(label) || 0) + 1);
+  }
+  const bots = new Map([["", "All bots"]]);
+  for (const grant of grants) {
+    if (!grant.clientId) continue;
+    const label = (grant.label || "").trim();
+    const status = grant.revokedAt ? "revoked" : grant.expired ? "expired" : "active";
+    const suffix = labelCounts.get(label) > 1 ? ` (${status} · ${grant.clientId.slice(0, 8)})` : "";
+    bots.set(grant.clientId, `${label} · ${botPlatformLabel(grant.platform)}${suffix}`);
+  }
+  const unattributed = "__unattributed__";
+  for (const row of lastBotAuditRows) {
+    const id = row?.clientId || unattributed;
+    if (id !== unattributed && !bots.has(id)) bots.set(id, `Deleted bot (${id.slice(0, 8)})`);
+  }
+  if (selected === unattributed || lastBotAuditRows.some(row => !row?.clientId)) {
+    bots.set(unattributed, "Unattributed (legacy entries)");
+  }
+  const bot = bots.has(selected) ? selected : "";
+  if (botFilter) {
+    botFilter.replaceChildren();
+    for (const [id, label] of bots) {
+      const option = document.createElement("option");
+      option.value = id;
+      option.textContent = label;
+      botFilter.append(option);
+    }
+    botFilter.value = bot;
+  }
+
+  const accounts = new Map((access?.accounts || []).map(account => [account.accountId, account.email || account.displayName]));
+  const filtered = [];
+  for (const row of lastBotAuditRows) {
+    const id = row?.clientId || unattributed;
+    if (bot && id !== bot) continue;
+    const operation = row?.operation || "call";
+    const [bucket, result] = botAuditOutcome(operation, row?.code || "");
+    if (outcome === "attention" ? bucket === "routine" : outcome && outcome !== bucket) continue;
+    const action = Object.hasOwn(botAuditActions, operation) ? `${botAuditActions[operation]} (${operation})` : operation;
+    const name = id === unattributed ? "Unattributed (legacy entry)" : bots.get(id);
+    const accountId = row?.accountId;
+    const address = accounts.get(accountId);
+    const mailbox = !accountId ? "no mailbox" : address && address !== accountId ? `${address} (${accountId})` : accountId;
+    const time = Number.isNaN(Date.parse(row?.at)) ? row?.at || "Time not recorded" : shownWhen(new Date(row.at));
     const item = document.createElement("li");
-    item.textContent = "No recent bot calls.";
+    const audit = row?.auditId ? `${row.auditId} · ` : "";
+    item.textContent = `${audit}${time} · ${name} · ${action} · ${result} · ${mailbox}`;
+    filtered.push({ bucket, item, time });
+  }
+
+  const count = lastBotAuditRows.length;
+  const caption = $("bot-audit-window");
+  if (caption) caption.textContent = count
+    ? `${filtered.length} matching of ${count} recent calls (window: latest 8 entries).`
+    : "Showing up to the latest 8 recent calls on this computer.";
+  list.replaceChildren();
+  if (!filtered.length) {
+    const item = document.createElement("li");
+    item.textContent = count ? "No matches in current window (latest 8 recent calls)." : "No recent bot calls.";
     list.append(item);
     return;
   }
-  for (const row of items) {
-    const item = document.createElement("li");
-    const audit = row.auditId ? `${row.auditId} · ` : "";
-    const result = row.operation === "proactive.mail_digest" ? botDeliveryResult(row.code) : row.code || "ok";
-    item.textContent = `${audit}${row.at || ""} · ${row.operation || "call"} · ${result} · ${row.accountId || "no account"}`;
-    list.append(item);
+  const routineRows = filtered.filter(row => row.bucket === "routine");
+  if (outcome === "routine" || routineRows.length < 2) {
+    list.append(...filtered.map(row => row.item));
+    return;
   }
+  list.append(...filtered.filter(row => row.bucket !== "routine").map(row => row.item));
+  const group = document.createElement("li");
+  group.className = "bot-audit-routine-group";
+  const details = document.createElement("details");
+  details.className = "settings-disclosure";
+  details.id = "bot-audit-routine-fold";
+  const summary = document.createElement("summary");
+  summary.textContent = `Routine completed calls (${routineRows.length}) · latest ${routineRows[0].time}`;
+  const routineList = document.createElement("ul");
+  routineList.append(...routineRows.map(row => row.item));
+  details.append(summary, routineList);
+  group.append(details);
+  list.append(group);
 }
 
 function paintBotSends(rows) {
@@ -36023,6 +36802,116 @@ function botMcpConfiguration(access, selectedId, nodeCommand, tokenFile) {
   return { mcpServers: { "morrow-mail": { command, args } } };
 }
 
+function botCapabilityTierSummary(capabilities) {
+  const writes = capabilities.filter(cap => ["mail.read_state.write", "mail.archive", "mail.trash", "mail.send"].includes(cap));
+  const drafts = capabilities.includes("draft.proposals.create");
+  if (writes.length) {
+    const reads = botPermissionNames(capabilities.filter(cap => cap.endsWith(".read")));
+    const actions = botPermissionNames(writes).replace("send mail as you", "send mail immediately as you");
+    return `Write-enabled · Can ${actions}.${reads ? ` Can also read ${reads}.` : ""}${drafts ? " Draft proposals require desktop review." : ""}`;
+  }
+  const names = botPermissionNames(capabilities);
+  return drafts
+    ? `Read + inert draft proposals · ${names}. Draft proposals require desktop review. Direct mail changes and sends are blocked.`
+    : `Read-only · ${names}. Draft creation, mail changes and sends are blocked.`;
+}
+
+function buildBotMcpReadiness(access, selectedId, configFormat) {
+  const grant = access.grants?.find(row => row.clientId === selectedId);
+  let selected = "None. Create a bot in step 1 (Create bot).";
+  if (grant) {
+    const label = `${grant.label} · ${botPlatformLabel(grant.platform)}`;
+    const expiry = shownWhen(new Date(grant.expiry?.expiresAt)) || "Unknown time";
+    if (grant.revokedAt) {
+      selected = `${label} · Revoked (${shownWhen(new Date(grant.revokedAt)) || "Unknown time"}). This bot cannot connect.`;
+    } else if (grant.expired) {
+      selected = `${label} · Expired (${expiry}). Create a new bot to connect.`;
+    } else {
+      selected = `${label} · Active (${grant.expiry?.kind === "never" ? "No expiry" : `Expires ${expiry}`})`;
+    }
+  }
+  const accounts = (grant?.accountIds || []).map(id => {
+    const account = access.accounts?.find(row => row.accountId === id);
+    return account ? account.email || account.displayName || id : `Disconnected mailbox (${id})`;
+  });
+  const listen = access.listen || {};
+  const mcp = access.mcp;
+  const switchStatus = access.available === false ? "Bot access storage is unavailable."
+    : access.enabled === true ? "On."
+    : access.enabled === false ? "Off. Turn on access in step 2 to allow MCP calls."
+    : "Local status has not loaded yet.";
+  let listener = access.enabled === undefined ? "Local status has not loaded yet."
+    : "Not listening yet. Open Turn on access to check the switch and active bots.";
+  if (listen.listening) {
+    listener = `Listening on ${listen.address || "127.0.0.1"}:${listen.port || 47831}.`;
+  } else if (listen.error === "port_in_use") {
+    listener = "Port conflict. Port 47831 is in use. Quit the conflicting program or restart Morrow, then retry in Turn on access.";
+  } else if (listen.error) {
+    listener = `Not listening (${listen.error}).`;
+  } else if (mcp?.launcherAvailable === false) {
+    listener = "Disabled in this standalone build (no MCP adapter).";
+  }
+  const adapter = !mcp?.launcherAvailable ? "MCP adapter unavailable."
+    : isNativeMcpInfo(mcp) ? "Native stdio adapter included. Node.js is unnecessary."
+    : `${mcp.sourceCheckout ? "Source" : "Bundled"} stdio adapter. Requires Node.js 20+.`;
+  const unverified = "External MCP client handshake, private secret-file existence, permissions and contents, and the external Node.js executable.";
+  return [
+    ["Selected bot", selected],
+    ["Granted mailboxes", accounts.join(", ") || "No mailboxes granted."],
+    ["Effective permissions", grant
+      ? botCapabilityTierSummary(grant.capabilities || []) + (grant.live ? "" : " These permissions are inactive.")
+      : "Choose a bot to see its permissions."],
+    ["Access switch on this computer", switchStatus],
+    ["Local listener (127.0.0.1:47831)", listener],
+    ["MCP adapter & config format", `${adapter} ${configFormat}`],
+    ["Not checked", unverified],
+  ];
+}
+
+function paintBotMcpReadiness(configFormat) {
+  const list = $("bot-mcp-readiness-list");
+  if (!list) return;
+  const access = state.botAccess || {};
+  list.replaceChildren();
+  for (const [label, value] of buildBotMcpReadiness(access, $("bot-setup-client").value, configFormat)) {
+    const row = document.createElement("div");
+    const term = document.createElement("dt");
+    const detail = document.createElement("dd");
+    term.textContent = label;
+    detail.textContent = value;
+    row.append(term, detail);
+    list.append(row);
+  }
+  $("bot-mcp-open-local").hidden = access.enabled !== false && !!access.listen?.listening;
+  $("bot-mcp-readiness-summary").textContent = access.checkedAt
+    ? `Local status checked at ${shownWhen(new Date(access.checkedAt))}.`
+    : "Showing local status from Settings. Use the check to refresh it.";
+}
+
+async function checkBotMcpReadiness() {
+  const version = botAccessVersion;
+  const check = $("bot-mcp-check-readiness");
+  const summary = $("bot-mcp-readiness-summary");
+  check.disabled = true;
+  summary.textContent = "Checking local MCP readiness…";
+  try {
+    const data = await call("bot:getAccess", {
+      mode: "readiness",
+      clientId: $("bot-setup-client").value || "",
+    });
+    if (version !== botAccessVersion || botMutationCount > 0) {
+      summary.textContent = "Bot settings changed during the check. Check again for current readiness.";
+      return;
+    }
+    const { available, enabled, installationId, bindHost, port, listen, mcp, accounts, grants, checkedAt } = data;
+    paintBotAccess({ ...state.botAccess, available, enabled, installationId, bindHost, port, listen, mcp, accounts, grants, checkedAt });
+  } catch (error) {
+    summary.textContent = `Could not check local MCP readiness. ${error.message}`;
+  } finally {
+    check.disabled = false;
+  }
+}
+
 function paintBotMcp() {
   const config = $("bot-mcp-config"), status = $("bot-mcp-status"), button = $("bot-mcp-copy");
   if (!config || !status || !button) return;
@@ -36050,13 +36939,21 @@ function paintBotMcp() {
       launcher.textContent = `${info.sourceCheckout ? "Source-checkout adapter (npm ci required)" : "Adapter included with this installed app"}: ${info.launcherPath}. A separate Node.js 20+ runtime is required; its availability is not checked.`;
     }
   }
+  const tokenPath = $("bot-mcp-token-file").value;
+  let configFormat = "Config snippet valid and ready to copy.";
   try {
-    const value = botMcpConfiguration(state.botAccess, $("bot-setup-client").value, nodeInput ? nodeInput.value : "", $("bot-mcp-token-file").value);
+    const value = botMcpConfiguration(state.botAccess, $("bot-setup-client").value, nodeInput ? nodeInput.value : "", tokenPath);
     config.textContent = JSON.stringify(value, null, 2); button.disabled = false;
     status.textContent = isNativeMcp
       ? "Configuration ready (zero-Node native adapter). Your MCP client launches this binary over local stdio while Morrow is open with bot access listening."
       : "Configuration only; connection and Node runtime are not tested. Your client launches this on the Morrow computer.";
-  } catch (error) { config.textContent = ""; button.disabled = true; status.textContent = error.message; }
+  } catch (error) {
+    config.textContent = ""; button.disabled = true; status.textContent = error.message;
+    configFormat = !tokenPath.trim() && error.message.startsWith("Enter an absolute")
+      ? "Waiting for an absolute private secret-file path."
+      : error.message;
+  }
+  paintBotMcpReadiness(configFormat);
 }
 
 function paintBotAccess(data) {
@@ -36104,7 +37001,7 @@ function paintBotAccess(data) {
   paintBotGrants(grants);
   if (typeof paintBotMcp === "function") paintBotMcp();
   paintBotDrafts(access.draftsAvailable === false ? null : (access.drafts || []));
-  if (typeof paintBotAudit === "function") paintBotAudit(access.audit || []);
+  if (typeof paintBotAudit === "function") paintBotAudit(access.audit, access);
   if (typeof paintBotSends === "function") paintBotSends(access.sends || []);
   if (typeof paintBotMailActions === "function") paintBotMailActions(access.mailActions || [], access.mailActionsAvailable !== false);
   paintBotProbe(access);
@@ -36293,6 +37190,7 @@ function showBotSection(name) {
       if (motion && motion.fadePane) motion.fadePane(panel, "y");
     }
   }
+  if (name === "agent") paintBotMcp();
 }
 
 function botSetupChoice() {
@@ -36325,6 +37223,14 @@ function wireBotSections() {
 
 function wireBot() {
   wireBotSections();
+  $("bot-mcp-check-readiness")?.addEventListener("click", checkBotMcpReadiness);
+  $("bot-mcp-open-local")?.addEventListener("click", () => {
+    showBotSection("local");
+    $("bot-enabled")?.focus({ preventScroll: true });
+  });
+  for (const id of ["bot-audit-filter-bot", "bot-audit-filter-outcome"]) {
+    $(id)?.addEventListener("change", () => paintBotAudit(lastBotAuditRows));
+  }
   for (const id of ["bot-mcp-node", "bot-mcp-token-file"]) $(id)?.addEventListener("input", paintBotMcp);
   $("bot-setup-client")?.addEventListener("change", paintBotMcp);
   $("bot-mcp-copy")?.addEventListener("click", async () => {
@@ -37175,6 +38081,14 @@ function wire() {
     }
     if (field === "subject") syncComposeWindowTitle();
   });
+  for (const field of ["to", "cc", "bcc"]) {
+    for (const suffix of ["", "-entry"]) {
+      $("compose-" + field + suffix)?.addEventListener("input", () => closeComposeReplyScopePreview());
+    }
+  }
+  $("compose-reply-scope-toggle")?.addEventListener("click", previewComposeReplyScope);
+  $("compose-reply-scope-apply")?.addEventListener("click", applyComposeReplyScope);
+  $("compose-reply-scope-cancel")?.addEventListener("click", () => closeComposeReplyScopePreview(true));
   $("compose-subject").addEventListener("change", () => syncComposeWindowTitle());
   window.addEventListener("resize", () => {
     if (state.prefs?.layout) applyLayoutPanes(state.prefs.layout);
@@ -37250,6 +38164,7 @@ function wire() {
           return;
         }
         if (takeRecipientSuggestEscape()) return;
+        if (closeComposeReplyScopePreview(true)) return;
         if (composeAiOpen()) {
           dismissComposeAi().catch(() => {});
           return;
@@ -37927,6 +38842,7 @@ function wire() {
     });
   }
   $("compose").addEventListener("close", () => {
+    if (!$("compose").open) closeComposeReplyScopePreview();
     if (!$("compose").open) window.morrowComposeRecipientReview?.reset();
     if (!$("compose").open && composeCalendarPicker) cancelComposeCalendarSlots();
     if (!$("compose").open && state.composeInboxPicker) closeComposeInboxPicker();
@@ -37994,6 +38910,7 @@ function wire() {
     guard(confirmComposePreview);
   });
   $("compose-preview-cancel").addEventListener("click", () => cancelComposePreview());
+  $("compose-preview-newer-read").addEventListener("click", () => { void readComposePreviewNewerReply(); });
   $("compose-preview-attachment-ai")?.addEventListener("toggle", event => {
     if (event.currentTarget.open) void prepareComposePreviewAttachmentPromise();
     else resetComposePreviewAttachmentPromise();
@@ -38002,12 +38919,7 @@ function wire() {
   window.morrowComposeBccRoster?.wire(() => previewDraftState?.payload);
   $("compose-preview").addEventListener("close", (event) => {
     if (event.currentTarget.open) return;
-    previewDraftState = null;
-    window.morrowComposeRecipientReview?.close();
-    resetComposePreviewAttachmentPromise();
-    paintComposeAttachmentReview();
-    resetComposePreviewLinks();
-    window.morrowComposeBccRoster?.reset();
+    clearComposePreview();
   });
   wireDsnRedraft();
   $("undo-schedule").addEventListener("click", () => {

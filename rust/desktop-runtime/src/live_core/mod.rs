@@ -9,6 +9,7 @@ pub mod html;
 pub mod local_archive_read;
 pub(crate) mod mail_schema;
 pub mod recipient_index;
+pub(crate) mod skill_scheduler;
 pub mod updater;
 
 use std::{
@@ -638,6 +639,7 @@ pub(crate) struct LiveState {
     pub(crate) bg_accounts: HashMap<String, BgAccountSyncState>,
     pub(crate) notification_gate_since_ms: u64,
     pub(crate) last_notification_shown_ms: u64,
+    pub(crate) last_snooze_check_ms: Option<i64>,
     pub(crate) last_notification_status: Option<NotificationStatusState>,
     pub(crate) pending_notification_target: Option<NotificationTarget>,
     pub(crate) notification_targets: VecDeque<(String, NotificationTarget)>,
@@ -851,6 +853,8 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) idle_cancel: ImapIdleCancelHandle,
     bg_sync_thread: Arc<Option<ScheduledThreadGuard>>,
     idle_thread: Arc<Option<ImapIdleThreadGuard>>,
+    pub(crate) skill_schedule_wake: Arc<skill_scheduler::SkillScheduleWake>,
+    skill_schedule_thread: Arc<Option<skill_scheduler::SkillScheduleThreadGuard>>,
     pub(crate) updater_wake: Arc<updater::UpdaterWake>,
     updater_thread: Arc<Mutex<Option<UpdaterThreadGuard>>>,
     pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
@@ -896,6 +900,8 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             idle_cancel: self.idle_cancel.clone(),
             bg_sync_thread: Arc::clone(&self.bg_sync_thread),
             idle_thread: Arc::clone(&self.idle_thread),
+            skill_schedule_wake: Arc::clone(&self.skill_schedule_wake),
+            skill_schedule_thread: Arc::clone(&self.skill_schedule_thread),
             updater_wake: Arc::clone(&self.updater_wake),
             updater_thread: Arc::clone(&self.updater_thread),
             ai_http_client: Arc::clone(&self.ai_http_client),
@@ -1011,6 +1017,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 bg_accounts: HashMap::new(),
                 notification_gate_since_ms: now_ms,
                 last_notification_shown_ms: 0,
+                last_snooze_check_ms: None,
                 last_notification_status: None,
                 pending_notification_target: None,
                 notification_targets: VecDeque::new(),
@@ -1043,6 +1050,8 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_cancel: ImapIdleCancelHandle::default(),
             bg_sync_thread: Arc::new(None),
             idle_thread: Arc::new(None),
+            skill_schedule_wake: Arc::new(skill_scheduler::SkillScheduleWake::default()),
+            skill_schedule_thread: Arc::new(None),
             updater_wake: Arc::new(updater::UpdaterWake::default()),
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::new(Mutex::new(None)),
@@ -1149,6 +1158,17 @@ impl<E: PlatformEffects> LiveCore<E> {
                     handle: Mutex::new(Some(handle)),
                 }));
             }
+
+            let skill_core = core.clone_without_scheduler();
+            let skill_wake_ref = Arc::clone(&core.skill_schedule_wake);
+            if let Ok(handle) = thread::Builder::new()
+                .name("morrow-skill-scheduler".to_owned())
+                .spawn(move || skill_scheduler::skill_schedule_loop(skill_core))
+            {
+                core.skill_schedule_thread = Arc::new(Some(
+                    skill_scheduler::SkillScheduleThreadGuard::new(skill_wake_ref, handle),
+                ));
+            }
             core.ensure_updater_thread();
             core.sync_bot_controller();
         }
@@ -1189,6 +1209,8 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_cancel: self.idle_cancel.clone(),
             bg_sync_thread: Arc::new(None),
             idle_thread: Arc::new(None),
+            skill_schedule_wake: Arc::clone(&self.skill_schedule_wake),
+            skill_schedule_thread: Arc::new(None),
             updater_wake: Arc::clone(&self.updater_wake),
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::clone(&self.ai_http_client),
@@ -1274,6 +1296,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             self.notify_action_wake();
             self.notify_bg_sync_wake();
             self.notify_idle_wake();
+            self.notify_skill_schedule_wake();
             if self.live_sqlite {
                 if let Some(ref ctrl) = self.bot_controller {
                     ctrl.sync_state(&self.directory, bot_backend::make_host_mail_ops(self));
@@ -1308,6 +1331,7 @@ impl<E: PlatformEffects> LiveCore<E> {
         self.notify_action_wake();
         self.notify_bg_sync_wake();
         self.notify_idle_wake();
+        self.notify_skill_schedule_wake();
         self.sync_bot_controller();
     }
 
@@ -1374,6 +1398,14 @@ impl<E: PlatformEffects> LiveCore<E> {
 
     pub(crate) fn notify_idle_wake(&self) {
         self.idle_signal.notify_one();
+    }
+
+    pub(crate) fn notify_skill_schedule_wake(&self) {
+        self.skill_schedule_wake.notify();
+    }
+
+    pub(crate) fn cancel_in_flight_skill_schedule(&self) {
+        self.skill_schedule_wake.cancel_and_notify();
     }
 
     pub fn activate_notification(&self, notification_id: &str) -> bool {
@@ -2053,7 +2085,7 @@ impl<E: PlatformEffects> LiveCore<E> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(account_id) = removed_id {
-                ai_summary_translate::invalidate_account_translate_cache(self, account_id);
+                ai_summary_translate::invalidate_account_ai_tasks(self, account_id);
             }
         }
         reply
