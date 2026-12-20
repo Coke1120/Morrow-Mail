@@ -69,6 +69,47 @@ impl ShellLifecycle {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const READER_OPEN_SUPERSEDED_ERROR: &str = "Superseded by a newer reader request.";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const READER_OPEN_CLOSED_ERROR: &str = "Window closed";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn replace_pending_slot<T>(slot: &mut Option<T>, next: T) -> Option<T> {
+    slot.replace(next)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainClosePlan {
+    CancelUpdateAndCloseCompose,
+    AbortBeforeQuit,
+    WaitForActiveDialogs,
+    CloseMain,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn resolve_main_close(
+    pending_main_close: &mut bool,
+    pending_update_install: bool,
+    has_compose_windows: bool,
+    has_active_dialogs: bool,
+    allow_before_quit: impl FnOnce() -> bool,
+) -> MainClosePlan {
+    *pending_main_close = false;
+    if pending_update_install && has_compose_windows {
+        return MainClosePlan::CancelUpdateAndCloseCompose;
+    }
+    if !allow_before_quit() {
+        return MainClosePlan::AbortBeforeQuit;
+    }
+    if has_active_dialogs {
+        *pending_main_close = true;
+        return MainClosePlan::WaitForActiveDialogs;
+    }
+    MainClosePlan::CloseMain
+}
+
 fn is_safe_pdfjs_stem(stem: &str) -> bool {
     !stem.is_empty()
         && stem
@@ -290,5 +331,52 @@ mod tests {
             assert!(!strict_csp.contains("https:"));
             assert!(!strict_csp.contains("http:"));
         }
+    }
+
+    #[test]
+    fn replace_pending_slot_returns_superseded_request_for_settlement() {
+        let mut slot = None;
+        assert_eq!(replace_pending_slot(&mut slot, ("main", 1u64)), None);
+        assert_eq!(
+            replace_pending_slot(&mut slot, ("main", 2u64)),
+            Some(("main", 1u64))
+        );
+        assert_eq!(slot, Some(("main", 2u64)));
+        assert!(!READER_OPEN_SUPERSEDED_ERROR.is_empty());
+        assert_eq!(READER_OPEN_CLOSED_ERROR, "Window closed");
+    }
+
+    #[test]
+    fn resolve_main_close_clears_pending_flag_on_early_returns() {
+        let mut pending_main_close = true;
+        let mut before_quit_called = false;
+        assert_eq!(
+            resolve_main_close(&mut pending_main_close, true, true, false, || {
+                before_quit_called = true;
+                true
+            }),
+            MainClosePlan::CancelUpdateAndCloseCompose
+        );
+        assert!(!pending_main_close);
+        assert!(!before_quit_called);
+
+        pending_main_close = true;
+        assert_eq!(
+            resolve_main_close(&mut pending_main_close, false, false, false, || false),
+            MainClosePlan::AbortBeforeQuit
+        );
+        assert!(!pending_main_close);
+
+        assert_eq!(
+            resolve_main_close(&mut pending_main_close, false, false, true, || true),
+            MainClosePlan::WaitForActiveDialogs
+        );
+        assert!(pending_main_close);
+
+        assert_eq!(
+            resolve_main_close(&mut pending_main_close, false, false, false, || true),
+            MainClosePlan::CloseMain
+        );
+        assert!(!pending_main_close);
     }
 }

@@ -925,6 +925,23 @@ pub fn plan_reveal_saved_action(
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+pub const REVEAL_UNAVAILABLE_ERROR: &str =
+    "This save location is no longer available. The file may have moved or changed.";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const ATTACHMENT_OPEN_FAILED_ERROR: &str = "That attachment could not be opened.";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn shell_action_error_message(channel: &str) -> &'static str {
+    if matches!(
+        channel,
+        "mail:revealSavedAttachment" | "mail:exportLocalMessage"
+    ) {
+        REVEAL_UNAVAILABLE_ERROR
+    } else {
+        ATTACHMENT_OPEN_FAILED_ERROR
+    }
+}
+
 pub fn resolve_reveal_saved_reply(
     reply: &mut Value,
     saved_locations: &SavedLocationLru,
@@ -944,9 +961,7 @@ pub fn resolve_reveal_saved_reply(
         None
     };
     if planned.is_none() {
-        let mut err = dialog_error_envelope(
-            "This save location is no longer available. The file may have moved or changed.",
-        );
+        let mut err = dialog_error_envelope(REVEAL_UNAVAILABLE_ERROR);
         reply["value"] = err["value"].take();
     }
     planned
@@ -1921,6 +1936,22 @@ mod tests {
         assert_eq!(
             tracker.cleanup_on_exit(|_| true, || {}, Duration::from_secs(1)),
             2
+        );
+    }
+
+    #[test]
+    fn shell_action_error_message_matches_reveal_channels_for_eml_and_attachments() {
+        assert_eq!(
+            shell_action_error_message("mail:revealSavedAttachment"),
+            REVEAL_UNAVAILABLE_ERROR
+        );
+        assert_eq!(
+            shell_action_error_message("mail:exportLocalMessage"),
+            REVEAL_UNAVAILABLE_ERROR
+        );
+        assert_eq!(
+            shell_action_error_message("mail:openAttachmentExternally"),
+            ATTACHMENT_OPEN_FAILED_ERROR
         );
     }
 }
