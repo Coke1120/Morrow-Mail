@@ -3902,10 +3902,15 @@ assert.ok(
 for (const readerOnly of ["./timeline.js", "./forward-originals.js", "./sent-followup.js", "./eml-export.js"]) {
   assert.ok(!composeScripts.includes(readerOnly), `Compose role must skip ${readerOnly}`);
 }
-for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js"]) {
+for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js", "./selection-digest.js"]) {
   assert.ok(!readerScripts.includes(mainOnly), `Reader role must skip main-only script ${mainOnly}`);
   assert.ok(!composeScripts.includes(mainOnly), `Compose role must skip main-only script ${mainOnly}`);
 }
+assert.ok(
+  mainScripts.indexOf("./selection-digest.js") >= 0
+  && mainScripts.indexOf("./selection-digest.js") < mainScripts.indexOf("./app.js"),
+  "Main role must load ./selection-digest.js before ./app.js",
+);
 assert.deepStrictEqual(translateScripts, ["../shared/translate-lang.js", "./app.js"], "Translate role must load translate-lang and ./app.js beyond the role/loader scripts");
 assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: { window: "reader" } } }, null), "reader");
 assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: {} } }, { location: { search: "?role=compose" } }), "compose");

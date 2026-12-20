@@ -767,7 +767,40 @@ function openLocalMessageMenu(messages, x, y, origin, selection, readerBody) {
     const sources = messages.map(({ id, folderId }) => ({ id, folderId }));
     appendMenuAction(menu, "Forward as attachments…", () => openForwardOriginals(sources, view), reason);
   }
+  if (selection && messages.length >= 2) appendSelectionDigestAction(menu, messages, selection);
   placeMenu(menu, x, y, origin);
+}
+
+function openDigestSourceMessage(source) {
+  if (!source || !source.accountId || source.emailId == null) return;
+  const seed = { accountId: String(source.accountId), messageId: String(source.emailId) };
+  if (effectiveMailViewLayout() === "window") {
+    if (typeof api?.openReaderWindow === "function") {
+      api.openReaderWindow(seed).catch(error => showStatus(error instanceof Error ? error.message : String(error), true));
+    }
+    return;
+  }
+  if (state.view !== "mail" && typeof setView === "function") setView("mail");
+  openMessage(seed.messageId, true, false, false, { source: { id: seed.messageId, accountId: seed.accountId } })
+    .catch(error => showStatus(error instanceof Error ? error.message : String(error), true));
+}
+
+function appendSelectionDigestAction(menu, messages, selection, current) {
+  if (isReaderWindow() || !window.morrowSelectionDigest) return;
+  const reason = window.morrowSelectionDigest.disabledReason(messages, selection);
+  const snapshot = messages.map(row => ({ ...row }));
+  appendMenuAction(menu, "Summarize selected", () => {
+    if (typeof current === "function" && !current()) return;
+    window.morrowSelectionDigest.start(snapshot, {
+      selection,
+      call,
+      layout: effectiveMailViewLayout(),
+      getLayout: effectiveMailViewLayout,
+      bodyIdentity,
+      onOpenSource: openDigestSourceMessage,
+      onOpenAiSettings: openAiSetup,
+    });
+  }, reason);
 }
 
 function openForwardOriginals(sources, view) {
@@ -5105,6 +5138,7 @@ function applyMailView() {
   if (previous !== layout) {
     syncMailListMinimum();
     if ($("selection-bar")) placeSelectionBar($("selection-bar"));
+    window.morrowSelectionDigest?.place?.(layout);
   }
   if (moving) {
     const restore = mailViewScroll.get(layout) || position;
@@ -18655,6 +18689,7 @@ function openSelectionMenu(x, y, origin) {
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(messages));
   appendMenuAction(menu, "Archive", context.run((rows, current) => contextRemoval(rows, "archive", current)));
   appendEmlExportAction(menu, messages, { ids: state.selectedIds.slice(), view: mailboxViewKey() }, context.current);
+  appendSelectionDigestAction(menu, messages, { ids: state.selectedIds.slice(), view: mailboxViewKey() }, context.current);
   if (oneAccount && model.outlook.length) appendMenuAction(menu, "Move in Outlook…", context.run((rows, current) => openContextMove(rows, current, "outlook")));
   appendMenuAction(menu, "Clear selection", () => commitSelection(clearListSelection()));
   if (model.note && !model.add.length && !model.remove.length && !model.outlook.length) {
@@ -19766,6 +19801,7 @@ function pumpBodyRefreshes() {
 function acceptBodyAccounts(accounts) {
   const previous = new Map(state.accounts.map(account => [account.id, account.bodyEpoch || 0]));
   state.accounts = Array.isArray(accounts) ? accounts : [];
+  window.morrowSelectionDigest?.pruneRemovedAccounts?.(state.accounts.map(account => account.id));
   if (state.composeMeta) {
     syncComposeCalendarSlots();
     syncComposeReplyScope();
@@ -20207,6 +20243,7 @@ function onAccountsUpdated(payload) {
   const accounts = payload && Array.isArray(payload.accounts) ? payload.accounts : null;
   if (accounts) {
     acceptBodyAccounts(accounts);
+    window.morrowSelectionDigest?.pruneRemovedAccounts?.(accounts.map(account => account.id));
     rememberSelection(preferred);
     renderAccounts();
     syncRemove();
