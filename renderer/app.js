@@ -463,6 +463,7 @@ let brainSkillCache = {};
 let brainCategoriesReady = false;
 let calendarGen = 0;
 let agentGen = 0;
+let agentHistoryGen = 0;
 let agentChatBusy = false;
 let agentTurns = [];
 let agentPaintPayload = null;
@@ -9025,7 +9026,37 @@ function senderRowTimestamp(row) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function compareSenderRowIds(a, b) {
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  if (sa === sb) return 0;
+  if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+    const ba = BigInt(sa);
+    const bb = BigInt(sb);
+    if (ba !== bb) return ba > bb ? 1 : -1;
+  }
+  return sa > sb ? 1 : -1;
+}
+
+function senderKeepLatestUnavailableReason(shown) {
+  const rows = Array.isArray(shown) ? shown : shownEmails();
+  const total = Number.isFinite(state.listTotal) && state.listTotal >= rows.length ? state.listTotal : rows.length;
+  const offset = Number.isFinite(state.listOffset) ? state.listOffset : 0;
+  const paginated = total > rows.length || offset > 0;
+  if (!paginated) return "";
+  const sortBy = state.listSort?.sortBy || "date";
+  const sortDir = state.listSort?.sortDirection || "desc";
+  if (sortBy === "date" && sortDir === "desc" && offset === 0) return "";
+  return "Switch to page 1 sorted by Date (newest first) to keep the latest message.";
+}
+
 function selectSenderKeepLatest() {
+  const unavailable = senderKeepLatestUnavailableReason();
+  if (unavailable) {
+    commitSelection(clearListSelection());
+    showStatus(unavailable);
+    return;
+  }
   const eligible = senderFilterEligibleRows();
   if (eligible.length <= 1) {
     commitSelection(clearListSelection());
@@ -9037,7 +9068,7 @@ function selectSenderKeepLatest() {
   for (let i = 1; i < eligible.length; i += 1) {
     const row = eligible[i];
     const ts = senderRowTimestamp(row);
-    if (ts > latestTs || (ts === latestTs && String(row.id) > String(latest.id))) {
+    if (ts > latestTs || (ts === latestTs && compareSenderRowIds(row.id, latest.id) > 0)) {
       latest = row;
       latestTs = ts;
     }
@@ -9097,14 +9128,20 @@ function paintSenderFilterBar(shown) {
   const rows = Array.isArray(shown) ? shown : [];
   const total = Number.isFinite(state.listTotal) && state.listTotal >= rows.length ? state.listTotal : rows.length;
   const label = $("sender-filter-label");
+  const eligible = senderFilterEligibleRows();
+  const keepLatestReason = senderKeepLatestUnavailableReason(rows);
   if (label) {
-    label.textContent = total > rows.length
+    const base = total > rows.length
       ? `From: ${sender} (showing ${rows.length} of ${total})`
       : `From: ${sender} (${total})`;
+    label.textContent = keepLatestReason ? `${base} — ${keepLatestReason}` : base;
   }
-  const eligible = senderFilterEligibleRows();
   const keepLatest = $("sender-keep-latest");
-  if (keepLatest) keepLatest.disabled = eligible.length <= 1;
+  if (keepLatest) {
+    keepLatest.disabled = eligible.length <= 1 || !!keepLatestReason;
+    if (keepLatestReason) keepLatest.title = keepLatestReason;
+    else keepLatest.removeAttribute("title");
+  }
   const keepUnread = $("sender-keep-unread");
   if (keepUnread) keepUnread.disabled = eligible.length === 0;
 }
@@ -32021,6 +32058,11 @@ function paintProposals(root, proposals, append) {
   const pending = pendingMoveProposals(proposals);
   const visible = pending.filter(item => !suggestionSuppressed(item.labelName || "Filing"));
   const rows = filter ? pending.filter(item => item.runId === filter) : visible;
+  if (agentReview && filter && !rows.length && pending.length > 0) {
+    activeProposalRunFilter = "";
+    paintProposals(root, proposals, append);
+    return;
+  }
   const runLabel = (runId) => {
     if (!agentReview || !runId) return "";
     const run = latestAgentRuns.find(item => item.id === runId);
@@ -32430,6 +32472,7 @@ function paintHistory(root, runs, proposals) {
 }
 
 function paintAgentHistory(data) {
+  if (Array.isArray(data?.runs) || Array.isArray(data?.proposals)) agentHistoryGen += 1;
   if (Array.isArray(data?.runs)) latestAgentRuns = data.runs;
   if (Array.isArray(data?.proposals)) {
     latestAgentProposals = data.proposals;
@@ -32444,7 +32487,10 @@ function paintAgentHistory(data) {
 }
 
 async function refreshAgentHistory() {
-  paintAgentHistory(await call("nativeAgent:history"));
+  const gen = ++agentHistoryGen;
+  const data = await call("nativeAgent:history");
+  if (gen !== agentHistoryGen) return;
+  paintAgentHistory(data);
   paintThread();
 }
 
@@ -33290,7 +33336,7 @@ function paintDryRunPreview(root, data) {
         peek.textContent = "Peek";
         peek.setAttribute("aria-label", "Peek " + String(item.subject || "message"));
         peek.addEventListener("click", () => {
-          peekMessage(String(item.messageId), false).catch((e) => showStatus(e instanceof Error ? e.message : String(e), true));
+          peekMessage(String(item.messageId), false, item.accountId ? String(item.accountId) : "").catch((e) => showStatus(e instanceof Error ? e.message : String(e), true));
         });
         row.appendChild(peek);
       }
@@ -34951,6 +34997,7 @@ async function saveAgentMemory() {
 async function loadAgent(options) {
   const quiet = options?.overlay === false || (options?.overlay !== true && agentLoaded);
   const gen = ++agentGen;
+  const historyGen = agentHistoryGen;
   const memoryVersion = agentMemoryVersion;
   const hold = (on) => {
     if (gen !== agentGen) return;
@@ -34968,8 +35015,9 @@ async function loadAgent(options) {
     if (gen !== agentGen || state.view !== "agent") return;
     agentTurns = chat && Array.isArray(chat.turns) ? chat.turns : [];
     if (memoryVersion === agentMemoryVersion) applyAgentMemory((chat && chat.memory && chat.memory.notes) || "");
-    const runs = history && Array.isArray(history.runs) ? history.runs : triage && triage.runs;
-    const proposals = history && Array.isArray(history.proposals) ? history.proposals : triage && triage.proposals;
+    const staleHistory = historyGen !== agentHistoryGen;
+    const runs = staleHistory ? latestAgentRuns : (history && Array.isArray(history.runs) ? history.runs : triage && triage.runs);
+    const proposals = staleHistory ? latestAgentProposals : (history && Array.isArray(history.proposals) ? history.proposals : triage && triage.proposals);
     const payload = Object.assign({}, triage, { runs, proposals });
     paintAgent(payload, "");
     agentLoaded = true;
