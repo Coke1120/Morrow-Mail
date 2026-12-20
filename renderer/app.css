@@ -5205,6 +5205,37 @@ button.attachment-name:hover { text-decoration: underline; }
 .message-summary-controls { margin-top: 6px; }
 .message-summary-controls:not(:has(> button:not([hidden]))) { display: none; }
 
+.selection-digest {
+  flex: none;
+  max-height: min(38vh, 320px);
+  overflow-y: auto;
+  margin: 8px 12px;
+  padding: 10px 12px;
+}
+.selection-digest-heading { gap: 8px; }
+.selection-digest-meta { margin: 0; font-size: 12px; }
+.selection-digest-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.selection-digest-actions button[hidden] { display: none; }
+.selection-digest-bullets li { line-height: 1.45; }
+.selection-digest-link {
+  display: inline-flex;
+  align-items: center;
+  margin: 2px 4px 2px 2px;
+  padding: 2px 8px;
+  min-height: 24px;
+  font-size: 12px;
+  line-height: 1.25;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.selection-digest-link:hover { background: var(--hover, var(--selected)); }
+.selection-digest-link:focus-visible { outline: 2px solid var(--accent, var(--ink)); outline-offset: 1px; }
+
 .sr {
   position: absolute;
   width: 1px;
