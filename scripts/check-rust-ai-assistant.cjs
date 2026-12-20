@@ -32,7 +32,11 @@ async function run() {
     "test", "--locked", "--manifest-path", manifest, "--lib",
   ], { encoding: "utf8", env: cleanEnv, timeout: 120_000 });
   assert.ifError(ipcResult.error);
-  assert.equal(ipcResult.status, 0, ipcResult.stderr || ipcResult.stdout);
+  const ipcOutput = [
+    ipcResult.stdout ? `--- stdout ---\n${ipcResult.stdout.trimEnd()}` : "",
+    ipcResult.stderr ? `--- stderr ---\n${ipcResult.stderr.trimEnd()}` : "",
+  ].filter(Boolean).join("\n");
+  assert.equal(ipcResult.status, 0, ipcOutput || `cargo test exited with ${ipcResult.status}`);
 
   for (const requiredTest of [
     "ipc::tests::all_43_channels_consent_block_loopback_and_learning",
