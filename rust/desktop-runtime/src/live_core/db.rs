@@ -1473,6 +1473,22 @@ pub fn register_sqlite_functions(db: &Connection) -> rusqlite::Result<()> {
         },
     )?;
     db.create_scalar_function(
+        "morrow_has_sender",
+        3,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let Some(target) = ctx.get_raw(2).as_str_or_null()?.filter(|s| !s.is_empty()) else {
+                return Ok(0_i64);
+            };
+            let from_addr = ctx.get_raw(0).as_str_or_null()?;
+            let from_address = ctx.get_raw(1).as_str_or_null()?;
+            let matches = |raw: Option<&str>| -> bool {
+                raw.is_some_and(|s| literal_contains_folded(s, target) && bare_address(s) == target)
+            };
+            Ok(i64::from(matches(from_address) || matches(from_addr)))
+        },
+    )?;
+    db.create_scalar_function(
         "morrow_list_contains",
         2,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
@@ -3838,6 +3854,7 @@ pub(crate) fn handle_list_from_cache_with_db(
         filter_attachments: Option<bool>,
         list_filter: Option<String>,
         exact_recipient: Option<ExactRecipientQuery>,
+        exact_sender: Option<String>,
         retain_ids: Option<Vec<String>>,
         known_total: Option<i64>,
         reveal_id: Option<String>,
@@ -3887,6 +3904,12 @@ pub(crate) fn handle_list_from_cache_with_db(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let exact_sender_raw = query
+        .exact_sender
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let reveal_id = query
         .reveal_id
         .as_deref()
@@ -3911,7 +3934,7 @@ pub(crate) fn handle_list_from_cache_with_db(
     let mut is_snooze_sensitive_scope = false;
 
     let filter_key = format!(
-        "u={};tm={};att={};lf={};er={}:{};ret={}",
+        "u={};tm={};att={};lf={};er={}:{};es={};ret={}",
         u8::from(filter_unread),
         u8::from(filter_to_me),
         u8::from(filter_attachments),
@@ -3926,6 +3949,7 @@ pub(crate) fn handle_list_from_cache_with_db(
             .as_ref()
             .and_then(|e| e.address.as_deref())
             .unwrap_or(""),
+        exact_sender_raw.as_deref().unwrap_or(""),
         retain_id.as_deref().unwrap_or(""),
     );
 
@@ -4344,6 +4368,45 @@ pub(crate) fn handle_list_from_cache_with_db(
         }
     }
 
+    if let Some(raw_sender) = exact_sender_raw.as_deref() {
+        let target = bare_address(raw_sender);
+        if target.is_empty() {
+            where_parts.push("0 = 1".to_owned());
+        } else {
+            if cached.has_fts && cached.check_fts_doc_complete() {
+                let tokens = inspect_terms(&target).tokens;
+                if tokens.len() == 1 {
+                    let pt = push_param(&mut bindings, tokens[0].clone().into());
+                    where_parts.push(format!(
+                        "id IN (SELECT message_id FROM main.message_fts WHERE field = 'sender' AND term = {pt})"
+                    ));
+                } else if !tokens.is_empty() {
+                    let mut fts_sub = String::new();
+                    for (idx, tok) in tokens.iter().take(8).enumerate() {
+                        let pt = push_param(&mut bindings, tok.clone().into());
+                        if idx > 0 {
+                            fts_sub.push_str(" INTERSECT ");
+                        }
+                        let _ = write!(
+                            fts_sub,
+                            "SELECT message_id FROM main.message_fts WHERE field = 'sender' AND term = {pt}"
+                        );
+                    }
+                    where_parts.push(format!("id IN ({fts_sub})"));
+                }
+            }
+            let from_address_expr = if cols.has_from_address {
+                "from_address"
+            } else {
+                "NULL"
+            };
+            let pt = push_param(&mut bindings, target.into());
+            where_parts.push(format!(
+                "morrow_has_sender(from_addr, {from_address_expr}, {pt}) = 1"
+            ));
+        }
+    }
+
     if let Some(raw_filter) = list_filter_raw.as_deref() {
         let folded = fold_nfc_lower(raw_filter);
         let pn = push_param(&mut bindings, folded.into());
@@ -4396,7 +4459,8 @@ pub(crate) fn handle_list_from_cache_with_db(
         .as_ref()
         .and_then(|exact| exact.address.as_deref())
         .is_some_and(|addr| !addr.trim().is_empty());
-    let has_expensive_filter = list_filter_raw.is_some() || has_exact_recipient;
+    let has_expensive_filter =
+        list_filter_raw.is_some() || has_exact_recipient || exact_sender_raw.is_some();
     let (snooze_now_iso, next_snooze_until, has_any_snooze_row, snooze_probe_ok) =
         if caps.has_snooze && is_snooze_sensitive_scope {
             cached
@@ -8348,5 +8412,193 @@ mod inbox_attachment_review_tests {
             "expired snooze must invalidate count_cache immediately with zero stale count"
         );
         assert_eq!(cache.count_cache[0].1.valid_until_iso, None);
+    }
+}
+
+#[cfg(test)]
+mod exact_sender_tests {
+    use super::*;
+
+    fn seed_exact_sender_db(with_fts: bool) -> CachedDb {
+        let conn = Connection::open_in_memory().unwrap();
+        register_sqlite_functions(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL,
+                imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL,
+                smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL,
+                delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL,
+                display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap',
+                auth_kind TEXT NOT NULL DEFAULT 'password', gmail_generation INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT,
+                uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+                synced_at INTEGER, provider_id TEXT, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '',
+                snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+                from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]',
+                cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+                date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL,
+                unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+                is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1,
+                body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT,
+                disposition_json TEXT, gmail_id TEXT);
+             INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at)
+             VALUES ('a1', 'me@example.invalid', 'me@example.invalid', 'custom', 'imap', 993, 1, 'smtp', 587, 1, 1),
+                    ('a2', 'other@example.invalid', 'other@example.invalid', 'custom', 'imap', 993, 1, 'smtp', 587, 1, 1);
+             INSERT INTO folders (account_id, path, name, well_known, total)
+             VALUES ('a1', 'INBOX', 'Inbox', 'inbox', 6),
+                    ('a1', 'Archive', 'Archive', 'archive', 1),
+                    ('a2', 'INBOX', 'Inbox', 'inbox', 1);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, from_address, date_iso, list_sort_ts, unread)
+             VALUES ('m1', 'a1', 'INBOX', 1, 1, 't1', 'Order 1', 'Receipt', 'Shop <Orders@Shop.Example>', 'orders@shop.example', '2026-12-01T10:00:00Z', 1000, 0),
+                    ('m2', 'a1', 'INBOX', 2, 1, 't1', 'Order 2', 'Receipt', 'orders@shop.example', NULL, '2026-12-02T10:00:00Z', 2000, 1),
+                    ('m3', 'a1', 'INBOX', 3, 1, 't2', 'Legacy', 'Receipt', 'Shop Support', 'ORDERS@shop.example', '2026-12-03T10:00:00Z', 3000, 0),
+                    ('m4', 'a1', 'INBOX', 4, 1, 't3', 'Fwd: orders@shop.example', 'Mentions orders@shop.example in body', 'Bob <bob@other.example>', 'bob@other.example', '2026-12-04T10:00:00Z', 4000, 0),
+                    ('m5', 'a1', 'INBOX', 5, 1, 't4', 'VIP offer', 'Superstring sender', 'VIP <vip.orders@shop.example>', 'vip.orders@shop.example', '2026-12-05T10:00:00Z', 5000, 0),
+                    ('m6', 'a1', 'Archive', 6, 1, 't5', 'Old order', 'Archived', 'orders@shop.example', 'orders@shop.example', '2026-11-01T10:00:00Z', 500, 0),
+                    ('m7', 'a2', 'INBOX', 7, 1, 't6', 'Account 2 order', 'Other account', 'Shop <orders@shop.example>', 'orders@shop.example', '2026-12-06T10:00:00Z', 6000, 0);",
+        )
+        .unwrap();
+        if with_fts {
+            conn.execute_batch(
+                "CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+                 CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject_folded TEXT NOT NULL DEFAULT '', sender_folded TEXT NOT NULL DEFAULT '', body_folded TEXT NOT NULL DEFAULT '');",
+            )
+            .unwrap();
+            let mut fts_ins = conn
+                .prepare("INSERT OR IGNORE INTO message_fts (term, message_id, field) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            let mut doc_ins = conn
+                .prepare("INSERT INTO message_fts_doc (message_id) VALUES (?1)")
+                .unwrap();
+            let rows = [
+                ("m1", "Shop <Orders@Shop.Example> orders@shop.example", "Order 1"),
+                ("m2", "orders@shop.example", "Order 2"),
+                ("m3", "Shop Support ORDERS@shop.example", "Legacy"),
+                ("m4", "Bob <bob@other.example>", "orders@shop.example"),
+                ("m5", "VIP <vip.orders@shop.example>", "VIP offer"),
+                ("m6", "orders@shop.example", "Old order"),
+                ("m7", "Shop <orders@shop.example>", "Account 2 order"),
+            ];
+            for (id, sender, subj) in rows {
+                doc_ins.execute([id]).unwrap();
+                for tok in inspect_terms(sender).tokens {
+                    fts_ins.execute(rusqlite::params![tok, id, "sender"]).unwrap();
+                }
+                for tok in inspect_terms(subj).tokens {
+                    fts_ins.execute(rusqlite::params![tok, id, "subject"]).unwrap();
+                }
+            }
+        }
+        let summary_cols = SummaryColumns::detect(&conn);
+        CachedDb {
+            conn,
+            fingerprint: FileFingerprint {
+                len: 0,
+                modified_ns: None,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                nlink: 1,
+            },
+            data_version: 0,
+            schema_version: 0,
+            opened_epoch: 0,
+            count_cache: Vec::new(),
+            summary_cols,
+            db_identity: None,
+            has_fts: with_fts,
+            has_fts_doc: with_fts,
+            has_fts_meta: false,
+            fts_doc_complete: if with_fts { Some(true) } else { None },
+            fts_cjk_substrings_ready: None,
+        }
+    }
+
+    fn ids_from(res: &Value) -> Vec<String> {
+        res["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn exact_sender_filters_bare_address_with_and_without_fts() {
+        for with_fts in [false, true] {
+            let mut cache = seed_exact_sender_db(with_fts);
+            let before_dv: i64 = cache
+                .conn
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap();
+
+            // Active folder scope (a1/INBOX): matches m3, m2, m1; rejects body mention (m4), superstring (m5), Archive (m6), other account (m7).
+            let inbox = handle_list_from_cache_with_db(
+                &mut cache,
+                &json!({
+                    "accountId": "a1",
+                    "folderId": "INBOX",
+                    "exactSender": "Orders@Shop.Example",
+                    "limit": 50
+                }),
+            )
+            .unwrap();
+            assert_eq!(ids_from(&inbox), vec!["m3", "m2", "m1"], "with_fts={with_fts}");
+            assert_eq!(inbox["total"], 3, "with_fts={with_fts}");
+
+            // Archive folder scope isolates m6.
+            let archive = handle_list_from_cache_with_db(
+                &mut cache,
+                &json!({
+                    "accountId": "a1",
+                    "folderId": "Archive",
+                    "exactSender": "orders@shop.example",
+                    "limit": 50
+                }),
+            )
+            .unwrap();
+            assert_eq!(ids_from(&archive), vec!["m6"], "with_fts={with_fts}");
+
+            // All Inboxes spans a1+a2 INBOX (excludes Archive m6, body mention m4, superstring m5).
+            let all_inbox = handle_list_from_cache_with_db(
+                &mut cache,
+                &json!({
+                    "folderKey": "primary",
+                    "mailboxes": [
+                        { "accountId": "a1", "path": "INBOX" },
+                        { "accountId": "a2", "path": "INBOX" }
+                    ],
+                    "exactSender": "orders@shop.example",
+                    "limit": 50
+                }),
+            )
+            .unwrap();
+            assert_eq!(ids_from(&all_inbox), vec!["m7", "m3", "m2", "m1"], "with_fts={with_fts}");
+
+            // Non-email string returns 0 rows.
+            let empty = handle_list_from_cache_with_db(
+                &mut cache,
+                &json!({
+                    "accountId": "a1",
+                    "folderId": "INBOX",
+                    "exactSender": "not-an-email",
+                    "limit": 50
+                }),
+            )
+            .unwrap();
+            assert!(ids_from(&empty).is_empty(), "with_fts={with_fts}");
+
+            let after_dv: i64 = cache
+                .conn
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(before_dv, after_dv, "exactSender must perform zero DB writes");
+        }
     }
 }
