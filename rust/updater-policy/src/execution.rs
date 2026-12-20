@@ -192,10 +192,10 @@ fn current_process_uid(dir: &Path) -> Result<u32> {
         .mode(0o600)
         .open(&probe)
         .map_err(|_| UNSAFE_STAGING_PERMS)?;
-    let uid = file.metadata().map_err(|_| UNSAFE_STAGING_PERMS)?.uid();
+    let uid_res = file.metadata().map(|meta| meta.uid());
     drop(file);
     let _ = fs::remove_file(&probe);
-    Ok(uid)
+    uid_res.map_err(|_| UNSAFE_STAGING_PERMS)
 }
 
 fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
@@ -213,7 +213,6 @@ fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
 
     #[cfg(unix)]
     {
-        let uid = current_process_uid(parent)?;
         let meta = crate::launcher::Metadata {
             kind: crate::launcher::PathKind::Directory,
             uid: lstat.uid(),
@@ -221,6 +220,14 @@ fn validate_parent_dir(parent: &Path, platform: &str) -> Result<u32> {
             mode: lstat.mode(),
         };
         let parent_str = parent.to_str().ok_or(UNSAFE_PATH)?;
+        // Reject untrusted group/world-writable parents before creating any probe file.
+        if (meta.mode & 0o022) != 0 && !trusted_parent(parent_str, meta, platform, 0) {
+            return Err(Error::coded(
+                "The installation folder is shared with untrusted writers. Use Show downloaded update for manual installation; no system permissions will be changed.",
+                "UPDATE_MANUAL_LOCATION",
+            ));
+        }
+        let uid = current_process_uid(parent)?;
         if !trusted_parent(parent_str, meta, platform, uid) {
             return Err(Error::coded(
                 "The installation folder is shared with untrusted writers. Use Show downloaded update for manual installation; no system permissions will be changed.",
@@ -3494,6 +3501,30 @@ mod tests {
                 Some("interrupted-swap-recovered")
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_parent_dir_rejects_untrusted_writable_dir_before_probe() {
+        let root = std::env::temp_dir().join(format!(
+            "morrow-updater-validate-parent-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dir = root.join("shared");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let canonical = normalized_canonical(&dir).unwrap();
+
+        let err = validate_parent_dir(&canonical, "darwin").unwrap_err();
+        assert_eq!(err.code, Some("UPDATE_MANUAL_LOCATION"));
+        assert!(
+            fs::read_dir(&canonical).unwrap().next().is_none(),
+            "expected no probe file to be created in untrusted parent"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
