@@ -14,6 +14,7 @@ use crate::{
 };
 use morrow_ipc_dispatcher::{
     domain::{error_envelope, wrap_live_result},
+    event_bus::DocumentId,
     spoke::SpokeHost,
     Window,
 };
@@ -60,8 +61,24 @@ pub enum TransferRemoveOutcome {
     },
 }
 
-/// Live transport hook supplied by `desktop-runtime` for `Window::Main` `mail:transferToLocal` only.
+/// Live transport hook supplied by the desktop runtime for archive transfers and original EML export.
 pub trait TransferTransport {
+    fn export_document(&self) -> Option<DocumentId> {
+        None
+    }
+
+    fn verify_regular_dir(&self, _dir: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn verify_regular_single_link(
+        &self,
+        _path: &Path,
+        _expected_size: Option<u64>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     fn fetch_raw(&mut self, req: &TransferFetchRequest) -> Result<Vec<u8>, TransferFetchError>;
     fn remove_source(&mut self, req: &TransferRemoveRequest) -> TransferRemoveOutcome;
 }
@@ -82,7 +99,7 @@ impl TransferTransport for OfflineTransferTransport {
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -90,7 +107,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const CHUNK_SIZE: usize = 64 * 1024;
@@ -264,40 +281,25 @@ fn wrap_outcome(result: HandlerResult) -> Value {
 /// Handles IPC channels owned by this domain spoke.
 /// Returns `None` when the channel belongs elsewhere or is not yet migrated.
 pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Option<Value> {
+    if channel == "mail:exportLocalMessage" {
+        return dispatch_export_eml_with_transport(host, payload, &mut OfflineTransferTransport);
+    }
     let window = host.window();
     if window == Window::Reader {
-        let Some(seed) = host.reader_seed().cloned() else {
-            return matches!(
-                channel,
-                "mail:exportLocalMessage" | "mail:localFolders" | "mail:moveLocalMessage"
-            )
-            .then(|| {
-                if channel == "mail:exportLocalMessage" {
-                    json!({ "error": "Unknown message" })
-                } else {
-                    wrap_outcome(Err(HandlerError::new(
-                        "invalid",
-                        "Reader window is not bound.",
-                    )))
-                }
-            });
-        };
-        let seed_acct = seed["accountId"].as_str().unwrap_or("");
-        let seed_msg = seed["messageId"].as_str().unwrap_or("");
+        let seed_acct = host
+            .reader_seed()
+            .and_then(|seed| seed["accountId"].as_str())
+            .unwrap_or("");
+        let seed_msg = host
+            .reader_seed()
+            .and_then(|seed| seed["messageId"].as_str())
+            .unwrap_or("");
         if seed_acct.is_empty() || seed_msg.is_empty() {
-            return matches!(
-                channel,
-                "mail:exportLocalMessage" | "mail:localFolders" | "mail:moveLocalMessage"
-            )
-            .then(|| {
-                if channel == "mail:exportLocalMessage" {
-                    json!({ "error": "Unknown message" })
-                } else {
-                    wrap_outcome(Err(HandlerError::new(
-                        "invalid",
-                        "Reader window is not bound.",
-                    )))
-                }
+            return matches!(channel, "mail:localFolders" | "mail:moveLocalMessage").then(|| {
+                wrap_outcome(Err(HandlerError::new(
+                    "invalid",
+                    "Reader window is not bound.",
+                )))
             });
         }
         return match channel {
@@ -313,17 +315,6 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
                     ))));
                 }
                 Some(wrap_outcome(handle_move_local_message(host, payload)))
-            }
-            "mail:exportLocalMessage" => {
-                let requested_id = payload["emailId"].as_str().unwrap_or("");
-                let requested_acct = payload["accountId"].as_str().unwrap_or(ACCOUNT_ID);
-                if seed_acct != ACCOUNT_ID
-                    || seed_msg != requested_id
-                    || requested_acct != ACCOUNT_ID
-                {
-                    return Some(json!({ "error": "Unknown message" }));
-                }
-                Some(wrap_outcome(handle_export_local_message(host, payload)))
             }
             _ => None,
         };
@@ -345,7 +336,6 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             handle_transfer_to_local(host, payload, &mut offline)
         }
         "mail:moveLocalMessage" => handle_move_local_message(host, payload),
-        "mail:exportLocalMessage" => handle_export_local_message(host, payload),
         "mail:exportLocalMbox" => handle_export_local_mbox(host, payload),
         "mail:getIncompleteBodyTarget" => handle_incomplete_body_target(host, payload),
         _ => return None,
@@ -1284,37 +1274,587 @@ fn handle_transfer_to_local(
     }
 }
 
-fn handle_export_local_message(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
-    if let Some(acct) = payload["accountId"].as_str() {
-        if acct != ACCOUNT_ID {
-            return Err(HandlerError::new(
-                "email-gone",
-                "That local message does not belong to this mailbox.",
+const EML_REVEAL_TTL: Duration = Duration::from_secs(300);
+const EML_BATCH_TTL: Duration = Duration::from_secs(1800);
+
+#[derive(Clone, PartialEq, Eq)]
+struct EmlScope {
+    profile: PathBuf,
+    window: Window,
+    document: Option<DocumentId>,
+}
+
+struct EmlEntry<T> {
+    id: String,
+    scope: EmlScope,
+    issued: Instant,
+    value: T,
+}
+
+fn eml_entry<T>(
+    entries: &mut VecDeque<EmlEntry<T>>,
+    ttl: Duration,
+    scope: &EmlScope,
+    id: &Value,
+) -> Option<usize> {
+    let id = id.as_str()?;
+    entries.retain(|entry| entry.issued.elapsed() < ttl);
+    entries
+        .iter()
+        .position(|entry| entry.id == id && entry.scope == *scope)
+}
+
+#[derive(Clone)]
+struct EmlItem {
+    account_id: String,
+    email_id: String,
+    account_label: String,
+    subject: String,
+    from: String,
+    date: Option<String>,
+    cached_size: Option<usize>,
+    max_bytes: usize,
+}
+
+impl EmlItem {
+    fn review(&self, index: usize) -> Value {
+        json!({
+            "index": index, "accountId": self.account_id, "accountLabel": self.account_label,
+            "emailId": self.email_id, "subject": self.subject, "from": self.from, "date": self.date,
+            "cachedSize": self.cached_size, "maxBytes": self.max_bytes,
+            "proposedFilename": format!("{}.eml", export::sanitize_eml_stem(&self.subject)),
+        })
+    }
+}
+
+struct BatchEmlSession {
+    items: Vec<EmlItem>,
+    directory: Option<PathBuf>,
+}
+
+static EML_BATCHES: Mutex<VecDeque<EmlEntry<BatchEmlSession>>> = Mutex::new(VecDeque::new());
+static EML_REVEALS: Mutex<VecDeque<EmlEntry<PathBuf>>> = Mutex::new(VecDeque::new());
+
+fn remember_eml<T>(
+    registry: &Mutex<VecDeque<EmlEntry<T>>>,
+    capacity: usize,
+    ttl: Duration,
+    scope: &EmlScope,
+    value: T,
+) -> String {
+    let mut entries = registry.lock().unwrap_or_else(|p| p.into_inner());
+    entries.retain(|entry| entry.issued.elapsed() < ttl);
+    if entries.len() >= capacity {
+        entries.pop_front();
+    }
+    let id = new_uuid();
+    entries.push_back(EmlEntry {
+        id: id.clone(),
+        scope: scope.clone(),
+        issued: Instant::now(),
+        value,
+    });
+    id
+}
+
+fn eml_error(message: impl Into<String>) -> HandlerError {
+    HandlerError::new("local_export", message)
+}
+
+fn eml_ids(payload: &Value, default_local: bool) -> Result<(&str, &str), HandlerError> {
+    let account = match payload.get("accountId") {
+        None if default_local => Some(ACCOUNT_ID),
+        Some(account) => account.as_str().filter(|id| !id.is_empty()),
+        None => None,
+    };
+    account
+        .zip(payload["emailId"].as_str().filter(|id| !id.is_empty()))
+        .ok_or_else(|| eml_error("That message is no longer available."))
+}
+
+pub fn dispatch_export_eml_with_transport(
+    host: &mut dyn SpokeHost,
+    payload: &Value,
+    transport: &mut dyn TransferTransport,
+) -> Option<Value> {
+    let window = host.window();
+    if !matches!(window, Window::Main | Window::Reader) {
+        return None;
+    }
+    let action = payload
+        .get("action")
+        .map_or(Some("saveSingle"), Value::as_str);
+    if window == Window::Reader {
+        match action {
+            Some("saveSingle") => {
+                let matches_seed = eml_ids(payload, true).is_ok_and(|(account, email)| {
+                    host.reader_seed().is_some_and(|seed| {
+                        seed["accountId"].as_str() == Some(account)
+                            && seed["messageId"].as_str() == Some(email)
+                    })
+                });
+                if !matches_seed {
+                    return Some(json!({ "error": "Unknown message" }));
+                }
+            }
+            Some("reveal") => {}
+            _ => return None,
+        }
+    }
+    Some(wrap_outcome(require_profile_dir(host).and_then(
+        |profile| {
+            let scope = EmlScope {
+                profile,
+                window,
+                document: transport.export_document(),
+            };
+            match action {
+                Some("saveSingle") => handle_save_eml(&scope, payload, transport),
+                Some("reviewBatch") => handle_review_eml_batch(&scope, payload, transport),
+                Some("chooseBatchFolder" | "exportBatchItem") => handle_eml_batch(
+                    &scope,
+                    payload,
+                    action == Some("chooseBatchFolder"),
+                    transport,
+                ),
+                Some("reveal") => handle_reveal_eml(&scope, payload, transport),
+                _ => Err(eml_error("Unknown EML export action.")),
+            }
+        },
+    )))
+}
+
+fn load_eml_item(
+    profile: &Path,
+    account: &str,
+    email: &str,
+    transport: &dyn TransferTransport,
+) -> Result<EmlItem, HandlerError> {
+    let (account_label, subject, from, date, cached_size, max_bytes) = if account == ACCOUNT_ID {
+        let original = LocalStore::open_readonly(profile)?
+            .filter(|_| email.starts_with("local-message:"))
+            .ok_or_else(|| eml_error("That local message is no longer available."))?
+            .original_metadata(email)?
+            .ok_or_else(|| eml_error("That local message is no longer available."))?;
+        (
+            "Local Folders".to_owned(),
+            original.subject,
+            original.from,
+            original.date,
+            Some(original.size),
+            crate::MESSAGE_LIMIT,
+        )
+    } else {
+        let db = open_eml_mail_db(profile, transport)?;
+        let source = lookup_transfer_source(&db, account, email)?;
+        let (label, subject, from): (String, String, String) = db.query_row(
+            "SELECT COALESCE(NULLIF(a.label, ''), a.email), m.subject, m.from_addr
+             FROM messages m JOIN accounts a ON a.id = m.account_id
+             WHERE m.id = ?1 AND a.id = ?2",
+            params![email, account],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let max_bytes = transfer_eml_limit(&source);
+        (label, subject, from, source.date_iso, None, max_bytes)
+    };
+    Ok(EmlItem {
+        account_id: account.to_owned(),
+        email_id: email.to_owned(),
+        account_label,
+        subject,
+        from,
+        date,
+        cached_size,
+        max_bytes,
+    })
+}
+
+fn open_eml_mail_db(
+    profile: &Path,
+    transport: &dyn TransferTransport,
+) -> Result<Connection, HandlerError> {
+    check_dir_no_symlink(profile)?;
+    transport.verify_regular_dir(profile).map_err(eml_error)?;
+    for name in ["mail.sqlite-wal", "mail.sqlite-shm", "mail.sqlite-journal"] {
+        let path = profile.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !is_eml_link(&meta) => {
+                open_existing_regular_nofollow(&path)?;
+                transport
+                    .verify_regular_single_link(&path, None)
+                    .map_err(eml_error)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(eml_error("Refusing an unsafe mail database sidecar.")),
+        }
+    }
+    let path = profile.join("mail.sqlite");
+    if path.exists() {
+        check_eml_path(&path, None, transport)?;
+    }
+    open_readonly_mail_db(profile)?
+        .ok_or_else(|| eml_error("That server message is no longer available."))
+}
+
+fn transfer_eml_limit(source: &TransferSourceRow) -> usize {
+    if source.mail_transport == "gmail_api" {
+        35 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    }
+}
+
+fn fetch_eml(
+    profile: &Path,
+    account: &str,
+    email: &str,
+    transport: &mut dyn TransferTransport,
+) -> Result<Vec<u8>, HandlerError> {
+    let (raw, max_bytes, hint) = if account == ACCOUNT_ID {
+        if !email.starts_with("local-message:") {
+            return Err(eml_error("That local message is no longer available."));
+        }
+        let store = LocalStore::open_readonly(profile)?
+            .ok_or_else(|| eml_error("That local message is no longer available."))?;
+        let meta = store
+            .original_metadata(email)?
+            .ok_or_else(|| eml_error("That local message is no longer available."))?;
+        if meta.size > crate::MESSAGE_LIMIT {
+            return Err(eml_error(
+                "Original EML exceeds the 32 MiB Local Folders limit.",
+            ));
+        }
+        (
+            store.raw(email)?,
+            crate::MESSAGE_LIMIT,
+            SourceHint::default(),
+        )
+    } else {
+        let (source, gmail_id) = {
+            let db = open_eml_mail_db(profile, transport)?;
+            let source = lookup_transfer_source(&db, account, email)?;
+            let gmail_id = resolve_transfer_gmail_id(&db, &source)?;
+            (source, gmail_id)
+        };
+        let max_bytes = transfer_eml_limit(&source);
+        let raw = transport
+            .fetch_raw(&TransferFetchRequest {
+                account_id: source.account_id,
+                folder_path: source.folder_path.clone(),
+                uid: source.uid,
+                uid_validity: source.uid_validity,
+                gmail_id,
+                max_bytes,
+            })
+            .map_err(|err| match err {
+                TransferFetchError::Offline => {
+                    eml_error("Connect to the mailbox to download the original EML.")
+                }
+                TransferFetchError::Failed { code, message } => HandlerError::new(code, message),
+            })?;
+        (
+            raw,
+            max_bytes,
+            SourceHint {
+                date: source.date_iso,
+                date_source: source.date_source.unwrap_or_default(),
+                folder_id: source.folder_path,
+                account_email: source.account_email,
+                replied: source.replied,
+                forwarded: source.forwarded,
+                imported_from_mbox: false,
+            },
+        )
+    };
+    if raw.len() > max_bytes {
+        return Err(eml_error(format!(
+            "Original EML exceeds the {} MiB limit.",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    if !recognize_eml_headers(&raw, true) {
+        return Err(eml_error("A complete original MIME message is required."));
+    }
+    parse_archive(&raw, &hint).map_err(|e| HandlerError::new(e.code, e.message))?;
+    Ok(raw)
+}
+
+fn handle_review_eml_batch(
+    scope: &EmlScope,
+    payload: &Value,
+    transport: &dyn TransferTransport,
+) -> HandlerResult {
+    let selection = payload["items"]
+        .as_array()
+        .filter(|items| (2..=50).contains(&items.len()))
+        .ok_or_else(|| eml_error("Select between 2 and 50 messages to export."))?;
+    let mut seen = HashSet::new();
+    let items = selection
+        .iter()
+        .map(|item| {
+            let (account, email) = eml_ids(item, false)?;
+            if !seen.insert((account, email)) {
+                return Err(eml_error("The selected messages must be unique."));
+            }
+            load_eml_item(&scope.profile, account, email, transport)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let total: usize = items.iter().filter_map(|item| item.cached_size).sum();
+    let review: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| item.review(index))
+        .collect();
+    let session_id = remember_eml(
+        &EML_BATCHES,
+        4,
+        EML_BATCH_TTL,
+        scope,
+        BatchEmlSession {
+            items,
+            directory: None,
+        },
+    );
+    Ok(json!({ "sessionId": session_id, "items": review, "totalKnownBytes": total }))
+}
+
+fn handle_eml_batch(
+    scope: &EmlScope,
+    payload: &Value,
+    choose_folder: bool,
+    transport: &mut dyn TransferTransport,
+) -> HandlerResult {
+    if choose_folder && eml_cancelled(payload) {
+        return Ok(json!({ "cancelled": true }));
+    }
+    let (directory, index, item) = {
+        let mut entries = EML_BATCHES.lock().unwrap_or_else(|p| p.into_inner());
+        let pos = eml_entry(&mut entries, EML_BATCH_TTL, scope, &payload["sessionId"])
+            .ok_or_else(|| eml_error("This export review expired. Review the selection again."))?;
+        let entry = entries.remove(pos).unwrap();
+        entries.push_back(entry);
+        let session = &mut entries.back_mut().unwrap().value;
+        if choose_folder {
+            let directory = Path::new(
+                payload["directory"]
+                    .as_str()
+                    .ok_or_else(|| eml_error("Choose an export folder first."))?,
+            );
+            verify_eml_dir(directory, transport)?;
+            session.directory = Some(directory.to_owned());
+            return Ok(json!({ "ready": true, "directory": directory }));
+        }
+        let directory = session
+            .directory
+            .clone()
+            .ok_or_else(|| eml_error("Choose an export folder first."))?;
+        let index = payload["index"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|i| *i < session.items.len())
+            .ok_or_else(|| eml_error("Unknown export item."))?;
+        (directory, index, session.items[index].clone())
+    };
+    let raw = fetch_eml(&scope.profile, &item.account_id, &item.email_id, transport)?;
+    let path = write_eml_batch_item(
+        &directory,
+        &export::sanitize_eml_stem(&item.subject),
+        &raw,
+        transport,
+    )?;
+    let token = remember_eml(&EML_REVEALS, 32, EML_REVEAL_TTL, scope, path.clone());
+    Ok(json!({
+        "index": index, "status": "saved", "filename": path.file_name().and_then(|s| s.to_str()),
+        "bytes": raw.len(), "path": path, "savedLocation": eml_location(token),
+    }))
+}
+
+fn eml_location(token: String) -> Value {
+    json!({ "token": token, "expiresInMs": EML_REVEAL_TTL.as_millis() })
+}
+
+fn handle_reveal_eml(
+    scope: &EmlScope,
+    payload: &Value,
+    transport: &dyn TransferTransport,
+) -> HandlerResult {
+    let unavailable = || {
+        eml_error("This save location is no longer available. The file may have moved or changed.")
+    };
+    let path = {
+        let mut entries = EML_REVEALS.lock().unwrap_or_else(|p| p.into_inner());
+        let pos = eml_entry(&mut entries, EML_REVEAL_TTL, scope, &payload["token"])
+            .ok_or_else(unavailable)?;
+        let entry = entries.remove(pos).unwrap();
+        let path = entry.value.clone();
+        entries.push_back(entry);
+        path
+    };
+    verify_eml_dir(path.parent().ok_or_else(unavailable)?, transport).map_err(|_| unavailable())?;
+    check_eml_path(&path, None, transport).map_err(|_| unavailable())?;
+    Ok(json!({ "revealed": true }))
+}
+
+fn is_eml_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 {
+            // FILE_ATTRIBUTE_REPARSE_POINT
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn verify_eml_dir(directory: &Path, transport: &dyn TransferTransport) -> Result<(), HandlerError> {
+    ensure_safe_path_shape(directory)?;
+    for ancestor in directory.ancestors().filter(|path| path.is_absolute()) {
+        check_dir_no_symlink(ancestor)
+            .map_err(|_| eml_error("Refusing to write inside a symbolic link directory."))?;
+        #[cfg(windows)]
+        if is_eml_link(&fs::symlink_metadata(ancestor).map_err(|e| eml_error(e.to_string()))?) {
+            return Err(eml_error(
+                "Refusing to write inside a symbolic link directory.",
             ));
         }
     }
-    let email_id = payload["emailId"]
-        .as_str()
-        .filter(|s| s.starts_with("local-message:"))
-        .ok_or_else(|| {
-            HandlerError::new("local_export", "That local message is no longer available.")
-        })?;
-    let profile_dir = require_profile_dir(host)?;
-    let store = LocalStore::open(&profile_dir)?;
-    let raw = store.raw(email_id)?;
+    transport.verify_regular_dir(directory).map_err(eml_error)
+}
 
-    if payload["cancelled"].as_bool() == Some(true) || payload["canceled"].as_bool() == Some(true) {
-        return Ok(json!({ "cancelled": true }));
+fn check_eml_file(file: &File) -> Result<(), HandlerError> {
+    let metadata = file.metadata().map_err(|e| eml_error(e.to_string()))?;
+    check_regular_single_link(&metadata)?;
+    if is_eml_link(&metadata) {
+        return Err(eml_error("Refusing to use a symbolic or hard link."));
     }
+    Ok(())
+}
+
+fn eml_nofollow(options: &mut OpenOptions) {
+    apply_o_nofollow(options);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+}
+
+fn check_eml_path(
+    path: &Path,
+    expected_size: Option<u64>,
+    transport: &dyn TransferTransport,
+) -> Result<(), HandlerError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| eml_error(e.to_string()))?;
+    check_regular_single_link(&meta)?;
+    if is_eml_link(&meta) {
+        return Err(eml_error("Refusing to use a symbolic or hard link."));
+    }
+    if expected_size.is_some_and(|size| size != meta.len()) {
+        return Err(eml_error("The saved message file changed."));
+    }
+    transport
+        .verify_regular_single_link(path, expected_size)
+        .map_err(eml_error)
+}
+
+struct UnlinkOnErrorGuard<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl Drop for UnlinkOnErrorGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
+fn write_eml_batch_item(
+    directory: &Path,
+    stem: &str,
+    raw: &[u8],
+    transport: &dyn TransferTransport,
+) -> Result<PathBuf, HandlerError> {
+    verify_eml_dir(directory, transport)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    eml_nofollow(&mut options);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    for attempt in 0..=999 {
+        let filename = if attempt == 0 {
+            format!("{stem}.eml")
+        } else {
+            format!("{stem} ({attempt}).eml")
+        };
+        let path = directory.join(filename);
+        let has_collision = || match fs::symlink_metadata(&path) {
+            Ok(meta) if is_eml_link(&meta) => Err(eml_error(
+                "Refusing to write where a symbolic link exists in the destination folder.",
+            )),
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(eml_error(err.to_string())),
+        };
+        if has_collision()? {
+            continue;
+        }
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                has_collision()?;
+                continue;
+            }
+            Err(err) => return Err(eml_error(err.to_string())),
+        };
+        let mut cleanup = UnlinkOnErrorGuard {
+            path: &path,
+            armed: true,
+        };
+        let result = check_eml_file(&file).and_then(|()| {
+            file.write_all(raw)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| eml_error(e.to_string()))
+        });
+        drop(file);
+        result?;
+        verify_eml_dir(directory, transport)?;
+        check_eml_path(&path, Some(raw.len() as u64), transport)?;
+        cleanup.armed = false;
+        drop(cleanup);
+        sync_dir(directory);
+        return Ok(path);
+    }
+    Err(eml_error(
+        "This folder has too many files with the same message name. Choose another folder.",
+    ))
+}
+
+fn eml_cancelled(payload: &Value) -> bool {
+    payload["cancelled"].as_bool() == Some(true) || payload["canceled"].as_bool() == Some(true)
+}
+
+fn handle_save_eml(
+    scope: &EmlScope,
+    payload: &Value,
+    transport: &mut dyn TransferTransport,
+) -> HandlerResult {
+    let (account, email) = eml_ids(payload, true)?;
     let dest = payload
         .get("filePath")
         .or_else(|| payload.get("destination"))
         .or_else(|| payload.get("path"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    let Some(dest_path) = dest else {
+    let Some(dest_path) = dest.filter(|_| !eml_cancelled(payload)) else {
         return Ok(json!({ "cancelled": true }));
     };
+    let raw = fetch_eml(&scope.profile, account, email, transport)?;
 
     let target = Path::new(dest_path);
     ensure_safe_path_shape(target).map_err(|_| {
@@ -1335,9 +1875,10 @@ fn handle_export_local_message(host: &dyn SpokeHost, payload: &Value) -> Handler
             "Refusing to write inside a symbolic link directory.",
         )
     })?;
+    transport.verify_regular_dir(parent).map_err(eml_error)?;
     let check_target_safe = || -> Result<(), HandlerError> {
         match fs::symlink_metadata(target) {
-            Ok(meta) => check_regular_single_link(&meta).map_err(|_| {
+            Ok(_) => check_eml_path(target, None, transport).map_err(|_| {
                 HandlerError::new(
                     "local_export",
                     "Refusing to write to a symbolic or hard link.",
@@ -1371,7 +1912,7 @@ fn handle_export_local_message(host: &dyn SpokeHost, payload: &Value) -> Handler
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
-    apply_o_nofollow(&mut opts);
+    eml_nofollow(&mut opts);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1380,25 +1921,26 @@ fn handle_export_local_message(host: &dyn SpokeHost, payload: &Value) -> Handler
     let mut file = opts
         .open(&temp_archive)
         .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
-    let staged_meta = file
-        .metadata()
-        .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
-    check_regular_single_link(&staged_meta).map_err(|_| {
-        HandlerError::new(
-            "local_export",
-            "Refusing to write to a symbolic or hard link.",
-        )
-    })?;
+    check_eml_file(&file)?;
     file.write_all(&raw)
         .and_then(|()| file.sync_all())
         .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
     drop(file);
+    transport.verify_regular_dir(parent).map_err(eml_error)?;
+    transport
+        .verify_regular_dir(&staged_dir)
+        .map_err(eml_error)?;
+    check_eml_path(&temp_archive, Some(raw.len() as u64), transport)?;
 
     check_target_safe()?;
     fs::rename(&temp_archive, target)
         .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
     sync_dir(parent);
-    Ok(json!({ "saved": true }))
+    let token = remember_eml(&EML_REVEALS, 32, EML_REVEAL_TTL, scope, target.to_owned());
+    Ok(json!({
+        "saved": true, "filename": target.file_name().and_then(|s| s.to_str()),
+        "path": target, "savedLocation": eml_location(token),
+    }))
 }
 
 fn handle_export_local_mbox(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
@@ -3019,6 +3561,59 @@ mod tests {
             json!({ "action": "delete", "folderId": folder_id }),
         );
         assert_eq!(deleted["value"]["success"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_eml_rejects_link_candidates_and_parents_without_overwriting() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let profile = TempProfile::new("eml-batch-paths");
+        let dir = profile.dir.canonicalize().unwrap();
+        let real = dir.join("existing.eml");
+        fs::write(&real, b"retain").unwrap();
+        fs::hard_link(&real, dir.join("Original.eml")).unwrap();
+        let suffix = dir.join("Original (1).eml");
+        symlink(&real, &suffix).unwrap();
+        assert!(write_eml_batch_item(&dir, "Original", b"new", &OfflineTransferTransport).is_err());
+        assert_eq!(fs::read(&real).unwrap(), b"retain");
+        assert!(!dir.join("Original (2).eml").exists());
+        fs::remove_file(&suffix).unwrap();
+        assert_eq!(
+            write_eml_batch_item(&dir, "Original", b"new", &OfflineTransferTransport).unwrap(),
+            suffix
+        );
+        assert_eq!(
+            fs::metadata(&suffix).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let subdir = dir.join("sub");
+        fs::create_dir(&subdir).unwrap();
+        let link = dir.join("link");
+        symlink(&dir, &link).unwrap();
+        assert!(write_eml_batch_item(
+            &link.join("sub"),
+            "Refused",
+            b"new",
+            &OfflineTransferTransport
+        )
+        .is_err());
+        assert!(write_eml_batch_item(
+            &subdir.join(".."),
+            "Refused",
+            b"new",
+            &OfflineTransferTransport
+        )
+        .is_err());
+        assert!(!subdir.join("Refused.eml").exists());
+
+        let incomplete = dir.join("failed.eml");
+        fs::write(&incomplete, b"partial").unwrap();
+        drop(UnlinkOnErrorGuard {
+            path: &incomplete,
+            armed: true,
+        });
+        assert!(!incomplete.exists());
     }
 
     #[test]

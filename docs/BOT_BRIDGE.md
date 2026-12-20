@@ -18,6 +18,15 @@ Morrow owns OAuth credentials, Keychain or DPAPI secrets, and `mail.sqlite`. New
 
 The listener defaults to off. When a grant exists and Settings turns it on, it binds `127.0.0.1:47831` only. There is no public bind and no Tailscale Funnel.
 
+In **Connect MCP**, use **Check local readiness** to refresh the selected bot’s
+granted mailboxes (including disconnected ones), access tier and expiry or
+revocation status. It also shows the global switch, loopback listener and port
+conflicts, adapter type and current config format. **Open Turn on access**
+takes you to the listener controls when access is off or blocked. Checking
+leaves the listener and grants untouched. The external client handshake, private
+secret-file existence, permissions and contents, and external Node executable
+remain unverified.
+
 ## Enable on the MacBook Air
 
 1. Open Morrow → Settings → Agent access / MCP. The page follows **1 Create bot**, **2 Turn on access**, **3 Connect MCP**, optional **4 Compatibility**, then Activity. Connect MCP supplies the local stdio command/args; API/CLI prompts are in its compatibility disclosure. **Create bot** names the bot, selects its mailboxes, and creates its secret. **Turn on access** is the listener, including refresh. If port 47831 is taken, the page keeps that error and says to quit the other program or restart Morrow. **Compatibility** retains the copyable Tailscale Serve command, the saved hostname, the HTTPS endpoint, and a check you start yourself. Saving a hostname does not configure Serve, and the check does not run `tailscale`. If the saved HTTPS address answers like another app, the page says another app is using the address, shows a short safe snippet, and gives two recoveries: free that HTTPS port and re-run the Serve command, or pick another HTTPS port, save, copy the updated command, and check again. If the check cannot run safely, the status stays Not checked. **Existing API / CLI setup** copies or downloads the compatibility prompt for this installation. **Activity** keeps draft proposals, send receipts, and recent bot calls separate from setup. Revoke invalidates the secret and stops access. Delete removes the bot row after you confirm. A saved Tailscale hostname is not a connectivity check.
@@ -90,6 +99,8 @@ For every attempt Morrow sends `X-Webhook-Timestamp` as Unix seconds and `X-Webh
 1. Keep the current hourly cron enabled while configuring and testing. Review reachability, correct route/profile binding, a distinct private secret, mailbox/body scope and intended downstream output. Configuration alone authorizes no background mail transfer; the person must select the background checkbox in Morrow and save.
 2. After that explicit review, let one real scheduled digest reach Hermes and correlate its `deliveryId` with Hermes' admission/logs. Confirm the **email execution profile** and the expected agent processing and intended Bot Chat result independently. A health endpoint or synthetic transport check does not prove this path.
 3. Exercise retry/duplicate behavior and observe subsequent scheduled events. Only disable fallback cron after the intended downstream result is verified. Morrow never disables cron for you.
+
+**Activity** filters the latest 8 calls on this computer by bot or outcome. Identically named bots have separate filters, deleted bots keep their short ID, and legacy calls with no bot ID appear as **Unattributed**. Routine local successes fold together, while failed calls and unverified outcomes stay expanded. Use **Send receipts** and **Mail change receipts** to check provider confirmation.
 
 Settings/Activity report `HERMES_HTTP_202` as accepted for handling (queued or buffered) and other `HERMES_HTTP_2xx` as HTTP acknowledgement, which may be a duplicate, filtered/ignored event or direct-delivery path. The response body is not interpreted. These codes advance the transport cursor; **none proves the agent completed or the Bot Chat received a result**. Bearer `OK` also means HTTP acknowledgement only. Unexpected 401/403 suggests the secret, clock or profile binding needs review; inspect Hermes locally without sharing its secret or mail content.
 

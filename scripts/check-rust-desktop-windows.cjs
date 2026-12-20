@@ -15,13 +15,15 @@ const receiptEntry = "https://morrow.localhost/renderer/receipt-pdf-preview.html
 const preload = ["rust/desktop-fixture/events.js", "rust/desktop-windows/src/preload.js"]
   .map(file => fs.readFileSync(path.join(root, file), "utf8")).join("\n");
 
-function load(href, { subframe = false, smoke = false, reply, disableFromBase64 = false, provideAtob = false } = {}) {
+function load(href, { subframe = false, smoke = false, reply, disableFromBase64 = false, provideAtob = false, forbidTextEncoder = false } = {}) {
   const events = new Map();
   const calls = [];
   const window = {
     ipc: { postMessage(message) {
       const [id, body] = JSON.parse(message);
-      const request = JSON.parse(body);
+      assert.equal(typeof body, "object", "Bridge envelope body must be single-serialized JSON object");
+      assert.notEqual(body, null, "Bridge envelope body must not be null");
+      const request = body;
       calls.push({ id, ...request });
       if (id && reply) window.__morrowFixtureReply(id, reply(request));
     } },
@@ -30,7 +32,12 @@ function load(href, { subframe = false, smoke = false, reply, disableFromBase64 
   window.top = subframe ? {} : window;
   const hook = (disableFromBase64 ? "delete Uint8Array.fromBase64;\n" : "")
     + (smoke ? 'async function runTemplatesSmoke() { return "ok"; }\n' : "");
-  const sandbox = { window, location: { href }, TextEncoder, reportError: assert.fail };
+  const GuardedTextEncoder = forbidTextEncoder
+    ? class extends TextEncoder {
+      encode() { throw new Error("TextEncoder.encode must not be called for bridge byte-length guard"); }
+    }
+    : TextEncoder;
+  const sandbox = { window, location: { href }, TextEncoder: GuardedTextEncoder, reportError: assert.fail };
   if (provideAtob) sandbox.atob = atob;
   vm.runInNewContext(hook + preload, sandbox);
   return { window, events, calls };
@@ -53,13 +60,34 @@ async function checkPreload() {
     assert.equal(window.morrow, undefined);
   }
 
-  const { window, events, calls } = load(entry + "?role=compose", { reply: () => ({ value: true }) });
+  const { window, events, calls } = load(entry + "?role=compose", {
+    reply: () => ({ value: true }),
+    forbidTextEncoder: true,
+  });
   assert.equal(window.morrow.allowComposeClose(), undefined);
   assert.deepEqual(calls.pop(), { id: null, operation: "send", channel: "compose:allowClose" });
   assert.equal(await window.morrow.setComposeTitle(null), true);
   assert.deepEqual(calls.pop(), { id: 1, operation: "invoke", channel: "compose:setTitle", payload: "" });
   await assert.rejects(window.morrow.invoke("mail:getSyncStatus", "🌱".repeat(2500)), /Invalid bridge request/);
   assert.equal(calls.length, 0);
+
+  // The compact envelope must still enforce the original string-wrapped limit.
+  const legacyWire = payload => JSON.stringify([1, JSON.stringify({
+    operation: "invoke", channel: "mail:getSyncStatus", payload,
+  })]);
+  const budget = 4096 - Buffer.byteLength(legacyWire(""));
+  for (const ch of ["a", "é", "中", "🌱", '"', "\\"]) {
+    const width = Buffer.byteLength(legacyWire(ch)) - Buffer.byteLength(legacyWire(""));
+    const exactFit = ch.repeat(Math.floor(budget / width)) + "a".repeat(budget % width);
+    const options = { reply: () => ({ value: true }), forbidTextEncoder: true };
+    const fit = load(entry, options);
+    assert.equal(await fit.window.morrow.invoke("mail:getSyncStatus", exactFit), true);
+    assert.equal(Buffer.byteLength(legacyWire(exactFit)), 4096);
+    assert.equal(fit.calls[0].payload, exactFit);
+    const over = load(entry, options);
+    await assert.rejects(over.window.morrow.invoke("mail:getSyncStatus", exactFit + "a"), /Invalid bridge request/);
+    assert.equal(over.calls.length, 0);
+  }
 
   // Uint8Array / ArrayBuffer / DataView serialization to base64 without mutating caller inputs or stack overflow
   const rawBytes = new Uint8Array([72, 101, 108, 108, 111]);

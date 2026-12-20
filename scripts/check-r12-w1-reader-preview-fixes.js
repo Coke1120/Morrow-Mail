@@ -153,6 +153,61 @@ async function testBug1ReaderLinksJsdom() {
     assert.equal(document.getElementById("reader-links-dialog"), thirdDialog, "stale close event on old dialog does not remove current dialog");
     assert.equal(thirdDialog.open, true);
     window.morrowReaderLinks.clear();
+
+    const seeds = [];
+    const webLinks = [];
+    window.webkit = { messageHandlers: { morrow: {} } };
+    window.morrow = {
+      async openComposeWindow(seed) {
+        seeds.push(JSON.parse(JSON.stringify(seed)));
+        return { ok: true };
+      },
+      async invoke(channel, { url }) {
+        assert.equal(channel, "reader:openExternalLink");
+        if (url.startsWith("http:")) throw new Error("Only loopback HTTP is allowed");
+        webLinks.push(url);
+        return true;
+      },
+    };
+    vm.runInContext(fs.readFileSync(path.join(root, "shared", "compose-policy.js"), "utf8"), ctx);
+    const addresses = [
+      "mailto:Sales+HK@example.com?subject=Quote%20%26%20lead&body=Hello%3F",
+      "mailto:sales@example.com?subject=line%0D%0Abreak",
+      "http://example.com/blocked",
+      "javascript:void(0)",
+    ];
+    for (const address of addresses) {
+      const link = document.createElement("a");
+      link.setAttribute("href", address);
+      link.target = "_blank";
+      link.textContent = "Link";
+      link.getClientRects = () => [{ width: 80, height: 16 }];
+      body.append(link);
+    }
+    window.morrowReaderLinks.mount(body, () => true, controls);
+    controls.querySelector(".reader-links-trigger").click();
+    const linkDialog = document.getElementById("reader-links-dialog");
+    const open = n => linkDialog.querySelector(`[aria-label="Open link ${n}"]`).click();
+    const status = linkDialog.querySelector('[role="status"]');
+    open(2);
+    await tick();
+    assert.deepEqual(seeds, [{ kind: "new", to: "Sales+HK@example.com", subject: "Quote & lead", body: "Hello?" }]);
+    open(3);
+    await tick();
+    assert.match(status.textContent, /Invalid email link/);
+    assert.equal(seeds.length, 1);
+    open(4);
+    await tick();
+    assert.match(status.textContent, /Only loopback HTTP is allowed/);
+    open(5);
+    await tick();
+    assert.match(status.textContent, /Unsupported link address/);
+    assert.equal(linkDialog.open, true);
+    open(1);
+    await tick();
+    assert.deepEqual(webLinks, ["https://example.com/1"]);
+    assert.equal(status.textContent, "");
+    window.morrowReaderLinks.clear();
     assert.equal(document.getElementById("reader-links-dialog"), null);
   } finally {
     dom.window.close();

@@ -311,16 +311,78 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
     return changed ? copy : value;
   }
 
+  const utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+  const utf8Scratch = utf8Encoder && typeof utf8Encoder.encodeInto === "function"
+    ? new Uint8Array(65536)
+    : null;
+  // Max UTF-16 code units guaranteed to fit in 65536 UTF-8 bytes (21844 * 3 = 65532 <= 65536).
+  const UTF8_CHUNK_CHARS = 21844;
+
+  function bridgeRequestExceedsLimit(str, limit) {
+    const len = str.length;
+    // Keep the original string-wrapped wire limit, including its quoting overhead.
+    limit -= 2;
+    if (len > limit) return true;
+    if (len * 3 <= limit) return false;
+    const escapes = /["\\]/g;
+    while (escapes.test(str)) {
+      limit -= 1;
+      if (len > limit) return true;
+    }
+    if (utf8Scratch) {
+      let bytes = 0;
+      let offset = 0;
+      while (offset < len) {
+        let end = offset + UTF8_CHUNK_CHARS;
+        if (end >= len) {
+          end = len;
+        } else {
+          const last = str.charCodeAt(end - 1);
+          if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+        }
+        const chunk = offset === 0 && end === len ? str : str.slice(offset, end);
+        bytes += utf8Encoder.encodeInto(chunk, utf8Scratch).written;
+        if (bytes > limit) return true;
+        offset = end;
+      }
+      return false;
+    }
+    let bytes = 0;
+    for (let i = 0; i < len; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code < 0x80) {
+        bytes += 1;
+      } else if (code < 0x800) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 < len) {
+          const next = str.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            bytes += 4;
+            i += 1;
+          } else {
+            bytes += 3;
+          }
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+      if (bytes > limit) return true;
+    }
+    return false;
+  }
+
   function postBridge(operation, channel, payload) {
     return new Promise((resolve, reject) => {
       const id = ++nextId;
       const bodyObj = { operation };
       if (channel !== undefined) bodyObj.channel = channel;
       if (payload !== undefined) bodyObj.payload = encodeBridgeValue(payload);
-      const body = JSON.stringify(bodyObj);
-      const message = JSON.stringify([id, body]);
+      const message = JSON.stringify([id, bodyObj]);
       const cap = LARGE_PAYLOAD_CHANNELS.has(channel) ? LARGE_MAX_PAYLOAD_BYTES : DEFAULT_MAX_PAYLOAD_BYTES;
-      if (new TextEncoder().encode(message).length > cap) {
+      if (bridgeRequestExceedsLimit(message, cap)) {
         reject(new Error("Invalid bridge request"));
         return;
       }
@@ -342,7 +404,7 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
     const bodyObj = { operation: "send", channel };
     if (payload !== undefined) bodyObj.payload = payload;
     try {
-      window.ipc.postMessage(JSON.stringify([null, JSON.stringify(bodyObj)]));
+      window.ipc.postMessage(JSON.stringify([null, bodyObj]));
     } catch { /* ignored */ }
   }
 
@@ -419,9 +481,8 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
 
     const channelSubs = new Map(EVENT_CHANNELS.map(ch => [ch, { subId: null, pending: false }]));
     const sendUnsubscribe = subId => {
-      const body = JSON.stringify({ operation: "unsubscribe", subscriptionId: subId });
       try {
-        window.ipc.postMessage(JSON.stringify([null, body]));
+        window.ipc.postMessage(JSON.stringify([null, { operation: "unsubscribe", subscriptionId: subId }]));
       } catch { /* ignored */ }
     };
 
@@ -434,7 +495,7 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
           subState.pending = false;
         }
         try {
-          window.ipc.postMessage(JSON.stringify([null, JSON.stringify({ operation: "navigate" })]));
+          window.ipc.postMessage(JSON.stringify([null, { operation: "navigate" }]));
         } catch { /* ignored */ }
       }, { once: true });
     }
@@ -549,7 +610,7 @@ if (window === window.top && [mainEntry, readerEntry, composeEntry, translateEnt
   // The development host appends this hook only for --smoke.
   if (!isReceipt && !isAiSetup && typeof runTemplatesSmoke === "function") {
     window.addEventListener("load", () => {
-      const finish = result => window.ipc.postMessage(JSON.stringify([0, JSON.stringify(result)]));
+      const finish = result => window.ipc.postMessage(JSON.stringify([0, result]));
       runTemplatesSmoke().then(
         result => finish({ Ok: result }),
         error => finish({ Err: String(error) }),

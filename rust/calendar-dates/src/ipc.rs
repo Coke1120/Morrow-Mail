@@ -275,28 +275,16 @@ fn handle_connect(host: &mut dyn CalendarHost, params: &Value) -> Result<Value, 
     let endpoints = host.oauth_endpoints();
     let http = build_http_client()?;
 
-    // Snapshot accounts/secrets into local lookup closures while calling host mutably.
-    let accounts = host
-        .list_accounts()
-        .map_err(|_| ApiError::new("mail_db", "Mailbox unavailable."))?;
-    let mut initial_secrets = HashMap::new();
-    for key in [
-        account.id.clone(),
-        format!("{}:bundle", account.id),
-        format!("{}:calendar", account.id),
-        format!("{}:organize", account.id),
-        format!("{}:rules", account.id),
-        format!("{}:vacation", account.id),
-    ] {
-        initial_secrets.insert(
-            key.clone(),
-            host.read_secret(&key)
-                .map_err(|_| ApiError::new("keychain", "Could not read saved permissions."))?,
-        );
-    }
+    // Capture a live GrantSnapshot before opening the browser so concurrent account or secret
+    // changes during PKCE are detected before any credentials are persisted.
+    let snapshot = GrantSnapshot::capture(host, account.clone())?;
+    snapshot.verify_current(host)?;
 
     // Use RefCell-backed working state so read/write/delete closures stay clean while host opens the browser.
-    let state = RefCell::new((initial_secrets, Vec::<(String, Option<String>)>::new()));
+    let state = RefCell::new((
+        snapshot.secrets.clone(),
+        Vec::<(String, Option<String>)>::new(),
+    ));
     let result = {
         let read_secret = |k: &str| -> Result<Option<String>, String> {
             Ok(state.borrow().0.get(k).cloned().flatten())
@@ -314,8 +302,9 @@ fn handle_connect(host: &mut dyn CalendarHost, params: &Value) -> Result<Value, 
             Ok(existed)
         };
         let mut open_browser = |url: &str| -> Result<(), String> { host.open_external_url(url) };
-        let refresh_account =
-            |id: &str| -> Option<AccountRow> { accounts.iter().find(|a| a.id == id).cloned() };
+        let refresh_account = |id: &str| -> Option<AccountRow> {
+            (id == snapshot.account.id).then(|| snapshot.account.clone())
+        };
 
         connect_calendar_pkce(
             &account,
@@ -330,6 +319,8 @@ fn handle_connect(host: &mut dyn CalendarHost, params: &Value) -> Result<Value, 
             &refresh_account,
         )
     }?;
+    // Re-verify live host state after PKCE callback/exchange before persisting any credentials.
+    snapshot.verify_current(host)?;
     let pending_writes = state.into_inner().1;
     let mut previous_by_key: HashMap<String, Option<String>> = HashMap::new();
     for (k, _) in &pending_writes {
@@ -1748,5 +1739,183 @@ mod tests {
         .unwrap();
         assert_eq!(refreshed.access_token, "tok-max-exp");
         assert!(refreshed.expires_at > 1_700_000_000_000);
+    }
+
+    #[test]
+    fn handle_connect_aborts_with_conflict_when_account_or_secret_changes_during_pkce() {
+        clear_rate_limits_for_tests();
+        let (base, _hits) = spawn_mock_http(move |method, path, _head, _body| {
+            if method == "POST" && path == "/oauth/token" {
+                return (
+                    200,
+                    vec![],
+                    json!({
+                        "access_token": "new-ms-at",
+                        "refresh_token": "new-ms-rt",
+                        "expires_in": 3600,
+                        "scope": BUNDLE_SCOPES_MICROSOFT,
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/oauth/userinfo" {
+                return (
+                    200,
+                    vec![],
+                    json!({ "userPrincipalName": "bob@example.invalid" }).to_string(),
+                );
+            }
+            (404, vec![], "{}".to_owned())
+        });
+
+        enum MidPkceMutation {
+            DeleteAccount,
+            ChangeAccountEmail,
+            ReauthSecret(String),
+        }
+
+        struct MutatingOnOpenHost {
+            inner: FakeCalendarHost,
+            mutation: Option<MidPkceMutation>,
+        }
+
+        impl CalendarHost for MutatingOnOpenHost {
+            fn profile_dir(&self) -> Option<&Path> {
+                self.inner.profile_dir()
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRow>, String> {
+                self.inner.list_accounts()
+            }
+            fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+                self.inner.read_secret(account)
+            }
+            fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+                self.inner.write_secret(account, secret_json)
+            }
+            fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+                self.inner.delete_secret(account)
+            }
+            fn open_external_url(&mut self, url: &str) -> Result<(), String> {
+                if let Some(mutation) = self.mutation.take() {
+                    match mutation {
+                        MidPkceMutation::DeleteAccount => {
+                            self.inner.accounts.clear();
+                        }
+                        MidPkceMutation::ChangeAccountEmail => {
+                            self.inner.accounts[0].email = "switched@example.invalid".to_owned();
+                        }
+                        MidPkceMutation::ReauthSecret(concurrent_secret) => {
+                            self.inner
+                                .secrets
+                                .insert("m1:bundle".to_owned(), concurrent_secret);
+                        }
+                    }
+                }
+                self.inner.open_external_url(url)
+            }
+            fn calendar_endpoints(&self) -> CalendarEndpoints {
+                self.inner.calendar_endpoints()
+            }
+            fn oauth_endpoints(&self) -> OAuthEndpoints {
+                self.inner.oauth_endpoints()
+            }
+        }
+
+        let make_host = |tag: &str, mutation: MidPkceMutation| MutatingOnOpenHost {
+            inner: FakeCalendarHost {
+                dir: tempfile_dir::TempDir::new(tag),
+                accounts: vec![outlook_account("m1", "bob@example.invalid")],
+                secrets: HashMap::new(),
+                opened_urls: Vec::new(),
+                auto_callback_code: Some("auth-code-ms".to_owned()),
+                cal_endpoints: CalendarEndpoints {
+                    google_root: format!("{base}/google"),
+                    graph_root: format!("{base}/graph"),
+                    graph_next_origin: Some(base.clone()),
+                },
+                oauth_endpoints: OAuthEndpoints {
+                    google_authorize: format!("{base}/oauth/auth"),
+                    google_token: format!("{base}/oauth/token"),
+                    google_userinfo: format!("{base}/oauth/userinfo"),
+                    microsoft_authorize: format!("{base}/oauth/auth"),
+                    microsoft_token: format!("{base}/oauth/token"),
+                    microsoft_profile: format!("{base}/oauth/userinfo"),
+                },
+            },
+            mutation: Some(mutation),
+        };
+
+        // Case 1: Account deleted while PKCE is waiting -> conflict and zero orphan writes.
+        let mut deleted_host = make_host("cal-pkce-del", MidPkceMutation::DeleteAccount);
+        let res_del = dispatch_with_host(
+            &mut deleted_host,
+            "calendar:connect",
+            &json!({ "accountId": "m1" }),
+        )
+        .unwrap();
+        assert_eq!(res_del["value"]["success"], false, "{res_del}");
+        assert_eq!(res_del["value"]["error"]["code"], "conflict", "{res_del}");
+        assert!(
+            deleted_host.inner.secrets.is_empty(),
+            "deleted account must not receive orphan credentials: {:?}",
+            deleted_host.inner.secrets
+        );
+
+        // Case 2: Account switched/edited while PKCE is waiting -> conflict and zero writes.
+        clear_rate_limits_for_tests();
+        let mut switched_host = make_host("cal-pkce-switch", MidPkceMutation::ChangeAccountEmail);
+        let res_switch = dispatch_with_host(
+            &mut switched_host,
+            "calendar:connect",
+            &json!({ "accountId": "m1" }),
+        )
+        .unwrap();
+        assert_eq!(res_switch["value"]["success"], false, "{res_switch}");
+        assert_eq!(
+            res_switch["value"]["error"]["code"], "conflict",
+            "{res_switch}"
+        );
+        assert!(
+            switched_host.inner.secrets.is_empty(),
+            "switched account must not receive stale PKCE credentials: {:?}",
+            switched_host.inner.secrets
+        );
+
+        // Case 3: Concurrent re-authorization updates secret mid-PKCE -> conflict and preserve newer secret.
+        clear_rate_limits_for_tests();
+        let concurrent_grant = json!({
+            "provider": "microsoft",
+            "purpose": "bundle",
+            "refreshToken": "concurrent-fresh-rt",
+            "accessToken": "concurrent-fresh-at",
+            "expiresAt": 9999999999999_i64,
+            "grantedScopes": BUNDLE_SCOPES_MICROSOFT,
+            "requestedScopes": BUNDLE_SCOPES_MICROSOFT,
+        })
+        .to_string();
+        let mut reauth_host = make_host(
+            "cal-pkce-reauth",
+            MidPkceMutation::ReauthSecret(concurrent_grant.clone()),
+        );
+        let res_reauth = dispatch_with_host(
+            &mut reauth_host,
+            "calendar:connect",
+            &json!({ "accountId": "m1" }),
+        )
+        .unwrap();
+        assert_eq!(res_reauth["value"]["success"], false, "{res_reauth}");
+        assert_eq!(
+            res_reauth["value"]["error"]["code"], "conflict",
+            "{res_reauth}"
+        );
+        assert_eq!(
+            reauth_host
+                .inner
+                .secrets
+                .get("m1:bundle")
+                .map(String::as_str),
+            Some(concurrent_grant.as_str()),
+            "concurrently saved secret must not be overwritten by stale PKCE completion"
+        );
     }
 }

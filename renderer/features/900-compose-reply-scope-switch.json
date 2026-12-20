@@ -1,0 +1,6 @@
+{
+  "id": "compose-reply-scope-switch",
+  "title": "Switch between Reply and Reply All in a draft",
+  "category": "Compose",
+  "blurb": "In a connected mailbox, switch between Reply and Reply All in the current draft. Preview To and Cc additions, removals and moves before applying, or cancel to keep the current recipients. Switching preserves formatting, attachments, Bcc and reply threading headers. Morrow Mail keeps your recipients if you edited To or Cc manually or the original message is unavailable."
+}

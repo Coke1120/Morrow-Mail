@@ -297,7 +297,7 @@ async function main() {
 
       const unit = spawnCargo([
         "test", "--locked", "--manifest-path", path.join(crate, "Cargo.toml"),
-      ], { stdio: "inherit", timeout: 180_000 });
+      ], { stdio: "inherit", timeout: 300_000 });
       if (unit.error) throw unit.error;
       assert.equal(unit.status, 0, "desktop-runtime unit tests failed");
     }

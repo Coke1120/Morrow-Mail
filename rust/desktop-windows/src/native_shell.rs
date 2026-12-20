@@ -213,11 +213,18 @@ pub fn native_dialog_spec(
                 allow_cancelled_flag: true,
             })
         }
-        "mail:exportLocalMessage" => Some(NativeDialogKind::SaveFile {
-            default_name: sanitize_panel_filename(p.get("filename"), "message.eml"),
-            target_key: SaveTargetKey::FilePath,
-            allow_cancelled_flag: true,
-        }),
+        "mail:exportLocalMessage"
+            if is_main && action == Some("chooseBatchFolder") && p.get("directory").is_none() =>
+        {
+            Some(NativeDialogKind::PickFolder)
+        }
+        "mail:exportLocalMessage" if p.get("action").is_none() || action == Some("saveSingle") => {
+            Some(NativeDialogKind::SaveFile {
+                default_name: sanitize_panel_filename(p.get("filename"), "message.eml"),
+                target_key: SaveTargetKey::FilePath,
+                allow_cancelled_flag: true,
+            })
+        }
         _ => None,
     }
 }
@@ -226,7 +233,7 @@ pub fn native_dialog_spec(
 pub fn sanitize_unhandled_timeline_export_request(channel: &str, request: &Value) -> Value {
     let keys: &[&str] = match channel {
         "timeline:export" => &["targetPath", "path"],
-        "mail:exportLocalMessage" => &["filePath", "destination", "path"],
+        "mail:exportLocalMessage" => &["filePath", "destination", "path", "directory"],
         _ => return request.clone(),
     };
     let mut next_req = request.clone();
@@ -301,7 +308,11 @@ pub fn apply_dialog_outcome(
     request: &Value,
     outcome: NativeDialogOutcome,
 ) -> Result<Value, String> {
-    let mut next_req = request.clone();
+    let mut next_req = if request["channel"] == "mail:exportLocalMessage" {
+        sanitize_unhandled_timeline_export_request("mail:exportLocalMessage", request)
+    } else {
+        request.clone()
+    };
     if !next_req.is_object() {
         next_req = json!({});
     }
@@ -1393,6 +1404,36 @@ mod tests {
         )
         .is_none());
 
+        let batch = |window, payload: Value| {
+            native_dialog_spec(window, "invoke", "mail:exportLocalMessage", &payload)
+        };
+        assert_eq!(
+            batch(Window::Main, json!({ "action": "chooseBatchFolder" })),
+            Some(NativeDialogKind::PickFolder)
+        );
+        assert!(batch(Window::Reader, json!({ "action": "chooseBatchFolder" })).is_none());
+        for action in ["reviewBatch", "exportBatchItem", "reveal", "unknown"] {
+            assert!(batch(Window::Main, json!({ "action": action })).is_none());
+        }
+        assert!(batch(
+            Window::Main,
+            json!({ "action": "chooseBatchFolder", "directory": r"C:\untrusted" })
+        )
+        .is_none());
+        let request = json!({ "channel": "mail:exportLocalMessage", "payload": {
+            "action": "chooseBatchFolder", "directory": r"C:\untrusted", "filePath": "untrusted"
+        } });
+        let outcome = apply_dialog_outcome(
+            &NativeDialogKind::PickFolder,
+            &request,
+            NativeDialogOutcome::Cancelled,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome["payload"],
+            json!({ "action": "chooseBatchFolder", "cancelled": true })
+        );
+
         // Pre-filled filePath / destination / path MUST NOT bypass Save dialog on Main or Reader.
         let bypass_attempt = json!({
             "accountId": "__morrow_local__",
@@ -1400,6 +1441,7 @@ mod tests {
             "filePath": r"C:\Users\ada\evil-filepath.eml",
             "destination": r"C:\Users\ada\evil-dest.eml",
             "path": r"C:\Users\ada\evil-path.eml",
+            "directory": r"C:\Users\ada\evil-directory",
         });
         for window in [Window::Main, Window::Reader] {
             let forced_spec = native_dialog_spec(
@@ -1420,7 +1462,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(cancelled["payload"]["cancelled"], true);
-            for key in ["filePath", "destination", "path", "targetPath"] {
+            for key in ["filePath", "destination", "path", "targetPath", "directory"] {
                 assert!(
                     cancelled["payload"].get(key).is_none(),
                     "cancelled mail:exportLocalMessage leaked {key}: {cancelled}"
@@ -1459,7 +1501,7 @@ mod tests {
                 "payload": bypass_attempt
             }),
         );
-        for key in ["filePath", "destination", "path"] {
+        for key in ["filePath", "destination", "path", "directory"] {
             assert!(
                 sanitized["payload"].get(key).is_none(),
                 "unhandled fallthrough leaked {key}: {sanitized}"

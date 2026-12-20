@@ -10,24 +10,29 @@ const { createManifest } = require('./create-update-manifest');
 const publish = require('./publish-release');
 const version = require('../package.json').version, sha = 'a'.repeat(40), runId = '123', runAttempt = '1';
 const missing = () => { const e = Error('not found'); e.status = 404; throw e; };
-function mock({ failUpload = false, corruptDownload = false, existing = false, wrongTag = false } = {}) {
-  const calls = [], assets = new Map();
+function mock({ failUpload = false, uploadErrors = [], corruptDownload = false, existing = false, wrongTag = false } = {}) {
+  const calls = [], assets = new Map(), queuedErrors = uploadErrors.slice();
   const repos = {
     getReleaseByTag: async () => existing ? { data: { id: 9 } } : missing(),
     getLatestRelease: async () => ({ data: { tag_name: 'v0.2.5' } }),
     generateReleaseNotes: async () => ({ data: { body: 'Fixture release notes' } }),
     createRelease: async args => { calls.push(['create', args]); return { data: { id: 1 } }; },
     uploadReleaseAsset: async args => {
-      calls.push(['upload', args.name]); if (failUpload) throw Error('fixture upload failed');
-      const id = assets.size + 1; assets.set(id, Buffer.from(args.data));
+      calls.push(['upload', args.name]);
+      if (queuedErrors.length > 0) {
+        const next = queuedErrors.shift();
+        if (next) throw next;
+      }
+      if (failUpload) throw Error('fixture upload failed');
+      const id = assets.size + 1; assets.set(id, { name: args.name, data: Buffer.from(args.data) });
       return { data: { id, name: args.name, size: args.data.length } };
     },
     listReleaseAssets() {},
-    getReleaseAsset: async args => ({ data: corruptDownload ? Buffer.from('tampered') : assets.get(args.asset_id) }),
+    getReleaseAsset: async args => ({ data: corruptDownload ? Buffer.from('tampered') : assets.get(args.asset_id)?.data }),
     updateRelease: async args => { calls.push(['promote', args]); return { data: { draft: false, prerelease: false, tag_name: `v${version}`, html_url: `https://github.com/Coke1120/Morrow-Mail/releases/tag/v${version}` } }; },
   };
   return { calls, rest: { repos, git: { getRef: async () => ({ data: { object: { type: 'commit', sha: wrongTag ? 'b'.repeat(40) : sha } } }) } },
-    paginate: async () => calls.filter(call => call[0] === 'upload').map((call, i) => ({ id: i + 1, name: call[1] })) };
+    paginate: async () => Array.from(assets.entries()).map(([id, item]) => ({ id, name: item.name })) };
 }
 
 (async () => {
@@ -70,6 +75,41 @@ function mock({ failUpload = false, corruptDownload = false, existing = false, w
     for (const issue of [{ failUpload: true }, { corruptDownload: true }]) {
       const api = mock(issue); await assert.rejects(publish({ ...args, github: api }));
       assert.ok(api.calls.some(c => c[0] === 'create')); assert.ok(!api.calls.some(c => c[0] === 'promote'));
+    }
+    {
+      const delays = [];
+      const err500 = Object.assign(Error('upstream 500'), { status: 500 });
+      const transient500 = mock({ uploadErrors: [err500] });
+      await publish({ ...args, github: transient500, uploadRetryDelaysMs: [10, 20], sleep: async ms => { delays.push(ms); } });
+      assert.deepEqual(delays, [10]);
+      assert.equal(transient500.calls.filter(c => c[0] === 'upload').length, 12);
+      assert.equal(transient500.calls.at(-1)[0], 'promote');
+
+      const netDelays = [];
+      const netErr = Object.assign(Error('socket hang up'), { code: 'ECONNRESET' });
+      const transientNet = mock({ uploadErrors: [netErr] });
+      await publish({ ...args, github: transientNet, uploadRetryDelaysMs: [10, 20], sleep: async ms => { netDelays.push(ms); } });
+      assert.deepEqual(netDelays, [10]);
+      assert.equal(transientNet.calls.filter(c => c[0] === 'upload').length, 12);
+      assert.equal(transientNet.calls.at(-1)[0], 'promote');
+
+      for (const status of [403, 422]) {
+        const clientDelays = [];
+        const err4xx = Object.assign(Error(`http ${status}`), { status });
+        const nonRetryable = mock({ uploadErrors: [err4xx] });
+        await assert.rejects(publish({ ...args, github: nonRetryable, uploadRetryDelaysMs: [10, 20], sleep: async ms => { clientDelays.push(ms); } }));
+        assert.deepEqual(clientDelays, [], `HTTP ${status} must not retry`);
+        assert.equal(nonRetryable.calls.filter(c => c[0] === 'upload').length, 1, `HTTP ${status} must fail on first upload attempt`);
+        assert.ok(!nonRetryable.calls.some(c => c[0] === 'promote'));
+      }
+
+      const exhaustedDelays = [];
+      const err503 = Object.assign(Error('service unavailable'), { status: 503 });
+      const exhausted = mock({ uploadErrors: [err503, err503, err503] });
+      await assert.rejects(publish({ ...args, github: exhausted, uploadRetryDelaysMs: [10, 20], sleep: async ms => { exhaustedDelays.push(ms); } }));
+      assert.deepEqual(exhaustedDelays, [10, 20]);
+      assert.equal(exhausted.calls.filter(c => c[0] === 'upload').length, 3);
+      assert.ok(!exhausted.calls.some(c => c[0] === 'promote'));
     }
     for (const issue of [{ existing: true }, { wrongTag: true }]) {
       const api = mock(issue); await assert.rejects(publish({ ...args, github: api })); assert.equal(api.calls.length, 0);

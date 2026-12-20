@@ -209,7 +209,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
             agent_handlers::move_category(host, &ai_dir, &profile_dir, &cfg, params)
         }
         "nativeAgent:triage" => agent_handlers::triage(host, &ai_dir, &profile_dir, &cfg, params),
-        "nativeAgent:history" => agent_handlers::history(&ai_dir),
+        "nativeAgent:history" => agent_handlers::history(&ai_dir, &profile_dir),
         "nativeAgent:chat" => agent_handlers::chat(host, &ai_dir, &profile_dir, &cfg, params),
         "nativeAgent:chatHistory" => agent_handlers::chat_history(&ai_dir),
         "nativeAgent:chatShow" => agent_handlers::chat_show(&ai_dir, params),
@@ -225,6 +225,7 @@ pub fn dispatch(host: &mut dyn SpokeHost, channel: &str, payload: &Value) -> Opt
 mod tests {
     use super::dispatch;
     use crate::consent_client::sha256_hex;
+    use crate::store::{AgentStore, BrainStore};
     use morrow_ipc_dispatcher::{spoke::SpokeHost, Window};
     use rusqlite::Connection;
     use serde_json::{json, Value};
@@ -247,6 +248,7 @@ mod tests {
         window: Window,
         events: Vec<(String, Value)>,
         secrets: HashMap<String, String>,
+        cancellation: Option<Arc<AtomicBool>>,
     }
 
     impl TestHost {
@@ -260,6 +262,7 @@ mod tests {
                 window,
                 events: Vec::new(),
                 secrets: HashMap::new(),
+                cancellation: None,
             }
         }
     }
@@ -296,6 +299,10 @@ mod tests {
         }
 
         fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+
+        fn active_request_cancellation(&self) -> Option<Arc<AtomicBool>> {
+            self.cancellation.clone()
+        }
     }
 
     fn seed_synthetic_mail_db(dir: &Path) {
@@ -339,6 +346,17 @@ mod tests {
     }
 
     fn spawn_loopback_model_server() -> (
+        String,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        spawn_loopback_model_server_with(|_| None)
+    }
+
+    fn spawn_loopback_model_server_with(
+        mut response: impl FnMut(&str) -> Option<String> + Send + 'static,
+    ) -> (
         String,
         Arc<AtomicUsize>,
         Arc<AtomicBool>,
@@ -394,7 +412,9 @@ mod tests {
                         };
                         hits_c.fetch_add(1, Ordering::SeqCst);
 
-                        let content = if req_text.contains("personaMode") {
+                        let content = if let Some(content) = response(&req_text) {
+                            content
+                        } else if req_text.contains("personaMode") {
                             json!({
                                 "ownerName": "Owner",
                                 "writing": ["Concise bullets"],
@@ -477,6 +497,305 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+    }
+
+    fn history_fixture_host(dir: &Path, base_url: &str) -> TestHost {
+        seed_synthetic_mail_db(dir);
+        std::fs::write(dir.join("ai.json"), json!({
+            "authMode": "api_key", "baseUrl": base_url, "model": "history-fixture", "apiKey": "fixture-key"
+        }).to_string()).unwrap();
+        let mut host = TestHost::new(dir);
+        history_call(
+            &mut host,
+            "emailBrain:setSkillSchedule",
+            json!({
+                "skillId": "organize-inbox", "kind": "interval", "everyMinutes": 15
+            }),
+        );
+        host
+    }
+
+    fn history_call(host: &mut TestHost, channel: &str, params: Value) -> Value {
+        let reply = dispatch(host, channel, &params).unwrap();
+        assert_eq!(reply["value"]["success"], true, "{channel}: {reply}");
+        reply["value"]["data"].clone()
+    }
+
+    #[test]
+    fn history_projects_both_rings_and_a_precheck_cannot_replace_unreadable_history() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let mut store = AgentStore::default();
+        let at = "2026-12-19T14:25:00.000Z";
+        for id in 0..40 {
+            store.remember_run(json!({ "id": id.to_string(), "status": "completed", "at": at }));
+        }
+        for n in 0..45 {
+            let skill_id = format!("skill-{n}");
+            store.remember_precheck_block(
+                &skill_id,
+                "needs_key",
+                json!({
+                    "skillId": skill_id, "status": "not_started", "reason": "needs_key", "at": at,
+                }),
+            );
+        }
+        store.save(path).unwrap();
+        let mut host = TestHost::new(path);
+        let history = history_call(&mut host, "nativeAgent:history", json!({}));
+        assert_eq!(history["runs"].as_array().unwrap().len(), 80);
+        assert_eq!(history["runs"][0]["skillId"], "skill-44");
+        assert_eq!(history["runs"][39]["skillId"], "skill-5");
+        assert_eq!(history["runs"][40]["id"], "39");
+        assert_eq!(history["runs"][79]["id"], "0");
+        assert_eq!(AgentStore::load(path).runs.len(), 40);
+
+        std::fs::write(path.join("agent.json"), "{ incomplete data").unwrap();
+        let refused = dispatch(
+            &mut host,
+            "emailBrain:runSkill",
+            &json!({ "skillId": "morning-brief", "source": "schedule" }),
+        )
+        .unwrap();
+        assert_eq!(refused["value"]["success"], false);
+        assert_eq!(
+            std::fs::read_to_string(path.join("agent.json")).unwrap(),
+            "{ incomplete data"
+        );
+        assert!(host.events.is_empty());
+    }
+
+    #[test]
+    fn scheduled_skill_history_collapses_prechecks_and_projects_live_proposals() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let (base_url, hits, stop, server) = spawn_loopback_model_server_with(|request| {
+            request
+                .contains("invalid-fixture-output")
+                .then(|| "invalid JSON".to_owned())
+        });
+        let mut host = history_fixture_host(path, &base_url);
+        let fire = json!({ "skillId": "organize-inbox", "source": "schedule" });
+        let mut store = AgentStore::load(path);
+        store.remember_run(
+            json!({ "id": "legacy", "kind": "skill", "name": "Earlier run", "accepted": true }),
+        );
+        store.save(path).unwrap();
+        let mail_before = std::fs::read(path.join("mail.sqlite")).unwrap();
+
+        for _ in 0..5 {
+            let result = history_call(&mut host, "emailBrain:runSkill", fire.clone());
+            assert_eq!(result["reason"], "consent_required");
+            assert_eq!(result["status"], "not_started");
+            assert_eq!(result["errorCode"], "ai-consent-required");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(host.events.is_empty());
+        assert!(!AgentStore::load(path).schedules[0]["lastError"]
+            .as_str()
+            .unwrap()
+            .is_empty());
+        let blocked = history_call(&mut host, "nativeAgent:history", json!({}));
+        let consent = &blocked["runs"][0];
+        assert_eq!(consent["triggerSource"], "scheduled");
+        assert_eq!(consent["collapsedCount"], 5);
+        assert_eq!(blocked["runs"].as_array().unwrap().len(), 2);
+        assert_eq!(blocked["proposals"], json!([]));
+        let denied_chat = dispatch(
+            &mut host,
+            "nativeAgent:chatShow",
+            &json!({ "runId": consent["id"] }),
+        )
+        .unwrap();
+        assert_eq!(denied_chat["value"]["success"], false);
+        assert!(!path.join("agent-chat.json").exists());
+
+        write_background_consent(path, &base_url, "history-fixture", "fixture-key");
+        let scheduled = history_call(&mut host, "emailBrain:runSkill", fire.clone());
+        let manual = history_call(
+            &mut host,
+            "nativeAgent:chat",
+            json!({ "text": "run Organize Inbox" }),
+        );
+        assert_eq!(manual["intent"], "skill");
+        let manual = &manual["result"];
+        assert_ne!(scheduled["runId"], manual["runId"]);
+        assert_eq!(scheduled["triggerSource"], "scheduled");
+        assert_eq!(manual["triggerSource"], "manual");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(host.events.len(), 1);
+        assert_eq!(host.events[0].0, "emailBrain:scheduleFired");
+
+        let schedule = AgentStore::load(path).schedules.remove(0);
+        assert_eq!(
+            schedule["lastScheduledInputHash"].as_str().unwrap().len(),
+            64
+        );
+        for _ in 0..5 {
+            let result = history_call(&mut host, "emailBrain:runSkill", fire.clone());
+            assert_eq!(result["reason"], "unchanged_cache");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(host.events.len(), 1);
+        assert_eq!(AgentStore::load(path).schedules[0], schedule);
+        assert_eq!(
+            std::fs::read(path.join("mail.sqlite")).unwrap(),
+            mail_before
+        );
+
+        let history = history_call(&mut host, "nativeAgent:history", json!({}));
+        assert_eq!(history["runs"][0]["collapsedCount"], 5);
+        assert_eq!(history["runs"][0]["reason"], "unchanged_cache");
+        let find = |id: &Value| {
+            history["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| &row["id"] == id)
+                .unwrap()
+        };
+        for result in [&scheduled, manual] {
+            let run = find(&result["runId"]);
+            assert_eq!(run["status"], "completed");
+            assert_eq!(run["createdProposalCount"], 1);
+            assert_eq!(run["pendingProposalCount"], 1);
+            assert_eq!(
+                run["pendingProposalIds"],
+                json!([result["proposals"][0]["id"]])
+            );
+            assert_eq!(result["proposals"][0]["runId"], run["id"]);
+        }
+        assert!(find(&json!("legacy")).get("triggerSource").is_none());
+        history_call(
+            &mut host,
+            "emailBrain:dismissProposal",
+            json!({ "proposalId": scheduled["proposals"][0]["id"] }),
+        );
+        let home = history_call(&mut host, "nativeAgent:home", json!({}));
+        let history = history_call(&mut host, "nativeAgent:history", json!({}));
+        assert_eq!(home["proposals"], history["proposals"]);
+        assert_eq!(home["runs"], history["runs"]);
+        assert_eq!(history["proposals"].as_array().unwrap().len(), 1);
+        let prior_run = history["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == scheduled["runId"])
+            .unwrap();
+        assert_eq!(prior_run["createdProposalCount"], 1);
+        assert_eq!(prior_run["pendingProposalCount"], 0);
+
+        assert_eq!(
+            history_call(
+                &mut host,
+                "emailBrain:runSkill",
+                json!({ "skillId": "organize-inbox", "source": "schedule", "force": true })
+            )["status"],
+            "completed"
+        );
+        history_call(
+            &mut host,
+            "nativeAgent:memorySet",
+            json!({ "notes": "invalid-fixture-output" }),
+        );
+        assert_eq!(
+            history_call(&mut host, "emailBrain:runSkill", fire)["status"],
+            "failed"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        assert_eq!(host.events.last().unwrap().1["accepted"], false);
+        let failed = history_call(&mut host, "nativeAgent:history", json!({}));
+        assert_eq!(failed["runs"][0]["status"], "failed");
+        assert_eq!(failed["runs"][0]["reason"], "execution_failed");
+        assert_eq!(
+            AgentStore::load(path).schedules[0]["lastScheduledInputHash"],
+            schedule["lastScheduledInputHash"]
+        );
+        assert_eq!(
+            std::fs::read(path.join("mail.sqlite")).unwrap(),
+            mail_before
+        );
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn in_flight_skill_preserves_todos_brain_and_reconfigured_schedule() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let (started, seen) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let mut first = true;
+        let (base_url, hits, stop, server) = spawn_loopback_model_server_with(move |_| {
+            if std::mem::take(&mut first) {
+                started.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            None
+        });
+        let mut host = history_fixture_host(path, &base_url);
+        write_background_consent(path, &base_url, "history-fixture", "fixture-key");
+        let fire = json!({ "skillId": "organize-inbox", "source": "schedule" });
+        let first_path = path.to_path_buf();
+        let attempt = fire.clone();
+        let active = thread::spawn(move || {
+            let mut worker = TestHost::new(&first_path);
+            let result = history_call(&mut worker, "emailBrain:runSkill", attempt);
+            (result, worker.events)
+        });
+        seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        let before = std::fs::read(path.join("mail.sqlite")).unwrap();
+        for _ in 0..5 {
+            let duplicate = history_call(&mut host, "emailBrain:runSkill", fire.clone());
+            assert_eq!(duplicate["reason"], "already_running");
+            assert_eq!(duplicate["errorCode"], "ai-busy");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(host.events.is_empty());
+        assert!(AgentStore::load(path).proposals.is_empty());
+        history_call(
+            &mut host,
+            "nativeAgent:home:todoUpdate",
+            json!({ "messageId": "m-1", "status": "done" }),
+        );
+        history_call(
+            &mut host,
+            "emailBrain:addWritingRule",
+            json!({ "text": "Use short sentences." }),
+        );
+        history_call(
+            &mut host,
+            "emailBrain:setSkillSchedule",
+            json!({ "skillId": "organize-inbox", "kind": "interval", "everyMinutes": 25 }),
+        );
+        resume.send(()).unwrap();
+        let (result, events) = active.join().unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(events.len(), 1);
+        let store = AgentStore::load(path);
+        assert_eq!(store.schedules[0]["everyMinutes"], 25);
+        assert!(store.schedules[0].get("lastScheduledInputHash").is_none());
+        assert_eq!(store.todos["m-1"]["status"], "done");
+        assert!(BrainStore::load(path)
+            .writing_brief()
+            .contains("Use short sentences."));
+        let history = history_call(&mut host, "nativeAgent:history", json!({}));
+        let duplicate = history["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["reason"] == "already_running")
+            .unwrap();
+        assert_eq!(duplicate["collapsedCount"], 5);
+        assert_eq!(store.proposals.len(), 1);
+        assert_eq!(std::fs::read(path.join("mail.sqlite")).unwrap(), before);
+        assert_eq!(
+            history_call(&mut host, "emailBrain:runSkill", fire)["status"],
+            "completed"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
     }
 
     #[test]
@@ -2295,5 +2614,224 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn pump_due_schedules_coalesces_preserves_dedup_handles_errors_and_cancels() {
+        use crate::{next_due_schedule_ms, pump_due_schedules, store::iso_from_ms, store::now_ms};
+
+        let empty_dir = TempDir::new().unwrap();
+        let empty_host = TestHost::new(empty_dir.path());
+        assert_eq!(next_due_schedule_ms(&empty_host, now_ms()), None);
+        assert!(!empty_dir.path().join("agent.json").exists());
+
+        let (base_url, hits, stop, handle) = spawn_loopback_model_server_with(|_| None);
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let mut host = history_fixture_host(path, &base_url);
+        write_background_consent(path, &base_url, "history-fixture", "fixture-key");
+
+        let t0 = now_ms();
+        let past_due = t0.saturating_sub(32 * 15 * 60_000);
+        let original_revision = {
+            let _g = AgentStore::lock();
+            let mut store = AgentStore::load(path);
+            store.schedules[0]["nextRunAt"] = json!(iso_from_ms(past_due));
+            let rev = store.schedules[0]["revision"].as_str().unwrap().to_owned();
+            store.save(path).unwrap();
+            rev
+        };
+        assert_eq!(next_due_schedule_ms(&host, t0), Some(past_due));
+        let compose_host = TestHost::with_window(path, Window::Compose);
+        assert_eq!(next_due_schedule_ms(&compose_host, t0), None);
+
+        // 1. Offline missed slots coalesce into 1 run; revision preserved; name emitted.
+        let out1 = pump_due_schedules(&mut host, t0, &|| false);
+        assert_eq!(out1.attempted, 1);
+        assert_eq!(out1.fired, 1);
+        assert_eq!(out1.blocked, 0);
+        assert_eq!(out1.failed, 0);
+        assert!(!out1.cancelled);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(host.events.len(), 1);
+        assert_eq!(host.events[0].0, "emailBrain:scheduleFired");
+        assert_eq!(host.events[0].1["accepted"], json!(true));
+        assert_eq!(host.events[0].1["name"], json!("Organize Inbox"));
+        let store1 = AgentStore::load(path);
+        assert_eq!(store1.schedules[0]["revision"], json!(original_revision));
+        let saved_hash = store1.schedules[0]["lastScheduledInputHash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let next1 = crate::store::parse_iso_opt(store1.schedules[0]["nextRunAt"].as_str()).unwrap();
+        assert!(next1 >= t0 + 15 * 60_000);
+
+        // 2. Second due tick with unchanged cache keeps hash, skips HTTP and alert.
+        let t1 = next1;
+        let out2 = pump_due_schedules(&mut host, t1, &|| false);
+        assert_eq!(out2.attempted, 1);
+        assert_eq!(out2.fired, 0);
+        assert_eq!(out2.blocked, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(host.events.len(), 1);
+        let store2 = AgentStore::load(path);
+        assert_eq!(store2.schedules[0]["revision"], json!(original_revision));
+        assert_eq!(
+            store2.schedules[0]["lastScheduledInputHash"],
+            json!(saved_hash)
+        );
+        let next2 = crate::store::parse_iso_opt(store2.schedules[0]["nextRunAt"].as_str()).unwrap();
+        assert!(next2 >= t1 + 15 * 60_000);
+
+        // 3. Consent removed -> 0 HTTP, 0 alerts, advances nextRunAt so no spin.
+        std::fs::remove_file(path.join("ai-consent.json")).unwrap();
+        let t2 = next2;
+        let out3 = pump_due_schedules(&mut host, t2, &|| false);
+        assert_eq!(out3.attempted, 1);
+        assert_eq!(out3.blocked, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(host.events.len(), 1);
+        let store3 = AgentStore::load(path);
+        let next3 = crate::store::parse_iso_opt(store3.schedules[0]["nextRunAt"].as_str()).unwrap();
+        assert!(next3 >= t2 + 15 * 60_000);
+
+        // 4. Dead cron auto-pauses cleanly with error text.
+        {
+            let _g = AgentStore::lock();
+            let mut store = AgentStore::load(path);
+            store.schedules.push(json!({
+                "skillId": "morning-brief",
+                "kind": "cron",
+                "cron": "0 0 31 2 *",
+                "paused": false,
+                "nextRunAt": iso_from_ms(t2),
+                "revision": "dead-cron-rev",
+                "contactEmail": "",
+            }));
+            store.save(path).unwrap();
+        }
+        let _ = pump_due_schedules(&mut host, t2, &|| false);
+        let store4 = AgentStore::load(path);
+        let dead = store4
+            .schedules
+            .iter()
+            .find(|r| r["skillId"] == "morning-brief")
+            .unwrap();
+        assert_eq!(dead["paused"], json!(true));
+        assert_eq!(dead["lastError"], json!("That cron has no upcoming time."));
+
+        // 5. Corrupt agent.json fails closed with 60s backoff and does not overwrite file.
+        let corrupt_dir = TempDir::new().unwrap();
+        std::fs::write(corrupt_dir.path().join("agent.json"), "{not-json").unwrap();
+        let mut corrupt_host = TestHost::new(corrupt_dir.path());
+        let corrupt_out = pump_due_schedules(&mut corrupt_host, t0, &|| false);
+        assert_eq!(corrupt_out.attempted, 0);
+        assert_eq!(corrupt_out.next_due_ms, Some(t0 + 60_000));
+        assert_eq!(
+            std::fs::read_to_string(corrupt_dir.path().join("agent.json")).unwrap(),
+            "{not-json"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn pump_due_schedules_cancels_hanging_http_and_rechecks_consent() {
+        use crate::{pump_due_schedules, store::iso_from_ms, store::now_ms};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}/v1");
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_c = Arc::clone(&stop_srv);
+        let server = thread::spawn(move || {
+            while !stop_srv_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = seen_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        let body = json!({
+                            "choices": [{ "message": { "content": "{\"title\":\"Late\",\"summary\":\"Should not commit\",\"sections\":[],\"drafts\":[],\"moves\":[{\"messageId\":\"m-1\",\"labelName\":\"Bad\",\"reason\":\"revoked\"}],\"followUps\":[]}" } }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let mut host = history_fixture_host(path, &base_url);
+        write_background_consent(path, &base_url, "history-fixture", "fixture-key");
+
+        // Case A: Shutdown cancellation aborts hanging HTTP promptly with zero failed row.
+        let t0 = now_ms();
+        {
+            let _g = AgentStore::lock();
+            let mut store = AgentStore::load(path);
+            store.schedules[0]["nextRunAt"] = json!(iso_from_ms(t0.saturating_sub(60_000)));
+            store.save(path).unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        host.cancellation = Some(cancel);
+        let killer = thread::spawn(move || {
+            seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let started = std::time::Instant::now();
+            cancel_trigger.store(true, Ordering::SeqCst);
+            (started, seen_rx)
+        });
+        let out = pump_due_schedules(&mut host, t0, &|| false);
+        let (cancel_started, seen_rx) = killer.join().unwrap();
+        let elapsed = cancel_started.elapsed();
+        assert!(out.cancelled, "expected cancelled outcome: {out:?}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancellation took too long: {elapsed:?}"
+        );
+        assert!(AgentStore::load(path).runs.is_empty());
+        assert!(host.events.is_empty());
+        let _ = release_tx.send(());
+
+        // Case B: Mid-flight consent revocation converts HTTP 200 into collapsed consent_required.
+        host.cancellation = None;
+        let t1 = t0 + 16 * 60_000;
+        {
+            let _g = AgentStore::lock();
+            let mut store = AgentStore::load(path);
+            store.schedules[0]["nextRunAt"] = json!(iso_from_ms(t1.saturating_sub(60_000)));
+            store.save(path).unwrap();
+        }
+        let path_rev = path.to_path_buf();
+        let revoker = thread::spawn(move || {
+            seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::fs::remove_file(path_rev.join("ai-consent.json")).unwrap();
+            let _ = release_tx.send(());
+        });
+        let out_rev = pump_due_schedules(&mut host, t1, &|| false);
+        revoker.join().unwrap();
+        assert_eq!(out_rev.blocked, 1, "expected consent_required block: {out_rev:?}");
+        let store_rev = AgentStore::load(path);
+        assert!(store_rev.proposals.is_empty());
+        assert!(store_rev.runs.is_empty());
+        assert!(host.events.is_empty());
+
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = server.join();
     }
 }

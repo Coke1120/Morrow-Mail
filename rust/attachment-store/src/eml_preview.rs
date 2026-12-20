@@ -100,7 +100,6 @@ pub fn parse(raw: &[u8]) -> Result<Value, Error> {
 
     let html_over = collector.html.chars().count() > BODY_CHARS;
     let text_over = collector.text.chars().count() > BODY_CHARS;
-    let files_over = collector.total_attachments > MAX_ATTACHMENTS;
     let html_body = if html_over {
         String::new()
     } else {
@@ -115,7 +114,7 @@ pub fn parse(raw: &[u8]) -> Result<Value, Error> {
         "htmlBody": html_body,
         "textBody": text_body,
         "files": collector.files,
-        "truncated": html_over || text_over || files_over,
+        "truncated": html_over || text_over || collector.truncated,
     }))
 }
 
@@ -124,7 +123,7 @@ struct PreviewCollector {
     html: String,
     text: String,
     files: Vec<String>,
-    total_attachments: usize,
+    truncated: bool,
     parts_visited: usize,
 }
 
@@ -152,6 +151,7 @@ fn collect_part(
     out: &mut PreviewCollector,
 ) -> Result<(), Error> {
     if depth > MAX_DEPTH || out.parts_visited >= MAX_PARTS {
+        out.truncated = true;
         return Ok(());
     }
     out.parts_visited += 1;
@@ -217,10 +217,11 @@ fn collect_part(
         || is_non_body_part;
 
     if is_attachment {
-        out.total_attachments += 1;
         if out.files.len() < MAX_ATTACHMENTS {
             let name = filename.unwrap_or_else(|| fallback_attachment_name(ct));
             out.files.push(clip_chars(&name, 512));
+        } else {
+            out.truncated = true;
         }
         return Ok(());
     }
@@ -847,6 +848,27 @@ fn format_unix_iso(unix_secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_marks_truncation_only_when_parts_are_omitted() {
+        let mut raw = String::from(
+            "From: sender@example.invalid\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\nBody\r\n",
+        );
+        for index in 0..127 {
+            raw.push_str(&format!(
+                "--b\r\nContent-Type: text/csv\r\n\
+                 Content-Disposition: attachment; filename=file-{index}.csv\r\n\r\nX\r\n"
+            ));
+            if index >= 125 {
+                let preview = parse(format!("{raw}--b--\r\n").as_bytes()).unwrap();
+                let files = preview["files"].as_array().unwrap();
+                assert_eq!(files.len(), 126);
+                assert_eq!(files.last().unwrap(), "file-125.csv");
+                assert_eq!(preview["truncated"], index == 126);
+            }
+        }
+    }
 
     #[test]
     fn w1b_parse_tz_offset_handles_non_ascii_without_panic() {

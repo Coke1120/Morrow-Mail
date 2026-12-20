@@ -42,6 +42,8 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
             !matches!(
                 channel,
                 "mail:listFromCache"
+                    | "mail:listThreadMessages"
+                    | "reader:open"
                     | "emailBrain:getComposeSettings"
                     | "aiDraftWrite:start"
                     | "aiDraftWrite:cancel"
@@ -364,6 +366,16 @@ impl Drop for ActiveSpokeGuard {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn compose_thread_lookup_and_reader_open_use_fast_lane() {
+        for channel in ["mail:listThreadMessages", "reader:open"] {
+            assert!(!is_slow_spoke_channel(
+                Window::Compose,
+                &json!({ "channel": channel })
+            ));
+        }
+    }
 
     #[test]
     fn mbox_status_and_cancel_use_main_fast_lane_while_start_stays_slow() {

@@ -48,6 +48,7 @@ const syntax = [
   "scripts/check-agent-actions.js",
   "renderer/agent-actions.js",
   "scripts/check-agent-card-view.js",
+  "scripts/check-agent-run-history.js",
   "shared/translate-lang.js",
   "scripts/morrow-mcp.js",
   "scripts/bundle-mcp.js",
@@ -130,6 +131,7 @@ const syntax = [
   "scripts/check-r10-w1-s2-ui-fixes.js",
   "scripts/check-r15-w1a-attachment-preview-ux.js",
   "scripts/check-r16-w3-calendar-fixes.js",
+  "scripts/check-r20-w1-renderer-ux-perf.js",
 ];
 for (const file of syntax) {
   const result = spawnSync(process.execPath, ["--check", path.join(root, file)], { stdio: "inherit" });
@@ -2615,6 +2617,9 @@ const agentUi = loadFunctions(appJs, [
   "agentStatusCopy",
   "sectionEmptyCopy",
   "historyLine",
+  "historyTriggerLabel",
+  "historyOutcomeLabel",
+  "historyRunMeta",
   "proposalLine",
   "runModeLabel",
   "skillStatusChip",
@@ -2634,6 +2639,14 @@ assert.strictEqual(agentUi.sectionEmptyCopy("ready"), "Nothing in this section."
 assert.strictEqual(agentUi.sectionEmptyCopy("needs_key"), "");
 assert.strictEqual(agentUi.sectionEmptyCopy("idle"), "Nothing suggested yet.");
 assert.strictEqual(agentUi.historyLine({ name: "Morning Brief", summary: "Two notes" }), "Morning Brief — Two notes");
+assert.strictEqual(agentUi.historyTriggerLabel({}), "Unknown source");
+assert.strictEqual(agentUi.historyTriggerLabel({ source: "schedule" }), "Scheduled");
+assert.strictEqual(agentUi.historyTriggerLabel({ runMode: "on_demand" }), "Manual");
+assert.strictEqual(agentUi.historyOutcomeLabel({ accepted: false, reason: "consent_required" }), "Not started");
+assert.strictEqual(agentUi.historyOutcomeLabel({ accepted: false }), "Failed");
+assert.deepStrictEqual(agentUi.historyRunMeta({ triggerSource: "scheduled", status: "completed", at: "2026-12-19T14:25:00.000Z", collapsedCount: 3 }), {
+  at: "2026-12-19T14:25:00.000Z", trigger: "Scheduled", outcome: "Completed", repeated: "Repeated ×3",
+});
 assert.strictEqual(agentUi.proposalLine({ subject: "Hello", labelName: "FYI" }), "Hello → FYI");
 assert.match(agentUi.runModeLabel({ schedule: "disabled", runMode: "on_demand" }), /Auto-run is off/);
 assert.match(agentUi.runModeLabel({ schedule: "interval", everyMinutes: 30 }), /Every 30 min/);
@@ -2891,6 +2904,8 @@ assert.ok(parity.includes("Opening the dialog checks HTML") && parity.includes("
 assert.ok(independentDoc.includes("Opening Signatures checks HTML"));
 assert.ok(parity.includes("mail:cancelScheduled"));
 assert.ok(parity.includes("while the app is open"));
+assert.ok(!parity.includes("Skills stay on demand"));
+assert.ok(parity.includes("Closed-app or OS-daemon skill schedules."));
 assert.ok(parity.includes("mail.sqlite"));
 assert.ok(!parity.includes("imap_signatures_unsupported"));
 assert.ok(!parity.includes("imap_schedule_send_unsupported"));
@@ -3879,10 +3894,12 @@ assert.ok(!translateScripts.includes("./compose-recipient-move.js"), "Translate 
 assert.ok(
   readerScripts.includes("./timeline.js")
   && readerScripts.includes("./forward-originals.js")
-  && readerScripts.includes("./sent-followup.js"),
-  "Reader role must load timeline, forward-originals, and sent-followup scripts",
+  && readerScripts.includes("./sent-followup.js")
+  && readerScripts.indexOf("./eml-export.js") >= 0
+  && readerScripts.indexOf("./eml-export.js") < readerScripts.indexOf("./app.js"),
+  "Reader role must load timeline, forward-originals, sent-followup and EML export scripts before app.js",
 );
-for (const readerOnly of ["./timeline.js", "./forward-originals.js", "./sent-followup.js"]) {
+for (const readerOnly of ["./timeline.js", "./forward-originals.js", "./sent-followup.js", "./eml-export.js"]) {
   assert.ok(!composeScripts.includes(readerOnly), `Compose role must skip ${readerOnly}`);
 }
 for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js"]) {
@@ -3985,7 +4002,7 @@ assert.strictEqual(shortcuts.mailShortcut({ key: "-", ctrlKey: true }, openMail)
 assert.strictEqual(shortcuts.mailShortcut({ key: "0", metaKey: true }, openMail), "");
 assert.strictEqual(shortcuts.mailShortcut({ key: "r", repeat: true }, openMail), "");
 assert.strictEqual(shortcuts.mailShortcut({ key: "a", metaKey: true }, openMail), "");
-assert.ok(appJs.includes('readerButton("trash", readerDeleteLabel(), () => deleteFromReader(email))'));
+assert.ok(appJs.includes('readerButton("trash", readerDeleteLabel(), () => deleteFromReader(current()))'));
 assert.strictEqual(selection.modifierBlocksDrag(null), false);
 assert.strictEqual(selection.modifierBlocksDrag({}), false);
 assert.strictEqual(selection.modifierBlocksDrag({ altKey: true }), false);
@@ -5521,6 +5538,7 @@ checkFetchedModelChooser()
   .then(() => checkSecondaryWindowBootAllowlists())
   .then(() => require("./check-project-license").run())
   .then(() => require("./check-ux-workflows").run())
+  .then(() => require("./check-agent-run-history").run())
   .then(() => require("./check-compose-recovery").run())
   .then(() => require("./check-dialog-feedback").run())
   .then(() => require("./check-search-scope").run())
@@ -5528,6 +5546,7 @@ checkFetchedModelChooser()
   .then(() => require("./check-ui-motion-and-sync-overlap").run())
   .then(() => require("./check-rules-context").run())
   .then(() => require("./check-ux-remainder").run())
+  .then(() => require("./check-r20-w1-renderer-ux-perf").run())
   .catch((error) => {
     console.error(error);
     process.exit(1);

@@ -272,6 +272,8 @@ test("Edited/deleted reply quotes are the sole saved and reviewed output, with n
       assert.equal(f.run(`openComposePreview(${when})`), true);
       assert.equal(f.run("previewDraftState.payload.body"), body);
       assert.doesNotMatch(f.get("compose-preview-body").textContent, /Please confirm|Earlier proposal/);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.get("compose-preview-confirm").disabled, false);
       assert.equal(await f.run("confirmComposePreview()"), true);
       assert.equal(f.run("confirmed.at(-1).body"), body);
     }
@@ -420,6 +422,8 @@ test("Reply and Reply All retain safe original/earlier HTML through edit, save, 
       assert.equal(f.run("previewDraftState.payload.body"), body);
       assert.equal(f.get("compose-preview-body").querySelector("strong").textContent, "Edited HTML answer");
       assert.equal(f.get("compose-preview-body").querySelectorAll("td").length, 2);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.get("compose-preview-confirm").disabled, false);
       assert.equal(await f.run("confirmComposePreview()"), true);
       assert.equal(f.run("confirmed.at(-1).body"), body);
     }

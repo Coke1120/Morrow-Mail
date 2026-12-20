@@ -333,12 +333,14 @@ pub fn reply_references(message: &Value) -> Vec<String> {
     if raw.is_empty() {
         raw = collect_reference_tokens(&message["inReplyTo"]);
     }
-    raw.extend(collect_reference_tokens(&message["messageId"]));
+    let parent_ids = collect_reference_tokens(&message["messageId"]);
+    raw.retain(|id| !parent_ids.contains(id));
+    raw.extend(parent_ids);
 
     let mut seen = HashSet::new();
     let mut refs = Vec::new();
     for id in raw {
-        if seen.insert(id.to_ascii_lowercase()) {
+        if seen.insert(id.clone()) {
             refs.push(id);
         }
     }
@@ -485,7 +487,7 @@ mod tests {
         for i in 0..25 {
             many_refs.push(json!(format!("<ref-{i}@example.test>")));
         }
-        many_refs.push(json!("<REF-0@EXAMPLE.TEST>"));
+        many_refs.push(json!("<ref-0@example.test>"));
         many_refs.push(json!("<bad\r\n@evil.test>"));
         let msg = json!({
             "messageId": "<cur@example.test>",
@@ -513,6 +515,16 @@ mod tests {
                 "<child@example.test>".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn reply_references_keeps_case_distinct_ids_and_ends_with_exact_parent() {
+        let ancestor = "<Report@example.invalid>";
+        let parent = "<report@example.invalid>";
+        for references in [json!([ancestor]), json!([parent, ancestor, parent])] {
+            let message = json!({ "references": references, "messageId": parent });
+            assert_eq!(reply_references(&message), [ancestor, parent]);
+        }
     }
 
     #[test]

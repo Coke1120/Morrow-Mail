@@ -1,0 +1,6 @@
+[
+  "eml-export",
+  "Original EML export",
+  "Mail",
+  "Choose Save original EML… from a message menu or Save EML in the Reader to save one original. Choose Export selected as EML files… for 2–50 messages from connected Gmail, Outlook or IMAP mailboxes, All Account Mail or Local Folders. Complete RFC 5322 originals include headers and attachments. Export leaves Local Folders unchanged and excludes drafts and incomplete messages. Per-message limits are 35 MiB for Gmail API, 64 MiB for IMAP and Outlook, and 32 MiB for Local Folders. Review each subject, sender, date and any known size before choosing a folder. Batch exports add numeric suffixes to avoid overwriting existing files. Stop after this message or press Escape to finish the current file and skip the rest. Show in folder selects a saved file in Finder or File Explorer without opening it."
+]

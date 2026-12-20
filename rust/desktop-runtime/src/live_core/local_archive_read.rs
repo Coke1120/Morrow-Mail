@@ -2,10 +2,10 @@ use std::{
     cmp::Ordering,
     collections::HashSet,
     fmt::Write as _,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{atomic::Ordering as AtomicOrdering, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use morrow_attachment_store::{
@@ -16,7 +16,7 @@ use morrow_attachment_store::{
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use regex::Regex;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -192,27 +192,178 @@ pub(crate) fn build_search_excerpt(text: &str, needles: &[&str], max_chars: usiz
     out
 }
 
-pub(crate) fn open_local_archive_readonly(
+fn is_sharing_violation(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(32)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn is_single_link_open_handle_meta(meta: &fs::Metadata) -> bool {
+    if db::is_reparse_or_symlink_meta(meta) || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // nlink == 0 occurs when an active writer unlinks a transient rollback journal while open.
+        if meta.nlink() > 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn local_sidecar_error() -> Value {
+    error_envelope(
+        "mail_sidecar",
+        "Use a checkpointed synthetic mailbox without active SQLite sidecars.",
+    )
+}
+
+fn check_local_archive_sidecars_once(
     effects: &dyn PlatformEffects,
     directory: &Path,
-) -> Result<Option<Connection>, Value> {
-    db::check_db_sidecars(effects, directory, LOCAL_FOLDERS_DB)?;
-    let file = match effects.open_regular_profile_file(directory, LOCAL_FOLDERS_DB) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(error_envelope(
-                "local_archive",
-                "Local archive database is unavailable.",
-            ));
+) -> Result<(), (Value, bool)> {
+    for (suffix, journal) in [
+        (".journal", true),
+        (".journal.pending", true),
+        (".live", false),
+        (".tmp", false),
+        ("-journal", false),
+        ("-wal", false),
+        ("-shm", false),
+    ] {
+        let sidecar_name = format!("{LOCAL_FOLDERS_DB}{suffix}");
+        let path = directory.join(&sidecar_name);
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                #[cfg(windows)]
+                if suffix == "-journal" && err.kind() == io::ErrorKind::PermissionDenied {
+                    return Err((local_sidecar_error(), true));
+                }
+                let _ = err;
+                return Err((local_sidecar_error(), false));
+            }
+            Ok(meta) => {
+                if !is_single_link_open_handle_meta(&meta) {
+                    return Err((local_sidecar_error(), false));
+                }
+            }
         }
-    };
-    drop(file);
+
+        match effects.open_regular_profile_file(directory, &sidecar_name) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                let transient_unlinked = suffix == "-journal"
+                    && err.kind() == io::ErrorKind::InvalidInput
+                    && fs::symlink_metadata(&path)
+                        .is_err_and(|meta_err| meta_err.kind() == io::ErrorKind::NotFound);
+                let transient =
+                    suffix == "-journal" && (is_sharing_violation(&err) || transient_unlinked);
+                return Err((local_sidecar_error(), transient));
+            }
+            Ok(file) => {
+                let handle_ok = file
+                    .metadata()
+                    .is_ok_and(|meta| is_single_link_open_handle_meta(&meta));
+                if !handle_ok {
+                    return Err((local_sidecar_error(), false));
+                }
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if is_single_link_open_handle_meta(&meta) => {}
+                    Ok(_) => return Err((local_sidecar_error(), false)),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    #[cfg(windows)]
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                        return Err((local_sidecar_error(), suffix == "-journal"));
+                    }
+                    Err(_) => return Err((local_sidecar_error(), false)),
+                }
+                if journal {
+                    if file.metadata().is_ok_and(|m| m.len() == 0) {
+                        continue;
+                    }
+                    return Err((
+                        error_envelope(
+                            "mail_journal",
+                            "The mail journal needs replay before the mailbox can be read.",
+                        ),
+                        false,
+                    ));
+                }
+                // Background MBOX/EML imports write local-folders.sqlite using DELETE journal mode,
+                // creating a legitimate regular single-link non-symlink `-journal` sidecar.
+                // WAL/SHM/temp sidecars and symlink/hardlink journals remain strictly rejected.
+                if suffix == "-journal" {
+                    continue;
+                }
+                return Err((local_sidecar_error(), false));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_local_archive_sidecars(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+) -> Result<(), Value> {
+    let start = Instant::now();
+    let max_wait = Duration::from_millis(READONLY_BUSY_TIMEOUT_MS);
+    let mut delay = Duration::from_millis(10);
+    loop {
+        match check_local_archive_sidecars_once(effects, directory) {
+            Ok(()) => return Ok(()),
+            Err((_, true)) if start.elapsed() < max_wait => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            Err((err, _)) => return Err(err),
+        }
+    }
+}
+
+fn open_local_archive_connection(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+    flags: OpenFlags,
+) -> Result<Option<Connection>, Value> {
+    check_local_archive_sidecars(effects, directory)?;
+
+    let start = Instant::now();
+    let max_wait = Duration::from_millis(READONLY_BUSY_TIMEOUT_MS);
+    let mut delay = Duration::from_millis(10);
+    loop {
+        match effects.open_regular_profile_file(directory, LOCAL_FOLDERS_DB) {
+            Ok(file) => {
+                drop(file);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if is_sharing_violation(&err) && start.elapsed() < max_wait => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            Err(_) => {
+                return Err(error_envelope(
+                    "local_archive",
+                    "Local archive database is unavailable.",
+                ));
+            }
+        }
+    }
 
     let db_path = directory.join(LOCAL_FOLDERS_DB);
     let meta = fs::symlink_metadata(&db_path)
         .map_err(|_| error_envelope("local_archive", "Local archive database is unavailable."))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if db::is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
         return Err(error_envelope(
             "local_archive",
             "Local archive path must be a regular file without symlinks.",
@@ -231,15 +382,47 @@ pub(crate) fn open_local_archive_readonly(
             .map_err(|_| error_envelope("local_archive", "Profile directory unavailable."))?,
     );
     let canon_db = canon_dir.join(LOCAL_FOLDERS_DB);
-    let conn = Connection::open_with_flags(
-        &canon_db,
+    let open_start = Instant::now();
+    let mut open_delay = Duration::from_millis(10);
+    let conn = loop {
+        match Connection::open_with_flags(&canon_db, flags) {
+            Ok(conn) => break conn,
+            Err(err)
+                if matches!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::CannotOpen)
+                ) && open_start.elapsed() < max_wait =>
+            {
+                std::thread::sleep(open_delay);
+                open_delay = (open_delay * 2).min(Duration::from_millis(50));
+            }
+            Err(_) => {
+                return Err(error_envelope(
+                    "local_archive",
+                    "Local archive could not be opened.",
+                ));
+            }
+        }
+    };
+    conn.busy_timeout(Duration::from_millis(READONLY_BUSY_TIMEOUT_MS))
+        .map_err(|_| error_envelope("local_archive", "Local archive busy timeout failed."))?;
+    Ok(Some(conn))
+}
+
+pub(crate) fn open_local_archive_readonly(
+    effects: &dyn PlatformEffects,
+    directory: &Path,
+) -> Result<Option<Connection>, Value> {
+    let Some(conn) = open_local_archive_connection(
+        effects,
+        directory,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| error_envelope("local_archive", "Local archive could not be opened."))?;
-    conn.busy_timeout(Duration::from_millis(READONLY_BUSY_TIMEOUT_MS))
-        .map_err(|_| error_envelope("local_archive", "Local archive busy timeout failed."))?;
+    )?
+    else {
+        return Ok(None);
+    };
     conn.pragma_update(None, "temp_store", "MEMORY")
         .map_err(|_| error_envelope("local_archive", "Local archive config failed."))?;
     conn.pragma_update(None, "trusted_schema", false)
@@ -1096,50 +1279,16 @@ fn open_local_archive_rw(
     effects: &dyn PlatformEffects,
     directory: &Path,
 ) -> Result<Option<Connection>, Value> {
-    db::check_db_sidecars(effects, directory, LOCAL_FOLDERS_DB)?;
-    let file = match effects.open_regular_profile_file(directory, LOCAL_FOLDERS_DB) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(error_envelope(
-                "local_archive",
-                "Local archive database is unavailable.",
-            ));
-        }
-    };
-    drop(file);
-
-    let db_path = directory.join(LOCAL_FOLDERS_DB);
-    let meta = fs::symlink_metadata(&db_path)
-        .map_err(|_| error_envelope("local_archive", "Local archive database is unavailable."))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(error_envelope(
-            "local_archive",
-            "Local archive path must be a regular file without symlinks.",
-        ));
-    }
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
-        return Err(error_envelope(
-            "local_archive",
-            "Local archive path must not have extra hard links.",
-        ));
-    }
-
-    let canon_dir = super::updater::strip_windows_verbatim(
-        fs::canonicalize(directory)
-            .map_err(|_| error_envelope("local_archive", "Profile directory unavailable."))?,
-    );
-    let canon_db = canon_dir.join(LOCAL_FOLDERS_DB);
-    let conn = Connection::open_with_flags(
-        &canon_db,
+    let Some(conn) = open_local_archive_connection(
+        effects,
+        directory,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| error_envelope("local_archive", "Local archive could not be opened."))?;
-    conn.busy_timeout(Duration::from_millis(READONLY_BUSY_TIMEOUT_MS))
-        .map_err(|_| error_envelope("local_archive", "Local archive busy timeout failed."))?;
+    )?
+    else {
+        return Ok(None);
+    };
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| error_envelope("local_archive", "Local archive security policy failed."))?;
     Ok(Some(conn))
@@ -1238,7 +1387,7 @@ pub(crate) fn handle_local_mark_read(
     let mut conn = open_local_archive_rw(effects, directory)?
         .ok_or_else(|| error_envelope("email-gone", "That message is no longer in the mailbox."))?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| error_envelope("local_archive", "Local archive transaction failed."))?;
 
     let mut outcomes = Vec::with_capacity(targets.len());
@@ -1353,7 +1502,7 @@ pub(crate) fn handle_local_toggle_star(
     let mut conn = open_local_archive_rw(effects, directory)?
         .ok_or_else(|| error_envelope("email-gone", "That message is no longer in the mailbox."))?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| error_envelope("local_archive", "Local archive transaction failed."))?;
 
     let mut outcomes = Vec::with_capacity(targets.len());
@@ -2210,6 +2359,7 @@ mod tests {
     #[derive(Default)]
     struct LocalOpenTestEffects {
         secrets: MemorySandboxSecrets,
+        unlink_journal: std::sync::atomic::AtomicBool,
     }
 
     impl PlatformEffects for LocalOpenTestEffects {
@@ -2244,7 +2394,14 @@ mod tests {
                     "Invalid profile file",
                 ));
             }
-            OpenOptions::new().read(true).open(directory.join(filename))
+            let path = directory.join(filename);
+            if filename == "local-folders.sqlite-journal"
+                && self.unlink_journal.swap(false, AtomicOrdering::Relaxed)
+            {
+                fs::remove_file(&path)?;
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            OpenOptions::new().read(true).open(path)
         }
         fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
             self.secrets.get_raw(account)
@@ -2509,5 +2666,233 @@ mod tests {
         let zip_path = PathBuf::from(zip_res["path"].as_str().unwrap());
         assert_eq!(zip_path, real_dest.join("bundle.zip"));
         assert!(!fs::read(&zip_path).unwrap().is_empty());
+    }
+
+    fn seed_local_archive_for_concurrency_test(dir: &Path) {
+        let db_path = dir.join(LOCAL_FOLDERS_DB);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        conn.pragma_update(None, "synchronous", "EXTRA").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                parent_id TEXT,
+                system INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL,
+                info TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '{}',
+                unread INTEGER NOT NULL DEFAULT 1,
+                starred INTEGER NOT NULL DEFAULT 0,
+                sort_ts INTEGER NOT NULL DEFAULT 1700000000000
+             );
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);
+             INSERT INTO messages (id, folder_id, info, body, unread, starred, sort_ts) VALUES
+                ('local-message:m1', 'local-folder:archive', '{\"subject\":\"First\"}', '{\"text\":\"Body 1\"}', 1, 0, 1700000000100),
+                ('local-message:m2', 'local-folder:archive', '{\"subject\":\"Second\"}', '{\"text\":\"Body 2\"}', 1, 0, 1700000000200);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn local_archive_allows_concurrent_delete_journal_reads_and_immediate_writes() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-local-conc-")
+            .tempdir()
+            .unwrap();
+        seed_local_archive_for_concurrency_test(dir.path());
+        let db_path = dir.path().join(LOCAL_FOLDERS_DB);
+        let journal_path = dir.path().join("local-folders.sqlite-journal");
+        let effects = LocalOpenTestEffects::default();
+
+        for (index, mutate, channel, email_id, flag) in [
+            (
+                1,
+                handle_local_mark_read as fn(&dyn PlatformEffects, &Path, &str, &Value) -> _,
+                "mail:markRead",
+                "local-message:m1",
+                "isRead",
+            ),
+            (
+                2,
+                handle_local_toggle_star,
+                "mail:toggleStar",
+                "local-message:m2",
+                "isStarred",
+            ),
+        ] {
+            let writer_path = db_path.clone();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let mut conn = Connection::open(writer_path).unwrap();
+                conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+                conn.pragma_update(None, "synchronous", "EXTRA").unwrap();
+                conn.pragma_update(None, "fullfsync", true).unwrap();
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                tx.execute(
+                    "INSERT INTO messages (id, folder_id, info) VALUES (?1, 'local-folder:archive', '{}')",
+                    [format!("local-message:imported-{index}")],
+                )
+                .unwrap();
+                ready_tx.send(()).unwrap();
+                if release_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                tx.commit().unwrap();
+            });
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(journal_path.exists());
+            assert!(handle_local_folders(&effects, dir.path(), &json!({}))
+                .unwrap()
+                .is_object());
+
+            let mut payload = json!({ "accountId": LOCAL_ACCOUNT_ID, "emailId": email_id });
+            payload[flag] = json!(true);
+            release_tx.send(()).unwrap();
+            let (result, touched) = mutate(&effects, dir.path(), channel, &payload).unwrap();
+            writer.join().unwrap();
+            assert_eq!(result[flag], true);
+            assert_eq!(touched, ["local-folder:archive"]);
+        }
+
+        // Verify all concurrent inserts and RW flag updates persisted cleanly.
+        let verify = open_local_archive_readonly(&effects, dir.path())
+            .unwrap()
+            .unwrap();
+        let unread_m1: i64 = verify
+            .query_row(
+                "SELECT unread FROM messages WHERE id = 'local-message:m1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let starred_m2: i64 = verify
+            .query_row(
+                "SELECT starred FROM messages WHERE id = 'local-message:m2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let total: i64 = verify
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unread_m1, 0);
+        assert_eq!(starred_m2, 1);
+        assert_eq!(total, 4);
+    }
+
+    #[test]
+    fn local_archive_rejects_symlink_hardlink_journal_and_wal_shm_sidecars() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-local-sidecar-sec-")
+            .tempdir()
+            .unwrap();
+        seed_local_archive_for_concurrency_test(dir.path());
+        let effects = LocalOpenTestEffects::default();
+
+        // WAL and SHM sidecars remain strictly rejected for both RO and RW paths.
+        for suffix in ["-wal", "-shm", ".live", ".tmp"] {
+            let sidecar = dir.path().join(format!("{LOCAL_FOLDERS_DB}{suffix}"));
+            fs::write(&sidecar, b"sidecar").unwrap();
+            let ro_err = open_local_archive_readonly(&effects, dir.path()).unwrap_err();
+            assert_eq!(
+                ro_err["error"]["code"], "mail_sidecar",
+                "RO must reject {suffix}: {ro_err}"
+            );
+            let rw_err = handle_local_mark_read(
+                &effects,
+                dir.path(),
+                "mail:markRead",
+                &json!({
+                    "accountId": LOCAL_ACCOUNT_ID,
+                    "emailId": "local-message:m1",
+                    "isRead": true
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(
+                rw_err["error"]["code"], "mail_sidecar",
+                "RW must reject {suffix}: {rw_err}"
+            );
+            fs::remove_file(&sidecar).unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let journal = dir.path().join("local-folders.sqlite-journal");
+
+            // Symlink -journal pointing to a real file must be rejected.
+            let target = dir.path().join("real-target.txt");
+            fs::write(&target, b"target").unwrap();
+            symlink(&target, &journal).unwrap();
+            let ro_sym = open_local_archive_readonly(&effects, dir.path()).unwrap_err();
+            assert_eq!(ro_sym["error"]["code"], "mail_sidecar");
+            let rw_sym = handle_local_toggle_star(
+                &effects,
+                dir.path(),
+                "mail:toggleStar",
+                &json!({
+                    "accountId": LOCAL_ACCOUNT_ID,
+                    "emailId": "local-message:m1",
+                    "isStarred": true
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(rw_sym["error"]["code"], "mail_sidecar");
+            fs::remove_file(&journal).unwrap();
+
+            // Dangling symlink -journal must also be rejected.
+            symlink(dir.path().join("does-not-exist"), &journal).unwrap();
+            let ro_dangling = open_local_archive_readonly(&effects, dir.path()).unwrap_err();
+            assert_eq!(ro_dangling["error"]["code"], "mail_sidecar");
+            fs::remove_file(&journal).unwrap();
+
+            // Hard-linked -journal (nlink > 1) must be rejected.
+            fs::hard_link(&target, &journal).unwrap();
+            let ro_hl = open_local_archive_readonly(&effects, dir.path()).unwrap_err();
+            assert_eq!(ro_hl["error"]["code"], "mail_sidecar");
+            let rw_hl = handle_local_mark_read(
+                &effects,
+                dir.path(),
+                "mail:markRead",
+                &json!({
+                    "accountId": LOCAL_ACCOUNT_ID,
+                    "emailId": "local-message:m1",
+                    "isRead": true
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(rw_hl["error"]["code"], "mail_sidecar");
+            fs::remove_file(&journal).unwrap();
+            fs::remove_file(&target).unwrap();
+        }
+    }
+
+    #[test]
+    fn local_archive_retries_transient_unlinked_journal_race() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-local-race-")
+            .tempdir()
+            .unwrap();
+        seed_local_archive_for_concurrency_test(dir.path());
+        fs::write(dir.path().join("local-folders.sqlite-journal"), b"journal").unwrap();
+
+        let effects = LocalOpenTestEffects::default();
+        effects.unlink_journal.store(true, AtomicOrdering::Relaxed);
+        let conn = open_local_archive_readonly(&effects, dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(!effects.unlink_journal.load(AtomicOrdering::Relaxed));
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

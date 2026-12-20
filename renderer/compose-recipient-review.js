@@ -45,7 +45,11 @@
   function captureReply(scope, parties, context, initialBcc) {
     if (baseline) return;
     // Live fields may already contain edits made while identity was resolving.
-    const cc = policy.seedRecipients(parties.cc, context.defaultCc, [parties.to, initialBcc], context.selfAddresses);
+    reanchorReply(scope, parties, context, initialBcc);
+  }
+
+  function reanchorReply(scope, parties, context, currentBcc) {
+    const cc = policy.seedRecipients(parties.cc, context.defaultCc, [parties.to, currentBcc], context.selfAddresses);
     baseline = { ...scope, recipients: replyRecipients({ to: parties.to, cc }) };
   }
 
@@ -61,6 +65,10 @@
       else if (removed.length) rows.push("Removed · " + removed.join(" and ") + " · " + email);
     }
     return rows;
+  }
+
+  function diffRecipients(currentPayload, nextPayload) {
+    return replyChanges(replyRecipients(currentPayload), replyRecipients(nextPayload));
   }
 
   function paintRows(list, rows) {
@@ -211,5 +219,5 @@
     if (view) view.input.value = "";
   }
 
-  window.morrowComposeRecipientReview = { captureReply, open, canConfirm, close, reset };
+  window.morrowComposeRecipientReview = { captureReply, reanchorReply, diffRecipients, paintRows, open, canConfirm, close, reset };
 })();
