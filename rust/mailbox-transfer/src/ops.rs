@@ -223,13 +223,12 @@ fn now_ms() -> i64 {
 
 fn csprng_hex_16() -> String {
     let mut bytes = [0u8; 16];
-    let mut filled = false;
     #[cfg(unix)]
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut bytes).is_ok() {
-            filled = true;
-        }
-    }
+    let filled = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    #[cfg(not(unix))]
+    let filled = false;
     if !filled {
         let h1 = RandomState::new().build_hasher().finish().to_le_bytes();
         let h2 = RandomState::new().build_hasher().finish().to_le_bytes();
@@ -320,6 +319,65 @@ fn open_rw_sqlite(path: &Path) -> Result<Connection, OpError> {
     conn.pragma_update(None, "journal_mode", "DELETE")
         .map_err(|_| OpError::new("mail_db", "Synthetic database configuration failed."))?;
     Ok(conn)
+}
+
+fn open_ro_sqlite(path: &Path) -> Result<Option<Connection>, OpError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| OpError::new("mail_db", "Synthetic database is invalid."))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| OpError::new("mail_db", "Synthetic database is invalid."))?;
+    let dir_meta = fs::symlink_metadata(dir)
+        .map_err(|_| OpError::new("mail_db", "Synthetic database is invalid."))?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() || is_reparse_point(&dir_meta) {
+        return Err(OpError::new("mail_db", "Synthetic database is invalid."));
+    }
+    let canonical_dir = fs::canonicalize(dir)
+        .map_err(|_| OpError::new("mail_db", "Synthetic database is invalid."))?;
+    let canonical_path = canonical_dir.join(file_name);
+    match fs::symlink_metadata(&canonical_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Ok(meta) if is_safe_regular_file(&meta) => {}
+        _ => return Err(OpError::new("mail_db", "Synthetic database is invalid.")),
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = canonical_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(Path::new(&sidecar)) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Ok(meta) if is_safe_regular_file(&meta) => {}
+            _ => return Err(OpError::new("mail_db", "Synthetic database is invalid.")),
+        }
+    }
+    let conn = match Connection::open_with_flags(
+        &canonical_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    ) {
+        Ok(conn) => conn,
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.code == rusqlite::ErrorCode::CannotOpen
+                && matches!(
+                    fs::symlink_metadata(&canonical_path),
+                    Err(io_err) if io_err.kind() == ErrorKind::NotFound
+                ) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => {
+            return Err(OpError::new(
+                "mail_db",
+                "Synthetic database could not be opened.",
+            ));
+        }
+    };
+    conn.busy_timeout(Duration::from_millis(5_000))
+        .map_err(|_| OpError::new("mail_db", "Synthetic database configuration failed."))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| OpError::new("mail_db", "Synthetic database configuration failed."))?;
+    Ok(Some(conn))
 }
 
 fn column_exists(conn: &Connection, table: &str, col: &str) -> bool {
@@ -2601,7 +2659,7 @@ pub fn handle_move_provider_folder(
     let folder_id = payload
         .get("folderId")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| OpError::new("invalid", "Missing folderId."))?;
     let destination_id = payload
         .get("destinationId")
@@ -2641,6 +2699,9 @@ pub fn handle_move_provider_folder(
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or(folder_id);
+        if source_id.trim().is_empty() {
+            return Err(OpError::new("invalid", "Missing provider label ID."));
+        }
         let source_name = source
             .get("name")
             .and_then(Value::as_str)
@@ -2696,7 +2757,10 @@ pub fn handle_move_provider_folder(
         let mut children: Vec<(String, String)> = labels
             .iter()
             .filter_map(|f| {
-                let id = f.get("id").and_then(Value::as_str)?;
+                let id = f
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())?;
                 let name = f.get("name").and_then(Value::as_str)?;
                 if name.starts_with(&child_prefix) {
                     Some((id.to_string(), name.to_string()))
@@ -2746,7 +2810,12 @@ pub fn handle_move_provider_folder(
                 for (u_id, u_old, u_new) in &updated_steps {
                     let db_old = local_rows
                         .iter()
-                        .find(|r| r.provider_id == *u_id || r.path == *u_old)
+                        .find(|r| {
+                            (!u_id.trim().is_empty()
+                                && !r.provider_id.trim().is_empty()
+                                && r.provider_id == *u_id)
+                                || r.path == *u_old
+                        })
                         .map(|r| r.path.as_str())
                         .unwrap_or(u_old.as_str());
                     let _ = rename_folder_sqlite(&conn, &acc.id, db_old, u_new, u_new, u_id);
@@ -2771,7 +2840,12 @@ pub fn handle_move_provider_folder(
         for (u_id, u_old, u_new) in &updated_steps {
             let db_old = local_rows
                 .iter()
-                .find(|r| r.provider_id == *u_id || r.path == *u_old)
+                .find(|r| {
+                    (!u_id.trim().is_empty()
+                        && !r.provider_id.trim().is_empty()
+                        && r.provider_id == *u_id)
+                        || r.path == *u_old
+                })
                 .map(|r| r.path.as_str())
                 .unwrap_or(u_old.as_str());
             rename_folder_sqlite(&conn, &acc.id, db_old, u_new, u_new, u_id)?;
@@ -2855,6 +2929,12 @@ pub fn handle_move_folder(
         ));
     }
     let list_res = http_json("GET", &format!("{base}/imap/folders"), token, None);
+    if !list_res.status.is_some_and(|s| (200..300).contains(&s)) {
+        return Err(OpError::new(
+            "partial",
+            "The server renamed the folder, but the updated folder list could not be verified, so cached mail was left in place.",
+        ));
+    }
     let server_paths: HashSet<String> = list_res
         .body
         .as_ref()
@@ -2870,6 +2950,12 @@ pub fn handle_move_folder(
                 .collect()
         })
         .unwrap_or_default();
+    if server_paths.is_empty() {
+        return Err(OpError::new(
+            "partial",
+            "The server renamed the folder, but returned an empty folder list, so cached mail was left in place.",
+        ));
+    }
 
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -2877,7 +2963,7 @@ pub fn handle_move_folder(
     let active_steps: Vec<&MoveStep> = plan
         .renames
         .iter()
-        .filter(|step| server_paths.is_empty() || server_paths.contains(&step.to))
+        .filter(|step| server_paths.contains(&step.to))
         .collect();
     for step in &active_steps {
         let dest_exists: i64 = tx
@@ -5379,10 +5465,9 @@ fn resolve_gmail_id(mail_db: &Connection, msg: &MessageRow) -> String {
 
 fn load_local_message(profile_dir: &Path, message_id: &str) -> Result<Option<MessageRow>, OpError> {
     let local_path = profile_dir.join("local-folders.sqlite");
-    if fs::symlink_metadata(&local_path).is_err() {
+    let Some(conn) = open_ro_sqlite(&local_path)? else {
         return Ok(None);
-    }
-    let conn = open_rw_sqlite(&local_path)?;
+    };
     if !table_exists(&conn, "messages") {
         return Ok(None);
     }
@@ -6540,7 +6625,10 @@ impl ImapClient {
             .and_then(|_| self.reader.get_mut().flush())
             .is_err()
         {
-            return Ok(false);
+            return Err(OpError::new(
+                "move_unknown",
+                "IMAP UID MOVE outcome is uncertain after sending.",
+            ));
         }
         match self.read_tagged_lines(&tag) {
             Ok((true, _, _)) => Ok(true),
@@ -12803,5 +12891,235 @@ mod tests {
         assert_eq!(rev["entries"][0]["copyReceiptId"], "copy-noraw-valid");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imap_uid_move_returns_move_unknown_on_write_failure() {
+        struct FailingWriteStream;
+        impl Read for FailingWriteStream {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for FailingWriteStream {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "write failed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut client = ImapClient {
+            reader: BufReader::new(Box::new(FailingWriteStream)),
+            tag_seq: 0,
+            capabilities: vec!["MOVE".to_string()],
+        };
+        let err = client.uid_move(42, "Trash").unwrap_err();
+        assert_eq!(err.code, "move_unknown");
+    }
+
+    #[test]
+    fn handle_move_folder_aborts_on_failed_or_empty_folder_list() {
+        use std::sync::atomic::Ordering;
+        for (list_status, list_body) in [
+            (500u16, json!({ "error": "boom" }).to_string()),
+            (200u16, json!({ "folders": [] }).to_string()),
+        ] {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir()
+                .join(format!("morrow-1403-move-empty-{list_status}-{unique}"));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("mail.sqlite");
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+                 CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO accounts VALUES ('acc1', 'u@example.test', 'u@example.test', 'custom', 'password', '/', 'imap', 0, 'imap.example.test', 993, 1);
+                 INSERT INTO folders (account_id, path, name) VALUES ('acc1', 'Archive', 'Archive'), ('acc1', 'Projects', 'Projects');
+                 INSERT INTO messages (id, account_id, folder_path, uid) VALUES ('m1', 'acc1', 'Projects', 1);",
+            )
+            .unwrap();
+            drop(conn);
+
+            let (port, stop, srv) = spawn_mock_http_server(move |_m, target, _b| {
+                if target.contains("/imap/renameFolder") {
+                    (200, json!({ "ok": true }).to_string())
+                } else {
+                    (list_status, list_body.clone())
+                }
+            });
+            let secret = json!({
+                "accessToken": "tok-mv",
+                "apiBaseUrl": format!("http://127.0.0.1:{port}/v1.0/me")
+            })
+            .to_string();
+            let read_secret = |_k: &str| Ok(Some(secret.clone()));
+            let err = handle_move_folder(
+                &dir,
+                &json!({
+                    "accountId": "acc1",
+                    "folderId": "Projects",
+                    "destinationId": "Archive"
+                }),
+                &read_secret,
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "partial");
+
+            let check = Connection::open(&db_path).unwrap();
+            let m1_folder: String = check
+                .query_row("SELECT folder_path FROM messages WHERE id = 'm1'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(m1_folder, "Projects");
+
+            stop.store(true, Ordering::SeqCst);
+            srv.join().unwrap();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn handle_move_provider_folder_rejects_empty_or_whitespace_provider_id() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-1403-provider-empty-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mail.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', parent_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             INSERT INTO accounts VALUES ('g1', 'g@example.com', 'g@example.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, provider_id) VALUES ('g1', 'Unrelated', 'Unrelated', ''), ('g1', 'Work', 'Work', '');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let patch_hits = Arc::new(AtomicUsize::new(0));
+        let patch_hits_srv = Arc::clone(&patch_hits);
+        let (port, stop, srv) = spawn_mock_http_server(move |method, target, _b| {
+            if method == "GET" && target.ends_with("/labels") {
+                return (
+                    200,
+                    json!({
+                        "labels": [
+                            { "id": "", "name": "Work", "type": "user" },
+                            { "id": "lbl-arch", "name": "Archive", "type": "user" }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "PATCH" {
+                patch_hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            (200, "{}".to_string())
+        });
+        let secret = json!({
+            "accessToken": "tok-g",
+            "apiBaseUrl": format!("http://127.0.0.1:{port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let read_secret = |_k: &str| Ok(Some(secret.clone()));
+
+        for bad_id in ["", "   "] {
+            let err = handle_move_provider_folder(
+                &dir,
+                &json!({ "accountId": "g1", "folderId": bad_id, "destinationId": "lbl-arch" }),
+                &read_secret,
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid");
+        }
+
+        let err = handle_move_provider_folder(
+            &dir,
+            &json!({ "accountId": "g1", "folderId": "Work", "destinationId": "lbl-arch" }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+        assert_eq!(patch_hits.load(Ordering::SeqCst), 0);
+
+        let check = Connection::open(&db_path).unwrap();
+        let first_path: String = check
+            .query_row(
+                "SELECT path FROM folders WHERE account_id = 'g1' AND path = 'Unrelated'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(first_path, "Unrelated");
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_local_message_opens_readonly_without_creating_or_changing_journal_mode() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let missing_dir = std::env::temp_dir().join(format!("morrow-1403-local-missing-{unique}"));
+        let _ = fs::remove_dir_all(&missing_dir);
+        fs::create_dir_all(&missing_dir).unwrap();
+        assert!(load_local_message(&missing_dir, "local-message:1")
+            .unwrap()
+            .is_none());
+        assert!(!missing_dir.join("local-folders.sqlite").exists());
+        let _ = fs::remove_dir_all(&missing_dir);
+
+        let wal_dir = std::env::temp_dir().join(format!("morrow-1403-local-wal-{unique}"));
+        let _ = fs::remove_dir_all(&wal_dir);
+        fs::create_dir_all(&wal_dir).unwrap();
+        let db_path = wal_dir.join("local-folders.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        let mode_before: String = conn
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode_before.to_ascii_lowercase(), "wal");
+        conn.execute_batch(
+            "CREATE TABLE messages (id TEXT PRIMARY KEY, folder_id TEXT, info TEXT, raw BLOB, unread INTEGER, starred INTEGER);
+             INSERT INTO messages (id, folder_id, info, raw, unread, starred) VALUES ('local-message:1', 'local:inbox', '{\"messageId\":\"<1@local>\"}', X'6869', 1, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let loaded = load_local_message(&wal_dir, "local-message:1")
+            .unwrap()
+            .expect("expected local message");
+        assert_eq!(loaded.id, "local-message:1");
+        assert_eq!(loaded.raw_bytes.as_deref(), Some(b"hi".as_slice()));
+
+        let verify = Connection::open(&db_path).unwrap();
+        let mode_after: String = verify
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode_after.to_ascii_lowercase(), "wal");
+        drop(verify);
+        let _ = fs::remove_dir_all(&wal_dir);
     }
 }
