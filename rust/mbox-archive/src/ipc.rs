@@ -7,7 +7,8 @@ use crate::{
     reader,
     store::{
         apply_o_nofollow, canonical_dir_for_sqlite, check_dir_no_symlink,
-        check_regular_single_link, ensure_safe_path_shape, open_existing_regular_nofollow,
+        check_regular_single_link, ensure_safe_path_shape, is_valid_job_id,
+        open_existing_regular_nofollow,
         sync_dir, ImportErrorRecord, ImportFileRecord, ImportJobRecord, ImportSnapshot, LocalStore,
         StoreError, ACCOUNT_ID,
     },
@@ -956,12 +957,20 @@ fn handle_mbox_discard(host: &dyn SpokeHost, payload: &Value) -> HandlerResult {
             .to_owned();
     store.job_write(&job)?;
 
-    let job_dir = root.join(&job.id);
-    if job_dir.exists() {
-        fs::remove_dir_all(&job_dir)
-            .map_err(|e| HandlerError::new("mbox_discard", e.to_string()))?;
+    if !is_valid_job_id(&job.id) {
+        return Err(HandlerError::new(
+            "mbox_discard",
+            "Invalid import job identifier.",
+        ));
     }
-    if root.exists() {
+    if fs::symlink_metadata(&root).is_ok() {
+        check_dir_no_symlink(&root)?;
+        let job_dir = root.join(&job.id);
+        if fs::symlink_metadata(&job_dir).is_ok() {
+            check_dir_no_symlink(&job_dir)?;
+            fs::remove_dir_all(&job_dir)
+                .map_err(|e| HandlerError::new("mbox_discard", e.to_string()))?;
+        }
         sync_dir(&root);
     }
     job.status = "discarded".to_owned();
@@ -2565,8 +2574,21 @@ fn stage_snapshot(
     store.job_write(job)?;
     active.set_snapshot(job, 0);
 
+    if !is_valid_job_id(&job.id) {
+        return Err(HandlerError::new(
+            "mbox_write",
+            "Invalid import job identifier.",
+        ));
+    }
+    if fs::symlink_metadata(root).is_err() {
+        fs::create_dir_all(root).map_err(|e| HandlerError::new("mbox_write", e.to_string()))?;
+    }
+    check_dir_no_symlink(root)?;
     let job_dir = root.join(&job.id);
-    fs::create_dir_all(&job_dir).map_err(|e| HandlerError::new("mbox_write", e.to_string()))?;
+    if fs::symlink_metadata(&job_dir).is_err() {
+        fs::create_dir(&job_dir).map_err(|e| HandlerError::new("mbox_write", e.to_string()))?;
+    }
+    check_dir_no_symlink(&job_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -5231,5 +5253,105 @@ mod tests {
         assert_eq!(recovered["status"], "interrupted");
         assert_eq!(recovered["running"], false);
         assert_eq!(recovered["canContinue"], true);
+    }
+
+    #[test]
+    fn job_read_rejects_mismatched_and_traversal_ids() {
+        let dir = std::env::temp_dir().join(format!("morrow-job-id-{}", new_uuid()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = LocalStore::open(&dir).unwrap();
+        let valid_id = new_uuid();
+        assert!(is_valid_job_id(&valid_id));
+        assert!(!is_valid_job_id("../escape"));
+        assert!(!is_valid_job_id("a/b"));
+        assert!(!is_valid_job_id(&valid_id.to_uppercase()));
+
+        let mut forged = ImportJobRecord {
+            id: "../outside".to_owned(),
+            status: "review".to_owned(),
+            format: "mbox".to_owned(),
+            destination: None,
+            variant: None,
+            files: Vec::new(),
+            imported: 0,
+            skipped: 0,
+            failed: 0,
+            expunged: 0,
+            detail: String::new(),
+            errors: Vec::new(),
+        };
+        let state = serde_json::to_string(&forged).unwrap();
+        let sha = sha256_hex(state.as_bytes());
+        store
+            .conn_for_test()
+            .execute(
+                "INSERT INTO mbox_import_jobs VALUES(?1,?2,?3,?4)",
+                rusqlite::params![valid_id, state, sha, 0i64],
+            )
+            .unwrap();
+        assert!(store.job_read(&valid_id).is_err());
+        forged.id = valid_id.clone();
+        store.job_write(&forged).unwrap();
+        assert_eq!(store.job_read(&valid_id).unwrap().id, valid_id);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handle_mbox_discard_rejects_symlink_root_and_job_dir() {
+        let dir = std::env::temp_dir().join(format!("morrow-discard-guard-{}", new_uuid()));
+        let victim = std::env::temp_dir().join(format!("morrow-discard-victim-{}", new_uuid()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&victim).unwrap();
+        let sentinel = victim.join("keep.txt");
+        fs::write(&sentinel, b"do not delete").unwrap();
+
+        let store = LocalStore::open(&dir).unwrap();
+        let job_id = new_uuid();
+        store
+            .job_write(&ImportJobRecord {
+                id: job_id.clone(),
+                status: "completed".to_owned(),
+                format: "mbox".to_owned(),
+                destination: None,
+                variant: None,
+                files: Vec::new(),
+                imported: 0,
+                skipped: 0,
+                failed: 0,
+                expunged: 0,
+                detail: String::new(),
+                errors: Vec::new(),
+            })
+            .unwrap();
+
+        let root = dir.join("mbox-imports");
+        fs::create_dir_all(&root).unwrap();
+        let job_dir = root.join(&job_id);
+        std::os::unix::fs::symlink(&victim, &job_dir).unwrap();
+
+        let mut host = TestHost::new(&dir);
+        let res = host.call(
+            "mail:mboxDiscard",
+            json!({ "jobId": &job_id, "confirmed": true }),
+        );
+        assert_eq!(res["value"]["success"], false);
+        assert!(sentinel.exists(), "victim file behind symlink must survive");
+
+        fs::remove_file(&job_dir).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&victim, &root).unwrap();
+        let res_root = host.call(
+            "mail:mboxDiscard",
+            json!({ "jobId": &job_id, "confirmed": true }),
+        );
+        assert_eq!(res_root["value"]["success"], false);
+        assert!(
+            sentinel.exists(),
+            "victim file behind symlink root must survive"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&victim);
     }
 }

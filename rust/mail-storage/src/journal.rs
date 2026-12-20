@@ -1,4 +1,4 @@
-use crate::{invalid, Command, Result, Storage, Value, MAX_SEQUENCE};
+use crate::{invalid, Command, Result, Storage, Value, MAX_REPLAY_FRAME_BYTES, MAX_SEQUENCE};
 use rusqlite::{
     params_from_iter,
     types::{ToSqlOutput, ValueRef},
@@ -164,7 +164,7 @@ pub(super) fn replay(storage: &mut Storage, file: &mut File, repair_tail: bool) 
         }
         let length = u32::from_be_bytes(header[8..12].try_into()?);
         let json_length = u32::from_be_bytes(header[12..16].try_into()?);
-        if json_length == 0 || json_length > length {
+        if json_length == 0 || json_length > length || length > MAX_REPLAY_FRAME_BYTES {
             return Err(invalid("invalid mail journal length").into());
         }
         let end = offset + HEADER_SIZE as u64 + u64::from(length);
