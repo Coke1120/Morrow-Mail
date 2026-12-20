@@ -6,7 +6,10 @@ use std::{
     io::Read,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::{Component, Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -23,8 +26,11 @@ const MAX_SOURCE_JSON_BYTES: usize = MAX_SOURCE_BYTES + 1024 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_DNS_ANSWERS: usize = 64;
+const MAX_DNS_THREADS: usize = 8;
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const ONE_CLICK_BODY: &str = "List-Unsubscribe=One-Click";
+
+static ACTIVE_DNS_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -361,6 +367,7 @@ pub fn verify_one_click_bytes(
         }
     }
 
+    let from_domain = extract_from_domain(header_bytes);
     for dkim in dkim_headers {
         if let Some(domain) = verify_single_dkim(
             &dkim,
@@ -368,11 +375,137 @@ pub fn verify_one_click_bytes(
             body_bytes,
             now_secs,
             dkim_verify_endpoint,
+            from_domain.as_deref(),
         ) {
             return Some((url, domain));
         }
     }
     None
+}
+
+fn extract_from_domain(header_bytes: &[u8]) -> Option<String> {
+    let mut from_headers: Vec<Vec<u8>> = Vec::new();
+    let mut current: Option<Vec<u8>> = None;
+    for raw_line in split_crlf(header_bytes) {
+        if raw_line.first().is_some_and(|&b| matches!(b, b' ' | b'\t')) {
+            if let Some(buf) = &mut current {
+                buf.push(b' ');
+                buf.extend_from_slice(trim_ascii_wsp(raw_line));
+            }
+            continue;
+        }
+        if let Some(prev) = current.take() {
+            from_headers.push(prev);
+        }
+        if let Some(colon) = raw_line.iter().position(|&b| b == b':') {
+            if raw_line[..colon].eq_ignore_ascii_case(b"from") {
+                current = Some(trim_ascii_wsp(&raw_line[colon + 1..]).to_vec());
+            }
+        }
+    }
+    if let Some(last) = current.take() {
+        from_headers.push(last);
+    }
+    if from_headers.len() != 1 {
+        return None;
+    }
+    let decoded = String::from_utf8_lossy(&from_headers[0]);
+    let mut in_quote = false;
+    let mut comment_depth = 0usize;
+    let mut escaped = false;
+    let mut angle_start = None;
+    let mut angle_end = None;
+    let mut unquoted = String::new();
+    for (idx, ch) in decoded.char_indices() {
+        if comment_depth > 0 {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '(' {
+                comment_depth += 1;
+            } else if ch == ')' {
+                comment_depth -= 1;
+            }
+            continue;
+        }
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quote = true,
+            '(' => comment_depth = 1,
+            ',' => return None,
+            '<' => {
+                if angle_start.is_some() {
+                    return None;
+                }
+                angle_start = Some(idx + 1);
+            }
+            '>' => {
+                if angle_start.is_none() || angle_end.is_some() {
+                    return None;
+                }
+                angle_end = Some(idx);
+            }
+            _ => {
+                if angle_start.is_none() || angle_end.is_some() {
+                    unquoted.push(ch);
+                }
+            }
+        }
+    }
+    if in_quote || comment_depth > 0 {
+        return None;
+    }
+    let addr = match (angle_start, angle_end) {
+        (Some(start), Some(end)) => decoded[start..end].trim(),
+        (None, None) => unquoted.trim(),
+        _ => return None,
+    };
+    let (_, domain) = addr.rsplit_once('@')?;
+    if addr.chars().filter(|&c| c == '@').count() != 1 {
+        return None;
+    }
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty()
+        || !domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some(domain)
+}
+
+fn domains_aligned(dkim_domain: &str, from_domain: &str) -> bool {
+    let d = dkim_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let f = from_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if d.is_empty()
+        || f.is_empty()
+        || !d
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    if d == f {
+        return true;
+    }
+    let is_subdomain = |sub: &str, parent: &str| {
+        parent.contains('.')
+            && sub.len() > parent.len()
+            && sub.ends_with(parent)
+            && sub.as_bytes()[sub.len() - parent.len() - 1] == b'.'
+    };
+    is_subdomain(&d, &f) || is_subdomain(&f, &d)
 }
 
 fn verify_single_dkim(
@@ -381,6 +514,7 @@ fn verify_single_dkim(
     body_bytes: &[u8],
     now_secs: u64,
     dkim_verify_endpoint: Option<&str>,
+    from_domain: Option<&str>,
 ) -> Option<String> {
     let mut version = None;
     let mut algo = None;
@@ -433,6 +567,9 @@ fn verify_single_dkim(
         return None;
     }
     let domain = domain.filter(|d| !d.is_empty())?;
+    if !from_domain.is_some_and(|from| domains_aligned(domain, from)) {
+        return None;
+    }
     let selector = selector.filter(|s| !s.is_empty())?;
     if exp.is_some_and(|x| x <= now_secs) {
         return None;
@@ -600,15 +737,52 @@ async fn read_bounded_response(mut resp: reqwest::Response, max_bytes: usize) ->
     }
 }
 
+struct DnsThreadGuard;
+
+impl Drop for DnsThreadGuard {
+    fn drop(&mut self) {
+        ACTIVE_DNS_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn acquire_dns_slot(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 fn system_dns_lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, ()> {
+    if !acquire_dns_slot(&ACTIVE_DNS_THREADS, MAX_DNS_THREADS) {
+        return Err(());
+    }
+    let guard = DnsThreadGuard;
     let target = (host.to_string(), port);
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let res = target
-            .to_socket_addrs()
-            .map(|iter| iter.collect::<Vec<_>>());
-        let _ = tx.send(res);
-    });
+    if std::thread::Builder::new()
+        .name("morrow-unsub-dns".to_owned())
+        .spawn(move || {
+            let _guard = guard;
+            let res = target
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        })
+        .is_err()
+    {
+        return Err(());
+    }
     match rx.recv_timeout(DNS_TIMEOUT) {
         Ok(Ok(addrs)) => Ok(addrs),
         _ => Err(()),
@@ -1041,14 +1215,33 @@ pub fn execute_unsubscribe_with_live(
         }));
     }
 
-    let web_url = meta
-        .urls
-        .iter()
-        .find(|u| u.starts_with("https://") || (allow_loopback_url && is_loopback_http(u)))
-        .ok_or(UnsubscribeError::Unavailable(
+    let web_url = meta.urls.iter().find_map(|u| {
+        if allow_loopback_url && is_loopback_http(u) {
+            (safe_text(u, 2048)
+                && !u
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '\\' | '<' | '>' | '#')))
+            .then(|| u.clone())
+        } else {
+            list::safe_uri(u).filter(|s| s.starts_with("https://"))
+        }
+    });
+    let Some(web_url) = web_url else {
+        if meta
+            .urls
+            .iter()
+            .any(|u| u.starts_with("https://") || (allow_loopback_url && is_loopback_http(u)))
+        {
+            return Ok(json!({
+                "status": "error",
+                "message": "Could not safely open this unsubscribe option. Nothing was sent by Morrow."
+            }));
+        }
+        return Err(UnsubscribeError::Unavailable(
             "This message has no supported unsubscribe option.",
-        ))?;
-    if check_public_dns(web_url, allow_loopback_url).is_err() {
+        ));
+    };
+    if check_public_dns(&web_url, allow_loopback_url).is_err() {
         return Ok(json!({
             "status": "error",
             "message": "Could not safely open this unsubscribe option. Nothing was sent by Morrow."
@@ -1060,7 +1253,7 @@ pub fn execute_unsubscribe_with_live(
             "message": "The mailbox or message changed. Reopen it before trying again."
         }));
     }
-    if open_external(web_url).is_err() {
+    if open_external(&web_url).is_err() {
         return Ok(json!({
             "status": "uncertain",
             "secure": web_url.starts_with("https://"),
@@ -1121,7 +1314,18 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = input.bytes().filter(|&b| b != b'=').collect();
+    if input.is_empty() {
+        return None;
+    }
+    let raw = input.as_bytes();
+    let pad_len = raw.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad_len > 2 {
+        return None;
+    }
+    let bytes = &raw[..raw.len() - pad_len];
+    if bytes.contains(&b'=') || (pad_len > 0 && !raw.len().is_multiple_of(4)) {
+        return None;
+    }
     let val = |c: u8| -> Option<u8> {
         match c {
             b'A'..=b'Z' => Some(c - b'A'),
@@ -1591,5 +1795,81 @@ mod tests {
                 "expected DKIM rejection for: {bad_tags}"
             );
         }
+    }
+
+    #[test]
+    fn unsubscribe_hardens_base64_alignment_dns_slots_and_web_fallback() {
+        assert_eq!(base64_decode("YQ==").as_deref(), Some(b"a".as_slice()));
+        assert_eq!(base64_decode("YWJj").as_deref(), Some(b"abc".as_slice()));
+        assert_eq!(base64_decode("ab=cd"), None);
+        assert_eq!(base64_decode("YQ==="), None);
+        assert_eq!(base64_decode("YQ="), None);
+        assert_eq!(base64_decode(""), None);
+
+        assert!(domains_aligned("example.com", "example.com"));
+        assert!(domains_aligned("mail.example.com", "example.com"));
+        assert!(domains_aligned("example.com", "mail.example.com"));
+        assert!(!domains_aligned("evil.com", "example.com"));
+        assert!(!domains_aligned("notexample.com", "example.com"));
+        assert!(!domains_aligned("com", "example.com"));
+        assert!(!domains_aligned("evil.co.uk", "bank.co.uk"));
+
+        assert_eq!(
+            extract_from_domain(b"From: \"Ren\xe9 <spoof@evil.com>\" <news@example.com>\r\n\r\n")
+                .as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_from_domain(b"From: a@example.com, b@evil.com\r\n\r\n"),
+            None
+        );
+
+        let counter = AtomicUsize::new(0);
+        assert!(acquire_dns_slot(&counter, 2));
+        assert!(acquire_dns_slot(&counter, 2));
+        assert!(!acquire_dns_slot(&counter, 2));
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-unsub-web-safe-uri-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rec = SourceRecord {
+            account_id: "acc-1".to_owned(),
+            email_id: "msg-1".to_owned(),
+            account_email: "me@example.com".to_owned(),
+            sender: "list@example.com".to_owned(),
+            identity: "id-1".to_owned(),
+            raw_message: None,
+            raw_path: None,
+            dkim_verify_endpoint: None,
+            now_epoch_secs: None,
+            metadata: Some(StoredMetadata {
+                version: 1,
+                urls: vec![
+                    "https://user:pass@example.com/unsub".to_owned(),
+                    "https://example.com:8443/unsub".to_owned(),
+                    "https://example.com/unsub#frag".to_owned(),
+                    "https://127.0.0.1/unsub".to_owned(),
+                ],
+                one_click: false,
+            }),
+        };
+        let res = execute_unsubscribe_with_live(
+            &dir,
+            "acc-1",
+            "msg-1",
+            true,
+            false,
+            &mut |_, _| Ok(rec.clone()),
+            &mut |_| None,
+            &mut |_| panic!("unsafe web URL must not open"),
+        )
+        .unwrap();
+        assert_eq!(res["status"], "error");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

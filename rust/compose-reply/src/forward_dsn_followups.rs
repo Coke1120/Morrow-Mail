@@ -1579,13 +1579,24 @@ pub fn try_list_due_manual_followups(
             let account_id: String = row.get(0)?;
             let item_key: String = row.get(1)?;
             let due_ms = row.get::<_, i64>(2)?;
-            let Some((account, snoozes, closures)) = mailboxes.entry(account_id.clone()).or_insert_with(|| {
-                Some((
-                    FollowupAccount::load(conn, get_account(conn, &account_id)?, &Value::Null)?,
-                    active_snoozes(conn, &account_id, now_ms)?,
-                    read_closures(conn, &account_id)?,
-                ))
-            }) else {
+            let entry = match mailboxes.entry(account_id.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let loaded = match get_account(conn, &account_id) {
+                        None => None,
+                        Some(row) => match FollowupAccount::try_load(conn, row, &Value::Null)? {
+                            None => None,
+                            Some(account) => Some((
+                                account,
+                                try_active_snoozes(conn, &account_id, now_ms)?,
+                                try_read_closures(conn, &account_id)?,
+                            )),
+                        },
+                    };
+                    slot.insert(loaded)
+                }
+            };
+            let Some((account, snoozes, closures)) = entry.as_ref() else {
                 continue;
             };
             let source: Value = serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
@@ -2275,6 +2286,69 @@ mod tests {
     }
 
     #[test]
+    fn try_list_due_manual_followups_propagates_db_errors_and_scan_limit_overflow() {
+        let base_conn = || {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, auth_error TEXT);
+                 INSERT INTO accounts VALUES ('acc-1', 'me@example.com', NULL);
+                 CREATE TABLE folders (account_id TEXT, path TEXT, well_known TEXT);
+                 CREATE TABLE personal_followups (account_id TEXT, message_id TEXT, due_at INTEGER, source_json TEXT);
+                 INSERT INTO personal_followups VALUES ('acc-1', 'm1', 1, '{}');",
+            )
+            .unwrap();
+            conn
+        };
+
+        // Missing snooze column (DB error) must return Err instead of silently skipping account.
+        let conn = base_conn();
+        conn.execute_batch("CREATE TABLE snooze (thread_id TEXT);")
+            .unwrap();
+        assert!(try_list_due_manual_followups(&conn, 100).is_err());
+
+        // Exceeding snooze SCAN_LIMIT must return Err.
+        let conn = base_conn();
+        conn.execute_batch(
+            "CREATE TABLE snooze (account_id TEXT, thread_id TEXT, until_iso TEXT);",
+        )
+        .unwrap();
+        for i in 0..=SCAN_LIMIT {
+            conn.execute(
+                "INSERT INTO snooze VALUES ('acc-1', ?1, '2099-01-01T00:00:00.000Z')",
+                [format!("t-{i}")],
+            )
+            .unwrap();
+        }
+        assert!(try_list_due_manual_followups(&conn, 100).is_err());
+
+        // Exceeding closure SCAN_LIMIT must return Err.
+        let conn = base_conn();
+        conn.execute_batch(
+            "CREATE TABLE followup_thread_closures (account_id TEXT, thread_key TEXT, closed_last_ts INTEGER, closed_message_id TEXT);",
+        )
+        .unwrap();
+        for i in 0..=SCAN_LIMIT {
+            conn.execute(
+                "INSERT INTO followup_thread_closures VALUES ('acc-1', ?1, 1, 'm')",
+                [format!("c-{i}")],
+            )
+            .unwrap();
+        }
+        assert!(try_list_due_manual_followups(&conn, 100).is_err());
+
+        // Exceeding folder limit must return Err.
+        let conn = base_conn();
+        for i in 0..=1_000 {
+            conn.execute(
+                "INSERT INTO folders VALUES ('acc-1', ?1, '')",
+                [format!("f-{i}")],
+            )
+            .unwrap();
+        }
+        assert!(try_list_due_manual_followups(&conn, 100).is_err());
+    }
+
+    #[test]
     fn proactive_notification_settings_migrate_legacy_values_and_validate_writes() {
         let profile = TempProfile::new("proactive-notification-settings");
         let path = profile.0.join("followup-settings.json");
@@ -2447,10 +2521,21 @@ struct FollowupAccount {
     folders: HashMap<String, String>,
 }
 
+fn scan_limit_error(message: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+        Some(message.to_owned()),
+    )
+}
+
 impl FollowupAccount {
-    fn load(conn: &Connection, row: AccountRow, identity_settings: &Value) -> Option<Self> {
+    fn try_load(
+        conn: &Connection,
+        row: AccountRow,
+        identity_settings: &Value,
+    ) -> rusqlite::Result<Option<Self>> {
         if !connected(&row) {
-            return None;
+            return Ok(None);
         }
         let domain = identity::domain(&row.email);
         let own = identity::identities(&row.to_view_value(), identity_settings)
@@ -2458,19 +2543,24 @@ impl FollowupAccount {
             .filter_map(|item| item["email"].as_str().map(str::to_owned))
             .collect();
         let mut stmt = conn.prepare(
-            "SELECT path, COALESCE(well_known, '') FROM folders WHERE account_id = ?1 LIMIT 1001"
-        ).ok()?;
+            "SELECT path, COALESCE(well_known, '') FROM folders WHERE account_id = ?1 LIMIT 1001",
+        )?;
         let folders = stmt
-            .query_map([&row.id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .ok()?
-            .collect::<rusqlite::Result<HashMap<String, String>>>()
-            .ok()?;
-        (folders.len() <= 1_000).then_some(Self {
+            .query_map([&row.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<HashMap<String, String>>>()?;
+        if folders.len() > 1_000 {
+            return Err(scan_limit_error("followup folder limit exceeded"));
+        }
+        Ok(Some(Self {
             row,
             own,
             domain,
             folders,
-        })
+        }))
+    }
+
+    fn load(conn: &Connection, row: AccountRow, identity_settings: &Value) -> Option<Self> {
+        Self::try_load(conn, row, identity_settings).ok().flatten()
     }
 
     fn role(&self, row: &MessageRow) -> FolderRole {
@@ -2654,46 +2744,60 @@ fn thread_rows(
     (rows.len() <= cap).then_some(rows)
 }
 
-fn active_snoozes(conn: &Connection, account_id: &str, now: i64) -> Option<HashSet<String>> {
+fn try_active_snoozes(
+    conn: &Connection,
+    account_id: &str,
+    now: i64,
+) -> rusqlite::Result<HashSet<String>> {
     if !table_exists(conn, "snooze") {
-        return Some(HashSet::new());
+        return Ok(HashSet::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT thread_id, until_iso FROM snooze WHERE account_id = ?1 AND until_iso > ?2 LIMIT 2001"
-    ).ok()?;
+        "SELECT thread_id, until_iso FROM snooze WHERE account_id = ?1 AND until_iso > ?2 LIMIT 2001",
+    )?;
     let rows = stmt
         .query_map(
             params![account_id, crate::storage::format_iso_utc(now)],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .ok()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .ok()?;
-    (rows.len() <= SCAN_LIMIT).then(|| {
-        rows.into_iter()
-            .filter_map(|(key, until)| (parse_timestamp_ms(&json!(until))? > now).then_some(key))
-            .collect()
-    })
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len() > SCAN_LIMIT {
+        return Err(scan_limit_error("followup snooze scan limit exceeded"));
+    }
+    Ok(rows
+        .into_iter()
+        .filter_map(|(key, until)| (parse_timestamp_ms(&json!(until))? > now).then_some(key))
+        .collect())
 }
 
-fn read_closures(conn: &Connection, account_id: &str) -> Option<HashMap<String, (i64, String)>> {
+fn active_snoozes(conn: &Connection, account_id: &str, now: i64) -> Option<HashSet<String>> {
+    try_active_snoozes(conn, account_id, now).ok()
+}
+
+fn try_read_closures(
+    conn: &Connection,
+    account_id: &str,
+) -> rusqlite::Result<HashMap<String, (i64, String)>> {
     if !table_exists(conn, "followup_thread_closures") {
-        return Some(HashMap::new());
+        return Ok(HashMap::new());
     }
-    let mut stmt = conn
-        .prepare(
-            "SELECT thread_key, closed_last_ts, closed_message_id FROM followup_thread_closures
+    let mut stmt = conn.prepare(
+        "SELECT thread_key, closed_last_ts, closed_message_id FROM followup_thread_closures
         WHERE account_id = ?1 LIMIT 2001",
-        )
-        .ok()?;
+    )?;
     let rows = stmt
         .query_map([account_id], |row| {
             Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
-        })
-        .ok()?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()
-        .ok()?;
-    (rows.len() <= SCAN_LIMIT).then_some(rows)
+        })?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    if rows.len() > SCAN_LIMIT {
+        return Err(scan_limit_error("followup closure scan limit exceeded"));
+    }
+    Ok(rows)
+}
+
+fn read_closures(conn: &Connection, account_id: &str) -> Option<HashMap<String, (i64, String)>> {
+    try_read_closures(conn, account_id).ok()
 }
 
 fn manual_followups(

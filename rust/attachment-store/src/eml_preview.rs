@@ -680,6 +680,36 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+fn strip_rfc2822_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if depth > 0 {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+                if depth == 0 && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+        } else if ch == '(' {
+            depth = 1;
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Parses standard RFC 2822 / email dates or ISO-8601 dates to `YYYY-MM-DDTHH:MM:SS.000Z`.
 /// Returns `None` on invalid dates rather than substituting the current time.
 pub fn parse_rfc2822_date_to_iso(raw: &str) -> Option<String> {
@@ -687,8 +717,9 @@ pub fn parse_rfc2822_date_to_iso(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    // Strip optional "(comment)" at end
-    let clean = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    // Strip RFC 2822 parenthesized comments without discarding trailing timezone tokens.
+    let stripped = strip_rfc2822_comments(trimmed);
+    let clean = stripped.trim();
     // Strip optional weekday prefix "Mon,"
     let no_day = if let Some((prefix, rest)) = clean.split_once(',') {
         if prefix.trim().len() <= 9 && prefix.trim().chars().all(|c| c.is_ascii_alphabetic()) {
@@ -1393,6 +1424,26 @@ Body";
         assert_eq!(
             parse_rfc2822_date_to_iso("Thu, 30 Apr 2026 10:00:00 +0000"),
             Some("2026-04-30T10:00:00.000Z".to_owned())
+        );
+    }
+
+    #[test]
+    fn rfc2822_date_strips_comments_without_dropping_timezone() {
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Mon, 20 Dec 2026 12:00:00 (HKT) +0800"),
+            Some("2026-12-20T04:00:00.000Z".to_owned())
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Mon, 20 Dec 2026 12:00:00(HKT)+0800"),
+            Some("2026-12-20T04:00:00.000Z".to_owned())
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Mon, 20 Dec 2026 12:00:00 (outer (inner \\) text)) -0500"),
+            Some("2026-12-20T17:00:00.000Z".to_owned())
+        );
+        assert_eq!(
+            parse_rfc2822_date_to_iso("Mon, (note) 20 Dec 2026 12:00:00 +0800 (HKT)"),
+            Some("2026-12-20T04:00:00.000Z".to_owned())
         );
     }
 }
