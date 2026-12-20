@@ -9249,6 +9249,42 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
     );
 
     // 12, 13, 14. mail.mark_read, mail.archive, mail.trash + receipt polling via requestId replay
+    let wait_action_settled = |message_id: &str, action_id: Option<&str>, label: &str| {
+        let poll_deadline = Instant::now() + Duration::from_secs(15);
+        let db_path = dir.path().join(MAIL_DB);
+        loop {
+            let last: Result<String, rusqlite::Error> = Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .and_then(|db| {
+                let _ = db.busy_timeout(Duration::from_secs(5));
+                if let Some(aid) = action_id {
+                    db.query_row(
+                        "SELECT phase FROM mail_actions WHERE id = ?1",
+                        [aid],
+                        |r| r.get(0),
+                    )
+                } else {
+                    db.query_row(
+                        "SELECT phase FROM mail_actions WHERE account_id = 'acct-1' AND message_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                        [message_id],
+                        |r| r.get(0),
+                    )
+                }
+            });
+            if matches!(last.as_deref(), Ok("closed")) {
+                break;
+            }
+            assert!(
+                Instant::now() < poll_deadline,
+                "{label} mail_actions did not settle: {last:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+
     let mark_req = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
     let (st_mr, mr_reply) = bu4_http_call_bot(
         &full_bearer_write,
@@ -9263,25 +9299,11 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
     assert_eq!(st_mr, 200, "{mr_reply}");
 
     if mr_reply["data"]["state"] != "completed" {
-        let poll_deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
-            let phase: Option<String> = db
-                .query_row(
-                    "SELECT phase FROM mail_actions WHERE account_id = 'acct-1' AND message_id = 'm-async' ORDER BY created_at DESC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok();
-            if phase.as_deref() == Some("closed") {
-                break;
-            }
-            assert!(
-                Instant::now() < poll_deadline,
-                "mail.mark_read mail_actions did not settle: {phase:?}"
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        wait_action_settled(
+            "m-async",
+            mr_reply["data"]["actionId"].as_str(),
+            "mail.mark_read",
+        );
         let (st_poll, pol) = bu4_http_call_bot(
             &full_bearer_write,
             &installation_id,
@@ -9308,6 +9330,13 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
         }),
     );
     assert_eq!(st_ar, 200, "{ar_reply}");
+    if ar_reply["data"]["state"] != "completed" {
+        wait_action_settled(
+            "m-arch",
+            ar_reply["data"]["actionId"].as_str(),
+            "mail.archive",
+        );
+    }
 
     let trash_req = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
     let (st_tr, tr_reply) = bu4_http_call_bot(
@@ -9321,6 +9350,13 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
         }),
     );
     assert_eq!(st_tr, 200, "{tr_reply}");
+    if tr_reply["data"]["state"] != "completed" {
+        wait_action_settled(
+            "m-async",
+            tr_reply["data"]["actionId"].as_str(),
+            "mail.trash",
+        );
+    }
     // Second distinct trash request on already-trashed message must refuse permanent deletion.
     let (st_tr2, tr_rej) = bu4_http_call_bot(
         &full_bearer_write,

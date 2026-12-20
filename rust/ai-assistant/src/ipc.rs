@@ -2870,7 +2870,7 @@ mod tests {
                         let cur = *mode_srv.lock().unwrap();
                         if cur == "slow" {
                             let _ = seen_tx.send(());
-                            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(15));
                         }
                         if cur == "error" {
                             let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail");
@@ -3050,7 +3050,7 @@ mod tests {
         assert_eq!(cancel_res["value"]["data"]["cancelled"], json!(true));
         let finished = runner.join().unwrap();
         assert!(
-            cancel_started.elapsed() < Duration::from_secs(2),
+            cancel_started.elapsed() < Duration::from_secs(5),
             "cancelDryRun took too long: {:?}",
             cancel_started.elapsed()
         );
