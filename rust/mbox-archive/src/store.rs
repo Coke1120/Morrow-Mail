@@ -1189,7 +1189,18 @@ impl LocalStore {
         Ok(Value::Array(results))
     }
 
+    #[cfg(test)]
+    pub(crate) fn conn_for_test(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn job_read(&self, id: &str) -> Result<ImportJobRecord, StoreError> {
+        if !is_valid_job_id(id) {
+            return Err(StoreError::new(
+                "local_archive",
+                "Invalid import job identifier.",
+            ));
+        }
         let row: Option<(String, String)> = self
             .conn
             .query_row(
@@ -1210,7 +1221,15 @@ impl LocalStore {
                 "Import progress verification failed. Archive and source files were retained.",
             ));
         }
-        serde_json::from_str(&state).map_err(|e| StoreError::new("local_archive", e.to_string()))
+        let record: ImportJobRecord = serde_json::from_str(&state)
+            .map_err(|e| StoreError::new("local_archive", e.to_string()))?;
+        if record.id != id || !is_valid_job_id(&record.id) {
+            return Err(StoreError::new(
+                "local_archive",
+                "Import progress verification failed. Archive and source files were retained.",
+            ));
+        }
+        Ok(record)
     }
 
     pub fn job_list(&self) -> Result<Vec<ImportJobRecord>, StoreError> {
@@ -1372,6 +1391,23 @@ pub(crate) fn now_unix_ms() -> i64 {
             .map_or(0, |d| d.as_millis()),
     )
     .unwrap_or(0)
+}
+
+pub(crate) fn is_valid_job_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() || b.is_ascii_uppercase() {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn sync_dir(dir: &Path) {
