@@ -135,6 +135,12 @@ async function checkReadiness() {
       const settings = document.getElementById("settings");
       return settings.scrollWidth <= settings.clientWidth + 2;
     }), true, "Narrow settings must fit the viewport");
+    const cols640 = await page.evaluate(() => getComputedStyle(document.querySelector(".bot-readiness-list > div")).gridTemplateColumns.split(" ").filter(Boolean).length);
+    assert.equal(cols640, 1, "Readiness rows collapse to 1 column at 640px");
+    await page.setViewportSize({ width: 960, height: 800 });
+    const cols960 = await page.evaluate(() => getComputedStyle(document.querySelector(".bot-readiness-list > div")).gridTemplateColumns.split(" ").filter(Boolean).length);
+    assert.equal(cols960, 2, "Readiness rows use 2-column framing at 960px");
+    await page.setViewportSize({ width: 640, height: 800 });
     await page.addScriptTag({ url: origin + "/axe.js" });
     const violations = await page.evaluate(async () => (await axe.run(document.getElementById("settings"), {
       runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },

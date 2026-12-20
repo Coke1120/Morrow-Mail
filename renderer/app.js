@@ -28990,6 +28990,10 @@ function showAgentTab(name) {
   }
   $("agent-skill-chips").hidden = name !== "home";
   $("agent-safety-review").hidden = name !== "home";
+  const manageSkills = $("agent-manage-skills");
+  if (manageSkills) manageSkills.hidden = name === "tools";
+  const triageBtn = $("agent-triage");
+  if (triageBtn) triageBtn.hidden = name === "tools";
   const actionSurface = $("agent-actions-surface");
   if (actionSurface) actionSurface.hidden = name !== "home";
   // Switching sections should never scroll two competing containers.
@@ -31936,11 +31940,19 @@ function followButton(follow, draft) {
 
 const agentSuggestionSurfaces = new Map();
 
+function syncAgentResultVisibility() {
+  const root = $("agent-result");
+  if (root) root.hidden = !root.childElementCount;
+}
+
 function paintSkillBlocks(root, data) {
   if (!root) return;
   if (root.isConnected) agentSuggestionSurfaces.set(root, { kind: "skill", data });
   root.replaceChildren();
-  if (!data || data.accepted === false) return;
+  if (!data || data.accepted === false) {
+    if (root.id === "agent-result") syncAgentResultVisibility();
+    return;
+  }
   for (const block of skillBlocks(data)) {
     const wrap = document.createElement("div");
     wrap.className = "skill-block";
@@ -31987,6 +31999,7 @@ function paintSkillBlocks(root, data) {
     root.appendChild(row);
   }
   paintProposals(root, data.proposals, true);
+  if (root.id === "agent-result") syncAgentResultVisibility();
 }
 
 const agentProposalDisclaimer = "Having no pending proposals only means no folder or label moves are waiting for confirmation. Important mail may still be in your inbox.";
@@ -32024,7 +32037,7 @@ function paintProposals(root, proposals, append) {
   if (!append) root.replaceChildren();
   if (filter) {
     const banner = document.createElement("div");
-    banner.className = "row";
+    banner.className = "row proposal-filter-bar";
     const label = document.createElement("p");
     label.className = "hint";
     label.textContent = filterLabel ? `Pending proposals for ${filterLabel}` : "Pending proposals for this run";
@@ -32323,6 +32336,7 @@ function paintStoredRun(run) {
       }
       root.appendChild(block);
     }
+    syncAgentResultVisibility();
     return;
   }
   paintSkillBlocks(root, {
@@ -32340,13 +32354,6 @@ function paintStoredRun(run) {
 
 function paintHistory(root, runs, proposals) {
   if (!root) return;
-  if (!$("agent-history-disclaimer")) {
-    const hint = document.createElement("p");
-    hint.id = "agent-history-disclaimer";
-    hint.className = "hint";
-    hint.textContent = agentProposalDisclaimer;
-    root.after(hint);
-  }
   const rows = Array.isArray(runs) ? runs.filter(run => run && typeof run === "object" && !Array.isArray(run)) : [];
   if (!rows.length) {
     const note = document.createElement("p");
@@ -32383,7 +32390,10 @@ function paintHistory(root, runs, proposals) {
         header.appendChild(chip);
       }
       const summary = historyLine(run) || "Run";
-      button.append(header, document.createTextNode(summary));
+      const summaryLine = document.createElement("span");
+      summaryLine.className = "history-summary";
+      summaryLine.textContent = summary;
+      button.append(header, summaryLine);
       button.addEventListener("click", () => {
         if (meta.outcome === "Not started") {
           setAgentSkillStatus(summary, run.reason !== "unchanged_cache", run);
@@ -32591,8 +32601,50 @@ function onScheduleFired(payload) {
   Promise.all([loadBrainSkills(), loadStudio()]).catch(() => {});
 }
 
+function appendUnifiedSkillActions(actions, row, mode, surface, makeManageButton) {
+  const skillId = skillIdOf(row);
+  if (!actions || !skillId) return;
+  const name = (row && typeof row === "object" ? String(row.name || row.title || "").trim() : "") || skillName(row) || skillLine(row) || "Skill";
+  const custom = !!(row && row.custom === true);
+  if (mode === "install") {
+    const install = skillActionButton("primary", "install", false);
+    install.textContent = "Install";
+    install.setAttribute("aria-label", "Install " + name);
+    install.addEventListener("click", () => {
+      installBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
+    });
+    actions.appendChild(install);
+  } else {
+    const run = skillActionButton("primary", "run", brainSkillBusy || !!dryRunSkillState.reqId);
+    run.textContent = "Run";
+    run.setAttribute("aria-label", "Run " + name);
+    run.addEventListener("click", () => {
+      runBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
+    });
+    actions.appendChild(run);
+    actions.appendChild(makeDryRunButton(row, name, skillId));
+  }
+  if (surface === "list") {
+    const manage = typeof makeManageButton === "function" ? makeManageButton() : (() => {
+      const btn = skillActionButton("ghost", "manage", false);
+      btn.textContent = "Manage";
+      btn.setAttribute("aria-label", "Manage " + name);
+      btn.addEventListener("click", () => openBrainSkillDialog(row, mode));
+      return btn;
+    })();
+    actions.appendChild(manage);
+  } else if (mode !== "install") {
+    const remove = skillActionButton("ghost", "remove", brainSkillBusy || !!dryRunSkillState.reqId);
+    remove.textContent = custom ? "Delete" : "Remove";
+    remove.setAttribute("aria-label", (custom ? "Delete " : "Remove ") + name);
+    remove.addEventListener("click", () => {
+      removeBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
+    });
+    actions.appendChild(remove);
+  }
+}
+
 function paintSkillList(root, rows, empty, mode) {
-  const previous = new Map([...root.children].filter((row) => row.dataset.skillId).map((row) => [row.dataset.skillId, row]));
   const rendered = [];
   if (!rows.length) {
     root.replaceChildren();
@@ -32606,11 +32658,6 @@ function paintSkillList(root, rows, empty, mode) {
     const name = skillName(row) || "Skill";
     const detail = skillDetail(row);
     const skillId = skillIdOf(row);
-    const retained = previous.get(skillId);
-    if (retained && keepSkillSchedule(retained)) {
-      rendered.push(retained);
-      continue;
-    }
     const wrap = document.createElement("div");
     wrap.className = "studio-row";
     if (skillId) wrap.dataset.skillId = skillId;
@@ -32626,16 +32673,27 @@ function paintSkillList(root, rows, empty, mode) {
       hint.textContent = detail;
       copy.appendChild(hint);
     }
+    const chips = document.createElement("div");
+    chips.className = "studio-chips";
     if (row && row.custom === true) {
-      const kind = document.createElement("p");
-      kind.className = "hint";
-      kind.textContent = "Custom skill. Saved on this computer.";
-      copy.appendChild(kind);
+      const customChip = document.createElement("span");
+      customChip.className = "brain-skill-chip is-custom";
+      customChip.textContent = "Custom";
+      chips.appendChild(customChip);
     }
-    const modeLine = document.createElement("p");
-    modeLine.className = "hint";
-    modeLine.textContent = runModeLabel(row);
-    if (modeLine.textContent) copy.appendChild(modeLine);
+    const chipInfo = skillStatusChip(row, mode);
+    const chip = document.createElement("span");
+    chip.className = "brain-skill-chip" + (chipInfo.tone ? " is-" + chipInfo.tone : "");
+    chip.textContent = chipInfo.label;
+    chips.appendChild(chip);
+    copy.appendChild(chips);
+    const lastError = row && typeof row === "object" ? String(row.lastError || "").trim() : "";
+    if (lastError) {
+      const errLine = document.createElement("p");
+      errLine.className = "hint";
+      errLine.textContent = "Last run: " + lastError;
+      copy.appendChild(errLine);
+    }
     wrap.appendChild(copy);
     if (!skillId) {
       rendered.push(wrap);
@@ -32643,40 +32701,8 @@ function paintSkillList(root, rows, empty, mode) {
     }
     const actions = document.createElement("div");
     actions.className = "studio-actions";
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = mode === "install" ? "ghost" : "primary";
-    button.textContent = mode === "install" ? "Install" : "Run";
-    button.setAttribute("aria-label", (mode === "install" ? "Install " : "Run ") + name);
-    button.addEventListener("click", () => {
-      const action = mode === "install" ? installBrainSkill(row) : runBrainSkill(row);
-      action.catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-    });
-    actions.appendChild(button);
-    if (mode === "run") {
-      actions.appendChild(makeDryRunButton(row, name, skillId));
-      if (row && row.custom === true) {
-        const edit = document.createElement("button");
-        edit.type = "button";
-        edit.className = "ghost";
-        edit.textContent = "Edit";
-        edit.setAttribute("aria-label", "Edit " + name);
-        edit.addEventListener("click", () => openBrainSkillDialog(row, "run"));
-        actions.appendChild(edit);
-      }
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "ghost";
-      const custom = row && row.custom === true;
-      remove.textContent = custom ? "Delete" : "Remove";
-      remove.setAttribute("aria-label", (custom ? "Delete " : "Remove ") + name);
-      remove.addEventListener("click", () => {
-        removeBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      actions.appendChild(remove);
-    }
+    appendUnifiedSkillActions(actions, row, mode, "list");
     wrap.appendChild(actions);
-    if (mode === "run") appendSkillSchedule(wrap, row);
     rendered.push(wrap);
   }
   const wanted = new Set(rendered);
@@ -32741,29 +32767,13 @@ function paintBrainSkillList(root, rows, empty, mode) {
     });
     const actions = document.createElement("div");
     actions.className = "row brain-skill-actions";
-    if (mode === "install") {
-      const install = skillActionButton("primary", "install", false);
-      install.textContent = "Install";
-      install.setAttribute("aria-label", "Install " + title.textContent);
-      install.addEventListener("click", () => {
-        installBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      actions.appendChild(install);
-    } else {
-      const run = skillActionButton("primary", "run", brainSkillBusy);
-      run.textContent = "Run";
-      run.setAttribute("aria-label", "Run " + title.textContent);
-      run.addEventListener("click", () => {
-        runBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      actions.appendChild(run);
-      actions.appendChild(makeDryRunButton(row, title.textContent, skillId));
-    }
-    const manage = skillActionButton("ghost", "manage", false);
-    manage.textContent = "Manage";
-    manage.setAttribute("aria-label", "Manage " + title.textContent);
-    manage.addEventListener("click", () => openBrainSkillDialog(row, mode));
-    actions.appendChild(manage);
+    appendUnifiedSkillActions(actions, row, mode, "list", () => {
+      const manage = skillActionButton("ghost", "manage", false);
+      manage.textContent = "Manage";
+      manage.setAttribute("aria-label", "Manage " + title.textContent);
+      manage.addEventListener("click", () => openBrainSkillDialog(row, mode));
+      return manage;
+    });
     card.appendChild(actions);
     root.appendChild(card);
   }
@@ -32815,10 +32825,8 @@ function paintBrainSkillDialog(row, mode) {
   const detail = $("brain-skill-dialog-detail");
   const description = row && typeof row === "object" ? String(row.description || "").trim() : "";
   if (detail) {
-    detail.textContent = custom
-      ? "Custom skill. Stored on this computer and kept across app updates. Nothing is sent."
-      : description;
-    detail.hidden = custom ? false : !description;
+    detail.textContent = description || (custom ? "Custom skill saved on this computer." : "");
+    detail.hidden = !detail.textContent;
   }
   const modeLine = $("brain-skill-dialog-mode");
   if (modeLine) modeLine.textContent = mode === "install" ? "This skill is in the library until you install it." : runModeLabel(row);
@@ -32829,30 +32837,7 @@ function paintBrainSkillDialog(row, mode) {
   const actions = $("brain-skill-dialog-actions");
   if (actions) {
     actions.replaceChildren();
-    if (mode === "install") {
-      const install = skillActionButton("primary", "install", false);
-      install.textContent = "Install";
-      install.setAttribute("aria-label", "Install " + name);
-      install.addEventListener("click", () => {
-        installBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      actions.appendChild(install);
-    } else {
-      const run = skillActionButton("primary", "run", brainSkillBusy);
-      run.textContent = "Run";
-      run.setAttribute("aria-label", "Run " + name);
-      run.addEventListener("click", () => {
-        runBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      const testRun = makeDryRunButton(row, name, skillId);
-      const remove = skillActionButton("ghost", "remove", brainSkillBusy);
-      remove.textContent = custom ? "Delete" : "Remove";
-      remove.setAttribute("aria-label", (custom ? "Delete " : "Remove ") + name);
-      remove.addEventListener("click", () => {
-        removeBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      actions.append(run, testRun, remove);
-    }
+    appendUnifiedSkillActions(actions, row, mode, "dialog");
   }
   const schedule = $("brain-skill-dialog-schedule");
   if (schedule) {
@@ -33141,7 +33126,7 @@ function makeDryRunReqId() {
 
 function makeDryRunButton(row, name, skillId) {
   const isActive = !!dryRunSkillState.skillId && dryRunSkillState.skillId === skillId;
-  const button = skillActionButton("ghost", "dry-run", !!dryRunSkillState.skillId && !isActive);
+  const button = skillActionButton("ghost", "dry-run", brainSkillBusy || (!!dryRunSkillState.skillId && !isActive));
   button.dataset.skillId = skillId;
   button.dataset.skillName = name;
   button.textContent = isActive ? "Cancel test" : "Test run";
@@ -33161,8 +33146,11 @@ function syncDryRunButtons() {
     const label = button.dataset.skillName || "skill";
     button.textContent = isActive ? "Cancel test" : "Test run";
     button.setAttribute("aria-label", (isActive ? "Cancel test run for " : "Test run ") + label);
-    button.disabled = !!activeId && !isActive;
+    button.disabled = brainSkillBusy || (!!activeId && !isActive);
     button.classList.toggle("is-active", isActive);
+  }
+  for (const button of document.querySelectorAll("[data-skill-action='run'], [data-skill-action='remove']")) {
+    button.disabled = brainSkillBusy || !!activeId;
   }
 }
 
@@ -33179,16 +33167,14 @@ function clearDryRunPreview(root) {
   if (!root) return;
   const existing = root.querySelector(":scope > .dry-run-preview");
   if (existing) existing.remove();
-  if (root.id === "agent-result" && !root.childNodes.length) {
-    root.hidden = true;
-  }
+  if (root.id === "agent-result") syncAgentResultVisibility();
 }
 
 function paintDryRunPreview(root, data) {
   if (!root) return;
   root.replaceChildren();
   if (!data) {
-    if (root.id === "agent-result") root.hidden = true;
+    if (root.id === "agent-result") syncAgentResultVisibility();
     return;
   }
   if (root.id === "agent-result") root.hidden = false;
@@ -33399,12 +33385,9 @@ async function runBrainSkill(row) {
     setSkillStatus("That skill has no id.", true);
     return;
   }
-  if (!brainIsOpen() && state.view === "agent") {
-    await sendAgentText(skillName(row) || skillId, skillId);
-    return;
-  }
-  if (brainSkillBusy) return;
+  if (brainSkillBusy || dryRunSkillState.reqId) return;
   brainSkillBusy = true;
+  syncDryRunButtons();
   setSkillStatus("Running…", false);
   if (brainIsOpen()) paintBrainSkills(brainSkillCache, "");
   try {
@@ -33421,6 +33404,7 @@ async function runBrainSkill(row) {
     setSkillStatus(error instanceof Error ? error.message : String(error), true);
   } finally {
     brainSkillBusy = false;
+    syncDryRunButtons();
     if (brainIsOpen()) paintBrainSkills(brainSkillCache, "");
   }
 }
@@ -37329,14 +37313,14 @@ function botCapabilityTierSummary(capabilities) {
 
 function buildBotMcpReadiness(access, selectedId, configFormat) {
   const grant = access.grants?.find(row => row.clientId === selectedId);
-  let selected = "None. Create a bot in step 1 (Create bot).";
+  let selected = "None — create a bot in step 1.";
   if (grant) {
     const label = `${grant.label} · ${botPlatformLabel(grant.platform)}`;
     const expiry = shownWhen(new Date(grant.expiry?.expiresAt)) || "Unknown time";
     if (grant.revokedAt) {
-      selected = `${label} · Revoked (${shownWhen(new Date(grant.revokedAt)) || "Unknown time"}). This bot cannot connect.`;
+      selected = `${label} · Revoked (${shownWhen(new Date(grant.revokedAt)) || "Unknown time"})`;
     } else if (grant.expired) {
-      selected = `${label} · Expired (${expiry}). Create a new bot to connect.`;
+      selected = `${label} · Expired (${expiry})`;
     } else {
       selected = `${label} · Active (${grant.expiry?.kind === "never" ? "No expiry" : `Expires ${expiry}`})`;
     }
@@ -37347,34 +37331,34 @@ function buildBotMcpReadiness(access, selectedId, configFormat) {
   });
   const listen = access.listen || {};
   const mcp = access.mcp;
-  const switchStatus = access.available === false ? "Bot access storage is unavailable."
+  const switchStatus = access.available === false ? "Storage unavailable."
     : access.enabled === true ? "On."
-    : access.enabled === false ? "Off. Turn on access in step 2 to allow MCP calls."
-    : "Local status has not loaded yet.";
-  let listener = access.enabled === undefined ? "Local status has not loaded yet."
-    : "Not listening yet. Open Turn on access to check the switch and active bots.";
+    : access.enabled === false ? "Off. Enable in step 2."
+    : "Not loaded yet.";
+  let listener = access.enabled === undefined ? "Not loaded yet."
+    : "Not listening yet.";
   if (listen.listening) {
-    listener = `Listening on ${listen.address || "127.0.0.1"}:${listen.port || 47831}.`;
+    listener = `Listening (${listen.address || "127.0.0.1"}:${listen.port || 47831})`;
   } else if (listen.error === "port_in_use") {
-    listener = "Port conflict. Port 47831 is in use. Quit the conflicting program or restart Morrow, then retry in Turn on access.";
+    listener = "Port conflict (47831 in use).";
   } else if (listen.error) {
     listener = `Not listening (${listen.error}).`;
   } else if (mcp?.launcherAvailable === false) {
-    listener = "Disabled in this standalone build (no MCP adapter).";
+    listener = "No MCP adapter in this build.";
   }
-  const adapter = !mcp?.launcherAvailable ? "MCP adapter unavailable."
-    : isNativeMcpInfo(mcp) ? "Native stdio adapter included. Node.js is unnecessary."
-    : `${mcp.sourceCheckout ? "Source" : "Bundled"} stdio adapter. Requires Node.js 20+.`;
-  const unverified = "External MCP client handshake, private secret-file existence, permissions and contents, and the external Node.js executable.";
+  const adapter = !mcp?.launcherAvailable ? "Adapter unavailable."
+    : isNativeMcpInfo(mcp) ? "Native stdio adapter (no Node.js)."
+    : `${mcp.sourceCheckout ? "Source" : "Bundled"} stdio adapter (Node.js 20+).`;
+  const unverified = "Client handshake, secret-file permissions, and external Node.js.";
   return [
     ["Selected bot", selected],
-    ["Granted mailboxes", accounts.join(", ") || "No mailboxes granted."],
-    ["Effective permissions", grant
+    ["Mailboxes", accounts.join(", ") || "None granted."],
+    ["Permissions", grant
       ? botCapabilityTierSummary(grant.capabilities || []) + (grant.live ? "" : " These permissions are inactive.")
-      : "Choose a bot to see its permissions."],
-    ["Access switch on this computer", switchStatus],
-    ["Local listener (127.0.0.1:47831)", listener],
-    ["MCP adapter & config format", `${adapter} ${configFormat}`],
+      : "Select a bot."],
+    ["Local access", switchStatus],
+    ["Listener", listener],
+    ["Adapter & config", `${adapter} ${configFormat}`],
     ["Not checked", unverified],
   ];
 }
@@ -37479,15 +37463,16 @@ function paintBotAccess(data) {
     : "Access on this computer: off.";
   const standaloneDisabled = !!(access && (!access.listen || !access.listen.listening) && access.mcp && access.mcp.launcherAvailable === false);
   $("bot-retry").hidden = !access.enabled || !!(access.listen && access.listen.listening) || standaloneDisabled;
-  $("bot-review-link").textContent = "Review draft proposals (" + ((access.drafts || []).length) + ")";
+  $("bot-draft-heading").textContent = "Draft proposals (" + ((access.drafts || []).length) + ")";
   $("bot-install").textContent = access.installationId
     ? `Installation id ${access.installationId}`
     : "The installation id appears after you create the first bot.";
   const grants = access.grants || [];
   const live = grants.some((grant) => grant.live);
+  const hasBots = grants.length > 0;
   const setup = $("bot-add-client");
   if (!setup.dataset.initialized) {
-    setup.open = !live;
+    setup.open = !hasBots;
     setup.dataset.initialized = "true";
   }
   const endpoints = access.endpoints || {};
@@ -37752,12 +37737,6 @@ function wireBot() {
       await navigator.clipboard.writeText($("bot-mcp-config").textContent);
       $("bot-mcp-status").textContent = "MCP configuration copied. It contains a file path, never the secret. Merge it into your client’s config and keep Morrow open.";
     } catch { $("bot-mcp-status").textContent = "Could not copy. Select the configuration above and copy it manually."; }
-  });
-  $("bot-review-link").addEventListener("click", () => {
-    showBotSection("activity");
-    $("bot-review").open = true;
-    $("bot-draft-heading").scrollIntoView({ block: "center" });
-    $("bot-draft-heading").focus({ preventScroll: true });
   });
   $("bot-copy-setup").addEventListener("click", () => botGuard(async () => {
     const text = await call("bot:setupText", { target: botSetupChoice(), clientId: $("bot-setup-client").value || undefined });
@@ -39172,6 +39151,7 @@ function wire() {
   $("settings").addEventListener("close", () => {
     closeAiSettings();
     clearBotSecret();
+    delete $("bot-add-client")?.dataset.initialized;
     loadShellPrefs().then(() => {
       paintPrefs();
       if ($("compose") && $("compose").open) syncCompose();

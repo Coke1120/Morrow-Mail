@@ -562,7 +562,7 @@
       </section>
       <section id="agent-tools" role="tabpanel" aria-labelledby="agent-tab-tools" hidden>
         <h3>Skills and history</h3>
-        <p class="hint">Skills are on demand unless their schedule is enabled below. Scheduled runs need Morrow open; a missed run fires once on relaunch. Pause stops scheduled runs. Drafts need review and Send; filing proposals need confirmation. New skill creates a custom skill, the same as Brain → Skills.</p>
+        <p class="hint">Run skills on demand or set a schedule via Manage. Drafts and filing moves always wait for your review.</p>
         <div class="agent-status-bar">
           <p id="agent-skill-status" role="status"></p>
           <button type="button" class="ghost agent-open-ai-settings" id="agent-skill-open-ai-settings" hidden>Open AI Settings</button>
@@ -582,7 +582,7 @@
         <div id="studio-library"></div>
         <section id="agent-proposals-wrap" aria-labelledby="agent-proposals-title">
           <h3 id="agent-proposals-title">Proposed moves</h3>
-          <p class="hint">Filing changes your provider mailbox only after confirmation. Marking a todo done only changes the local Agent list.</p>
+          <p class="hint">Filing changes your mailbox only after confirmation.</p>
           <div id="agent-proposals"></div>
         </section>
         <h3 id="agent-history-title">Run history</h3>
@@ -685,7 +685,7 @@
             New skill
           </button>
         </div>
-        <p class="hint">Each skill is a card. Manage opens its schedule, run, and pause controls. Skills run on demand, on a saved schedule, or stay paused. Scheduled runs need Morrow open; a missed run fires once on relaunch. Drafts need review and Send; filing proposals need confirmation. New skill saves a custom skill on this computer. It stays across app updates. Delete removes that custom skill. Catalog skills return to the library when removed.</p>
+        <p class="hint">Skills run on demand or on a schedule while Morrow is open; choose Manage to edit schedules or custom prompts.</p>
         <p id="brain-skill-status" role="status"></p>
         <div id="brain-skill-result"></div>
         <h3>Home skills</h3>
@@ -1561,7 +1561,7 @@
           <label class="check" for="custom-skill-calendar"><input id="custom-skill-calendar" type="checkbox" /> Include calendar events when a calendar grant exists</label>
           <label class="check" for="custom-skill-person"><input id="custom-skill-person" type="checkbox" /> Focus on one person. A run needs an open message or a contact email</label>
           <label class="check" for="custom-skill-moves"><input id="custom-skill-moves" type="checkbox" /> Propose folder or label moves for confirmation</label>
-          <p class="hint">The instruction is the prompt. Nothing is sent. Moves stay proposals until you confirm them. With the switches off, the skill uses recent inbox mail only.</p>
+          <p class="hint">Custom prompts stay on this computer and never send mail automatically.</p>
           <div class="row">
             <button type="submit" class="primary" id="custom-skill-save">Save skill</button>
           </div>
@@ -1753,8 +1753,12 @@
               <option value="weekly">Weekly</option>
               <option value="manual">Manual only</option>
             </select>
-            <p class="hint" id="brain-refresh-help">Daily is the default. Daily and Weekly wait at least 24 hours or 7 days between automatic attempts, including when you open Brain. Missed runs combine into one check while Morrow Mail is running. A failed attempt waits for the next interval; use Refresh on Brain → Profile to retry immediately. Manual only stops future automatic profile refresh. A run already processing can finish; choose Only when requested under Automatic processing in Settings → AI to cancel requests.</p>
-            <p class="hint">The profile uses downloaded Sent and Inbox snippets across all connected mailboxes and the previous generated profile. It sends that context to your saved AI connection and may use API or plan usage. Attachment files are excluded. Skill schedules and Agent triage have their own controls.</p>
+            <p class="hint" id="brain-refresh-help">Refreshes your learned profile while Morrow is open when Run background AI is enabled in Settings → AI.</p>
+            <details class="settings-disclosure" id="brain-refresh-details">
+              <summary>How automatic refresh works</summary>
+              <p class="hint">Daily is the default. Daily and Weekly wait at least 24 hours or 7 days between automatic attempts, including when you open Brain. Missed runs combine into one check while Morrow Mail is running. A failed attempt waits for the next interval; use Refresh on Brain → Profile to retry immediately. Manual only stops future automatic profile refresh. A run already processing can finish; choose Only when requested under Automatic processing in Settings → AI to cancel requests.</p>
+              <p class="hint">The profile uses downloaded Sent and Inbox snippets across all connected mailboxes and the previous generated profile. It sends that context to your saved AI connection and may use API or plan usage. Attachment files are excluded. Skill schedules and Agent triage have their own controls.</p>
+            </details>
             <p class="hint" id="brain-refresh-permission"></p>
             <p class="hint" id="brain-refresh-last"></p>
             <p class="hint" id="brain-refresh-next"></p>
@@ -1994,7 +1998,7 @@
         <section class="fold" id="settings-bot" data-fold="bot" role="tabpanel" aria-labelledby="settings-tab-bot" tabindex="0" hidden>
           <div class="fold-panel" id="settings-bot-panel" hidden>
           <h3 id="settings-bot-title">Agent access / MCP</h3>
-          <p class="hint">Connect an agent through local MCP to only the mailboxes you choose. Sending and mail changes need separate permission. Existing Grok Bot, Hermes, API, CLI and proactive webhook connections keep working.</p>
+          <p class="hint">Connect a local agent over stdio MCP to chosen mailboxes only; sending and changes need separate permission.</p>
           <div class="section-nav" id="bot-sections" role="tablist" aria-label="Agent access / MCP steps">
             <button type="button" id="bot-tab-grants" role="tab" data-bot-section="grants" aria-controls="bot-panel-grants" aria-selected="true" tabindex="0"><span class="bot-step-num" aria-hidden="true">1</span>Create bot</button>
             <button type="button" id="bot-tab-local" role="tab" data-bot-section="local" aria-controls="bot-panel-local" aria-selected="false" tabindex="-1"><span class="bot-step-num" aria-hidden="true">2</span>Turn on access</button>
@@ -2005,7 +2009,7 @@
           <p id="bot-status" role="status"></p>
           <div id="bot-panel-local" role="tabpanel" aria-labelledby="bot-tab-local" hidden>
           <h4>Turn on access on this computer</h4>
-          <p class="hint">Agent access / MCP starts a listener on this computer while Morrow is open. It listens only at <code>127.0.0.1:47831</code> and does not publish an HTTPS address.</p>
+          <p class="hint">Listens only on <code>127.0.0.1:47831</code> while Morrow is open.</p>
           <label class="check" for="bot-enabled"><input id="bot-enabled" type="checkbox" aria-describedby="bot-enable-help" /> Turn on bot access on this computer</label>
           <p id="bot-enable-help" class="hint">Create a bot that has not expired first.</p>
           <p id="bot-listen" class="hint" role="status"></p>
@@ -2021,8 +2025,11 @@
           </div>
           <div id="bot-panel-tailscale" role="tabpanel" aria-labelledby="bot-tab-tailscale" hidden>
           <h4>Existing API connections from another device</h4>
-          <p class="hint">Compatibility only: this private HTTPS setup is for the existing API and CLI. MCP in this version uses local stdio on the Morrow computer; there is no remote MCP endpoint.</p>
-          <p class="hint">Morrow does not forward HTTPS to <code>http://127.0.0.1:47831</code>. On this computer, Tailscale Serve is what makes a private HTTPS address reach the listener. Saving a name here does not set that up.</p>
+          <p class="hint">Compatibility only: private HTTPS setup is for existing API/CLI clients; MCP uses local stdio only.</p>
+          <details class="settings-disclosure" id="bot-tailscale-details">
+            <summary>How private HTTPS forwarding works</summary>
+            <p class="hint">Morrow does not forward HTTPS to <code>http://127.0.0.1:47831</code>. On this computer, Tailscale Serve is what makes a private HTTPS address reach the listener. Saving a name here does not set that up.</p>
+          </details>
           <p id="bot-remote-status" class="hint" role="status">Not checked.</p>
           <div class="bot-remote-step">
               <h4>Run the command yourself</h4>
@@ -2094,9 +2101,13 @@
           </div>
           <div id="bot-panel-grants" role="tabpanel" aria-labelledby="bot-tab-grants" hidden>
           <h4>Your bots</h4>
-          <p class="hint">Each bot has its own secret and access. Revoke stops its access and keeps the row. Delete removes the row after you confirm; if that storage write fails, the grant and its webhook credential remain intact. Turning access off on this computer stops new calls and proactive pushes from every bot without revoking it. Proactive notify sends cached mail data to your webhook; the platform bot decides what to do. Delivered data cannot be recalled. Disable and Revoke still work during a connection check; an already-submitted send cannot be recalled.</p>
+          <p class="hint">Each bot uses its own secret and mailbox scope. Turning access off pauses all bots without revoking them.</p>
+          <details class="settings-disclosure" id="bot-grants-details">
+            <summary>Revoke, delete &amp; webhook details</summary>
+            <p class="hint">Revoke stops access and keeps the row. Delete removes the row after confirmation; if storage write fails, the grant and webhook credential stay intact. Proactive notify sends cached mail data to your webhook; delivered data cannot be recalled. Disable and Revoke still work during a connection check; an already-submitted send cannot be recalled.</p>
+          </details>
           <ul id="bot-grants" aria-label="Your bots"></ul>
-          <details class="settings-disclosure" id="bot-add-client" open>
+          <details class="settings-disclosure" id="bot-add-client">
           <summary>Add a bot</summary>
           <form id="bot-mint">
             <label for="bot-platform">Platform</label>
@@ -2147,17 +2158,20 @@
           </div>
           <div id="bot-panel-activity" role="tabpanel" aria-labelledby="bot-tab-activity" hidden>
           <h4>Activity</h4>
-          <p class="hint">Activity is separate from setup. Reviewing or dismissing here does not change a bot’s access.</p>
-          <button type="button" class="ghost" id="bot-review-link" aria-controls="bot-drafts">Review draft proposals</button>
+          <p class="hint">Reviewing or dismissing activity does not change a bot’s access.</p>
           <details class="settings-disclosure" id="bot-review">
-            <summary id="bot-draft-heading">Draft proposals</summary>
+            <summary id="bot-draft-heading">Draft proposals (0)</summary>
             <p class="hint">Open a proposal in compose to review it. Only Send sends the message.</p>
             <ul id="bot-drafts" aria-label="Draft proposals"></ul>
           </details>
           <h4>Send receipts</h4>
           <ul id="bot-sends" aria-label="Send receipts"></ul>
           <h4>Mail change receipts</h4>
-          <p class="hint">Pending is not provider confirmation. Retry the same request ID and content to observe its result; never repeat an unknown change with a new ID. Confirmed moves use Mail’s existing Undo when available. Refresh local status to update these receipts.</p>
+          <p class="hint">Pending is not provider confirmation. Refresh local status to update receipts.</p>
+          <details class="settings-disclosure" id="bot-mail-actions-details">
+            <summary>Retry &amp; Undo notes</summary>
+            <p class="hint">Retry the same request ID and content to observe its result; never repeat an unknown change with a new ID. Confirmed moves use Mail’s existing Undo when available.</p>
+          </details>
           <ul id="bot-mail-actions" aria-label="Mail change receipts"></ul>
           <h4>Recent bot calls and proactive deliveries</h4>
           <div class="row bot-audit-filters" id="bot-audit-controls">
@@ -2179,7 +2193,7 @@
           </div>
           <div id="bot-panel-agent" role="tabpanel" aria-labelledby="bot-tab-agent" hidden>
           <h4>Connect your agent through MCP</h4>
-          <p id="bot-mcp-intro" class="hint">Your MCP client starts the adapter over stdio on this computer. Keep Morrow open with access on. Installed builds include a built-in zero-Node native adapter; source checkouts use a separate Node.js 20+ runtime. No port or remote MCP address is added.</p>
+          <p id="bot-mcp-intro" class="hint">Your MCP client runs the adapter over local stdio while Morrow is open with access on.</p>
           <label for="bot-setup-client">Agent</label>
           <select id="bot-setup-client" aria-label="Agent for MCP or compatibility setup"></select>
           <section id="bot-mcp-readiness" aria-label="Local MCP readiness">
@@ -2204,8 +2218,11 @@
             <span>Copy MCP configuration</span>
           </button></div>
           <p id="bot-mcp-status" class="hint" role="status" aria-live="polite"></p>
-          <p class="hint">Merge this entry into your client’s MCP configuration; do not overwrite other servers. Client formats vary: use this command and args as a stdio server. Configuration does not grant permission. Tools recheck access on every call; writes require the original UUID requestId. Cancel cannot recall a submitted write. Activity shows the existing receipts and audit history.</p>
-          <p class="hint">Proactive notify stays under Your bots with its separate background review and existing Bearer or Hermes HMAC webhook. It is not an MCP subscription and is never enabled by copying configuration.</p>
+          <details class="settings-disclosure" id="bot-mcp-notes">
+            <summary>Configuration &amp; webhook notes</summary>
+            <p class="hint">Merge this entry into your client’s MCP configuration; do not overwrite other servers. Client formats vary: use this command and args as a stdio server. Configuration does not grant permission. Tools recheck access on every call; writes require the original UUID requestId. Cancel cannot recall a submitted write. Activity shows the existing receipts and audit history.</p>
+            <p class="hint">Proactive notify stays under Your bots with its separate background review and existing Bearer or Hermes HMAC webhook. It is not an MCP subscription and is never enabled by copying configuration.</p>
+          </details>
           <details class="settings-disclosure" id="bot-legacy-setup"><summary>Existing API / CLI setup</summary>
           <p class="hint">Existing credentials, HTTP operations and Node CLI remain supported. Copy or download the compatibility setup prompt for this installation; it grants no new access.</p>
           <fieldset id="bot-setup-target">
