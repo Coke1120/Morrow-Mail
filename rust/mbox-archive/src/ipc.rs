@@ -7,10 +7,9 @@ use crate::{
     reader,
     store::{
         apply_o_nofollow, canonical_dir_for_sqlite, check_dir_no_symlink,
-        check_regular_single_link, ensure_safe_path_shape, is_valid_job_id,
-        open_existing_regular_nofollow,
-        sync_dir, ImportErrorRecord, ImportFileRecord, ImportJobRecord, ImportSnapshot, LocalStore,
-        StoreError, ACCOUNT_ID,
+        check_regular_single_link, check_sqlite_sidecars, ensure_safe_path_shape,
+        is_valid_job_id, open_existing_regular_nofollow, sync_dir, ImportErrorRecord,
+        ImportFileRecord, ImportJobRecord, ImportSnapshot, LocalStore, StoreError, ACCOUNT_ID,
     },
 };
 use morrow_ipc_dispatcher::{
@@ -1848,6 +1847,18 @@ fn eml_cancelled(payload: &Value) -> bool {
     payload["cancelled"].as_bool() == Some(true) || payload["canceled"].as_bool() == Some(true)
 }
 
+fn create_private_staged_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
 fn handle_save_eml(
     scope: &EmlScope,
     payload: &Value,
@@ -1878,21 +1889,22 @@ fn handle_save_eml(
             "The message could not be saved safely to that destination.",
         )
     })?;
-    check_dir_no_symlink(parent).map_err(|_| {
-        HandlerError::new(
-            "local_export",
-            "Refusing to write inside a symbolic link directory.",
-        )
-    })?;
-    transport.verify_regular_dir(parent).map_err(eml_error)?;
+    verify_eml_dir(parent, transport)?;
     let check_target_safe = || -> Result<(), HandlerError> {
         match fs::symlink_metadata(target) {
-            Ok(_) => check_eml_path(target, None, transport).map_err(|_| {
-                HandlerError::new(
-                    "local_export",
-                    "Refusing to write to a symbolic or hard link.",
-                )
-            }),
+            Ok(_) => check_eml_path(target, None, transport)
+                .map_err(|_| {
+                    HandlerError::new(
+                        "local_export",
+                        "Refusing to write to a symbolic or hard link.",
+                    )
+                })
+                .and_then(|()| {
+                    Err(HandlerError::new(
+                        "local_export",
+                        "That destination already exists. Choose a new filename.",
+                    ))
+                }),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(HandlerError::new("local_export", err.to_string())),
         }
@@ -1900,16 +1912,8 @@ fn handle_save_eml(
     check_target_safe()?;
 
     let staged_dir = parent.join(format!(".morrow-eml-{}", new_uuid()));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&staged_dir)
-            .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
-    }
-    #[cfg(not(unix))]
-    fs::create_dir(&staged_dir).map_err(|e| HandlerError::new("local_export", e.to_string()))?;
+    create_private_staged_dir(&staged_dir)
+        .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
     let _cleanup = StagedDirGuard(staged_dir.clone());
     #[cfg(unix)]
     {
@@ -1935,15 +1939,23 @@ fn handle_save_eml(
         .and_then(|()| file.sync_all())
         .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
     drop(file);
-    transport.verify_regular_dir(parent).map_err(eml_error)?;
+    verify_eml_dir(parent, transport)?;
     transport
         .verify_regular_dir(&staged_dir)
         .map_err(eml_error)?;
     check_eml_path(&temp_archive, Some(raw.len() as u64), transport)?;
 
     check_target_safe()?;
-    fs::rename(&temp_archive, target)
-        .map_err(|e| HandlerError::new("local_export", e.to_string()))?;
+    match fs::hard_link(&temp_archive, target) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(HandlerError::new(
+                "local_export",
+                "That destination already exists. Choose a new filename.",
+            ));
+        }
+        Err(err) => return Err(HandlerError::new("local_export", err.to_string())),
+    }
     sync_dir(parent);
     let token = remember_eml(&EML_REVEALS, 32, EML_REVEAL_TTL, scope, target.to_owned());
     Ok(json!({
@@ -2054,18 +2066,23 @@ fn handle_export_local_mbox(host: &dyn SpokeHost, payload: &Value) -> HandlerRes
         ));
     }
     let staged_dir = parent.join(format!(".morrow-mbox-{}", new_uuid()));
-    fs::create_dir(&staged_dir).map_err(|_| {
+    create_private_staged_dir(&staged_dir).map_err(|_| {
         HandlerError::new(
             "local_mbox_export",
             "The selected originals or destination could not be accessed.",
         )
     })?;
+    let _cleanup = StagedDirGuard(staged_dir.clone());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&staged_dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(&staged_dir, fs::Permissions::from_mode(0o700)).map_err(|_| {
+            HandlerError::new(
+                "local_mbox_export",
+                "The selected originals or destination could not be accessed.",
+            )
+        })?;
     }
-    let _cleanup = StagedDirGuard(staged_dir.clone());
     let temp_archive = staged_dir.join("archive");
 
     let mut opts = OpenOptions::new();
@@ -2900,6 +2917,7 @@ fn open_readonly_mail_db(profile_dir: &Path) -> Result<Option<Connection>, Handl
     check_dir_no_symlink(profile_dir)?;
     let safe_dir = canonical_dir_for_sqlite(profile_dir)?;
     let mail_db_path = safe_dir.join("mail.sqlite");
+    check_sqlite_sidecars(&safe_dir, "mail.sqlite")?;
     match fs::symlink_metadata(&mail_db_path) {
         Ok(meta) => check_regular_single_link(&meta)?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -3288,12 +3306,17 @@ fn map_export_error(err: export::Error) -> HandlerError {
     HandlerError::new("local_mbox_export", msg)
 }
 
+#[cfg(unix)]
+fn unix_timestamp_ms(secs: i64, nsecs: i64) -> i64 {
+    secs.saturating_mul(1000).saturating_add(nsecs / 1_000_000)
+}
+
 fn file_stamp(meta: &fs::Metadata) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let mtime_ms = meta.mtime() * 1000 + meta.mtime_nsec() / 1_000_000;
-        let ctime_ms = meta.ctime() * 1000 + meta.ctime_nsec() / 1_000_000;
+        let mtime_ms = unix_timestamp_ms(meta.mtime(), meta.mtime_nsec());
+        let ctime_ms = unix_timestamp_ms(meta.ctime(), meta.ctime_nsec());
         json!([meta.dev(), meta.ino(), meta.size(), mtime_ms, ctime_ms]).to_string()
     }
     #[cfg(not(unix))]
@@ -3656,7 +3679,8 @@ mod tests {
             .unwrap();
         drop(conn);
 
-        let out_eml = profile.dir.join("exported.eml");
+        let export_dir = profile.dir.canonicalize().unwrap();
+        let out_eml = export_dir.join("exported.eml");
         let eml_res = host.call(
             "mail:exportLocalMessage",
             json!({ "accountId": ACCOUNT_ID, "emailId": msg_id, "filePath": out_eml }),
@@ -3664,15 +3688,15 @@ mod tests {
         assert_eq!(eml_res["value"]["success"], true);
         assert_eq!(fs::read(&out_eml).unwrap(), raw_eml);
 
-        // Overwriting an existing single-link EML atomically replaces it without leaving staging dirs.
+        // Existing destination is never overwritten and leaves no staging dirs behind.
         fs::write(&out_eml, b"stale-eml-bytes").unwrap();
         let eml_overwrite_res = host.call(
             "mail:exportLocalMessage",
             json!({ "accountId": ACCOUNT_ID, "emailId": msg_id, "filePath": out_eml }),
         );
-        assert_eq!(eml_overwrite_res["value"]["success"], true);
-        assert_eq!(fs::read(&out_eml).unwrap(), raw_eml);
-        assert!(!fs::read_dir(&profile.dir)
+        assert_eq!(eml_overwrite_res["value"]["success"], false);
+        assert_eq!(fs::read(&out_eml).unwrap(), b"stale-eml-bytes");
+        assert!(!fs::read_dir(&export_dir)
             .unwrap()
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().starts_with(".morrow-eml-")));
@@ -3935,7 +3959,7 @@ mod tests {
         assert_eq!(mismatch["error"], "Unknown message");
         assert!(!out_wrong.exists());
 
-        let out_ok = profile.dir.join("seed.eml");
+        let out_ok = profile.dir.canonicalize().unwrap().join("seed.eml");
         let allowed = dispatch(
             &mut reader_host,
             "mail:exportLocalMessage",
@@ -4003,23 +4027,32 @@ mod tests {
         assert_eq!(fs::read(&real_target).unwrap(), b"real");
 
         use std::os::unix::fs::PermissionsExt;
-        let existing_out = profile.dir.join("existing-export.eml");
+        let export_dir = profile.dir.canonicalize().unwrap();
+        let existing_out = export_dir.join("existing-export.eml");
         fs::write(&existing_out, b"previous-content").unwrap();
         let replace_res = host.call(
             "mail:exportLocalMessage",
             json!({ "accountId": ACCOUNT_ID, "emailId": saved_id, "filePath": existing_out }),
         );
-        assert_eq!(replace_res["value"]["success"], true);
-        assert_eq!(fs::read(&existing_out).unwrap(), raw_eml);
+        assert_eq!(replace_res["value"]["success"], false);
+        assert_eq!(fs::read(&existing_out).unwrap(), b"previous-content");
+
+        let fresh_out = export_dir.join("fresh-export.eml");
+        let fresh_res = host.call(
+            "mail:exportLocalMessage",
+            json!({ "accountId": ACCOUNT_ID, "emailId": saved_id, "filePath": fresh_out }),
+        );
+        assert_eq!(fresh_res["value"]["success"], true);
+        assert_eq!(fs::read(&fresh_out).unwrap(), raw_eml);
         assert_eq!(
-            fs::symlink_metadata(&existing_out)
+            fs::symlink_metadata(&fresh_out)
                 .unwrap()
                 .permissions()
                 .mode()
                 & 0o777,
             0o600
         );
-        let leftover_stage = fs::read_dir(&profile.dir)
+        let leftover_stage = fs::read_dir(&export_dir)
             .unwrap()
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().starts_with(".morrow-eml-"));
@@ -5353,5 +5386,97 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&victim);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_sidecar_checks_and_version_before_journal_mode() {
+        use std::os::unix::fs::symlink;
+
+        let profile = TempProfile::new("sidecar-version");
+        let db_path = profile.dir.join("local-folders.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        drop(conn);
+
+        assert!(LocalStore::open(&profile.dir).is_err());
+        let check = Connection::open(&db_path).unwrap();
+        let mode: String = check
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("wal"));
+        drop(check);
+
+        let target = profile.dir.join("outside.wal");
+        fs::write(&target, b"dummy").unwrap();
+        let wal = profile.dir.join("local-folders.sqlite-wal");
+        let _ = fs::remove_file(&wal);
+        symlink(&target, &wal).unwrap();
+        assert!(LocalStore::open(&profile.dir).is_err());
+        fs::remove_file(&wal).unwrap();
+
+        let mail_db = profile.dir.join("mail.sqlite");
+        let mconn = Connection::open(&mail_db).unwrap();
+        mconn.execute("CREATE TABLE t (id INTEGER)", []).unwrap();
+        drop(mconn);
+        let mail_wal = profile.dir.join("mail.sqlite-wal");
+        symlink(&target, &mail_wal).unwrap();
+        assert!(open_readonly_mail_db(&profile.dir).is_err());
+        fs::remove_file(&mail_wal).unwrap();
+        fs::hard_link(&target, &mail_wal).unwrap();
+        assert!(open_readonly_mail_db(&profile.dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_stamp_saturates_extreme_timestamps() {
+        assert_eq!(unix_timestamp_ms(10, 5_000_000), 10_005);
+        assert_eq!(unix_timestamp_ms(i64::MAX, 999_000_000), i64::MAX);
+        assert_eq!(unix_timestamp_ms(i64::MIN, 0), i64::MIN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_eml_rejects_ancestor_symlink_and_private_staged_dir_mode() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let profile = TempProfile::new("save-eml-ancestor");
+        let base = profile.dir.canonicalize().unwrap();
+        let staged = base.join(".morrow-staged-check");
+        create_private_staged_dir(&staged).unwrap();
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::remove_dir(&staged).unwrap();
+
+        let mut host = TestHost::new(&profile.dir);
+        let eml_file = base.join("msg.eml");
+        fs::write(&eml_file, b"From: a@example.invalid\nSubject: Hi\n\nBody\n").unwrap();
+        let pick = host.call("mail:emlPick", json!({ "paths": [eml_file] }));
+        let job_id = pick["value"]["data"]["id"].as_str().unwrap().to_owned();
+        call_mbox_start_and_wait(&mut host, json!({ "jobId": job_id, "folderId": ARCHIVE_ID }));
+        let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
+        let msg_id: String = conn
+            .query_row("SELECT id FROM messages LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+
+        let real_dir = base.join("real");
+        let nested = real_dir.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let link = base.join("ancestor-link");
+        symlink(&real_dir, &link).unwrap();
+        let res = host.call(
+            "mail:exportLocalMessage",
+            json!({
+                "accountId": ACCOUNT_ID,
+                "emailId": msg_id,
+                "filePath": link.join("nested").join("out.eml"),
+            }),
+        );
+        assert_eq!(res["value"]["success"], false);
+        assert!(!nested.join("out.eml").exists());
     }
 }
