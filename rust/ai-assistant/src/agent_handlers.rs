@@ -1298,13 +1298,12 @@ pub fn chat(
     match intent {
         "skill" => {
             let sid = matched_skill_id.unwrap_or_default();
-            let mut skill_params = params.clone();
-            if !skill_params.is_object() {
-                skill_params = json!({});
-            }
-            skill_params["skillId"] = json!(sid);
-            if skill_params.get("source").is_none() {
-                skill_params["source"] = json!("manual");
+            let mut skill_params = json!({
+                "skillId": sid,
+                "source": "manual",
+            });
+            if let Some(limit) = params.get("limit").filter(|v| v.is_u64() || v.is_i64()) {
+                skill_params["limit"] = limit.clone();
             }
             if let Some(c) = matched_contact {
                 skill_params["contactEmail"] = json!(c);
@@ -1623,5 +1622,88 @@ pub fn memory_set(ai_dir: &Path, params: &Value) -> Value {
     match write_memory(ai_dir, params["notes"].as_str().unwrap_or("")) {
         Ok(doc) => ok(doc),
         Err(e) => fail("ai-error", &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::AgentStore;
+    use morrow_ipc_dispatcher::Window;
+
+    struct ChatTestHost {
+        profile: std::path::PathBuf,
+        events: Vec<(String, Value)>,
+    }
+
+    impl SpokeHost for ChatTestHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.profile)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, channel: &str, payload: Value) {
+            self.events.push((channel.to_owned(), payload));
+        }
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn chat_skill_dispatch_allowlists_params_and_forces_manual_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = ChatTestHost {
+            profile: dir.path().to_owned(),
+            events: Vec::new(),
+        };
+        let cfg = AiConfig {
+            auth_mode: "api_key".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "test-model".into(),
+            api_key: "sk-test".into(),
+            chatgpt_model: String::new(),
+            chatgpt_endpoint: String::new(),
+        };
+
+        // Attempting to hijack chat with action=cancelDryRun must NOT return cancelled dry-run payload.
+        let cancel_attempt = chat(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({
+                "skillId": "organize-inbox",
+                "text": "Run organize",
+                "action": "cancelDryRun",
+                "reqId": "spoofed-req",
+                "source": "schedule",
+                "dryRun": true,
+            }),
+        );
+        assert_eq!(cancel_attempt["value"]["data"]["intent"], json!("skill"));
+        let res = &cancel_attempt["value"]["data"]["result"];
+        assert_eq!(res["triggerSource"], json!("manual"));
+        assert_eq!(res["runMode"], json!("on_demand"));
+        assert!(res.get("dryRun").is_none());
+        assert!(res.get("cancelled").is_none());
+        assert!(
+            host.events
+                .iter()
+                .all(|(ch, _)| ch != "emailBrain:scheduleFired"),
+            "chat must never emit scheduleFired"
+        );
+        let _ = AgentStore::load(dir.path());
     }
 }

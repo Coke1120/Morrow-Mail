@@ -2452,7 +2452,7 @@ fn submit_draft_proposal(
     }
     let subject = params["subject"]
         .as_str()
-        .filter(|s| s.len() <= SUBJECT_BYTES)
+        .filter(|s| s.len() <= SUBJECT_BYTES && !s.chars().any(|c| matches!(c, '\r' | '\n' | '\0')))
         .ok_or_else(|| Failure::from("INVALID_REQUEST"))?
         .to_owned();
     let body_text = params["bodyText"]
@@ -5280,5 +5280,33 @@ mod tests {
             .err()
             .expect("257 CJK query must be rejected");
         assert_eq!(err.code, "INVALID_REQUEST");
+    }
+
+    #[test]
+    fn submit_draft_proposal_rejects_crlf_and_nul_in_subject() {
+        let dir = TempDir::new("draft-subject-ctl");
+        let ops = MockMailOps::default();
+        let grant = Grant {
+            client_id: "client-drafts".to_owned(),
+            installation_id: "install-1".to_owned(),
+            verifier: [0u8; 32],
+            revision: 1,
+            expires_at: None,
+            account_ids: vec!["acct-1".to_owned()],
+            capabilities: vec!["draft.proposals.create".to_owned()],
+        };
+        for bad_subject in ["Hi\r\nBcc: evil@example.com", "Hi\nThere", "Hi\rThere", "Hi\0There"] {
+            let params = json!({
+                "accountId": "acct-1",
+                "idempotencyKey": "idem-key-12345",
+                "to": ["alice@example.com"],
+                "subject": bad_subject,
+                "bodyText": "Body",
+            });
+            let err = submit_draft_proposal(&dir.0, &ops, &grant, "acct-1", &params)
+                .err()
+                .expect("subject with control chars must be rejected");
+            assert_eq!(err.code, "INVALID_REQUEST", "subject={bad_subject:?}");
+        }
     }
 }
