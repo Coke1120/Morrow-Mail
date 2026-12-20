@@ -219,6 +219,69 @@ async function testBug3AgentHistoryGenerationGuard() {
       runs: ["run-dismissed"],
       status: "dismissed",
     }, "stale loadAgent history must not resurrect dismissed proposal");
+
+    // (a) Second loadAgent({ overlay: false }) after agentLoaded === true must still apply fresh runs/proposals.
+    h.run(`agentLoaded = true;`);
+    const pSecondLoad = h.run(`loadAgent({ overlay: false })`);
+    h.run(`globalThis.__deferred[4]({ runs: [{ id: "run-second", name: "Second", status: "completed" }], proposals: [{ id: "prop-second", runId: "run-second", subject: "Second", labelName: "Work", status: "pending" }] })`);
+    await pSecondLoad;
+    const afterSecondLoad = JSON.parse(h.run(`JSON.stringify({
+      runs: latestAgentRuns.map(r => r.id),
+      proposals: latestAgentProposals.map(p => p.id),
+    })`));
+    assert.deepEqual(afterSecondLoad, {
+      runs: ["run-second"],
+      proposals: ["prop-second"],
+    }, "second loadAgent({ overlay: false }) must apply new runs/proposals after cached repaint");
+
+    // (b) Pure UI repaint via paintAgent(agentPaintPayload, "") during refreshAgentHistory() must not drop the new response.
+    const pRepaint = h.run(`refreshAgentHistory()`);
+    h.run(`paintAgent(agentPaintPayload, "")`);
+    h.run(`globalThis.__deferred[5]({ runs: [{ id: "run-after-repaint", name: "AfterRepaint", status: "completed" }], proposals: [{ id: "prop-after-repaint", runId: "run-after-repaint", subject: "Kept", labelName: "Work", status: "pending" }] })`);
+    await pRepaint;
+    const afterRepaint = JSON.parse(h.run(`JSON.stringify({
+      runs: latestAgentRuns.map(r => r.id),
+      proposals: latestAgentProposals.map(p => p.id),
+    })`));
+    assert.deepEqual(afterRepaint, {
+      runs: ["run-after-repaint"],
+      proposals: ["prop-after-repaint"],
+    }, "pure UI repaint with agentPaintPayload must not discard in-flight refreshAgentHistory response");
+
+    // (c) Updating history via paintAgentHistory while awaiting stale nativeAgent:triage must prevent fresh payload from resurrecting old proposals.
+    h.run(`
+      globalThis.__resolveTriage = null;
+      const origCall = call;
+      call = (channel, args) => {
+        if (channel === "nativeAgent:home:todosCached") {
+          return Promise.resolve({ stale: true, sections: [], runs: latestAgentRuns, proposals: latestAgentProposals });
+        }
+        if (channel === "nativeAgent:history") {
+          return Promise.resolve({ runs: latestAgentRuns, proposals: latestAgentProposals });
+        }
+        if (channel === "nativeAgent:triage") {
+          return new Promise((resolve) => { globalThis.__resolveTriage = resolve; });
+        }
+        return origCall(channel, args);
+      };
+    `);
+    const pStaleTriage = h.run(`loadAgent({ overlay: false })`);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    h.run(`paintAgentHistory({ runs: [{ id: "run-triage-mutated", name: "Mutated", status: "completed" }], proposals: [{ id: "prop-triage", runId: "run-triage-mutated", subject: "Triage", labelName: "Work", status: "confirmed" }] })`);
+    h.run(`globalThis.__resolveTriage({ stale: false, sections: [], runs: [{ id: "run-triage-old", name: "OldTriage", status: "completed" }], proposals: [{ id: "prop-triage", runId: "run-triage-old", subject: "Triage", labelName: "Work", status: "pending" }] })`);
+    await pStaleTriage;
+    const afterTriageRace = JSON.parse(h.run(`JSON.stringify({
+      runs: latestAgentRuns.map(r => r.id),
+      status: latestAgentProposals[0]?.status,
+      payloadRuns: agentPaintPayload.runs.map(r => r.id),
+      payloadStatus: agentPaintPayload.proposals[0]?.status,
+    })`));
+    assert.deepEqual(afterTriageRace, {
+      runs: ["run-triage-mutated"],
+      status: "confirmed",
+      payloadRuns: ["run-triage-mutated"],
+      payloadStatus: "confirmed",
+    }, "fresh nativeAgent:triage must not resurrect old proposal after paintAgentHistory update");
   } finally {
     h.dom.window.close();
   }

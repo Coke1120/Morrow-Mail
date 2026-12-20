@@ -32472,7 +32472,10 @@ function paintHistory(root, runs, proposals) {
 }
 
 function paintAgentHistory(data) {
-  if (Array.isArray(data?.runs) || Array.isArray(data?.proposals)) agentHistoryGen += 1;
+  if (
+    (Array.isArray(data?.runs) && data.runs !== latestAgentRuns) ||
+    (Array.isArray(data?.proposals) && data.proposals !== latestAgentProposals)
+  ) agentHistoryGen += 1;
   if (Array.isArray(data?.runs)) latestAgentRuns = data.runs;
   if (Array.isArray(data?.proposals)) {
     latestAgentProposals = data.proposals;
@@ -34997,7 +35000,6 @@ async function saveAgentMemory() {
 async function loadAgent(options) {
   const quiet = options?.overlay === false || (options?.overlay !== true && agentLoaded);
   const gen = ++agentGen;
-  const historyGen = agentHistoryGen;
   const memoryVersion = agentMemoryVersion;
   const hold = (on) => {
     if (gen !== agentGen) return;
@@ -35005,6 +35007,7 @@ async function loadAgent(options) {
     syncAgentPageBusy();
   };
   if (agentLoaded && agentPaintPayload) paintAgent(agentPaintPayload, "");
+  const historyGen = agentHistoryGen;
   hold(!quiet);
   try {
     const [triage, history, chat] = await Promise.all([
@@ -35032,10 +35035,14 @@ async function loadAgent(options) {
       status.setAttribute("aria-busy", "true");
       syncAutomaticProcessingButton("agent-open-ai-settings", false);
     }
+    const triageHistoryGen = agentHistoryGen;
     if (!agentTriageLoad) agentTriageLoad = call("nativeAgent:triage", { source: "open" }).finally(() => { agentTriageLoad = null; });
     const fresh = await agentTriageLoad;
     if (gen !== agentGen || state.view !== "agent") return;
-    paintAgent(fresh, "");
+    const nextPayload = fresh && typeof fresh === "object" && agentHistoryGen !== triageHistoryGen
+      ? Object.assign({}, fresh, { runs: latestAgentRuns, proposals: latestAgentProposals })
+      : fresh;
+    paintAgent(nextPayload, "");
   } catch (error) {
     if (gen === agentGen && state.view === "agent") paintAgent(agentPaintPayload, error.message || String(error));
     throw error;
