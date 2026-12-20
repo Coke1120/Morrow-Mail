@@ -15,6 +15,12 @@ pub const DEFAULT_MANAGESIEVE_PORT: u16 = 4190;
 pub const MANAGESIEVE_SCRIPT_NAME: &str = "morrow-vacation";
 pub const INTENT_JOURNAL_MAGIC: &[u8; 8] = b"MORROWJ1";
 pub const MAX_MANAGESIEVE_LITERAL_BYTES: usize = 256 * 1024;
+const MAX_MANAGESIEVE_LINE_BYTES: usize = 16 * 1024;
+const MAX_MANAGESIEVE_REPLY_LINES: usize = 1024;
+const MAX_MANAGESIEVE_REPLY_BYTES: usize = 512 * 1024;
+const MAX_SMTP_LINE_BYTES: usize = 8 * 1024;
+const MAX_SMTP_REPLY_LINES: usize = 128;
+const MAX_SMTP_REPLY_BYTES: usize = 64 * 1024;
 const LOOPBACK_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -654,7 +660,7 @@ where
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let mut plain_stream = UnbufferedTcp(&mut stream);
-    let greeting = read_managesieve_reply(&mut plain_stream).map_err(|_| Error {
+    let greeting = read_managesieve_capabilities(&mut plain_stream).map_err(|_| Error {
         code: "managesieve_greeting_failed",
         message: "ManageSieve server did not send valid RFC 5804 greeting",
         status: 502,
@@ -701,7 +707,7 @@ where
         retryable: false,
     })?;
     let mut tls_reader = BufReader::new(upgraded);
-    let post_tls_greeting = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+    let post_tls_greeting = read_managesieve_capabilities(&mut tls_reader).map_err(|_| Error {
         code: "managesieve_post_tls_greeting_failed",
         message: "Missing fresh ManageSieve capability response after STARTTLS",
         status: 502,
@@ -1082,7 +1088,7 @@ where
     let _ = stream.set_write_timeout(Some(LOOPBACK_IO_TIMEOUT));
 
     let mut plain_stream = UnbufferedTcp(&mut stream);
-    let greeting = read_managesieve_reply(&mut plain_stream).map_err(|_| Error {
+    let greeting = read_managesieve_capabilities(&mut plain_stream).map_err(|_| Error {
         code: "managesieve_greeting_failed",
         message: "ManageSieve server did not send valid RFC 5804 greeting",
         status: 502,
@@ -1131,7 +1137,7 @@ where
     let mut tls_reader = BufReader::new(upgraded);
 
     // RFC 5804 §2.2: server emits fresh capabilities greeting after STARTTLS.
-    let post_tls_greeting = read_managesieve_reply(&mut tls_reader).map_err(|_| Error {
+    let post_tls_greeting = read_managesieve_capabilities(&mut tls_reader).map_err(|_| Error {
         code: "managesieve_post_tls_greeting_failed",
         message: "Missing fresh ManageSieve capability response after STARTTLS",
         status: 502,
@@ -1390,6 +1396,42 @@ impl Read for UnbufferedTcp<'_> {
     }
 }
 
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    out: &mut String,
+) -> io::Result<usize> {
+    out.clear();
+    let mut buf = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            break;
+        }
+        let nl = available.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(available.len(), |idx| idx + 1);
+        if buf.len().saturating_add(take) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "protocol line exceeds maximum size",
+            ));
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if nl.is_some() {
+            break;
+        }
+    }
+    let s = String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let len = s.len();
+    out.push_str(&s);
+    Ok(len)
+}
+
 impl SieveRead for UnbufferedTcp<'_> {
     fn next_line(&mut self, out: &mut String) -> io::Result<usize> {
         out.clear();
@@ -1399,11 +1441,18 @@ impl SieveRead for UnbufferedTcp<'_> {
             match self.0.read(&mut byte) {
                 Ok(0) => break,
                 Ok(_) => {
+                    if buf.len() >= MAX_MANAGESIEVE_LINE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "ManageSieve line exceeds maximum size",
+                        ));
+                    }
                     buf.push(byte[0]);
                     if byte[0] == b'\n' {
                         break;
                     }
                 }
+                Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
             }
         }
@@ -1417,14 +1466,26 @@ impl SieveRead for UnbufferedTcp<'_> {
 
 impl<R: Read> SieveRead for BufReader<R> {
     fn next_line(&mut self, out: &mut String) -> io::Result<usize> {
-        out.clear();
-        self.read_line(out)
+        read_bounded_line(self, MAX_MANAGESIEVE_LINE_BYTES, out)
     }
 }
 
+fn read_managesieve_capabilities<R: SieveRead>(reader: &mut R) -> io::Result<SieveReply> {
+    read_managesieve_reply_inner(reader, true)
+}
+
 fn read_managesieve_reply<R: SieveRead>(reader: &mut R) -> io::Result<SieveReply> {
+    read_managesieve_reply_inner(reader, false)
+}
+
+fn read_managesieve_reply_inner<R: SieveRead>(
+    reader: &mut R,
+    expect_capabilities: bool,
+) -> io::Result<SieveReply> {
     let mut capabilities = BTreeMap::new();
     let mut lines = Vec::new();
+    let mut total_lines: usize = 0;
+    let mut total_bytes: usize = 0;
     loop {
         let mut raw_line = String::new();
         let read = reader.next_line(&mut raw_line)?;
@@ -1432,6 +1493,14 @@ fn read_managesieve_reply<R: SieveRead>(reader: &mut R) -> io::Result<SieveReply
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "ManageSieve EOF",
+            ));
+        }
+        total_lines = total_lines.saturating_add(1);
+        total_bytes = total_bytes.saturating_add(read);
+        if total_lines > MAX_MANAGESIEVE_REPLY_LINES || total_bytes > MAX_MANAGESIEVE_REPLY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ManageSieve reply exceeds maximum size",
             ));
         }
         let line = raw_line.trim_end_matches(['\r', '\n']);
@@ -1449,14 +1518,20 @@ fn read_managesieve_reply<R: SieveRead>(reader: &mut R) -> io::Result<SieveReply
                 lines,
             });
         }
-        if let Some((key, val)) = parse_quoted_capability(line) {
-            capabilities.insert(key, val);
-        } else if line.starts_with('{') && line.ends_with('}') {
+        if expect_capabilities {
+            if let Some((key, val)) = parse_quoted_capability(line) {
+                capabilities.insert(key, val);
+                continue;
+            }
+        }
+        if line.starts_with('{') && line.ends_with('}') {
             if let Ok(literal_len) = line[1..line.len() - 1]
                 .trim_end_matches('+')
                 .parse::<usize>()
             {
-                if literal_len > MAX_MANAGESIEVE_LITERAL_BYTES {
+                if literal_len > MAX_MANAGESIEVE_LITERAL_BYTES
+                    || total_bytes.saturating_add(literal_len) > MAX_MANAGESIEVE_REPLY_BYTES
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "ManageSieve literal exceeds maximum size",
@@ -1464,8 +1539,16 @@ fn read_managesieve_reply<R: SieveRead>(reader: &mut R) -> io::Result<SieveReply
                 }
                 let mut buf = vec![0u8; literal_len];
                 reader.read_exact(&mut buf)?;
+                total_bytes = total_bytes.saturating_add(literal_len);
                 let mut trailing = String::new();
-                let _ = reader.next_line(&mut trailing);
+                let trailing_read = reader.next_line(&mut trailing)?;
+                total_bytes = total_bytes.saturating_add(trailing_read);
+                if total_bytes > MAX_MANAGESIEVE_REPLY_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ManageSieve reply exceeds maximum size",
+                    ));
+                }
                 let trailing = trailing.trim_end_matches(['\r', '\n']);
                 let mut item = String::from_utf8_lossy(&buf).into_owned();
                 if !trailing.is_empty() {
@@ -1499,9 +1582,17 @@ fn send_line<W: Write>(writer: &mut W, line: &str) -> io::Result<()> {
 }
 
 fn read_smtp_reply<R: BufRead>(reader: &mut R) -> Option<(u16, String)> {
+    let mut line = String::new();
+    let mut total_lines: usize = 0;
+    let mut total_bytes: usize = 0;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
+        let read = read_bounded_line(reader, MAX_SMTP_LINE_BYTES, &mut line).ok()?;
+        if read == 0 {
+            return None;
+        }
+        total_lines = total_lines.saturating_add(1);
+        total_bytes = total_bytes.saturating_add(read);
+        if total_lines > MAX_SMTP_REPLY_LINES || total_bytes > MAX_SMTP_REPLY_BYTES {
             return None;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -1764,6 +1855,61 @@ mod tests {
         assert_eq!(
             read_smtp_reply(&mut BufReader::new("250 OK\r\n".as_bytes())),
             Some((250, "OK".to_owned()))
+        );
+    }
+
+    #[test]
+    fn managesieve_listscripts_preserves_unflagged_quoted_script() {
+        let list_bytes = b"\"morrow-vacation\"\r\n\"other-script\" ACTIVE\r\nOK\r\n";
+        let reply = read_managesieve_reply(&mut BufReader::new(list_bytes.as_slice())).unwrap();
+        assert!(reply.ok);
+        assert!(reply.capabilities.is_empty());
+        assert_eq!(
+            reply.lines,
+            vec!["\"morrow-vacation\"".to_owned(), "\"other-script\" ACTIVE".to_owned()]
+        );
+
+        let cap_bytes = b"\"STARTTLS\"\r\n\"SIEVE\" \"fileinto vacation\"\r\nOK\r\n";
+        let greeting =
+            read_managesieve_capabilities(&mut BufReader::new(cap_bytes.as_slice())).unwrap();
+        assert!(greeting.ok);
+        assert_eq!(greeting.capabilities.get("STARTTLS").map(String::as_str), Some(""));
+        assert_eq!(
+            greeting.capabilities.get("SIEVE").map(String::as_str),
+            Some("fileinto vacation")
+        );
+        assert!(greeting.lines.is_empty());
+    }
+
+    #[test]
+    fn managesieve_and_smtp_readers_enforce_bounds() {
+        let long_ms_line = format!("{}\r\nOK\r\n", "a".repeat(MAX_MANAGESIEVE_LINE_BYTES + 1));
+        assert!(read_managesieve_reply(&mut BufReader::new(long_ms_line.as_bytes())).is_err());
+
+        let too_many_ms_lines = format!("{}OK\r\n", "\"s\"\r\n".repeat(MAX_MANAGESIEVE_REPLY_LINES));
+        assert!(read_managesieve_reply(&mut BufReader::new(too_many_ms_lines.as_bytes())).is_err());
+
+        let oversized_total_ms = format!(
+            "{{{0}}}\r\n{1}\r\n{{{0}}}\r\n{1}\r\n{{{0}}}\r\n{1}\r\nOK\r\n",
+            200 * 1024,
+            "x".repeat(200 * 1024)
+        );
+        assert!(read_managesieve_reply(&mut BufReader::new(oversized_total_ms.as_bytes())).is_err());
+
+        let long_smtp_line = format!("250 {}\r\n", "b".repeat(MAX_SMTP_LINE_BYTES));
+        assert_eq!(read_smtp_reply(&mut BufReader::new(long_smtp_line.as_bytes())), None);
+
+        let too_many_smtp_lines = format!("{}250 OK\r\n", "250-cap\r\n".repeat(MAX_SMTP_REPLY_LINES));
+        assert_eq!(
+            read_smtp_reply(&mut BufReader::new(too_many_smtp_lines.as_bytes())),
+            None
+        );
+
+        let big_smtp_cont = format!("250-{}\r\n", "c".repeat(4000));
+        let oversized_total_smtp = format!("{}250 OK\r\n", big_smtp_cont.repeat(18));
+        assert_eq!(
+            read_smtp_reply(&mut BufReader::new(oversized_total_smtp.as_bytes())),
+            None
         );
     }
 }
