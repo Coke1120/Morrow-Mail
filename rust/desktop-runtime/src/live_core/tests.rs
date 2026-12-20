@@ -6002,8 +6002,8 @@ fn w2_2_local_folders_rw_mark_read_toggle_star_and_attachments() {
     );
 
     let dl_dir = temp_profile();
-    let dl = core.reply(
-        Window::Main,
+    let dl = core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "mail:downloadAttachment",
             "payload": {
@@ -6013,6 +6013,7 @@ fn w2_2_local_folders_rw_mark_read_toggle_star_and_attachments() {
                 "directory": dl_dir.path()
             }
         }),
+        true,
     );
     assert_eq!(dl["value"]["success"], true, "{dl}");
     assert_eq!(
@@ -6020,8 +6021,8 @@ fn w2_2_local_folders_rw_mark_read_toggle_star_and_attachments() {
         csv_bytes
     );
 
-    let dl_zip = core.reply(
-        Window::Main,
+    let dl_zip = core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "mail:downloadAttachmentsZip",
             "payload": {
@@ -6031,6 +6032,7 @@ fn w2_2_local_folders_rw_mark_read_toggle_star_and_attachments() {
                 "filename": "all.zip"
             }
         }),
+        true,
     );
     assert_eq!(dl_zip["value"]["success"], true, "{dl_zip}");
     assert!(dl_dir.path().join("all.zip").exists());
@@ -6683,12 +6685,13 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
         LiveCore::new_with_settlement(live_dir.path().to_owned(), TestEffects::default(), true)
             .unwrap();
     let inside_profile = live_dir.path().join("leaked-log.txt");
-    let inside_res = live_core.reply(
-        Window::Main,
+    let inside_res = live_core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "host:getDebugLog",
             "payload": { "action": "export", "targetPath": inside_profile, "content": "log" }
         }),
+        true,
     );
     assert_eq!(inside_res["value"]["success"], false, "{inside_res}");
     assert!(!inside_profile.exists());
@@ -6696,28 +6699,30 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
     let sub_dir = live_dir.path().join("nested");
     std::fs::create_dir_all(&sub_dir).unwrap();
     let inside_sub = sub_dir.join("leaked-log.txt");
-    let sub_res = live_core.reply(
-        Window::Main,
+    let sub_res = live_core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "host:getDebugLog",
             "payload": { "action": "export", "targetPath": inside_sub, "content": "log" }
         }),
+        true,
     );
     assert_eq!(sub_res["value"]["success"], false, "{sub_res}");
     assert!(!inside_sub.exists());
 
     let oversized = "x".repeat(256 * 1024 + 1);
-    let oversized_res = live_core.reply(
-        Window::Main,
+    let oversized_res = live_core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "host:getDebugLog",
             "payload": { "action": "export", "targetPath": export_path, "content": oversized }
         }),
+        true,
     );
     assert_eq!(oversized_res["value"]["success"], false, "{oversized_res}");
 
-    let exported = live_core.reply(
-        Window::Main,
+    let exported = live_core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "host:getDebugLog",
             "payload": {
@@ -6726,6 +6731,7 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
                 "content": "Header\nAuthorization: Bearer topsecret999\ntoken=mmb_v1_secretkey\nkey=sk-live123456789\nDone"
             }
         }),
+        true,
     );
     assert_eq!(exported["value"]["success"], true, "{exported}");
     assert_eq!(exported["value"]["data"]["saved"], true);
@@ -6762,24 +6768,26 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
 
         let sym_path = export_dir.path().join("sym-export.txt");
         std::os::unix::fs::symlink(&export_path, &sym_path).unwrap();
-        let sym_res = live_core.reply(
-            Window::Main,
+        let sym_res = live_core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "host:getDebugLog",
                 "payload": { "action": "export", "targetPath": sym_path, "content": "log" }
             }),
+            true,
         );
         assert_eq!(sym_res["value"]["success"], false, "{sym_res}");
 
         let profile_alias = export_dir.path().join("profile-alias");
         std::os::unix::fs::symlink(live_dir.path(), &profile_alias).unwrap();
         let via_ancestor_symlink = profile_alias.join("nested").join("leaked-ancestor-sym.txt");
-        let ancestor_res = live_core.reply(
-            Window::Main,
+        let ancestor_res = live_core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "host:getDebugLog",
                 "payload": { "action": "export", "targetPath": via_ancestor_symlink, "content": "log" }
             }),
+            true,
         );
         assert_eq!(ancestor_res["value"]["success"], false, "{ancestor_res}");
         assert!(!sub_dir.join("leaked-ancestor-sym.txt").exists());
@@ -6794,12 +6802,13 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
             PathBuf::from(format!(r"\\?\{}", canon_sub.display()))
         };
         let verbatim_inside = verbatim_sub.join("leaked-verbatim.txt");
-        let verbatim_res = live_core.reply(
-            Window::Main,
+        let verbatim_res = live_core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "host:getDebugLog",
                 "payload": { "action": "export", "targetPath": verbatim_inside, "content": "log" }
             }),
+            true,
         );
         assert_eq!(verbatim_res["value"]["success"], false, "{verbatim_res}");
         assert!(!sub_dir.join("leaked-verbatim.txt").exists());
@@ -6819,12 +6828,13 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
             })
             .collect();
         let alt_case_inside = PathBuf::from(alt_case_str).join("leaked-case.txt");
-        let alt_case_res = live_core.reply(
-            Window::Main,
+        let alt_case_res = live_core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "host:getDebugLog",
                 "payload": { "action": "export", "targetPath": alt_case_inside, "content": "log" }
             }),
+            true,
         );
         assert_eq!(alt_case_res["value"]["success"], false, "{alt_case_res}");
         assert!(!sub_dir.join("leaked-case.txt").exists());
@@ -6836,12 +6846,13 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
             PathBuf::from(format!(r"\\?\{}", canon_export_dir.display()))
         };
         let verbatim_outside = verbatim_export_dir.join("verbatim-outside.txt");
-        let verbatim_ok = live_core.reply(
-            Window::Main,
+        let verbatim_ok = live_core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "host:getDebugLog",
                 "payload": { "action": "export", "targetPath": verbatim_outside, "content": "ok line" }
             }),
+            true,
         );
         assert_eq!(verbatim_ok["value"]["success"], true, "{verbatim_ok}");
         let ok_path = verbatim_ok["value"]["data"]["path"]
@@ -12363,8 +12374,8 @@ fn r8_w1_debug_redaction_covers_auth_userinfo_jwt_prefixes_and_export() {
         "opaque_long_secret_token_12345678901234567890\n",
         "Done"
     );
-    let exported = live_core.reply(
-        Window::Main,
+    let exported = live_core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "host:getDebugLog",
             "payload": {
@@ -12373,6 +12384,7 @@ fn r8_w1_debug_redaction_covers_auth_userinfo_jwt_prefixes_and_export() {
                 "content": export_content,
             }
         }),
+        true,
     );
     assert_eq!(exported["value"]["success"], true, "{exported}");
     let written = std::fs::read_to_string(&export_path).unwrap();
@@ -14613,9 +14625,10 @@ fn original_eml_export_across_mailboxes_preserves_bytes_and_local_store() {
     );
 
     let import = |path: &Path| {
-        let picked = core.reply(
-            Window::Main,
+        let picked = core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({ "channel": "mail:emlPick", "payload": { "paths": [path] } }),
+            true,
         );
         assert_eq!(picked["value"]["success"], true, "{picked}");
         let id = &picked["value"]["data"]["id"];
@@ -15387,4 +15400,136 @@ fn issue_1381_skill_schedule_pause_delete_remove_cancel_and_sent_followups_relea
         cancel_flag.load(Ordering::SeqCst),
         "pausing a skill schedule must cancel the in-flight run"
     );
+}
+
+#[test]
+fn desktop_shell_dialog_channels_block_unauthorized_prefilled_paths() {
+    let dir = temp_profile();
+    let export_dir = temp_profile();
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+
+    // Create a real file so unauthorized pick/import would succeed if paths weren't stripped.
+    let fake_mbox = export_dir.path().join("fake.mbox");
+    let fake_eml = export_dir.path().join("fake.eml");
+    let fake_oauth = export_dir.path().join("oauth.json");
+    let blocked_log = export_dir.path().join("blocked-debug.log");
+    let blocked_mbox_out = export_dir.path().join("blocked-out.mbox");
+    let blocked_att = export_dir.path().join("blocked-att.bin");
+    let blocked_zip = export_dir.path().join("blocked-att.zip");
+    std::fs::write(&fake_mbox, "From a@example.invalid Sat Dec 19 00:00:00 2026\nSubject: X\n\nhi\n").unwrap();
+    std::fs::write(&fake_eml, "From: a@example.invalid\nSubject: X\n\nhi\n").unwrap();
+    std::fs::write(
+        &fake_oauth,
+        json!({ "installed": { "client_id": "123.apps.googleusercontent.com", "client_secret": "sec" } }).to_string(),
+    )
+    .unwrap();
+
+    // 1. mail:mboxPick / mail:emlPick strip paths/filePaths -> cancelled=true (no job created)
+    for (ch, file) in [("mail:mboxPick", &fake_mbox), ("mail:emlPick", &fake_eml)] {
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": ch, "payload": { "paths": [file], "filePaths": [file] } }),
+        );
+        assert_eq!(res["value"]["success"], true, "{ch}: {res}");
+        assert_eq!(res["value"]["data"]["cancelled"], true, "{ch}: {res}");
+        assert!(res["value"]["data"].get("id").is_none(), "{ch} leaked job: {res}");
+    }
+
+    // 2. mail:importGoogleOauth strips json/raw/filePath -> invalid_google_oauth
+    let oauth_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:importGoogleOauth",
+            "payload": {
+                "json": "{\"installed\":{\"client_id\":\"x\",\"client_secret\":\"y\"}}",
+                "raw": "{\"installed\":{\"client_id\":\"x\",\"client_secret\":\"y\"}}",
+                "filePath": &fake_oauth
+            }
+        }),
+    );
+    assert_eq!(oauth_res["value"]["success"], false, "{oauth_res}");
+    assert_eq!(oauth_res["value"]["error"]["code"], "invalid_google_oauth");
+
+    // 3. host:getDebugLog rejects unauthorized targetPath/path and never writes file
+    let dbg_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "host:getDebugLog",
+            "payload": {
+                "action": "export",
+                "targetPath": &blocked_log,
+                "path": &blocked_log,
+                "content": "secret"
+            }
+        }),
+    );
+    assert_eq!(dbg_res["value"]["success"], false, "{dbg_res}");
+    assert_eq!(dbg_res["value"]["error"]["code"], "invalid");
+    assert!(!blocked_log.exists());
+
+    // 4. mail:attachmentSaveList prepare strips directory (rejected before using path)
+    let sl_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:attachmentSaveList",
+            "payload": { "action": "prepare", "directory": export_dir.path() }
+        }),
+    );
+    assert_eq!(sl_res["value"]["success"], false, "{sl_res}");
+
+    // 5. mail:downloadAttachment / mail:downloadAttachmentsZip / mail:exportLocalMbox never write files
+    let dl_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:downloadAttachment",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "emailId": "local-message:missing",
+                "attachmentId": "a1",
+                "targetPath": &blocked_att,
+                "path": &blocked_att,
+                "filePath": &blocked_att,
+                "directory": export_dir.path()
+            }
+        }),
+    );
+    assert_eq!(dl_res["value"]["success"], false, "{dl_res}");
+    assert!(!blocked_att.exists());
+
+    let zip_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:downloadAttachmentsZip",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "emailId": "local-message:missing",
+                "attachmentIds": ["a1"],
+                "targetPath": &blocked_zip,
+                "path": &blocked_zip,
+                "filePath": &blocked_zip,
+                "directory": export_dir.path()
+            }
+        }),
+    );
+    assert_eq!(zip_res["value"]["success"], false, "{zip_res}");
+    assert!(!blocked_zip.exists());
+
+    let mbox_out_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:exportLocalMbox",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "action": "save",
+                "sources": [],
+                "proof": "bad",
+                "filePath": &blocked_mbox_out,
+                "destination": &blocked_mbox_out,
+                "path": &blocked_mbox_out
+            }
+        }),
+    );
+    assert_eq!(mbox_out_res["value"]["success"], false, "{mbox_out_res}");
+    assert!(!blocked_mbox_out.exists());
 }

@@ -3210,30 +3210,63 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         NSDictionary *p = payloadDict ?: @{};
         BOOL isCancelled = payloadHasCancelledFlag(p);
         BOOL isOpenMulti = main && ([channel isEqual:@"mail:mboxPick"] || [channel isEqual:@"mail:emlPick"])
-            && !p[@"paths"] && !p[@"filePaths"] && !isCancelled;
+            && !isCancelled;
         BOOL isOpenJson = main && [channel isEqual:@"mail:importGoogleOauth"]
-            && !p[@"json"] && !p[@"raw"] && !p[@"filePath"] && !isCancelled;
+            && !isCancelled;
         BOOL isOpenEmlDirectory = main && emlExport && [p[@"action"] isEqual:@"chooseBatchFolder"]
             && !p[@"directory"] && !isCancelled;
         BOOL isOpenDir = isOpenEmlDirectory || ((main || reader) && [channel isEqual:@"mail:attachmentSaveList"]
-            && [p[@"action"] isEqual:@"prepare"] && !p[@"directory"] && !isCancelled);
+            && [p[@"action"] isEqual:@"prepare"] && !isCancelled);
         BOOL isSaveAttachment = (main || reader) && [channel isEqual:@"mail:downloadAttachment"]
-            && !p[@"targetPath"] && !p[@"path"] && !p[@"filePath"] && !p[@"directory"] && !isCancelled;
+            && !isCancelled;
         BOOL isSaveZip = (main || reader) && [channel isEqual:@"mail:downloadAttachmentsZip"]
-            && !p[@"targetPath"] && !p[@"path"] && !p[@"filePath"] && !p[@"directory"] && !isCancelled;
+            && !isCancelled;
         BOOL isSaveEml = emlExport && (!p[@"action"] || [p[@"action"] isEqual:@"saveSingle"]) && !isCancelled;
         BOOL isSaveMbox = main && [channel isEqual:@"mail:exportLocalMbox"]
-            && [p[@"action"] isEqual:@"save"] && !p[@"filePath"] && !p[@"destination"] && !p[@"path"] && !isCancelled;
+            && [p[@"action"] isEqual:@"save"] && !isCancelled;
         BOOL isSaveTimeline = (main || reader) && [channel isEqual:@"timeline:export"];
         BOOL isSaveDebugLog = main && [channel isEqual:@"host:getDebugLog"]
             && [p[@"action"] isEqual:@"export"]
-            && !p[@"targetPath"] && !p[@"path"] && !isCancelled;
+            && !isCancelled;
 
         if (isOpenMulti || isOpenJson || isOpenDir || isSaveAttachment || isSaveZip || isSaveEml || isSaveMbox || isSaveTimeline || isSaveDebugLog) {
             NSString *sourceName = reader ? @"reader" : @"main";
             WKWebView *originView = message.webView;
             NSMutableDictionary *nextBody = [message.body mutableCopy];
             NSMutableDictionary *nextPayload = [p mutableCopy];
+            if (isOpenMulti) {
+                [nextPayload removeObjectForKey:@"paths"];
+                [nextPayload removeObjectForKey:@"filePaths"];
+                [nextPayload removeObjectForKey:@"cancelled"];
+                [nextPayload removeObjectForKey:@"canceled"];
+            }
+            if (isOpenJson) {
+                [nextPayload removeObjectForKey:@"json"];
+                [nextPayload removeObjectForKey:@"raw"];
+                [nextPayload removeObjectForKey:@"filePath"];
+                [nextPayload removeObjectForKey:@"cancelled"];
+                [nextPayload removeObjectForKey:@"canceled"];
+            }
+            if (isOpenDir) {
+                [nextPayload removeObjectForKey:@"directory"];
+                [nextPayload removeObjectForKey:@"cancelled"];
+                [nextPayload removeObjectForKey:@"canceled"];
+            }
+            if (isSaveAttachment || isSaveZip) {
+                [nextPayload removeObjectForKey:@"targetPath"];
+                [nextPayload removeObjectForKey:@"path"];
+                [nextPayload removeObjectForKey:@"filePath"];
+                [nextPayload removeObjectForKey:@"directory"];
+                [nextPayload removeObjectForKey:@"cancelled"];
+                [nextPayload removeObjectForKey:@"canceled"];
+            }
+            if (isSaveMbox) {
+                [nextPayload removeObjectForKey:@"filePath"];
+                [nextPayload removeObjectForKey:@"destination"];
+                [nextPayload removeObjectForKey:@"path"];
+                [nextPayload removeObjectForKey:@"cancelled"];
+                [nextPayload removeObjectForKey:@"canceled"];
+            }
             if (emlExport) {
                 [nextPayload removeObjectForKey:@"filePath"];
                 [nextPayload removeObjectForKey:@"destination"];
@@ -3242,7 +3275,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 [nextPayload removeObjectForKey:@"cancelled"];
                 [nextPayload removeObjectForKey:@"canceled"];
             }
-            if (isSaveTimeline) {
+            if (isSaveTimeline || isSaveDebugLog) {
                 [nextPayload removeObjectForKey:@"targetPath"];
                 [nextPayload removeObjectForKey:@"path"];
                 [nextPayload removeObjectForKey:@"cancelled"];
@@ -3270,9 +3303,12 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                     nextBody[@"payload"] = injectedPayload;
                 }
                 NSMutableDictionary *req = [@{ @"source": sourceName, @"request": nextBody } mutableCopy];
-                if ((isSaveTimeline && injectedPayload[@"targetPath"]) ||
-                    (isSaveEml && injectedPayload[@"filePath"]) ||
-                    (isOpenEmlDirectory && injectedPayload[@"directory"])) {
+                BOOL panelAuthorized = (isOpenMulti && [injectedPayload[@"paths"] isKindOfClass:NSArray.class] && [injectedPayload[@"paths"] count] > 0)
+                    || (isOpenJson && injectedPayload[@"filePath"])
+                    || (isOpenDir && injectedPayload[@"directory"])
+                    || ((isSaveAttachment || isSaveZip || isSaveTimeline || isSaveDebugLog) && injectedPayload[@"targetPath"])
+                    || ((isSaveEml || isSaveMbox) && injectedPayload[@"filePath"]);
+                if (panelAuthorized) {
                     req[@"shellSaveAuthorized"] = @YES;
                 }
                 [self sendAsyncRequest:req pending:pending];
@@ -3499,14 +3535,47 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     }
 
     id bodyToSend = message.body;
+    BOOL stripOpenMulti = main && invoke && ([channel isEqual:@"mail:mboxPick"] || [channel isEqual:@"mail:emlPick"]);
+    BOOL stripOpenJson = main && invoke && [channel isEqual:@"mail:importGoogleOauth"];
+    BOOL stripAttachmentSaveDir = (main || reader) && invoke && [channel isEqual:@"mail:attachmentSaveList"]
+        && [payloadDict[@"action"] isEqual:@"prepare"];
+    BOOL stripSaveAttachment = (main || reader) && invoke && [channel isEqual:@"mail:downloadAttachment"];
+    BOOL stripSaveZip = (main || reader) && invoke && [channel isEqual:@"mail:downloadAttachmentsZip"];
+    BOOL stripSaveMbox = main && invoke && [channel isEqual:@"mail:exportLocalMbox"]
+        && [payloadDict[@"action"] isEqual:@"save"];
     BOOL stripTimelineExport = (main || reader) && invoke && [channel isEqual:@"timeline:export"];
+    BOOL stripSaveDebugLog = main && invoke && [channel isEqual:@"host:getDebugLog"]
+        && [payloadDict[@"action"] isEqual:@"export"];
     BOOL stripSaveEml = emlExport;
     BOOL bodySanitized = NO;
-    if ((stripTimelineExport || stripSaveEml) && [bodyToSend isKindOfClass:NSDictionary.class]) {
+    if ((stripOpenMulti || stripOpenJson || stripAttachmentSaveDir || stripSaveAttachment || stripSaveZip || stripSaveMbox || stripTimelineExport || stripSaveDebugLog || stripSaveEml) && [bodyToSend isKindOfClass:NSDictionary.class]) {
         NSMutableDictionary *sanitizedBody = [bodyToSend mutableCopy];
         if (payloadDict) {
             NSMutableDictionary *sanitizedPayload = [payloadDict mutableCopy];
-            if (stripTimelineExport) {
+            if (stripOpenMulti) {
+                [sanitizedPayload removeObjectForKey:@"paths"];
+                [sanitizedPayload removeObjectForKey:@"filePaths"];
+            }
+            if (stripOpenJson) {
+                [sanitizedPayload removeObjectForKey:@"json"];
+                [sanitizedPayload removeObjectForKey:@"raw"];
+                [sanitizedPayload removeObjectForKey:@"filePath"];
+            }
+            if (stripAttachmentSaveDir) {
+                [sanitizedPayload removeObjectForKey:@"directory"];
+            }
+            if (stripSaveAttachment || stripSaveZip) {
+                [sanitizedPayload removeObjectForKey:@"targetPath"];
+                [sanitizedPayload removeObjectForKey:@"path"];
+                [sanitizedPayload removeObjectForKey:@"filePath"];
+                [sanitizedPayload removeObjectForKey:@"directory"];
+            }
+            if (stripSaveMbox) {
+                [sanitizedPayload removeObjectForKey:@"filePath"];
+                [sanitizedPayload removeObjectForKey:@"destination"];
+                [sanitizedPayload removeObjectForKey:@"path"];
+            }
+            if (stripTimelineExport || stripSaveDebugLog) {
                 [sanitizedPayload removeObjectForKey:@"targetPath"];
                 [sanitizedPayload removeObjectForKey:@"path"];
             }

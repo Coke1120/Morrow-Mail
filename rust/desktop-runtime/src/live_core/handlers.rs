@@ -542,17 +542,7 @@ pub fn reply_with_key_with_shell_save_auth<E: PlatformEffects>(
     };
     let payload = body.get("payload").unwrap_or(&Value::Null);
     let mut reply = match window {
-        Window::Main if channel == "mail:exportLocalMessage" => {
-            dispatch_spoke_with_shell_save_auth(
-                core,
-                window_key,
-                channel,
-                payload,
-                shell_save_authorized,
-            )
-            .unwrap_or_else(|| json!({ "error": "Unsupported channel" }))
-        }
-        Window::Main => reply_main(core, channel, payload),
+        Window::Main => reply_main(core, channel, payload, shell_save_authorized),
         Window::Reader => reply_reader(core, window_key, channel, payload, shell_save_authorized),
         Window::Compose => reply_compose(core, window_key, channel, payload),
         Window::Translate => reply_translate_boot(core, window_key, channel, payload),
@@ -805,7 +795,12 @@ fn reply_reader<E: PlatformEffects>(
     }
 }
 
-fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
+fn reply_main<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    channel: &str,
+    payload: &Value,
+    shell_save_authorized: bool,
+) -> Value {
     if channel == "reader:open" {
         return handle_reader_open_with_mode(core, payload, false, None);
     }
@@ -838,7 +833,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             core.with_state(|state| state.live_reads += 1);
             json!({ "value": super::app_package_version() })
         }
-        "host:getDebugLog" => handle_get_debug_log(core, payload),
+        "host:getDebugLog" => handle_get_debug_log(core, payload, shell_save_authorized),
         "mail:getNotificationSettings" => handle_notification_settings(core),
         "mail:listImapSmtpPresets" => {
             core.with_state(|state| state.live_reads += 1);
@@ -957,8 +952,14 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
         }
         "mail:listFromNetwork" => handle_list_from_network(core, payload),
         "mail:setOnline" => {
-            let reply = dispatch_spoke(core, WindowKey::Main, channel, payload)
-                .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
+            let reply = dispatch_spoke_with_shell_save_auth(
+                core,
+                WindowKey::Main,
+                channel,
+                payload,
+                shell_save_authorized,
+            )
+            .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
             let online = morrow_mail_engine::transport::is_online();
             if online {
                 core.with_state(|state| {
@@ -1261,8 +1262,14 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             let _bg_removal_guard = payload_remove_id
                 .as_deref()
                 .map(|id| begin_bg_account_removal(core, id));
-            let reply = dispatch_spoke(core, WindowKey::Main, channel, payload)
-                .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
+            let reply = dispatch_spoke_with_shell_save_auth(
+                core,
+                WindowKey::Main,
+                channel,
+                payload,
+                shell_save_authorized,
+            )
+            .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
             if matches!(
                 channel,
                 "mail:addAccount"
@@ -2494,6 +2501,21 @@ fn dispatch_spoke<E: PlatformEffects>(
     dispatch_spoke_with_shell_save_auth(core, window_key, channel, payload, false)
 }
 
+fn untrusted_dialog_path_keys(channel: &str, payload: &Value) -> &'static [&'static str] {
+    let action = payload.get("action").and_then(Value::as_str);
+    match channel {
+        "mail:mboxPick" | "mail:emlPick" => &["paths", "filePaths"],
+        "mail:importGoogleOauth" => &["json", "raw", "filePath"],
+        "mail:attachmentSaveList" if action == Some("prepare") => &["directory"],
+        "mail:downloadAttachment" | "mail:downloadAttachmentsZip" => {
+            &["targetPath", "path", "filePath", "directory"]
+        }
+        "mail:exportLocalMbox" if action == Some("save") => &["filePath", "destination", "path"],
+        "mail:exportLocalMessage" => &["filePath", "destination", "path", "directory"],
+        _ => &[],
+    }
+}
+
 fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
     core: &LiveCore<E>,
     window_key: WindowKey,
@@ -2501,6 +2523,29 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
     payload: &Value,
     shell_save_authorized: bool,
 ) -> Option<Value> {
+    let sanitized_payload_owned;
+    let payload = if !shell_save_authorized {
+        let strip_keys = untrusted_dialog_path_keys(channel, payload);
+        if !strip_keys.is_empty() && payload.is_object() {
+            let mut fields = payload.as_object().unwrap().clone();
+            let mut removed = false;
+            for key in strip_keys {
+                if fields.remove(*key).is_some() {
+                    removed = true;
+                }
+            }
+            if removed {
+                sanitized_payload_owned = Value::Object(fields);
+                &sanitized_payload_owned
+            } else {
+                payload
+            }
+        } else {
+            payload
+        }
+    } else {
+        payload
+    };
     let window = window_key.window();
     let is_ui_send = channel == "mail:send" && matches!(window, Window::Main | Window::Compose);
     let _fg_guard = is_ui_send.then(|| core.enter_foreground_mail_activity());
@@ -2568,17 +2613,6 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
         && channel == "mail:exportLocalMessage"
     {
         let mut transport = LiveCoreTransferTransport { core, window_key };
-        let sanitized;
-        let payload = if !shell_save_authorized && payload.is_object() {
-            let mut fields = payload.as_object().unwrap().clone();
-            for field in ["filePath", "destination", "path", "directory"] {
-                fields.remove(field);
-            }
-            sanitized = Value::Object(fields);
-            &sanitized
-        } else {
-            payload
-        };
         morrow_mbox_archive::ipc::dispatch_export_eml_with_transport(
             &mut host,
             payload,
@@ -4548,11 +4582,29 @@ fn write_debug_export_atomic(
     Ok(real_target)
 }
 
-fn handle_get_debug_log<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+fn handle_get_debug_log<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    payload: &Value,
+    shell_save_authorized: bool,
+) -> Value {
     core.with_state(|state| state.live_reads += 1);
     if payload.get("action").and_then(Value::as_str) == Some("export") {
         let cancelled = payload.get("cancelled").and_then(Value::as_bool) == Some(true)
             || payload.get("canceled").and_then(Value::as_bool) == Some(true);
+        let has_renderer_path = payload.get("targetPath").is_some_and(|v| !v.is_null())
+            || payload.get("path").is_some_and(|v| !v.is_null());
+        if !core.live_sqlite && !cancelled && has_renderer_path {
+            return core.wrap_result(Err(error_envelope(
+                "sandbox",
+                "Debug log export is disabled in read-only mode.",
+            )));
+        }
+        if !shell_save_authorized && has_renderer_path {
+            return core.wrap_result(Err(error_envelope(
+                "invalid",
+                "Debug log export path requires a shell save dialog.",
+            )));
+        }
         let target_opt = payload
             .get("targetPath")
             .and_then(Value::as_str)
@@ -12014,12 +12066,13 @@ mod transfer_to_local_tests {
 
         let dl_dir = std::env::temp_dir().join(format!("morrow-w22-dl-{unique}"));
         std::fs::create_dir_all(&dl_dir).unwrap();
-        let dl_zip = core.reply(
-            Window::Main,
+        let dl_zip = core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "mail:downloadAttachmentsZip",
                 "payload": { "accountId": "g-c7", "emailId": "m-c7", "directory": dl_dir, "filename": "bundle.zip" }
             }),
+            true,
         );
         assert_eq!(dl_zip["value"]["success"], true, "{dl_zip}");
         assert!(dl_dir.join("bundle.zip").exists());
@@ -15731,12 +15784,13 @@ mod bg_body_2_tests {
 
         let dest = dir.join("local-sl-dest");
         std::fs::create_dir_all(&dest).unwrap();
-        let prep_local = core.reply(
-            Window::Main,
+        let prep_local = core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "mail:attachmentSaveList",
                 "payload": { "action": "prepare", "directory": &dest }
             }),
+            true,
         );
         assert_eq!(prep_local["value"]["success"], true, "{prep_local}");
         let review_id = prep_local["value"]["data"]["reviewId"].as_str().unwrap().to_owned();
@@ -15800,8 +15854,8 @@ mod bg_body_2_tests {
             &json!({ "operation": "subscribe", "channel": "mail:attachmentProgress" }),
         );
         let zip_out = dest.join("local-bundle.zip");
-        let zip_ok = core.reply(
-            Window::Main,
+        let zip_ok = core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "mail:downloadAttachmentsZip",
                 "payload": {
@@ -15812,6 +15866,7 @@ mod bg_body_2_tests {
                     "targetPath": &zip_out,
                 }
             }),
+            true,
         );
         assert_eq!(zip_ok["value"]["success"], true, "{zip_ok}");
         let zip_events: Vec<&Value> = zip_ok["events"]
@@ -15927,8 +15982,8 @@ mod bg_body_2_tests {
         let dl_target = dest.join("slow.bin");
         let dl_target_clone = dl_target.clone();
         let dl_handle = std::thread::spawn(move || {
-            dl_core.reply(
-                Window::Main,
+            dl_core.reply_for_key_with_shell_save_auth(
+                WindowKey::Main,
                 &json!({
                     "channel": "mail:downloadAttachment",
                     "payload": {
@@ -15939,6 +15994,7 @@ mod bg_body_2_tests {
                         "targetPath": &dl_target_clone,
                     }
                 }),
+                true,
             )
         });
 
