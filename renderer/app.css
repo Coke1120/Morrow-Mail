@@ -4031,7 +4031,7 @@ button.chip[aria-pressed="true"] {
   padding: 4px 8px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--surface-2, var(--surface));
+  background: var(--paper);
 }
 
 .sender-filter-bar[hidden] {

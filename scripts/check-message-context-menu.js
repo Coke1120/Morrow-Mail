@@ -179,3 +179,49 @@ test("More from this sender captures clicked address, disables when missing, and
   f.open('loc-1'); await tick();
   assert.equal(f.action('More from this sender'), undefined, 'Local Folders omits More from this sender');
 });
+
+test("sender filter works in All Inboxes after visiting Local Folders and stays blocked in Local Folders", async t => {
+  const f = fixture(t);
+  f.ui.run(`
+    loadList=async(net,off,opt)=>{hits.push({action:'loadList',senderFilter:state.senderFilter,allInbox:state.allInbox,accountId:state.accountId,cacheOnly:!!opt?.cacheOnly})};
+    renderAccounts=()=>{}; renderReader=()=>{}; syncRemove=()=>{}; loadSnoozed=async()=>{};
+    state.accountId=LOCAL_ACCOUNT_ID; state.folderId='local-folder:archive'; state.allInbox=false; state.outbox=false; state.query='';
+  `);
+  // Real Local Folders background stays isolated (including cross-account connected message row).
+  assert.equal(f.ui.run('senderFilterAvailable()'), false);
+  const localReq = f.ui.run(`mailListRequest({allInbox:false,accountId:LOCAL_ACCOUNT_ID,folderId:'local-folder:archive',senderFilter:'sender@fixture.invalid'})`);
+  assert.equal(localReq.params.exactSender, undefined);
+  f.open('clicked'); await tick();
+  assert.equal(f.action('More from this sender').disabled, true);
+  assert.match(f.action('More from this sender').title, /All Account Mail|account folder/i);
+  await f.ui.run(`applySenderFilter('sender@fixture.invalid')`);
+  assert.equal(f.ui.run('state.senderFilter'), '');
+  assert.equal(f.ui.run('hits.length'), 0);
+
+  // Switching to All Inboxes while state.accountId is still LOCAL_ACCOUNT_ID enables exactSender.
+  f.ui.run(`state.allInbox=true; state.allInboxFolder='inbox'; state.allInboxUnreadOnly=false; state.allInboxStarredOnly=false;`);
+  assert.equal(f.ui.run('senderFilterAvailable()'), true);
+  const aggReq = f.ui.run(`mailListRequest({allInbox:true,accountId:LOCAL_ACCOUNT_ID,senderFilter:'sender@fixture.invalid'})`);
+  assert.equal(aggReq.params.exactSender, 'sender@fixture.invalid');
+  assert.equal(aggReq.params.cacheOnly, true);
+  f.open('clicked'); await tick();
+  assert.equal(f.action('More from this sender').disabled, false);
+  f.action('More from this sender').click(); await tick();
+  assert.equal(f.ui.run('state.senderFilter'), 'sender@fixture.invalid');
+  assert.equal(f.ui.run('hits.at(-1).cacheOnly'), true);
+
+  // Re-clicking All Inboxes clears active senderFilter and reloads full list.
+  const aggCallsBefore = f.ui.run(`hits.filter(h=>h.action==='loadList').length`);
+  f.ui.run(`loadedFolderListGen=listGen; state.listScope=currentMailListScope(); state.searchAccountId='';`);
+  await f.ui.run(`selectAggregateMail('inbox')`);
+  assert.equal(f.ui.run('state.senderFilter'), '');
+  assert.equal(f.ui.run(`hits.filter(h=>h.action==='loadList').length`), aggCallsBefore + 1);
+
+  // Re-clicking the same account folder clears active senderFilter and reloads full list.
+  f.ui.run(`state.allInbox=false; state.accountId='a'; state.folderId='INBOX'; state.senderFilter='sender@fixture.invalid'; state.listScope=currentMailListScope(); loadedFolderListGen=listGen; state.loadedListFilter='';`);
+  const folderCallsBefore = f.ui.run(`hits.filter(h=>h.action==='loadList').length`);
+  await f.ui.run(`selectFolderFromControl('a', 'INBOX')`);
+  assert.equal(f.ui.run('state.senderFilter'), '');
+  assert.ok(f.ui.run(`hits.filter(h=>h.action==='loadList').length`) > folderCallsBefore);
+  assert.equal(f.ui.run(`hits.filter(h=>h.action==='loadList').at(-1).senderFilter`), '');
+});

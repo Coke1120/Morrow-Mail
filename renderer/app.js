@@ -2801,7 +2801,7 @@ function mailListRequest(view, includeSearchPreview = false) {
   const listFilter = String(source.listFilter || "").trim();
   const filterParams = listFilter ? { listFilter } : {};
   if (source.recipientFilter) filterParams.exactRecipient = source.recipientFilter;
-  if (source.senderFilter && !source.query && source.accountId !== LOCAL_ACCOUNT_ID) {
+  if (source.senderFilter && !source.query && (source.allInbox || source.accountId !== LOCAL_ACCOUNT_ID)) {
     filterParams.exactSender = source.senderFilter;
     filterParams.cacheOnly = true;
   }
@@ -8985,7 +8985,7 @@ function bareSenderAddress(email) {
 }
 
 function senderFilterAvailable() {
-  return !isReaderWindow() && !state.query && !state.outbox && state.accountId !== LOCAL_ACCOUNT_ID;
+  return !isReaderWindow() && !state.query && !state.outbox && (state.allInbox || state.accountId !== LOCAL_ACCOUNT_ID);
 }
 
 function activeSenderFilter() {
@@ -8998,7 +8998,7 @@ async function applySenderFilter(address) {
     showStatus("This message has no sender email address.", true);
     return;
   }
-  if (state.accountId === LOCAL_ACCOUNT_ID || state.outbox) {
+  if ((!state.allInbox && state.accountId === LOCAL_ACCOUNT_ID) || state.outbox) {
     state.senderFilter = "";
     return;
   }
@@ -18416,9 +18416,12 @@ function openOrganizeMenu(email, x, y, origin, { reader = false, body = null } =
   appendEmlExportAction(menu, context.rows, null, context.current);
   if (!isReaderWindow()) {
     const senderAddr = bareSenderAddress(email);
+    const localBg = !state.allInbox && state.accountId === LOCAL_ACCOUNT_ID;
     const senderReason = email.outbox
       ? "Outbox messages cannot be filtered by sender."
-      : senderAddr ? "" : "This message has no sender email address.";
+      : localBg
+        ? "Switch to an account folder or All Account Mail to filter by sender."
+        : senderAddr ? "" : "This message has no sender email address.";
     appendMenuAction(menu, "More from this sender", context.run(() => applySenderFilter(senderAddr)), senderReason);
   }
   window.morrowSpamBlock?.appendOrganizeActions?.(menu, email, context, { appendMenuAction });
@@ -19458,7 +19461,7 @@ async function selectAggregateMail(view, historyContext = null) {
     && state.allInboxFolder === nextFolder && state.allInboxStarredOnly === starredOnly;
   const hasSearchDate = !!(state.searchDateRange || $("search-date-from")?.value || $("search-date-through")?.value);
   if (staying && state.allInboxUnreadOnly === nextUnread && state.searchAccountId !== LOCAL_ACCOUNT_ID
-      && !historyContext && !state.listFilterError && !hasSearchDate && state.listScope === currentMailListScope()) return;
+      && !historyContext && !state.listFilterError && !state.senderFilter && !hasSearchDate && state.listScope === currentMailListScope()) return;
   checkpointReaderHistory(true);
   if (!state.allInbox) readerHistory?.reset();
   defaultMailSearchScope(null);
@@ -19476,7 +19479,8 @@ async function selectAggregateMail(view, historyContext = null) {
     state.query = "";
     $("search-query").value = "";
     clearListFilterInput();
-  } else if (state.allInboxUnreadOnly !== nextUnread) {
+  } else if (state.allInboxUnreadOnly !== nextUnread || state.senderFilter) {
+    state.senderFilter = "";
     state.selectedIds = [];
     state.selectionAnchor = "";
   }
@@ -19512,7 +19516,7 @@ async function selectFolderFromControl(accountId, folderId) {
   if (sameFolder && loadedFolderListGen === listGen && state.listScope === currentMailListScope()) {
     const hasSearch = state.query || $("search-query").value || state.searchDateRange
       || $("search-date-from")?.value || $("search-date-through")?.value;
-    const hasFilter = state.loadedListFilter || $("list-filter").value || filterBeforeComposition !== null;
+    const hasFilter = state.loadedListFilter || $("list-filter").value || filterBeforeComposition !== null || state.senderFilter;
     const localSearch = state.searchAccountId === LOCAL_ACCOUNT_ID;
     if (!hasSearch && !hasFilter && localSearch === (accountId === LOCAL_ACCOUNT_ID)
         && !isVirtualMailbox(selectedFolderNode()) && currentFolderSync()?.state !== "error") return;
