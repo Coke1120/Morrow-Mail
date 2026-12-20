@@ -2930,13 +2930,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let request = &bridge.value;
                 if matches!(
                     source,
-                    Source::Main | Source::ReceiptPdf(_) | Source::Reader(_)
+                    Source::Main | Source::Compose(_) | Source::ReceiptPdf(_) | Source::Reader(_)
                 ) && request["operation"] == "invoke"
                     && request["channel"].as_str() == Some("reader:open")
-                    && (active_dialogs.cancel_slot(
+                    && active_dialogs.cancel_slot(
                         DialogSlot::Reader,
                         crate::os_dialogs_ffi::cancel_owned_dialog,
-                    ) || active_dialogs.is_slot_occupied(DialogSlot::Reader))
+                    )
                 {
                     pending_reader_open = Some((source, id, bridge));
                     return;

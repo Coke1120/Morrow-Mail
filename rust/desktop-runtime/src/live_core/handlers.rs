@@ -5209,19 +5209,32 @@ pub(super) enum OpenScheduledOutcome {
     Unavailable(String),
 }
 
+pub(super) fn classify_scheduled_table_conn(conn: rusqlite::Connection) -> OpenScheduledOutcome {
+    match conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_list('scheduled_sends') WHERE schema = 'main' AND type = 'table')",
+        [],
+        |row| row.get::<_, bool>(0),
+    ) {
+        Ok(true) => OpenScheduledOutcome::Ready(conn),
+        Ok(false) => OpenScheduledOutcome::MissingTable,
+        Err(err) => OpenScheduledOutcome::Unavailable(err.to_string()),
+    }
+}
+
 fn open_mail_rw_for_scheduled_outcome<E: PlatformEffects>(
     core: &LiveCore<E>,
 ) -> OpenScheduledOutcome {
-    match core.with_effects(|effects| {
-        db::open_mail_db_rw_with_mode(effects, &core.directory, core.sidecar_mode, true, false)
-    }) {
-        Ok(Some(conn)) => {
-            if !db::has_table(&conn, "scheduled_sends") {
-                OpenScheduledOutcome::MissingTable
-            } else {
-                OpenScheduledOutcome::Ready(conn)
-            }
-        }
+    let open_file = |dir: &Path, name: &str| {
+        core.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+    };
+    match db::open_mail_db_rw_with_mode_and_opener(
+        &open_file,
+        &core.directory,
+        core.sidecar_mode,
+        true,
+        false,
+    ) {
+        Ok(Some(conn)) => classify_scheduled_table_conn(conn),
         Ok(None) => OpenScheduledOutcome::Unavailable("database unavailable or busy".to_owned()),
         Err(_) => OpenScheduledOutcome::Unavailable("failed to open database".to_owned()),
     }

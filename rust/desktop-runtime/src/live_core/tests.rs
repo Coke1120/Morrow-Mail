@@ -15193,6 +15193,61 @@ fn issue_1381_settle_scheduled_send_retries_and_reports_exhaustion() {
 }
 
 #[test]
+fn issue_1381_scheduled_table_probe_busy_returns_unavailable_and_retries() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let missing_path = dir.path().join("missing.sqlite");
+    let missing_conn = Connection::open(&missing_path).unwrap();
+    missing_conn.execute_batch("CREATE TABLE unrelated (id TEXT);").unwrap();
+    assert!(matches!(
+        super::handlers::classify_scheduled_table_conn(missing_conn),
+        super::handlers::OpenScheduledOutcome::MissingTable
+    ));
+
+    let busy_path = dir.path().join("busy.sqlite");
+    let locker = Connection::open(&busy_path).unwrap();
+    locker
+        .execute_batch(
+            "CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, status TEXT NOT NULL, error TEXT);
+             INSERT INTO scheduled_sends (id, status, error) VALUES ('sched-busy', 'sending', NULL);
+             BEGIN EXCLUSIVE;",
+        )
+        .unwrap();
+
+    let mut attempts = 0usize;
+    let mut retries = 0usize;
+    let delays = [Duration::ZERO, Duration::ZERO];
+    let res = super::handlers::settle_scheduled_send_row_with_retry(
+        "sched-busy",
+        true,
+        "",
+        "",
+        &delays,
+        || {
+            attempts += 1;
+            let conn = Connection::open(&busy_path).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            super::handlers::classify_scheduled_table_conn(conn)
+        },
+        || retries += 1,
+    );
+    assert!(res.is_err(), "busy pragma_table_list must retry and fail rather than report MissingTable: {res:?}");
+    assert_eq!(attempts, delays.len() + 1);
+    assert_eq!(retries, delays.len());
+
+    drop(locker);
+    let check = Connection::open(&busy_path).unwrap();
+    let status: String = check
+        .query_row(
+            "SELECT status FROM scheduled_sends WHERE id = 'sched-busy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "sending");
+}
+
+#[test]
 fn issue_1381_fts_send_includes_draft_id_and_marks_dirty_on_prune_error() {
     use std::sync::atomic::Ordering;
     let ids = super::fts_sync::content_ids_for_spoke(
