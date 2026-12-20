@@ -47,7 +47,7 @@ pub(crate) fn should_sync_after_spoke(channel: &str) -> bool {
     )
 }
 
-fn content_ids_for_spoke(channel: &str, payload: &Value, reply: &Value) -> Vec<String> {
+pub(super) fn content_ids_for_spoke(channel: &str, payload: &Value, reply: &Value) -> Vec<String> {
     let mut ids = Vec::new();
     match channel {
         "mail:listFromNetwork" => {
@@ -83,11 +83,16 @@ fn content_ids_for_spoke(channel: &str, payload: &Value, reply: &Value) -> Vec<S
             }
         }
         "mail:send" => {
-            if let Some(id) = reply["value"]["data"]["emailId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-            {
-                ids.push(id.to_owned());
+            for candidate in [
+                reply["value"]["data"]["emailId"].as_str(),
+                payload["draftId"].as_str(),
+                payload["emailId"].as_str(),
+            ] {
+                if let Some(id) = candidate.filter(|s| !s.is_empty()) {
+                    if !ids.iter().any(|existing| existing == id) {
+                        ids.push(id.to_owned());
+                    }
+                }
             }
         }
         _ => {}
@@ -207,8 +212,12 @@ pub(crate) fn sync_after_write<E: PlatformEffects>(
                     deleted_candidates.push(id.to_owned());
                 }
             }
-            if !deleted_candidates.is_empty() {
-                let _ = prune_missing_ids(&mut conn, &deleted_candidates);
+            if !deleted_candidates.is_empty()
+                && prune_missing_ids(&mut conn, &deleted_candidates).is_err()
+            {
+                core.mark_fts_dirty_ids(&deleted_candidates);
+                slice_remaining = true;
+                core.fts_catch_up_clean.store(false, Ordering::SeqCst);
             }
             if !content_ids.is_empty() && index_message_ids(&mut conn, &content_ids).is_err() {
                 core.mark_fts_dirty_ids(&content_ids);

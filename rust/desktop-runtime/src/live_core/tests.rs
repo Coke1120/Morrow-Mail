@@ -15020,3 +15020,371 @@ fn skill_scheduler_fires_due_dedups_blocks_and_aborts_cleanly() {
     let _ = rel_tx.send(());
     let _ = hang_srv.join();
 }
+
+
+#[test]
+fn issue_1381_reader_replace_and_local_link_cancel_ai_and_receipts() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let link = {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER DEFAULT 0, email TEXT DEFAULT '', label TEXT DEFAULT '');
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, well_known TEXT, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+               from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL DEFAULT '', list_sort_ts INTEGER NOT NULL DEFAULT 0,
+               is_read INTEGER NOT NULL DEFAULT 0, is_starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               snippet TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '',
+               text_body TEXT, html_body TEXT, to_json TEXT NOT NULL DEFAULT '[]',
+               cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               attachments_json TEXT NOT NULL DEFAULT '[]', rfc_message_id TEXT,
+               in_reply_to TEXT, has_body INTEGER DEFAULT 1
+             );
+             INSERT INTO accounts (id, email, label) VALUES ('acct-a', 'a@example.invalid', 'A');
+             INSERT INTO folders (account_id, path, well_known) VALUES ('acct-a', 'INBOX', 'inbox');
+             INSERT INTO messages (id, account_id, folder_path, subject, from_addr, from_address, date_iso, list_sort_ts, thread_id, text_body, rfc_message_id)
+             VALUES
+               ('m-a1', 'acct-a', 'INBOX', 'One', 'a@example.invalid', 'a@example.invalid', '2026-12-10T01:00:00Z', 100, 'thr-1', 'hello one', '<m-a1@example.invalid>'),
+               ('m-a2', 'acct-a', 'INBOX', 'Two', 'a@example.invalid', 'a@example.invalid', '2026-12-10T02:00:00Z', 200, 'thr-1', 'hello two', '<m-a2@example.invalid>');",
+        )
+        .unwrap();
+        let proof = super::db::derive_db_local_link_proof(&db, "acct-a", "m-a1", None).unwrap();
+        super::local_link::seal(dir.path(), "acct-a", "m-a1", &proof, false).unwrap()
+    };
+
+    let sum_flag_1 = Arc::new(AtomicBool::new(false));
+    let tr_flag_1 = Arc::new(AtomicBool::new(false));
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "acct-a", "messageId": "m-a1" }));
+        assert!(s.receipts.start(1024).is_ok());
+        s.active_summaries.insert(
+            "s-1".to_owned(),
+            super::ai_summary_translate::ActiveSummaryHandle {
+                window_key: WindowKey::Reader(1),
+                from_reader: true,
+                account_ids: vec!["acct-a".to_owned()],
+                cancelled: Arc::clone(&sum_flag_1),
+            },
+        );
+        s.active_translations.insert(
+            "t-1".to_owned(),
+            super::ai_summary_translate::ActiveTranslateHandle {
+                origin_window_key: WindowKey::Reader(1),
+                from_reader: true,
+                reader_email: Some(("acct-a".to_owned(), "m-a1".to_owned())),
+                account_scope: "acct-a".to_owned(),
+                cancelled: Arc::clone(&tr_flag_1),
+            },
+        );
+    });
+
+    let replaced = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "acct-a", "messageId": "m-a2" } }),
+    );
+    assert_eq!(replaced["openReader"], true, "{replaced}");
+    assert!(sum_flag_1.load(Ordering::SeqCst));
+    assert!(tr_flag_1.load(Ordering::SeqCst));
+    assert!(core.with_state(|s| s.receipts.start(1024).is_ok()));
+
+    let sum_flag_2 = Arc::new(AtomicBool::new(false));
+    let tr_flag_2 = Arc::new(AtomicBool::new(false));
+    core.with_state(|s| {
+        s.active_summaries.insert(
+            "s-2".to_owned(),
+            super::ai_summary_translate::ActiveSummaryHandle {
+                window_key: WindowKey::Reader(1),
+                from_reader: true,
+                account_ids: vec!["acct-a".to_owned()],
+                cancelled: Arc::clone(&sum_flag_2),
+            },
+        );
+        s.active_translations.insert(
+            "t-2".to_owned(),
+            super::ai_summary_translate::ActiveTranslateHandle {
+                origin_window_key: WindowKey::Reader(1),
+                from_reader: true,
+                reader_email: Some(("acct-a".to_owned(), "m-a2".to_owned())),
+                account_scope: "acct-a".to_owned(),
+                cancelled: Arc::clone(&tr_flag_2),
+            },
+        );
+    });
+
+    let linked = core.open_local_message_link(Some(&link)).unwrap();
+    assert_eq!(linked["messageId"], "m-a1");
+    assert!(sum_flag_2.load(Ordering::SeqCst));
+    assert!(tr_flag_2.load(Ordering::SeqCst));
+    assert!(core.with_state(|s| s.receipts.start(1024).is_ok()));
+}
+
+#[test]
+fn issue_1381_settle_scheduled_send_retries_and_reports_exhaustion() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sched.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, status TEXT NOT NULL, error TEXT);
+             INSERT INTO scheduled_sends (id, status, error) VALUES ('sched-1', 'sending', NULL);
+             INSERT INTO scheduled_sends (id, status, error) VALUES ('sched-2', 'sending', NULL);",
+        )
+        .unwrap();
+    }
+
+    let mut attempts = 0usize;
+    let mut retries = 0usize;
+    let delays = [Duration::ZERO, Duration::ZERO, Duration::ZERO];
+    let ok_res = super::handlers::settle_scheduled_send_row_with_retry(
+        "sched-1",
+        true,
+        "",
+        "",
+        &delays,
+        || {
+            attempts += 1;
+            if attempts < 3 {
+                super::handlers::OpenScheduledOutcome::Unavailable("database is locked".to_owned())
+            } else {
+                super::handlers::OpenScheduledOutcome::Ready(Connection::open(&db_path).unwrap())
+            }
+        },
+        || retries += 1,
+    );
+    assert!(ok_res.is_ok(), "{ok_res:?}");
+    assert_eq!(attempts, 3);
+    assert_eq!(retries, 2);
+
+    let mut exhaust_attempts = 0usize;
+    let err_res = super::handlers::settle_scheduled_send_row_with_retry(
+        "sched-2",
+        true,
+        "",
+        "",
+        &delays,
+        || {
+            exhaust_attempts += 1;
+            super::handlers::OpenScheduledOutcome::Unavailable("database is busy".to_owned())
+        },
+        || {},
+    );
+    assert!(err_res.is_err());
+    assert_eq!(exhaust_attempts, delays.len() + 1);
+
+    let check = Connection::open(&db_path).unwrap();
+    let sched1_count: i64 = check
+        .query_row("SELECT COUNT(*) FROM scheduled_sends WHERE id = 'sched-1'", [], |r| r.get(0))
+        .unwrap();
+    let sched2_status: String = check
+        .query_row("SELECT status FROM scheduled_sends WHERE id = 'sched-2'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sched1_count, 0);
+    assert_eq!(sched2_status, "sending");
+}
+
+#[test]
+fn issue_1381_scheduled_table_probe_busy_returns_unavailable_and_retries() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let missing_path = dir.path().join("missing.sqlite");
+    let missing_conn = Connection::open(&missing_path).unwrap();
+    missing_conn.execute_batch("CREATE TABLE unrelated (id TEXT);").unwrap();
+    assert!(matches!(
+        super::handlers::classify_scheduled_table_conn(missing_conn),
+        super::handlers::OpenScheduledOutcome::MissingTable
+    ));
+
+    let busy_path = dir.path().join("busy.sqlite");
+    let locker = Connection::open(&busy_path).unwrap();
+    locker
+        .execute_batch(
+            "CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, status TEXT NOT NULL, error TEXT);
+             INSERT INTO scheduled_sends (id, status, error) VALUES ('sched-busy', 'sending', NULL);
+             BEGIN EXCLUSIVE;",
+        )
+        .unwrap();
+
+    let mut attempts = 0usize;
+    let mut retries = 0usize;
+    let delays = [Duration::ZERO, Duration::ZERO];
+    let res = super::handlers::settle_scheduled_send_row_with_retry(
+        "sched-busy",
+        true,
+        "",
+        "",
+        &delays,
+        || {
+            attempts += 1;
+            let conn = Connection::open(&busy_path).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            super::handlers::classify_scheduled_table_conn(conn)
+        },
+        || retries += 1,
+    );
+    assert!(res.is_err(), "busy pragma_table_list must retry and fail rather than report MissingTable: {res:?}");
+    assert_eq!(attempts, delays.len() + 1);
+    assert_eq!(retries, delays.len());
+
+    drop(locker);
+    let check = Connection::open(&busy_path).unwrap();
+    let status: String = check
+        .query_row(
+            "SELECT status FROM scheduled_sends WHERE id = 'sched-busy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "sending");
+}
+
+#[test]
+fn issue_1381_fts_send_includes_draft_id_and_marks_dirty_on_prune_error() {
+    use std::sync::atomic::Ordering;
+    let ids = super::fts_sync::content_ids_for_spoke(
+        "mail:send",
+        &json!({ "draftId": "d-1", "emailId": "e-in" }),
+        &json!({ "value": { "data": { "emailId": "e-out" } } }),
+    );
+    assert_eq!(ids, vec!["e-out", "d-1", "e-in"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+               from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL DEFAULT '', list_sort_ts INTEGER NOT NULL DEFAULT 0,
+               snippet TEXT NOT NULL DEFAULT '', text_body TEXT, html_body TEXT
+             );
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES ('d-ghost', 'Draft', 'a@example.invalid', 'secret');
+             INSERT INTO message_fts (term, message_id, field) VALUES ('secret', 'd-ghost', 'body');
+             CREATE TRIGGER block_fts_doc_delete BEFORE DELETE ON message_fts_doc
+             WHEN OLD.message_id = 'd-ghost'
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated prune failure');
+             END;",
+        )
+        .unwrap();
+    }
+    core.fts_resync_needed.store(false, Ordering::SeqCst);
+    core.fts_catch_up_clean.store(true, Ordering::SeqCst);
+
+    super::fts_sync::sync_after_write(
+        &core,
+        "mail:send",
+        &json!({ "draftId": "d-ghost" }),
+        &json!({ "value": { "success": true, "data": { "emailId": "e-sent" } } }),
+    );
+
+    assert!(core.fts_resync_needed.load(Ordering::SeqCst));
+    assert!(!core.fts_catch_up_clean.load(Ordering::SeqCst));
+    let dirty = core.take_fts_dirty_ids();
+    assert!(dirty.iter().any(|id| id == "d-ghost"), "{dirty:?}");
+}
+
+#[test]
+fn issue_1381_skill_schedule_pause_delete_remove_cancel_and_sent_followups_releases_cache() {
+    use std::sync::atomic::Ordering;
+    assert!(super::handlers::spoke_requires_db_cache_release("mail:sentFollowups"));
+
+    let ok_reply = json!({ "value": { "success": true, "data": {} } });
+    let paused_reply = json!({ "value": { "success": true, "data": { "schedule": { "paused": true } } } });
+    let active_reply = json!({ "value": { "success": true, "data": { "schedule": { "paused": false } } } });
+    let fail_reply = json!({ "value": { "success": false } });
+
+    assert!(super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:setSkillSchedule",
+        &json!({ "paused": true }),
+        &paused_reply
+    ));
+    assert!(super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:setSkillSchedule",
+        &json!({ "enabled": false }),
+        &ok_reply
+    ));
+    assert!(!super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:setSkillSchedule",
+        &json!({ "paused": false }),
+        &active_reply
+    ));
+    assert!(super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:deleteSkillSchedule",
+        &json!({ "skillId": "s-1" }),
+        &ok_reply
+    ));
+    assert!(super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:removeSkill",
+        &json!({ "skillId": "s-1" }),
+        &ok_reply
+    ));
+    assert!(super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:deleteCustomSkill",
+        &json!({ "skillId": "s-1" }),
+        &ok_reply
+    ));
+    assert!(!super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:deleteSkillSchedule",
+        &json!({ "skillId": "s-1" }),
+        &fail_reply
+    ));
+
+    // Verify pausing a real schedule through LiveCore::reply flips the armed cancel flag.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("agent.json"),
+        json!({
+            "installedSkillIds": ["organize-inbox"],
+            "runs": [],
+            "precheckRuns": [],
+            "proposals": [],
+            "todos": {},
+            "schedules": [{
+                "skillId": "organize-inbox",
+                "kind": "interval",
+                "everyMinutes": 60,
+                "cron": "",
+                "paused": false,
+                "nextRunAt": "2099-01-01T00:00:00.000Z",
+                "lastRunAt": "",
+                "lastError": "",
+                "contactEmail": "",
+                "revision": "rev-1"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let core = LiveCore::new_with_options(
+        dir.path().to_owned(),
+        TestEffects::default(),
+        false,
+        true,
+    )
+    .unwrap();
+    let cancel_flag = core.skill_schedule_wake.arm_cancel().unwrap();
+    assert!(!cancel_flag.load(Ordering::SeqCst));
+    let pause_res = core.reply(
+        Window::Main,
+        &json!({ "channel": "emailBrain:setSkillSchedule", "payload": { "skillId": "organize-inbox", "paused": true } }),
+    );
+    assert_eq!(pause_res["value"]["success"], true, "{pause_res}");
+    assert!(
+        cancel_flag.load(Ordering::SeqCst),
+        "pausing a skill schedule must cancel the in-flight run"
+    );
+}
