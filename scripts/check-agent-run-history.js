@@ -17,6 +17,9 @@ async function run() {
   window.morrow = {
     async invoke(channel, payload) {
       calls.push([channel, payload]);
+      if (channel === "emailBrain:runSkill") {
+        return { success: true, data: { accepted: true, name: payload.name || "Custom Brief", summary: "Inline result ready.", sections: [{ title: "Highlights", items: ["Test item"] }] } };
+      }
       return { success: true, data: channel === "nativeAgent:history" ? snapshot : { turns: [] } };
     },
   };
@@ -51,7 +54,13 @@ async function run() {
     assert.match(entry("legacy").textContent, /<img src=fixture>/);
     assert.equal(entry("legacy").querySelector("img"), null);
     assert.match(proposals.textContent, /No pending move proposals.*Important mail/);
-    assert.match(id("agent-history-disclaimer").textContent, /Important mail/);
+    assert.equal(id("agent-history-disclaimer"), null);
+    assert.equal(id("agent-manage-skills").hidden, true);
+    assert.equal(id("agent-triage").hidden, true);
+    ui.run('showAgentTab("home")');
+    assert.equal(id("agent-manage-skills").hidden, false);
+    assert.equal(id("agent-triage").hidden, false);
+    ui.run('showAgentTab("tools")');
 
     const blocked = entry("refusal").querySelector("button");
     blocked.focus();
@@ -116,6 +125,24 @@ async function run() {
     ui.run(`paintAgentHistory({ proposals: ${JSON.stringify(moves.slice(1))} })`);
     assert.equal(entry("scheduled").querySelector(".history-proposals-link"), null);
     assert.equal(rows().length, 1);
+
+    const customSkill = { id: "custom-brief", name: "Custom Brief", description: "User-authored morning focus.", custom: true, schedule: "disabled" };
+    ui.run(`paintSkillList($("studio-home"), [${JSON.stringify(customSkill)}], "No home skills.", "run")`);
+    const studioRow = id("studio-home").querySelector(".studio-row");
+    assert.ok(studioRow.querySelector(".studio-chips .is-custom"));
+    assert.deepEqual([...studioRow.querySelectorAll(".studio-actions [data-skill-action]")].map(b => b.dataset.skillAction), ["run", "dry-run", "manage"]);
+    assert.equal(id("agent-result").hidden, true);
+    studioRow.querySelector("[data-skill-action='run']").click();
+    await tick();
+    await tick();
+    assert.equal(calls.some(([channel]) => channel === "emailBrain:runSkill"), true);
+    assert.equal(id("agent-panel").dataset.agentPane, "tools");
+    assert.equal(id("agent-result").hidden, false);
+    assert.match(id("agent-result").textContent, /Inline result ready\./);
+    ui.run(`paintBrainSkillDialog(${JSON.stringify(customSkill)}, "run")`);
+    assert.equal(id("brain-skill-dialog-detail").textContent, "User-authored morning focus.");
+    assert.deepEqual([...id("brain-skill-dialog-actions").querySelectorAll("[data-skill-action]")].map(b => b.dataset.skillAction), ["run", "dry-run", "remove"]);
+
     entry("failed").querySelector("button").click();
     await tick();
     assert.equal(id("agent-panel").dataset.agentPane, "conversation");
