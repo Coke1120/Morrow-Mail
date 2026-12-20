@@ -616,6 +616,51 @@ fn unquote_sieve(value: &str) -> Option<(String, &str)> {
     None
 }
 
+fn is_valid_iso_date(day: &str) -> bool {
+    let b = day.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let parse_num = |slice: &[u8]| -> Option<i64> {
+        slice.iter().try_fold(0i64, |acc, &c| {
+            c.is_ascii_digit().then(|| acc * 10 + i64::from(c - b'0'))
+        })
+    };
+    let (Some(year), Some(month), Some(day_num)) = (
+        parse_num(&b[0..4]),
+        parse_num(&b[5..7]),
+        parse_num(&b[8..10]),
+    ) else {
+        return false;
+    };
+    if year < 1 || !(1..=12).contains(&month) {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=max_day).contains(&day_num)
+}
+
+fn parse_sieve_date_clause(clause: &str) -> Option<(&'static str, &str)> {
+    let rest = clause.strip_prefix("currentdate :value \"")?;
+    let (op, rest) = if let Some(after) = rest.strip_prefix("ge\" :zone \"+0000\" \"date\" \"") {
+        ("ge", after)
+    } else {
+        let after = rest.strip_prefix("lt\" :zone \"+0000\" \"date\" \"")?;
+        ("lt", after)
+    };
+    let day = rest.strip_suffix('"')?;
+    if !is_valid_iso_date(day) {
+        return None;
+    }
+    Some((op, day))
+}
+
 pub fn parse_sieve_script(script: &str) -> Option<ParsedSieveVacation> {
     if script.len() > 32_768 {
         return None;
@@ -638,25 +683,27 @@ pub fn parse_sieve_script(script: &str) -> Option<ParsedSieveVacation> {
         let cond_header = &tests_part[..open_brace];
         tests_part = &tests_part[open_brace + 3..];
         let inner = tests_part.strip_suffix("}\n")?;
-        let mut cursor = cond_header;
-        while let Some(idx) = cursor.find("currentdate :value \"") {
-            cursor = &cursor[idx + "currentdate :value \"".len()..];
-            let op = if cursor.starts_with("ge\" :zone \"+0000\" \"date\" \"") {
-                cursor = &cursor["ge\" :zone \"+0000\" \"date\" \"".len()..];
-                "ge"
-            } else if cursor.starts_with("lt\" :zone \"+0000\" \"date\" \"") {
-                cursor = &cursor["lt\" :zone \"+0000\" \"date\" \"".len()..];
-                "lt"
-            } else {
-                return None;
-            };
-            let day = cursor.get(..10)?;
-            if !day.is_ascii() || !day.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
-                return None;
-            }
+        let cond = cond_header.strip_prefix("if ")?;
+        let clauses: Vec<&str> = if let Some(after_allof) = cond.strip_prefix("allof (") {
+            let inside = after_allof.strip_suffix(')')?;
+            inside.split(',').map(str::trim).collect()
+        } else {
+            vec![cond]
+        };
+        if clauses.is_empty() || clauses.len() > 2 {
+            return None;
+        }
+        for clause in clauses {
+            let (op, day) = parse_sieve_date_clause(clause)?;
             if op == "ge" {
+                if !start.is_empty() {
+                    return None;
+                }
                 start = format!("{day}T00:00:00.000Z");
             } else {
+                if !end.is_empty() {
+                    return None;
+                }
                 end = format!("{day}T00:00:00.000Z");
             }
         }
@@ -764,5 +811,31 @@ mod tests {
         };
         let parsed = parse_sieve_script(&script).expect("roundtrip parse");
         assert_eq!(parsed.message, msg);
+    }
+
+    #[test]
+    fn parse_sieve_script_validates_dates_allof_and_duplicate_ops() {
+        let hdr = "require [\"vacation\", \"date\", \"relational\"];\n";
+        let valid_pair = format!(
+            "{hdr}if allof (\n  currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2024-02-29\",\n  currentdate :value \"lt\" :zone \"+0000\" \"date\" \"2024-03-05\"\n) {{\n  vacation :days 1 \"Out\";\n}}\n"
+        );
+        let parsed = parse_sieve_script(&valid_pair).expect("valid leap-day pair");
+        assert_eq!(parsed.start, "2024-02-29T00:00:00.000Z");
+        assert_eq!(parsed.end, "2024-03-05T00:00:00.000Z");
+
+        for bad in [
+            // Invalid calendar date (non-leap Feb 29, month 13, garbage suffix).
+            format!("{hdr}if currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-02-29\" {{\n  vacation :days 1 \"Out\";\n}}\n"),
+            format!("{hdr}if currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-13-01\" {{\n  vacation :days 1 \"Out\";\n}}\n"),
+            format!("{hdr}if currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-01-01x\" {{\n  vacation :days 1 \"Out\";\n}}\n"),
+            // Invalid condition wrapper.
+            format!("{hdr}if anyof (currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-05-01\", currentdate :value \"lt\" :zone \"+0000\" \"date\" \"2026-05-02\") {{\n  vacation :days 1 \"Out\";\n}}\n"),
+            format!("{hdr}if not currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-05-01\" {{\n  vacation :days 1 \"Out\";\n}}\n"),
+            // Duplicate ge / lt.
+            format!("{hdr}if allof (currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-05-01\", currentdate :value \"ge\" :zone \"+0000\" \"date\" \"2026-05-02\") {{\n  vacation :days 1 \"Out\";\n}}\n"),
+            format!("{hdr}if allof (currentdate :value \"lt\" :zone \"+0000\" \"date\" \"2026-05-01\", currentdate :value \"lt\" :zone \"+0000\" \"date\" \"2026-05-02\") {{\n  vacation :days 1 \"Out\";\n}}\n"),
+        ] {
+            assert!(parse_sieve_script(&bad).is_none(), "expected reject: {bad}");
+        }
     }
 }
