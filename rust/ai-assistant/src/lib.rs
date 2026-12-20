@@ -13,7 +13,9 @@ mod store;
 mod timeline;
 
 pub use agent::normalize_skill_result;
-pub use brain_handlers::{next_due_schedule_ms, pump_due_schedules, ScheduleTickOutcome};
+pub use brain_handlers::{
+    cancel_dry_runs_for_dir, next_due_schedule_ms, pump_due_schedules, ScheduleTickOutcome,
+};
 pub use consent_client::{load_ai_config, verify_automatic_consent, AiConfig};
 pub use followup_semantic::verified_followup_target_fp;
 pub use timeline::{Completed, EventSummary, Selection, TimelineJob, TimelineOutput};

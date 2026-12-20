@@ -1,8 +1,9 @@
 use crate::{
     agent::normalize_skill_result,
     consent_client::{
-        chat_completions, extract_json, load_ai_config, resolve_ai_dir, resolve_profile_dir,
-        verify_automatic_consent, AiConfig, CANCELLED_ERR, CONSENT_REQUIRED_CODE,
+        chat_completions, chat_completions_with_cancel, extract_json, load_ai_config,
+        resolve_ai_dir, resolve_profile_dir, verify_automatic_consent, verify_manual_skill_consent,
+        AiConfig, CANCELLED_ERR, CONSENT_REQUIRED_CODE,
     },
     mailbox,
     store::{
@@ -18,9 +19,12 @@ use crate::{
 use morrow_ipc_dispatcher::{spoke::SpokeHost, Window};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+    },
 };
 use uuid::Uuid;
 
@@ -1313,6 +1317,321 @@ fn plain_text_from_skill(result: &Value) -> String {
 
 type SkillSlot = (PathBuf, String);
 static ACTIVE_SKILLS: LazyLock<Mutex<HashSet<SkillSlot>>> = LazyLock::new(Mutex::default);
+type DryRunKey = (PathBuf, String);
+type DryRunEntry = (String, Arc<AtomicBool>);
+#[derive(Default)]
+struct DryRunRegistry {
+    active: HashMap<DryRunKey, DryRunEntry>,
+    cancelled_early: HashMap<DryRunKey, std::time::Instant>,
+}
+const DRY_RUN_TOMBSTONE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_DRY_RUN_TOMBSTONES: usize = 64;
+static ACTIVE_DRY_RUNS: LazyLock<Mutex<DryRunRegistry>> = LazyLock::new(Mutex::default);
+
+fn canonical_ai_dir(ai_dir: &Path) -> PathBuf {
+    ai_dir
+        .canonicalize()
+        .unwrap_or_else(|_| ai_dir.to_path_buf())
+}
+
+fn prune_tombstones(reg: &mut DryRunRegistry) {
+    let now = std::time::Instant::now();
+    reg.cancelled_early
+        .retain(|_, at| now.saturating_duration_since(*at) < DRY_RUN_TOMBSTONE_TTL);
+    if reg.cancelled_early.len() > MAX_DRY_RUN_TOMBSTONES {
+        let excess = reg.cancelled_early.len() - MAX_DRY_RUN_TOMBSTONES;
+        let keys: Vec<DryRunKey> = reg.cancelled_early.keys().take(excess).cloned().collect();
+        for k in keys {
+            reg.cancelled_early.remove(&k);
+        }
+    }
+}
+
+struct ActiveDryRunGuard {
+    key: DryRunKey,
+    flag: Arc<AtomicBool>,
+}
+
+impl ActiveDryRunGuard {
+    fn register(ai_dir: &Path, req_id: &str, skill_id: &str) -> Self {
+        let key = (canonical_ai_dir(ai_dir), req_id.to_owned());
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut reg = ACTIVE_DRY_RUNS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        prune_tombstones(&mut reg);
+        if reg.cancelled_early.remove(&key).is_some() {
+            flag.store(true, Ordering::Release);
+        }
+        reg.active
+            .insert(key.clone(), (skill_id.to_owned(), Arc::clone(&flag)));
+        Self { key, flag }
+    }
+}
+
+impl Drop for ActiveDryRunGuard {
+    fn drop(&mut self) {
+        let mut reg = ACTIVE_DRY_RUNS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        reg.active.remove(&self.key);
+        reg.cancelled_early.remove(&self.key);
+    }
+}
+
+/// Cancel all in-flight dry-run skill requests registered for `ai_dir`.
+/// Returns the number of active dry runs signaled to abort.
+pub fn cancel_dry_runs_for_dir(ai_dir: &Path) -> usize {
+    let dir = canonical_ai_dir(ai_dir);
+    let reg = ACTIVE_DRY_RUNS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut cancelled = 0usize;
+    for ((entry_dir, _), (_, flag)) in reg.active.iter() {
+        if *entry_dir == dir {
+            flag.store(true, Ordering::Release);
+            cancelled += 1;
+        }
+    }
+    cancelled
+}
+
+fn cancel_dry_run_request(ai_dir: &Path, params: &Value) -> Value {
+    let req_id = params["reqId"].as_str().unwrap_or("").trim();
+    if req_id.is_empty() {
+        return json!({ "accepted": false, "dryRun": true, "cancelled": false });
+    }
+    let key = (canonical_ai_dir(ai_dir), req_id.to_owned());
+    let mut reg = ACTIVE_DRY_RUNS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    prune_tombstones(&mut reg);
+    let cancelled = if let Some((_, flag)) = reg.active.get(&key) {
+        flag.store(true, Ordering::Release);
+        true
+    } else {
+        // Handle fast-lane cancel arriving before the AI worker registers ActiveDryRunGuard.
+        reg.cancelled_early.insert(key, std::time::Instant::now());
+        true
+    };
+    json!({
+        "accepted": true,
+        "dryRun": true,
+        "reqId": req_id,
+        "cancelled": cancelled,
+    })
+}
+
+fn build_dry_run_preview(
+    raw_json: &Value,
+    skill: &crate::store::SkillDef,
+    scoped: &[mailbox::MailboxMessage],
+    normalized: &Value,
+) -> (Vec<Value>, Vec<Value>, usize) {
+    let mut by_id: BTreeMap<&str, &mailbox::MailboxMessage> = BTreeMap::new();
+    for m in scoped {
+        by_id.insert(m.id.as_str(), m);
+    }
+
+    let mut actions_by_id: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    if let Some(moves) = normalized["moves"].as_array() {
+        for mv in moves {
+            let id = mv["messageId"].as_str().unwrap_or("");
+            if !by_id.contains_key(id) {
+                continue;
+            }
+            let label = mv["labelName"].as_str().unwrap_or("");
+            let detail = mv["reason"].as_str().unwrap_or("");
+            actions_by_id.entry(id).or_default().push(json!({
+                "kind": "move",
+                "label": format!("Propose move / label → {label}"),
+                "detail": detail,
+            }));
+        }
+    }
+    if let Some(drafts) = normalized["drafts"].as_array() {
+        for draft in drafts {
+            let id = draft["messageId"].as_str().unwrap_or("");
+            if !by_id.contains_key(id) {
+                continue;
+            }
+            let detail = clip_str(draft["body"].as_str().unwrap_or(""), 160);
+            actions_by_id.entry(id).or_default().push(json!({
+                "kind": "draft",
+                "label": "Draft reply",
+                "detail": detail,
+            }));
+        }
+    }
+    if let Some(follow_ups) = normalized["followUps"].as_array() {
+        for fu in follow_ups {
+            let id = fu["messageId"].as_str().unwrap_or("");
+            if !by_id.contains_key(id) {
+                continue;
+            }
+            let label = fu["label"].as_str().unwrap_or("Follow-up");
+            let detail = clip_str(fu["body"].as_str().unwrap_or(""), 160);
+            actions_by_id.entry(id).or_default().push(json!({
+                "kind": "follow_up",
+                "label": format!("Follow-up: {label}"),
+                "detail": detail,
+            }));
+        }
+    }
+
+    let mut ignored_unknown_id_count = 0usize;
+    let mut policy_skips: Vec<(&str, String)> = Vec::new();
+    let mut seen_policy_skip: HashSet<(&str, String)> = HashSet::new();
+    let mut record_policy_skip = |id: &str, reason: &str| {
+        if let Some(msg) = by_id.get(id) {
+            let key = (msg.id.as_str(), reason.to_owned());
+            if seen_policy_skip.insert(key.clone()) {
+                policy_skips.push(key);
+            }
+        }
+    };
+
+    if let Some(raw_moves) = raw_json["moves"].as_array() {
+        let mut accepted_moves = 0usize;
+        for mv in raw_moves {
+            let id = mv["messageId"].as_str().unwrap_or("").trim();
+            if !by_id.contains_key(id) {
+                ignored_unknown_id_count += 1;
+                continue;
+            }
+            if !skill.moves {
+                record_policy_skip(id, "Filing moves are turned off for this skill.");
+                continue;
+            }
+            let label = mv["labelName"].as_str().unwrap_or("").trim();
+            if label.is_empty() {
+                record_policy_skip(id, "Missing target folder or label.");
+                continue;
+            }
+            accepted_moves += 1;
+            if accepted_moves > 20 {
+                record_policy_skip(id, "Move proposal cap (20) reached for this run.");
+            }
+        }
+    }
+
+    if let Some(raw_drafts) = raw_json["drafts"].as_array() {
+        let mut accepted_drafts = 0usize;
+        for draft in raw_drafts {
+            let id = draft["messageId"].as_str().unwrap_or("").trim();
+            if id.is_empty() || !by_id.contains_key(id) {
+                if !id.is_empty() {
+                    ignored_unknown_id_count += 1;
+                }
+                continue;
+            }
+            let body = draft["body"].as_str().unwrap_or("").trim();
+            if body.is_empty() {
+                record_policy_skip(id, "Empty reply draft.");
+                continue;
+            }
+            accepted_drafts += 1;
+            if accepted_drafts > 3 {
+                record_policy_skip(id, "Draft reply cap (3) reached for this run.");
+            }
+        }
+    }
+
+    if let Some(raw_fus) = raw_json["followUps"].as_array() {
+        let mut accepted_fus = 0usize;
+        for fu in raw_fus {
+            let id = fu["messageId"].as_str().unwrap_or("").trim();
+            if !by_id.contains_key(id) {
+                ignored_unknown_id_count += 1;
+                continue;
+            }
+            let kind = fu["kind"].as_str().unwrap_or("");
+            if !matches!(kind, "draft" | "open" | "flag-attachment") {
+                record_policy_skip(id, "Unsupported follow-up action type.");
+                continue;
+            }
+            accepted_fus += 1;
+            if accepted_fus > 4 {
+                record_policy_skip(id, "Follow-up cap (4) reached for this run.");
+            }
+        }
+    }
+
+    let mut model_skip_reasons: BTreeMap<&str, String> = BTreeMap::new();
+    if let Some(raw_skipped) = raw_json["skipped"].as_array() {
+        for item in raw_skipped.iter().take(40) {
+            let id = item["messageId"].as_str().unwrap_or("").trim();
+            if !by_id.contains_key(id) {
+                if !id.is_empty() {
+                    ignored_unknown_id_count += 1;
+                }
+                continue;
+            }
+            let reason = clean_collapsed(item["reason"].as_str().unwrap_or(""), 200);
+            if !reason.is_empty() {
+                if let Some(msg) = by_id.get(id) {
+                    model_skip_reasons
+                        .entry(msg.id.as_str())
+                        .or_insert(reason);
+                }
+            }
+        }
+    }
+
+    let mut matched = Vec::new();
+    let mut skipped = Vec::new();
+    let mut matched_ids: HashSet<&str> = HashSet::new();
+    let mut skipped_ids: HashSet<&str> = HashSet::new();
+
+    for m in scoped {
+        if let Some(msg_actions) = actions_by_id.remove(m.id.as_str()) {
+            matched_ids.insert(m.id.as_str());
+            matched.push(json!({
+                "messageId": m.id,
+                "accountId": m.account_id,
+                "from": m.from,
+                "subject": m.subject,
+                "date": m.date,
+                "folderPath": m.folder_path,
+                "actions": msg_actions,
+            }));
+        }
+    }
+
+    for (id, reason) in policy_skips {
+        if let Some(m) = by_id.get(id) {
+            skipped_ids.insert(m.id.as_str());
+            skipped.push(json!({
+                "messageId": m.id,
+                "accountId": m.account_id,
+                "from": m.from,
+                "subject": m.subject,
+                "date": m.date,
+                "reason": reason,
+            }));
+        }
+    }
+
+    for m in scoped {
+        if matched_ids.contains(m.id.as_str()) || skipped_ids.contains(m.id.as_str()) {
+            continue;
+        }
+        let reason = model_skip_reasons
+            .get(m.id.as_str())
+            .cloned()
+            .unwrap_or_else(|| "No move, draft, or follow-up proposed for this message.".to_owned());
+        skipped.push(json!({
+            "messageId": m.id,
+            "accountId": m.account_id,
+            "from": m.from,
+            "subject": m.subject,
+            "date": m.date,
+            "reason": reason,
+        }));
+    }
+
+    (matched, skipped, ignored_unknown_id_count)
+}
 
 struct ActiveSkill(SkillSlot);
 
@@ -1359,21 +1678,53 @@ pub fn execute_skill(
     cfg: &AiConfig,
     params: &Value,
 ) -> Result<Value, (String, String)> {
+    if params["action"].as_str() == Some("cancelDryRun") {
+        return Ok(cancel_dry_run_request(ai_dir, params));
+    }
     let skill_id = params["skillId"].as_str().unwrap_or("").trim();
     if skill_id.is_empty() {
         return Err(("ai-error".into(), "A skill id is required.".into()));
     }
+    let dry_run = params["dryRun"].as_bool() == Some(true);
     let scheduled = params["source"].as_str() == Some("schedule");
-    let run_mode = if scheduled { "scheduled" } else { "on_demand" };
+    if scheduled && dry_run {
+        return Err((
+            "ai-error".into(),
+            "Scheduled runs cannot use dry-run mode.".into(),
+        ));
+    }
+    let dry_req_id = if dry_run {
+        params["reqId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("dry-{}", Uuid::new_v4().simple()))
+    } else {
+        String::new()
+    };
+    let run_mode = if dry_run {
+        "dry_run"
+    } else if scheduled {
+        "scheduled"
+    } else {
+        "on_demand"
+    };
     let schedule_state = if scheduled { "fired" } else { "disabled" };
-    let trigger_source = if scheduled { "scheduled" } else { "manual" };
+    let trigger_source = if dry_run {
+        "dry_run"
+    } else if scheduled {
+        "scheduled"
+    } else {
+        "manual"
+    };
     let slot = ActiveSkill::acquire(ai_dir, skill_id);
     let (skill, schedule) = {
         let _guard = AgentStore::lock();
         let Some(skill) = skill_by_id(ai_dir, skill_id) else {
             return Err(("ai-error".into(), "That skill is not on this host.".into()));
         };
-        let schedule = if scheduled {
+        let schedule = if scheduled && !dry_run {
             AgentStore::load(ai_dir)
                 .schedules
                 .into_iter()
@@ -1385,6 +1736,25 @@ pub fn execute_skill(
     };
 
     let blocked = |reason: &str, message: &str, code: Option<&str>| {
+        if dry_run {
+            let mut reply = json!({
+                "accepted": false,
+                "dryRun": true,
+                "reqId": dry_req_id,
+                "skillId": skill_id,
+                "name": skill.name,
+                "runMode": run_mode,
+                "schedule": schedule_state,
+                "triggerSource": trigger_source,
+                "status": "not_started",
+                "reason": reason,
+                "error": message,
+            });
+            if let Some(code) = code {
+                reply["errorCode"] = json!(code);
+            }
+            return Ok(reply);
+        }
         let _guard = AgentStore::lock();
         let mut store = AgentStore::load(ai_dir);
         let at = now_iso();
@@ -1448,6 +1818,10 @@ pub fn execute_skill(
         if let Err(err) = verify_automatic_consent(host, ai_dir, cfg) {
             return blocked("consent_required", &err, Some(CONSENT_REQUIRED_CODE));
         }
+    } else if dry_run {
+        if let Err(err) = verify_manual_skill_consent(host, ai_dir, cfg) {
+            return blocked("consent_required", &err, Some(CONSENT_REQUIRED_CODE));
+        }
     }
     let Some(_slot) = slot else {
         return blocked(
@@ -1475,6 +1849,15 @@ pub fn execute_skill(
         }
     }
 
+    let max_messages = if dry_run {
+        params["limit"]
+            .as_u64()
+            .unwrap_or(20)
+            .clamp(1, 24) as usize
+    } else {
+        24
+    };
+
     let mut scoped = if skill.person {
         if person.is_empty() {
             return blocked(
@@ -1483,14 +1866,14 @@ pub fn execute_skill(
                 None,
             );
         }
-        mailbox::person_messages(profile_dir, &person, 24)
+        mailbox::person_messages(profile_dir, &person, max_messages)
     } else {
-        mailbox::inbox_messages(profile_dir, 24)
+        mailbox::inbox_messages(profile_dir, max_messages)
     };
     if let Some(sel) = selected {
         if !scoped.iter().any(|m| m.id == sel.id) {
             scoped.insert(0, sel);
-            scoped.truncate(24);
+            scoped.truncate(max_messages);
         }
     }
     if scoped.is_empty() {
@@ -1508,8 +1891,18 @@ pub fn execute_skill(
         ""
     };
     let brain = BrainStore::load(ai_dir);
+    let skipped_shape = if dry_run {
+        ",\"skipped\":[{\"messageId\":string,\"reason\":string}]"
+    } else {
+        ""
+    };
+    let dry_run_guidance = if dry_run {
+        " For dry-run preview, list every message with no proposed move, draft, or follow-up in skipped with a short reason."
+    } else {
+        ""
+    };
     let system_prompt = format!(
-        "You are the local Morrow Mail assistant. Use only the JSON in the user message. Never invent messages, people, or events. Never send mail. Drafts and moves are proposals the user will review. Reply with JSON only, no markdown. Shape: {{\"title\":string,\"summary\":string,\"sections\":[{{\"title\":string,\"items\":[string]}}],\"drafts\":[{{\"messageId\":string,\"to\":string,\"subject\":string,\"body\":string}}],\"moves\":[{{\"messageId\":string,\"labelName\":string,\"reason\":string}}],\"followUps\":[{{\"messageId\":string,\"kind\":\"draft\"|\"open\"|\"flag-attachment\",\"label\":string,\"body\":string}}]}}. {}",
+        "You are the local Morrow Mail assistant. Use only the JSON in the user message. Never invent messages, people, or events. Never send mail. Drafts and moves are proposals the user will review. Reply with JSON only, no markdown. Shape: {{\"title\":string,\"summary\":string,\"sections\":[{{\"title\":string,\"items\":[string]}}],\"drafts\":[{{\"messageId\":string,\"to\":string,\"subject\":string,\"body\":string}}],\"moves\":[{{\"messageId\":string,\"labelName\":string,\"reason\":string}}],\"followUps\":[{{\"messageId\":string,\"kind\":\"draft\"|\"open\"|\"flag-attachment\",\"label\":string,\"body\":string}}]{skipped_shape}}}. {}{dry_run_guidance}",
         if skill.moves {
             "movesAllowed is true. You may propose moves. Do not claim anything was moved."
         } else {
@@ -1563,7 +1956,9 @@ pub fn execute_skill(
         }
     }
 
-    let model_res = chat_completions(
+    let dry_guard = dry_run.then(|| ActiveDryRunGuard::register(ai_dir, &dry_req_id, skill_id));
+    let extra_cancel = dry_guard.as_ref().map(|g| Arc::clone(&g.flag));
+    let model_res = chat_completions_with_cancel(
         host,
         cfg,
         vec![
@@ -1571,7 +1966,9 @@ pub fn execute_skill(
             json!({ "role": "user", "content": input.to_string() }),
         ],
         0.2,
+        extra_cancel,
     );
+    drop(dry_guard);
 
     if scheduled {
         let latest_cfg = load_ai_config(host, ai_dir);
@@ -1590,6 +1987,26 @@ pub fn execute_skill(
                 "reason": "cancelled",
             }));
         }
+    } else if dry_run {
+        let latest_cfg = load_ai_config(host, ai_dir);
+        if matches!(&model_res, Err(err) if err == CANCELLED_ERR) {
+            return Ok(json!({
+                "accepted": false,
+                "dryRun": true,
+                "reqId": dry_req_id,
+                "skillId": skill_id,
+                "name": skill.name,
+                "runMode": run_mode,
+                "schedule": schedule_state,
+                "triggerSource": trigger_source,
+                "status": "cancelled",
+                "reason": "cancelled",
+                "error": "Test run cancelled.",
+            }));
+        }
+        if let Err(consent_err) = verify_manual_skill_consent(host, ai_dir, &latest_cfg) {
+            return blocked("consent_required", &consent_err, Some(CONSENT_REQUIRED_CODE));
+        }
     }
 
     let model_res = model_res.and_then(|t| extract_json(&t));
@@ -1604,6 +2021,33 @@ pub fn execute_skill(
             }
             let normalized =
                 normalize_skill_result(&raw_json, &skill.name, skill.moves, &accounts_map);
+            if dry_run {
+                let (matched, skipped, ignored_unknown_id_count) =
+                    build_dry_run_preview(&raw_json, &skill, &scoped, &normalized);
+                let latest_cfg = load_ai_config(host, ai_dir);
+                let automatic_consent_ready =
+                    verify_automatic_consent(host, ai_dir, &latest_cfg).is_ok();
+                return Ok(json!({
+                    "accepted": true,
+                    "dryRun": true,
+                    "reqId": dry_req_id,
+                    "skillId": skill_id,
+                    "name": skill.name,
+                    "runMode": "dry_run",
+                    "schedule": schedule_state,
+                    "triggerSource": trigger_source,
+                    "status": "preview",
+                    "evaluatedCount": scoped.len(),
+                    "matched": matched,
+                    "skipped": skipped,
+                    "ignoredUnknownIdCount": ignored_unknown_id_count,
+                    "automaticConsentReady": automatic_consent_ready,
+                    "title": normalized["title"],
+                    "summary": normalized["summary"],
+                    "note": note,
+                    "sections": normalized["sections"],
+                }));
+            }
             let run_id = format!("run-{}", Uuid::new_v4().simple());
             let at = now_iso();
             let mut created_proposals = Vec::new();
@@ -1694,6 +2138,21 @@ pub fn execute_skill(
             Ok(result)
         }
         Err(err) => {
+            if dry_run {
+                return Ok(json!({
+                    "accepted": false,
+                    "dryRun": true,
+                    "reqId": dry_req_id,
+                    "skillId": skill_id,
+                    "name": skill.name,
+                    "runMode": "dry_run",
+                    "schedule": schedule_state,
+                    "triggerSource": trigger_source,
+                    "status": "failed",
+                    "reason": "execution_failed",
+                    "error": err,
+                }));
+            }
             let guard = AgentStore::lock();
             let mut store = AgentStore::load(ai_dir);
             store.remember_run(json!({
