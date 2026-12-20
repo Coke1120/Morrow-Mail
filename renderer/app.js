@@ -26546,18 +26546,11 @@ function mailShortcutContext(event) {
   const menu = $("organize-menu");
   const top = topOpenDialog();
   const target = event && event.target;
-  const readerEl = $("reader");
-  const activeEl = typeof document === "object" && document ? document.activeElement : null;
   let textSelected = false;
   if (typeof window.getSelection === "function") {
     const selection = window.getSelection();
     textSelected = !!(selection && selection.isCollapsed === false && String(selection));
   }
-  let readerFocused = false;
-  if (!isReaderWindow() && !target?.closest?.("#message-list, .message-row") && readerEl && typeof readerEl.contains === "function") {
-    try { readerFocused = !!(activeEl && readerEl.contains(activeEl)); } catch {}
-  }
-  const inReader = !isReaderWindow() && (!!target?.closest?.("#reader") || readerFocused);
   const selection = shellDeleteSelection();
   const openTarget = mailShortcutTarget();
   const deleteTargets = selection === null ? (openTarget ? [openTarget] : []) : selection;
@@ -26572,7 +26565,7 @@ function mailShortcutContext(event) {
     composeWindow: typeof isComposeWindow === "function" && isComposeWindow(),
     translateWindow: typeof isTranslateWindow === "function" && isTranslateWindow(),
     mailOpen: !!openTarget,
-    deleteAvailable: !inReader && (selection === null ? !!openTarget : selection.length > 0) && !trashBlocked,
+    deleteAvailable: (selection === null ? !!openTarget : selection.length > 0) && !trashBlocked,
     view: state.view,
     textSelected: textSelected,
   };

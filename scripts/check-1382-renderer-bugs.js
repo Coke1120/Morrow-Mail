@@ -38,7 +38,7 @@ function bootHarness(url = "https://fixture.invalid/") {
   return { dom, win, doc: win.document, run: (code) => vm.runInContext(code, ctx) };
 }
 
-function testBug1SelectionAndDeleteGuards() {
+async function testBug1SelectionAndDeleteGuards() {
   const h = bootHarness();
   try {
     h.run(`
@@ -46,15 +46,22 @@ function testBug1SelectionAndDeleteGuards() {
       state.accounts = [{ id: "a1", email: "me@a.test", platform: "imap", bodyEpoch: 1, folders: [{ id: "INBOX", name: "Inbox" }] }];
       state.accountId = "a1";
       state.folderId = "INBOX";
+      state.prefs.conversation = false;
+      state.prefs.mailView = { layout: "right" };
       state.emails = [
-        { id: "m1", accountId: "a1", folderId: "INBOX", subject: "One", bodyEpoch: 1, textBody: "Alpha body" },
-        { id: "m2", accountId: "a1", folderId: "INBOX", subject: "Two", bodyEpoch: 1, textBody: "Beta body" },
+        { id: "m1", accountId: "a1", folderId: "INBOX", subject: "One", from: "alice@a.test", bodyEpoch: 1, textBody: "Alpha body", bodyComplete: true },
+        { id: "m2", accountId: "a1", folderId: "INBOX", subject: "Two", from: "bob@a.test", bodyEpoch: 1, textBody: "Beta body", bodyComplete: true },
       ];
-      state.email = state.emails[0];
+      state.email = null;
+      state.thread = [];
       state.selectedIds = [];
       state.selectionAnchor = "";
       globalThis.__deleted = 0;
-      call = async (ch) => {
+      call = async (ch, payload) => {
+        if (ch === "mail:openEmail") {
+          const email = state.emails.find(row => row.id === payload?.emailId);
+          return { email: email ? { ...email } : null, threadMessages: [] };
+        }
         if (ch === "mail:delete" || ch === "mail:deleteBatch") globalThis.__deleted += 1;
         return {};
       };
@@ -71,7 +78,23 @@ function testBug1SelectionAndDeleteGuards() {
       return ev;
     };
 
-    // #reader target: Cmd+A and Ctrl+A must NOT preventDefault or select list; Backspace/Delete must NOT trigger "delete".
+    // (a) Open via real openMessage() so #reader > h2 receives focus:
+    //     Cmd/Ctrl+A must NOT hijack list selection, while Delete/Backspace with no selection STILL returns "delete".
+    await h.run(`openMessage("m1", true)`);
+    const focusedIsHeading = h.run(`document.activeElement === document.querySelector("#reader > h2")`);
+    assert.equal(focusedIsHeading, true, "real openMessage() must focus #reader > h2");
+
+    for (const mod of [{ metaKey: true }, { ctrlKey: true }]) {
+      const res = sendKey(`document.querySelector("#reader > h2")`, "a", mod);
+      assert.equal(res.prevented, false, "Cmd/Ctrl+A on focused #reader > h2 must allow native selection");
+      assert.deepEqual(Array.from(res.selected), [], "Cmd/Ctrl+A on focused #reader > h2 must not select message list");
+    }
+    for (const k of ["Backspace", "Delete"]) {
+      const res = sendKey(`document.querySelector("#reader > h2")`, k);
+      assert.equal(res.action, "delete", `${k} on focused #reader > h2 with no selection must return "delete"`);
+    }
+
+    // Also verify child content inside #reader behaves the same way when no text is selected.
     const reader = h.doc.getElementById("reader");
     const readerChild = h.doc.createElement("p");
     readerChild.textContent = "Email body text";
@@ -83,31 +106,62 @@ function testBug1SelectionAndDeleteGuards() {
     }
     for (const k of ["Backspace", "Delete"]) {
       const res = sendKey(`document.querySelector("#reader p")`, k);
-      assert.equal(res.action, "", `${k} inside #reader must not trigger delete`);
+      assert.equal(res.action, "delete", `${k} inside #reader with no selection must return "delete"`);
     }
 
-    // #organize-menu open: Cmd/Ctrl+A must not hijack; Backspace/Delete must not delete.
-    let orgMenu = h.doc.getElementById("organize-menu");
-    if (!orgMenu) {
-      orgMenu = h.doc.createElement("div");
-      orgMenu.id = "organize-menu";
-      orgMenu.setAttribute("role", "menu");
-      h.doc.body.appendChild(orgMenu);
+    // (b) Non-collapsed selection inside #reader must block Backspace/Delete.
+    h.run(`(() => {
+      globalThis.__origGetSelection = window.getSelection;
+      const node = document.querySelector("#reader p");
+      window.getSelection = () => ({ isCollapsed: false, anchorNode: node, toString: () => "Email body" });
+    })()`);
+    try {
+      for (const k of ["Backspace", "Delete"]) {
+        const res = sendKey(`document.querySelector("#reader p")`, k);
+        assert.equal(res.action, "", `${k} inside #reader with non-collapsed selection must return ""`);
+      }
+    } finally {
+      h.run(`window.getSelection = globalThis.__origGetSelection;`);
     }
-    orgMenu.hidden = false;
-    const orgRes = sendKey(`document.body`, "a", { metaKey: true });
-    assert.equal(orgRes.prevented, false, "Cmd+A with #organize-menu open must not hijack");
-    assert.deepEqual(Array.from(orgRes.selected), []);
-    assert.equal(sendKey(`document.body`, "Backspace").action, "");
-    orgMenu.hidden = true;
+
+    // (c) Open menus/popovers must block both Cmd/Ctrl+A and Delete/Backspace.
+    const assertMenuBlocked = (label) => {
+      for (const mod of [{ metaKey: true }, { ctrlKey: true }]) {
+        const res = sendKey(`document.body`, "a", mod);
+        assert.equal(res.prevented, false, `Cmd/Ctrl+A with ${label} open must not hijack`);
+        assert.deepEqual(Array.from(res.selected), [], `Cmd/Ctrl+A with ${label} open must not select message list`);
+      }
+      for (const k of ["Backspace", "Delete"]) {
+        assert.equal(sendKey(`document.body`, k).action, "", `${k} with ${label} open must be blocked`);
+      }
+    };
+
+    for (const menuId of ["organize-menu", "mail-view-menu", "mail-column-menu"]) {
+      let menuEl = h.doc.getElementById(menuId);
+      const created = !menuEl;
+      if (created) {
+        menuEl = h.doc.createElement("div");
+        menuEl.id = menuId;
+        menuEl.setAttribute("role", "menu");
+        h.doc.body.appendChild(menuEl);
+      }
+      const prevHidden = menuEl.hidden;
+      menuEl.hidden = false;
+      try {
+        assertMenuBlocked(`#${menuId}`);
+      } finally {
+        menuEl.hidden = prevHidden;
+        if (created) menuEl.remove();
+      }
+    }
 
     // .compact-menu:popover-open fallback via morrowCompactMail.hasOpenPanel
     h.run(`window.morrowCompactMail = { hasOpenPanel: () => true };`);
-    const compactRes = sendKey(`document.body`, "a", { metaKey: true });
-    assert.equal(compactRes.prevented, false, "Cmd+A with open compact popover must not hijack");
-    assert.deepEqual(Array.from(compactRes.selected), []);
-    assert.equal(sendKey(`document.body`, "Delete").action, "");
-    h.run(`window.morrowCompactMail = { hasOpenPanel: () => false };`);
+    try {
+      assertMenuBlocked("morrowCompactMail.hasOpenPanel()");
+    } finally {
+      h.run(`window.morrowCompactMail = { hasOpenPanel: () => false };`);
+    }
 
     // Native :popover-open element (without morrowCompactMail)
     h.run(`(() => {
@@ -115,10 +169,11 @@ function testBug1SelectionAndDeleteGuards() {
       globalThis.__origQs = origQs;
       document.querySelector = (sel) => sel === ".compact-menu:popover-open" ? document.body : origQs(sel);
     })()`);
-    const popRes = sendKey(`document.body`, "a", { ctrlKey: true });
-    assert.equal(popRes.prevented, false, "Ctrl+A with .compact-menu:popover-open must not hijack");
-    assert.equal(sendKey(`document.body`, "Backspace").action, "");
-    h.run(`document.querySelector = globalThis.__origQs;`);
+    try {
+      assertMenuBlocked(".compact-menu:popover-open");
+    } finally {
+      h.run(`document.querySelector = globalThis.__origQs;`);
+    }
 
     // Open <dialog>: must not hijack Cmd+A
     const dlg = h.doc.createElement("dialog");
@@ -279,7 +334,7 @@ async function testBug3SelectFolderCrossAccountFilterReset() {
 }
 
 (async () => {
-  testBug1SelectionAndDeleteGuards();
+  await testBug1SelectionAndDeleteGuards();
   testBug2RemoteImageSrcsParity();
   await testBug3SelectFolderCrossAccountFilterReset();
   console.log("check-1382-renderer-bugs: ok");
