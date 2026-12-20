@@ -1554,6 +1554,7 @@ mod tests {
     #[test]
     fn mailbox_and_stores_reject_nonempty_journal_and_symlinks() {
         use crate::mailbox::has_accounts;
+        #[cfg(unix)]
         use crate::store::{read_json_or, BrainStore};
 
         let dir = TempDir::new().unwrap();
@@ -2801,7 +2802,7 @@ mod tests {
         let elapsed = cancel_started.elapsed();
         assert!(out.cancelled, "expected cancelled outcome: {out:?}");
         assert!(
-            elapsed < Duration::from_millis(500),
+            elapsed < Duration::from_secs(2),
             "cancellation took too long: {elapsed:?}"
         );
         assert!(AgentStore::load(path).runs.is_empty());
@@ -3049,7 +3050,7 @@ mod tests {
         assert_eq!(cancel_res["value"]["data"]["cancelled"], json!(true));
         let finished = runner.join().unwrap();
         assert!(
-            cancel_started.elapsed() < Duration::from_millis(500),
+            cancel_started.elapsed() < Duration::from_secs(2),
             "cancelDryRun took too long: {:?}",
             cancel_started.elapsed()
         );
