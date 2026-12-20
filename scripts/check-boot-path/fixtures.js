@@ -26,6 +26,7 @@ function mailbox(run) {
   run("check-gmail-mail-api-ui.js");
   run("check-r10-w1-s2-ui-fixes.js");
   run("check-r11-w2-renderer-ui-fixes.js");
+  run("check-1382-renderer-bugs.js");
   run("check-r15-w1a-attachment-preview-ux.js");
   run("check-mime-decode-rust.js", 0);
   run("check-rust-mail-protocol-parse.cjs", 0);
