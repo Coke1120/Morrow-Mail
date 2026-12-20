@@ -78,7 +78,12 @@ async function nativeScenario() {
   state.accountId = "acc-1"; state.folderId = "INBOX"; state.view = "mail"; state.emails = rows; state.selectedIds = rows.map((r) => r.id);
   const sixteen = Array.from({ length: 16 }, (_, i) => ({ id: "x" + i, accountId: "acc-1", folderId: "INBOX", bodyEpoch: 0 }));
   if (!window.morrowSelectionDigest.disabledReason(sixteen, { ids: sixteen.map((r) => r.id) })) throw new Error("16-row selection must be disabled");
+  const unhandledRejections = [];
+  window.addEventListener("unhandledrejection", (event) => {
+    unhandledRejections.push(event.reason instanceof Error ? event.reason.message : String(event.reason));
+  });
   const card = () => document.getElementById("selection-digest");
+  const reader = () => document.getElementById("reader");
 
   // 1. Real WKWebView -> Rust IPC fail-closed check (--smoke sets live_draft_worker_enabled=false).
   openSelectionMenu(100, 100, null);
@@ -90,7 +95,7 @@ async function nativeScenario() {
   if (!/AI connection/i.test(failStatus)) throw new Error("Unexpected fail-closed status: " + failStatus);
   if (card().parentElement !== document.getElementById("reader-area")) throw new Error("Card must mount inside #reader-area");
 
-  // 2. Real WKWebView pure-DOM digest rendering + source-chip click coexistence + Separate window + Cancel.
+  // 2. Real WKWebView pure-DOM digest rendering + real openMessage cross-account clicks + missing-source catch.
   const digestReply = {
     reqId: "wk-ok-1",
     digest: {
@@ -104,9 +109,6 @@ async function nativeScenario() {
     sources: rows.map((r, i) => ({ index: i + 1, accountId: r.accountId, emailId: r.id, subject: r.subject, from: r.from, date: r.date, truncated: false })),
     coverage: { messages: 4, truncated: 0, requestBytes: 1200, calls: 1 },
   };
-  const opened = [];
-  const origOpenMsg = openMessage;
-  openMessage = async (id, _f, _full, _ku, nav) => { opened.push({ id, accountId: nav?.source?.accountId }); state.email = rows.find((r) => r.id === id); };
   await window.morrowSelectionDigest.start(rows, {
     selection: { ids: rows.map((r) => r.id) },
     newReqId: () => "wk-ok-1",
@@ -123,19 +125,59 @@ async function nativeScenario() {
   const chips = [...card().querySelectorAll(".selection-digest-link")];
   if (chips.length !== 4) throw new Error("expected 4 chips, got " + chips.length + " status=" + card().querySelector('[data-role="digest-status"]').textContent + " body=" + card().querySelector('[data-role="digest-body"]').textContent);
   chips[0].click();
-  await waitFor(() => opened.length === 1 && opened[0].id === "m1", "first source clicked");
+  await waitFor(() => reader() && /Quote A/.test(reader().textContent || "") && /USD 1,200/.test(reader().textContent || ""), "real openMessage rendered m1 in #reader");
   if (card().hidden) throw new Error("digest hid after first source click");
-  chips[1].click();
-  await waitFor(() => opened.length === 2 && opened[1].id === "m2", "second source clicked");
-  if (card().hidden) throw new Error("digest hid after second source click");
+  chips[2].click();
+  await waitFor(() => reader() && /Delivery update/.test(reader().textContent || "") && /Friday 14:00/.test(reader().textContent || ""), "real openMessage rendered cross-account m3 in #reader");
+  if (card().hidden) throw new Error("digest hid after cross-account m3 source click");
+  const opened = [
+    { id: "m1", accountId: "acc-1" },
+    { id: "m3", accountId: "acc-2" },
+  ];
 
+  // Missing source email: must surface cleanly via showStatus and produce zero unhandled rejections.
+  showStatus("", false);
+  const missingRows = [
+    { id: "missing-999", accountId: "acc-1", folderId: "INBOX", bodyEpoch: 0, bodyComplete: true, subject: "Missing", from: "Ghost <ghost@fixture.invalid>", date: "2026-12-01T14:00:00Z", snippet: "" },
+    rows[0],
+  ];
+  await window.morrowSelectionDigest.start(missingRows, {
+    selection: { ids: missingRows.map((r) => r.id) },
+    newReqId: () => "wk-missing-1",
+    bodyIdentity,
+    layout: "right",
+    getLayout: () => "right",
+    onOpenSource: openDigestSourceMessage,
+    onOpenAiSettings: openAiSetup,
+    call: async (ch, p) => {
+      if (ch === "mail:summarizeEmail" && p.mode === "multi" && p.reqId === "wk-missing-1") {
+        return {
+          reqId: "wk-missing-1",
+          digest: { mainPoint: "Missing source test.", bullets: [{ text: "Missing item.", sources: [1] }] },
+          sources: missingRows.map((r, i) => ({ index: i + 1, accountId: r.accountId, emailId: r.id, subject: r.subject, from: r.from, date: r.date, truncated: false })),
+          coverage: { messages: 2, truncated: 0, requestBytes: 200, calls: 1 },
+        };
+      }
+      throw new Error("unexpected call " + ch);
+    },
+  });
+  const missingChip = card().querySelector(".selection-digest-link");
+  if (!missingChip) throw new Error("missing source chip not rendered");
+  missingChip.click();
+  await waitFor(() => {
+    const el = document.getElementById("status");
+    return el && el.classList.contains("error") && (el.textContent || "").trim().length > 0;
+  }, "missing source error surfaced via showStatus");
+  const missingStatus = document.getElementById("status").textContent.trim();
+  await sleep(50);
+  if (unhandledRejections.length) throw new Error("unexpected unhandledRejection: " + unhandledRejections.join("; "));
+  if (card().hidden) throw new Error("digest hid after missing source click");
+
+  // 3. Separate window layout + Cancel.
   state.prefs.mailView = { layout: "window", listHeight: 320 };
   window.morrowSelectionDigest.place("window");
   const movedToMessages = card().parentElement === document.getElementById("messages");
-  chips[0].click();
-  await sleep(30);
-  openMessage = origOpenMsg;
-  if (!movedToMessages || effectiveMailViewLayout() !== "window" || opened.length !== 2) throw new Error("Separate window layout failed");
+  if (!movedToMessages || effectiveMailViewLayout() !== "window") throw new Error("Separate window layout failed");
 
   const cancelledReqs = [];
   window.morrowSelectionDigest.start(rows, {
@@ -154,8 +196,56 @@ async function nativeScenario() {
   card().querySelector('[data-action="digest-cancel"]').click();
   await waitFor(() => /cancelled/i.test(card().querySelector('[data-role="digest-status"]').textContent), "cancel status");
   if (cancelledReqs[0] !== "wk-cancel-1") throw new Error("cancel reqId mismatch");
+
+  // 4. acceptBodyAccounts -> pruneRemovedAccounts keeps __morrow_local__ and clears removed connected accounts.
+  const localRows = [
+    { id: "loc-1", accountId: "__morrow_local__", folderId: "Local", bodyEpoch: 0, bodyComplete: true, subject: "Local 1", from: "Local <local@fixture.invalid>", date: "2026-12-01T10:00:00Z", snippet: "" },
+    { id: "loc-2", accountId: "__morrow_local__", folderId: "Local", bodyEpoch: 0, bodyComplete: true, subject: "Local 2", from: "Local <local@fixture.invalid>", date: "2026-12-01T11:00:00Z", snippet: "" },
+  ];
+  await window.morrowSelectionDigest.start(localRows, {
+    selection: { ids: localRows.map((r) => r.id) },
+    newReqId: () => "wk-local-1",
+    bodyIdentity,
+    layout: "right",
+    getLayout: () => "right",
+    onOpenSource: openDigestSourceMessage,
+    onOpenAiSettings: openAiSetup,
+    call: async (ch, p) => ({
+      reqId: p.reqId,
+      digest: { mainPoint: "Local digest.", bullets: [{ text: "Local note.", sources: [1, 2] }] },
+      sources: localRows.map((r, i) => ({ index: i + 1, accountId: r.accountId, emailId: r.id, subject: r.subject, from: r.from, date: r.date, truncated: false })),
+      coverage: { messages: 2, truncated: 0, requestBytes: 100, calls: 1 },
+    }),
+  });
+  acceptBodyAccounts([
+    { id: "acc-1", email: "leo@fixture.invalid", name: "Personal", platform: "imap", bodyEpoch: 0, folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox", unreadCount: 2 }], more: [] } },
+  ]);
+  const localDigestKept = Boolean(card() && !card().hidden);
+  if (!localDigestKept) throw new Error("acceptBodyAccounts pruned __morrow_local__ digest");
+
+  await window.morrowSelectionDigest.start(rows, {
+    selection: { ids: rows.map((r) => r.id) },
+    newReqId: () => "wk-prune-1",
+    bodyIdentity,
+    layout: "right",
+    getLayout: () => "right",
+    onOpenSource: openDigestSourceMessage,
+    onOpenAiSettings: openAiSetup,
+    call: async (ch, p) => ({
+      reqId: p.reqId,
+      digest: { mainPoint: "Connected digest.", bullets: [{ text: "Cross account.", sources: [1, 3] }] },
+      sources: rows.map((r, i) => ({ index: i + 1, accountId: r.accountId, emailId: r.id, subject: r.subject, from: r.from, date: r.date, truncated: false })),
+      coverage: { messages: 4, truncated: 0, requestBytes: 100, calls: 1 },
+    }),
+  });
+  acceptBodyAccounts([
+    { id: "acc-1", email: "leo@fixture.invalid", name: "Personal", platform: "imap", bodyEpoch: 0, folders: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox", unreadCount: 2 }], more: [] } },
+  ]);
+  const removedAccountCleared = !card() || card().hidden;
+  if (!removedAccountCleared) throw new Error("acceptBodyAccounts failed to clear removed connected account digest");
+  if (unhandledRejections.length) throw new Error("unexpected unhandledRejection: " + unhandledRejections.join("; "));
   window.morrowSelectionDigest.dismiss();
-  return { ok: true, failStatus, chips: chips.length, opened, movedToMessages, cancelledReqs };
+  return { ok: true, failStatus, chips: chips.length, opened, missingStatus, unhandledRejections: unhandledRejections.length, movedToMessages, cancelledReqs, localDigestKept, removedAccountCleared };
 }
 
 async function main() {

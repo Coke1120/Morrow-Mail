@@ -1,6 +1,6 @@
 (function () {
   "use strict";
-  const MIN_ITEMS = 2, MAX_ITEMS = 15, LOCAL_ACCOUNT_ID = "__local__", CARD_ID = "selection-digest";
+  const MIN_ITEMS = 2, MAX_ITEMS = 15, LOCAL_ACCOUNT_ID = "__morrow_local__", CARD_ID = "selection-digest";
   let state = null, seq = 0;
 
   const makeReqId = () => globalThis.crypto?.randomUUID

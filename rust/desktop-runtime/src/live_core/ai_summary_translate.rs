@@ -2526,11 +2526,6 @@ pub(crate) fn handle_translate_cancel<E: PlatformEffects>(
     payload: &Value,
 ) -> Value {
     core.with_state(|state| state.live_reads += 1);
-    if payload.get("mode").and_then(Value::as_str) == Some("multi") {
-        return json!({
-            "value": super::error_envelope("summary-invalid", "Use Summarize selected for multi-message digests.")
-        });
-    }
     let req_id = payload["reqId"].as_str().unwrap_or_default();
     if req_id.is_empty() {
         return json!({ "value": { "success": true, "data": true, "cancelled": false } });

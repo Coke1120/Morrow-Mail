@@ -781,7 +781,8 @@ function openDigestSourceMessage(source) {
     return;
   }
   if (state.view !== "mail" && typeof setView === "function") setView("mail");
-  openMessage(seed.messageId, true, false, false, { source: { id: seed.messageId, accountId: seed.accountId } });
+  openMessage(seed.messageId, true, false, false, { source: { id: seed.messageId, accountId: seed.accountId } })
+    .catch(error => showStatus(error instanceof Error ? error.message : String(error), true));
 }
 
 function appendSelectionDigestAction(menu, messages, selection, current) {
@@ -19800,6 +19801,7 @@ function pumpBodyRefreshes() {
 function acceptBodyAccounts(accounts) {
   const previous = new Map(state.accounts.map(account => [account.id, account.bodyEpoch || 0]));
   state.accounts = Array.isArray(accounts) ? accounts : [];
+  window.morrowSelectionDigest?.pruneRemovedAccounts?.(state.accounts.map(account => account.id));
   if (state.composeMeta) {
     syncComposeCalendarSlots();
     syncComposeReplyScope();
