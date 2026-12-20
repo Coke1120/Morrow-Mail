@@ -1,4 +1,4 @@
-use crate::store::{now_ms, parse_iso_opt, read_json_or};
+use crate::store::{now_ms, parse_iso_opt, read_json_or, read_regular_text_bounded, MAX_STORE_BYTES};
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use serde_json::{json, Value};
 use std::{
@@ -17,16 +17,27 @@ pub const CONSENT_REQUIRED_CODE: &str = "ai-consent-required";
 pub(crate) const CANCELLED_ERR: &str = "ai-request-cancelled";
 pub const AUTO_BLOCKED_MSG: &str =
     "Automatic processing is off. Choose Run background AI under Automatic processing in Settings -> AI.";
+pub const MANUAL_CONSENT_BLOCKED_MSG: &str =
+    "AI data permission is unavailable or revoked. Review AI settings in Settings -> AI.";
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
+
+fn is_cancelled(
+    cancel: Option<&Arc<AtomicBool>>,
+    extra_cancel: Option<&Arc<AtomicBool>>,
+) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        || extra_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+}
 
 async fn await_or_cancel<T, F: std::future::Future<Output = T>>(
     fut: F,
     cancel: Option<&Arc<AtomicBool>>,
+    extra_cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<T, String> {
-    let Some(flag) = cancel else {
+    if cancel.is_none() && extra_cancel.is_none() {
         return Ok(fut.await);
-    };
-    if flag.load(Ordering::Acquire) {
+    }
+    if is_cancelled(cancel, extra_cancel) {
         return Err(CANCELLED_ERR.to_owned());
     }
     tokio::pin!(fut);
@@ -37,7 +48,7 @@ async fn await_or_cancel<T, F: std::future::Future<Output = T>>(
         tokio::select! {
             biased;
             _ = tick.tick() => {
-                if flag.load(Ordering::Acquire) {
+                if is_cancelled(cancel, extra_cancel) {
                     return Err(CANCELLED_ERR.to_owned());
                 }
             }
@@ -496,6 +507,81 @@ pub fn verify_automatic_consent(
     Ok(())
 }
 
+/// Manual AI consent verification for interactive skill dry-runs.
+/// Uses bounded `O_NOFOLLOW` + `nlink == 1` reading of `<ai_dir>/ai-consent.json`,
+/// allows absent consent or non-revoked `ai-background-v1` (even when `background: false`),
+/// verifies `scopes.core == 1` + constant-time fingerprint for `scoped-ai-use-v1`/legacy records,
+/// and fails closed on revoked/disabled/corrupt/symlinked/hardlinked consent files.
+pub fn verify_manual_skill_consent(
+    host: &dyn SpokeHost,
+    ai_dir: &Path,
+    cfg: &AiConfig,
+) -> Result<(), String> {
+    if !cfg.has_key() {
+        return Err(MANUAL_CONSENT_BLOCKED_MSG.into());
+    }
+    let destination = cfg
+        .completions_url()
+        .map_err(|_| MANUAL_CONSENT_BLOCKED_MSG.to_owned())?;
+    if cfg.active_model().is_empty() {
+        return Err(MANUAL_CONSENT_BLOCKED_MSG.into());
+    }
+    let registration = if cfg.auth_mode == "chatgpt" {
+        let (active_id, _) =
+            active_chatgpt_registration(host).map_err(|_| MANUAL_CONSENT_BLOCKED_MSG.to_owned())?;
+        Value::String(active_id)
+    } else {
+        Value::String(String::new())
+    };
+    let raw = read_regular_text_bounded(&ai_dir.join("ai-consent.json"), MAX_STORE_BYTES)
+        .map_err(|_| MANUAL_CONSENT_BLOCKED_MSG.to_owned())?;
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let consent: Value =
+        serde_json::from_str(&raw).map_err(|_| MANUAL_CONSENT_BLOCKED_MSG.to_owned())?;
+    if !consent.is_object() {
+        return Err(MANUAL_CONSENT_BLOCKED_MSG.into());
+    }
+    if consent["revoked"].as_bool() == Some(true) || consent["manual"].as_bool() == Some(false) {
+        return Err(MANUAL_CONSENT_BLOCKED_MSG.into());
+    }
+    let format = consent["format"].as_str().unwrap_or("");
+    if format == "ai-background-v1" {
+        if let Some(core_val) = consent.pointer("/scopes/core") {
+            if core_val.as_u64() != Some(1) {
+                return Err(MANUAL_CONSENT_BLOCKED_MSG.into());
+            }
+        }
+        return Ok(());
+    }
+    let legacy_version = consent["version"].as_u64();
+    let requires_scoped_check = format == "scoped-ai-use-v1"
+        || (format.is_empty() && matches!(legacy_version, Some(1..=4)));
+    if !requires_scoped_check {
+        return Err(MANUAL_CONSENT_BLOCKED_MSG.into());
+    }
+    if consent["manual"].as_bool() != Some(true) || consent["scopes"]["core"].as_u64() != Some(1) {
+        return Err(MANUAL_CONSENT_BLOCKED_MSG.into());
+    }
+    let Some(fp) = consent["fingerprint"]
+        .as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    else {
+        return Err(MANUAL_CONSENT_BLOCKED_MSG.into());
+    };
+    let tag = if format.is_empty() {
+        json!(legacy_version.unwrap_or(1))
+    } else {
+        json!("scoped-ai-use-v1")
+    };
+    let expected = consent_fingerprint(tag, cfg, &destination, &registration);
+    if !ct_eq(fp.as_bytes(), expected.as_bytes()) {
+        return Err(MANUAL_CONSENT_BLOCKED_MSG.into());
+    }
+    Ok(())
+}
+
 fn extract_responses_output_text(resp: &Value) -> String {
     if let Some(text) = resp.get("output_text").and_then(Value::as_str) {
         if !text.is_empty() {
@@ -630,6 +716,16 @@ pub fn chat_completions(
     messages: Vec<Value>,
     temperature: f32,
 ) -> Result<String, String> {
+    chat_completions_with_cancel(host, cfg, messages, temperature, None)
+}
+
+pub fn chat_completions_with_cancel(
+    host: &dyn SpokeHost,
+    cfg: &AiConfig,
+    messages: Vec<Value>,
+    temperature: f32,
+    extra_cancel: Option<Arc<AtomicBool>>,
+) -> Result<String, String> {
     let url = cfg.completions_url()?;
     let is_chatgpt = cfg.auth_mode == "chatgpt";
     let bearer_token = if is_chatgpt {
@@ -645,7 +741,7 @@ pub fn chat_completions(
         return Err("Model id is required.".into());
     }
     let cancel = host.active_request_cancellation();
-    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+    if is_cancelled(cancel.as_ref(), extra_cancel.as_ref()) {
         return Err(CANCELLED_ERR.to_owned());
     }
 
@@ -697,11 +793,13 @@ pub fn chat_completions(
         if is_chatgpt {
             req = req.header("accept", "text/event-stream, application/json");
         }
-        let resp = await_or_cancel(req.send(), cancel.as_ref())
+        let resp = await_or_cancel(req.send(), cancel.as_ref(), extra_cancel.as_ref())
             .await?
             .map_err(|e| format!("AI request failed: {e}"))?;
         let status = resp.status();
-        let bytes = await_or_cancel(read_bounded_bytes(resp), cancel.as_ref()).await??;
+        let bytes =
+            await_or_cancel(read_bounded_bytes(resp), cancel.as_ref(), extra_cancel.as_ref())
+                .await??;
         if !status.is_success() {
             let lossy = String::from_utf8_lossy(&bytes);
             let preview: String = lossy.chars().take(240).collect();
