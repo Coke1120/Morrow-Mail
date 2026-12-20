@@ -4021,6 +4021,48 @@ button.chip[aria-pressed="true"] {
   transition: opacity 110ms var(--ease-out), transform 110ms var(--ease-out), display 110ms allow-discrete;
 }
 
+.sender-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-top: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2, var(--surface));
+}
+
+.sender-filter-bar[hidden] {
+  display: none;
+}
+
+.sender-filter-label {
+  margin: 0;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sender-filter-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.sender-filter-actions button {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
 .selection-bar[hidden] {
   display: none;
   opacity: 0;

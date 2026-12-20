@@ -54,7 +54,8 @@ function fixture(t) {
 test("row menu captures the clicked account/message, has ordered capabilities and restores keyboard focus", async t => {
   const f = fixture(t); f.open(); await tick();
   assert.deepEqual([...f.document.querySelectorAll('#organize-menu [role="menuitem"]')].map(node => node.textContent),
-    ['Move to folder…','Move / Copy to other mailbox…','Labels…','Mark as read','Star','Move to trash','Archive','Save original EML…','Mark as spam…','Block sender…']);
+    ['Move to folder…','Move / Copy to other mailbox…','Labels…','Mark as read','Star','Move to trash','Archive','Save original EML…','More from this sender','Mark as spam…','Block sender…']);
+  assert.equal(f.action('More from this sender').disabled, false);
   assert.equal(f.action('Labels…').disabled, true);
   assert.match(f.action('Labels…').title, /uses folders/);
   assert.deepEqual(Array.from(f.ui.run('state.selectedIds')), ['selected']);
@@ -153,4 +154,28 @@ test("folder and label confirmation preserve captured owner proofs", async t => 
     await assert.rejects(pending,/mailbox changed while confirmation/);
     assert.equal(f.ui.run('review.rows[0].contextOwner.bodyEpoch'),1);
   }
+});
+
+test("More from this sender captures clicked address, disables when missing, and stays absent in Local Folders", async t => {
+  const f = fixture(t);
+  f.ui.run("loadList=async(net,off,opt)=>{hits.push({action:'loadList',senderFilter:state.senderFilter,cacheOnly:!!opt?.cacheOnly})}");
+  f.open('clicked'); await tick();
+  assert.equal(f.ui.run('state.email.id'), 'selected');
+  f.action('More from this sender').click(); await tick();
+  assert.equal(f.ui.run('state.senderFilter'), 'sender@fixture.invalid');
+  assert.equal(f.ui.run('state.email.id'), 'selected', 'filtering does not mutate open message');
+  assert.equal(f.ui.run('hits.at(-1).cacheOnly'), true);
+
+  f.ui.run("state.emails[0].from='No Address'; state.emails[0].fromAddress=''");
+  f.open('clicked'); await tick();
+  assert.equal(f.action('More from this sender').disabled, true);
+  assert.match(f.action('More from this sender').title, /no sender email address/i);
+
+  f.ui.run("state.emails.push({id:'loc-1',accountId:LOCAL_ACCOUNT_ID,folderId:'local-folder:archive',from:'Sender <sender@fixture.invalid>',fromAddress:'sender@fixture.invalid',subject:'Local copy'})");
+  const row = f.document.createElement('div'); row.className = 'message-row';
+  Object.assign(row.dataset, { emailId: 'loc-1', accountId: f.ui.run('LOCAL_ACCOUNT_ID'), folderId: 'local-folder:archive' });
+  const btn = f.document.createElement('button'); btn.className = 'message'; btn.textContent = 'loc-1';
+  row.append(btn); f.document.getElementById('messages').append(row);
+  f.open('loc-1'); await tick();
+  assert.equal(f.action('More from this sender'), undefined, 'Local Folders omits More from this sender');
 });
