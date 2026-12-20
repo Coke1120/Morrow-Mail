@@ -198,11 +198,15 @@ async function testBug2RemoteImageSrcs() {
       assert.deepEqual(runCheck('<script><img src="https://evil.invalid/x.png"></script><noscript><img src="https://ns.invalid/y.png"></noscript>'), []);
       assert.deepEqual(
         runCheck('<p>Hi</p><img alt="Hero" src="https://cdn.example/img/\nhero.png?a=1">'),
-        [{ src: "https://cdn.example/img/hero.png?a=1", alt: "Hero" }]
+        []
       );
       assert.deepEqual(
         runCheck('<style>\n/* url(https://comment.invalid/c.png) */\n.box { background-image: url("https://cdn.example/bg.png"); }\n</style>'),
         [{ src: "https://cdn.example/bg.png", alt: "" }]
+      );
+      assert.deepEqual(
+        runCheck('<style>.box { background-image: url("https://cdn.example/Quarter 4.png"); }</style>'),
+        [{ src: "https://cdn.example/Quarter%204.png", alt: "" }]
       );
     }
 
@@ -231,7 +235,17 @@ async function testBug2RemoteImageSrcs() {
       const btn = [...box.querySelectorAll("button")].find(b => /load remote/i.test(b.textContent));
       return btn ? btn.textContent : "";
     })()`);
-    assert.match(multilineButton, /load remote/i);
+    assert.equal(multilineButton, "", "newline img src rejected by mailRemoteUrl must not show Load remote banner");
+
+    const spaceBgButton = h.run(`(() => {
+      const box = document.createElement("div");
+      const msg = { id: "e3", accountId: "a1", htmlBody: '<div style="background-image: url(&quot;https://cdn.example/Quarter 4.png&quot;)">Hi</div>', textBody: "Hi" };
+      renderRemoteGate(box, msg);
+      renderBody(box, msg);
+      const btn = [...box.querySelectorAll("button")].find(b => /load remote/i.test(b.textContent));
+      return btn ? btn.textContent : "";
+    })()`);
+    assert.match(spaceBgButton, /load remote/i, "CSS url with space loaded by mailRemoteUrl must show Load remote banner");
   } finally {
     h.dom.window.close();
   }
