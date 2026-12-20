@@ -1600,7 +1600,9 @@ fn build_dry_run_preview(
 
     for (id, reason) in policy_skips {
         if let Some(m) = by_id.get(id) {
-            skipped_ids.insert(m.id.as_str());
+            if matched_ids.contains(m.id.as_str()) || !skipped_ids.insert(m.id.as_str()) {
+                continue;
+            }
             skipped.push(json!({
                 "messageId": m.id,
                 "accountId": m.account_id,
@@ -1818,10 +1820,8 @@ pub fn execute_skill(
         if let Err(err) = verify_automatic_consent(host, ai_dir, cfg) {
             return blocked("consent_required", &err, Some(CONSENT_REQUIRED_CODE));
         }
-    } else if dry_run {
-        if let Err(err) = verify_manual_skill_consent(host, ai_dir, cfg) {
-            return blocked("consent_required", &err, Some(CONSENT_REQUIRED_CODE));
-        }
+    } else if let Err(err) = verify_manual_skill_consent(host, ai_dir, cfg) {
+        return blocked("consent_required", &err, Some(CONSENT_REQUIRED_CODE));
     }
     let Some(_slot) = slot else {
         return blocked(
@@ -1987,9 +1987,9 @@ pub fn execute_skill(
                 "reason": "cancelled",
             }));
         }
-    } else if dry_run {
+    } else {
         let latest_cfg = load_ai_config(host, ai_dir);
-        if matches!(&model_res, Err(err) if err == CANCELLED_ERR) {
+        if dry_run && matches!(&model_res, Err(err) if err == CANCELLED_ERR) {
             return Ok(json!({
                 "accepted": false,
                 "dryRun": true,
@@ -3101,6 +3101,7 @@ mod tests {
     struct RecordingHost {
         dir: std::path::PathBuf,
         events: Vec<(String, Value)>,
+        api_key: Option<String>,
     }
 
     impl RecordingHost {
@@ -3108,6 +3109,25 @@ mod tests {
             Self {
                 dir: dir.to_path_buf(),
                 events: Vec::new(),
+                api_key: None,
+            }
+        }
+
+        fn with_ai_cfg(dir: &Path, cfg: &AiConfig) -> Self {
+            std::fs::write(
+                dir.join("ai.json"),
+                json!({
+                    "authMode": cfg.auth_mode,
+                    "baseUrl": cfg.base_url,
+                    "model": cfg.model,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            Self {
+                dir: dir.to_path_buf(),
+                events: Vec::new(),
+                api_key: Some(cfg.api_key.clone()),
             }
         }
     }
@@ -3125,7 +3145,10 @@ mod tests {
         fn emit_event(&mut self, channel: &str, payload: Value) {
             self.events.push((channel.to_owned(), payload));
         }
-        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+        fn read_secret(&self, account: &str) -> Result<Option<String>, String> {
+            if account == "ai:api_key" {
+                return Ok(self.api_key.clone());
+            }
             Ok(None)
         }
         fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
@@ -3559,7 +3582,7 @@ mod tests {
             )
         });
         let cfg = test_ai_cfg(server.port);
-        let mut host = RecordingHost::new(dir.path());
+        let mut host = RecordingHost::with_ai_cfg(dir.path(), &cfg);
 
         let disabled = set_writing_rule(
             &mut host,
@@ -3759,7 +3782,7 @@ mod tests {
         // Force AgentStore::save to fail cleanly by making agent.json a directory.
         std::fs::create_dir_all(dir.path().join("agent.json")).unwrap();
 
-        let mut host = RecordingHost::new(dir.path());
+        let mut host = RecordingHost::with_ai_cfg(dir.path(), &cfg);
         let failed_ok_branch = run_skill(
             &mut host,
             dir.path(),
@@ -3812,5 +3835,149 @@ mod tests {
             1
         );
         assert_eq!(AgentStore::load(dir.path()).proposals.len(), 1);
+    }
+
+    #[test]
+    fn manual_run_skill_enforces_consent_before_http_and_before_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_test_mailbox(dir.path());
+        let http_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&http_hits);
+        let ai_dir_for_hook = dir.path().to_owned();
+        let revoke_mid_flight = Arc::new(AtomicBool::new(false));
+        let revoke_clone = Arc::clone(&revoke_mid_flight);
+        let server = StubAiServer::start(move |_req| {
+            hits_clone.fetch_add(1, Ordering::Relaxed);
+            if revoke_clone.load(Ordering::Relaxed) {
+                std::fs::write(
+                    ai_dir_for_hook.join("ai-consent.json"),
+                    r#"{"revoked":true,"manual":false}"#,
+                )
+                .unwrap();
+            }
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": {
+                            "content": json!({
+                                "title": "Organize",
+                                "summary": "One move",
+                                "moves": [{ "messageId": "m-1", "labelName": "Work", "reason": "Matched" }]
+                            }).to_string()
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+        });
+        let cfg = test_ai_cfg(server.port);
+        let mut host = RecordingHost::with_ai_cfg(dir.path(), &cfg);
+
+        // Pre-HTTP block when manual consent is revoked.
+        std::fs::write(
+            dir.path().join("ai-consent.json"),
+            r#"{"revoked":true,"manual":false}"#,
+        )
+        .unwrap();
+        let blocked_pre = run_skill(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "skillId": "organize-inbox" }),
+        );
+        assert_eq!(blocked_pre["value"]["data"]["accepted"], json!(false));
+        assert_eq!(
+            blocked_pre["value"]["data"]["reason"],
+            json!("consent_required")
+        );
+        assert_eq!(
+            blocked_pre["value"]["data"]["errorCode"],
+            json!(CONSENT_REQUIRED_CODE)
+        );
+        assert_eq!(http_hits.load(Ordering::Relaxed), 0);
+        assert!(AgentStore::load(dir.path()).proposals.is_empty());
+
+        // Post-HTTP block when consent is revoked while the model request is in flight.
+        std::fs::remove_file(dir.path().join("ai-consent.json")).unwrap();
+        revoke_mid_flight.store(true, Ordering::Relaxed);
+        let blocked_post = run_skill(
+            &mut host,
+            dir.path(),
+            dir.path(),
+            &cfg,
+            &json!({ "skillId": "organize-inbox" }),
+        );
+        assert_eq!(blocked_post["value"]["data"]["accepted"], json!(false));
+        assert_eq!(
+            blocked_post["value"]["data"]["reason"],
+            json!("consent_required")
+        );
+        assert_eq!(http_hits.load(Ordering::Relaxed), 1);
+        assert!(AgentStore::load(dir.path()).proposals.is_empty());
+    }
+
+    #[test]
+    fn build_dry_run_preview_does_not_double_count_matched_message_in_skipped() {
+        let skill = crate::store::SkillDef {
+            id: "organize-inbox".into(),
+            name: "Organize".into(),
+            description: String::new(),
+            instruction: String::new(),
+            source: "builtin",
+            moves: true,
+            calendar: false,
+            person: false,
+        };
+        let scoped = vec![
+            mailbox::MailboxMessage {
+                id: "m-1".into(),
+                account_id: "acc-1".into(),
+                folder_path: "INBOX".into(),
+                thread_id: "t-1".into(),
+                from: "alice@example.invalid".into(),
+                from_display: "Alice".into(),
+                subject: "Hello".into(),
+                snippet: String::new(),
+                date: "2026-12-20T00:00:00Z".into(),
+                unread: true,
+                has_attachments: false,
+                sent: false,
+            },
+            mailbox::MailboxMessage {
+                id: "m-2".into(),
+                account_id: "acc-1".into(),
+                folder_path: "INBOX".into(),
+                thread_id: "t-2".into(),
+                from: "bob@example.invalid".into(),
+                from_display: "Bob".into(),
+                subject: "World".into(),
+                snippet: String::new(),
+                date: "2026-12-20T00:00:00Z".into(),
+                unread: true,
+                has_attachments: false,
+                sent: false,
+            },
+        ];
+        let raw_json = json!({
+            "moves": [{ "messageId": "m-1", "labelName": "Work", "reason": "Keep" }],
+            "drafts": [
+                { "messageId": "m-1", "body": "" },
+                { "messageId": "m-2", "body": "" }
+            ],
+            "followUps": [{ "messageId": "m-2", "kind": "invalid-kind" }]
+        });
+        let normalized = json!({
+            "moves": [{ "messageId": "m-1", "labelName": "Work", "reason": "Keep" }],
+            "drafts": [],
+            "followUps": []
+        });
+        let (matched, skipped, _) = build_dry_run_preview(&raw_json, &skill, &scoped, &normalized);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0]["messageId"], json!("m-1"));
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["messageId"], json!("m-2"));
+        assert_eq!(matched.len() + skipped.len(), scoped.len());
     }
 }

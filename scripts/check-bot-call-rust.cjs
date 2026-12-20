@@ -49,7 +49,7 @@ async function main() {
     for await (const chunk of req) chunks.push(chunk);
     const body = Buffer.concat(chunks);
     received.push({ method: req.method, url: req.url, headers: req.headers, body });
-    respond(res);
+    respond(res, body);
   });
   try {
     const build = spawnSync("cargo", ["build", "--locked", "--manifest-path", manifest, "--target-dir", target], { stdio: "inherit" });
@@ -66,17 +66,37 @@ async function main() {
       "--endpoint", url, "--token-file", tokenFile, "--installation", installation,
       "--operation", operation, ...(id ? ["--request-id", id] : []),
     ];
-    const reply = (value, status = 200) => (res) => {
-      res.writeHead(status);
-      res.end(JSON.stringify(value));
+    const reply = (value, status = 200, headers = { "content-type": "application/json; charset=utf-8" }) => (res, body) => {
+      let out = value;
+      if (out && typeof out === "object" && !("requestId" in out)) {
+        const reqId = JSON.parse(body).requestId;
+        out = { ...out, requestId: reqId };
+      }
+      res.writeHead(status, headers);
+      res.end(JSON.stringify(out));
     };
 
     async function compare(label, flags, result, expectedBody, response = reply(success), nodeStderr = result.stderr) {
       respond = response;
       const before = received.length;
       const [node, rust] = await Promise.all([invoke(...cli, flags), invoke(binary, [], flags)]);
-      assert.deepEqual(node, { ...rust, stderr: nodeStderr ?? "" }, label);
-      assert.deepEqual(rust, { stdout: null, stderr: "", ...result }, label);
+      const expected = { stdout: null, stderr: "", ...result };
+      if (expected.stdout && typeof expected.stdout === "object" && !("requestId" in expected.stdout)) {
+        const { requestId: nodeId, ...nodeOut } = node.stdout || {};
+        const { requestId: rustId, ...rustOut } = rust.stdout || {};
+        if (expectedBody?.requestId) {
+          assert.equal(nodeId, expectedBody.requestId, label + " node requestId");
+          assert.equal(rustId, expectedBody.requestId, label + " rust requestId");
+        } else {
+          assert.match(nodeId || "", uuid, label + " node requestId");
+          assert.match(rustId || "", uuid, label + " rust requestId");
+        }
+        assert.deepEqual({ ...node, stdout: nodeOut }, { ...rust, stdout: rustOut, stderr: nodeStderr ?? "" }, label);
+        assert.deepEqual({ ...rust, stdout: rustOut }, expected, label);
+      } else {
+        assert.deepEqual(node, { ...rust, stderr: nodeStderr ?? "" }, label);
+        assert.deepEqual(rust, expected, label);
+      }
       const calls = received.slice(before);
       assert.equal(calls.length, expectedBody ? 2 : 0, label);
       for (const { method, url, headers, body } of calls) {
@@ -138,8 +158,14 @@ async function main() {
     }
 
     const body = { operation: "mail.list_cached", requestId, params: {} };
-    const failure = { apiVersion: API_VERSION, ok: false, error: { code: "FORBIDDEN" } };
+    const failure = { apiVersion: API_VERSION, requestId: null, ok: false, error: { code: "FORBIDDEN" } };
     await compare("structured bridge error", args(), { code: 1, stdout: failure }, body, reply(failure, 403));
+    await compare("wrong response content type", args(), {
+      code: 1, stderr: "The endpoint did not return a bridge response.\n",
+    }, body, reply(success, 200, { "content-type": "text/plain" }));
+    await compare("mismatched response requestId", args(), {
+      code: 1, stderr: "The endpoint did not return a bridge response.\n",
+    }, body, reply({ ...success, requestId: "99999999-9999-4999-8999-999999999999" }));
     await compare("wrong installation", args(), {
       code: 1, stderr: "The bridge response does not match the paired installation.\n",
     }, body, reply({ ...success, installationId: "other" }));
@@ -152,9 +178,13 @@ async function main() {
     await compare("redirect is never followed", args(), {
       code: 1, stderr: "The bridge endpoint redirected. Check the paired endpoint.\n",
     }, body, (res) => { res.writeHead(302, { location: endpoint }).end(); });
-    const successJson = JSON.stringify(success);
-    await compare("exact response cap", args(), { code: 0, stdout: success }, body,
-      (res) => { res.end(successJson.padEnd(MAX_RESPONSE_BYTES)); });
+    const successWithId = { ...success, requestId };
+    const successJson = JSON.stringify(successWithId);
+    await compare("exact response cap", args(), { code: 0, stdout: successWithId }, body,
+      (res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(successJson.padEnd(MAX_RESPONSE_BYTES));
+      });
     // Node can emit aborted synchronously during destroy() before its size diagnostic.
     await compare("above response cap", args(), {
       code: 1, stderr: "The bridge response is too large.\n",

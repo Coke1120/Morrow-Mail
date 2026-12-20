@@ -1364,7 +1364,38 @@ fn summary_apply_nofollow_flags(opts: &mut OpenOptions) {
     let _ = opts;
 }
 
-fn verify_manual_summary_consent(ai_dir: &Path) -> Result<(), Value> {
+fn summary_ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn summary_chatgpt_registration_id<E: PlatformEffects>(core: &LiveCore<E>) -> Result<String, ()> {
+    let raw = core
+        .with_effects(|effects| effects.read_secret("ai:chatgpt_credentials"))
+        .map_err(|_| ())?
+        .ok_or(())?;
+    let creds: Value = serde_json::from_str(&raw).map_err(|_| ())?;
+    if creds["version"].as_i64() != Some(1) {
+        return Err(());
+    }
+    let active_id = creds["activeId"].as_str().unwrap_or("").trim();
+    if active_id.is_empty() {
+        return Err(());
+    }
+    Ok(active_id.to_owned())
+}
+
+fn verify_manual_summary_consent<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    ai_dir: &Path,
+    backend: &DraftBackend,
+) -> Result<(), Value> {
     let err = || super::error_envelope("ai-consent-required", CONSENT_OFF_MSG);
     let pmeta = fs::symlink_metadata(ai_dir).map_err(|_| err())?;
     if summary_is_reparse_or_symlink(&pmeta) || !pmeta.is_dir() {
@@ -1416,16 +1447,59 @@ fn verify_manual_summary_consent(ai_dir: &Path) -> Result<(), Value> {
     {
         return Err(err());
     }
-    if val.get("format").and_then(Value::as_str) == Some("scoped-ai-use-v1") {
-        let manual_ok = val.get("manual").and_then(Value::as_bool) == Some(true);
-        let core_ok = val
-            .get("scopes")
-            .and_then(|s| s.get("core"))
-            .and_then(Value::as_i64)
-            .is_some_and(|v| v >= 1);
-        if !manual_ok || !core_ok {
-            return Err(err());
+    let format = val.get("format").and_then(Value::as_str).unwrap_or("");
+    if format == "ai-background-v1" {
+        if let Some(core_val) = val.pointer("/scopes/core") {
+            if core_val.as_u64() != Some(1) {
+                return Err(err());
+            }
         }
+        return Ok(());
+    }
+    let legacy_version = val.get("version").and_then(Value::as_u64);
+    let requires_scoped_check = format == "scoped-ai-use-v1"
+        || (format.is_empty() && matches!(legacy_version, Some(1..=4)));
+    if !requires_scoped_check {
+        return Err(err());
+    }
+    if val.get("manual").and_then(Value::as_bool) != Some(true)
+        || val.pointer("/scopes/core").and_then(Value::as_u64) != Some(1)
+    {
+        return Err(err());
+    }
+    let Some(fp) = val
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    else {
+        return Err(err());
+    };
+    let (auth_mode, destination, model, registration, key) = match backend {
+        DraftBackend::ApiKey {
+            url,
+            model,
+            api_key,
+        } => (
+            "api_key",
+            url.as_str(),
+            model.as_str(),
+            String::new(),
+            api_key.as_str(),
+        ),
+        DraftBackend::ChatGpt { url, model, .. } => {
+            let reg = summary_chatgpt_registration_id(core).map_err(|_| err())?;
+            ("chatgpt", url.as_str(), model.as_str(), reg, "")
+        }
+    };
+    let version_tag = if format.is_empty() {
+        json!(legacy_version.unwrap_or(1))
+    } else {
+        json!("scoped-ai-use-v1")
+    };
+    let payload = json!([version_tag, auth_mode, destination, model, registration, key]);
+    let expected = sha256_hex_bytes(&Sha256::digest(payload.to_string().as_bytes()));
+    if !summary_ct_eq(fp.as_bytes(), expected.as_bytes()) {
+        return Err(err());
     }
     Ok(())
 }
@@ -1725,10 +1799,6 @@ fn handle_summarize_multi_digest<E: PlatformEffects>(
     }
 
     let ai_dir = resolve_summary_ai_dir(core);
-    if let Err(envelope) = verify_manual_summary_consent(&ai_dir) {
-        return json!({ "value": envelope });
-    }
-
     let env = EnvOverrides::runtime();
     let backend = match resolve_draft_backend(core, &env) {
         Ok(backend) => backend,
@@ -1737,6 +1807,9 @@ fn handle_summarize_multi_digest<E: PlatformEffects>(
             return json!({ "value": super::error_envelope("ai-unconfigured", &safe) });
         }
     };
+    if let Err(envelope) = verify_manual_summary_consent(core, &ai_dir, &backend) {
+        return json!({ "value": envelope });
+    }
     let fingerprint = backend.fingerprint();
     let (destination, _, _, _) = backend.metadata();
 
@@ -1889,9 +1962,6 @@ fn handle_summarize_multi_digest<E: PlatformEffects>(
     }
 
     // Re-verify consent, backend fingerprint, and every source message hash post-HTTP.
-    if let Err(envelope) = verify_manual_summary_consent(&ai_dir) {
-        return json!({ "value": envelope });
-    }
     let post_backend = match resolve_draft_backend(core, &env) {
         Ok(b) => b,
         Err(msg) => {
@@ -1899,6 +1969,9 @@ fn handle_summarize_multi_digest<E: PlatformEffects>(
             return json!({ "value": super::error_envelope("ai-unconfigured", &safe) });
         }
     };
+    if let Err(envelope) = verify_manual_summary_consent(core, &ai_dir, &post_backend) {
+        return json!({ "value": envelope });
+    }
     if post_backend.fingerprint() != fingerprint {
         return json!({
             "value": super::error_envelope(
@@ -6815,6 +6888,65 @@ mod tests {
             fs::hard_link(&target, &link).unwrap();
             let hl = super::handle_summarize_multi_digest(&core, WindowKey::Main, &payload, false);
             assert_eq!(hl["value"]["error"]["code"], "ai-consent-required");
+        }
+    }
+
+    #[test]
+    fn verify_manual_summary_consent_enforces_fingerprint_legacy_scope_and_format() {
+        let dir = temp_profile();
+        let core = LiveCore::new(dir.path().to_owned(), AiTestEffects::default()).unwrap();
+        let backend = super::DraftBackend::ApiKey {
+            url: "http://127.0.0.1:9/v1/chat/completions".into(),
+            model: "gpt-test".into(),
+            api_key: "sk-test-123".into(),
+        };
+        let fp = |tag: serde_json::Value, model: &str, key: &str| {
+            let payload = json!([
+                tag,
+                "api_key",
+                "http://127.0.0.1:9/v1/chat/completions",
+                model,
+                "",
+                key
+            ]);
+            super::sha256_hex_bytes(&<super::Sha256 as sha2::Digest>::digest(payload.to_string().as_bytes()))
+        };
+        let valid_scoped = json!({
+            "format": "scoped-ai-use-v1",
+            "manual": true,
+            "scopes": { "core": 1 },
+            "fingerprint": fp(json!("scoped-ai-use-v1"), "gpt-test", "sk-test-123"),
+        });
+        fs::write(dir.path().join("ai-consent.json"), valid_scoped.to_string()).unwrap();
+        assert!(super::verify_manual_summary_consent(&core, dir.path(), &backend).is_ok());
+
+        let valid_legacy = json!({
+            "version": 4,
+            "manual": true,
+            "scopes": { "core": 1 },
+            "fingerprint": fp(json!(4), "gpt-test", "sk-test-123"),
+        });
+        fs::write(dir.path().join("ai-consent.json"), valid_legacy.to_string()).unwrap();
+        assert!(super::verify_manual_summary_consent(&core, dir.path(), &backend).is_ok());
+
+        let valid_bg = json!({ "format": "ai-background-v1", "scopes": { "core": 1 } });
+        fs::write(dir.path().join("ai-consent.json"), valid_bg.to_string()).unwrap();
+        assert!(super::verify_manual_summary_consent(&core, dir.path(), &backend).is_ok());
+
+        for bad in [
+            json!({ "format": "scoped-ai-use-v1", "manual": true, "scopes": { "core": 1 } }),
+            json!({ "format": "scoped-ai-use-v1", "manual": true, "scopes": { "core": 1 }, "fingerprint": fp(json!("scoped-ai-use-v1"), "other-model", "sk-test-123") }),
+            json!({ "format": "scoped-ai-use-v1", "manual": true, "scopes": { "core": 2 }, "fingerprint": fp(json!("scoped-ai-use-v1"), "gpt-test", "sk-test-123") }),
+            json!({ "version": 5, "manual": true, "scopes": { "core": 1 }, "fingerprint": fp(json!(5), "gpt-test", "sk-test-123") }),
+            json!({ "format": "ai-background-v1", "scopes": { "core": 0 } }),
+            json!({ "format": "unknown-v9", "manual": true, "scopes": { "core": 1 } }),
+            json!({}),
+        ] {
+            fs::write(dir.path().join("ai-consent.json"), bad.to_string()).unwrap();
+            assert!(
+                super::verify_manual_summary_consent(&core, dir.path(), &backend).is_err(),
+                "expected rejection for {bad}"
+            );
         }
     }
 
