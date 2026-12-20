@@ -1,0 +1,6 @@
+{
+  "id": "multi-message-digest",
+  "title": "Selected messages digest",
+  "category": "Mail",
+  "blurb": "Select 2 to 15 downloaded messages across threads, accounts, or Local Folders in the mail list and choose Summarize selected from the selection context menu to generate one concise overview and linked bullet digest using the saved AI connection (022-ai-connection). Missing setup or turned-off AI data permission fails closed with Review AI settings. Only downloaded message text (1,200 to 2,400 characters per message within a single 32,000-byte, two-minute request; attachment files and external links excluded) is sent. Each bullet links directly to its verified source message in the Reader, Cancel aborts an in-flight request, Dismiss clears the window-memory digest, and zero mailbox, draft, CLI, or bot changes occur."
+}
