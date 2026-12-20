@@ -7324,6 +7324,7 @@ pub fn handle_cross_mailbox_copy_with_transport(
                     "folderPath": msg.folder_path,
                     "uid": msg.uid,
                     "uidValidity": msg.uid_validity,
+                    "providerId": src_gmail_id,
                     "local": is_local,
                 },
                 "expected": {
@@ -7803,6 +7804,66 @@ fn imap_uses_legacy_mock_http(
             .is_some_and(|u| !u.trim().is_empty())
 }
 
+fn copy_source_matches(body: &Value, msg: &MessageRow, src_gmail_id: &str) -> bool {
+    let source = &body["source"];
+    let provider_matches = if !src_gmail_id.is_empty() {
+        source["providerId"].as_str() == Some(src_gmail_id)
+    } else {
+        source
+            .get("providerId")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    };
+    source["emailId"].as_str() == Some(msg.id.as_str())
+        && source["accountId"].as_str() == Some(msg.account_id.as_str())
+        && source["folderPath"].as_str() == Some(msg.folder_path.as_str())
+        && source["uid"].as_i64() == Some(msg.uid)
+        && source["uidValidity"].as_i64() == Some(msg.uid_validity)
+        && provider_matches
+}
+
+fn copy_receipt_matches_move(
+    body: &Value,
+    copy_id: &str,
+    dest_key: &str,
+    dest_account_id: &str,
+    dest_folder_id: &str,
+    msg: &MessageRow,
+    src_gmail_id: &str,
+) -> bool {
+    let raw_sha = body["rawSha"].as_str().unwrap_or("");
+    if raw_sha.is_empty() {
+        return false;
+    }
+    if body["id"].as_str() != Some(copy_id)
+        || body["destinationKey"].as_str() != Some(dest_key)
+        || body["destination"]["accountId"].as_str() != Some(dest_account_id)
+        || body["destination"]["folderId"].as_str() != Some(dest_folder_id)
+        || !copy_source_matches(body, msg, src_gmail_id)
+    {
+        return false;
+    }
+    let expected_source_key = sha256_hex(
+        format!(
+            "{}:{}:{}:{}:{}",
+            msg.account_id, msg.folder_path, msg.uid, src_gmail_id, raw_sha
+        )
+        .as_bytes(),
+    );
+    let expected_copy_key = sha256_hex(format!("{expected_source_key}:{dest_key}").as_bytes());
+    if body["sourceKey"].as_str() != Some(expected_source_key.as_str())
+        || body["copyKey"].as_str() != Some(expected_copy_key.as_str())
+    {
+        return false;
+    }
+    if let Some(bytes) = msg.raw_bytes.as_ref().filter(|b| !b.is_empty()) {
+        if sha256_hex(bytes) != raw_sha {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn readback_and_verify_copy(
     profile_dir: &Path,
@@ -7853,6 +7914,25 @@ fn readback_and_verify_copy(
     };
 
     if dest_acc.mail_transport == "imap" && !imap_uses_legacy_mock_http(dest_acc, read_secret) {
+        if expected_raw.is_empty() {
+            if let Some((src_acc, src_msg, src_gmail_id)) = source_for_raw {
+                let src_raw = fetch_source_raw_bytes(
+                    profile_dir,
+                    src_acc,
+                    src_msg,
+                    src_gmail_id,
+                    &overrides,
+                    read_secret,
+                    transport,
+                )?;
+                if src_raw.len() > MAX_COPY_SINGLE_BYTES || sha256_hex(&src_raw) != expected_sha {
+                    return Err(OpError::new(
+                        "copy_unverified",
+                        "Could not re-verify source message bytes against the copy receipt; destination copy and source were kept intact.",
+                    ));
+                }
+            }
+        }
         let dest_uid = receipt_body["destination"]
             .get("uid")
             .and_then(Value::as_i64)
@@ -8640,11 +8720,11 @@ pub fn handle_cross_mailbox_move_with_transport(
                                 continue;
                             }
                             if let Ok(bv) = serde_json::from_str::<Value>(&body_raw) {
-                                if bv["source"]["emailId"].as_str() == Some(msg.id.as_str())
-                                    && bv["source"]["accountId"].as_str()
-                                        == Some(msg.account_id.as_str())
-                                    && bv["source"]["folderPath"].as_str()
-                                        == Some(msg.folder_path.as_str())
+                                if copy_source_matches(&bv, &msg, &resolve_gmail_id(&mail_db, &msg))
+                                    && bv["destination"]["accountId"].as_str()
+                                        == Some(dest_acc.id.as_str())
+                                    && bv["destination"]["folderId"].as_str()
+                                        == Some(dest_folder_id)
                                 {
                                     copy_receipt_id = cid;
                                     break;
@@ -8794,11 +8874,19 @@ pub fn handle_cross_mailbox_move_with_transport(
                         .map_err(|_| OpError::new("copy_recovery", "Copy recovery read failed."))?;
                     let mut matched = None;
                     for row in rows.flatten() {
+                        if sha256_hex(row.2.as_bytes()) != row.3 {
+                            continue;
+                        }
                         if let Ok(bv) = serde_json::from_str::<Value>(&row.2) {
-                            if bv["source"]["emailId"].as_str() == Some(msg.id.as_str())
-                                && bv["source"]["accountId"].as_str() == Some(msg.account_id.as_str())
-                                && bv["source"]["folderPath"].as_str() == Some(msg.folder_path.as_str())
-                            {
+                            if copy_receipt_matches_move(
+                                &bv,
+                                &row.0,
+                                &dest_key,
+                                &ticket.dest_account_id,
+                                &ticket.dest_folder_id,
+                                &msg,
+                                &src_gmail_id,
+                            ) {
                                 matched = Some(row);
                                 break;
                             }
@@ -8819,18 +8907,47 @@ pub fn handle_cross_mailbox_move_with_transport(
                     "Copy receipt integrity error.",
                 ));
             }
+            let copy_body: Value = serde_json::from_str(&copy_body_raw)
+                .map_err(|_| OpError::new("copy_recovery", "Invalid copy receipt JSON."))?;
             let copy_phase = copy_phase_from_str(&copy_phase_str);
-            require_verified_copy(copy_phase, true).map_err(|code| {
+            let receipt_matches = copy_receipt_matches_move(
+                &copy_body,
+                &copy_id,
+                &dest_key,
+                &ticket.dest_account_id,
+                &ticket.dest_folder_id,
+                &msg,
+                &src_gmail_id,
+            );
+            require_verified_copy(copy_phase, receipt_matches).map_err(|code| {
                 OpError::new(
                     code,
                     "Complete and verify Copy for this exact source and destination before removing the source. No source was removed.",
                 )
             })?;
-            let copy_body: Value = serde_json::from_str(&copy_body_raw)
-                .map_err(|_| OpError::new("copy_recovery", "Invalid copy receipt JSON."))?;
             let raw_sha = copy_body["rawSha"].as_str().unwrap_or("").to_string();
             let source_key = copy_body["sourceKey"].as_str().unwrap_or("").to_string();
-            let expected_raw_for_verify: Vec<u8> = msg.raw_bytes.clone().unwrap_or_default();
+            let expected_raw_for_verify: Vec<u8> =
+                if let Some(bytes) = msg.raw_bytes.as_ref().filter(|b| !b.is_empty()) {
+                    bytes.clone()
+                } else {
+                    let src_raw = fetch_source_raw_bytes(
+                        profile_dir,
+                        &src_acc,
+                        &msg,
+                        &src_gmail_id,
+                        &overrides,
+                        read_secret,
+                        transport,
+                    )?;
+                    if src_raw.len() > MAX_COPY_SINGLE_BYTES || sha256_hex(&src_raw) != raw_sha {
+                        return Err(OpError::new(
+                            "copy_unverified",
+                            "Could not re-verify source message bytes against the copy receipt; destination copy and source were kept intact.",
+                        ));
+                    }
+                    src_raw
+                };
 
             // Re-verify destination copy is live & intact before mutating source.
             let verify_res = readback_and_verify_copy(
@@ -12508,5 +12625,75 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_receipt_matches_move_verifies_full_identity_and_destination() {
+        let raw = b"Message-ID: <id-1@example.com>\r\nSubject: Check\r\n\r\nhello";
+        let raw_sha = sha256_hex(raw);
+        let msg = MessageRow {
+            id: "m1".to_string(),
+            account_id: "src-1".to_string(),
+            folder_path: "INBOX".to_string(),
+            uid: 42,
+            uid_validity: 7,
+            rfc_message_id: "<id-1@example.com>".to_string(),
+            gmail_id: "gm-42".to_string(),
+            unread: false,
+            starred: false,
+            is_draft: false,
+            draft_pending: false,
+            date_iso: "2026-12-20T00:00:00Z".to_string(),
+            raw_bytes: None,
+        };
+        let dest_key = sha256_hex(b"dst-1:Archive");
+        let src_key = sha256_hex(format!("src-1:INBOX:42:gm-42:{raw_sha}").as_bytes());
+        let copy_key = sha256_hex(format!("{src_key}:{dest_key}").as_bytes());
+        let good = json!({
+            "id": "copy-1",
+            "copyKey": copy_key,
+            "sourceKey": src_key,
+            "destinationKey": dest_key,
+            "rawSha": raw_sha,
+            "source": {
+                "accountId": "src-1",
+                "emailId": "m1",
+                "folderPath": "INBOX",
+                "uid": 42,
+                "uidValidity": 7,
+                "providerId": "gm-42",
+            },
+            "destination": {
+                "accountId": "dst-1",
+                "folderId": "Archive",
+            }
+        });
+        assert!(copy_receipt_matches_move(
+            &good, "copy-1", &dest_key, "dst-1", "Archive", &msg, "gm-42"
+        ));
+
+        let mut bad_uid = good.clone();
+        bad_uid["source"]["uid"] = json!(99);
+        assert!(!copy_receipt_matches_move(
+            &bad_uid, "copy-1", &dest_key, "dst-1", "Archive", &msg, "gm-42"
+        ));
+
+        let mut bad_uv = good.clone();
+        bad_uv["source"]["uidValidity"] = json!(8);
+        assert!(!copy_receipt_matches_move(
+            &bad_uv, "copy-1", &dest_key, "dst-1", "Archive", &msg, "gm-42"
+        ));
+
+        let mut bad_provider = good.clone();
+        bad_provider["source"]["providerId"] = json!("gm-other");
+        assert!(!copy_receipt_matches_move(
+            &bad_provider, "copy-1", &dest_key, "dst-1", "Archive", &msg, "gm-42"
+        ));
+
+        let mut bad_dest = good.clone();
+        bad_dest["destination"]["folderId"] = json!("Other");
+        assert!(!copy_receipt_matches_move(
+            &bad_dest, "copy-1", &dest_key, "dst-1", "Archive", &msg, "gm-42"
+        ));
     }
 }
