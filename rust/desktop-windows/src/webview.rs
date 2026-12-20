@@ -1362,15 +1362,38 @@ fn native_save_authorized(
     dialog: &NativeDialogKind,
     outcome: &NativeDialogOutcome,
 ) -> bool {
-    matches!(outcome, NativeDialogOutcome::SinglePath(_))
-        && match channel {
-            "timeline:export" => matches!(dialog, NativeDialogKind::SaveFile { .. }),
-            "mail:exportLocalMessage" => matches!(
-                dialog,
-                NativeDialogKind::SaveFile { .. } | NativeDialogKind::PickFolder
-            ),
-            _ => false,
-        }
+    match (channel, dialog, outcome) {
+        (
+            "mail:mboxPick" | "mail:emlPick",
+            NativeDialogKind::OpenMultiFiles { .. },
+            NativeDialogOutcome::MultiPaths(paths),
+        ) => !paths.is_empty(),
+        (
+            "mail:importGoogleOauth",
+            NativeDialogKind::OpenJsonFile,
+            NativeDialogOutcome::SinglePath(_),
+        ) => true,
+        (
+            "mail:attachmentSaveList",
+            NativeDialogKind::PickFolder,
+            NativeDialogOutcome::SinglePath(_),
+        ) => true,
+        (
+            "timeline:export"
+            | "mail:downloadAttachment"
+            | "mail:downloadAttachmentsZip"
+            | "mail:exportLocalMbox"
+            | "host:getDebugLog",
+            NativeDialogKind::SaveFile { .. },
+            NativeDialogOutcome::SinglePath(_),
+        ) => true,
+        (
+            "mail:exportLocalMessage",
+            NativeDialogKind::SaveFile { .. } | NativeDialogKind::PickFolder,
+            NativeDialogOutcome::SinglePath(_),
+        ) => true,
+        _ => false,
+    }
 }
 
 fn extract_reveal_token(source: Source, channel: &str, request: &Value) -> Option<String> {
@@ -3270,15 +3293,35 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                             } else {
-                                let reveal_token = extract_reveal_token(source, channel, &request);
+                                let sanitized_opt = matches!(
+                                    channel,
+                                    "timeline:export"
+                                        | "host:getDebugLog"
+                                        | "mail:mboxPick"
+                                        | "mail:emlPick"
+                                        | "mail:importGoogleOauth"
+                                        | "mail:attachmentSaveList"
+                                        | "mail:downloadAttachment"
+                                        | "mail:downloadAttachmentsZip"
+                                        | "mail:exportLocalMbox"
+                                        | "mail:exportLocalMessage"
+                                )
+                                .then(|| sanitize_unhandled_timeline_export_request(channel, &request));
+                                let req_ref = sanitized_opt.as_ref().unwrap_or(&request);
+                                let raw_ref = if sanitized_opt.is_some() {
+                                    None
+                                } else {
+                                    Some(body)
+                                };
+                                let reveal_token = extract_reveal_token(source, channel, req_ref);
                                 dispatch_standard_backend(
                                     &mut backend,
                                     origin,
                                     source,
                                     id,
                                     channel,
-                                    &request,
-                                    Some(body),
+                                    req_ref,
+                                    raw_ref,
                                     reveal_token,
                                     &spoke_pool,
                                     &proxy,
