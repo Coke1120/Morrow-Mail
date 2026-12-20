@@ -8242,7 +8242,7 @@ mod transfer_to_local_tests {
 
     #[test]
     fn live_core_transfer_to_local_blocks_reader_window_and_supports_main_window_gmail_unlabel() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         struct EnvReset;
         impl Drop for EnvReset {
             fn drop(&mut self) {
@@ -9897,15 +9897,34 @@ mod transfer_to_local_tests {
             )
             .unwrap();
         assert_eq!(pending_ol, 0);
-        let fts_ol: i64 = db
-            .query_row(
+        let query_fts_ol = |conn: &Connection| -> i64 {
+            conn.query_row(
                 "SELECT COUNT(*) FROM message_fts_doc WHERE message_id = 'm-ol'",
                 [],
                 |r| r.get(0),
             )
-            .unwrap();
+            .unwrap()
+        };
+        let mut fts_ol = query_fts_ol(&db);
+        if fts_ol == 0 {
+            assert!(
+                !core.fts_catch_up_clean.load(Ordering::SeqCst) || core.has_pending_fts_resync(),
+                "m-ol missing from message_fts_doc without pending FTS catch-up"
+            );
+            drop(db);
+            for _ in 0..8 {
+                let _ = core.run_fts_catch_up_slice();
+                let check = Connection::open(dir.join("mail.sqlite")).unwrap();
+                fts_ol = query_fts_ol(&check);
+                if fts_ol == 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            drop(db);
+        }
         assert_eq!(fts_ol, 1);
-        drop(db);
 
         // 2. Reader rejects mail:undoRemoval; Main executes undoRemoval -> UID MOVE 901 "INBOX" -> uid=902.
         let reader_undo = core.reply(

@@ -223,13 +223,12 @@ fn now_ms() -> i64 {
 
 fn csprng_hex_16() -> String {
     let mut bytes = [0u8; 16];
-    let mut filled = false;
     #[cfg(unix)]
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut bytes).is_ok() {
-            filled = true;
-        }
-    }
+    let filled = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    #[cfg(not(unix))]
+    let filled = false;
     if !filled {
         let h1 = RandomState::new().build_hasher().finish().to_le_bytes();
         let h2 = RandomState::new().build_hasher().finish().to_le_bytes();
