@@ -7654,18 +7654,107 @@ fn extract_display_name(from_addr: &str) -> String {
     String::new()
 }
 
-fn extract_header_param(header_val: &str, key: &str) -> Option<String> {
-    let needle = format!("{}=", key.to_ascii_lowercase());
-    for part in header_val.split(';') {
-        let trimmed = part.trim();
-        if trimmed.to_ascii_lowercase().starts_with(&needle) {
-            let val = trimmed[needle.len()..].trim().trim_matches('"');
-            if !val.is_empty() {
-                return Some(val.to_owned());
+fn unquote_header_param_val(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut escaped = false;
+        for ch in rest.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                break;
+            } else {
+                out.push(ch);
             }
         }
+        out
+    } else {
+        trimmed.to_owned()
     }
-    None
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_rfc2231_value(raw: &str) -> Option<String> {
+    let (charset, rest) = raw.split_once('\'')?;
+    let (_lang, encoded) = rest.split_once('\'')?;
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                decoded.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let text = decode_charset_bytes(&decoded, charset);
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn extract_header_param(header_val: &str, key: &str) -> Option<String> {
+    let key_lower = key.to_ascii_lowercase();
+    let key_ext = format!("{key_lower}*");
+    let mut plain: Option<String> = None;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+
+    let mut check_segment = |segment: &str| -> Option<String> {
+        let trimmed = segment.trim();
+        let (raw_name, raw_val) = trimmed.split_once('=')?;
+        let name = raw_name.trim().to_ascii_lowercase();
+        if name == key_ext {
+            let unquoted = unquote_header_param_val(raw_val);
+            return decode_rfc2231_value(&unquoted);
+        }
+        if name == key_lower && plain.is_none() {
+            let unquoted = unquote_header_param_val(raw_val);
+            if !unquoted.is_empty() {
+                plain = Some(unquoted);
+            }
+        }
+        None
+    };
+
+    for (idx, ch) in header_val.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ';' {
+            if let Some(ext) = check_segment(&header_val[start..idx]) {
+                return Some(ext);
+            }
+            start = idx + 1;
+        }
+    }
+    if let Some(ext) = check_segment(&header_val[start..]) {
+        return Some(ext);
+    }
+    plain
 }
 
 fn decode_body_bytes(bytes: &[u8], cte: &str, charset: &str) -> String {
@@ -13545,7 +13634,10 @@ pub fn sync_saved_draft_remote(
             }
             let append_uid = parse_draft_appenduid(&tagged, &lines);
             let mut deleted_old = false;
-            if row.uid > 0 && append_uid.is_none_or(|(_, new_uid)| new_uid != row.uid) {
+            if row.uid > 0
+                && append_uid
+                    .is_none_or(|(_, new_uid)| new_uid != row.uid || delete_folder != target_folder)
+            {
                 deleted_old = cleanup_previous_imap_draft_uid(
                     &mut reader,
                     &mut wr,
@@ -13590,13 +13682,13 @@ pub fn sync_saved_draft_remote(
     if mcols.contains("draft_pending") {
         if let Some((uv, new_uid)) = append_uid {
             let _ = db.execute(
-                "UPDATE messages SET draft_pending = 0, uid = ?1, uid_validity = ?2 WHERE id COLLATE BINARY = ?3 AND account_id COLLATE BINARY = ?4 AND COALESCE(is_draft, 0) = 1",
-                params![new_uid, uv, email_id, account_id],
+                "UPDATE messages SET draft_pending = 0, uid = ?1, uid_validity = ?2, folder_path = ?3 WHERE id COLLATE BINARY = ?4 AND account_id COLLATE BINARY = ?5 AND COALESCE(is_draft, 0) = 1",
+                params![new_uid, uv, target_folder, email_id, account_id],
             );
         } else if old_uid_deleted {
             let _ = db.execute(
-                "UPDATE messages SET draft_pending = 0, uid = 0, uid_validity = 0 WHERE id COLLATE BINARY = ?1 AND account_id COLLATE BINARY = ?2 AND COALESCE(is_draft, 0) = 1",
-                params![email_id, account_id],
+                "UPDATE messages SET draft_pending = 0, uid = 0, uid_validity = 0, folder_path = ?1 WHERE id COLLATE BINARY = ?2 AND account_id COLLATE BINARY = ?3 AND COALESCE(is_draft, 0) = 1",
+                params![target_folder, email_id, account_id],
             );
         } else {
             let _ = db.execute(
@@ -33199,6 +33291,297 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_1380_extract_header_param_quotes_escapes_and_rfc2231() {
+        assert_eq!(
+            extract_header_param(
+                "attachment; filename=\"Q1;report.pdf\"",
+                "filename"
+            )
+            .as_deref(),
+            Some("Q1;report.pdf")
+        );
+        assert_eq!(
+            extract_header_param(
+                "attachment; filename=\"Q1\\\";report.pdf\"",
+                "filename"
+            )
+            .as_deref(),
+            Some("Q1\";report.pdf")
+        );
+        assert_eq!(
+            extract_header_param(
+                "multipart/mixed; boundary=\"a;b\"",
+                "boundary"
+            )
+            .as_deref(),
+            Some("a;b")
+        );
+        let cjk = "2026財務報告;Q1.pdf";
+        let enc = encode_rfc2231_utf8(cjk);
+        assert_eq!(
+            extract_header_param(
+                &format!("attachment; filename=\"____.pdf\"; filename*={enc}"),
+                "filename"
+            )
+            .as_deref(),
+            Some(cjk)
+        );
+        assert_eq!(
+            extract_header_param(
+                &format!("attachment; filename*={enc}; filename=\"____.pdf\""),
+                "filename"
+            )
+            .as_deref(),
+            Some(cjk)
+        );
+        assert_eq!(
+            extract_header_param(
+                "attachment; filename*=ISO-8859-1'en'%A3%20rates.pdf",
+                "filename"
+            )
+            .as_deref(),
+            Some("\u{00A3} rates.pdf")
+        );
+        assert_eq!(
+            extract_header_param(
+                "attachment; filename*=UTF-8''evil%0D%0A%00name.pdf",
+                "filename"
+            )
+            .as_deref(),
+            Some("evilname.pdf")
+        );
+        assert_eq!(
+            extract_header_param(
+                "attachment; filename=\"fallback.pdf\"; filename*=bad",
+                "filename"
+            )
+            .as_deref(),
+            Some("fallback.pdf")
+        );
+        assert_eq!(
+            extract_header_param(
+                "application/pdf; myname=\"wrong.pdf\"; name=\"right.pdf\"",
+                "name"
+            )
+            .as_deref(),
+            Some("right.pdf")
+        );
+        assert_eq!(
+            extract_header_param(
+                "attachment; filename=\"partial;name.pdf",
+                "filename"
+            )
+            .as_deref(),
+            Some("partial;name.pdf")
+        );
+
+        let raw = concat!(
+            "Content-Type: multipart/mixed; boundary=\"a;b\"\r\n",
+            "\r\n",
+            "--a;b\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "hello\r\n",
+            "--a;b\r\n",
+            "Content-Type: application/pdf; name=\"____.pdf\"; name*=UTF-8''Q1%3B%E5%A0%B1%E5%91%8A.pdf\r\n",
+            "Content-Disposition: attachment; filename=\"Q1;report.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "JVBERi0xLjQK\r\n",
+            "--a;b--\r\n"
+        );
+        let (hdr_bytes, body_bytes) = split_raw_rfc822(raw.as_bytes());
+        let headers = parse_rfc5322_headers(hdr_bytes);
+        let parsed =
+            extract_imap_mime_parts_with_cid(&headers, body_bytes, MAX_ON_DEMAND_BODY_BYTES, true);
+        assert_eq!(parsed.text_body.trim(), "hello");
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0]["filename"], "Q1;report.pdf");
+
+        let raw_ext = concat!(
+            "Content-Type: multipart/mixed; boundary=\"b;c\"\r\n",
+            "\r\n",
+            "--b;c\r\n",
+            "Content-Type: application/pdf; name=\"____.pdf\"; name*=UTF-8''Q1%3B%E5%A0%B1%E5%91%8A.pdf\r\n",
+            "Content-Disposition: attachment; filename=\"____.pdf\"; filename*=UTF-8''Q1%3B%E5%A0%B1%E5%91%8A.pdf\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "JVBERi0xLjQK\r\n",
+            "--b;c--\r\n"
+        );
+        let (hdr_bytes, body_bytes) = split_raw_rfc822(raw_ext.as_bytes());
+        let headers = parse_rfc5322_headers(hdr_bytes);
+        let parsed_ext =
+            extract_imap_mime_parts_with_cid(&headers, body_bytes, MAX_ON_DEMAND_BODY_BYTES, true);
+        assert_eq!(parsed_ext.attachments.len(), 1);
+        assert_eq!(parsed_ext.attachments[0]["filename"], "Q1;報告.pdf");
+    }
+
+    #[test]
+    fn issue_1380_imap_draft_append_updates_folder_path_to_target_drafts() {
+        use std::io::{BufRead, BufReader as StdBufReader, Write};
+        let dir = std::env::temp_dir().join(format!("morrow-i1380-draft-fp-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let imap_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        imap_listener.set_nonblocking(true).unwrap();
+
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(&format!(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, auth_kind, mail_transport, created_at, gmail_generation)
+                 VALUES ('im-1380', 'owner@ex.test', 'owner@ex.test', 'custom', '127.0.0.1', {imap_port}, 0, '127.0.0.1', 587, 0, 'password', 'imap', 100, 1);
+                 INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+                 ('im-1380', 'INBOX.Drafts', 'Drafts', 'drafts', 82);
+                 INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, rfc_message_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, is_draft, draft_pending, text_body, html_body, attachments_json)
+                 VALUES
+                 ('d-cross-1', 'im-1380', 'Drafts', 41, 71, 'd-cross-1', '<dc1@ex.test>', 'Cross Folder 1', 's', 'owner@ex.test', '[\"to@ex.test\"]', '2026-12-20T04:00:00Z', 1000, 1, 1, 'v1', '<p>v1</p>', '[]'),
+                 ('d-cross-2', 'im-1380', 'Drafts', 42, 71, 'd-cross-2', '<dc2@ex.test>', 'Cross Folder 2', 's', 'owner@ex.test', '[\"to@ex.test\"]', '2026-12-20T04:01:00Z', 1001, 1, 1, 'v2', '<p>v2</p>', '[]'),
+                 ('d-cross-3', 'im-1380', 'Drafts', 43, 71, 'd-cross-3', '<dc3@ex.test>', 'Cross Folder 3', 's', 'owner@ex.test', '[\"to@ex.test\"]', '2026-12-20T04:02:00Z', 1002, 1, 1, 'v3', '<p>v3</p>', '[]');"
+            )).unwrap();
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_im = Arc::clone(&stop);
+        let imap_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let imap_cmds_srv = Arc::clone(&imap_cmds);
+        let append_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let append_seq_srv = Arc::clone(&append_seq);
+        let im_srv = std::thread::spawn(move || {
+            while !stop_im.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS] ready\r\n");
+                let mut rdr = StdBufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let tr = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = tr.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("A001");
+                    let rest = parts.next().unwrap_or("");
+                    let upper = rest.to_ascii_uppercase();
+                    imap_cmds_srv.lock().unwrap().push(rest.to_owned());
+                    if upper.starts_with("LOGIN") {
+                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                    } else if upper.starts_with("APPEND ") {
+                        let lit_start = tr.rfind('{').unwrap();
+                        let lit_end = tr.rfind('}').unwrap();
+                        let lit_len: usize = tr[lit_start + 1..lit_end].parse().unwrap();
+                        let _ = s.write_all(b"+ Ready\r\n");
+                        let _ = s.flush();
+                        let mut raw_buf = vec![0u8; lit_len];
+                        let _ = std::io::Read::read_exact(&mut rdr, &mut raw_buf);
+                        let mut crlf = String::new();
+                        let _ = rdr.read_line(&mut crlf);
+                        let seq = append_seq_srv.fetch_add(1, Ordering::SeqCst);
+                        let resp = match seq {
+                            0 => format!("{tag} OK [APPENDUID 82 555] APPEND ok\r\n"),
+                            1 => format!("{tag} OK APPEND ok\r\n"),
+                            _ => format!("{tag} OK [APPENDUID 82 43] APPEND ok\r\n"),
+                        };
+                        let _ = s.write_all(resp.as_bytes());
+                    } else if upper.starts_with("SELECT ") {
+                        let _ = s.write_all(
+                            format!(
+                                "* 1 EXISTS\r\n* OK [UIDVALIDITY 71] ok\r\n{tag} OK SELECT\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.starts_with("UID STORE ") || upper.starts_with("UID EXPUNGE ") {
+                        let _ = s.write_all(format!("{tag} OK done\r\n").as_bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ = s.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let cfg = json!({
+            "imapPort": imap_port,
+        })
+        .to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        let mut secrets = HashMap::new();
+        secrets.insert("im-1380".to_owned(), "pw".to_owned());
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        // 1. APPENDUID returned with new UID 555 in INBOX.Drafts.
+        sync_saved_draft_remote(&mut host, "im-1380", "d-cross-1").unwrap();
+        // 2. No APPENDUID returned, old UID 42 deleted from Drafts.
+        sync_saved_draft_remote(&mut host, "im-1380", "d-cross-2").unwrap();
+        // 3. APPENDUID returned with colliding UID 43 in INBOX.Drafts (different folder than Drafts).
+        sync_saved_draft_remote(&mut host, "im-1380", "d-cross-3").unwrap();
+
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let row1: (i64, i64, i64, String) = db
+                .query_row(
+                    "SELECT draft_pending, uid, uid_validity, folder_path FROM messages WHERE id = 'd-cross-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(row1, (0, 555, 82, "INBOX.Drafts".to_owned()));
+
+            let row2: (i64, i64, i64, String) = db
+                .query_row(
+                    "SELECT draft_pending, uid, uid_validity, folder_path FROM messages WHERE id = 'd-cross-2'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(row2, (0, 0, 0, "INBOX.Drafts".to_owned()));
+
+            let row3: (i64, i64, i64, String) = db
+                .query_row(
+                    "SELECT draft_pending, uid, uid_validity, folder_path FROM messages WHERE id = 'd-cross-3'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(row3, (0, 43, 82, "INBOX.Drafts".to_owned()));
+
+            let cmds = imap_cmds.lock().unwrap();
+            assert!(
+                cmds.iter().any(|c| c.starts_with("APPEND \"INBOX.Drafts\"")),
+                "expected APPEND to INBOX.Drafts: {cmds:?}"
+            );
+            assert!(
+                cmds.iter().any(|c| c == "UID STORE 41 +FLAGS.SILENT (\\Deleted)"),
+                "expected old UID 41 deleted from Drafts: {cmds:?}"
+            );
+            assert!(
+                cmds.iter().any(|c| c == "UID STORE 42 +FLAGS.SILENT (\\Deleted)"),
+                "expected old UID 42 deleted from Drafts: {cmds:?}"
+            );
+            assert!(
+                cmds.iter().any(|c| c == "UID STORE 43 +FLAGS.SILENT (\\Deleted)"),
+                "expected old UID 43 deleted from Drafts despite same UID in INBOX.Drafts: {cmds:?}"
+            );
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        im_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
