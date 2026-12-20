@@ -109,11 +109,6 @@ pub fn payload_has_cancelled_flag(payload: &Value) -> bool {
         || payload.get("canceled").and_then(Value::as_bool) == Some(true)
 }
 
-fn has_non_null_field(payload: &Value, keys: &[&str]) -> bool {
-    keys.iter()
-        .any(|key| payload.get(*key).is_some_and(|v| !v.is_null()))
-}
-
 pub fn native_dialog_spec(
     window: Window,
     operation: &str,
@@ -155,27 +150,22 @@ pub fn native_dialog_spec(
 
     if is_main {
         match channel {
-            "mail:mboxPick" | "mail:emlPick" if !has_non_null_field(p, &["paths", "filePaths"]) => {
+            "mail:mboxPick" | "mail:emlPick" => {
                 return Some(NativeDialogKind::OpenMultiFiles {
                     max_count: MAX_MULTI_PICK_FILES,
                 });
             }
-            "mail:importGoogleOauth" if !has_non_null_field(p, &["json", "raw", "filePath"]) => {
+            "mail:importGoogleOauth" => {
                 return Some(NativeDialogKind::OpenJsonFile);
             }
-            "mail:exportLocalMbox"
-                if action == Some("save")
-                    && !has_non_null_field(p, &["filePath", "destination", "path"]) =>
-            {
+            "mail:exportLocalMbox" if action == Some("save") => {
                 return Some(NativeDialogKind::SaveFile {
                     default_name: sanitize_panel_filename(p.get("filename"), "local-mail.mbox"),
                     target_key: SaveTargetKey::FilePath,
                     allow_cancelled_flag: true,
                 });
             }
-            "host:getDebugLog"
-                if action == Some("export") && !has_non_null_field(p, &["targetPath", "path"]) =>
-            {
+            "host:getDebugLog" if action == Some("export") => {
                 return Some(NativeDialogKind::SaveFile {
                     default_name: sanitize_panel_filename(
                         p.get("filename"),
@@ -190,29 +180,19 @@ pub fn native_dialog_spec(
     }
 
     match channel {
-        "mail:attachmentSaveList"
-            if action == Some("prepare") && !has_non_null_field(p, &["directory"]) =>
-        {
+        "mail:attachmentSaveList" if action == Some("prepare") => {
             Some(NativeDialogKind::PickFolder)
         }
-        "mail:downloadAttachment"
-            if !has_non_null_field(p, &["targetPath", "path", "filePath", "directory"]) =>
-        {
-            Some(NativeDialogKind::SaveFile {
-                default_name: proposed_download_filename(p),
-                target_key: SaveTargetKey::TargetPath,
-                allow_cancelled_flag: true,
-            })
-        }
-        "mail:downloadAttachmentsZip"
-            if !has_non_null_field(p, &["targetPath", "path", "filePath", "directory"]) =>
-        {
-            Some(NativeDialogKind::SaveFile {
-                default_name: sanitize_panel_filename(p.get("filename"), "attachments.zip"),
-                target_key: SaveTargetKey::TargetPath,
-                allow_cancelled_flag: true,
-            })
-        }
+        "mail:downloadAttachment" => Some(NativeDialogKind::SaveFile {
+            default_name: proposed_download_filename(p),
+            target_key: SaveTargetKey::TargetPath,
+            allow_cancelled_flag: true,
+        }),
+        "mail:downloadAttachmentsZip" => Some(NativeDialogKind::SaveFile {
+            default_name: sanitize_panel_filename(p.get("filename"), "attachments.zip"),
+            target_key: SaveTargetKey::TargetPath,
+            allow_cancelled_flag: true,
+        }),
         "mail:exportLocalMessage"
             if is_main && action == Some("chooseBatchFolder") && p.get("directory").is_none() =>
         {
@@ -231,8 +211,20 @@ pub fn native_dialog_spec(
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn sanitize_unhandled_timeline_export_request(channel: &str, request: &Value) -> Value {
+    let action = request
+        .get("payload")
+        .and_then(|p| p.get("action"))
+        .and_then(Value::as_str);
     let keys: &[&str] = match channel {
         "timeline:export" => &["targetPath", "path"],
+        "host:getDebugLog" if action == Some("export") => &["targetPath", "path"],
+        "mail:mboxPick" | "mail:emlPick" => &["paths", "filePaths"],
+        "mail:importGoogleOauth" => &["json", "raw", "filePath"],
+        "mail:attachmentSaveList" if action == Some("prepare") => &["directory"],
+        "mail:downloadAttachment" | "mail:downloadAttachmentsZip" => {
+            &["targetPath", "path", "filePath", "directory"]
+        }
+        "mail:exportLocalMbox" if action == Some("save") => &["filePath", "destination", "path"],
         "mail:exportLocalMessage" => &["filePath", "destination", "path", "directory"],
         _ => return request.clone(),
     };
@@ -308,11 +300,8 @@ pub fn apply_dialog_outcome(
     request: &Value,
     outcome: NativeDialogOutcome,
 ) -> Result<Value, String> {
-    let mut next_req = if request["channel"] == "mail:exportLocalMessage" {
-        sanitize_unhandled_timeline_export_request("mail:exportLocalMessage", request)
-    } else {
-        request.clone()
-    };
+    let channel = request["channel"].as_str().unwrap_or("");
+    let mut next_req = sanitize_unhandled_timeline_export_request(channel, request);
     if !next_req.is_object() {
         next_req = json!({});
     }
@@ -1508,6 +1497,106 @@ mod tests {
             );
         }
         assert_eq!(sanitized["payload"]["emailId"], "local-message:1");
+    }
+
+    #[test]
+    fn all_eight_dialog_channels_ignore_prefilled_paths_and_strip_on_fallthrough() {
+        let cases: &[(&str, Window, Value, &[&str])] = &[
+            (
+                "mail:mboxPick",
+                Window::Main,
+                json!({ "paths": ["/tmp/evil.mbox"], "filePaths": ["/tmp/evil2.mbox"] }),
+                &["paths", "filePaths"],
+            ),
+            (
+                "mail:emlPick",
+                Window::Main,
+                json!({ "paths": ["/tmp/evil.eml"], "filePaths": ["/tmp/evil2.eml"] }),
+                &["paths", "filePaths"],
+            ),
+            (
+                "mail:importGoogleOauth",
+                Window::Main,
+                json!({ "json": "{}", "raw": "{}", "filePath": "/tmp/evil.json" }),
+                &["json", "raw", "filePath"],
+            ),
+            (
+                "mail:attachmentSaveList",
+                Window::Reader,
+                json!({ "action": "prepare", "directory": "/tmp/evil-dir" }),
+                &["directory"],
+            ),
+            (
+                "mail:downloadAttachment",
+                Window::Reader,
+                json!({
+                    "targetPath": "/tmp/evil1",
+                    "path": "/tmp/evil2",
+                    "filePath": "/tmp/evil3",
+                    "directory": "/tmp/evil-dir"
+                }),
+                &["targetPath", "path", "filePath", "directory"],
+            ),
+            (
+                "mail:downloadAttachmentsZip",
+                Window::Main,
+                json!({
+                    "targetPath": "/tmp/evil1.zip",
+                    "path": "/tmp/evil2.zip",
+                    "filePath": "/tmp/evil3.zip",
+                    "directory": "/tmp/evil-dir"
+                }),
+                &["targetPath", "path", "filePath", "directory"],
+            ),
+            (
+                "mail:exportLocalMbox",
+                Window::Main,
+                json!({
+                    "action": "save",
+                    "filePath": "/tmp/evil1.mbox",
+                    "destination": "/tmp/evil2.mbox",
+                    "path": "/tmp/evil3.mbox"
+                }),
+                &["filePath", "destination", "path"],
+            ),
+            (
+                "host:getDebugLog",
+                Window::Main,
+                json!({
+                    "action": "export",
+                    "targetPath": "/tmp/evil1.log",
+                    "path": "/tmp/evil2.log",
+                    "content": "debug"
+                }),
+                &["targetPath", "path"],
+            ),
+        ];
+
+        for &(channel, window, ref payload, keys) in cases {
+            let spec = native_dialog_spec(window, "invoke", channel, payload)
+                .unwrap_or_else(|| panic!("{channel} with pre-filled keys must still open native dialog"));
+            let req = json!({
+                "operation": "invoke",
+                "channel": channel,
+                "payload": payload,
+            });
+            let cancelled = apply_dialog_outcome(&spec, &req, NativeDialogOutcome::Cancelled)
+                .unwrap_or_else(|e| panic!("{channel} cancel failed: {e}"));
+            assert_eq!(cancelled["payload"]["cancelled"], true, "{channel}");
+            for key in keys {
+                assert!(
+                    cancelled["payload"].get(*key).is_none(),
+                    "{channel} cancel leaked {key}: {cancelled}"
+                );
+            }
+            let sanitized = sanitize_unhandled_timeline_export_request(channel, &req);
+            for key in keys {
+                assert!(
+                    sanitized["payload"].get(*key).is_none(),
+                    "{channel} fallthrough leaked {key}: {sanitized}"
+                );
+            }
+        }
     }
 
     #[test]
