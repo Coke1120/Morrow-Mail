@@ -7931,6 +7931,11 @@ fn readback_and_verify_copy(
                         "Could not re-verify source message bytes against the copy receipt; destination copy and source were kept intact.",
                     ));
                 }
+            } else {
+                return Err(OpError::new(
+                    "copy_unverified",
+                    "Original message bytes are unavailable to re-verify source message against the copy receipt; destination copy and source were kept intact.",
+                ));
             }
         }
         let dest_uid = receipt_body["destination"]
@@ -8720,12 +8725,15 @@ pub fn handle_cross_mailbox_move_with_transport(
                                 continue;
                             }
                             if let Ok(bv) = serde_json::from_str::<Value>(&body_raw) {
-                                if copy_source_matches(&bv, &msg, &resolve_gmail_id(&mail_db, &msg))
-                                    && bv["destination"]["accountId"].as_str()
-                                        == Some(dest_acc.id.as_str())
-                                    && bv["destination"]["folderId"].as_str()
-                                        == Some(dest_folder_id)
-                                {
+                                if copy_receipt_matches_move(
+                                    &bv,
+                                    &cid,
+                                    &dest_key,
+                                    &dest_acc.id,
+                                    resolved_dest_folder_id,
+                                    &msg,
+                                    &resolve_gmail_id(&mail_db, &msg),
+                                ) {
                                     copy_receipt_id = cid;
                                     break;
                                 }
@@ -12695,5 +12703,105 @@ mod tests {
         assert!(!copy_receipt_matches_move(
             &bad_dest, "copy-1", &dest_key, "dst-1", "Archive", &msg, "gm-42"
         ));
+    }
+
+    #[test]
+    fn move_review_matches_verified_receipt_by_provider_id_without_raw_mime() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-ops-move-review-noraw-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, raw_mime BLOB);
+             INSERT INTO accounts VALUES
+               ('g1', 'g1@gmail.com', 'g1@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, '', 993, 1),
+               ('dst', 'dst@gmail.com', 'dst@gmail.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, '', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id, uid_validity) VALUES
+               ('g1', 'Clients', 'Clients', '', 'Label_Clients', 1),
+               ('dst', 'Archive', 'Archive', '', 'Label_Archive', 1);
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, gmail_id, raw_mime) VALUES
+               ('m1', 'g1', 'Clients', 10, 7, '<m1@g>', 'gm1', NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let copy_db = open_copy_journal(&dir.join("copy-recovery.sqlite")).unwrap();
+        let raw_sha = sha256_hex(b"From: g1@gmail.com\r\nSubject: No Raw\r\n\r\nBody\r\n");
+        let src_key = sha256_hex(format!("g1:Clients:10:gm1:{raw_sha}").as_bytes());
+        let dest_key = sha256_hex(b"dst:Archive");
+        let copy_key = sha256_hex(format!("{src_key}:{dest_key}").as_bytes());
+        let valid_body = json!({
+            "id": "copy-noraw-valid",
+            "copyKey": copy_key,
+            "sourceKey": src_key,
+            "destinationKey": dest_key,
+            "phase": "verified",
+            "rawSha": raw_sha,
+            "source": {
+                "accountId": "g1",
+                "emailId": "m1",
+                "folderPath": "Clients",
+                "uid": 10,
+                "uidValidity": 7,
+                "providerId": "gm1"
+            },
+            "destination": { "accountId": "dst", "folderId": "Archive" }
+        });
+        save_copy_receipt(
+            &copy_db,
+            "copy-noraw-valid",
+            &copy_key,
+            &src_key,
+            &dest_key,
+            CopyPhase::Verified,
+            1_000,
+            &valid_body,
+        )
+        .unwrap();
+        // Newer receipt with matching source/destination but wrong copyKey must be skipped.
+        let mut bad_body = valid_body.clone();
+        bad_body["id"] = json!("copy-noraw-badkey");
+        bad_body["copyKey"] = json!("deadbeef");
+        save_copy_receipt(
+            &copy_db,
+            "copy-noraw-badkey",
+            "deadbeef",
+            &src_key,
+            &dest_key,
+            CopyPhase::Verified,
+            2_000,
+            &bad_body,
+        )
+        .unwrap();
+        drop(copy_db);
+
+        let read_secret = |_k: &str| Ok(None);
+        let mut plaintext = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+        let rev = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst",
+                "folderId": "Label_Archive",
+                "items": [{ "emailId": "m1", "accountId": "g1" }]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut plaintext,
+        )
+        .unwrap();
+        assert_eq!(rev["folderId"], "Archive");
+        assert_eq!(rev["entries"][0]["copyReceiptId"], "copy-noraw-valid");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
