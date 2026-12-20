@@ -197,6 +197,7 @@ const state = {
   hasFilesOnly: false,
   searchFolderId: "",
   recipientFilter: null,
+  senderFilter: "",
   searchDateRange: null,
   mailColumnOrder: ["star", "date", "recipient", "sender", "subject"],
   mailHiddenColumns: [],
@@ -2800,6 +2801,10 @@ function mailListRequest(view, includeSearchPreview = false) {
   const listFilter = String(source.listFilter || "").trim();
   const filterParams = listFilter ? { listFilter } : {};
   if (source.recipientFilter) filterParams.exactRecipient = source.recipientFilter;
+  if (source.senderFilter && !source.query && (source.allInbox || source.accountId !== LOCAL_ACCOUNT_ID)) {
+    filterParams.exactSender = source.senderFilter;
+    filterParams.cacheOnly = true;
+  }
   if (source.hasFilesOnly) filterParams.filterAttachments = true;
   if (source.cacheOnly || (source.hasFilesOnly && !source.fromNetwork)) filterParams.cacheOnly = true;
   const retainSource = Array.isArray(source.retainIds) ? source.retainIds[0] : "";
@@ -2808,14 +2813,14 @@ function mailListRequest(view, includeSearchPreview = false) {
     const params = { aggregateView: source.aggregateView, limit, offset, ...filterParams, ...(source.listSort || {}) };
     if (source.toMeOnly) params.filterToMe = true;
     if (retainId && source.aggregateView === "unread") params.retainIds = [retainId];
-    if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
+    if (source.pageCursor && !listFilter && !source.recipientFilter && !source.senderFilter) params.pageCursor = source.pageCursor;
     if (knownTotal !== undefined) params.knownTotal = knownTotal;
     return { channel: "mail:listFromCache", params };
   }
   if (source.allInbox) {
     const params = { folderKey: "primary", limit, offset, ...filterParams, ...(source.listSort || {}) };
     if (source.toMeOnly) params.filterToMe = true;
-    if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
+    if (source.pageCursor && !listFilter && !source.recipientFilter && !source.senderFilter) params.pageCursor = source.pageCursor;
     const helper = typeof morrowPrimaryMailboxes === "object" && morrowPrimaryMailboxes;
     if (helper && typeof helper.primaryMailboxes === "function") {
       const mailboxes = helper.primaryMailboxes(source.accounts, foldersOf);
@@ -2828,11 +2833,11 @@ function mailListRequest(view, includeSearchPreview = false) {
   }
   const params = { accountId: source.accountId, folderId: source.folderId, limit, offset, ...filterParams, ...(source.listSort || {}) };
   if (source.toMeOnly) params.filterToMe = true;
-  if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
+  if (source.pageCursor && !listFilter && !source.recipientFilter && !source.senderFilter) params.pageCursor = source.pageCursor;
   if (retainId) params.retainIds = [retainId];
   if (knownTotal !== undefined) params.knownTotal = knownTotal;
   return {
-    channel: source.fromNetwork && !source.recipientFilter && !filterParams.cacheOnly ? "mail:listFromNetwork" : "mail:listFromCache",
+    channel: source.fromNetwork && !source.recipientFilter && !source.senderFilter && !filterParams.cacheOnly ? "mail:listFromNetwork" : "mail:listFromCache",
     params,
   };
 }
@@ -5137,6 +5142,7 @@ function applyMailView() {
   shell.style.setProperty("--mail-list-height", pref.listHeight + "px");
   if (previous !== layout) {
     syncMailListMinimum();
+    if ($("sender-filter-bar")) placeSenderFilterBar($("sender-filter-bar"));
     if ($("selection-bar")) placeSelectionBar($("selection-bar"));
     window.morrowSelectionDigest?.place?.(layout);
   }
@@ -8971,6 +8977,138 @@ async function applyRecipientFilter(clear = false) {
   await loadList(false, 0);
 }
 
+function bareSenderAddress(email) {
+  const raw = String(email?.fromAddress || email?.from || "").trim();
+  if (!raw) return "";
+  const parsed = window.morrowComposePolicy?.address?.(raw) || "";
+  return String(parsed).trim().toLowerCase();
+}
+
+function senderFilterAvailable() {
+  return !isReaderWindow() && !state.query && !state.outbox && (state.allInbox || state.accountId !== LOCAL_ACCOUNT_ID);
+}
+
+function activeSenderFilter() {
+  return state.senderFilter && senderFilterAvailable() ? state.senderFilter : "";
+}
+
+async function applySenderFilter(address) {
+  const normalized = address ? String(window.morrowComposePolicy?.address?.(address) || "").trim().toLowerCase() : "";
+  if (address && !normalized) {
+    showStatus("This message has no sender email address.", true);
+    return;
+  }
+  if ((!state.allInbox && state.accountId === LOCAL_ACCOUNT_ID) || state.outbox) {
+    state.senderFilter = "";
+    return;
+  }
+  state.senderFilter = normalized;
+  if (normalized) {
+    state.query = "";
+    const search = $("search-query");
+    if (search) search.value = "";
+  }
+  filterSelection.clear();
+  state.selectedIds = [];
+  state.selectionAnchor = "";
+  await loadList(false, 0, { cacheOnly: true });
+}
+
+function senderFilterEligibleRows() {
+  return shownEmails().filter((row) => row && row.id && !row.isDraft && !row.outbox && !isLocalMail(row));
+}
+
+function senderRowTimestamp(row) {
+  const ts = Number(row?.listSortTs);
+  if (Number.isFinite(ts) && ts > 0) return ts;
+  const parsed = Date.parse(String(row?.date || ""));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function selectSenderKeepLatest() {
+  const eligible = senderFilterEligibleRows();
+  if (eligible.length <= 1) {
+    commitSelection(clearListSelection());
+    showStatus(eligible.length === 1 ? "Only 1 message from this sender in this view." : "No removable messages from this sender in this view.");
+    return;
+  }
+  let latest = eligible[0];
+  let latestTs = senderRowTimestamp(latest);
+  for (let i = 1; i < eligible.length; i += 1) {
+    const row = eligible[i];
+    const ts = senderRowTimestamp(row);
+    if (ts > latestTs || (ts === latestTs && String(row.id) > String(latest.id))) {
+      latest = row;
+      latestTs = ts;
+    }
+  }
+  const ids = eligible.filter((row) => row.id !== latest.id).map((row) => String(row.id));
+  commitSelection({ ids, anchor: ids[0] || "" });
+}
+
+function selectSenderKeepUnread() {
+  const eligible = senderFilterEligibleRows();
+  if (!eligible.length) {
+    commitSelection(clearListSelection());
+    showStatus("No removable messages from this sender in this view.");
+    return;
+  }
+  const ids = eligible.filter((row) => !row.unread).map((row) => String(row.id));
+  if (!ids.length) {
+    commitSelection(clearListSelection());
+    showStatus(`All ${eligible.length} messages from this sender are unread.`);
+    return;
+  }
+  commitSelection({ ids, anchor: ids[0] || "" });
+}
+
+function placeSenderFilterBar(bar) {
+  const windowLayout = typeof effectiveMailViewLayout === "function" && effectiveMailViewLayout() === "window";
+  const messages = $("messages");
+  const listHead = $("list-head");
+  const selectionBar = $("selection-bar");
+  const parent = windowLayout ? messages : listHead;
+  if (!parent) return;
+  if (selectionBar && selectionBar.parentElement === parent) {
+    if (bar.nextElementSibling !== selectionBar) parent.insertBefore(bar, selectionBar);
+    return;
+  }
+  if (windowLayout) {
+    if (bar.parentElement !== messages) messages.appendChild(bar);
+    return;
+  }
+  if (bar.parentElement !== listHead) {
+    const anchor = $("recipient-filter");
+    if (anchor && anchor.parentElement === listHead) listHead.insertBefore(bar, anchor);
+    else listHead.appendChild(bar);
+  }
+}
+
+function paintSenderFilterBar(shown) {
+  const bar = $("sender-filter-bar");
+  if (!bar) return;
+  const sender = activeSenderFilter();
+  placeSenderFilterBar(bar);
+  if (!sender) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const rows = Array.isArray(shown) ? shown : [];
+  const total = Number.isFinite(state.listTotal) && state.listTotal >= rows.length ? state.listTotal : rows.length;
+  const label = $("sender-filter-label");
+  if (label) {
+    label.textContent = total > rows.length
+      ? `From: ${sender} (showing ${rows.length} of ${total})`
+      : `From: ${sender} (${total})`;
+  }
+  const eligible = senderFilterEligibleRows();
+  const keepLatest = $("sender-keep-latest");
+  if (keepLatest) keepLatest.disabled = eligible.length <= 1;
+  const keepUnread = $("sender-keep-unread");
+  if (keepUnread) keepUnread.disabled = eligible.length === 0;
+}
+
 function hasFilesAvailable() {
   return !state.query && !state.outbox && (state.allInbox || !!selectedFolderNode());
 }
@@ -10683,6 +10821,7 @@ function selectionMoveMessages(rows = selectedMessages()) {
 }
 
 function withSelectionMembers(email) {
+  if (typeof activeSenderFilter === "function" && activeSenderFilter()) return Object.assign({}, email, { members: [] });
   const members = [];
   if (state.prefs.conversation !== false && email) {
     const threadId = String(email.threadId || "");
@@ -11058,7 +11197,7 @@ function paintSearchCoverage(shown) {
   $("list-filter").placeholder = state.query ? "Filter returned results" : state.outbox ? "Filter loaded Outbox"
     : accountDraftsFolder() ? "Filter drafts by To or text" : "Filter downloaded view";
   $("list-filter").setAttribute("aria-label", $("list-filter").placeholder);
-  $("list-coverage").hidden = !state.query && !filter && !activeRecipientFilter() && !state.hasFilesOnly;
+  $("list-coverage").hidden = !state.query && !filter && !activeRecipientFilter() && !activeSenderFilter() && !state.hasFilesOnly;
   const chip = $("filter-chip");
   chip.hidden = !filter;
   chip.textContent = "Filter: " + filter + " × Clear filter";
@@ -11082,7 +11221,7 @@ function selectionScopeCopy(messages, source) {
 }
 
 async function reviewedRemoval(messages, kind) {
-  const planned = bulkRemovalCalls(messages, kind, state.prefs.conversation);
+  const planned = bulkRemovalCalls(messages, kind, activeSenderFilter() ? false : state.prefs.conversation);
   const affected = new Map(messages.map((row) => [row.id, row]));
   let expanded = false;
   for (const spec of planned) {
@@ -11126,6 +11265,7 @@ function renderList() {
   const shown = shownEmails();
   visibleMessageRows.clear();
   paintSearchCoverage(shown);
+  paintSenderFilterBar(shown);
   const keys = new Set(shown.map(email => email.accountId + "\0" + email.id));
   const focusedStarRow = document.activeElement?.closest?.(".row-star-overlay")?.parentElement;
   let returnStarFocus = false;
@@ -16503,7 +16643,7 @@ function noteMailListLoaded(gen) {
 
 function currentMailListScope() {
   return JSON.stringify([state.allInbox, aggregateMailView(), state.outbox, state.accountId, state.folderId, state.query, state.searchAccountId, state.toMeOnly,
-    state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), state.hasFilesOnly]]);
+    state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), activeSenderFilter(), state.hasFilesOnly]]);
 }
 
 function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, useKnownTotal = false) {
@@ -16521,6 +16661,7 @@ function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cach
     hasFilesOnly: state.hasFilesOnly,
     cacheOnly,
     recipientFilter: activeRecipientFilter(),
+    senderFilter: activeSenderFilter(),
     allInbox: state.allInbox,
     aggregateView: aggregateMailView(),
     unreadOnly: state.allInbox && state.allInboxUnreadOnly,
@@ -16553,7 +16694,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
   const scopeChanged = state.listScope !== scope;
   const filterChanged = state.loadedListFilter !== listFilter;
   const currentSortKey = JSON.stringify(state.listSort || null);
-  const unfilteredView = !listFilter && !state.hasFilesOnly && !state.toMeOnly && !state.recipientFilter;
+  const unfilteredView = !listFilter && !state.hasFilesOnly && !state.toMeOnly && !state.recipientFilter && !state.senderFilter;
   state.loadedListFilter = listFilter;
   if (filterChanged) {
     state.listOffset = 0;
@@ -18273,6 +18414,16 @@ function openOrganizeMenu(email, x, y, origin, { reader = false, body = null } =
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(context.rows));
   appendMenuAction(menu, "Archive", context.run((rows, current) => contextRemoval(rows, "archive", current)));
   appendEmlExportAction(menu, context.rows, null, context.current);
+  if (!isReaderWindow()) {
+    const senderAddr = bareSenderAddress(email);
+    const localBg = !state.allInbox && state.accountId === LOCAL_ACCOUNT_ID;
+    const senderReason = email.outbox
+      ? "Outbox messages cannot be filtered by sender."
+      : localBg
+        ? "Switch to an account folder or All Account Mail to filter by sender."
+        : senderAddr ? "" : "This message has no sender email address.";
+    appendMenuAction(menu, "More from this sender", context.run(() => applySenderFilter(senderAddr)), senderReason);
+  }
   window.morrowSpamBlock?.appendOrganizeActions?.(menu, email, context, { appendMenuAction });
   if (model.outlook.length) appendMenuAction(menu, "Move in Outlook…", context.run((rows, current) => openContextMove(rows, current, "outlook")));
   if (reader) appendGoogleGroupLeaveAction(menu, email);
@@ -18749,6 +18900,9 @@ function wireSelection() {
     guard(applyRecipientFilter);
   });
   $("recipient-filter-clear")?.addEventListener("click", () => guard(() => applyRecipientFilter(true)));
+  $("sender-keep-latest")?.addEventListener("click", selectSenderKeepLatest);
+  $("sender-keep-unread")?.addEventListener("click", selectSenderKeepUnread);
+  $("sender-filter-clear")?.addEventListener("click", () => guard(() => applySenderFilter("")));
   $("search-dates-clear")?.addEventListener("click", () => {
     clearSearchDateRange();
     state.selectedIds = [];
@@ -19270,6 +19424,7 @@ async function selectOutbox() {
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
   state.outbox = true;
+  state.senderFilter = "";
   clearSnoozeExpiryTimer();
   snoozedMode = "";
   state.allInbox = false;
@@ -19306,7 +19461,7 @@ async function selectAggregateMail(view, historyContext = null) {
     && state.allInboxFolder === nextFolder && state.allInboxStarredOnly === starredOnly;
   const hasSearchDate = !!(state.searchDateRange || $("search-date-from")?.value || $("search-date-through")?.value);
   if (staying && state.allInboxUnreadOnly === nextUnread && state.searchAccountId !== LOCAL_ACCOUNT_ID
-      && !historyContext && !state.listFilterError && !hasSearchDate && state.listScope === currentMailListScope()) return;
+      && !historyContext && !state.listFilterError && !state.senderFilter && !hasSearchDate && state.listScope === currentMailListScope()) return;
   checkpointReaderHistory(true);
   if (!state.allInbox) readerHistory?.reset();
   defaultMailSearchScope(null);
@@ -19316,6 +19471,7 @@ async function selectAggregateMail(view, historyContext = null) {
   cancelCrossMailboxMoveOnNavigation();
   const wasBusy = invalidateReaderOpenWasBusy();
   if (!staying) {
+    state.senderFilter = "";
     state.email = null;
     state.thread = [];
     state.selectedIds = [];
@@ -19323,7 +19479,8 @@ async function selectAggregateMail(view, historyContext = null) {
     state.query = "";
     $("search-query").value = "";
     clearListFilterInput();
-  } else if (state.allInboxUnreadOnly !== nextUnread) {
+  } else if (state.allInboxUnreadOnly !== nextUnread || state.senderFilter) {
+    state.senderFilter = "";
     state.selectedIds = [];
     state.selectionAnchor = "";
   }
@@ -19359,7 +19516,7 @@ async function selectFolderFromControl(accountId, folderId) {
   if (sameFolder && loadedFolderListGen === listGen && state.listScope === currentMailListScope()) {
     const hasSearch = state.query || $("search-query").value || state.searchDateRange
       || $("search-date-from")?.value || $("search-date-through")?.value;
-    const hasFilter = state.loadedListFilter || $("list-filter").value || filterBeforeComposition !== null;
+    const hasFilter = state.loadedListFilter || $("list-filter").value || filterBeforeComposition !== null || state.senderFilter;
     const localSearch = state.searchAccountId === LOCAL_ACCOUNT_ID;
     if (!hasSearch && !hasFilter && localSearch === (accountId === LOCAL_ACCOUNT_ID)
         && !isVirtualMailbox(selectedFolderNode()) && currentFolderSync()?.state !== "error") return;
@@ -19389,6 +19546,7 @@ async function selectFolder(accountId, folderId, reveal = null) {
   state.accountId = accountId;
   defaultMailSearchScope(accountId);
   state.folderId = folderId;
+  state.senderFilter = "";
   if (reveal) {
     state.hasFilesOnly = false;
     state.toMeOnly = false;
@@ -19482,6 +19640,7 @@ function restoreReaderHistoryFilters(entry) {
   state.toMeOnly = entry.toMeOnly;
   state.hasFilesOnly = entry.hasFilesOnly;
   state.recipientFilter = entry.recipientFilter;
+  state.senderFilter = "";
   state.listSort = { ...entry.listSort };
   $("list-filter").value = entry.listFilter;
 }
@@ -20080,6 +20239,7 @@ async function applySearch() {
   invalidateReaderOpen();
   const wasOutbox = state.outbox;
   if (query) {
+    state.senderFilter = "";
     if (state.outbox) searchReturnOutbox = true;
     state.outbox = false;
   } else if (searchReturnOutbox) {
@@ -26085,6 +26245,7 @@ async function removeAccount() {
   endLocalFilterSearch();
   state.accountId = null;
   state.folderId = null;
+  state.senderFilter = "";
   state.query = "";
   const searchQuery = $("search-query");
   if (searchQuery) searchQuery.value = "";
