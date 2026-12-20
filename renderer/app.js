@@ -32448,6 +32448,7 @@ function paintSkillList(root, rows, empty, mode) {
     });
     actions.appendChild(button);
     if (mode === "run") {
+      actions.appendChild(makeDryRunButton(row, name, skillId));
       if (row && row.custom === true) {
         const edit = document.createElement("button");
         edit.type = "button";
@@ -32550,6 +32551,7 @@ function paintBrainSkillList(root, rows, empty, mode) {
         runBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
       });
       actions.appendChild(run);
+      actions.appendChild(makeDryRunButton(row, title.textContent, skillId));
     }
     const manage = skillActionButton("ghost", "manage", false);
     manage.textContent = "Manage";
@@ -32636,13 +32638,14 @@ function paintBrainSkillDialog(row, mode) {
       run.addEventListener("click", () => {
         runBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
       });
+      const testRun = makeDryRunButton(row, name, skillId);
       const remove = skillActionButton("ghost", "remove", brainSkillBusy);
       remove.textContent = custom ? "Delete" : "Remove";
       remove.setAttribute("aria-label", (custom ? "Delete " : "Remove ") + name);
       remove.addEventListener("click", () => {
         removeBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
       });
-      actions.append(run, remove);
+      actions.append(run, testRun, remove);
     }
   }
   const schedule = $("brain-skill-dialog-schedule");
@@ -32917,6 +32920,271 @@ async function showStoredRun(run) {
     return;
   }
   paintStoredRun(run);
+}
+
+let dryRunSkillState = { reqId: "", skillId: "" };
+
+function makeDryRunReqId() {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return "dry-" + crypto.randomUUID();
+    }
+  } catch { /* fallback below */ }
+  return "dry-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+}
+
+function makeDryRunButton(row, name, skillId) {
+  const isActive = !!dryRunSkillState.skillId && dryRunSkillState.skillId === skillId;
+  const button = skillActionButton("ghost", "dry-run", !!dryRunSkillState.skillId && !isActive);
+  button.dataset.skillId = skillId;
+  button.dataset.skillName = name;
+  button.textContent = isActive ? "Cancel test" : "Test run";
+  button.setAttribute("aria-label", (isActive ? "Cancel test run for " : "Test run ") + name);
+  if (isActive) button.classList.add("is-active");
+  button.addEventListener("click", () => {
+    dryRunBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
+  });
+  return button;
+}
+
+function syncDryRunButtons() {
+  const activeId = dryRunSkillState.skillId || "";
+  for (const button of document.querySelectorAll("[data-skill-action='dry-run']")) {
+    const rowId = button.dataset.skillId || "";
+    const isActive = !!activeId && rowId === activeId;
+    const label = button.dataset.skillName || "skill";
+    button.textContent = isActive ? "Cancel test" : "Test run";
+    button.setAttribute("aria-label", (isActive ? "Cancel test run for " : "Test run ") + label);
+    button.disabled = !!activeId && !isActive;
+    button.classList.toggle("is-active", isActive);
+  }
+}
+
+function dryRunTargetContainers(skillId) {
+  const targets = [$("brain-skill-result"), $("agent-result")];
+  const dialog = $("brain-skill-dialog");
+  if (dialog && dialog.open && brainSkillDialogId === skillId) {
+    targets.push($("brain-skill-dialog-result"));
+  }
+  return targets.filter(Boolean);
+}
+
+function clearDryRunPreview(root) {
+  if (!root) return;
+  const existing = root.querySelector(":scope > .dry-run-preview");
+  if (existing) existing.remove();
+  if (root.id === "agent-result" && !root.childNodes.length) {
+    root.hidden = true;
+  }
+}
+
+function paintDryRunPreview(root, data) {
+  if (!root) return;
+  root.replaceChildren();
+  if (!data) {
+    if (root.id === "agent-result") root.hidden = true;
+    return;
+  }
+  if (root.id === "agent-result") root.hidden = false;
+  const wrap = document.createElement("section");
+  wrap.className = "dry-run-preview";
+  wrap.setAttribute("role", "region");
+  wrap.setAttribute("aria-label", "Dry-run preview");
+
+  const head = document.createElement("div");
+  head.className = "dry-run-head";
+  const title = document.createElement("strong");
+  title.textContent = "Dry-run preview · " + String(data.name || data.title || "Skill");
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.className = "ghost";
+  dismiss.textContent = "Dismiss preview";
+  dismiss.addEventListener("click", () => clearDryRunPreview(root));
+  head.append(title, dismiss);
+  wrap.appendChild(head);
+
+  if (data.status === "cancelled" || data.reason === "cancelled") {
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = "Test run cancelled. Nothing was saved or changed.";
+    wrap.appendChild(note);
+    root.appendChild(wrap);
+    return;
+  }
+
+  if (data.accepted === false) {
+    const err = document.createElement("p");
+    err.className = "hint dry-run-error";
+    err.textContent = String(data.error || "Test run could not start. Nothing was saved or changed.");
+    wrap.appendChild(err);
+    if (isAutomaticProcessingPrompt(data, data.error)) {
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "ghost";
+      openBtn.textContent = "Open AI Settings";
+      openBtn.addEventListener("click", () => {
+        openAiAutomaticSettings().catch((e) => showStatus(e instanceof Error ? e.message : String(e), true));
+      });
+      wrap.appendChild(openBtn);
+    }
+    root.appendChild(wrap);
+    return;
+  }
+
+  const matched = Array.isArray(data.matched) ? data.matched : [];
+  const skipped = Array.isArray(data.skipped) ? data.skipped : [];
+  const evaluated = Number.isFinite(Number(data.evaluatedCount)) ? Number(data.evaluatedCount) : matched.length + skipped.length;
+
+  const badge = document.createElement("p");
+  badge.className = "dry-run-badge";
+  badge.textContent = "Evaluated " + evaluated + " recent emails · " + matched.length + " matched · " + skipped.length + " skipped · Nothing saved or changed";
+  wrap.appendChild(badge);
+
+  if (data.summary) {
+    const summary = document.createElement("p");
+    summary.className = "dry-run-summary";
+    summary.textContent = String(data.summary);
+    wrap.appendChild(summary);
+  }
+
+  if (data.automaticConsentReady === false) {
+    const consentRow = document.createElement("div");
+    consentRow.className = "dry-run-consent-note";
+    const consentText = document.createElement("span");
+    consentText.textContent = "To run this skill automatically on a schedule, allow Run background AI in Settings → AI.";
+    const openAi = document.createElement("button");
+    openAi.type = "button";
+    openAi.className = "ghost";
+    openAi.textContent = "Open AI Settings";
+    openAi.addEventListener("click", () => {
+      openAiAutomaticSettings().catch((e) => showStatus(e instanceof Error ? e.message : String(e), true));
+    });
+    consentRow.append(consentText, openAi);
+    wrap.appendChild(consentRow);
+  }
+
+  if (matched.length) {
+    const group = document.createElement("div");
+    group.className = "dry-run-group";
+    const heading = document.createElement("h4");
+    heading.textContent = "Matched messages (" + matched.length + ")";
+    group.appendChild(heading);
+    for (const item of matched) {
+      const row = document.createElement("div");
+      row.className = "dry-run-item";
+      const meta = document.createElement("p");
+      meta.className = "dry-run-meta";
+      const parts = [String(item.subject || "(No subject)"), String(item.from || "")];
+      const when = item.date ? formatBrainTime(item.date) : "";
+      if (when) parts.push(when);
+      meta.textContent = parts.filter(Boolean).join(" · ");
+      row.appendChild(meta);
+      const actions = Array.isArray(item.actions) ? item.actions : [];
+      if (actions.length) {
+        const actList = document.createElement("div");
+        actList.className = "dry-run-actions";
+        for (const act of actions) {
+          const chip = document.createElement("span");
+          chip.className = "dry-run-action-chip";
+          chip.textContent = String(act.label || act.kind || "Action") + (act.detail ? " — " + String(act.detail) : "");
+          actList.appendChild(chip);
+        }
+        row.appendChild(actList);
+      }
+      if (item.messageId) {
+        const peek = document.createElement("button");
+        peek.type = "button";
+        peek.className = "ghost";
+        peek.textContent = "Peek";
+        peek.setAttribute("aria-label", "Peek " + String(item.subject || "message"));
+        peek.addEventListener("click", () => {
+          peekMessage(String(item.messageId), false).catch((e) => showStatus(e instanceof Error ? e.message : String(e), true));
+        });
+        row.appendChild(peek);
+      }
+      group.appendChild(row);
+    }
+    wrap.appendChild(group);
+  } else {
+    const empty = document.createElement("p");
+    empty.className = "hint";
+    empty.textContent = "No messages matched this skill's instructions.";
+    wrap.appendChild(empty);
+  }
+
+  if (skipped.length) {
+    const details = document.createElement("details");
+    details.className = "dry-run-skipped";
+    if (matched.length === 0) details.open = true;
+    const sum = document.createElement("summary");
+    sum.textContent = "Skipped messages (" + skipped.length + ")";
+    details.appendChild(sum);
+    for (const item of skipped) {
+      const row = document.createElement("p");
+      row.className = "dry-run-skipped-item";
+      const subject = String(item.subject || "(No subject)");
+      const from = String(item.from || "");
+      const reason = String(item.reason || "No action proposed.");
+      row.textContent = subject + (from ? " · " + from : "") + " — " + reason;
+      details.appendChild(row);
+    }
+    wrap.appendChild(details);
+  }
+
+  root.appendChild(wrap);
+}
+
+async function cancelDryRunBrainSkill() {
+  const reqId = dryRunSkillState.reqId;
+  if (!reqId) return;
+  setSkillStatus("Cancelling test run…", false);
+  try {
+    await call("emailBrain:runSkill", { action: "cancelDryRun", reqId });
+  } catch (error) {
+    setSkillStatus(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
+async function dryRunBrainSkill(row) {
+  const skillId = skillIdOf(row);
+  if (!skillId) {
+    setSkillStatus("That skill has no id.", true);
+    return;
+  }
+  if (dryRunSkillState.reqId && dryRunSkillState.skillId === skillId) {
+    await cancelDryRunBrainSkill();
+    return;
+  }
+  if (dryRunSkillState.reqId || brainSkillBusy) return;
+  const reqId = makeDryRunReqId();
+  dryRunSkillState = { reqId, skillId };
+  syncDryRunButtons();
+  setSkillStatus("Running test preview (nothing saved)…", false);
+  try {
+    const payload = { ...skillPayload(row), dryRun: true, reqId, limit: 20 };
+    const data = await call("emailBrain:runSkill", payload);
+    const targets = dryRunTargetContainers(skillId);
+    for (const target of targets) paintDryRunPreview(target, data);
+    if (data && data.status === "cancelled") {
+      setSkillStatus("Test run cancelled. Nothing saved.", false, data);
+    } else if (data && data.accepted === false) {
+      setSkillStatus(String(data.error || "Test run could not start."), true, data);
+    } else {
+      const matchedCount = Array.isArray(data && data.matched) ? data.matched.length : 0;
+      const skippedCount = Array.isArray(data && data.skipped) ? data.skipped.length : 0;
+      setSkillStatus("Dry-run preview ready: " + matchedCount + " matched, " + skippedCount + " skipped. Nothing saved.", false, data);
+    }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const errData = { accepted: false, dryRun: true, name: skillName(row) || skillId, error: msg };
+    for (const target of dryRunTargetContainers(skillId)) paintDryRunPreview(target, errData);
+    setSkillStatus(msg, true);
+  } finally {
+    if (dryRunSkillState.reqId === reqId) {
+      dryRunSkillState = { reqId: "", skillId: "" };
+    }
+    syncDryRunButtons();
+  }
 }
 
 async function runBrainSkill(row) {
