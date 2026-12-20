@@ -15088,6 +15088,16 @@ function undoPopoverOpen() {
   return !!(pop && pop.hidden === false);
 }
 
+function openPopoverMenu() {
+  if (typeof window === "object" && window && window.morrowCompactMail?.hasOpenPanel?.() === true) return true;
+  if (typeof document !== "object" || !document || typeof document.querySelector !== "function") return false;
+  try {
+    return !!document.querySelector(".compact-menu:popover-open") || !!document.querySelector(":popover-open");
+  } catch {
+    return false;
+  }
+}
+
 function eventInsideUndoDetails(event) {
   const target = event && event.target;
   if (!target || !target.nodeType) return false;
@@ -18970,22 +18980,36 @@ function typingInputTarget(target) {
 }
 
 function onSelectionKey(event) {
-  if (state.view !== "mail" || $("mail-view-menu")?.hidden === false) return;
+  if (state.view !== "mail" || isReaderWindow()) return;
+  if ($("mail-view-menu")?.hidden === false || $("mail-column-menu")?.hidden === false) return;
   const menu = $("organize-menu");
   const menuOpen = menu && !menu.hidden;
+  const popoverOpen = undoPopoverOpen() || openPopoverMenu();
   const typing = typingInputTarget(event.target);
   if (event.key === "Escape") {
-    if (menuOpen || document.querySelector("dialog[open]") || document.querySelector("form.reader-find:not([hidden])")) return;
+    if (menuOpen || popoverOpen || document.querySelector("dialog[open]") || document.querySelector("form.reader-find:not([hidden])")) return;
     // Details is a role=dialog popover, not a <dialog>. Close it without clearing the mailbox selection.
-    if (undoPopoverOpen()) return;
-    if (event.target && typeof event.target.closest === "function" && event.target.closest("[role='dialog']")) return;
+    if (event.target && typeof event.target.closest === "function" && event.target.closest("[role='dialog'], [role='menu'], .compact-menu")) return;
     if (selectionShortcut({ key: "Escape" }, typing) !== "clear") return;
     if (!state.selectedIds.length && !state.selectionAnchor) return;
     event.preventDefault();
     commitSelection(clearListSelection());
     return;
   }
-  const blocked = typing || !!event.target?.closest?.("#undo-details-popover, #body-sync")
+  const readerEl = $("reader");
+  const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+  const selNode = sel && sel.anchorNode ? sel.anchorNode : null;
+  const activeEl = typeof document === "object" && document ? document.activeElement : null;
+  const inList = !!event.target?.closest?.("#message-list, .message-row");
+  let readerHasFocusOrSelection = false;
+  if (!inList && readerEl && typeof readerEl.contains === "function") {
+    try {
+      readerHasFocusOrSelection = (selNode && readerEl.contains(selNode)) || (activeEl && readerEl.contains(activeEl));
+    } catch {}
+  }
+  const inReader = !!event.target?.closest?.("#reader") || !!readerHasFocusOrSelection;
+  const blocked = typing || menuOpen || popoverOpen || inReader
+    || !!event.target?.closest?.("#undo-details-popover, #body-sync, [role='dialog'], [role='menu'], .compact-menu")
     || !!document.querySelector("dialog[open]") || state.view !== "mail";
   const shortcut = selectionShortcut({
     key: event.key,
@@ -19547,7 +19571,7 @@ async function selectFolder(accountId, folderId, reveal = null) {
   defaultMailSearchScope(accountId);
   state.folderId = folderId;
   state.senderFilter = "";
-  if (reveal) {
+  if (reveal || previous !== accountId) {
     state.hasFilesOnly = false;
     state.toMeOnly = false;
     state.recipientFilter = null;
@@ -26521,25 +26545,34 @@ function mailShortcutTarget() {
 function mailShortcutContext(event) {
   const menu = $("organize-menu");
   const top = topOpenDialog();
+  const target = event && event.target;
+  const readerEl = $("reader");
+  const activeEl = typeof document === "object" && document ? document.activeElement : null;
   let textSelected = false;
   if (typeof window.getSelection === "function") {
     const selection = window.getSelection();
     textSelected = !!(selection && selection.isCollapsed === false && String(selection));
   }
+  let readerFocused = false;
+  if (!isReaderWindow() && !target?.closest?.("#message-list, .message-row") && readerEl && typeof readerEl.contains === "function") {
+    try { readerFocused = !!(activeEl && readerEl.contains(activeEl)); } catch {}
+  }
+  const inReader = !isReaderWindow() && (!!target?.closest?.("#reader") || readerFocused);
   const selection = shellDeleteSelection();
   const openTarget = mailShortcutTarget();
   const deleteTargets = selection === null ? (openTarget ? [openTarget] : []) : selection;
   const trashBlocked = typeof contextTrashReason === "function" && deleteTargets.length > 0 && !!contextTrashReason(deleteTargets);
   return {
-    typing: !!editableField(event && event.target),
-    dialog: !!top || undoPopoverOpen() || !!event?.target?.closest?.("#body-sync"),
+    typing: !!editableField(target),
+    dialog: !!top || undoPopoverOpen() || !!target?.closest?.("#body-sync, [role='dialog']"),
     menu: !!(menu && menu.hidden === false) || $("mail-view-menu")?.hidden === false
-      || window.morrowCompactMail?.hasOpenPanel() === true,
+      || $("mail-column-menu")?.hidden === false || openPopoverMenu()
+      || !!target?.closest?.("[role='menu'], .compact-menu"),
     topDialog: top && top.id ? top.id : "",
     composeWindow: typeof isComposeWindow === "function" && isComposeWindow(),
     translateWindow: typeof isTranslateWindow === "function" && isTranslateWindow(),
     mailOpen: !!openTarget,
-    deleteAvailable: (selection === null ? !!openTarget : selection.length > 0) && !trashBlocked,
+    deleteAvailable: !inReader && (selection === null ? !!openTarget : selection.length > 0) && !trashBlocked,
     view: state.view,
     textSelected: textSelected,
   };
@@ -27346,16 +27379,35 @@ function composeHasRecipient() {
 function remoteImageSrcs(html) {
   const source = String(html || "");
   const remoteUrl = (value) => {
-    const clean = String(value || "").replace(/\s+/g, "").trim();
-    return /^https?:\/\/[^/?#\s"'<>\\]+(?:[/?#][^\s"'<>]*)?$/i.test(clean) ? clean : "";
+    const raw = String(value || "");
+    let start = 0;
+    let end = raw.length;
+    while (start < end && raw.charCodeAt(start) === 32) start += 1;
+    while (end > start && raw.charCodeAt(end - 1) === 32) end -= 1;
+    const v = start === 0 && end === raw.length ? raw : raw.slice(start, end);
+    if (!v || v.length > 2000 || /[\u0000-\u001f\u007f]/.test(v)) return "";
+    const match = v.match(/^(https?:\/\/[^/?#\s"'<>\\]+)([/?#][^"'<>]*)?$/i);
+    if (!match) return "";
+    const tail = match[2] ? match[2].replace(/ /g, "%20") : "";
+    if (/\s/.test(tail)) return "";
+    const normalized = match[1] + tail;
+    if (normalized.length > 2000) return "";
+    const UrlCtor = (typeof window === "object" && window && window.URL) || (typeof globalThis === "object" && globalThis && globalThis.URL);
+    if (typeof UrlCtor === "function") {
+      try {
+        const parsed = new UrlCtor(normalized);
+        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname && !/^\.+$/.test(parsed.hostname)) return normalized;
+      } catch {}
+      return "";
+    }
+    const host = match[1].replace(/^https?:\/\//i, "").replace(/:\d+$/, "");
+    return host && !/^\.+$/.test(host) ? normalized : "";
   };
   const cssRemoteUrls = (css, seen, out) => {
     const cleanCss = String(css || "").replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "");
     const urlRe = /url\(\s*(?:"([^"<>]*)"|'([^'<>]*)'|([^\s)'"<>]+))\s*\)/gi;
     for (const match of cleanCss.matchAll(urlRe)) {
-      const raw = String(match[1] ?? match[2] ?? match[3] ?? "").trim();
-      if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) continue;
-      const src = /^https?:\/\/[^/?#\s"'<>\\]+(?:[/?#][^\s"'<>]*)?$/i.test(raw) ? raw : "";
+      const src = remoteUrl(match[1] ?? match[2] ?? match[3] ?? "");
       if (src && !seen.has(src)) {
         out.push({ src, alt: "" });
         seen.add(src);
