@@ -778,6 +778,24 @@ fn handle_mbox_start(host: &mut dyn SpokeHost, payload: &Value) -> HandlerResult
     Ok(response)
 }
 
+#[cfg(test)]
+struct TestImportGate {
+    entered_tx: std::sync::mpsc::Sender<()>,
+    release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+fn test_import_gates(
+) -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, Arc<TestImportGate>>> {
+    static GATES: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<PathBuf, Arc<TestImportGate>>>,
+    > = std::sync::OnceLock::new();
+    GATES
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
 fn run_background_import(
     profile_dir: PathBuf,
     canon_profile: PathBuf,
@@ -787,7 +805,18 @@ fn run_background_import(
     variant: Option<import::Variant>,
     active: Arc<ActiveImport>,
 ) {
-    let mut guard = ActiveImportGuard::new(canon_profile, Arc::clone(&active));
+    let mut guard = ActiveImportGuard::new(canon_profile.clone(), Arc::clone(&active));
+    #[cfg(test)]
+    let test_gate = test_import_gates().get(&canon_profile).cloned();
+    #[cfg(test)]
+    if let Some(gate) = test_gate {
+        let _ = gate.entered_tx.send(());
+        let _ = gate
+            .release_rx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recv_timeout(std::time::Duration::from_secs(30));
+    }
     let Ok(mut store) = LocalStore::open(&profile_dir) else {
         return;
     };
@@ -5183,11 +5212,42 @@ mod tests {
             .unwrap()
             .to_owned();
 
+        // Hold the background import worker open until all busy assertions complete.
+        let canon_profile = canonical_dir_for_sqlite(&profile.dir).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        struct GateCleanup {
+            key: PathBuf,
+            release: Option<std::sync::mpsc::Sender<()>>,
+        }
+        impl Drop for GateCleanup {
+            fn drop(&mut self) {
+                test_import_gates().remove(&self.key);
+                if let Some(tx) = self.release.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        test_import_gates().insert(
+            canon_profile.clone(),
+            Arc::new(TestImportGate {
+                entered_tx,
+                release_rx: Mutex::new(release_rx),
+            }),
+        );
+        let mut gate_guard = GateCleanup {
+            key: canon_profile,
+            release: Some(release_tx),
+        };
+
         let started = host.call(
             "mail:mboxStart",
             json!({ "jobId": &job1, "folderId": ARCHIVE_ID, "variant": "mboxrd" }),
         );
         assert_eq!(started["value"]["data"]["running"], true);
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("background import worker should reach test gate");
 
         // Same job_id is idempotent while running.
         let dup_start = host.call(
@@ -5213,6 +5273,12 @@ mod tests {
         );
         assert_eq!(busy_discard["value"]["success"], false);
         assert_eq!(busy_discard["value"]["error"]["code"], "mbox_busy");
+
+        // Release worker and confirm it completes cleanly.
+        if let Some(tx) = gate_guard.release.take() {
+            let _ = tx.send(());
+        }
+        drop(gate_guard);
 
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         loop {

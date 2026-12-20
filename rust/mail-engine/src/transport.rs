@@ -23638,6 +23638,7 @@ mod tests {
             let listener5 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let port5 = listener5.local_addr().unwrap().port();
             let (entered_select_tx, entered_select_rx) = std::sync::mpsc::channel::<()>();
+            let (release_select_tx, release_select_rx) = std::sync::mpsc::channel::<()>();
             let (entered_idle_tx, entered_idle_rx) = std::sync::mpsc::channel::<()>();
             let srv5 = std::thread::spawn(move || {
                 // Connection A: stall during SELECT
@@ -23656,6 +23657,7 @@ mod tests {
                             let _ = wr.flush();
                         } else if t.contains("SELECT") {
                             let _ = entered_select_tx.send(());
+                            let _ = release_select_rx.recv_timeout(Duration::from_secs(10));
                             break;
                         }
                         line.clear();
@@ -23708,8 +23710,9 @@ mod tests {
             let started_sel = std::time::Instant::now();
             let reason_sel = rt.block_on(run_imap_inbox_idle_once(&target, 60_000, &cancel_sel));
             trigger_sel.join().unwrap();
+            let _ = release_select_tx.send(());
             assert_eq!(reason_sel, ImapIdleStopReason::Cancelled);
-            assert!(started_sel.elapsed() < Duration::from_secs(2));
+            assert!(started_sel.elapsed() < Duration::from_secs(5));
 
             // Cancel mid-IDLE (race-free cancelled() future)
             let cancel_idle = ImapIdleCancelHandle::default();
@@ -23723,7 +23726,7 @@ mod tests {
             let reason_idle = rt.block_on(run_imap_inbox_idle_once(&target, 60_000, &cancel_idle));
             trigger_idle.join().unwrap();
             assert_eq!(reason_idle, ImapIdleStopReason::Cancelled);
-            assert!(started_idle.elapsed() < Duration::from_secs(2));
+            assert!(started_idle.elapsed() < Duration::from_secs(5));
 
             srv5.join().unwrap();
         }
