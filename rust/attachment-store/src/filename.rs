@@ -84,7 +84,7 @@ pub(crate) fn portable_leaf(name: &str) -> bool {
 pub fn parts(original: &str) -> (&str, &str) {
     static SUFFIX: OnceLock<Regex> = OnceLock::new();
     let suffix = SUFFIX.get_or_init(|| {
-        Regex::new(r"(?i)(?:\.tar\.(?:gz|bz2|xz|zst)|\.[\p{L}\p{N}][\p{L}\p{M}\p{N}+-]{0,15})\z")
+        Regex::new(r"(?i-u)(?:\.tar\.(?:gz|bz2|xz|zst)|\.[a-z0-9][a-z0-9+-]{0,15})\z")
             .expect("attachment suffix pattern")
     });
     let name = if original.is_empty() {
@@ -237,5 +237,86 @@ mod tests {
         assert_eq!(proposed("bad\u{202e}.pdf", "invoice.pdf.pdf"), None);
         assert!(!native_selection("invoice.pdf.PDF", "invoice.pdf.pdf"));
         assert!(!native_selection("evil.exe", "invoice.pdf.pdf"));
+    }
+
+    #[test]
+    fn non_ascii_dotted_segments_are_not_locked_as_extensions() {
+        for original in [
+            "2026.報表",
+            "2026.01.報表",
+            "会議.メモ",
+            "2026.보고서",
+            "2026.報表v2",
+            "2026.v2報表",
+            "photo.圖",
+            "file.é\u{0301}",
+        ] {
+            assert_eq!(
+                parts(original),
+                (original, ""),
+                "parts({original:?}) should not lock non-ASCII segment as extension"
+            );
+            assert_eq!(
+                proposed(original, original).as_deref(),
+                Some(original),
+                "keeping {original:?} unchanged should succeed"
+            );
+            assert!(
+                native_selection(original, original),
+                "native_selection({original:?}, {original:?}) should succeed"
+            );
+            // Security lock: extensionless CJK filename still cannot be renamed to add an ASCII extension
+            let injected = format!("{original}.exe");
+            assert_eq!(
+                proposed(&injected, original),
+                None,
+                "adding ASCII extension {injected:?} to {original:?} must stay blocked"
+            );
+            assert!(
+                !native_selection(&injected, original),
+                "native_selection({injected:?}, {original:?}) must stay blocked"
+            );
+        }
+
+        // Renaming a CJK dotted filename to another non-ASCII dotted name works
+        assert_eq!(
+            proposed("2026.財務報表", "2026.報表").as_deref(),
+            Some("2026.財務報表")
+        );
+        assert!(native_selection("2026.財務報表", "2026.報表"));
+
+        // Normal ASCII extensions (including CJK stems and compound tarballs) remain locked
+        for (original, expected_stem, expected_suffix) in [
+            ("report.pdf", "report", ".pdf"),
+            ("contract.docx", "contract", ".docx"),
+            ("archive.tar.gz", "archive", ".tar.gz"),
+            ("backup.7z", "backup", ".7z"),
+            ("報告.xlsx", "報告", ".xlsx"),
+            ("2026.報表.pdf", "2026.報表", ".pdf"),
+        ] {
+            assert_eq!(
+                parts(original),
+                (expected_stem, expected_suffix),
+                "parts({original:?}) must keep ASCII extension locked"
+            );
+            assert!(
+                !native_selection("evil.exe", original),
+                "changing locked extension of {original:?} to .exe must stay blocked"
+            );
+        }
+
+        // 240-byte UTF-8 boundary with CJK stem + ASCII extension
+        let stem_ok = "圖".repeat(78); // 234 bytes + ".pdf" (4 bytes) = 238 <= 240
+        let expected_ok = format!("{stem_ok}.pdf");
+        assert_eq!(
+            proposed(&stem_ok, "photo.pdf").as_deref(),
+            Some(expected_ok.as_str())
+        );
+        assert!(native_selection(&expected_ok, "photo.pdf"));
+
+        let stem_too_long = "圖".repeat(79); // 237 bytes + ".pdf" (4 bytes) = 241 > 240
+        let too_long = format!("{stem_too_long}.pdf");
+        assert_eq!(proposed(&stem_too_long, "photo.pdf"), None);
+        assert!(!native_selection(&too_long, "photo.pdf"));
     }
 }
