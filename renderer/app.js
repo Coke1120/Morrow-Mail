@@ -32044,7 +32044,9 @@ let agentStripAiState = { configured: null, providerLabel: "", backgroundAuto: f
 let agentMcpStripState = { enabled: false, listening: false, activeBots: 0 };
 let agentBotDraftsCache = [];
 let agentBotGrantsCache = [];
+let agentBotAccountsCache = [];
 let agentBotDraftsAvailable = true;
+let studioHomeSkillsCache = [];
 let agentSkillProgressCtrl = null;
 
 function getAgentSkillProgress() {
@@ -32074,9 +32076,9 @@ function syncAgentReviewBadge() {
   badge.hidden = total === 0;
 }
 
-function botGrantLabel(grantId) {
-  if (!grantId) return "External MCP Bot";
-  const match = (agentBotGrantsCache || []).find((g) => g && g.id === grantId);
+function botGrantLabel(clientId) {
+  if (!clientId) return "External MCP Bot";
+  const match = (agentBotGrantsCache || []).find((g) => g && (g.clientId === clientId || g.id === clientId));
   const name = match && String(match.label || match.name || "").trim();
   return name ? `MCP Bot · ${name}` : "External MCP Bot";
 }
@@ -32086,8 +32088,11 @@ function paintAgentBotDrafts(data) {
   if (!root) return;
   if (data && typeof data === "object") {
     agentBotDraftsAvailable = data.draftsAvailable !== false;
-    agentBotDraftsCache = Array.isArray(data.drafts) ? data.drafts : [];
+    agentBotDraftsCache = Array.isArray(data.drafts)
+      ? data.drafts.filter((row) => row && row.status !== "dismissed" && row.status !== "expired")
+      : [];
     agentBotGrantsCache = Array.isArray(data.grants) ? data.grants : agentBotGrantsCache;
+    if (Array.isArray(data.accounts)) agentBotAccountsCache = data.accounts;
   }
   root.replaceChildren();
   if (!agentBotDraftsAvailable) {
@@ -32108,10 +32113,26 @@ function paintAgentBotDrafts(data) {
   }
   const ws = window.morrowAgentWorkspace;
   for (const row of agentBotDraftsCache) {
+    const account = row.accountId
+      ? (state.accounts || []).find((item) => item && item.id === row.accountId)
+        || (agentBotAccountsCache || []).find((item) => item && item.id === row.accountId)
+        || (Array.isArray(state.botAccess?.accounts) ? state.botAccess.accounts.find((item) => item && item.id === row.accountId) : null)
+      : null;
+    const mailboxText = account && account.email ? `Mailbox: ${account.email}` : "";
     const toText = Array.isArray(row.to) && row.to.length ? `To: ${row.to.join(", ")}` : "";
     const ccText = Array.isArray(row.cc) && row.cc.length ? `Cc: ${row.cc.join(", ")}` : "";
-    const metaLines = [toText, ccText].filter(Boolean);
-    const eyebrow = [botGrantLabel(row.grantId), row.createdAt ? formatBrainTime(row.createdAt) : ""].filter(Boolean).join(" · ");
+    const bccText = Array.isArray(row.bcc) && row.bcc.length ? `Bcc: ${row.bcc.join(", ")}` : "";
+    const metaLines = [mailboxText, toText, ccText, bccText].filter(Boolean);
+    const eyebrow = [botGrantLabel(row.clientId || row.grantId), row.createdAt ? formatBrainTime(row.createdAt) : ""].filter(Boolean).join(" · ");
+    const previewText = typeof row.bodyText === "string" ? row.bodyText : "";
+    const bodyBytes = Number(row.bodyBytes);
+    const hasStoredBody = !previewText.trim() && (row.bodyStored === true || (Number.isFinite(bodyBytes) && bodyBytes > 0));
+    const summary = hasStoredBody
+      ? (Number.isFinite(bodyBytes) && bodyBytes > 0
+        ? `Draft body saved (${bodyBytes.toLocaleString()} bytes). Open in compose to review.`
+        : "Draft body saved. Open in compose to review.")
+      : "";
+    const statusNote = row.status === "opened" ? "Opened in compose." : "";
     const onOpen = () => {
       openBotDraft(row.proposalId).catch((error) => {
         setAgentSkillStatus(error instanceof Error ? error.message : String(error), true);
@@ -32134,7 +32155,9 @@ function paintAgentBotDrafts(data) {
         eyebrow,
         title: row.subject || "(no subject)",
         metaLines,
-        previewText: String(row.bodyText || ""),
+        summary,
+        previewText,
+        statusNote,
         footerNote: "Nothing is sent until you press Send in compose.",
         actions: [
           { label: "Open in compose", primary: true, action: "open-compose", onClick: onOpen },
@@ -32352,6 +32375,7 @@ function paintProposals(root, proposals, append) {
       hint.className = "hint";
       hint.textContent = agentProposalDisclaimer;
       root.appendChild(hint);
+      syncAgentReviewBadge();
     }
     return;
   }
@@ -33005,7 +33029,24 @@ function appendUnifiedSkillActions(actions, row, mode, surface, makeManageButton
 
 function paintSkillList(root, rows, empty, mode) {
   const rendered = [];
+  if (root && root.id === "studio-home") {
+    studioHomeSkillsCache = Array.isArray(rows) ? rows : [];
+  }
   const contactSlot = root && root.id === "studio-home" ? $("agent-contact-slot") : null;
+  const contactInput = contactSlot ? $("agent-contact") : null;
+  const restoreContactFocus = Boolean(
+    contactInput && typeof document !== "undefined" && document.activeElement === contactInput
+  );
+  let contactSelectionStart = null;
+  let contactSelectionEnd = null;
+  let contactSelectionDir = null;
+  if (restoreContactFocus) {
+    try {
+      contactSelectionStart = contactInput.selectionStart;
+      contactSelectionEnd = contactInput.selectionEnd;
+      contactSelectionDir = contactInput.selectionDirection;
+    } catch {}
+  }
   let mountedContactSlot = false;
   if (!rows.length) {
     if (contactSlot && root.contains(contactSlot)) {
@@ -33086,6 +33127,14 @@ function paintSkillList(root, rows, empty, mode) {
   rendered.forEach((child, index) => {
     if (root.children[index] !== child) root.insertBefore(child, root.children[index] || null);
   });
+  if (restoreContactFocus && mountedContactSlot && contactInput && !contactSlot.hidden && contactInput.isConnected) {
+    contactInput.focus({ preventScroll: true });
+    if (typeof contactSelectionStart === "number" && typeof contactSelectionEnd === "number") {
+      try {
+        contactInput.setSelectionRange(contactSelectionStart, contactSelectionEnd, contactSelectionDir || undefined);
+      } catch {}
+    }
+  }
 }
 
 function skillActionButton(className, action, busy) {
@@ -34009,6 +34058,7 @@ async function loadBrainSkills() {
 function paintStudio(lists, errorText) {
   if (errorText) setSkillStatus(errorText, true);
   const byId = lists || {};
+  studioHomeSkillsCache = skillRows(byId["studio-home"]);
   for (const [id, , empty] of studioLists()) {
     const root = $(id);
     if (!root) continue;
@@ -35406,7 +35456,10 @@ function isPersonScopedRequest(text, skillId) {
   const id = String(skillId || "").trim();
   if (id === "brief-this-person") return true;
   if (id) {
-    const homeRows = skillRows(brainSkillCache?.["brain-skills"] || []);
+    const homeRows = [
+      ...skillRows(studioHomeSkillsCache),
+      ...skillRows(brainSkillCache?.["brain-skills"] || []),
+    ];
     const match = homeRows.find((row) => skillIdOf(row) === id);
     if (match && match.person === true) return true;
     return false;
@@ -35679,6 +35732,7 @@ function showAgent() {
   showPrimary("agent", "agent-panel");
   const greet = $("agent-greeting");
   if (greet) greet.textContent = agentGreeting();
+  syncAgentScopePill();
   syncAgentStatusStrip();
   startAgentPoll();
   loadAgent({ overlay: !agentLoaded }).catch(() => {});
