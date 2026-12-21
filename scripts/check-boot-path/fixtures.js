@@ -50,6 +50,7 @@ function startup(run) {
   run("check-agent-card-view.js");
   run("check-agent-safety-review.js");
   run("check-agent-actions.js");
+  run("check-agent-bot-drafts-sync.js", 15_000);
   run("check-send-previews.js");
   run("check-reply-history.js", 60_000);
   run("check-reply-selection.js");

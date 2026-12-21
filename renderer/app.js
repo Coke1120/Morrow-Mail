@@ -32140,10 +32140,11 @@ function paintAgentBotDrafts(data) {
   }
   const ws = window.morrowAgentWorkspace;
   for (const row of agentBotDraftsCache) {
+    const matchesAccountId = (item) => item && (item.accountId === row.accountId || item.id === row.accountId);
     const account = row.accountId
-      ? (state.accounts || []).find((item) => item && item.id === row.accountId)
-        || (agentBotAccountsCache || []).find((item) => item && item.id === row.accountId)
-        || (Array.isArray(state.botAccess?.accounts) ? state.botAccess.accounts.find((item) => item && item.id === row.accountId) : null)
+      ? (state.accounts || []).find(matchesAccountId)
+        || (agentBotAccountsCache || []).find(matchesAccountId)
+        || (Array.isArray(state.botAccess?.accounts) ? state.botAccess.accounts.find(matchesAccountId) : null)
       : null;
     const mailboxText = account && account.email ? `Mailbox: ${account.email}` : "";
     const toText = Array.isArray(row.to) && row.to.length ? `To: ${row.to.join(", ")}` : "";
@@ -38303,7 +38304,41 @@ async function openBotDraft(proposalId) {
       body: seed.body,
     },
   });
-  setBotStatus("Opened in compose. Nothing is sent until you press Send.");
+  const openedId = seed.proposalId || proposalId;
+  const openedMessage = "Opened in compose. Nothing is sent until you press Send.";
+  setBotStatus(openedMessage);
+  if (typeof setAgentSkillStatus === "function") setAgentSkillStatus(openedMessage, false);
+  let refreshed = false;
+  try {
+    const next = await call("bot:getAccess");
+    if (next && typeof next === "object") {
+      if (typeof paintBotAccess === "function" && $("bot-listen")) paintBotAccess(next);
+      else if (typeof applyAgentMcpStripData === "function") applyAgentMcpStripData(next);
+      else if (typeof paintAgentBotDrafts === "function") paintAgentBotDrafts(next);
+      refreshed = true;
+    }
+  } catch {
+    // Fall back to optimistic local status update below.
+  }
+  if (!refreshed && openedId) {
+    if (Array.isArray(state.botAccess?.drafts)) {
+      state.botAccess = {
+        ...state.botAccess,
+        drafts: state.botAccess.drafts.map((row) => (
+          row && row.proposalId === openedId ? { ...row, status: "opened" } : row
+        )),
+      };
+      if (typeof paintBotDrafts === "function" && $("bot-drafts")) {
+        paintBotDrafts(state.botAccess.draftsAvailable === false ? null : state.botAccess.drafts);
+      }
+    }
+    if (Array.isArray(agentBotDraftsCache) && agentBotDraftsCache.length) {
+      agentBotDraftsCache = agentBotDraftsCache.map((row) => (
+        row && row.proposalId === openedId ? { ...row, status: "opened" } : row
+      ));
+      if (typeof paintAgentBotDrafts === "function") paintAgentBotDrafts();
+    }
+  }
 }
 
 let botBusy = false;
