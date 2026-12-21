@@ -968,6 +968,12 @@ struct Command {
     stop_batch: bool,
 }
 
+fn is_move_to_folder_batch(channel: &str, payload: &Value) -> bool {
+    channel == "mail:moveToFolder"
+        && payload.get("emailId").is_none_or(Value::is_null)
+        && payload.get("items").and_then(Value::as_array).is_some()
+}
+
 fn verify_payload_account_targets(
     conn: &Connection,
     channel: &str,
@@ -981,7 +987,7 @@ fn verify_payload_account_targets(
     let top_acc = top_acc_val.and_then(Value::as_str);
 
     let mut check_targets: Vec<(Option<&str>, Option<&str>)> = Vec::new();
-    if channel.ends_with("Batch") {
+    if channel.ends_with("Batch") || is_move_to_folder_batch(channel, payload) {
         if let Some(items) = payload.get("items").and_then(Value::as_array) {
             for item in items {
                 let item_acc_val = item.get("accountId").filter(|v| !v.is_null());
@@ -1018,7 +1024,7 @@ fn ids_from(conn: &Connection, channel: &str, params: &Value) -> Vec<String> {
         channel,
         "mail:threadArchive" | "mail:threadTrash" | "mail:threadMove"
     );
-    let is_batch = channel.ends_with("Batch");
+    let is_batch = channel.ends_with("Batch") || is_move_to_folder_batch(channel, params);
     if is_thread {
         if let (Some(account_id), Some(thread_id)) = (
             params.get("accountId").and_then(Value::as_str),
@@ -1909,13 +1915,15 @@ pub fn handle_action(
         }
         "mail:archive" | "mail:archiveBatch" | "mail:threadArchive" | "mail:delete"
         | "mail:deleteBatch" | "mail:threadTrash" | "mail:moveToFolder" => {
+            let is_move_batch = is_move_to_folder_batch(channel, payload);
             if matches!(
                 channel,
                 "mail:archive" | "mail:delete" | "mail:moveToFolder"
-            ) && payload
-                .get("emailId")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
+            ) && !is_move_batch
+                && payload
+                    .get("emailId")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
             {
                 return Err(StateError::new(
                     "email-gone",
