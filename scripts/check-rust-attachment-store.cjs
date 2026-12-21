@@ -195,6 +195,18 @@ function filenameParity() {
     ["data.CSV", "data.csv", "/picked/data.csv.CSV", "", false],
     ["invoice.pdf.pdf", "CON.pdf", "/picked/CON.pdf.pdf", "", false],
     ["invoice.pdf.pdf", "invoice.pdf", "/picked/invoice.pdf.PDF", "invoice.pdf.pdf", false],
+    ["2026.報表", "2026.報表", "/picked/2026.報表", "2026.報表", true],
+    ["2026.報表", "2026.財務報表", "/picked/2026.財務報表", "2026.財務報表", true],
+    ["2026.報表", "2026.報表.exe", "/picked/2026.報表.exe", "", false],
+    ["2026.01.報表", "2026.01.報表", "/picked/2026.01.報表", "2026.01.報表", true],
+    ["会議.メモ", "会議.メモ", "/picked/会議.メモ", "会議.メモ", true],
+    ["2026.보고서", "2026.보고서", "/picked/2026.보고서", "2026.보고서", true],
+    ["2026.報表v2", "2026.報表v2", "/picked/2026.報表v2", "2026.報表v2", true],
+    ["報告.xlsx", "2026.報告", "/picked/2026.報告.xlsx", "2026.報告.xlsx", true],
+    ["2026.報表.pdf", "2026.新報表", "/picked/2026.新報表.pdf", "2026.新報表.pdf", true],
+    ["backup.7z", "2026.backup", "/picked/2026.backup.7z", "2026.backup.7z", true],
+    ["photo.pdf", "圖".repeat(78), `/picked/${"圖".repeat(78)}.pdf`, `${"圖".repeat(78)}.pdf`, true],
+    ["photo.pdf", "圖".repeat(79), `/picked/${"圖".repeat(79)}.pdf`, "", false],
   ]) {
     const basename = path.posix.basename(target);
     const parts = filename.parts(original);
