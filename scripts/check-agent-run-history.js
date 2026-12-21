@@ -13,6 +13,7 @@ async function run() {
   const calls = [];
   const scrolls = [];
   let snapshot;
+  let botAccessState = null;
   window.HTMLElement.prototype.scrollIntoView = function () { scrolls.push(this.id); };
   window.morrow = {
     async invoke(channel, payload) {
@@ -20,10 +21,24 @@ async function run() {
       if (channel === "emailBrain:runSkill") {
         return { success: true, data: { accepted: true, name: payload.name || "Custom Brief", summary: "Inline result ready.", sections: [{ title: "Highlights", items: ["Test item"] }] } };
       }
+      if (channel === "bot:dismissDraftProposal" && botAccessState) {
+        botAccessState = {
+          ...botAccessState,
+          drafts: (botAccessState.drafts || []).map((draft) => (
+            draft.proposalId === payload.proposalId ? { ...draft, status: "dismissed" } : draft
+          )),
+        };
+        return { success: true, data: botAccessState };
+      }
       return { success: true, data: channel === "nativeAgent:history" ? snapshot : { turns: [] } };
     },
   };
-  const ui = renderer({ document, window, morrowDisplayFormat: require("../shared/display-format") });
+  const ui = renderer({
+    document,
+    window,
+    morrowDisplayFormat: require("../shared/display-format"),
+    morrowAgentWorkspace: require("../renderer/agent-workspace"),
+  });
   ui.run(`
     state.view = "agent";
     $("agent-panel").hidden = false;
@@ -148,6 +163,126 @@ async function run() {
     assert.equal(id("agent-panel").dataset.agentPane, "conversation");
     assert.equal(calls.at(-1)[0], "nativeAgent:chatShow");
     assert.equal(calls.at(-1)[1].runId, "failed");
+
+    // Slice 2: unified Review & Activity (.agent-action-card) + MCP Bot drafts + real Rust shape + Dismiss + badge reset
+    ui.run('showAgentTab("tools")');
+    assert.ok(rows()[0].classList.contains("agent-action-card"), "proposal row uses unified .agent-action-card");
+    assert.ok(rows()[0].querySelector(".agent-target-badge"), "proposal card shows destination folder badge");
+    const longDraftBody = "Line 1: Thanks for reaching out.\nLine 2: Reviewing Q4 contract terms.\nLine 3: Clause 4 looks good to proceed.\nLine 4: Please send the signed PDF by Friday afternoon.";
+    botAccessState = {
+      enabled: true,
+      listen: { listening: true },
+      accounts: [{ id: "acc-work-secret", email: "work@example.com" }],
+      grants: [{ clientId: "client-openbot-secret", label: "OpenBot", live: true }],
+      drafts: [
+        {
+          proposalId: "raw-prop-secret-id",
+          accountId: "acc-work-secret",
+          clientId: "client-openbot-secret",
+          subject: "Re: Q4 Contract <img src=x>",
+          to: ["alex@example.com"],
+          bcc: ["legal@example.com"],
+          bodyStored: true,
+          bodyBytes: 142,
+          status: "pending",
+        },
+        {
+          proposalId: "raw-prop-opened-id",
+          accountId: "acc-work-secret",
+          clientId: "client-openbot-secret",
+          subject: "Opened follow-up",
+          to: ["pat@example.com"],
+          bodyText: longDraftBody,
+          status: "opened",
+        },
+        {
+          proposalId: "raw-prop-expired-id",
+          accountId: "acc-work-secret",
+          clientId: "client-openbot-secret",
+          subject: "Expired draft",
+          to: ["old@example.com"],
+          bodyStored: true,
+          bodyBytes: 30,
+          status: "expired",
+        },
+      ],
+    };
+    ui.run(`applyAgentMcpStripData(${JSON.stringify(botAccessState)})`);
+    let botCards = [...id("agent-bot-drafts").querySelectorAll("[data-testid='agent-bot-draft-card']")];
+    assert.equal(botCards.length, 2, "expired drafts are filtered out while pending/opened remain");
+    const [rustDraftCard, openedDraftCard] = botCards;
+    assert.ok(rustDraftCard.classList.contains("agent-action-card"), "bot draft uses .agent-action-card");
+    assert.ok(rustDraftCard.textContent.includes("MCP Bot · OpenBot"), "bot card resolves clientId against grants[].clientId");
+    assert.ok(rustDraftCard.textContent.includes("Mailbox: work@example.com"), "bot card shows mailbox email");
+    assert.ok(rustDraftCard.textContent.includes("Bcc: legal@example.com"), "bot card shows Bcc recipients");
+    assert.ok(rustDraftCard.textContent.includes("Draft body saved (142 bytes)"), "bot card shows bodyBytes summary when bodyText is omitted");
+    assert.ok(!rustDraftCard.textContent.includes("raw-prop-secret-id"), "bot card does not print raw proposalId");
+    assert.ok(!rustDraftCard.textContent.includes("acc-work-secret"), "bot card does not print raw accountId");
+    assert.ok(!rustDraftCard.textContent.includes("client-openbot-secret"), "bot card does not print raw clientId");
+    assert.equal(rustDraftCard.querySelector("img"), null, "bot card renders plain text only");
+    assert.ok(openedDraftCard.textContent.includes("Opened in compose."), "opened bot draft shows status note");
+    const previewToggle = openedDraftCard.querySelector(".agent-preview-toggle");
+    assert.ok(previewToggle && previewToggle.getAttribute("aria-expanded") === "false");
+    previewToggle.click();
+    assert.equal(previewToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(id("agent-review-count").textContent, "4", "review badge counts 2 move proposals + 2 active bot drafts");
+    assert.equal(id("agent-review-count").hidden, false);
+
+    rustDraftCard.querySelector("[data-card-action='dismiss']").click();
+    await tick();
+    assert.equal(calls.at(-1)[0], "bot:dismissDraftProposal");
+    assert.equal(calls.at(-1)[1].proposalId, "raw-prop-secret-id");
+    botCards = [...id("agent-bot-drafts").querySelectorAll("[data-testid='agent-bot-draft-card']")];
+    assert.equal(botCards.length, 1, "dismissed draft disappears even when Rust returns status: dismissed in drafts");
+    assert.equal(id("agent-review-count").textContent, "3");
+
+    botCards[0].querySelector("[data-card-action='dismiss']").click();
+    await tick();
+    assert.equal(id("agent-bot-drafts").querySelectorAll("[data-testid='agent-bot-draft-card']").length, 0);
+    assert.match(id("agent-bot-drafts").textContent, /No external MCP Bot draft proposals waiting\./);
+    assert.equal(id("agent-review-count").textContent, "2");
+
+    // Clearing the last move proposal must also sync #agent-review-count to 0 (hidden)
+    ui.run('paintAgentHistory({ proposals: [] })');
+    assert.equal(rows().length, 0);
+    assert.equal(id("agent-review-count").textContent, "0");
+    assert.equal(id("agent-review-count").hidden, true);
+
+    // Slice 2: #agent-contact mounted inside Brief This Person card, preserves focus/selection across repaints, & never leaks into ordinary chat
+    const briefSkill = { id: "brief-this-person", name: "Brief This Person", description: "Summarize a contact.", person: true, schedule: "disabled" };
+    const customPersonSkill = { id: "custom-person-brief", name: "VIP Dossier", description: "Person scoped custom skill.", custom: true, person: true, schedule: "disabled" };
+    ui.run(`brainSkillCache = {}; paintSkillList($("studio-home"), [${JSON.stringify(customSkill)}, ${JSON.stringify(briefSkill)}, ${JSON.stringify(customPersonSkill)}], "No home skills.", "run")`);
+    const briefRow = id("studio-home").querySelector('.studio-row[data-skill-id="brief-this-person"]');
+    assert.ok(briefRow && briefRow.contains(id("agent-contact")), "#agent-contact mounted inside Brief This Person card");
+    assert.equal(id("agent-contact-slot").hidden, false);
+    id("agent-contact").value = "alice@example.com";
+    id("agent-contact").focus();
+    ui.run(`paintSkillList($("studio-home"), [${JSON.stringify(customSkill)}, ${JSON.stringify(briefSkill)}, ${JSON.stringify(customPersonSkill)}], "No home skills.", "run")`);
+    assert.equal(document.activeElement, id("agent-contact"), "repainting studio-home preserves #agent-contact focus");
+    id("agent-contact").type = "text";
+    id("agent-contact").focus();
+    id("agent-contact").setSelectionRange(2, 5);
+    ui.run(`paintSkillList($("studio-home"), [${JSON.stringify(customSkill)}, ${JSON.stringify(briefSkill)}, ${JSON.stringify(customPersonSkill)}], "No home skills.", "run")`);
+    assert.equal(document.activeElement, id("agent-contact"), "repainting studio-home preserves #agent-contact focus and selection");
+    assert.equal(id("agent-contact").selectionStart, 2);
+    assert.equal(id("agent-contact").selectionEnd, 5);
+    id("agent-contact").type = "email";
+    const ordinaryReq = JSON.parse(ui.run('JSON.stringify(agentChatRequest("What invoices are due?"))'));
+    assert.equal(ordinaryReq.contactEmail, undefined, "ordinary chat must not read hidden/skill #agent-contact");
+    const personReq = JSON.parse(ui.run('JSON.stringify(agentChatRequest("Brief This Person", "brief-this-person"))'));
+    assert.equal(personReq.contactEmail, "alice@example.com", "Brief This Person reads #agent-contact");
+    const customPersonReq = JSON.parse(ui.run('JSON.stringify(agentChatRequest("VIP Dossier", "custom-person-brief"))'));
+    assert.equal(customPersonReq.contactEmail, "alice@example.com", "studio-home cache enables person-scoped custom skills without Email Brain open");
+
+    // Slice 2: Conversation empty state (Scope Pill + 4 one-click starter cards) & showAgent syncs scope pill
+    ui.run('agentTurns = []; agentThreadKey = ""; state.email = null; paintThread(); showAgentTab("conversation");');
+    assert.match(id("agent-scope-pill").textContent, /Scope:.*mailbox/);
+    const starters = [...id("agent-sections").querySelectorAll(".agent-starter-card")];
+    assert.equal(starters.length, 4, "Conversation empty state renders 4 starter cards");
+    assert.deepEqual(starters.map(el => el.dataset.starterId), ["morning-brief", "needs-reply", "summarize-fyi", "organize-dry-run"]);
+    ui.run('startAgentPoll = () => {}; loadAgent = async () => {}; state.email = { id: "m-1", subject: "Board deck review", from: "ceo@example.com" }; showAgent();');
+    assert.match(id("agent-scope-pill").textContent, /Scope: Selected mail · Board deck review/);
+
     console.log(`Agent run history renderer checks passed${axePath ? " with axe-core" : ""}.`);
   } finally {
     window.close();

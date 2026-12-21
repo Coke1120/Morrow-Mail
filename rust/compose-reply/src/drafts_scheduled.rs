@@ -330,6 +330,133 @@ mod blob_ownership_tests {
             assert_eq!(res["value"]["error"]["code"], "invalid");
         }
     }
+
+    #[test]
+    fn upsert_draft_rejects_resurrection_of_deleted_draft_with_conflict() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-draft-resurrect-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        mail.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL, smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL, delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL, display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap');
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT, uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, synced_at INTEGER, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL, rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT, disposition_json TEXT, gmail_id TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+             CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, payload_json TEXT NOT NULL, send_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', error TEXT, message_id TEXT, receipt_json TEXT, summary_json TEXT, created_at INTEGER NOT NULL);
+             INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, display_name, send_as_json)
+             VALUES ('acct-1', 'owner@example.test', 'owner@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 587, 1, 1000, 'Owner Name', '{\"email\":\"owner@example.test\",\"identities\":[{\"email\":\"owner@example.test\",\"name\":\"Owner Name\",\"verified\":true}]}');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-1', 'Drafts', 'Drafts', 'drafts');",
+        )
+        .unwrap();
+        drop(mail);
+
+        let mut host = DraftTestHost { dir: dir.clone() };
+
+        // 1. Create a brand-new draft (no emailId / draftRevision).
+        let created = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Initial",
+                "body": "<p>v1</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(created["value"]["success"], true);
+        let draft_id = created["value"]["data"]["draftId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let rev1 = created["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // 2. Normal update of existing draft with matching emailId + draftRevision succeeds.
+        let updated = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": draft_id,
+                "draftRevision": rev1,
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Updated",
+                "body": "<p>v2</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(updated["value"]["success"], true);
+        let rev2 = updated["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(rev1, rev2);
+
+        // 3. Simulate Window A sending or deleting the draft so get_message returns None.
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        mail.execute("DELETE FROM messages WHERE id = ?1", [&draft_id])
+            .unwrap();
+        drop(mail);
+
+        // 4. Window B saves the deleted draft with stale emailId + draftRevision -> must fail with draft_conflict and NOT resurrect.
+        let conflict = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": draft_id,
+                "draftRevision": rev2,
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Window B edit",
+                "body": "<p>v3</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(conflict["value"]["success"], false);
+        assert_eq!(conflict["value"]["error"]["code"], "draft_conflict");
+
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let count: i64 = mail
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = ?1",
+                [&draft_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "deleted draft must not be resurrected");
+        drop(mail);
+
+        // 5. Creating a new draft with explicit emailId but without draftRevision still succeeds.
+        let explicit_new = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "m-draft-explicit-new",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Explicit new",
+                "body": "<p>fresh</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(explicit_new["value"]["success"], true);
+        assert_eq!(
+            explicit_new["value"]["data"]["draftId"],
+            "m-draft-explicit-new"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 struct ValidatedRecipients {
@@ -767,21 +894,22 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
     let Some(drafts_path) = folder_by_well_known(&conn, &account.id, "drafts") else {
         return fail("not-found", "This account has no Drafts folder.");
     };
-    let email_id = payload
+    let requested_email_id = payload
         .get("emailId")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let requested_revision = payload
+        .get("draftRevision")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let email_id = requested_email_id
         .map_or_else(|| format!("m-draft-{}", random_hex(9)), str::to_owned);
     let existing = get_message(&conn, &email_id);
     if let Some(ref row) = existing {
         if row.account_id != account.id || row.is_draft == 0 {
             return fail("invalid", "That draft does not belong to this mailbox.");
         }
-        if let Some(req_rev) = payload
-            .get("draftRevision")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(req_rev) = requested_revision {
             if req_rev != draft_revision(row) {
                 return fail(
                     "draft_conflict",
@@ -789,6 +917,11 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
                 );
             }
         }
+    } else if requested_email_id.is_some() && requested_revision.is_some() {
+        return fail(
+            "draft_conflict",
+            "This draft changed or was removed in another window. Your text is still here; keep a copy before reopening the saved draft.",
+        );
     }
 
     let (attachments, _) =

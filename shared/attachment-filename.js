@@ -8,7 +8,7 @@
 
   function parts(original) {
     const name = typeof original === "string" && original ? original : "attachment";
-    const suffix = name.match(/(?:\.tar\.(?:gz|bz2|xz|zst)|\.[\p{L}\p{N}][\p{L}\p{M}\p{N}+-]{0,15})$/iu)?.[0] || "";
+    const suffix = name.match(/(?:\.tar\.(?:gz|bz2|xz|zst)|\.[A-Za-z0-9][A-Za-z0-9+-]{0,15})$/i)?.[0] || "";
     return suffix && suffix.length < name.length
       ? { stem: name.slice(0, -suffix.length), suffix }
       : { stem: name, suffix: "" };

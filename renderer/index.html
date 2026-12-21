@@ -22,6 +22,7 @@
     <link rel="stylesheet" href="./timeline.css" />
     <link rel="stylesheet" href="./spam-block.css" />
   <link rel="stylesheet" href="./icon-motion.css" />
+  <link rel="stylesheet" href="./agent-workspace.css" />
     <script src="./compose-role.js"></script>
   </head>
   <body data-ui="first-party">
@@ -504,7 +505,34 @@
           </button>
         </div>
       </div>
-      <p class="hint agent-lead motion-block">Agent helps you ask questions about downloaded mail and review suggested tasks, drafts, and filing actions.</p>
+      <div id="agent-status-strip" class="agent-status-strip motion-block" role="region" aria-label="Agent status">
+        <button type="button" class="agent-strip-pill" id="agent-strip-ai" data-tone="neutral">
+          <span class="agent-strip-dot" aria-hidden="true"></span>
+          <span data-strip-label>AI · Ready</span>
+        </button>
+        <button type="button" class="agent-strip-pill" id="agent-strip-background" data-tone="neutral">
+          <span class="agent-strip-dot" aria-hidden="true"></span>
+          <span data-strip-label>Background · Manual</span>
+        </button>
+        <button type="button" class="agent-strip-pill" id="agent-strip-mcp" data-tone="neutral">
+          <span class="agent-strip-dot" aria-hidden="true"></span>
+          <span data-strip-label>MCP · Off</span>
+        </button>
+        <button type="button" class="agent-strip-pill" id="agent-instructions-toggle" aria-expanded="false" aria-controls="agent-instructions-drawer" data-has-notes="0">
+          <span data-strip-label>Instructions</span>
+        </button>
+      </div>
+      <section id="agent-instructions-drawer" class="agent-instructions-drawer" aria-label="Agent instructions" hidden>
+        <div class="agent-instructions-head">
+          <label for="agent-memory">Standing instructions for the agent</label>
+          <button type="button" class="ghost" id="agent-instructions-close">Close</button>
+        </div>
+        <textarea id="agent-memory" maxlength="2000" placeholder="Standing notes. Saved on this computer."></textarea>
+        <div class="agent-instructions-foot">
+          <button type="button" class="ghost" id="agent-memory-save">Save notes</button>
+          <p id="agent-memory-status" role="status"></p>
+        </div>
+      </section>
       <nav class="section-nav" id="agent-nav" role="tablist" aria-label="Agent sections">
         <button type="button" id="agent-tab-home" data-agent-tab="home" role="tab" aria-controls="agent-home" aria-selected="true" aria-current="true">Todos</button>
         <button type="button" id="agent-tab-conversation" data-agent-tab="conversation" role="tab" aria-controls="agent-conversation" aria-selected="false" tabindex="-1">Conversation</button>
@@ -523,16 +551,7 @@
         <summary>Safety review</summary>
         <p class="hint">Suggestions from recent cached Agent todos only. No message or rule is changed. Check the original mail before acting.</p>
         <div data-review-tiers class="hint"></div>
-        <form hidden aria-label="Preview an exact cleanup scope">
-          <p class="hint">Preview an exact scope. Use the displayed From and subject; a matching sender is not verified.</p>
-          <div class="row">
-            <label>Mailbox <select name="account" required></select></label>
-            <label>Exact displayed sender <input type="text" name="sender" maxlength="400" required /></label>
-            <label>Exact subject <input type="text" name="subject" maxlength="500" required /></label>
-            <button type="submit" class="ghost">Preview cleanup scope</button>
-          </div>
-          <div class="hint" data-review-result role="status"></div>
-        </form>
+        <div class="hint" data-review-result role="status"></div>
       </details>
       <section id="agent-actions-surface" aria-label="Agent decisions and selected messages">
         <div class="agent-batch-toolbar" data-agent-batch-toolbar hidden role="group" aria-label="Selected messages">
@@ -555,6 +574,9 @@
         <div id="agent-home" class="motion-block" role="tabpanel" aria-labelledby="agent-tab-home" aria-label="Suggested todos"></div>
       </section>
       <section id="agent-conversation" role="tabpanel" aria-labelledby="agent-tab-conversation" hidden>
+        <div id="agent-scope-bar" class="agent-scope-bar">
+          <span id="agent-scope-pill" class="agent-scope-pill" role="status" data-scope="all">Scope: All connected mailboxes</span>
+        </div>
         <div id="agent-sections" class="agent-thread" role="log" aria-live="polite"></div>
       <form id="agent-composer" class="agent-composer">
         <p class="hint" data-ai-provider hidden>Using ChatGPT plan · <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">Manage usage</a></p>
@@ -564,15 +586,18 @@
       </form>
       </section>
       <section id="agent-tools" role="tabpanel" aria-labelledby="agent-tab-tools" hidden>
-        <h3>Skills and history</h3>
+        <h3>Skills and activity</h3>
         <p class="hint">Run skills on demand or set a schedule via Manage. Drafts and filing moves always wait for your review.</p>
         <div class="agent-status-bar">
           <p id="agent-skill-status" role="status"></p>
           <button type="button" class="ghost agent-open-ai-settings" id="agent-skill-open-ai-settings" hidden>Open AI Settings</button>
         </div>
+        <div id="agent-skill-progress" class="agent-progress-inline" role="status" aria-live="polite" hidden></div>
         <div id="agent-result" hidden></div>
-        <label for="agent-contact">Person <span class="optional">(Brief This Person)</span></label>
-        <input id="agent-contact" type="email" spellcheck="false" autocomplete="off" placeholder="name@example.com" />
+        <div id="agent-contact-slot" class="agent-contact-inline" hidden>
+          <label for="agent-contact">Person <span class="optional">(Brief This Person)</span></label>
+          <input id="agent-contact" type="email" spellcheck="false" autocomplete="off" placeholder="name@example.com" />
+        </div>
         <div class="row brain-skill-head">
           <h3 id="agent-skills-title">Home skills</h3>
           <button type="button" class="ghost icon-label" id="agent-skill-new">
@@ -583,19 +608,32 @@
         <div id="studio-home"></div>
         <h3>Library skills</h3>
         <div id="studio-library"></div>
-        <section id="agent-proposals-wrap" aria-labelledby="agent-proposals-title">
-          <h3 id="agent-proposals-title">Proposed moves</h3>
-          <p class="hint">Filing changes your mailbox only after confirmation.</p>
-          <div id="agent-proposals"></div>
+        <section id="agent-review-activity" class="agent-review-activity" aria-labelledby="agent-review-activity-title">
+          <div class="agent-review-header">
+            <h3 id="agent-review-activity-title">Review &amp; Activity</h3>
+            <span id="agent-review-count" class="agent-count" hidden>0</span>
+          </div>
+          <section id="agent-proposals-wrap" class="agent-review-group" aria-labelledby="agent-proposals-title">
+            <h4 id="agent-proposals-title">Proposed moves</h4>
+            <p class="hint">Filing changes your mailbox only after confirmation.</p>
+            <div id="agent-proposals" class="agent-review-stack"></div>
+          </section>
+          <section id="agent-bot-drafts-wrap" class="agent-review-group" aria-labelledby="agent-bot-drafts-title">
+            <h4 id="agent-bot-drafts-title">External MCP Bot drafts</h4>
+            <div id="agent-bot-drafts" class="agent-review-stack"></div>
+          </section>
+          <section id="agent-review-decisions-wrap" class="agent-review-group" aria-labelledby="agent-review-decisions-title" hidden>
+            <h4 id="agent-review-decisions-title">Pending decisions</h4>
+            <div id="agent-review-decisions" class="agent-review-stack"></div>
+          </section>
+          <div class="agent-review-group">
+            <h4 id="agent-history-title">Run history</h4>
+            <div id="agent-history"></div>
+          </div>
         </section>
-        <h3 id="agent-history-title">Run history</h3>
-        <div id="agent-history"></div>
-        <label for="agent-memory">Notes for the agent</label>
-        <textarea id="agent-memory" maxlength="2000" placeholder="Standing notes. Saved on this computer."></textarea>
-        <div class="row">
-          <button type="button" class="ghost" id="agent-memory-save">Save notes</button>
+        <div class="row agent-brain-link-row">
+          <button type="button" class="ghost" id="agent-open-brain-link">Email Brain → Profile &amp; Categories</button>
         </div>
-        <p id="agent-memory-status" role="status"></p>
       </section>
 
     </section>
@@ -2000,6 +2038,38 @@
           <div class="fold-panel" id="settings-bot-panel" hidden>
           <h3 id="settings-bot-title">Agent access / MCP</h3>
           <p class="hint">Connect a local agent over stdio MCP to chosen mailboxes only; sending and changes need separate permission.</p>
+          <section id="bot-quick-connect" class="bot-quick-connect" aria-label="Quick MCP connection">
+            <div class="bot-qc-head">
+              <strong>Quick Connect (Local MCP)</strong>
+              <p id="bot-qc-summary" class="bot-qc-summary" role="status" aria-live="polite">Next: Step 1 — create an active bot for chosen mailboxes.</p>
+            </div>
+            <ol class="bot-qc-grid">
+              <li class="bot-qc-step" id="bot-qc-step-1" data-state="pending">
+                <div class="bot-qc-step-top">
+                  <span class="bot-qc-step-title">1. Bot</span>
+                  <span id="bot-qc-step-1-state" class="bot-qc-badge is-pending">Step 1</span>
+                </div>
+                <p id="bot-qc-step-1-detail" class="bot-qc-detail">Create a bot with scoped mailboxes.</p>
+                <button type="button" class="ghost bot-qc-btn" id="bot-qc-step-1-action">Create bot</button>
+              </li>
+              <li class="bot-qc-step" id="bot-qc-step-2" data-state="pending">
+                <div class="bot-qc-step-top">
+                  <span class="bot-qc-step-title">2. Local bridge</span>
+                  <span id="bot-qc-step-2-state" class="bot-qc-badge is-pending">Off</span>
+                </div>
+                <p id="bot-qc-step-2-detail" class="bot-qc-detail">Create an active bot first.</p>
+                <button type="button" class="ghost bot-qc-btn" id="bot-qc-step-2-action" disabled>Turn on bridge</button>
+              </li>
+              <li class="bot-qc-step" id="bot-qc-step-3" data-state="pending">
+                <div class="bot-qc-step-top">
+                  <span class="bot-qc-step-title">3. MCP JSON</span>
+                  <span id="bot-qc-step-3-state" class="bot-qc-badge is-pending">Step 3</span>
+                </div>
+                <p id="bot-qc-step-3-detail" class="bot-qc-detail">Enter the absolute private token-file path.</p>
+                <button type="button" class="ghost bot-qc-btn" id="bot-qc-step-3-action">Configure MCP</button>
+              </li>
+            </ol>
+          </section>
           <div class="section-nav" id="bot-sections" role="tablist" aria-label="Agent access / MCP steps">
             <button type="button" id="bot-tab-grants" role="tab" data-bot-section="grants" aria-controls="bot-panel-grants" aria-selected="true" tabindex="0"><span class="bot-step-num" aria-hidden="true">1</span>Create bot</button>
             <button type="button" id="bot-tab-local" role="tab" data-bot-section="local" aria-controls="bot-panel-local" aria-selected="false" tabindex="-1"><span class="bot-step-num" aria-hidden="true">2</span>Turn on access</button>
@@ -2027,6 +2097,8 @@
           <div id="bot-panel-tailscale" role="tabpanel" aria-labelledby="bot-tab-tailscale" hidden>
           <h4>Existing API connections from another device</h4>
           <p class="hint">Compatibility only: private HTTPS setup is for existing API/CLI clients; MCP uses local stdio only.</p>
+          <details class="settings-disclosure bot-compat-disclosure" id="bot-tailscale-compat">
+            <summary>Tailscale HTTPS Compatibility (optional)</summary>
           <details class="settings-disclosure" id="bot-tailscale-details">
             <summary>How private HTTPS forwarding works</summary>
             <p class="hint">Morrow does not forward HTTPS to <code>http://127.0.0.1:47831</code>. On this computer, Tailscale Serve is what makes a private HTTPS address reach the listener. Saving a name here does not set that up.</p>
@@ -2098,6 +2170,7 @@
             <summary>Advanced: marker</summary>
             <p id="bot-marker" class="hint"></p>
             <p class="hint">Programs on this computer do not need the HTTPS address. They use the listener on 127.0.0.1.</p>
+          </details>
           </details>
           </div>
           <div id="bot-panel-grants" role="tabpanel" aria-labelledby="bot-tab-grants" hidden>
@@ -2680,6 +2753,8 @@
     { "src": "../shared/mail-columns.js" },
     { "src": "./agent-safety-review.js" },
     { "src": "./agent-actions.js" },
+    { "src": "./agent-workspace.js" },
+    { "src": "./bot-access-ui.js" },
     { "src": "./compose-attachments.js", "roles": ["compose"] },
     { "src": "../shared/attachment-filename.js", "roles": ["reader", "compose"] },
     { "src": "./reader-attachment-save-list.js", "roles": ["reader"] },
