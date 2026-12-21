@@ -7,6 +7,10 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.16": [
+      "Redesign the Agent workspace with a streamlined shell, Inbox Triage view, unified Review & Activity cards, Ask & Skills guidance, and a 3-step Bot Access Quick Connect flow with structured receipt cards.",
+      "Preserve CJK and non-ASCII attachment filenames cleanly by restricting locked extensions to ASCII tokens, and prevent deleted drafts from resurrecting across concurrent windows by returning an explicit draft conflict.",
+    ],
     "2.3.15": [
       "Fix Microsoft Outlook and Microsoft 365 sign-in and Reconnect 401 errors by resolving mailbox identity from the validated OIDC id_token instead of calling Microsoft Graph with an IMAP-scoped token.",
       "Match Microsoft 365 primary email aliases and login UPNs cleanly during Reconnect to prevent false account mismatch errors.",
