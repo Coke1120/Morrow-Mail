@@ -1,8 +1,9 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { resolveChromiumExecutable, launchCdpBrowser, waitForDevToolsUrl } = require("./lib/test-chromium");
 const vm = require("node:vm");
 
 function element(tag) {
@@ -267,11 +268,22 @@ async function main() {
   await browserShot();
 }
 
+function resolveArtifactDir() {
+  const override = process.env.MORROW_UI_OUTPUT?.trim();
+  if (override) return override;
+  try {
+    fs.accessSync("/opt/cursor", fs.constants.W_OK);
+    return "/opt/cursor/artifacts";
+  } catch {
+    return path.join(os.tmpdir(), "morrow-suggest-artifacts");
+  }
+}
+
 async function browserShot() {
   const root = path.join(__dirname, "..");
-  const out = "/opt/cursor/artifacts";
-  const chrome = process.env.CHROMIUM || "/usr/local/bin/google-chrome";
-  if (!fs.existsSync(chrome)) {
+  const out = resolveArtifactDir();
+  const chrome = resolveChromiumExecutable();
+  if (!chrome) {
     console.log("suggest-browser-skipped");
     return;
   }
@@ -315,23 +327,24 @@ async function browserShot() {
     }
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const profile = fs.mkdtempSync(path.join("/tmp", "morrow-suggest-"));
-  const browser = spawn(chrome, [
-    "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking",
-    "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank",
-  ], { stdio: ["ignore", "ignore", "pipe"] });
-  let endpoint = "";
-  browser.stderr.on("data", (buf) => {
-    const match = buf.toString().match(/DevTools listening on (ws:\/\/\S+)/);
-    if (match) endpoint = match[1];
+  const session = launchCdpBrowser({
+    executablePath: chrome,
+    args: [
+      "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking",
+      "--remote-debugging-port=0", "about:blank",
+    ],
+    profilePrefix: "morrow-cdp-suggest-",
+    spawnOptions: { stdio: ["ignore", "ignore", "pipe"] },
   });
+  const { chrome: browser } = session;
+  let socket;
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   try {
-    for (let i = 0; i < 100 && !endpoint; i += 1) await delay(100);
+    const endpoint = await waitForDevToolsUrl({ child: browser, userDataDir: session.userDataDir, timeoutMs: 10000 });
     assert.ok(endpoint, "Chrome started");
     const origin = endpoint.replace(/^ws:/, "http:").split("/devtools")[0];
     const target = await (await fetch(`${origin}/json/new?about:blank`, { method: "PUT" })).json();
-    const socket = new WebSocket(target.webSocketDebuggerUrl);
+    socket = new WebSocket(target.webSocketDebuggerUrl);
     await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
     let seq = 0;
     const pending = new Map();
@@ -395,7 +408,8 @@ async function browserShot() {
     console.log(`suggest-browser-ok ${JSON.stringify({ opened, suggested })}`);
     socket.close();
   } finally {
-    browser.kill();
+    try { socket?.close(); } catch {}
+    await session.close();
     server.close();
   }
 }

@@ -2,7 +2,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
-const { spawn } = require("node:child_process");
+const { launchCdpBrowser, waitForDevToolsUrl } = require("./lib/test-chromium");
 const assert = require("node:assert/strict");
 
 const root = path.resolve(process.argv[2] || path.join(__dirname, ".."));
@@ -134,7 +134,7 @@ window.folderShot = () => {
 window.fixtureReady = true;
 `;
 
-let browser;
+let browserSession, browser;
 let socket;
 const server = http.createServer((req, res) => {
   const pathname = new URL(req.url, "http://localhost").pathname;
@@ -167,25 +167,22 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 (async () => {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const chromium = process.env.CHROMIUM || "/usr/bin/chromium";
-  browser = spawn(chromium, [
-    "--headless",
-    "--no-sandbox",
-    "--disable-dev-shm-usage",
-    "--disable-background-networking",
-    "--remote-debugging-port=0",
-    "--user-data-dir=" + fs.mkdtempSync(path.join(os.tmpdir(), "morrow-folder-sidebar-")),
-    "about:blank",
-  ], { stdio: ["ignore", "ignore", "pipe"] });
-  let endpoint = "";
-  let chromeLog = "";
-  browser.stderr.on("data", (chunk) => {
-    chromeLog += chunk.toString();
-    const match = chromeLog.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-    if (match) endpoint = match[1];
+  const session = launchCdpBrowser({
+    args: [
+      "--headless",
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-background-networking",
+      "--remote-debugging-port=0",
+      "about:blank",
+    ],
+    profilePrefix: "morrow-cdp-folder-sidebar-",
+    spawnOptions: { stdio: ["ignore", "ignore", "pipe"] },
   });
-  for (let i = 0; i < 100 && !endpoint; i += 1) await delay(100);
-  assert.ok(endpoint, "Chromium started\n" + chromeLog.slice(-800));
+  browserSession = session;
+  browser = session.chrome;
+  const endpoint = await waitForDevToolsUrl({ child: browser, userDataDir: session.userDataDir, timeoutMs: 10000 });
+  assert.ok(endpoint, "Chromium started");
   const origin = endpoint.replace(/^ws:/, "http:").split("/devtools")[0];
   const target = await (await fetch(origin + "/json/new?about:blank", { method: "PUT" })).json();
   socket = new WebSocket(target.webSocketDebuggerUrl);
@@ -859,8 +856,8 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
-}).finally(() => {
+}).finally(async () => {
   if (socket) socket.close();
-  if (browser) browser.kill();
+  await browserSession?.close();
   server.close();
 });
