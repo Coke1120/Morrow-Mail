@@ -40,6 +40,46 @@ async function run(){
   assert.equal(ui.run(`calls.includes('mail:cancelOAuth')`),false);
   await connected;
   assert.match(get('status').textContent,/Connected ada@example.com/);
+  // Verify dismissConnect cancels pending OAuth cleanly: failed cancel keeps state locked;
+  // confirmed cancel clears state.oauthPending, ignores stale late completion, and allows retry.
+  ui.run(`
+    calls.length = 0;
+    globalThis.resolvePendingAdd = null;
+    globalThis.cancelOAuthFails = true;
+    globalThis.loadAccountsCount = 0;
+    loadAccounts = async () => { loadAccountsCount += 1; };
+    call = async (channel) => {
+      calls.push(channel);
+      if (channel === 'mail:cancelOAuth') {
+        if (cancelOAuthFails) throw new Error('Synthetic cancel IPC error');
+        return { canceled: true };
+      }
+      if (channel === 'mail:addAccount') {
+        return new Promise((resolve) => { resolvePendingAdd = resolve; });
+      }
+      return {};
+    };
+  `);
+  const pendingAdd = ui.run(`connectOAuth('microsoft')`);
+  assert.equal(ui.run('state.oauthPending'), true);
+  assert.equal(get('connect-close').textContent, 'Cancel sign-in');
+  await ui.run('dismissConnect()');
+  assert.equal(ui.run('state.oauthPending'), true, 'unconfirmed cancel must keep oauthPending locked');
+  assert.match(get('connect-status').textContent, /Cancellation could not be confirmed/);
+  ui.run('cancelOAuthFails = false');
+  await ui.run('dismissConnect()');
+  assert.equal(ui.run('state.oauthPending'), false, 'confirmed dismissConnect must clear oauthPending immediately');
+  assert.equal(get('connect-close').textContent, 'Cancel');
+  assert.equal(get('oauth-microsoft').disabled, false);
+  ui.run(`resolvePendingAdd({ id: 'stale-box', email: 'stale@example.com' })`);
+  await pendingAdd;
+  assert.equal(ui.run('loadAccountsCount'), 0, 'cancelled stale OAuth completion must not update account state');
+  const retryAdd = ui.run(`connectOAuth('microsoft')`);
+  assert.equal(ui.run('state.oauthPending'), true, 'immediate retry after confirmed dismissConnect must proceed');
+  ui.run(`resolvePendingAdd({ id: 'fresh-box', email: 'fresh@example.com' })`);
+  await retryAdd;
+  assert.equal(ui.run('loadAccountsCount'), 1);
+  assert.equal(ui.run('state.oauthPending'), false);
   ui.run('paintSyncControl()');
   assert.equal(get('sync-detail').hidden,true);
   assert.match(get('refresh').title,/Connect an account/);

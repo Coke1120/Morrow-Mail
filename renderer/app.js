@@ -20525,6 +20525,7 @@ function onAccountsUpdated(payload) {
     if (preferred && state.oauthPending) {
       const view = accounts.find((account) => account.id === preferred);
       if (view && view.email && !view.needsReauth) {
+        connectOAuthBusy = false;
         state.oauthPending = false;
         paintConnectPending();
         closeDialog("connect");
@@ -20633,10 +20634,15 @@ async function connectImap() {
   finally { state.connectPending = false; paintConnectPending(); }
 }
 
+let connectOAuthOperation = 0;
+let connectOAuthBusy = false;
+
 async function connectOAuth(provider) {
   if (state.oauthPending || state.connectPending) return;
   const expectedAccountId = state.reconnectAccountId || null;
   clearConnectMigration();
+  const operation = ++connectOAuthOperation;
+  connectOAuthBusy = true;
   state.oauthPending = true;
   paintConnectPending();
   setConnectStatus(provider === "microsoft"
@@ -20644,13 +20650,16 @@ async function connectOAuth(provider) {
     : "Continue with Google OAuth for Gmail API mail, labels, Out of Office and inbox rules. Calendar is enabled separately. Existing legacy OAuth mailboxes require the reviewed migration in Settings → Accounts.");
   try {
     const view = await call("mail:addAccount", { provider, expectedAccountId: expectedAccountId || undefined });
+    if (operation !== connectOAuthOperation) return;
     if (!view || !view.id || !view.email) throw new Error("Sign-in did not return an account.");
+    connectOAuthBusy = false;
     state.oauthPending = false;
     paintConnectPending();
     closeDialog("connect");
     showStatus(`Connected ${view.email}. ${view.grantWarning || "Downloading recent Inbox mail…"}`);
     await loadAccounts(view.id);
   } catch (error) {
+    if (operation !== connectOAuthOperation) return;
     const message = error.message || String(error);
     if (provider === "google" && error.code === "gmail_migration_required") {
       connectGmailMigrationAccountId = expectedAccountId;
@@ -20661,8 +20670,11 @@ async function connectOAuth(provider) {
       setConnectStatus(/cancel/i.test(message) ? "Sign-in canceled." : "Could not finish sign-in. " + message + " Try the provider button again.", !/cancel/i.test(message));
     }
   } finally {
-    state.oauthPending = false;
-    paintConnectPending();
+    if (operation === connectOAuthOperation) {
+      connectOAuthBusy = false;
+      state.oauthPending = false;
+      paintConnectPending();
+    }
   }
 }
 
@@ -20704,10 +20716,25 @@ async function reviewConnectGmailMigration() {
   }
 }
 
-function dismissConnect() {
+async function dismissConnect() {
   closeDialog("connect");
-  if (!state.oauthPending) return;
-  call("mail:cancelOAuth").catch(() => {});
+  if (!state.oauthPending || (gmailMigrationBusy && !connectOAuthBusy)) return;
+  const operation = connectOAuthOperation;
+  try {
+    await call("mail:cancelOAuth");
+    if (state.oauthPending && operation === connectOAuthOperation && (!gmailMigrationBusy || connectOAuthBusy)) {
+      connectOAuthOperation++;
+      connectOAuthBusy = false;
+      state.oauthPending = false;
+      setConnectStatus("Sign-in canceled.");
+      paintConnectPending();
+    }
+  } catch (error) {
+    if (state.oauthPending && operation === connectOAuthOperation) {
+      setConnectStatus("Cancellation could not be confirmed. Sign-in may still finish. " + (error?.message || String(error)), true);
+      paintConnectPending();
+    }
+  }
 }
 
 function composeEditorLive() {
