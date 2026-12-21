@@ -26439,6 +26439,15 @@ async function refresh() {
       folderId: state.folderId,
       folderLabel: folderTitle(foldersOf(account), state.folderId),
     };
+    const navigation = mailboxNavigationGen;
+    const isCurrentRefreshScope = () => (
+      navigation === mailboxNavigationGen
+      && state.view === "mail"
+      && !state.allInbox
+      && !state.outbox
+      && state.accountId === targetScope.accountId
+      && state.folderId === targetScope.folderId
+    );
     const syncScopeKey = JSON.stringify([targetScope.accountId, targetScope.folderId || ""]);
     const priorLastSuccessAt = state.syncScopes.get(syncScopeKey)?.lastSuccessAt;
     beginSync({ phase: "fetching", ...targetScope });
@@ -26479,7 +26488,9 @@ async function refresh() {
           landedStatus = true;
         }
       }
-      await loadAccounts();
+      if (isCurrentRefreshScope()) {
+        await loadAccounts();
+      }
       paintSyncControl();
       const settled = state.syncScopes.get(syncScopeKey);
       if (landedStatus && settled && settled.state !== "syncing") {
@@ -26488,7 +26499,7 @@ async function refresh() {
       }
     } catch (error) {
       finishLocalSync("error", error, targetScope);
-      throw error;
+      if (isCurrentRefreshScope()) throw error;
     } finally {
       const scoped = state.syncScopes.get(syncScopeKey);
       if (scoped && scoped.state === "syncing") {
