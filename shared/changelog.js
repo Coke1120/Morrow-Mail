@@ -7,6 +7,10 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.15": [
+      "Fix Microsoft Outlook and Microsoft 365 sign-in and Reconnect 401 errors by resolving mailbox identity from the validated OIDC id_token instead of calling Microsoft Graph with an IMAP-scoped token.",
+      "Match Microsoft 365 primary email aliases and login UPNs cleanly during Reconnect to prevent false account mismatch errors.",
+    ],
     "2.3.14": [
       "Upgrade interactive toolbar and action icons with per-icon semantic SVG motion that respects reduced-motion preferences, and streamline AI and Agent pages with unified Skills controls and refined history and MCP layouts.",
       "Summarize 2 to 15 selected messages into a linked digest, preview AI skills safely with read-only dry runs before execution, and clean up mail faster with exact sender filtering and bulk-clean helpers.",

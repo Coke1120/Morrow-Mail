@@ -36,7 +36,7 @@ pub const MICROSOFT_PROFILE_URL: &str =
 pub const SCOPES_GOOGLE: &str =
     "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic";
 pub const SCOPES_MICROSOFT: &str =
-    "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send";
+    "openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send";
 pub const ORGANIZE_SCOPES_GOOGLE: &str =
     "openid email https://www.googleapis.com/auth/gmail.modify";
 pub const ORGANIZE_SCOPES_MICROSOFT: &str = "offline_access User.Read Mail.ReadWrite Mail.Send";

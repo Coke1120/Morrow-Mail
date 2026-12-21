@@ -493,6 +493,20 @@ mod tests {
             "eyJhbGciOiJub25lIn0.{}.sig",
             URL_SAFE_NO_PAD.encode(br#"{"aud":"https://graph.microsoft.com"}"#)
         );
+        let ms_id_token = format!(
+            "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.{}.sig",
+            URL_SAFE_NO_PAD.encode(
+                json!({
+                    "aud": crate::oauth_google::MICROSOFT_CLIENT_ID,
+                    "iss": "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+                    "exp": 4_102_444_800_i64,
+                    "email": "bob@outlook.com",
+                    "name": "Bob"
+                })
+                .to_string()
+                .as_bytes()
+            )
+        );
 
         let t_handle = thread::spawn(move || {
             for idx in 0..4 {
@@ -538,8 +552,9 @@ mod tests {
                     json!({
                         "access_token": ms_outlook_jwt,
                         "refresh_token": "ms-rt-imap",
+                        "id_token": ms_id_token,
                         "expires_in": 3600,
-                        "scope": "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
+                        "scope": "openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
                     })
                 } else {
                     // Microsoft Dialog 2: Graph Bundle
@@ -563,20 +578,25 @@ mod tests {
         });
 
         let a_handle = thread::spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..7 {
                 let (mut s, _) = api_srv.accept().unwrap();
                 let mut reader = BufReader::new(s.try_clone().unwrap());
                 let mut req_line = String::new();
                 reader.read_line(&mut req_line).unwrap();
                 let mut len = 0usize;
+                let mut auth_header = String::new();
                 loop {
                     let mut h = String::new();
                     reader.read_line(&mut h).unwrap();
                     if h == "\r\n" || h.is_empty() {
                         break;
                     }
-                    if let Some(rest) = h.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = rest.trim().parse().unwrap_or(0);
+                    if let Some((name, val)) = h.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            len = val.trim().parse().unwrap_or(0);
+                        } else if name.eq_ignore_ascii_case("authorization") {
+                            auth_header = val.trim().to_owned();
+                        }
                     }
                 }
                 let mut buf = vec![0u8; len];
@@ -585,30 +605,51 @@ mod tests {
                 }
                 let target = req_line.split_whitespace().nth(1).unwrap_or("");
                 let method = req_line.split_whitespace().next().unwrap_or("");
-                let resp = match (method, target) {
-                    ("GET", "/v1/userinfo") => r#"{"email":"ada@gmail.com","name":"Ada"}"#,
-                    ("GET", "/v1.0/me?$select=mail,userPrincipalName") => {
-                        r#"{"mail":"bob@outlook.com","displayName":"Bob"}"#
+                let bearer = auth_header
+                    .split_once(' ')
+                    .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                    .map(|(_, tok)| tok.trim())
+                    .unwrap_or("");
+                let (status_line, resp) = match (method, target) {
+                    ("GET", "/v1/userinfo") => {
+                        ("200 OK", r#"{"email":"ada@gmail.com","name":"Ada"}"#)
                     }
-                    ("POST", "/gmail/v1/users/me/messages/send") => r#"{"id":"gmail-sent-1"}"#,
+                    ("GET", "/v1.0/me?$select=mail,userPrincipalName") => {
+                        if morrow_mail_client::oauth_flow::jwt_audience(bearer).as_deref()
+                            == Some("https://graph.microsoft.com")
+                        {
+                            (
+                                "200 OK",
+                                r#"{"mail":"bob@outlook.com","displayName":"Bob"}"#,
+                            )
+                        } else {
+                            (
+                                "401 Unauthorized",
+                                r#"{"error":{"code":"InvalidAuthenticationToken","message":"Access token validation failure. Invalid audience."}}"#,
+                            )
+                        }
+                    }
+                    ("POST", "/gmail/v1/users/me/messages/send") => {
+                        ("200 OK", r#"{"id":"gmail-sent-1"}"#)
+                    }
                     ("GET", "/gmail/v1/users/me/profile?fields=historyId") => {
-                        r#"{"emailAddress":"ada@gmail.com","historyId":"500"}"#
+                        ("200 OK", r#"{"emailAddress":"ada@gmail.com","historyId":"500"}"#)
                     }
                     ("GET", "/gmail/v1/users/me/messages?labelIds=INBOX&maxResults=25") => {
-                        r#"{"messages":[{"id":"gm-1"}]}"#
+                        ("200 OK", r#"{"messages":[{"id":"gm-1"}]}"#)
                     }
                     ("GET", t)
                         if t.starts_with(
                             "/gmail/v1/users/me/messages/gm-1?format=full&fields=",
                         ) =>
                     {
-                        r#"{"id":"gm-1","threadId":"th-1","snippet":"Hello","internalDate":"1700000000000","labelIds":["INBOX","UNREAD"],"payload":{"headers":[{"name":"Subject","value":"Welcome"},{"name":"From","value":"friend@example.test"}]}}"#
+                        ("200 OK", r#"{"id":"gm-1","threadId":"th-1","snippet":"Hello","internalDate":"1700000000000","labelIds":["INBOX","UNREAD"],"payload":{"headers":[{"name":"Subject","value":"Welcome"},{"name":"From","value":"friend@example.test"}]}}"#)
                     }
-                    _ => r#"{}"#,
+                    _ => ("200 OK", r#"{}"#),
                 };
                 s.write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                        "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n\r\n{resp}",
                         resp.len()
                     )
                     .as_bytes(),

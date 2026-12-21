@@ -35,7 +35,8 @@ use morrow_mail_client::gmail_sync::{
 use morrow_mail_client::imap::{search_error_code, uid_after};
 use morrow_mail_client::oauth_flow::{
     acquire_oauth_refresh_lock, assert_microsoft_resource_scopes, assert_microsoft_token_usage,
-    build_authorize_url, classify_token_error, exchange_loopback, refresh_loopback,
+    build_authorize_url, classify_token_error, exchange_loopback_with_id_token,
+    extract_microsoft_id_token_profile, refresh_loopback,
     validate_google_client_id, AuthorizeUrlRequest, ImapLoginRetry, LoopbackCallbackServer,
     Provider, Purpose, ResourceTarget, StoredOAuthGrant, TokenExchangeRequest,
 };
@@ -1807,7 +1808,7 @@ struct SignedOAuthResult {
 fn http_exchange_production(
     req: &TokenExchangeRequest<'_>,
     shared_session: Option<&HttpSession>,
-) -> Result<StoredOAuthGrant, Value> {
+) -> Result<(StoredOAuthGrant, Option<String>), Value> {
     let token_url = match req.provider {
         Provider::Google => "https://oauth2.googleapis.com/token",
         Provider::Microsoft => "https://login.microsoftonline.com/common/oauth2/v2.0/token",
@@ -1868,13 +1869,22 @@ fn http_exchange_production(
         .filter(|s| !s.is_empty())
         .unwrap_or(scopes)
         .to_owned();
-    Ok(StoredOAuthGrant {
-        access_token,
-        refresh_token,
-        expires_at_ms: req.now_ms.saturating_add(expires_in.saturating_mul(1000)),
-        granted_scopes,
-        google_client_id: (req.provider == Provider::Google).then(|| req.client_id.to_owned()),
-    })
+    let id_token = parsed
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Ok((
+        StoredOAuthGrant {
+            access_token,
+            refresh_token,
+            expires_at_ms: req.now_ms.saturating_add(expires_in.saturating_mul(1000)),
+            granted_scopes,
+            google_client_id: (req.provider == Provider::Google).then(|| req.client_id.to_owned()),
+        },
+        id_token,
+    ))
 }
 
 fn fetch_profile_email(
@@ -2059,8 +2069,8 @@ fn perform_oauth_signin(
     let http_session =
         HttpSession::new(Duration::from_secs(15), Policy::none(), !is_loopback_http)?;
     let now = effective_now_ms(&overrides);
-    let grant = if let Some(port) = token_port {
-        let mut g = exchange_loopback(&TokenExchangeRequest {
+    let (grant, id_token) = if let Some(port) = token_port {
+        let (mut g, raw_id) = exchange_loopback_with_id_token(&TokenExchangeRequest {
             port,
             provider,
             purpose,
@@ -2076,7 +2086,7 @@ fn perform_oauth_signin(
         if g.granted_scopes.is_empty() {
             g.granted_scopes = scopes_for(provider, purpose).to_owned();
         }
-        g
+        (g, raw_id)
     } else {
         http_exchange_production(
             &TokenExchangeRequest {
@@ -2094,13 +2104,42 @@ fn perform_oauth_signin(
         )?
     };
 
-    let (email, display_name) = fetch_profile_email(
-        provider,
-        purpose,
-        &grant.access_token,
-        &overrides,
-        Some(&http_session),
-    )?;
+    let (email, display_name) = if provider == Provider::Microsoft && purpose == Purpose::Imap {
+        let raw_id_token = id_token.as_deref().ok_or_else(|| {
+            fail(
+                "oauth",
+                "Provider token response did not include an OpenID identity token.",
+            )
+        })?;
+        let profile =
+            extract_microsoft_id_token_profile(raw_id_token, &client_id, now, !is_loopback_http)
+                .map_err(|_| {
+                    fail(
+                        "oauth",
+                        "Provider returned an invalid mailbox identity token.",
+                    )
+                })?;
+        let matched_email = login_hint
+            .map(str::trim)
+            .filter(|hint| !hint.is_empty())
+            .and_then(|hint| {
+                profile
+                    .candidate_emails
+                    .iter()
+                    .find(|cand| cand.eq_ignore_ascii_case(hint))
+                    .cloned()
+            })
+            .unwrap_or(profile.primary_email);
+        (matched_email, profile.display_name)
+    } else {
+        fetch_profile_email(
+            provider,
+            purpose,
+            &grant.access_token,
+            &overrides,
+            Some(&http_session),
+        )?
+    };
     if provider == Provider::Microsoft {
         let expected_target = if purpose == Purpose::Imap {
             ResourceTarget::MicrosoftOutlook
@@ -20743,8 +20782,26 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_tok = Arc::clone(&stop);
         let id_token = format!(
-            "eyJhbGciOiJub25lIn0.{}.sig",
-            URL_SAFE_NO_PAD.encode(br#"{"email":"outlook@contoso.test","name":"Outlook User"}"#)
+            "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.{}.sig",
+            URL_SAFE_NO_PAD.encode(
+                json!({
+                    "aud": MICROSOFT_CLIENT_ID,
+                    "iss": "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+                    "exp": 4_102_444_800_i64,
+                    "email": "outlook@contoso.test",
+                    "name": "Outlook User"
+                })
+                .to_string()
+                .as_bytes()
+            )
+        );
+        let outlook_at = format!(
+            "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.{}.sig",
+            URL_SAFE_NO_PAD.encode(br#"{"aud":"https://outlook.office.com"}"#)
+        );
+        let graph_at = format!(
+            "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.{}.sig",
+            URL_SAFE_NO_PAD.encode(br#"{"aud":"https://graph.microsoft.com"}"#)
         );
         let tok_srv = std::thread::spawn(move || {
             token_listener.set_nonblocking(true).unwrap();
@@ -20760,7 +20817,7 @@ mod tests {
                         || req_body.contains("MailboxSettings.ReadWrite");
                     let body = if is_bundle {
                         json!({
-                            "access_token": "ms-bundle-at-1",
+                            "access_token": graph_at,
                             "refresh_token": "ms-bundle-rt-1",
                             "expires_in": 3600,
                             "scope": "MailboxSettings.ReadWrite Calendars.ReadWrite Mail.ReadWrite offline_access openid profile email",
@@ -20768,7 +20825,7 @@ mod tests {
                         })
                     } else {
                         json!({
-                            "access_token": "ms-at-1",
+                            "access_token": outlook_at,
                             "refresh_token": "ms-rt-1",
                             "expires_in": 3600,
                             "scope": "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access openid profile email",
@@ -20778,11 +20835,36 @@ mod tests {
                     .to_string();
                     write_http_json_raw(&mut tcp, 200, &body);
                 } else {
-                    write_http_json_raw(
-                        &mut tcp,
-                        200,
-                        r#"{"mail":"outlook@contoso.test","userPrincipalName":"outlook@contoso.test","displayName":"Outlook User"}"#,
-                    );
+                    let bearer = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim())
+                        })
+                        .and_then(|v| {
+                            let (scheme, tok) = v.split_once(' ')?;
+                            scheme
+                                .eq_ignore_ascii_case("bearer")
+                                .then(|| tok.trim())
+                        })
+                        .unwrap_or("");
+                    if morrow_mail_client::oauth_flow::jwt_audience(bearer).as_deref()
+                        == Some("https://graph.microsoft.com")
+                    {
+                        write_http_json_raw(
+                            &mut tcp,
+                            200,
+                            r#"{"mail":"outlook@contoso.test","userPrincipalName":"outlook@contoso.test","displayName":"Outlook User"}"#,
+                        );
+                    } else {
+                        write_http_json_raw(
+                            &mut tcp,
+                            401,
+                            r#"{"error":{"code":"InvalidAuthenticationToken","message":"Access token validation failure. Invalid audience."}}"#,
+                        );
+                    }
                 }
             }
         });
@@ -33585,6 +33667,377 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         im_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn microsoft_reconnect_succeeds_when_graph_me_rejects_outlook_aud_and_handles_msa_and_m365_upn()
+    {
+        use std::io::{BufRead as _, Write as _};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-ms-idtoken-reconnect-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _db = init_test_mail_db(&dir);
+
+        let token_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let graph_401_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let graph_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let scenario = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let stop_tok = Arc::clone(&stop);
+        let hits_401_srv = Arc::clone(&graph_401_hits);
+        let hits_srv = Arc::clone(&graph_hits);
+        let scen_srv = Arc::clone(&scenario);
+        let make_id_token = |payload: Value| {
+            format!(
+                "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.{}.sig",
+                URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes())
+            )
+        };
+        let tok_srv = std::thread::spawn(move || {
+            token_listener.set_nonblocking(true).unwrap();
+            while !stop_tok.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = token_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let (head, _req_body) = read_http_req_raw(&mut tcp);
+                if head.starts_with("POST /token") {
+                    let body = match scen_srv.load(Ordering::SeqCst) {
+                        0 => json!({
+                            "access_token": "EwB4A8l6BAA-msa-opaque-new",
+                            "refresh_token": "msa-rt-new",
+                            "expires_in": 3600,
+                            "scope": "openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+                            "id_token": make_id_token(json!({
+                                "aud": MICROSOFT_CLIENT_ID,
+                                "iss": "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+                                "exp": 4_102_444_800_i64,
+                                "preferred_username": "leo@hotmail.com",
+                                "name": "Leo"
+                            }))
+                        }),
+                        1 => {
+                            let outlook_jwt = format!(
+                                "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.{}.sig",
+                                URL_SAFE_NO_PAD.encode(br#"{"aud":"https://outlook.office.com"}"#)
+                            );
+                            json!({
+                                "access_token": outlook_jwt,
+                                "refresh_token": "m365-rt-new",
+                                "expires_in": 3600,
+                                "scope": "openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+                                "id_token": make_id_token(json!({
+                                    "aud": MICROSOFT_CLIENT_ID,
+                                    "iss": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+                                    "exp": 4_102_444_800_i64,
+                                    "email": "leo@contoso.com",
+                                    "preferred_username": "leo@contoso.onmicrosoft.com",
+                                    "name": "Leo M365"
+                                }))
+                            })
+                        }
+                        _ => json!({
+                            "access_token": "EwB4A8l6BAA-other",
+                            "refresh_token": "other-rt",
+                            "expires_in": 3600,
+                            "scope": "openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+                            "id_token": make_id_token(json!({
+                                "aud": MICROSOFT_CLIENT_ID,
+                                "iss": "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+                                "exp": 4_102_444_800_i64,
+                                "email": "other@hotmail.com",
+                                "name": "Other"
+                            }))
+                        }),
+                    }
+                    .to_string();
+                    write_http_json_raw(&mut tcp, 200, &body);
+                } else {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let bearer = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim())
+                        })
+                        .and_then(|v| {
+                            let (scheme, tok) = v.split_once(' ')?;
+                            scheme
+                                .eq_ignore_ascii_case("bearer")
+                                .then(|| tok.trim())
+                        })
+                        .unwrap_or("");
+                    if morrow_mail_client::oauth_flow::jwt_audience(bearer).as_deref()
+                        == Some("https://graph.microsoft.com")
+                    {
+                        write_http_json_raw(&mut tcp, 200, r#"{"mail":"leo@hotmail.com"}"#);
+                    } else {
+                        hits_401_srv.fetch_add(1, Ordering::SeqCst);
+                        write_http_json_raw(
+                            &mut tcp,
+                            401,
+                            r#"{"error":{"code":"InvalidAuthenticationToken","message":"Invalid audience."}}"#,
+                        );
+                    }
+                }
+            }
+        });
+
+        let imap_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        let stop_imap = Arc::clone(&stop);
+        let imap_srv = std::thread::spawn(move || {
+            imap_listener.set_nonblocking(true).unwrap();
+            while !stop_imap.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let _ = tcp.write_all(b"* OK Exchange ready\r\n");
+                let _ = tcp.flush();
+                let mut rdr = std::io::BufReader::new(tcp.try_clone().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let tag = line.split_whitespace().next().unwrap_or("A001").to_owned();
+                    let upper = line.to_ascii_uppercase();
+                    if upper.contains("AUTHENTICATE XOAUTH2") {
+                        let _ = tcp.write_all(
+                            format!("* CAPABILITY IMAP4rev1\r\n{tag} OK AUTH\r\n").as_bytes(),
+                        );
+                    } else if upper.contains("LIST \"\" \"*\"") {
+                        let _ = tcp.write_all(
+                            format!(
+                                "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else if upper.contains("LOGOUT") {
+                        let _ = tcp.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes());
+                        break;
+                    } else {
+                        let _ = tcp.write_all(format!("{tag} OK\r\n").as_bytes());
+                    }
+                    let _ = tcp.flush();
+                }
+            }
+        });
+
+        let cfg = json!({
+            "microsoftTokenPort": token_port,
+            "graphPort": token_port,
+            "apiPort": token_port,
+            "imapPort": imap_port,
+            "authCode": "ms-code",
+            "nowMs": 1_700_000_000_000_i64
+        })
+        .to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        set_online(true);
+
+        let bundle_secret = json!({
+            "provider": "microsoft",
+            "purpose": "bundle",
+            "accessToken": "ms-bundle-existing",
+            "refreshToken": "ms-bundle-rt",
+            "expiresAtMs": 9_999_999_999_999_i64,
+            "grantedScopes": scopes_for(Provider::Microsoft, Purpose::Bundle)
+        })
+        .to_string();
+
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+        let db = rusqlite::Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_error, created_at, display_name, auth_kind, mail_transport, gmail_generation)
+             VALUES
+               ('msa-acct', 'leo@hotmail.com', 'leo@hotmail.com', 'outlook', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'token_revoked', 100, 'Leo', 'oauth2', 'imap', 1),
+               ('m365-acct', 'leo@contoso.onmicrosoft.com', 'leo@contoso.onmicrosoft.com', 'outlook', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'token_revoked', 101, 'Leo', 'oauth2', 'imap', 1);",
+        )
+        .unwrap();
+        host.secrets.insert(
+            "msa-acct".to_owned(),
+            r#"{"accessToken":"old-msa"}"#.to_owned(),
+        );
+        host.secrets
+            .insert("msa-acct:bundle".to_owned(), bundle_secret.clone());
+        host.secrets.insert(
+            "m365-acct".to_owned(),
+            r#"{"accessToken":"old-m365"}"#.to_owned(),
+        );
+        host.secrets
+            .insert("m365-acct:bundle".to_owned(), bundle_secret);
+
+        // Scenario A: MSA opaque access token reconnect
+        scenario.store(0, Ordering::SeqCst);
+        let res_a = connect_oauth_account(&mut host, "microsoft", Some("msa-acct"), false);
+        assert_eq!(res_a["value"]["success"], true, "MSA reconnect: {res_a}");
+        let err_a: Option<String> = db
+            .query_row(
+                "SELECT auth_error FROM accounts WHERE id = 'msa-acct'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(err_a, None);
+        assert!(host
+            .secrets
+            .get("msa-acct")
+            .unwrap()
+            .contains("EwB4A8l6BAA-msa-opaque-new"));
+
+        // Scenario B: M365 email alias vs preferred_username UPN reconnect
+        scenario.store(1, Ordering::SeqCst);
+        let res_b = connect_oauth_account(&mut host, "microsoft", Some("m365-acct"), false);
+        assert_eq!(res_b["value"]["success"], true, "M365 reconnect: {res_b}");
+        let (email_b, err_b): (String, Option<String>) = db
+            .query_row(
+                "SELECT email, auth_error FROM accounts WHERE id = 'm365-acct'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(email_b, "leo@contoso.onmicrosoft.com");
+        assert_eq!(err_b, None);
+
+        // Scenario C: cross-account reconnect rejected with zero mutation
+        let secret_before_c = host.secrets.get("msa-acct").unwrap().clone();
+        scenario.store(2, Ordering::SeqCst);
+        let res_c = connect_oauth_account(&mut host, "microsoft", Some("msa-acct"), false);
+        assert_eq!(res_c["value"]["success"], false);
+        assert_eq!(res_c["value"]["error"]["code"], "account_mismatch");
+        assert_eq!(host.secrets.get("msa-acct").unwrap(), &secret_before_c);
+
+        assert_eq!(graph_401_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(graph_hits.load(Ordering::SeqCst), 0);
+
+        stop.store(true, Ordering::SeqCst);
+        tok_srv.join().unwrap();
+        imap_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn microsoft_imap_signin_fails_closed_on_missing_or_wrong_aud_id_token_without_hitting_graph() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-ms-idtoken-failclosed-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _db = init_test_mail_db(&dir);
+
+        let token_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let graph_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let stop_tok = Arc::clone(&stop);
+        let hits_srv = Arc::clone(&graph_hits);
+        let mode_srv = Arc::clone(&mode);
+        let tok_srv = std::thread::spawn(move || {
+            token_listener.set_nonblocking(true).unwrap();
+            while !stop_tok.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = token_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let (head, _req_body) = read_http_req_raw(&mut tcp);
+                if head.starts_with("POST /token") {
+                    let body = if mode_srv.load(Ordering::SeqCst) == 0 {
+                        // Missing id_token
+                        json!({
+                            "access_token": "EwB4A8l6BAA-no-id",
+                            "refresh_token": "rt-no-id",
+                            "expires_in": 3600,
+                            "scope": "openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
+                        })
+                    } else {
+                        // Wrong aud in id_token
+                        let bad_id_token = format!(
+                            "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.{}.sig",
+                            URL_SAFE_NO_PAD.encode(
+                                json!({
+                                    "aud": "https://outlook.office.com",
+                                    "iss": "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+                                    "exp": 4_102_444_800_i64,
+                                    "email": "leo@hotmail.com"
+                                })
+                                .to_string()
+                                .as_bytes()
+                            )
+                        );
+                        json!({
+                            "access_token": "EwB4A8l6BAA-bad-aud",
+                            "refresh_token": "rt-bad-aud",
+                            "expires_in": 3600,
+                            "scope": "openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+                            "id_token": bad_id_token
+                        })
+                    }
+                    .to_string();
+                    write_http_json_raw(&mut tcp, 200, &body);
+                } else {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    write_http_json_raw(&mut tcp, 401, r#"{"error":"unexpected_graph_call"}"#);
+                }
+            }
+        });
+
+        let cfg = json!({
+            "microsoftTokenPort": token_port,
+            "graphPort": token_port,
+            "apiPort": token_port,
+            "authCode": "ms-code",
+            "nowMs": 1_700_000_000_000_i64
+        })
+        .to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+        set_online(true);
+
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets: HashMap::new(),
+            events: Vec::new(),
+        };
+
+        mode.store(0, Ordering::SeqCst);
+        let res_missing = connect_oauth_account(&mut host, "microsoft", None, false);
+        assert_eq!(res_missing["value"]["success"], false);
+        assert_eq!(res_missing["value"]["error"]["code"], "oauth");
+
+        mode.store(1, Ordering::SeqCst);
+        let res_bad_aud = connect_oauth_account(&mut host, "microsoft", None, false);
+        assert_eq!(res_bad_aud["value"]["success"], false);
+        assert_eq!(res_bad_aud["value"]["error"]["code"], "oauth");
+
+        assert_eq!(graph_hits.load(Ordering::SeqCst), 0);
+        assert!(host.secrets.is_empty());
+
+        stop.store(true, Ordering::SeqCst);
+        tok_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

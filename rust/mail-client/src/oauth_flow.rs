@@ -157,7 +157,7 @@ pub fn default_scopes(provider: Provider, purpose: Purpose) -> &'static str {
             "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic"
         }
         (Provider::Microsoft, Purpose::Imap) => {
-            "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
+            "openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
         }
         (Provider::Microsoft, _) => {
             "offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite MailboxSettings.ReadWrite Mail.Read"
@@ -695,9 +695,218 @@ pub struct TokenExchangeRequest<'a> {
     pub now_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedIdTokenProfile {
+    pub primary_email: String,
+    pub candidate_emails: Vec<String>,
+    pub display_name: Option<String>,
+}
+
+fn is_valid_microsoft_issuer(iss: &str) -> bool {
+    let trimmed = iss.trim();
+    if let Some(tenant) = trimmed
+        .strip_prefix("https://login.microsoftonline.com/")
+        .and_then(|s| s.strip_suffix("/v2.0"))
+    {
+        return !tenant.is_empty()
+            && !tenant.contains('/')
+            && !tenant.chars().any(char::is_whitespace);
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://sts.windows.net/") {
+        let tenant = rest.strip_suffix('/').unwrap_or(rest);
+        return !tenant.is_empty()
+            && !tenant.contains('/')
+            && !tenant.chars().any(char::is_whitespace);
+    }
+    false
+}
+
+fn is_valid_id_token_email(candidate: &str) -> bool {
+    if candidate.is_empty()
+        || candidate.len() > 320
+        || candidate
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return false;
+    }
+    let Some((local, domain)) = candidate.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty() && !domain.contains('@') && domain.contains('.')
+}
+
+/// Validates a transient Microsoft OIDC `id_token` received over direct TLS
+/// from `/oauth2/v2.0/token` and extracts identity claims without storing it.
+pub fn extract_microsoft_id_token_profile(
+    id_token: &str,
+    expected_client_id: &str,
+    now_ms: i64,
+    require_live_iss_and_exp: bool,
+) -> Result<VerifiedIdTokenProfile, RedactedError> {
+    let expected_aud = expected_client_id.trim();
+    if expected_aud.is_empty() {
+        return Err(RedactedError::new(
+            SafeErrorCode::AudienceMismatch,
+            SafeOp::ProfileFetch,
+        ));
+    }
+
+    let mut parts = id_token.split('.');
+    let Some(header_b64) = parts.next().filter(|s| !s.is_empty()) else {
+        return Err(RedactedError::new(
+            SafeErrorCode::OauthRefreshResponse,
+            SafeOp::ProfileFetch,
+        ));
+    };
+    let Some(payload_b64) = parts.next().filter(|s| !s.is_empty()) else {
+        return Err(RedactedError::new(
+            SafeErrorCode::OauthRefreshResponse,
+            SafeOp::ProfileFetch,
+        ));
+    };
+    let Some(_sig_b64) = parts.next().filter(|s| !s.is_empty()) else {
+        return Err(RedactedError::new(
+            SafeErrorCode::OauthRefreshResponse,
+            SafeOp::ProfileFetch,
+        ));
+    };
+    if parts.next().is_some() {
+        return Err(RedactedError::new(
+            SafeErrorCode::OauthRefreshResponse,
+            SafeOp::ProfileFetch,
+        ));
+    }
+
+    let header_bytes = base64url_decode(header_b64).ok_or_else(|| {
+        RedactedError::new(SafeErrorCode::OauthRefreshResponse, SafeOp::ProfileFetch)
+    })?;
+    let header: Value = serde_json::from_slice(&header_bytes).map_err(|_| {
+        RedactedError::new(SafeErrorCode::OauthRefreshResponse, SafeOp::ProfileFetch)
+    })?;
+    let alg = header
+        .get("alg")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if alg.is_empty() || alg.eq_ignore_ascii_case("none") {
+        return Err(RedactedError::new(
+            SafeErrorCode::OauthRefreshResponse,
+            SafeOp::ProfileFetch,
+        ));
+    }
+
+    let payload_bytes = base64url_decode(payload_b64).ok_or_else(|| {
+        RedactedError::new(SafeErrorCode::OauthRefreshResponse, SafeOp::ProfileFetch)
+    })?;
+    let payload: Value = serde_json::from_slice(&payload_bytes).map_err(|_| {
+        RedactedError::new(SafeErrorCode::OauthRefreshResponse, SafeOp::ProfileFetch)
+    })?;
+
+    let aud_ok = match payload.get("aud") {
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case(expected_aud),
+        Some(Value::Array(arr)) => {
+            let contains_expected = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim().eq_ignore_ascii_case(expected_aud));
+            let azp_ok = if arr.len() > 1 {
+                payload
+                    .get("azp")
+                    .and_then(Value::as_str)
+                    .is_none_or(|azp| azp.trim().eq_ignore_ascii_case(expected_aud))
+            } else {
+                true
+            };
+            contains_expected && azp_ok
+        }
+        _ => false,
+    };
+    if !aud_ok {
+        return Err(RedactedError::new(
+            SafeErrorCode::AudienceMismatch,
+            SafeOp::ProfileFetch,
+        ));
+    }
+
+    if require_live_iss_and_exp || payload.get("iss").is_some() {
+        let iss_ok = payload
+            .get("iss")
+            .and_then(Value::as_str)
+            .is_some_and(is_valid_microsoft_issuer);
+        if !iss_ok {
+            return Err(RedactedError::new(
+                SafeErrorCode::OauthRefreshResponse,
+                SafeOp::ProfileFetch,
+            ));
+        }
+    }
+
+    if require_live_iss_and_exp || payload.get("exp").is_some() {
+        let Some(exp_secs) = payload.get("exp").and_then(Value::as_i64).filter(|&v| v > 0) else {
+            return Err(RedactedError::new(
+                SafeErrorCode::OauthRefreshResponse,
+                SafeOp::ProfileFetch,
+            ));
+        };
+        const CLOCK_SKEW_MS: i64 = 300_000;
+        if exp_secs.saturating_mul(1000).saturating_add(CLOCK_SKEW_MS) <= now_ms {
+            return Err(RedactedError::new(
+                SafeErrorCode::OauthRefreshResponse,
+                SafeOp::ProfileFetch,
+            ));
+        }
+    }
+
+    let mut candidate_emails = Vec::new();
+    for field in ["email", "preferred_username", "upn"] {
+        let Some(raw) = payload.get(field).and_then(Value::as_str) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if !is_valid_id_token_email(trimmed) {
+            continue;
+        }
+        if !candidate_emails
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            candidate_emails.push(trimmed.to_owned());
+        }
+    }
+    let Some(primary_email) = candidate_emails.first().cloned() else {
+        return Err(RedactedError::new(
+            SafeErrorCode::OauthRefreshResponse,
+            SafeOp::ProfileFetch,
+        ));
+    };
+
+    let display_name = payload.get("name").and_then(Value::as_str).and_then(|raw| {
+        let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() || trimmed.contains('@') || trimmed.chars().count() > 200 {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
+
+    Ok(VerifiedIdTokenProfile {
+        primary_email,
+        candidate_emails,
+        display_name,
+    })
+}
+
 pub fn exchange_loopback(
     req: &TokenExchangeRequest<'_>,
 ) -> Result<StoredOAuthGrant, RedactedError> {
+    exchange_loopback_with_id_token(req).map(|(grant, _)| grant)
+}
+
+pub fn exchange_loopback_with_id_token(
+    req: &TokenExchangeRequest<'_>,
+) -> Result<(StoredOAuthGrant, Option<String>), RedactedError> {
     let scopes = default_scopes(req.provider, req.purpose);
     assert_microsoft_resource_scopes(scopes)?;
     let mut params = vec![
@@ -750,15 +959,24 @@ pub fn exchange_loopback(
         .filter(|s| !s.is_empty())
         .unwrap_or(scopes)
         .to_owned();
-    Ok(StoredOAuthGrant {
-        access_token: access.to_owned(),
-        refresh_token: refresh,
-        expires_at_ms: req
-            .now_ms
-            .saturating_add(expires_in.max(1).saturating_mul(1000)),
-        granted_scopes,
-        google_client_id: (req.provider == Provider::Google).then(|| req.client_id.to_owned()),
-    })
+    let id_token = parsed
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok((
+        StoredOAuthGrant {
+            access_token: access.to_owned(),
+            refresh_token: refresh,
+            expires_at_ms: req
+                .now_ms
+                .saturating_add(expires_in.max(1).saturating_mul(1000)),
+            granted_scopes,
+            google_client_id: (req.provider == Provider::Google).then(|| req.client_id.to_owned()),
+        },
+        id_token,
+    ))
 }
 
 pub fn refresh_loopback(
@@ -1107,5 +1325,138 @@ mod tests {
             lookalike_mixed.unwrap_err().code,
             SafeErrorCode::MixedMicrosoftResource
         );
+    }
+
+    #[test]
+    fn microsoft_id_token_profile_covers_msa_m365_and_rejects_bad_claims() {
+        let client_id = "2ca9ca19-add5-4807-bfa1-c2a7ac3cc6bf";
+        let now_ms = 1_700_000_000_000_i64;
+        let future_exp = 1_800_000_000_i64;
+        let make_jwt = |header: &str, payload: &str| {
+            format!(
+                "{}.{}.sig",
+                base64url_encode(header.as_bytes()),
+                base64url_encode(payload.as_bytes())
+            )
+        };
+        let rs256 = r#"{"alg":"RS256","typ":"JWT"}"#;
+
+        // 1. Personal MSA: no email claim, only preferred_username + name
+        let msa_jwt = make_jwt(
+            rs256,
+            &serde_json::json!({
+                "aud": client_id,
+                "iss": "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+                "exp": future_exp,
+                "preferred_username": "user@hotmail.com",
+                "name": "MSA User\n"
+            })
+            .to_string(),
+        );
+        let msa = extract_microsoft_id_token_profile(&msa_jwt, client_id, now_ms, true).unwrap();
+        assert_eq!(msa.primary_email, "user@hotmail.com");
+        assert_eq!(msa.candidate_emails, vec!["user@hotmail.com"]);
+        assert_eq!(msa.display_name.as_deref(), Some("MSA User"));
+
+        // 2. M365 dual-field: email + preferred_username preserved in order
+        let m365_jwt = make_jwt(
+            rs256,
+            &serde_json::json!({
+                "aud": [client_id, "other-aud"],
+                "azp": client_id,
+                "iss": "https://sts.windows.net/11111111-2222-3333-4444-555555555555/",
+                "exp": future_exp,
+                "email": "alias@contoso.com",
+                "preferred_username": "upn@contoso.onmicrosoft.com",
+                "upn": "ALIAS@contoso.com",
+                "name": "not-an-email@contoso.com"
+            })
+            .to_string(),
+        );
+        let m365 = extract_microsoft_id_token_profile(&m365_jwt, client_id, now_ms, true).unwrap();
+        assert_eq!(m365.primary_email, "alias@contoso.com");
+        assert_eq!(
+            m365.candidate_emails,
+            vec!["alias@contoso.com", "upn@contoso.onmicrosoft.com"]
+        );
+        assert_eq!(m365.display_name, None);
+
+        // 3. Rejections: alg=none, wrong aud, evil iss, expired exp, malformed/5-part, non-email
+        let alg_none = make_jwt(
+            r#"{"alg":"none"}"#,
+            &serde_json::json!({
+                "aud": client_id,
+                "iss": "https://login.microsoftonline.com/common/v2.0",
+                "exp": future_exp,
+                "email": "a@b.com"
+            })
+            .to_string(),
+        );
+        assert!(extract_microsoft_id_token_profile(&alg_none, client_id, now_ms, true).is_err());
+
+        for bad_aud in ["wrong-client-id", "https://outlook.office.com"] {
+            let jwt = make_jwt(
+                rs256,
+                &serde_json::json!({
+                    "aud": bad_aud,
+                    "iss": "https://login.microsoftonline.com/common/v2.0",
+                    "exp": future_exp,
+                    "email": "a@b.com"
+                })
+                .to_string(),
+            );
+            assert_eq!(
+                extract_microsoft_id_token_profile(&jwt, client_id, now_ms, true)
+                    .unwrap_err()
+                    .code,
+                SafeErrorCode::AudienceMismatch
+            );
+        }
+
+        let bad_iss = make_jwt(
+            rs256,
+            &serde_json::json!({
+                "aud": client_id,
+                "iss": "https://evil.example/v2.0",
+                "exp": future_exp,
+                "email": "a@b.com"
+            })
+            .to_string(),
+        );
+        assert!(extract_microsoft_id_token_profile(&bad_iss, client_id, now_ms, true).is_err());
+
+        let expired = make_jwt(
+            rs256,
+            &serde_json::json!({
+                "aud": client_id,
+                "iss": "https://login.microsoftonline.com/common/v2.0",
+                "exp": (now_ms / 1000) - 301,
+                "email": "a@b.com"
+            })
+            .to_string(),
+        );
+        assert!(extract_microsoft_id_token_profile(&expired, client_id, now_ms, true).is_err());
+
+        assert!(extract_microsoft_id_token_profile("a.b.c.d.e", client_id, now_ms, true).is_err());
+        assert!(extract_microsoft_id_token_profile("a.b.", client_id, now_ms, true).is_err());
+
+        let no_at = make_jwt(
+            rs256,
+            &serde_json::json!({
+                "aud": client_id,
+                "iss": "https://login.microsoftonline.com/common/v2.0",
+                "exp": future_exp,
+                "email": "not-an-email"
+            })
+            .to_string(),
+        );
+        assert!(extract_microsoft_id_token_profile(&no_at, client_id, now_ms, true).is_err());
+
+        // default_scopes must include openid profile email for Microsoft Imap
+        let ms_imap_scopes = default_scopes(Provider::Microsoft, Purpose::Imap);
+        assert!(assert_microsoft_resource_scopes(ms_imap_scopes).is_ok());
+        for s in ["openid", "profile", "email", "offline_access"] {
+            assert!(scope_tokens(ms_imap_scopes).contains(s));
+        }
     }
 }
