@@ -203,9 +203,27 @@ async function rendererChecks() {
 
   document.getElementById("agent-view-list").click();
   assert.equal(home.dataset.todoView, "list");
-  assert.ok(sectionNamed(home, "Needs You").querySelector('[data-testid="agent-todo-actions"]'));
+  const listNeeds = sectionNamed(home, "Needs You");
+  const listActionBar = listNeeds.querySelector('[data-testid="agent-todo-actions"]');
+  assert.ok(listActionBar);
   assert.equal(home.querySelector('[data-testid="agent-card"]'), null);
+  assert.equal(document.getElementById("agent-todo-note"), null, "168-word todo note wall is removed");
   assert.equal(dom.window.localStorage.getItem("morrow.agentTodoView"), "list");
+
+  const primaryButtons = [...listActionBar.querySelectorAll(".agent-primary-actions > button")];
+  assert.equal(primaryButtons.length, 3, "List row renders 2 primary actions (Reply + Done) plus 1 overflow button");
+  const moreBtn = listActionBar.querySelector('[data-action="more"]');
+  assert.ok(moreBtn && moreBtn.getAttribute("aria-haspopup") === "menu");
+  moreBtn.click();
+  const menu = document.querySelector('[data-testid="agent-row-menu"]');
+  assert.ok(menu && menu.getAttribute("role") === "menu");
+  const menuLabels = [...menu.querySelectorAll('[role="menuitem"]')].map((node) => node.textContent);
+  for (const expected of ["Reply All", "Mark as read", "Mark read & done", "Move to FYI", "Move to Other", "Dismiss", "Open in Mail"]) {
+    assert.ok(menuLabels.includes(expected), `Overflow menu includes ${expected}`);
+  }
+  menu.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  assert.equal(document.querySelector('[data-testid="agent-row-menu"]'), null, "Escape closes row menu");
+  assert.equal(document.activeElement, moreBtn, "Escape returns focus to overflow trigger");
 }
 
 function sourceChecks() {

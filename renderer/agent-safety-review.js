@@ -86,6 +86,31 @@
     return { valid: true, candidates, held: matches.filter(row => !candidateIds.has(row.messageId)) };
   }
 
+  function renderPreviewResult(document, result, rows, row) {
+    if (!result) return;
+    const matching = previewExact(rows, {
+      accountId: row.accountId,
+      sender: row.sender,
+      subject: row.subject,
+    });
+    result.replaceChildren();
+    const summary = document.createElement("p");
+    summary.textContent = !matching.valid
+      ? "Cannot preview this item without a mailbox, sender, and subject."
+      : matching.candidates.length + " possible cleanup; " + matching.held.length + " matching held for review. No messages changed.";
+    result.appendChild(summary);
+    if (!matching.valid || (!matching.candidates.length && !matching.held.length)) return;
+    const list = document.createElement("ul");
+    for (const [classification, bucket] of [["Possible cleanup", matching.candidates], ["Held", matching.held]]) {
+      for (const item of bucket) {
+        const li = document.createElement("li");
+        li.textContent = classification + " · " + (item.date || "Date unavailable") + " · " + item.subject;
+        list.appendChild(li);
+      }
+    }
+    result.appendChild(list);
+  }
+
   function paint(panel, payload, accounts) {
     if (!panel) return;
     // Commit only snapshot views; no mail service, storage, or AI invocation.
@@ -98,18 +123,17 @@
     if (panel.snapshotRevision === revision) return;
     panel.snapshotRevision = revision;
     const document = panel.ownerDocument;
-    const select = panel.querySelector("select");
     const items = panel.querySelector("[data-review-tiers]");
-    const form = panel.querySelector("form");
     const result = panel.querySelector("[data-review-result]");
     const entries = groupedThreads(rows);
-    items.replaceChildren();
-    if (stale && entries.length) {
+    if (items) items.replaceChildren();
+    if (result) result.replaceChildren();
+    if (stale && entries.length && items) {
       const note = document.createElement("p");
-      note.textContent = "These todos are out of date. Refresh todos before previewing a scope.";
+      note.textContent = "These todos are out of date. Refresh todos before previewing matching messages.";
       items.append(note);
     }
-    if (!entries.length) items.textContent = "No recent cached Agent todos available for review.";
+    if (!entries.length && items) items.textContent = "No recent cached Agent todos available for review.";
     for (const [id, label] of entries.length ? tiers : []) {
       const heading = document.createElement("p");
       const members = entries.filter(row => row.tier === id);
@@ -119,44 +143,26 @@
         const list = document.createElement("ul");
         for (const row of members) {
           const entry = document.createElement("li");
-          entry.textContent = (accountMap.get(row.accountId) || "Mailbox") + " · " + (row.sender || "(Unknown sender)") + " · " + (row.subject || "(No subject)");
+          const copy = document.createElement("span");
+          copy.textContent = (accountMap.get(row.accountId) || "Mailbox") + " · " + (row.sender || "(Unknown sender)") + " · " + (row.subject || "(No subject)");
+          entry.append(copy);
+          if (id === "cleanup" && !stale && row.accountId && row.sender && row.subject) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.setAttribute("class", "ghost agent-safety-preview-btn");
+            btn.setAttribute("data-preview-matching", "");
+            btn.textContent = "Preview matching";
+            btn.addEventListener("click", () => {
+              if (stale) return;
+              renderPreviewResult(document, result, rows, row);
+            });
+            entry.append(btn);
+          }
           list.append(entry);
         }
         items.append(list);
       }
     }
-    const previous = select.value;
-    select.replaceChildren();
-    for (const [id, label] of [["", "Choose a mailbox"], ...mailboxes.map(id => [id, accountMap.get(id)])]) {
-      const option = document.createElement("option");
-      option.value = id;
-      option.textContent = label;
-      select.append(option);
-    }
-    if (mailboxes.includes(previous)) select.value = previous;
-    result.textContent = "";
-    form.hidden = stale || mailboxes.length === 0;
-    const sender = form.querySelector("[name=sender]");
-    const subject = form.querySelector("[name=subject]");
-    form.oninput = () => { result.textContent = ""; };
-    form.onsubmit = (event) => {
-      event.preventDefault();
-      if (stale) return;
-      const matching = previewExact(rows, { accountId: select.value, sender: sender.value, subject: subject.value });
-      result.textContent = !matching.valid
-        ? "Choose a mailbox and enter the exact displayed sender and subject."
-        : matching.candidates.length + " possible cleanup; " + matching.held.length + " matching held for review. No messages changed.";
-      if (!matching.valid || !matching.candidates.length && !matching.held.length) return;
-      const list = document.createElement("ul");
-      for (const [classification, bucket] of [["Possible cleanup", matching.candidates], ["Held", matching.held]]) {
-        for (const row of bucket) {
-          const item = document.createElement("li");
-          item.textContent = classification + " · " + (row.date || "Date unavailable") + " · " + row.subject;
-          list.append(item);
-        }
-      }
-      result.append(list);
-    };
   }
 
   return { snapshotRows, groupedThreads, previewExact, paint };

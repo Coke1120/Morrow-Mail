@@ -54,37 +54,33 @@ test("exact preview rejects partial/wildcard scopes and keeps affected threads o
   assert.equal(review.previewExact(rows, { ...exact, accountId: "" }).valid, false);
   assert.equal(review.previewExact(rows, { ...exact, sender: "" }).valid, false);
 });
-test("real Agent panel markup previews in-place; edits, a new snapshot and a blocked result retire it", () => {
+test("real Agent panel markup previews in-place via one-click Preview matching; new snapshot, stale, and blocked results retire it", () => {
   const html = fs.readFileSync(path.join(__dirname, "../renderer/index.html"), "utf8");
   const markup = html.match(/<details id="agent-safety-review"[\s\S]*?<\/details>/)[0];
+  assert.doesNotMatch(markup, /<form\b/, "manual typing form is removed in favor of one-click Preview matching");
   const dom = new JSDOM(markup);
   const panel = dom.window.document.querySelector("details");
-  const form = panel.querySelector("form");
   const accounts = [{ id: "one", email: "one@example.test" }];
   const snapshot = { accepted: true, sections: sections([make("a"), make("missing", { accountId: "gone", subject: "Disconnected account" }), make("visible", { subject: "<b>security alert</b>" })]) };
   review.paint(panel, snapshot, accounts);
   assert.match(panel.querySelector("[data-review-tiers]").textContent, /Needs attention · 1/);
   assert.equal(panel.querySelector("[data-review-tiers] b"), null);
   assert.doesNotMatch(panel.textContent, /Disconnected account/);
-  form.querySelector("select").value = "one";
-  form.querySelector("[name=sender]").value = "Sender <sender@example.test>";
-  form.querySelector("[name=subject]").value = "Weekly newsletter";
-  assert.equal(!form.dispatchEvent(new dom.window.Event("submit", { cancelable: true })), true);
+  const previewBtn = panel.querySelector("[data-preview-matching]");
+  assert.ok(previewBtn, "Possible cleanup item offers a one-click Preview matching button");
+  assert.equal(previewBtn.textContent, "Preview matching");
+  previewBtn.click();
   const result = panel.querySelector("[data-review-result]");
   assert.match(result.textContent, /1 possible cleanup; 0 matching held.*No messages changed/);
   review.paint(panel, snapshot, accounts);
   assert.match(result.textContent, /1 possible cleanup/);
-  form.dispatchEvent(new dom.window.Event("input"));
-  assert.equal(result.textContent, "");
-  form.dispatchEvent(new dom.window.Event("submit", { cancelable: true }));
   review.paint(panel, { accepted: true, sections: sections([make("b")]) }, accounts);
   assert.equal(result.textContent, "");
-  assert.equal(form.querySelector("[name=subject]").value, "Weekly newsletter");
   review.paint(panel, { ...snapshot, stale: true }, accounts);
-  assert.equal(form.hidden, true);
+  assert.equal(panel.querySelector("[data-preview-matching]"), null);
   assert.match(panel.textContent, /Refresh todos before previewing/);
   review.paint(panel, { accepted: false, sections: snapshot.sections }, accounts);
-  assert.equal(form.hidden, true);
+  assert.equal(panel.querySelector("[data-preview-matching]"), null);
   assert.doesNotMatch(panel.textContent, /security alert/);
 });
 test("first-party wiring, Features and documentation describe advisory rules without write paths", () => {
