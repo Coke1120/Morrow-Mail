@@ -2841,6 +2841,8 @@ assert.ok(!appJs.includes("Mark todo done and Dismiss only update this local Age
 assert.ok(!appJs.includes('note.id = "agent-todo-note"'));
 assert.ok(html.includes('./agent-workspace.css') && html.includes('./agent-workspace.js'));
 assert.ok(html.includes('id="agent-status-strip"') && html.includes('id="agent-instructions-drawer"'));
+assert.ok(html.includes('id="agent-scope-pill"') && html.includes('id="agent-review-activity"') && html.includes('id="agent-bot-drafts"') && html.includes('id="agent-skill-progress"'));
+assert.ok(appJs.includes('isPersonScopedRequest(') && appJs.includes('paintAgentBotDrafts('));
 assert.ok(appJs.includes('agentActionButton("reply", "Reply"') && appJs.includes('agentActionButton("done", "Done"'));
 assert.ok(appJs.includes('label: "Reply All"') && appJs.includes('label: "Mark as read"') && appJs.includes('label: "Dismiss"') && appJs.includes('label: "Open in Mail"'));
 assert.ok(appJs.includes('$("agent-manage-skills").addEventListener("click", () => { showAgentTab("tools"); })'));
