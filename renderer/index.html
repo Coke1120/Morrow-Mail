@@ -21,6 +21,7 @@
     <link rel="stylesheet" href="./ai-consent.css" />
     <link rel="stylesheet" href="./timeline.css" />
     <link rel="stylesheet" href="./spam-block.css" />
+  <link rel="stylesheet" href="./icon-motion.css" />
     <script src="./compose-role.js"></script>
   </head>
   <body data-ui="first-party">
@@ -32,82 +33,86 @@
       </div>
       <div class="rail-rule" aria-hidden="true"></div>
       <button type="button" class="rail-btn nav-item nav-toggle" id="nav-collapse" aria-expanded="false" aria-label="Expand sidebar" data-label="Expand sidebar" title="Expand sidebar">
-        <svg class="chev-right" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="9 18 15 12 9 6"></polyline>
+        <svg class="chev-right ico ico-chev-r" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline class="ico-p ico-head" points="9 18 15 12 9 6"></polyline>
         </svg>
-        <svg class="chev-left" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="15 18 9 12 15 6"></polyline>
+        <svg class="chev-left ico ico-chev-l" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline class="ico-p ico-head" points="15 18 9 12 15 6"></polyline>
         </svg>
         <span class="nav-label">Expand</span>
       </button>
       <div class="rail-main">
       <button type="button" class="rail-btn nav-item" id="rail-agent" aria-current="false" aria-label="Agent" data-label="Agent" title="Agent">
-        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path fill="currentColor" d="M12 3a3 3 0 0 1 3 3v1h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h2V6a3 3 0 0 1 3-3Zm-1 4h2V6a1 1 0 1 0-2 0v1Zm-4 3v9h10V10H7Zm2 2h2v2H9v-2Zm4 0h2v2h-2v-2Z" />
+        <svg class="ico ico-agent" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path class="ico-p ico-head" fill="currentColor" d="M12 3a3 3 0 0 1 3 3v1h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h2V6a3 3 0 0 1 3-3Zm-1 4h2V6a1 1 0 1 0-2 0v1Zm-4 3v9h10V10H7Z" />
+          <path class="ico-p ico-eyes" fill="currentColor" d="M9 12h2v2H9v-2Zm4 0h2v2h-2v-2Z" />
         </svg>
         <span class="nav-label">Agent</span>
       </button>
       <button type="button" class="rail-btn nav-item" id="rail-mail" aria-current="page" aria-label="Mail" data-label="Mail" title="Mail">
-        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path fill="currentColor" d="M3.5 6.2 12 12.2l8.5-6V17a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3.5 17V6.2Zm1.7-.7h13.6L12 10.6 5.2 5.5Z" />
+        <svg class="ico ico-mail" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path class="ico-p ico-body" fill="currentColor" d="M3.5 6.2 12 12.2l8.5-6V17a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3.5 17V6.2Z" />
+          <path class="ico-p ico-flap" fill="currentColor" d="M5.2 5.5h13.6L12 10.6 5.2 5.5Z" />
         </svg>
         <span class="nav-label">Mail</span>
       </button>
       <button type="button" class="rail-btn nav-item" id="rail-folders" aria-current="false" aria-label="Folders &amp; labels" data-label="Folders &amp; labels" title="Folders &amp; labels">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+        <svg class="ico ico-folder" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-tab" d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
         <span class="nav-label">Folders &amp; labels</span>
       </button>
       <button type="button" class="rail-btn nav-item" id="rail-templates" aria-current="false" aria-label="Templates" data-label="Templates" title="Templates">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"></rect><path d="M9 8h6m-6 4h6m-6 4h4"></path></svg>
+        <svg class="ico ico-doc" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-page" x="5" y="3" width="14" height="18" rx="2"></rect><path class="ico-p ico-line-1" d="M9 8h6"></path><path class="ico-p ico-line-2" d="M9 12h6"></path><path class="ico-p ico-line-3" d="M9 16h4"></path></svg>
         <span class="nav-label">Templates</span>
       </button>
       <button type="button" class="rail-btn nav-item" id="rail-calendar" aria-current="false" aria-label="Calendar" data-label="Calendar" title="Calendar">
-        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path fill="currentColor" d="M7 2h2v2h6V2h2v2h3v16a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4h3V2Zm11 8H6v10h12V10Z" />
+        <svg class="ico ico-calendar" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path class="ico-p ico-pins" fill="currentColor" d="M7 2h2v2H7V2Zm8 0h2v2h-2V2Z" />
+          <path class="ico-p ico-body" fill="currentColor" d="M4 4h16v16a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4Zm14 6H6v10h12V10Z" />
         </svg>
         <span class="nav-label">Calendar</span>
       </button>
       <button type="button" class="rail-btn nav-item" id="rail-brain" aria-current="false" aria-label="Email Brain" data-label="Email Brain" title="Email Brain">
-        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <path fill="currentColor" d="M8.5 4A3.5 3.5 0 0 0 5 7.5c0 .6.1 1.2.4 1.7A3 3 0 0 0 4 11.5a3 3 0 0 0 2.2 2.9A3 3 0 0 0 8 19h3V4.3A3.5 3.5 0 0 0 8.5 4Zm7 0A3.5 3.5 0 0 0 13 4.3V19h3a3 3 0 0 0 1.8-4.6A3 3 0 0 0 20 11.5a3 3 0 0 0-1.4-2.3c.3-.5.4-1.1.4-1.7A3.5 3.5 0 0 0 15.5 4Z" />
+        <svg class="ico ico-brain" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path class="ico-p ico-hemi-l" fill="currentColor" d="M8.5 4A3.5 3.5 0 0 0 5 7.5c0 .6.1 1.2.4 1.7A3 3 0 0 0 4 11.5a3 3 0 0 0 2.2 2.9A3 3 0 0 0 8 19h3V4.3A3.5 3.5 0 0 0 8.5 4Z" />
+          <path class="ico-p ico-hemi-r" fill="currentColor" d="M15.5 4A3.5 3.5 0 0 0 13 4.3V19h3a3 3 0 0 0 1.8-4.6A3 3 0 0 0 20 11.5a3 3 0 0 0-1.4-2.3c.3-.5.4-1.1.4-1.7A3.5 3.5 0 0 0 15.5 4Z" />
         </svg>
         <span class="nav-label">Brain</span>
       </button>
       </div>
       <div class="rail-foot">
       <button type="button" class="rail-btn nav-item" id="rail-shortcuts" aria-current="false" aria-label="Features" data-label="Features" title="Features">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="2" y="4" width="20" height="16" rx="2" ry="2"></rect>
-          <path d="M6 8h.01"></path>
-          <path d="M10 8h.01"></path>
-          <path d="M14 8h.01"></path>
-          <path d="M18 8h.01"></path>
-          <path d="M8 12h.01"></path>
-          <path d="M12 12h.01"></path>
-          <path d="M16 12h.01"></path>
-          <path d="M7 16h10"></path>
+        <svg class="ico ico-keyboard" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect class="ico-p ico-frame" x="2" y="4" width="20" height="16" rx="2" ry="2"></rect>
+          <path class="ico-p ico-keys-a" d="M6 8h.01"></path>
+          <path class="ico-p ico-keys-a" d="M10 8h.01"></path>
+          <path class="ico-p ico-keys-a" d="M14 8h.01"></path>
+          <path class="ico-p ico-keys-a" d="M18 8h.01"></path>
+          <path class="ico-p ico-keys-b" d="M8 12h.01"></path>
+          <path class="ico-p ico-keys-b" d="M12 12h.01"></path>
+          <path class="ico-p ico-keys-b" d="M16 12h.01"></path>
+          <path class="ico-p ico-space" d="M7 16h10"></path>
         </svg>
         <span class="nav-label">Features</span>
       </button>
       <button type="button" class="rail-btn nav-item" id="rail-log" aria-current="false" aria-label="Debug log" data-label="Debug log" title="Debug log">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg class="ico ico-doc" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
           <polyline points="14 2 14 8 20 8"></polyline>
-          <line x1="16" y1="13" x2="8" y2="13"></line>
-          <line x1="16" y1="17" x2="8" y2="17"></line>
-          <polyline points="10 9 9 9 8 9"></polyline>
+          <line class="ico-p ico-line-2" x1="16" y1="13" x2="8" y2="13"></line>
+          <line class="ico-p ico-line-3" x1="16" y1="17" x2="8" y2="17"></line>
+          <polyline class="ico-p ico-line-1" points="10 9 9 9 8 9"></polyline>
         </svg>
         <span class="nav-label">Debug log</span>
       </button>
       <button type="button" class="rail-btn nav-item" id="rail-about" aria-label="About &amp; updates" data-label="About &amp; updates" title="About &amp; updates">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4M12 8h.01"></path></svg>
+        <svg class="ico ico-info" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle class="ico-p ico-ring" cx="12" cy="12" r="10"></circle><path class="ico-p ico-stem" d="M12 16v-4"></path><path class="ico-p ico-dot" d="M12 8h.01"></path></svg>
         <span class="nav-label">About &amp; updates</span>
         <span id="update-attention" class="update-attention" hidden aria-hidden="true">!</span>
       </button>
       <button type="button" class="rail-btn nav-item" id="settings-open" aria-label="Settings" data-label="Settings" title="Settings" aria-keyshortcuts="Control+, Meta+,">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="3"></circle>
-          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        <svg class="ico ico-gear" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle class="ico-p ico-hub" cx="12" cy="12" r="3"></circle>
+          <path class="ico-p ico-teeth" d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
         </svg>
         <span class="nav-label">Settings</span>
       </button>
@@ -119,12 +124,12 @@
       <div class="actions">
         <div id="page-refresh-slot"><div class="sync-slot" id="sync-control">
         <button type="button" class="ghost icon-label" id="refresh" aria-label="Sync mail" aria-busy="false" aria-describedby="body-sync-label">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="ico ico-refresh" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-arcs">
             <polyline points="23 4 23 10 17 10"></polyline>
             <polyline points="1 20 1 14 7 14"></polyline>
             <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"></path>
             <path d="M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
-          </svg>
+          </g></svg>
           <span id="sync-label">Sync</span>
         </button>
         <p id="sync-detail" class="sync-detail" role="status" hidden></p>
@@ -143,8 +148,8 @@
     </header>
     <div id="notice">
       <button type="button" id="status-chip" class="status-chip" hidden aria-expanded="false" aria-controls="status" aria-label="Show status">
-        <svg class="status-icon status-icon-ok" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></svg>
-        <svg class="status-icon status-icon-alert" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></svg>
+        <svg class="status-icon status-icon-ok ico ico-info" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle class="ico-p ico-ring" cx="12" cy="12" r="10"></circle><path class="ico-p ico-stem" d="M12 16v-4"></path><path class="ico-p ico-dot" d="M12 8h.01"></path></svg>
+        <svg class="status-icon status-icon-alert ico ico-alert" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle class="ico-p ico-ring" cx="12" cy="12" r="10"></circle><path class="ico-p ico-stem" d="M12 8v4"></path><path class="ico-p ico-dot" d="M12 16h.01"></path></svg>
       </button>
       <p id="status" role="status"></p>
       <button type="button" class="ghost" id="eml-export-show" hidden>Show in folder</button>
@@ -171,26 +176,24 @@
         <div id="side-mail" class="side-pane">
           <div class="sidebar-compose">
             <button type="button" class="primary" id="compose-open" aria-keyshortcuts="Control+N Meta+N">
-              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-                <path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25ZM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z" />
-              </svg>
+              <svg class="ico ico-pen" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><g class="ico-p ico-nib"><path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25Z" /><path fill="currentColor" d="M20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z" /></g></svg>
               New Mail
             </button>
           </div>
           <div class="sidebar-mail-actions">
-            <button type="button" class="ghost icon-label" id="scheduled-open" aria-haspopup="dialog" aria-controls="scheduled-dialog"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></svg><span class="sidebar-mail-action-label">Scheduled<span id="scheduled-review-count" hidden></span></span></button>
-            <button type="button" class="ghost icon-label" id="mail-ooo-open" aria-haspopup="dialog" aria-controls="mail-ooo-dialog"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="14" rx="2"></rect><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"></path></svg><span class="sidebar-mail-action-label">Out of Office</span></button>
+            <button type="button" class="ghost icon-label" id="scheduled-open" aria-haspopup="dialog" aria-controls="scheduled-dialog"><svg class="ico ico-clock" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle class="ico-p ico-dial" cx="12" cy="12" r="10"></circle><path class="ico-p ico-hand-hr" d="M12 12l4 2"></path><path class="ico-p ico-hand-min" d="M12 6v6"></path></svg><span class="sidebar-mail-action-label">Scheduled<span id="scheduled-review-count" hidden></span></span></button>
+            <button type="button" class="ghost icon-label" id="mail-ooo-open" aria-haspopup="dialog" aria-controls="mail-ooo-dialog"><svg class="ico ico-briefcase" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-case" x="3" y="7" width="18" height="14" rx="2"></rect><path class="ico-p ico-handle" d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"></path></svg><span class="sidebar-mail-action-label">Out of Office</span></button>
           </div>
           <div class="folder-tools">
           <div class="folder-filter">
             <label class="sr" for="folder-filter">Filter folders and labels</label>
             <input id="folder-filter" data-testid="folder-filter" type="search" placeholder="Filter folders" autocomplete="off" spellcheck="false" aria-controls="folders" aria-describedby="folder-filter-help" />
             <button type="button" class="folder-filter-clear" id="folder-filter-clear" hidden aria-label="Clear folder filter" title="Clear folder filter">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"></path></svg>
+              <svg class="ico ico-close" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path class="ico-p ico-cross" d="M18 6 6 18M6 6l12 12"></path></svg>
             </button>
           </div>
           <button type="button" class="folder-collapse-all" id="folder-collapse-all" data-testid="folder-collapse-all" title="Collapse all folders" aria-label="Collapse all folders">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 11 12 6 7 11"></polyline><polyline points="17 18 12 13 7 18"></polyline></svg>
+            <svg class="ico ico-collapse-all" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline class="ico-p ico-chev-top" points="17 11 12 6 7 11"></polyline><polyline class="ico-p ico-chev-bot" points="17 18 12 13 7 18"></polyline></svg>
           </button>
           </div>
           <p class="sr" id="folder-filter-help">Matches folder and label names in every mailbox. A match stays with its parent folders. Clear the field to show the full list.</p>
@@ -214,7 +217,7 @@
             </div>
             <div id="mail-view-control" class="mail-view-control">
               <button type="button" class="ghost icon-label" id="mail-view-open" aria-label="View" aria-haspopup="menu" aria-expanded="false" aria-controls="mail-view-menu" title="Reading layout: Right preview">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M12 3v18"></path></svg>
+                <svg class="ico ico-layout" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path class="ico-p ico-divider" d="M12 3v18"></path></svg>
                 <span class="compact-btn-label">View</span>
               </button>
               <div id="mail-view-menu" class="mail-view-menu" role="menu" aria-label="Reading layout" aria-describedby="mail-view-help" hidden>
@@ -307,8 +310,8 @@
             <p id="next-unread-status" class="list-filter-note" role="status" hidden></p>
             <div class="row">
               <button type="button" id="next-unread" class="ghost" aria-controls="message-list">Next unread</button>
-              <button type="button" class="ghost icon-label" id="list-prev" aria-label="Previous message page"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg><span class="sr">Previous</span></button>
-              <button type="button" class="ghost icon-label" id="list-next" aria-label="Next message page"><span class="sr">Next</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg></button>
+              <button type="button" class="ghost icon-label" id="list-prev" aria-label="Previous message page"><svg class="ico ico-chev-l" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline class="ico-p ico-head" points="15 18 9 12 15 6"></polyline></svg><span class="sr">Previous</span></button>
+              <button type="button" class="ghost icon-label" id="list-next" aria-label="Next message page"><span class="sr">Next</span><svg class="ico ico-chev-r" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline class="ico-p ico-head" points="9 18 15 12 9 6"></polyline></svg></button>
               <button type="button" class="ghost" id="list-sync-more" title="Continue downloading older messages within your Mail &amp; Sync history window" hidden>Load older messages</button>
             </div>
           </div>
@@ -382,7 +385,7 @@
         <label class="sr" for="provider-filter">Filter labels and folders</label>
         <input id="provider-filter" type="search" placeholder="Filter labels and folders" autocomplete="off" spellcheck="false" aria-controls="provider-content" />
         <button type="button" class="folder-filter-clear" id="provider-filter-clear" hidden aria-label="Clear label filter" title="Clear label filter">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"></path></svg>
+          <svg class="ico ico-close" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path class="ico-p ico-cross" d="M18 6 6 18M6 6l12 12"></path></svg>
         </button>
       </div>
       <div id="provider-content"></div>
@@ -391,10 +394,10 @@
       <div class="calendar-bar motion-block">
         <button type="button" class="ghost" id="calendar-today">Today</button>
         <button type="button" class="ghost icon-btn" id="calendar-prev" aria-label="Previous month" title="Previous month">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg>
+          <svg class="ico ico-chev-l" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline class="ico-p ico-head" points="15 18 9 12 15 6"></polyline></svg>
         </button>
         <button type="button" class="ghost icon-btn" id="calendar-next" aria-label="Next month" title="Next month">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+          <svg class="ico ico-chev-r" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline class="ico-p ico-head" points="9 18 15 12 9 6"></polyline></svg>
         </button>
         <button type="button" class="ghost" id="calendar-go-to-date" aria-haspopup="dialog" aria-controls="calendar-date-dialog">Go to date…</button>
         <h2 id="calendar-heading">Calendar</h2>
@@ -483,20 +486,20 @@
         <div class="row space-actions">
           <div class="agent-view-switch" id="agent-view-switch" role="group" aria-label="Todo view">
             <button type="button" id="agent-view-list" data-agent-view="list" aria-pressed="true">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+              <svg class="ico ico-list" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line class="ico-p ico-line-1" x1="8" y1="6" x2="21" y2="6"></line><line class="ico-p ico-line-2" x1="8" y1="12" x2="21" y2="12"></line><line class="ico-p ico-line-3" x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
               List
             </button>
             <button type="button" id="agent-view-card" data-agent-view="card" aria-pressed="false">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect></svg>
+              <svg class="ico ico-grid" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-tile-1" x="3" y="3" width="7" height="7" rx="1"></rect><rect class="ico-p ico-tile-2" x="14" y="3" width="7" height="7" rx="1"></rect><rect class="ico-p ico-tile-3" x="14" y="14" width="7" height="7" rx="1"></rect><rect class="ico-p ico-tile-4" x="3" y="14" width="7" height="7" rx="1"></rect></svg>
               Card
             </button>
           </div>
           <button type="button" class="ghost icon-label" id="agent-triage">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 16h5v5"></path></svg>
+            <svg class="ico ico-refresh" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-arcs"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 16h5v5"></path></g></svg>
             Refresh todos
           </button>
           <button type="button" class="ghost icon-label" id="agent-manage-skills">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect></svg>
+            <svg class="ico ico-grid" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-tile-1" x="3" y="3" width="7" height="7" rx="1"></rect><rect class="ico-p ico-tile-2" x="14" y="3" width="7" height="7" rx="1"></rect><rect class="ico-p ico-tile-3" x="14" y="14" width="7" height="7" rx="1"></rect><rect class="ico-p ico-tile-4" x="3" y="14" width="7" height="7" rx="1"></rect></svg>
             Manage Skills
           </button>
         </div>
@@ -573,7 +576,7 @@
         <div class="row brain-skill-head">
           <h3 id="agent-skills-title">Home skills</h3>
           <button type="button" class="ghost icon-label" id="agent-skill-new">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+            <svg class="ico ico-plus" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-cross"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></g></svg>
             New skill
           </button>
         </div>
@@ -681,7 +684,7 @@
         <div class="row brain-skill-head">
           <h3 id="brain-skills-title">Skills</h3>
           <button type="button" class="ghost icon-label" id="brain-skill-new">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+            <svg class="ico ico-plus" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-cross"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></g></svg>
             New skill
           </button>
         </div>
@@ -1008,7 +1011,7 @@
         <p class="hint">Later, import from Settings → Accounts → Advanced: personal Google OAuth client (optional).</p>
         <p id="google-onboarding-status" class="hint" role="status" aria-live="polite"></p>
         <div class="row">
-          <button type="button" class="primary icon-label" id="google-onboarding-import" autofocus><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg><span>Import Google Console JSON…</span></button>
+          <button type="button" class="primary icon-label" id="google-onboarding-import" autofocus><svg class="ico ico-upload" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-tray" d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><g class="ico-p ico-arrow"><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></g></svg><span>Import Google Console JSON…</span></button>
           <button type="button" class="ghost" id="google-onboarding-later">Later</button>
         </div>
       </div>
@@ -1031,8 +1034,8 @@
           <p id="mail-ooo-identity" class="mail-ooo-identity"></p>
           <p id="mail-ooo-status" class="hint" role="status" aria-atomic="true"></p>
           <div class="row mail-ooo-actions">
-            <button type="button" class="ghost" id="mail-ooo-manage">Manage<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"></path></svg></button>
-            <button type="button" class="ghost" id="mail-ooo-refresh" aria-label="Refresh Out of Office status"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>Refresh</button>
+            <button type="button" class="ghost" id="mail-ooo-manage">Manage<svg class="ico ico-external" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-arrow" d="M7 17 17 7M7 7h10v10"></path></svg></button>
+            <button type="button" class="ghost" id="mail-ooo-refresh" aria-label="Refresh Out of Office status"><svg class="ico ico-refresh" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-arcs"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></g></svg>Refresh</button>
           </div>
         </section>
       </div>
@@ -1066,7 +1069,7 @@
         <p id="oauth-unavailable" class="hint"></p>
         <p id="connect-status" class="hint" role="status" aria-live="polite"></p>
         <button type="button" class="ghost icon-label" id="connect-gmail-migration" hidden>
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"></path></svg>
+          <svg class="ico ico-external" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-arrow" d="M7 17 17 7M7 7h10v10"></path></svg>
           <span>Review Gmail API migration</span>
         </button>
         <details id="connect-imap"><summary>Other email provider</summary>
@@ -1130,13 +1133,13 @@
             <input id="compose-window-label" type="text" size="14" maxlength="32" autocomplete="off" spellcheck="false" title="Labels only this open window." />
           </label>
           <button type="button" class="ghost icon-label" id="compose-quote-toggle" hidden aria-pressed="false">
-            <svg class="quote-icon quote-icon-hide" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg class="quote-icon quote-icon-hide ico ico-eye" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
-              <line x1="1" y1="1" x2="23" y2="23"></line>
+              <line class="ico-p ico-slash" x1="1" y1="1" x2="23" y2="23"></line>
             </svg>
-            <svg class="quote-icon quote-icon-show" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg class="quote-icon quote-icon-show ico ico-eye" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
-              <circle cx="12" cy="12" r="3"></circle>
+              <circle class="ico-p ico-pupil" cx="12" cy="12" r="3"></circle>
             </svg>
             <span id="compose-quote-toggle-label">Show original preview</span>
           </button>
@@ -1212,25 +1215,25 @@
         <div class="compose-format-wrap">
         <div id="compose-format" class="compose-format" role="toolbar" aria-label="Formatting" aria-controls="compose-editor">
           <button type="button" data-command="bold" aria-label="Bold" aria-pressed="false" title="Bold">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h8a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"></path><path d="M6 12h9a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"></path></svg>
+            <svg class="ico ico-format" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-bold"><path d="M6 4h8a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"></path><path d="M6 12h9a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"></path></g></svg>
           </button>
           <button type="button" data-command="italic" aria-label="Italic" aria-pressed="false" title="Italic">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="4" x2="10" y2="4"></line><line x1="14" y1="20" x2="5" y2="20"></line><line x1="15" y1="4" x2="9" y2="20"></line></svg>
+            <svg class="ico ico-format" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-italic"><line x1="19" y1="4" x2="10" y2="4"></line><line x1="14" y1="20" x2="5" y2="20"></line><line x1="15" y1="4" x2="9" y2="20"></line></g></svg>
           </button>
           <button type="button" data-command="underline" aria-label="Underline" aria-pressed="false" title="Underline">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3v7a6 6 0 0 0 6 6 6 6 0 0 0 6-6V3"></path><line x1="4" y1="21" x2="20" y2="21"></line></svg>
+            <svg class="ico ico-format" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-glyph" d="M6 3v7a6 6 0 0 0 6 6 6 6 0 0 0 6-6V3"></path><line class="ico-p ico-underline-bar" x1="4" y1="21" x2="20" y2="21"></line></svg>
           </button>
           <button type="button" data-command="insertUnorderedList" aria-label="Bulleted list" aria-pressed="false" title="Bulleted list">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+            <svg class="ico ico-list" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line class="ico-p ico-line-1" x1="8" y1="6" x2="21" y2="6"></line><line class="ico-p ico-line-2" x1="8" y1="12" x2="21" y2="12"></line><line class="ico-p ico-line-3" x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
           </button>
           <button type="button" data-command="insertOrderedList" aria-label="Numbered list" aria-pressed="false" title="Numbered list">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="10" x2="21" y1="6" y2="6"></line><line x1="10" x2="21" y1="12" y2="12"></line><line x1="10" x2="21" y1="18" y2="18"></line><path d="M4 6h1v4"></path><path d="M4 10h2"></path><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"></path></svg>
+            <svg class="ico ico-list" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line class="ico-p ico-line-1" x1="10" x2="21" y1="6" y2="6"></line><line class="ico-p ico-line-2" x1="10" x2="21" y1="12" y2="12"></line><line class="ico-p ico-line-3" x1="10" x2="21" y1="18" y2="18"></line><path d="M4 6h1v4"></path><path d="M4 10h2"></path><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"></path></svg>
           </button>
           <button type="button" class="compose-font-step" data-font-step="-1" aria-label="Decrease font size" title="Decrease font size">A−</button>
           <button type="button" class="compose-font-step" data-font-step="1" aria-label="Increase font size" title="Increase font size">A+</button>
           <div class="compose-color-tools">
             <button type="button" id="compose-text-color" aria-label="Text color" title="Text color" aria-haspopup="dialog" aria-expanded="false" aria-controls="compose-color-palette">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 16 8-12 8 12M8 12h8M4 20h16"></path></svg>
+              <svg class="ico ico-format" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-glyph" d="m4 16 8-12 8 12M8 12h8"></path><path class="ico-p ico-color-bar" d="M4 20h16"></path></svg>
             </button>
             <div id="compose-color-palette" class="compose-color-palette" role="dialog" aria-label="Text colors" hidden>
               <button type="button" data-text-color value="currentcolor" aria-pressed="false" aria-label="Default text color" title="Default text color"><span aria-hidden="true">A</span></button>
@@ -1244,24 +1247,24 @@
             <input type="color" id="compose-color-picker" value="#102822" aria-label="Custom text color" hidden />
           </div>
           <label class="compose-color is-highlight" title="Highlight">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"></path><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"></path></svg>
+            <svg class="ico ico-pen" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-nib"><path d="m9 11-6 6v3h9l3-3"></path><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"></path></g></svg>
             <span class="compose-swatch" aria-hidden="true"></span>
             <input type="color" data-command="hiliteColor" value="#fff3a0" aria-label="Highlight" />
           </label>
           <button type="button" id="compose-link-open" aria-label="Insert or edit link" title="Insert or edit link" aria-haspopup="dialog" aria-controls="compose-link">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"></path></svg>
+            <svg class="ico ico-link" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-link-a" d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7"></path><path class="ico-p ico-link-b" d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"></path></svg>
           </button>
           <button type="button" id="compose-paste-table-open" aria-label="Paste as table" title="Paste as table" aria-haspopup="dialog" aria-controls="compose-paste-table">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18v15H3zM3 12h18M10 6v15M9 3h6"></path></svg>
+            <svg class="ico ico-format" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18v15H3zM10 6v15M9 3h6"></path><path class="ico-p ico-table-line" d="M3 12h18"></path></svg>
           </button>
           <button type="button" id="compose-clear-format" aria-label="Clear text styles" title="Clear text styles">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h15M11 6 8 17m6-2 6 6m0-6-6 6M5 17h6"></path></svg>
+            <svg class="ico ico-format" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-glyph" d="M4 6h15M11 6 8 17M5 17h6"></path><path class="ico-p ico-slash" d="m14 15 6 6m0-6-6 6"></path></svg>
           </button>
           <button type="button" id="compose-find-open" aria-label="Find and replace" title="Find and replace" aria-expanded="false" aria-controls="compose-find-panel">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"></circle><path d="m16 16 4 4"></path></svg>
+            <svg class="ico ico-search" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><g class="ico-p ico-lens"><circle cx="10.5" cy="10.5" r="6.5"></circle><path d="m16 16 4 4"></path></g></svg>
           </button>
           <button type="button" id="compose-ai-open" aria-label="Write with AI" title="Write with AI" aria-haspopup="dialog" aria-expanded="false" aria-controls="compose-ai-popover">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"></path><path d="M20 3v4"></path><path d="M22 5h-4"></path><path d="M4 17v2"></path><path d="M5 18H3"></path></svg>
+            <svg class="ico ico-sparkles" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-spark-main" d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"></path><g class="ico-p ico-spark-a"><path d="M20 3v4"></path><path d="M22 5h-4"></path></g><g class="ico-p ico-spark-b"><path d="M4 17v2"></path><path d="M5 18H3"></path></g></svg>
           </button>
           <button type="button" class="ghost" id="compose-translate-selection" title="Translate selection…">Translate selection…</button>
         </div>
@@ -1314,7 +1317,7 @@
           <button type="button" class="ghost" id="compose-calendar-slots-open" aria-haspopup="dialog" aria-controls="compose-calendar-slots" hidden disabled>Offer two times…</button>
           <input id="compose-file" type="file" multiple hidden />
           <button type="button" class="ghost icon-label" id="compose-attach">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
+            <svg class="ico ico-paperclip" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-clip" d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
             <span>Attach files</span>
           </button>
           <button type="button" class="ghost" id="compose-attach-inbox" aria-haspopup="dialog" hidden>Attach from Inbox…</button>
@@ -1366,7 +1369,7 @@
         </div>
         <p id="compose-status" class="hint" role="status" aria-live="polite"></p>
         <div class="row">
-          <button type="submit" class="primary" id="compose-send" aria-keyshortcuts="Control+Enter Meta+Enter">Send</button>
+          <button type="submit" class="primary icon-label" id="compose-send" aria-keyshortcuts="Control+Enter Meta+Enter"><svg class="ico ico-send" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-plane"><path d="M22 2 11 13"></path><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></g></svg><span class="compose-send-label">Send</span></button>
           <button type="button" class="ghost" id="compose-send-now" hidden>Send now</button>
           <button type="button" class="ghost" id="compose-save" aria-keyshortcuts="Control+S Meta+S">Save draft</button>
           <button type="button" class="ghost" id="compose-close">Close</button>
@@ -1507,27 +1510,27 @@
           <label id="signature-body-label">Text</label>
           <div id="signature-format" class="compose-format" role="toolbar" aria-label="Formatting" aria-controls="signature-editor">
             <button type="button" data-command="bold" aria-label="Bold" aria-pressed="false" title="Bold">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h8a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"></path><path d="M6 12h9a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"></path></svg>
+              <svg class="ico ico-format" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-bold"><path d="M6 4h8a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"></path><path d="M6 12h9a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"></path></g></svg>
             </button>
             <button type="button" data-command="italic" aria-label="Italic" aria-pressed="false" title="Italic">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="4" x2="10" y2="4"></line><line x1="14" y1="20" x2="5" y2="20"></line><line x1="15" y1="4" x2="9" y2="20"></line></svg>
+              <svg class="ico ico-format" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-italic"><line x1="19" y1="4" x2="10" y2="4"></line><line x1="14" y1="20" x2="5" y2="20"></line><line x1="15" y1="4" x2="9" y2="20"></line></g></svg>
             </button>
             <button type="button" data-command="underline" aria-label="Underline" aria-pressed="false" title="Underline">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3v7a6 6 0 0 0 6 6 6 6 0 0 0 6-6V3"></path><line x1="4" y1="21" x2="20" y2="21"></line></svg>
+              <svg class="ico ico-format" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-glyph" d="M6 3v7a6 6 0 0 0 6 6 6 6 0 0 0 6-6V3"></path><line class="ico-p ico-underline-bar" x1="4" y1="21" x2="20" y2="21"></line></svg>
             </button>
             <button type="button" data-command="insertUnorderedList" aria-label="Bulleted list" aria-pressed="false" title="Bulleted list">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+              <svg class="ico ico-list" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line class="ico-p ico-line-1" x1="8" y1="6" x2="21" y2="6"></line><line class="ico-p ico-line-2" x1="8" y1="12" x2="21" y2="12"></line><line class="ico-p ico-line-3" x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
             </button>
             <button type="button" data-command="insertOrderedList" aria-label="Numbered list" aria-pressed="false" title="Numbered list">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="10" x2="21" y1="6" y2="6"></line><line x1="10" x2="21" y1="12" y2="12"></line><line x1="10" x2="21" y1="18" y2="18"></line><path d="M4 6h1v4"></path><path d="M4 10h2"></path><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"></path></svg>
+              <svg class="ico ico-list" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line class="ico-p ico-line-1" x1="10" x2="21" y1="6" y2="6"></line><line class="ico-p ico-line-2" x1="10" x2="21" y1="12" y2="12"></line><line class="ico-p ico-line-3" x1="10" x2="21" y1="18" y2="18"></line><path d="M4 6h1v4"></path><path d="M4 10h2"></path><path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"></path></svg>
             </button>
             <label class="compose-color is-ink" title="Text color">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 20 8-16 8 16"></path><path d="M7.5 14h9"></path></svg>
+              <svg class="ico ico-format" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-glyph" d="m4 20 8-16 8 16"></path><path class="ico-p ico-color-bar" d="M7.5 14h9"></path></svg>
               <span class="compose-swatch" aria-hidden="true"></span>
               <input type="color" data-command="foreColor" value="#102822" aria-label="Text color" />
             </label>
             <label class="compose-color is-highlight" title="Highlight">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"></path><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"></path></svg>
+              <svg class="ico ico-pen" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-nib"><path d="m9 11-6 6v3h9l3-3"></path><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"></path></g></svg>
               <span class="compose-swatch" aria-hidden="true"></span>
               <input type="color" data-command="hiliteColor" value="#fff3a0" aria-label="Highlight" />
             </label>
@@ -1813,9 +1816,9 @@
           <div class="accounts-heading">
             <div><h3 id="settings-mailbox-title">Your accounts</h3><p class="hint">Manage connections and settings for each mailbox.</p></div>
             <button type="button" class="primary icon-label" id="connect-open">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
-                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+              <svg class="ico ico-link" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path class="ico-p ico-link-a" d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+                <path class="ico-p ico-link-b" d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
               </svg>
               <span>Add account</span>
             </button>
@@ -1829,22 +1832,22 @@
 
           <div class="row mailbox-actions" role="group" aria-labelledby="settings-account-title">
             <button type="button" class="ghost icon-label" id="inbox-rules-open">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon>
+              <svg class="ico ico-filter" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon class="ico-p ico-funnel" points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon>
               </svg>
               <span>Inbox Automation</span>
             </button>
             <button type="button" class="ghost icon-label" id="blocked-senders-open">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg class="ico ico-ban" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="9"></circle>
-                <line x1="5.6" y1="5.6" x2="18.4" y2="18.4"></line>
+                <line class="ico-p ico-slash" x1="5.6" y1="5.6" x2="18.4" y2="18.4"></line>
               </svg>
               <span>Blocked Senders</span>
             </button>
             <button type="button" class="ghost icon-label" id="signatures-open">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 20h9"></path>
-                <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+              <svg class="ico ico-pen" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path class="ico-p ico-line" d="M12 20h9"></path>
+                <path class="ico-p ico-nib" d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
               </svg>
               <span>Signatures</span>
             </button>
@@ -1864,11 +1867,12 @@
             <p class="hint">For help, review a support preview in Debug log. Keep passwords, OAuth files, and databases private.</p>
             <p class="hint">Removing an account is not a sign-in fix. Review what will be removed before confirming.</p>
             <button type="button" class="ghost icon-label" id="remove" disabled>
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="3 6 5 6 21 6"></polyline>
-                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-                <line x1="10" y1="11" x2="10" y2="17"></line>
-                <line x1="14" y1="11" x2="14" y2="17"></line>
+              <svg class="ico ico-trash" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline class="ico-p ico-lid" points="3 6 5 6 21 6"></polyline>
+                <path class="ico-p ico-lid" d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                <path class="ico-p ico-bin" d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"></path>
+                <line class="ico-p ico-bin" x1="10" y1="11" x2="10" y2="17"></line>
+                <line class="ico-p ico-bin" x1="14" y1="11" x2="14" y2="17"></line>
               </svg>
               <span>Remove account</span>
             </button>
@@ -1886,11 +1890,8 @@
             <p class="hint">If you choose a personal client, follow the linked guide to create a Google Cloud project, enable the APIs you use, configure its test users and download a Desktop client JSON. The secret stays on this computer and is not shown. After changing clients, reauthorize Gmail and Google Calendar separately. Older grants with an unknown client need one-time reauthorization. Cached mail and saved credentials stay. Finish or cancel Google sign-in before importing or clearing; finish the picker before starting Google sign-in. Fix or remove an invalid developer environment override. Clear imported client returns to the bundled client when present. Do not paste the JSON into git, issues, or chat. <a href="https://github.com/Coke1120/Morrow-Mail/blob/dev/docs/bring-your-own-google-oauth.md" target="_blank" rel="noreferrer">Optional personal Desktop client guide</a></p>
             <div class="row">
               <button type="button" class="ghost icon-label" id="google-oauth-import">
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                  <polyline points="17 8 12 3 7 8"></polyline>
-                  <line x1="12" y1="3" x2="12" y2="15"></line>
-                </svg>
+                <svg class="ico ico-upload" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="ico-p ico-tray" d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><g class="ico-p ico-arrow"><polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line></g></svg>
                 <span>Import Desktop JSON…</span>
               </button>
               <button type="button" class="ghost" id="google-oauth-clear" disabled>Clear imported client</button>
@@ -1908,7 +1909,7 @@
               <select id="brain-compose-account" disabled></select>
               <div class="settings-section-heading"><h4>Sender identities</h4>
                 <button type="button" class="ghost icon-label" id="brain-compose-refresh" disabled>
-                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+                  <svg class="ico ico-refresh" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-arcs"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></g></svg>
                   Refresh From addresses
                 </button>
               </div>
@@ -2037,13 +2038,13 @@
               <p class="hint">See what is using the secure address:</p>
               <pre id="bot-cmd-status" class="bot-command">tailscale serve status</pre>
               <div class="row"><button type="button" class="ghost icon-label" data-copy-command="status">
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <svg class="ico ico-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-front" x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path class="ico-p ico-back" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
                 <span>Copy status command</span>
               </button></div>
               <p class="hint">Point that address at Morrow. The port matches the address you save. Until then, the command uses 8443.</p>
               <pre id="bot-cmd-serve" class="bot-command"></pre>
               <div class="row"><button type="button" class="ghost icon-label" data-copy-command="serve">
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <svg class="ico ico-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-front" x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path class="ico-p ico-back" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
                 <span>Copy Morrow command</span>
               </button></div>
               <p class="hint">Do not enable Funnel. Funnel does not inject the capability marker, and Morrow rejects the call. There is no switch that skips the marker.</p>
@@ -2056,8 +2057,8 @@
               <p class="hint">The number after the colon is the HTTPS port. Saving records the address Morrow will accept. It does not configure Tailscale Serve.</p>
               <div class="row">
                 <button type="button" class="ghost icon-label" id="bot-serve-save">
-                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                  <svg class="ico ico-shield" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path class="ico-p ico-shield-body" d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
                   </svg>
                   <span>Save address</span>
                 </button>
@@ -2075,20 +2076,20 @@
                 <p class="hint">See the current Serve setup:</p>
                 <pre id="bot-fix-status" class="bot-command">tailscale serve status</pre>
                 <div class="row"><button type="button" class="ghost icon-label" data-copy-command="status">
-                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                  <svg class="ico ico-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-front" x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path class="ico-p ico-back" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
                   <span>Copy status command</span>
                 </button></div>
                 <p class="hint">Point Serve at Morrow:</p>
                 <pre id="bot-fix-serve" class="bot-command"></pre>
                 <div class="row"><button type="button" class="ghost icon-label" data-copy-command="serve">
-                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                  <svg class="ico ico-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-front" x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path class="ico-p ico-back" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
                   <span>Copy Morrow command</span>
                 </button></div>
                 <p><strong>Option B.</strong> Pick a different HTTPS port. Change the number after the colon in the address above, choose Save address, copy the updated command, run it on this computer, then choose Check again.</p>
               </div>
               <div class="row">
                 <button type="button" class="primary icon-label" id="bot-probe">
-                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+                  <svg class="ico ico-search" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="ico-p ico-lens"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></g></svg>
                   <span>Check connection</span>
                 </button>
               </div>
@@ -2145,8 +2146,8 @@
             </details>
             <div class="row">
               <button type="submit" class="primary icon-label" id="bot-mint-btn">
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path>
+                <svg class="ico ico-key" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path class="ico-p ico-key-body" d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path>
                 </svg>
                 <span>Create bot</span>
               </button>
@@ -2214,7 +2215,7 @@
           <p id="bot-mcp-token-help" class="hint">Put the secret shown once in an owner-only file yourself: mode 0600 on macOS/Linux; restrict the Windows file ACL to your user. Enter only its path here. This form is not saved and never reads or copies the secret into config.</p>
           <pre id="bot-mcp-config" class="bot-command" role="group" aria-label="MCP client configuration"></pre>
           <div class="row"><button type="button" class="primary icon-label" id="bot-mcp-copy" disabled>
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+            <svg class="ico ico-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-front" x="9" y="9" width="13" height="13" rx="2"></rect><path class="ico-p ico-back" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
             <span>Copy MCP configuration</span>
           </button></div>
           <p id="bot-mcp-status" class="hint" role="status" aria-live="polite"></p>
@@ -2233,10 +2234,7 @@
           </fieldset>
           <div class="row">
             <button type="button" class="ghost icon-label" id="bot-copy-setup">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-              </svg>
+              <svg class="ico ico-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-front" x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path class="ico-p ico-back" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
               <span>Copy setup prompt</span>
             </button>
             <button type="button" class="ghost" id="bot-download-skill">Download SKILL.md</button>
@@ -2364,10 +2362,7 @@
         <p id="bot-secret-status" class="hint" role="status" aria-live="polite"></p>
         <div class="row">
           <button type="button" class="primary icon-label" id="bot-secret-copy">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-            </svg>
+            <svg class="ico ico-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect class="ico-p ico-front" x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path class="ico-p ico-back" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
             <span>Copy secret</span>
           </button>
           <button type="button" class="ghost" id="bot-secret-close">Close</button>

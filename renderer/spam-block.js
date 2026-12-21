@@ -1178,14 +1178,15 @@
     const elig = spamEligibility(email, account);
     if (!elig.allowed) return;
     const spamIconShapes = ["M12 2l8 4v6c0 5.5-3.4 9.7-8 11-4.6-1.3-8-5.5-8-11V6l8-4z", "M12 8v5", "M12 16h.01"];
+    const spamIconMeta = { icon: "shield", parts: ["ico-shield-body", "ico-stem", "ico-dot"] };
     if (elig.inSpam) {
-      const btn = helpers.readerButton("not-spam", "Not spam", () => performNotSpam(email), helpers.strokeIcon?.(spamIconShapes));
+      const btn = helpers.readerButton("not-spam", "Not spam", () => performNotSpam(email), helpers.strokeIcon?.(spamIconShapes, undefined, spamIconMeta));
       btn.title = "Move out of Spam to Inbox";
       btn.setAttribute("aria-label", "Not spam");
       bar.appendChild(btn);
       return;
     }
-    const btn = helpers.readerButton("mark-spam", "Mark as spam", () => openMarkAsSpamDialog(email), helpers.strokeIcon?.(spamIconShapes));
+    const btn = helpers.readerButton("mark-spam", "Mark as spam", () => openMarkAsSpamDialog(email), helpers.strokeIcon?.(spamIconShapes, undefined, spamIconMeta));
     btn.title = "Mark as spam…";
     btn.setAttribute("aria-label", "Mark as spam");
     btn.setAttribute("aria-haspopup", "dialog");
