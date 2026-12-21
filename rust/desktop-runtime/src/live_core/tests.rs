@@ -6002,8 +6002,8 @@ fn w2_2_local_folders_rw_mark_read_toggle_star_and_attachments() {
     );
 
     let dl_dir = temp_profile();
-    let dl = core.reply(
-        Window::Main,
+    let dl = core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "mail:downloadAttachment",
             "payload": {
@@ -6013,6 +6013,7 @@ fn w2_2_local_folders_rw_mark_read_toggle_star_and_attachments() {
                 "directory": dl_dir.path()
             }
         }),
+        true,
     );
     assert_eq!(dl["value"]["success"], true, "{dl}");
     assert_eq!(
@@ -6020,8 +6021,8 @@ fn w2_2_local_folders_rw_mark_read_toggle_star_and_attachments() {
         csv_bytes
     );
 
-    let dl_zip = core.reply(
-        Window::Main,
+    let dl_zip = core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "mail:downloadAttachmentsZip",
             "payload": {
@@ -6031,6 +6032,7 @@ fn w2_2_local_folders_rw_mark_read_toggle_star_and_attachments() {
                 "filename": "all.zip"
             }
         }),
+        true,
     );
     assert_eq!(dl_zip["value"]["success"], true, "{dl_zip}");
     assert!(dl_dir.path().join("all.zip").exists());
@@ -6683,12 +6685,13 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
         LiveCore::new_with_settlement(live_dir.path().to_owned(), TestEffects::default(), true)
             .unwrap();
     let inside_profile = live_dir.path().join("leaked-log.txt");
-    let inside_res = live_core.reply(
-        Window::Main,
+    let inside_res = live_core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "host:getDebugLog",
             "payload": { "action": "export", "targetPath": inside_profile, "content": "log" }
         }),
+        true,
     );
     assert_eq!(inside_res["value"]["success"], false, "{inside_res}");
     assert!(!inside_profile.exists());
@@ -6696,28 +6699,30 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
     let sub_dir = live_dir.path().join("nested");
     std::fs::create_dir_all(&sub_dir).unwrap();
     let inside_sub = sub_dir.join("leaked-log.txt");
-    let sub_res = live_core.reply(
-        Window::Main,
+    let sub_res = live_core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "host:getDebugLog",
             "payload": { "action": "export", "targetPath": inside_sub, "content": "log" }
         }),
+        true,
     );
     assert_eq!(sub_res["value"]["success"], false, "{sub_res}");
     assert!(!inside_sub.exists());
 
     let oversized = "x".repeat(256 * 1024 + 1);
-    let oversized_res = live_core.reply(
-        Window::Main,
+    let oversized_res = live_core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "host:getDebugLog",
             "payload": { "action": "export", "targetPath": export_path, "content": oversized }
         }),
+        true,
     );
     assert_eq!(oversized_res["value"]["success"], false, "{oversized_res}");
 
-    let exported = live_core.reply(
-        Window::Main,
+    let exported = live_core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "host:getDebugLog",
             "payload": {
@@ -6726,6 +6731,7 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
                 "content": "Header\nAuthorization: Bearer topsecret999\ntoken=mmb_v1_secretkey\nkey=sk-live123456789\nDone"
             }
         }),
+        true,
     );
     assert_eq!(exported["value"]["success"], true, "{exported}");
     assert_eq!(exported["value"]["data"]["saved"], true);
@@ -6762,24 +6768,26 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
 
         let sym_path = export_dir.path().join("sym-export.txt");
         std::os::unix::fs::symlink(&export_path, &sym_path).unwrap();
-        let sym_res = live_core.reply(
-            Window::Main,
+        let sym_res = live_core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "host:getDebugLog",
                 "payload": { "action": "export", "targetPath": sym_path, "content": "log" }
             }),
+            true,
         );
         assert_eq!(sym_res["value"]["success"], false, "{sym_res}");
 
         let profile_alias = export_dir.path().join("profile-alias");
         std::os::unix::fs::symlink(live_dir.path(), &profile_alias).unwrap();
         let via_ancestor_symlink = profile_alias.join("nested").join("leaked-ancestor-sym.txt");
-        let ancestor_res = live_core.reply(
-            Window::Main,
+        let ancestor_res = live_core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "host:getDebugLog",
                 "payload": { "action": "export", "targetPath": via_ancestor_symlink, "content": "log" }
             }),
+            true,
         );
         assert_eq!(ancestor_res["value"]["success"], false, "{ancestor_res}");
         assert!(!sub_dir.join("leaked-ancestor-sym.txt").exists());
@@ -6794,12 +6802,13 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
             PathBuf::from(format!(r"\\?\{}", canon_sub.display()))
         };
         let verbatim_inside = verbatim_sub.join("leaked-verbatim.txt");
-        let verbatim_res = live_core.reply(
-            Window::Main,
+        let verbatim_res = live_core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "host:getDebugLog",
                 "payload": { "action": "export", "targetPath": verbatim_inside, "content": "log" }
             }),
+            true,
         );
         assert_eq!(verbatim_res["value"]["success"], false, "{verbatim_res}");
         assert!(!sub_dir.join("leaked-verbatim.txt").exists());
@@ -6819,12 +6828,13 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
             })
             .collect();
         let alt_case_inside = PathBuf::from(alt_case_str).join("leaked-case.txt");
-        let alt_case_res = live_core.reply(
-            Window::Main,
+        let alt_case_res = live_core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "host:getDebugLog",
                 "payload": { "action": "export", "targetPath": alt_case_inside, "content": "log" }
             }),
+            true,
         );
         assert_eq!(alt_case_res["value"]["success"], false, "{alt_case_res}");
         assert!(!sub_dir.join("leaked-case.txt").exists());
@@ -6836,12 +6846,13 @@ fn w3_2_debug_log_filters_empty_rows_and_exports_atomically_outside_profile() {
             PathBuf::from(format!(r"\\?\{}", canon_export_dir.display()))
         };
         let verbatim_outside = verbatim_export_dir.join("verbatim-outside.txt");
-        let verbatim_ok = live_core.reply(
-            Window::Main,
+        let verbatim_ok = live_core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "host:getDebugLog",
                 "payload": { "action": "export", "targetPath": verbatim_outside, "content": "ok line" }
             }),
+            true,
         );
         assert_eq!(verbatim_ok["value"]["success"], true, "{verbatim_ok}");
         let ok_path = verbatim_ok["value"]["data"]["path"]
@@ -9238,6 +9249,42 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
     );
 
     // 12, 13, 14. mail.mark_read, mail.archive, mail.trash + receipt polling via requestId replay
+    let wait_action_settled = |message_id: &str, action_id: Option<&str>, label: &str| {
+        let poll_deadline = Instant::now() + Duration::from_secs(15);
+        let db_path = dir.path().join(MAIL_DB);
+        loop {
+            let last: Result<String, rusqlite::Error> = Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .and_then(|db| {
+                let _ = db.busy_timeout(Duration::from_secs(5));
+                if let Some(aid) = action_id {
+                    db.query_row(
+                        "SELECT phase FROM mail_actions WHERE id = ?1",
+                        [aid],
+                        |r| r.get(0),
+                    )
+                } else {
+                    db.query_row(
+                        "SELECT phase FROM mail_actions WHERE account_id = 'acct-1' AND message_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                        [message_id],
+                        |r| r.get(0),
+                    )
+                }
+            });
+            if matches!(last.as_deref(), Ok("closed")) {
+                break;
+            }
+            assert!(
+                Instant::now() < poll_deadline,
+                "{label} mail_actions did not settle: {last:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+
     let mark_req = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
     let (st_mr, mr_reply) = bu4_http_call_bot(
         &full_bearer_write,
@@ -9252,25 +9299,11 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
     assert_eq!(st_mr, 200, "{mr_reply}");
 
     if mr_reply["data"]["state"] != "completed" {
-        let poll_deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
-            let phase: Option<String> = db
-                .query_row(
-                    "SELECT phase FROM mail_actions WHERE account_id = 'acct-1' AND message_id = 'm-async' ORDER BY created_at DESC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok();
-            if phase.as_deref() == Some("closed") {
-                break;
-            }
-            assert!(
-                Instant::now() < poll_deadline,
-                "mail.mark_read mail_actions did not settle: {phase:?}"
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        wait_action_settled(
+            "m-async",
+            mr_reply["data"]["actionId"].as_str(),
+            "mail.mark_read",
+        );
         let (st_poll, pol) = bu4_http_call_bot(
             &full_bearer_write,
             &installation_id,
@@ -9297,6 +9330,13 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
         }),
     );
     assert_eq!(st_ar, 200, "{ar_reply}");
+    if ar_reply["data"]["state"] != "completed" {
+        wait_action_settled(
+            "m-arch",
+            ar_reply["data"]["actionId"].as_str(),
+            "mail.archive",
+        );
+    }
 
     let trash_req = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
     let (st_tr, tr_reply) = bu4_http_call_bot(
@@ -9310,6 +9350,13 @@ fn bu4_live_bot_mail_ops_14_operations_end_to_end_via_loopback_http() {
         }),
     );
     assert_eq!(st_tr, 200, "{tr_reply}");
+    if tr_reply["data"]["state"] != "completed" {
+        wait_action_settled(
+            "m-async",
+            tr_reply["data"]["actionId"].as_str(),
+            "mail.trash",
+        );
+    }
     // Second distinct trash request on already-trashed message must refuse permanent deletion.
     let (st_tr2, tr_rej) = bu4_http_call_bot(
         &full_bearer_write,
@@ -12363,8 +12410,8 @@ fn r8_w1_debug_redaction_covers_auth_userinfo_jwt_prefixes_and_export() {
         "opaque_long_secret_token_12345678901234567890\n",
         "Done"
     );
-    let exported = live_core.reply(
-        Window::Main,
+    let exported = live_core.reply_for_key_with_shell_save_auth(
+        WindowKey::Main,
         &json!({
             "channel": "host:getDebugLog",
             "payload": {
@@ -12373,6 +12420,7 @@ fn r8_w1_debug_redaction_covers_auth_userinfo_jwt_prefixes_and_export() {
                 "content": export_content,
             }
         }),
+        true,
     );
     assert_eq!(exported["value"]["success"], true, "{exported}");
     let written = std::fs::read_to_string(&export_path).unwrap();
@@ -14613,9 +14661,10 @@ fn original_eml_export_across_mailboxes_preserves_bytes_and_local_store() {
     );
 
     let import = |path: &Path| {
-        let picked = core.reply(
-            Window::Main,
+        let picked = core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({ "channel": "mail:emlPick", "payload": { "paths": [path] } }),
+            true,
         );
         assert_eq!(picked["value"]["success"], true, "{picked}");
         let id = &picked["value"]["data"]["id"];
@@ -15019,4 +15068,504 @@ fn skill_scheduler_fires_due_dedups_blocks_and_aborts_cleanly() {
     );
     let _ = rel_tx.send(());
     let _ = hang_srv.join();
+}
+
+
+#[test]
+fn issue_1381_reader_replace_and_local_link_cancel_ai_and_receipts() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    let link = {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER DEFAULT 0, email TEXT DEFAULT '', label TEXT DEFAULT '');
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, well_known TEXT, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+               from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL DEFAULT '', list_sort_ts INTEGER NOT NULL DEFAULT 0,
+               is_read INTEGER NOT NULL DEFAULT 0, is_starred INTEGER NOT NULL DEFAULT 0,
+               is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0,
+               body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT,
+               snippet TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '',
+               text_body TEXT, html_body TEXT, to_json TEXT NOT NULL DEFAULT '[]',
+               cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]',
+               attachments_json TEXT NOT NULL DEFAULT '[]', rfc_message_id TEXT,
+               in_reply_to TEXT, has_body INTEGER DEFAULT 1
+             );
+             INSERT INTO accounts (id, email, label) VALUES ('acct-a', 'a@example.invalid', 'A');
+             INSERT INTO folders (account_id, path, well_known) VALUES ('acct-a', 'INBOX', 'inbox');
+             INSERT INTO messages (id, account_id, folder_path, subject, from_addr, from_address, date_iso, list_sort_ts, thread_id, text_body, rfc_message_id)
+             VALUES
+               ('m-a1', 'acct-a', 'INBOX', 'One', 'a@example.invalid', 'a@example.invalid', '2026-12-10T01:00:00Z', 100, 'thr-1', 'hello one', '<m-a1@example.invalid>'),
+               ('m-a2', 'acct-a', 'INBOX', 'Two', 'a@example.invalid', 'a@example.invalid', '2026-12-10T02:00:00Z', 200, 'thr-1', 'hello two', '<m-a2@example.invalid>');",
+        )
+        .unwrap();
+        let proof = super::db::derive_db_local_link_proof(&db, "acct-a", "m-a1", None).unwrap();
+        super::local_link::seal(dir.path(), "acct-a", "m-a1", &proof, false).unwrap()
+    };
+
+    let sum_flag_1 = Arc::new(AtomicBool::new(false));
+    let tr_flag_1 = Arc::new(AtomicBool::new(false));
+    core.with_state(|s| {
+        s.reader_seed = Some(json!({ "accountId": "acct-a", "messageId": "m-a1" }));
+        assert!(s.receipts.start(1024).is_ok());
+        s.active_summaries.insert(
+            "s-1".to_owned(),
+            super::ai_summary_translate::ActiveSummaryHandle {
+                window_key: WindowKey::Reader(1),
+                from_reader: true,
+                account_ids: vec!["acct-a".to_owned()],
+                cancelled: Arc::clone(&sum_flag_1),
+            },
+        );
+        s.active_translations.insert(
+            "t-1".to_owned(),
+            super::ai_summary_translate::ActiveTranslateHandle {
+                origin_window_key: WindowKey::Reader(1),
+                from_reader: true,
+                reader_email: Some(("acct-a".to_owned(), "m-a1".to_owned())),
+                account_scope: "acct-a".to_owned(),
+                cancelled: Arc::clone(&tr_flag_1),
+            },
+        );
+    });
+
+    let replaced = core.reply(
+        Window::Reader,
+        &json!({ "channel": "reader:open", "payload": { "accountId": "acct-a", "messageId": "m-a2" } }),
+    );
+    assert_eq!(replaced["openReader"], true, "{replaced}");
+    assert!(sum_flag_1.load(Ordering::SeqCst));
+    assert!(tr_flag_1.load(Ordering::SeqCst));
+    assert!(core.with_state(|s| s.receipts.start(1024).is_ok()));
+
+    let sum_flag_2 = Arc::new(AtomicBool::new(false));
+    let tr_flag_2 = Arc::new(AtomicBool::new(false));
+    core.with_state(|s| {
+        s.active_summaries.insert(
+            "s-2".to_owned(),
+            super::ai_summary_translate::ActiveSummaryHandle {
+                window_key: WindowKey::Reader(1),
+                from_reader: true,
+                account_ids: vec!["acct-a".to_owned()],
+                cancelled: Arc::clone(&sum_flag_2),
+            },
+        );
+        s.active_translations.insert(
+            "t-2".to_owned(),
+            super::ai_summary_translate::ActiveTranslateHandle {
+                origin_window_key: WindowKey::Reader(1),
+                from_reader: true,
+                reader_email: Some(("acct-a".to_owned(), "m-a2".to_owned())),
+                account_scope: "acct-a".to_owned(),
+                cancelled: Arc::clone(&tr_flag_2),
+            },
+        );
+    });
+
+    let linked = core.open_local_message_link(Some(&link)).unwrap();
+    assert_eq!(linked["messageId"], "m-a1");
+    assert!(sum_flag_2.load(Ordering::SeqCst));
+    assert!(tr_flag_2.load(Ordering::SeqCst));
+    assert!(core.with_state(|s| s.receipts.start(1024).is_ok()));
+}
+
+#[test]
+fn issue_1381_settle_scheduled_send_retries_and_reports_exhaustion() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sched.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, status TEXT NOT NULL, error TEXT);
+             INSERT INTO scheduled_sends (id, status, error) VALUES ('sched-1', 'sending', NULL);
+             INSERT INTO scheduled_sends (id, status, error) VALUES ('sched-2', 'sending', NULL);",
+        )
+        .unwrap();
+    }
+
+    let mut attempts = 0usize;
+    let mut retries = 0usize;
+    let delays = [Duration::ZERO, Duration::ZERO, Duration::ZERO];
+    let ok_res = super::handlers::settle_scheduled_send_row_with_retry(
+        "sched-1",
+        true,
+        "",
+        "",
+        &delays,
+        || {
+            attempts += 1;
+            if attempts < 3 {
+                super::handlers::OpenScheduledOutcome::Unavailable("database is locked".to_owned())
+            } else {
+                super::handlers::OpenScheduledOutcome::Ready(Connection::open(&db_path).unwrap())
+            }
+        },
+        || retries += 1,
+    );
+    assert!(ok_res.is_ok(), "{ok_res:?}");
+    assert_eq!(attempts, 3);
+    assert_eq!(retries, 2);
+
+    let mut exhaust_attempts = 0usize;
+    let err_res = super::handlers::settle_scheduled_send_row_with_retry(
+        "sched-2",
+        true,
+        "",
+        "",
+        &delays,
+        || {
+            exhaust_attempts += 1;
+            super::handlers::OpenScheduledOutcome::Unavailable("database is busy".to_owned())
+        },
+        || {},
+    );
+    assert!(err_res.is_err());
+    assert_eq!(exhaust_attempts, delays.len() + 1);
+
+    let check = Connection::open(&db_path).unwrap();
+    let sched1_count: i64 = check
+        .query_row("SELECT COUNT(*) FROM scheduled_sends WHERE id = 'sched-1'", [], |r| r.get(0))
+        .unwrap();
+    let sched2_status: String = check
+        .query_row("SELECT status FROM scheduled_sends WHERE id = 'sched-2'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sched1_count, 0);
+    assert_eq!(sched2_status, "sending");
+}
+
+#[test]
+fn issue_1381_scheduled_table_probe_busy_returns_unavailable_and_retries() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let missing_path = dir.path().join("missing.sqlite");
+    let missing_conn = Connection::open(&missing_path).unwrap();
+    missing_conn.execute_batch("CREATE TABLE unrelated (id TEXT);").unwrap();
+    assert!(matches!(
+        super::handlers::classify_scheduled_table_conn(missing_conn),
+        super::handlers::OpenScheduledOutcome::MissingTable
+    ));
+
+    let busy_path = dir.path().join("busy.sqlite");
+    let locker = Connection::open(&busy_path).unwrap();
+    locker
+        .execute_batch(
+            "CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, status TEXT NOT NULL, error TEXT);
+             INSERT INTO scheduled_sends (id, status, error) VALUES ('sched-busy', 'sending', NULL);
+             BEGIN EXCLUSIVE;",
+        )
+        .unwrap();
+
+    let mut attempts = 0usize;
+    let mut retries = 0usize;
+    let delays = [Duration::ZERO, Duration::ZERO];
+    let res = super::handlers::settle_scheduled_send_row_with_retry(
+        "sched-busy",
+        true,
+        "",
+        "",
+        &delays,
+        || {
+            attempts += 1;
+            let conn = Connection::open(&busy_path).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            super::handlers::classify_scheduled_table_conn(conn)
+        },
+        || retries += 1,
+    );
+    assert!(res.is_err(), "busy pragma_table_list must retry and fail rather than report MissingTable: {res:?}");
+    assert_eq!(attempts, delays.len() + 1);
+    assert_eq!(retries, delays.len());
+
+    drop(locker);
+    let check = Connection::open(&busy_path).unwrap();
+    let status: String = check
+        .query_row(
+            "SELECT status FROM scheduled_sends WHERE id = 'sched-busy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "sending");
+}
+
+#[test]
+fn issue_1381_fts_send_includes_draft_id_and_marks_dirty_on_prune_error() {
+    use std::sync::atomic::Ordering;
+    let ids = super::fts_sync::content_ids_for_spoke(
+        "mail:send",
+        &json!({ "draftId": "d-1", "emailId": "e-in" }),
+        &json!({ "value": { "data": { "emailId": "e-out" } } }),
+    );
+    assert_eq!(ids, vec!["e-out", "d-1", "e-in"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+    {
+        let db = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+               from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL DEFAULT '', list_sort_ts INTEGER NOT NULL DEFAULT 0,
+               snippet TEXT NOT NULL DEFAULT '', text_body TEXT, html_body TEXT
+             );
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));
+             INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES ('d-ghost', 'Draft', 'a@example.invalid', 'secret');
+             INSERT INTO message_fts (term, message_id, field) VALUES ('secret', 'd-ghost', 'body');
+             CREATE TRIGGER block_fts_doc_delete BEFORE DELETE ON message_fts_doc
+             WHEN OLD.message_id = 'd-ghost'
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated prune failure');
+             END;",
+        )
+        .unwrap();
+    }
+    core.fts_resync_needed.store(false, Ordering::SeqCst);
+    core.fts_catch_up_clean.store(true, Ordering::SeqCst);
+
+    super::fts_sync::sync_after_write(
+        &core,
+        "mail:send",
+        &json!({ "draftId": "d-ghost" }),
+        &json!({ "value": { "success": true, "data": { "emailId": "e-sent" } } }),
+    );
+
+    assert!(core.fts_resync_needed.load(Ordering::SeqCst));
+    assert!(!core.fts_catch_up_clean.load(Ordering::SeqCst));
+    let dirty = core.take_fts_dirty_ids();
+    assert!(dirty.iter().any(|id| id == "d-ghost"), "{dirty:?}");
+}
+
+#[test]
+fn issue_1381_skill_schedule_pause_delete_remove_cancel_and_sent_followups_releases_cache() {
+    use std::sync::atomic::Ordering;
+    assert!(super::handlers::spoke_requires_db_cache_release("mail:sentFollowups"));
+
+    let ok_reply = json!({ "value": { "success": true, "data": {} } });
+    let paused_reply = json!({ "value": { "success": true, "data": { "schedule": { "paused": true } } } });
+    let active_reply = json!({ "value": { "success": true, "data": { "schedule": { "paused": false } } } });
+    let fail_reply = json!({ "value": { "success": false } });
+
+    assert!(super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:setSkillSchedule",
+        &json!({ "paused": true }),
+        &paused_reply
+    ));
+    assert!(super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:setSkillSchedule",
+        &json!({ "enabled": false }),
+        &ok_reply
+    ));
+    assert!(!super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:setSkillSchedule",
+        &json!({ "paused": false }),
+        &active_reply
+    ));
+    assert!(super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:deleteSkillSchedule",
+        &json!({ "skillId": "s-1" }),
+        &ok_reply
+    ));
+    assert!(super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:removeSkill",
+        &json!({ "skillId": "s-1" }),
+        &ok_reply
+    ));
+    assert!(super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:deleteCustomSkill",
+        &json!({ "skillId": "s-1" }),
+        &ok_reply
+    ));
+    assert!(!super::handlers::should_cancel_skill_schedule_on_reply(
+        "emailBrain:deleteSkillSchedule",
+        &json!({ "skillId": "s-1" }),
+        &fail_reply
+    ));
+
+    // Verify pausing a real schedule through LiveCore::reply flips the armed cancel flag.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("agent.json"),
+        json!({
+            "installedSkillIds": ["organize-inbox"],
+            "runs": [],
+            "precheckRuns": [],
+            "proposals": [],
+            "todos": {},
+            "schedules": [{
+                "skillId": "organize-inbox",
+                "kind": "interval",
+                "everyMinutes": 60,
+                "cron": "",
+                "paused": false,
+                "nextRunAt": "2099-01-01T00:00:00.000Z",
+                "lastRunAt": "",
+                "lastError": "",
+                "contactEmail": "",
+                "revision": "rev-1"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let core = LiveCore::new_with_options(
+        dir.path().to_owned(),
+        TestEffects::default(),
+        false,
+        true,
+    )
+    .unwrap();
+    let cancel_flag = core.skill_schedule_wake.arm_cancel().unwrap();
+    assert!(!cancel_flag.load(Ordering::SeqCst));
+    let pause_res = core.reply(
+        Window::Main,
+        &json!({ "channel": "emailBrain:setSkillSchedule", "payload": { "skillId": "organize-inbox", "paused": true } }),
+    );
+    assert_eq!(pause_res["value"]["success"], true, "{pause_res}");
+    assert!(
+        cancel_flag.load(Ordering::SeqCst),
+        "pausing a skill schedule must cancel the in-flight run"
+    );
+}
+
+#[test]
+fn desktop_shell_dialog_channels_block_unauthorized_prefilled_paths() {
+    let dir = temp_profile();
+    let export_dir = temp_profile();
+    let core =
+        LiveCore::new_with_settlement(dir.path().to_owned(), TestEffects::default(), true).unwrap();
+
+    // Create a real file so unauthorized pick/import would succeed if paths weren't stripped.
+    let fake_mbox = export_dir.path().join("fake.mbox");
+    let fake_eml = export_dir.path().join("fake.eml");
+    let fake_oauth = export_dir.path().join("oauth.json");
+    let blocked_log = export_dir.path().join("blocked-debug.log");
+    let blocked_mbox_out = export_dir.path().join("blocked-out.mbox");
+    let blocked_att = export_dir.path().join("blocked-att.bin");
+    let blocked_zip = export_dir.path().join("blocked-att.zip");
+    std::fs::write(&fake_mbox, "From a@example.invalid Sat Dec 19 00:00:00 2026\nSubject: X\n\nhi\n").unwrap();
+    std::fs::write(&fake_eml, "From: a@example.invalid\nSubject: X\n\nhi\n").unwrap();
+    std::fs::write(
+        &fake_oauth,
+        json!({ "installed": { "client_id": "123.apps.googleusercontent.com", "client_secret": "sec" } }).to_string(),
+    )
+    .unwrap();
+
+    // 1. mail:mboxPick / mail:emlPick strip paths/filePaths -> cancelled=true (no job created)
+    for (ch, file) in [("mail:mboxPick", &fake_mbox), ("mail:emlPick", &fake_eml)] {
+        let res = core.reply(
+            Window::Main,
+            &json!({ "channel": ch, "payload": { "paths": [file], "filePaths": [file] } }),
+        );
+        assert_eq!(res["value"]["success"], true, "{ch}: {res}");
+        assert_eq!(res["value"]["data"]["cancelled"], true, "{ch}: {res}");
+        assert!(res["value"]["data"].get("id").is_none(), "{ch} leaked job: {res}");
+    }
+
+    // 2. mail:importGoogleOauth strips json/raw/filePath -> invalid_google_oauth
+    let oauth_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:importGoogleOauth",
+            "payload": {
+                "json": "{\"installed\":{\"client_id\":\"x\",\"client_secret\":\"y\"}}",
+                "raw": "{\"installed\":{\"client_id\":\"x\",\"client_secret\":\"y\"}}",
+                "filePath": &fake_oauth
+            }
+        }),
+    );
+    assert_eq!(oauth_res["value"]["success"], false, "{oauth_res}");
+    assert_eq!(oauth_res["value"]["error"]["code"], "invalid_google_oauth");
+
+    // 3. host:getDebugLog rejects unauthorized targetPath/path and never writes file
+    let dbg_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "host:getDebugLog",
+            "payload": {
+                "action": "export",
+                "targetPath": &blocked_log,
+                "path": &blocked_log,
+                "content": "secret"
+            }
+        }),
+    );
+    assert_eq!(dbg_res["value"]["success"], false, "{dbg_res}");
+    assert_eq!(dbg_res["value"]["error"]["code"], "invalid");
+    assert!(!blocked_log.exists());
+
+    // 4. mail:attachmentSaveList prepare strips directory (rejected before using path)
+    let sl_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:attachmentSaveList",
+            "payload": { "action": "prepare", "directory": export_dir.path() }
+        }),
+    );
+    assert_eq!(sl_res["value"]["success"], false, "{sl_res}");
+
+    // 5. mail:downloadAttachment / mail:downloadAttachmentsZip / mail:exportLocalMbox never write files
+    let dl_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:downloadAttachment",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "emailId": "local-message:missing",
+                "attachmentId": "a1",
+                "targetPath": &blocked_att,
+                "path": &blocked_att,
+                "filePath": &blocked_att,
+                "directory": export_dir.path()
+            }
+        }),
+    );
+    assert_eq!(dl_res["value"]["success"], false, "{dl_res}");
+    assert!(!blocked_att.exists());
+
+    let zip_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:downloadAttachmentsZip",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "emailId": "local-message:missing",
+                "attachmentIds": ["a1"],
+                "targetPath": &blocked_zip,
+                "path": &blocked_zip,
+                "filePath": &blocked_zip,
+                "directory": export_dir.path()
+            }
+        }),
+    );
+    assert_eq!(zip_res["value"]["success"], false, "{zip_res}");
+    assert!(!blocked_zip.exists());
+
+    let mbox_out_res = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:exportLocalMbox",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "action": "save",
+                "sources": [],
+                "proof": "bad",
+                "filePath": &blocked_mbox_out,
+                "destination": &blocked_mbox_out,
+                "path": &blocked_mbox_out
+            }
+        }),
+    );
+    assert_eq!(mbox_out_res["value"]["success"], false, "{mbox_out_res}");
+    assert!(!blocked_mbox_out.exists());
 }

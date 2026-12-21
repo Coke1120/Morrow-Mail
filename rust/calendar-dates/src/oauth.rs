@@ -1598,45 +1598,15 @@ pub fn random_token_hex(bytes: usize) -> Result<String, ApiError> {
     Ok(out)
 }
 
-#[cfg(any(not(unix), test))]
-fn fill_random_via_random_state(dst: &mut [u8]) {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-
-    let mut offset = 0usize;
-    let mut counter = 0u64;
-    while offset < dst.len() {
-        let mut seed_material = Vec::with_capacity(80);
-        for round in 0..8u64 {
-            let mut hasher = RandomState::new().build_hasher();
-            hasher.write_u64(counter);
-            hasher.write_u64(round);
-            seed_material.extend_from_slice(&hasher.finish().to_le_bytes());
-        }
-        seed_material.extend_from_slice(&now_epoch_ms().to_le_bytes());
-        seed_material.extend_from_slice(&std::process::id().to_le_bytes());
-        let digest = sha256(&seed_material);
-        let take = (dst.len() - offset).min(digest.len());
-        dst[offset..offset + take].copy_from_slice(&digest[..take]);
-        offset += take;
-        counter = counter.wrapping_add(1);
-    }
+fn fill_os_random(dst: &mut [u8]) -> Result<(), ApiError> {
+    fill_os_random_with(dst, getrandom::getrandom)
 }
 
-fn fill_os_random(dst: &mut [u8]) -> Result<(), ApiError> {
-    #[cfg(unix)]
-    {
-        let mut f = fs::File::open("/dev/urandom")
-            .map_err(|_| ApiError::new("oauth", "Could not initialize OAuth entropy."))?;
-        f.read_exact(dst)
-            .map_err(|_| ApiError::new("oauth", "Could not read OAuth entropy."))?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fill_random_via_random_state(dst);
-        Ok(())
-    }
+fn fill_os_random_with(
+    dst: &mut [u8],
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<(), ApiError> {
+    fill(dst).map_err(|_| ApiError::new("oauth", "Could not read OAuth entropy."))
 }
 
 pub fn pkce_challenge(verifier: &str) -> String {
@@ -2429,14 +2399,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn random_state_entropy_produces_distinct_nonzero_slices() {
+    fn os_csprng_produces_distinct_nonzero_slices_and_fails_closed() {
         let mut a = [0u8; 48];
         let mut b = [0u8; 48];
-        fill_random_via_random_state(&mut a);
-        fill_random_via_random_state(&mut b);
+        fill_os_random(&mut a).unwrap();
+        fill_os_random(&mut b).unwrap();
         assert!(a.iter().any(|&x| x != 0));
         assert!(b.iter().any(|&x| x != 0));
         assert_ne!(a, b);
+
+        let state = random_token_hex(24).unwrap();
+        assert_eq!(state.len(), 48);
+        assert!(state.bytes().all(|c| c.is_ascii_hexdigit()));
+
+        let mut fail_buf = [0u8; 16];
+        let err = fill_os_random_with(&mut fail_buf, |_| Err(getrandom::Error::UNSUPPORTED))
+            .unwrap_err();
+        assert_eq!(err.code, "oauth");
     }
 
     #[test]

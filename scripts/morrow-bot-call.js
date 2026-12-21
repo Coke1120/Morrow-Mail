@@ -51,26 +51,75 @@ if (url.username || url.password || url.hash || url.pathname !== CALL_PATH || ur
   fail("Use the exact bridge endpoint without credentials, query, or fragment.", 2);
 }
 
+const MAX_TOKEN_BYTES = 512;
+const MAX_PARAMS_FILE_BYTES = 48 * 1024;
+
 let token = "";
+let tokenFd = null;
 try {
-  token = fs.readFileSync(tokenFile, "utf8").trim();
+  const before = fs.lstatSync(tokenFile);
+  if (!before.isFile() || before.isSymbolicLink()) throw new Error("not-file");
+  if (process.platform !== "win32" && before.nlink !== 1) throw new Error("hardlink");
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  tokenFd = fs.openSync(tokenFile, flags);
+  const stat = fs.fstatSync(tokenFd);
+  if (!stat.isFile() || stat.size < 1 || stat.size > MAX_TOKEN_BYTES) throw new Error("size");
+  if (process.platform !== "win32") {
+    if (stat.dev !== before.dev || stat.ino !== before.ino || stat.nlink !== 1) throw new Error("changed");
+    if ((stat.mode & 0o077) !== 0) throw new Error("mode");
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new Error("uid");
+  }
+  const buf = Buffer.alloc(MAX_TOKEN_BYTES + 1);
+  let total = 0;
+  while (total < buf.length) {
+    const read = fs.readSync(tokenFd, buf, total, buf.length - total, null);
+    if (read === 0) break;
+    total += read;
+  }
+  if (total > MAX_TOKEN_BYTES) throw new Error("size");
+  token = new TextDecoder("utf-8", { fatal: true }).decode(buf.subarray(0, total)).trim();
 } catch {
   fail("Could not read the token file.", 2);
+} finally {
+  if (tokenFd !== null) {
+    try { fs.closeSync(tokenFd); } catch {}
+  }
 }
 if (!token || token.includes("\n") || token.includes("\r")) fail("The token file must hold one line.", 2);
 
 let params = {};
 if (paramsFile) {
+  let paramsFd = null;
+  let bytes;
   try {
-    params = JSON.parse(fs.readFileSync(paramsFile, "utf8"));
+    paramsFd = fs.openSync(paramsFile, fs.constants.O_RDONLY);
+    const buf = Buffer.alloc(MAX_PARAMS_FILE_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const read = fs.readSync(paramsFd, buf, total, buf.length - total, null);
+      if (read === 0) break;
+      total += read;
+    }
+    bytes = buf.subarray(0, total);
+  } catch {
+    fail("Could not read the params file.", 2);
+  } finally {
+    if (paramsFd !== null) {
+      try { fs.closeSync(paramsFd); } catch {}
+    }
+  }
+  if (bytes.length > MAX_PARAMS_FILE_BYTES) fail("The request is too large.", 2);
+  try {
+    params = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
     fail("Could not read the params file.", 2);
   }
 }
 
+const requestId = requiresId ? requestFlag : (requestFlag || crypto.randomUUID());
 const body = JSON.stringify({
   apiVersion: API_VERSION,
-  requestId: requiresId ? requestFlag : (requestFlag || crypto.randomUUID()),
+  requestId,
   installationId: installation,
   operation,
   params,
@@ -108,10 +157,18 @@ const req = transport.request({
   res.on("aborted", () => fail("The bridge response was interrupted.", 1));
   res.on("end", () => {
     clearTimeout(deadline);
+    const contentType = String(res.headers["content-type"] || "");
+    const mediaType = contentType.split(";")[0].trim().toLowerCase();
+    if (mediaType !== "application/json") {
+      fail("The endpoint did not return a bridge response.", 1);
+    }
     const text = Buffer.concat(chunks).toString("utf8");
     let parsed = null;
     try { parsed = JSON.parse(text); } catch { fail("The endpoint did not return a bridge response.", 1); }
-    if (!parsed || parsed.apiVersion !== API_VERSION || typeof parsed.ok !== "boolean") {
+    const requestMatches = parsed && (
+      parsed.requestId === requestId || (parsed.ok === false && parsed.requestId === null)
+    );
+    if (!parsed || parsed.apiVersion !== API_VERSION || typeof parsed.ok !== "boolean" || !requestMatches) {
       fail("The endpoint did not return a bridge response.", 1);
     }
     if (parsed.ok && (res.statusCode !== 200 || parsed.installationId !== installation)) {

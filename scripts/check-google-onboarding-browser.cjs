@@ -5,35 +5,40 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const { spawn } = require('node:child_process');
+const { launchCdpBrowser, waitForDevToolsUrl } = require('./lib/test-chromium');
 const { WebSocket } = require('ws');
 const root = path.resolve(__dirname, '..');
 const version = require('../package.json').version;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 (async () => {
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'morrow-startup-browser-'));
-  const evidence = process.env.MORROW_UI_EVIDENCE_DIR;
-  if (evidence) fs.mkdirSync(evidence, { recursive: true });
-  const server = http.createServer((req, res) => {
-    const pathname = new URL(req.url, 'http://localhost').pathname;
-    const file = path.resolve(root, '.' + pathname);
-    if (!file.startsWith(root + path.sep)) { res.writeHead(403).end(); return; }
-    try {
-      let body = fs.readFileSync(file);
-      if (pathname === '/renderer/index.html') body = Buffer.from(body.toString().replace('<script src="./window-scripts.js"></script>', '<script src="/scripts/fixtures/google-onboarding-startup.js"></script><script src="./window-scripts.js"></script>'));
-      const type = file.endsWith('.html') ? 'text/html' : file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'text/javascript' : 'application/octet-stream';
-      res.writeHead(200, { 'Content-Type': type }).end(body);
-    } catch { res.writeHead(404).end(); }
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const origin = `http://127.0.0.1:${server.address().port}`;
-  const chrome = spawn(process.env.CHROMIUM || 'chromium', ['--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'morrow-cdp-startup-'));
+  let server;
+  let session;
   let ws;
   try {
-    let port;
-    for (let i = 0; i < 100; i++) {
-      try { port = fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]; break; } catch { await pause(50); }
-    }
+    const evidence = process.env.MORROW_UI_EVIDENCE_DIR;
+    if (evidence) fs.mkdirSync(evidence, { recursive: true });
+    server = http.createServer((req, res) => {
+      const pathname = new URL(req.url, 'http://localhost').pathname;
+      const file = path.resolve(root, '.' + pathname);
+      if (!file.startsWith(root + path.sep)) { res.writeHead(403).end(); return; }
+      try {
+        let body = fs.readFileSync(file);
+        if (pathname === '/renderer/index.html') body = Buffer.from(body.toString().replace('<script src="./window-scripts.js"></script>', '<script src="/scripts/fixtures/google-onboarding-startup.js"></script><script src="./window-scripts.js"></script>'));
+        const type = file.endsWith('.html') ? 'text/html' : file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'text/javascript' : 'application/octet-stream';
+        res.writeHead(200, { 'Content-Type': type }).end(body);
+      } catch { res.writeHead(404).end(); }
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    session = launchCdpBrowser({
+      args: ['--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--remote-debugging-port=0', 'about:blank'],
+      userDataDir: profile,
+      spawnOptions: { stdio: 'ignore' },
+    });
+    const { chrome } = session;
+    const wsUrl = await waitForDevToolsUrl({ child: chrome, userDataDir: profile, timeoutMs: 10000 });
+    const port = new URL(wsUrl).port;
     assert(port, 'Chromium debugging port available');
     const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
     ws = new WebSocket(pages.find(page => page.type === 'page').webSocketDebuggerUrl);
@@ -83,8 +88,9 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
     await shot('startup-features');
     console.log('PASS Chromium full boot: unseen changelog OK/Close/Escape → single focused onboarding; Later/Escape + reload; intervening Settings; newly configured suppression; rendered Features. Synthetic IPC only.');
   } finally {
-    if (ws) ws.close(); chrome.kill(); server.close();
-    await new Promise(resolve => chrome.once('exit', resolve));
-    fs.rmSync(profile, { recursive: true, force: true });
+    if (ws) ws.close();
+    if (server?.listening) server.close();
+    if (session) await session.close();
+    else fs.rmSync(profile, { recursive: true, force: true });
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

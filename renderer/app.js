@@ -197,6 +197,7 @@ const state = {
   hasFilesOnly: false,
   searchFolderId: "",
   recipientFilter: null,
+  senderFilter: "",
   searchDateRange: null,
   mailColumnOrder: ["star", "date", "recipient", "sender", "subject"],
   mailHiddenColumns: [],
@@ -462,6 +463,7 @@ let brainSkillCache = {};
 let brainCategoriesReady = false;
 let calendarGen = 0;
 let agentGen = 0;
+let agentHistoryGen = 0;
 let agentChatBusy = false;
 let agentTurns = [];
 let agentPaintPayload = null;
@@ -767,7 +769,40 @@ function openLocalMessageMenu(messages, x, y, origin, selection, readerBody) {
     const sources = messages.map(({ id, folderId }) => ({ id, folderId }));
     appendMenuAction(menu, "Forward as attachments…", () => openForwardOriginals(sources, view), reason);
   }
+  if (selection && messages.length >= 2) appendSelectionDigestAction(menu, messages, selection);
   placeMenu(menu, x, y, origin);
+}
+
+function openDigestSourceMessage(source) {
+  if (!source || !source.accountId || source.emailId == null) return;
+  const seed = { accountId: String(source.accountId), messageId: String(source.emailId) };
+  if (effectiveMailViewLayout() === "window") {
+    if (typeof api?.openReaderWindow === "function") {
+      api.openReaderWindow(seed).catch(error => showStatus(error instanceof Error ? error.message : String(error), true));
+    }
+    return;
+  }
+  if (state.view !== "mail" && typeof setView === "function") setView("mail");
+  openMessage(seed.messageId, true, false, false, { source: { id: seed.messageId, accountId: seed.accountId } })
+    .catch(error => showStatus(error instanceof Error ? error.message : String(error), true));
+}
+
+function appendSelectionDigestAction(menu, messages, selection, current) {
+  if (isReaderWindow() || !window.morrowSelectionDigest) return;
+  const reason = window.morrowSelectionDigest.disabledReason(messages, selection);
+  const snapshot = messages.map(row => ({ ...row }));
+  appendMenuAction(menu, "Summarize selected", () => {
+    if (typeof current === "function" && !current()) return;
+    window.morrowSelectionDigest.start(snapshot, {
+      selection,
+      call,
+      layout: effectiveMailViewLayout(),
+      getLayout: effectiveMailViewLayout,
+      bodyIdentity,
+      onOpenSource: openDigestSourceMessage,
+      onOpenAiSettings: openAiSetup,
+    });
+  }, reason);
 }
 
 function openForwardOriginals(sources, view) {
@@ -2767,6 +2802,10 @@ function mailListRequest(view, includeSearchPreview = false) {
   const listFilter = String(source.listFilter || "").trim();
   const filterParams = listFilter ? { listFilter } : {};
   if (source.recipientFilter) filterParams.exactRecipient = source.recipientFilter;
+  if (source.senderFilter && !source.query && (source.allInbox || source.accountId !== LOCAL_ACCOUNT_ID)) {
+    filterParams.exactSender = source.senderFilter;
+    filterParams.cacheOnly = true;
+  }
   if (source.hasFilesOnly) filterParams.filterAttachments = true;
   if (source.cacheOnly || (source.hasFilesOnly && !source.fromNetwork)) filterParams.cacheOnly = true;
   const retainSource = Array.isArray(source.retainIds) ? source.retainIds[0] : "";
@@ -2775,14 +2814,14 @@ function mailListRequest(view, includeSearchPreview = false) {
     const params = { aggregateView: source.aggregateView, limit, offset, ...filterParams, ...(source.listSort || {}) };
     if (source.toMeOnly) params.filterToMe = true;
     if (retainId && source.aggregateView === "unread") params.retainIds = [retainId];
-    if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
+    if (source.pageCursor && !listFilter && !source.recipientFilter && !source.senderFilter) params.pageCursor = source.pageCursor;
     if (knownTotal !== undefined) params.knownTotal = knownTotal;
     return { channel: "mail:listFromCache", params };
   }
   if (source.allInbox) {
     const params = { folderKey: "primary", limit, offset, ...filterParams, ...(source.listSort || {}) };
     if (source.toMeOnly) params.filterToMe = true;
-    if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
+    if (source.pageCursor && !listFilter && !source.recipientFilter && !source.senderFilter) params.pageCursor = source.pageCursor;
     const helper = typeof morrowPrimaryMailboxes === "object" && morrowPrimaryMailboxes;
     if (helper && typeof helper.primaryMailboxes === "function") {
       const mailboxes = helper.primaryMailboxes(source.accounts, foldersOf);
@@ -2795,11 +2834,11 @@ function mailListRequest(view, includeSearchPreview = false) {
   }
   const params = { accountId: source.accountId, folderId: source.folderId, limit, offset, ...filterParams, ...(source.listSort || {}) };
   if (source.toMeOnly) params.filterToMe = true;
-  if (source.pageCursor && !listFilter && !source.recipientFilter) params.pageCursor = source.pageCursor;
+  if (source.pageCursor && !listFilter && !source.recipientFilter && !source.senderFilter) params.pageCursor = source.pageCursor;
   if (retainId) params.retainIds = [retainId];
   if (knownTotal !== undefined) params.knownTotal = knownTotal;
   return {
-    channel: source.fromNetwork && !source.recipientFilter && !filterParams.cacheOnly ? "mail:listFromNetwork" : "mail:listFromCache",
+    channel: source.fromNetwork && !source.recipientFilter && !source.senderFilter && !filterParams.cacheOnly ? "mail:listFromNetwork" : "mail:listFromCache",
     params,
   };
 }
@@ -5104,7 +5143,9 @@ function applyMailView() {
   shell.style.setProperty("--mail-list-height", pref.listHeight + "px");
   if (previous !== layout) {
     syncMailListMinimum();
+    if ($("sender-filter-bar")) placeSenderFilterBar($("sender-filter-bar"));
     if ($("selection-bar")) placeSelectionBar($("selection-bar"));
+    window.morrowSelectionDigest?.place?.(layout);
   }
   if (moving) {
     const restore = mailViewScroll.get(layout) || position;
@@ -6677,7 +6718,9 @@ function connectButton() {
   icon.setAttribute("width", "15");
   icon.setAttribute("height", "15");
   icon.setAttribute("aria-hidden", "true");
+  icon.setAttribute("class", "ico ico-link");
   const link = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  link.setAttribute("class", "ico-p ico-link-a");
   link.setAttribute("fill", "none");
   link.setAttribute("stroke", "currentColor");
   link.setAttribute("stroke-width", "2");
@@ -6685,6 +6728,7 @@ function connectButton() {
   link.setAttribute("stroke-linejoin", "round");
   link.setAttribute("d", "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71");
   const link2 = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  link2.setAttribute("class", "ico-p ico-link-b");
   link2.setAttribute("fill", "none");
   link2.setAttribute("stroke", "currentColor");
   link2.setAttribute("stroke-width", "2");
@@ -7719,7 +7763,7 @@ function favoriteFolderRowElement(fav, totalCount, filtering) {
   unpin.setAttribute("data-testid", "favorite-unpin");
   unpin.setAttribute("aria-label", "Unpin " + fav.label + " from Favorites");
   unpin.title = "Unpin from Favorites";
-  unpin.appendChild(strokeIcon(["M18 6 6 18", "M6 6l12 12"], 12));
+  unpin.appendChild(strokeIcon(["M18 6 6 18", "M6 6l12 12"], 12, { icon: "close", parts: ["ico-cross", "ico-cross"] }));
   unpin.addEventListener("click", (event) => {
     event.stopPropagation();
     unpinFavoriteFolder(fav.accountId, fav.storedFolderId || fav.folderId, fav.providerId);
@@ -7886,7 +7930,7 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         create.setAttribute("aria-label", create.title);
         create.setAttribute("aria-haspopup", "dialog");
         create.setAttribute("aria-controls", "confirm");
-        create.appendChild(strokeIcon(["M12 5v14", "M5 12h14"], 16));
+        create.appendChild(strokeIcon(["M12 5v14", "M5 12h14"], 16, { icon: "plus", parts: ["ico-cross", "ico-cross"] }));
         create.addEventListener("click", () => guard(() => manageLocalFolder("create")));
         const importer = document.createElement("button");
         importer.type = "button"; importer.className = "local-folder-action local-mbox-open";
@@ -7894,13 +7938,13 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         importer.setAttribute("aria-label", importer.title);
         importer.setAttribute("aria-haspopup", "dialog");
         importer.setAttribute("aria-controls", "mbox-import");
-        importer.appendChild(strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"], 16));
+        importer.appendChild(strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"], 16, { icon: "download", parts: ["ico-tray", "ico-arrow", "ico-arrow"] }));
         importer.addEventListener("click", () => guard(() => openMboxImport()));
         const emlImporter = importer.cloneNode(true);
         emlImporter.classList.replace("local-mbox-open", "local-eml-open");
         emlImporter.title = "Import EML…";
         emlImporter.setAttribute("aria-label", emlImporter.title);
-        emlImporter.replaceChildren(strokeIcon(["M6 3h8l4 4v14H6z", "M14 3v5h5", "M9 13h6", "M9 17h6"], 16));
+        emlImporter.replaceChildren(strokeIcon(["M6 3h8l4 4v14H6z", "M14 3v5h5", "M9 13h6", "M9 17h6"], 16, { icon: "doc", parts: ["ico-page", "ico-page", "ico-line-1", "ico-line-2"] }));
         emlImporter.addEventListener("click", () => guard(() => openMboxImport(undefined, "eml")));
         actions.append(create, importer, emlImporter);
         row.append(heading, actions);
@@ -8275,7 +8319,7 @@ function paintFolderManagement() {
         button.setAttribute("aria-pressed", current.selectedId === folder.id ? "true" : "false");
         if (children) button.setAttribute("aria-expanded", expanded ? "true" : "false");
         button.title = folder.name;
-        button.append(children ? folderTwistMark(expanded) : strokeIcon(["M3 7h6l2 2h10v11H3z"], 15));
+        button.append(children ? folderTwistMark(expanded) : strokeIcon(["M3 7h6l2 2h10v11H3z"], 15, { icon: "folder", parts: ["ico-tab"] }));
         const name = document.createElement("span"); name.textContent = folder.name; button.appendChild(name);
         if (folder.readOnly || folder.selectable === false) { const badge = document.createElement("small"); badge.textContent = folder.readOnly ? "Read only" : "Container"; button.appendChild(badge); }
         button.addEventListener("click", () => { current.selectedId = folder.id; if (children && !query) expanded ? current.collapsed.add(folder.id) : current.collapsed.delete(folder.id); paintFolderManagement(); root.querySelectorAll("[data-managed-folder]").forEach(node => { if (node.dataset.managedFolder === folder.id) node.focus(); }); });
@@ -8935,6 +8979,174 @@ async function applyRecipientFilter(clear = false) {
   state.selectedIds = [];
   state.selectionAnchor = "";
   await loadList(false, 0);
+}
+
+function bareSenderAddress(email) {
+  const raw = String(email?.fromAddress || email?.from || "").trim();
+  if (!raw) return "";
+  const parsed = window.morrowComposePolicy?.address?.(raw) || "";
+  return String(parsed).trim().toLowerCase();
+}
+
+function senderFilterAvailable() {
+  return !isReaderWindow() && !state.query && !state.outbox && (state.allInbox || state.accountId !== LOCAL_ACCOUNT_ID);
+}
+
+function activeSenderFilter() {
+  return state.senderFilter && senderFilterAvailable() ? state.senderFilter : "";
+}
+
+async function applySenderFilter(address) {
+  const normalized = address ? String(window.morrowComposePolicy?.address?.(address) || "").trim().toLowerCase() : "";
+  if (address && !normalized) {
+    showStatus("This message has no sender email address.", true);
+    return;
+  }
+  if ((!state.allInbox && state.accountId === LOCAL_ACCOUNT_ID) || state.outbox) {
+    state.senderFilter = "";
+    return;
+  }
+  state.senderFilter = normalized;
+  if (normalized) {
+    state.query = "";
+    const search = $("search-query");
+    if (search) search.value = "";
+  }
+  filterSelection.clear();
+  state.selectedIds = [];
+  state.selectionAnchor = "";
+  await loadList(false, 0, { cacheOnly: true });
+}
+
+function senderFilterEligibleRows() {
+  return shownEmails().filter((row) => row && row.id && !row.isDraft && !row.outbox && !isLocalMail(row));
+}
+
+function senderRowTimestamp(row) {
+  const ts = Number(row?.listSortTs);
+  if (Number.isFinite(ts) && ts > 0) return ts;
+  const parsed = Date.parse(String(row?.date || ""));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function compareSenderRowIds(a, b) {
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  if (sa === sb) return 0;
+  if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+    const ba = BigInt(sa);
+    const bb = BigInt(sb);
+    if (ba !== bb) return ba > bb ? 1 : -1;
+  }
+  return sa > sb ? 1 : -1;
+}
+
+function senderKeepLatestUnavailableReason(shown) {
+  const rows = Array.isArray(shown) ? shown : shownEmails();
+  const total = Number.isFinite(state.listTotal) && state.listTotal >= rows.length ? state.listTotal : rows.length;
+  const offset = Number.isFinite(state.listOffset) ? state.listOffset : 0;
+  const paginated = total > rows.length || offset > 0;
+  if (!paginated) return "";
+  const sortBy = state.listSort?.sortBy || "date";
+  const sortDir = state.listSort?.sortDirection || "desc";
+  if (sortBy === "date" && sortDir === "desc" && offset === 0) return "";
+  return "Switch to page 1 sorted by Date (newest first) to keep the latest message.";
+}
+
+function selectSenderKeepLatest() {
+  const unavailable = senderKeepLatestUnavailableReason();
+  if (unavailable) {
+    commitSelection(clearListSelection());
+    showStatus(unavailable);
+    return;
+  }
+  const eligible = senderFilterEligibleRows();
+  if (eligible.length <= 1) {
+    commitSelection(clearListSelection());
+    showStatus(eligible.length === 1 ? "Only 1 message from this sender in this view." : "No removable messages from this sender in this view.");
+    return;
+  }
+  let latest = eligible[0];
+  let latestTs = senderRowTimestamp(latest);
+  for (let i = 1; i < eligible.length; i += 1) {
+    const row = eligible[i];
+    const ts = senderRowTimestamp(row);
+    if (ts > latestTs || (ts === latestTs && compareSenderRowIds(row.id, latest.id) > 0)) {
+      latest = row;
+      latestTs = ts;
+    }
+  }
+  const ids = eligible.filter((row) => row.id !== latest.id).map((row) => String(row.id));
+  commitSelection({ ids, anchor: ids[0] || "" });
+}
+
+function selectSenderKeepUnread() {
+  const eligible = senderFilterEligibleRows();
+  if (!eligible.length) {
+    commitSelection(clearListSelection());
+    showStatus("No removable messages from this sender in this view.");
+    return;
+  }
+  const ids = eligible.filter((row) => !row.unread).map((row) => String(row.id));
+  if (!ids.length) {
+    commitSelection(clearListSelection());
+    showStatus(`All ${eligible.length} messages from this sender are unread.`);
+    return;
+  }
+  commitSelection({ ids, anchor: ids[0] || "" });
+}
+
+function placeSenderFilterBar(bar) {
+  const windowLayout = typeof effectiveMailViewLayout === "function" && effectiveMailViewLayout() === "window";
+  const messages = $("messages");
+  const listHead = $("list-head");
+  const selectionBar = $("selection-bar");
+  const parent = windowLayout ? messages : listHead;
+  if (!parent) return;
+  if (selectionBar && selectionBar.parentElement === parent) {
+    if (bar.nextElementSibling !== selectionBar) parent.insertBefore(bar, selectionBar);
+    return;
+  }
+  if (windowLayout) {
+    if (bar.parentElement !== messages) messages.appendChild(bar);
+    return;
+  }
+  if (bar.parentElement !== listHead) {
+    const anchor = $("recipient-filter");
+    if (anchor && anchor.parentElement === listHead) listHead.insertBefore(bar, anchor);
+    else listHead.appendChild(bar);
+  }
+}
+
+function paintSenderFilterBar(shown) {
+  const bar = $("sender-filter-bar");
+  if (!bar) return;
+  const sender = activeSenderFilter();
+  placeSenderFilterBar(bar);
+  if (!sender) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const rows = Array.isArray(shown) ? shown : [];
+  const total = Number.isFinite(state.listTotal) && state.listTotal >= rows.length ? state.listTotal : rows.length;
+  const label = $("sender-filter-label");
+  const eligible = senderFilterEligibleRows();
+  const keepLatestReason = senderKeepLatestUnavailableReason(rows);
+  if (label) {
+    const base = total > rows.length
+      ? `From: ${sender} (showing ${rows.length} of ${total})`
+      : `From: ${sender} (${total})`;
+    label.textContent = keepLatestReason ? `${base} — ${keepLatestReason}` : base;
+  }
+  const keepLatest = $("sender-keep-latest");
+  if (keepLatest) {
+    keepLatest.disabled = eligible.length <= 1 || !!keepLatestReason;
+    if (keepLatestReason) keepLatest.title = keepLatestReason;
+    else keepLatest.removeAttribute("title");
+  }
+  const keepUnread = $("sender-keep-unread");
+  if (keepUnread) keepUnread.disabled = eligible.length === 0;
 }
 
 function hasFilesAvailable() {
@@ -10047,13 +10259,32 @@ function readNavCollapsed() {
 }
 
 const ROW_ICON = {
-  "Mark read": "M4 11h16v8H4v-8Zm0 0 8 5 8-5M4 11 12 5l8 6",
-  "Mark unread": "M4 7h16v11H4V7Zm0 0 8 6 8-6",
-  Delete: "M5 7h14M9.5 7V4.5h5V7M7 7l1 13h8l1-13",
-  Reply: "M9 17 4 12 9 7M20 18v-2a4 4 0 0 0-4-4H4",
-  "Reply All": "M8 17 3 12 8 7M13 17 8 12 13 7M21 18v-2a4 4 0 0 0-4-4H8",
-  Forward: ["M15 14 20 9 15 4", "M4 20v-7a4 4 0 0 1 4-4h12"],
-  "Undo send": "M3 12a9 9 0 1 0 2.5-6.3M3 4v6h6",
+  "Mark read": { icon: "mail ico-mail-open", parts: [
+    { d: "M4 11h16v8H4v-8Zm0 0 8 5 8-5", cls: "ico-body" },
+    { d: "M4 11 12 5l8 6", cls: "ico-flap" },
+  ] },
+  "Mark unread": { icon: "mail", parts: [
+    { d: "M4 7h16v11H4V7Z", cls: "ico-body" },
+    { d: "M4 7l8 6 8-6", cls: "ico-flap" },
+  ] },
+  Delete: { icon: "trash", parts: [
+    { d: "M5 7h14M9.5 7V4.5h5V7", cls: "ico-lid" },
+    { d: "M7 7l1 13h8l1-13", cls: "ico-bin" },
+  ] },
+  Reply: { icon: "reply", parts: [
+    { d: "M9 17 4 12 9 7M20 18v-2a4 4 0 0 0-4-4H4", cls: "ico-arrow-main" },
+  ] },
+  "Reply All": { icon: "reply-all", parts: [
+    { d: "M8 17 3 12 8 7", cls: "ico-arrow-lead" },
+    { d: "M13 17 8 12 13 7M21 18v-2a4 4 0 0 0-4-4H8", cls: "ico-arrow-main" },
+  ] },
+  Forward: { icon: "forward", parts: [
+    { d: "M15 14 20 9 15 4", cls: "ico-arrow-main" },
+    { d: "M4 20v-7a4 4 0 0 1 4-4h12", cls: "ico-shaft" },
+  ] },
+  "Undo send": { icon: "refresh ico-refresh-ccw", parts: [
+    { d: "M3 12a9 9 0 1 0 2.5-6.3M3 4v6h6", cls: "ico-arcs" },
+  ] },
 };
 
 function rowIcon(label) {
@@ -10063,15 +10294,19 @@ function rowIcon(label) {
   svg.setAttribute("height", "16");
   svg.setAttribute("aria-hidden", "true");
   const spec = ROW_ICON[label];
-  const paths = Array.isArray(spec) ? spec : [spec || ""];
-  for (const d of paths) {
+  if (spec && typeof spec === "object" && spec.icon) {
+    svg.setAttribute("class", "ico ico-" + spec.icon);
+  }
+  const parts = spec && Array.isArray(spec.parts) ? spec.parts : [{ d: spec || "", cls: "" }];
+  for (const part of parts) {
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    if (part.cls) path.setAttribute("class", "ico-p " + part.cls);
     path.setAttribute("fill", "none");
     path.setAttribute("stroke", "currentColor");
     path.setAttribute("stroke-width", "1.8");
     path.setAttribute("stroke-linecap", "round");
     path.setAttribute("stroke-linejoin", "round");
-    path.setAttribute("d", d);
+    path.setAttribute("d", part.d);
     svg.appendChild(path);
   }
   return svg;
@@ -10649,6 +10884,7 @@ function selectionMoveMessages(rows = selectedMessages()) {
 }
 
 function withSelectionMembers(email) {
+  if (typeof activeSenderFilter === "function" && activeSenderFilter()) return Object.assign({}, email, { members: [] });
   const members = [];
   if (state.prefs.conversation !== false && email) {
     const threadId = String(email.threadId || "");
@@ -11024,7 +11260,7 @@ function paintSearchCoverage(shown) {
   $("list-filter").placeholder = state.query ? "Filter returned results" : state.outbox ? "Filter loaded Outbox"
     : accountDraftsFolder() ? "Filter drafts by To or text" : "Filter downloaded view";
   $("list-filter").setAttribute("aria-label", $("list-filter").placeholder);
-  $("list-coverage").hidden = !state.query && !filter && !activeRecipientFilter() && !state.hasFilesOnly;
+  $("list-coverage").hidden = !state.query && !filter && !activeRecipientFilter() && !activeSenderFilter() && !state.hasFilesOnly;
   const chip = $("filter-chip");
   chip.hidden = !filter;
   chip.textContent = "Filter: " + filter + " × Clear filter";
@@ -11048,7 +11284,7 @@ function selectionScopeCopy(messages, source) {
 }
 
 async function reviewedRemoval(messages, kind) {
-  const planned = bulkRemovalCalls(messages, kind, state.prefs.conversation);
+  const planned = bulkRemovalCalls(messages, kind, activeSenderFilter() ? false : state.prefs.conversation);
   const affected = new Map(messages.map((row) => [row.id, row]));
   let expanded = false;
   for (const spec of planned) {
@@ -11092,6 +11328,7 @@ function renderList() {
   const shown = shownEmails();
   visibleMessageRows.clear();
   paintSearchCoverage(shown);
+  paintSenderFilterBar(shown);
   const keys = new Set(shown.map(email => email.accountId + "\0" + email.id));
   const focusedStarRow = document.activeElement?.closest?.(".row-star-overlay")?.parentElement;
   let returnStarFocus = false;
@@ -11307,14 +11544,23 @@ const SUGGEST_ICON = [
 ];
 
 const READER_ICON = {
-  reply: "M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z",
-  "reply-all": "M7 8V5l-7 7 7 7v-3l-4-4 4-4zm6 1V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z",
-  forward: "M14 9V5l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11z",
-  star: "m12 3.2 2.47 5.01 5.53.8-4 3.9.94 5.5L12 15.9l-4.94 2.51.94-5.5-4-3.9 5.53-.8L12 3.2z",
-  archive: "M4 4h16v3H4V4zm1 5h14v10H5V9zm4 2v2h6v-2H9z",
-  trash: "M9 3h6l1 2h4v2H4V5h4l1-2zm-2 6h10l-.8 12H7.8L7 9zm3 2v8h2v-8H10zm4 0v8h2v-8h-2z",
-  organize: "M3 6h7l2 2h9v11H3V6z",
-  move: "M3 6h7l2 2h9v11H3V6z",
+  reply: { icon: "reply", parts: [{ d: "M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z", cls: "ico-arrow-main" }] },
+  "reply-all": { icon: "reply-all", parts: [
+    { d: "M7 8V5l-7 7 7 7v-3l-4-4 4-4z", cls: "ico-arrow-lead" },
+    { d: "M13 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z", cls: "ico-arrow-main" },
+  ] },
+  forward: { icon: "forward", parts: [{ d: "M14 9V5l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11z", cls: "ico-arrow-main" }] },
+  star: { icon: "star", parts: [{ d: "m12 3.2 2.47 5.01 5.53.8-4 3.9.94 5.5L12 15.9l-4.94 2.51.94-5.5-4-3.9 5.53-.8L12 3.2z", cls: "ico-star-shape" }] },
+  archive: { icon: "archive", parts: [
+    { d: "M4 4h16v3H4V4z", cls: "ico-lid" },
+    { d: "M5 9h14v10H5V9zm4 2v2h6v-2H9z", cls: "ico-box" },
+  ] },
+  trash: { icon: "trash", parts: [
+    { d: "M9 3h6l1 2h4v2H4V5h4l1-2z", cls: "ico-lid" },
+    { d: "M7 9h10l-.8 12H7.8L7 9zm3 2v8h2v-8H10zm4 0v8h2v-8h-2z", cls: "ico-bin" },
+  ] },
+  organize: { icon: "folder", parts: [{ d: "M3 6h7l2 2h9v11H3V6z", cls: "ico-tab" }] },
+  move: { icon: "folder", parts: [{ d: "M3 6h7l2 2h9v11H3V6z", cls: "ico-tab" }] },
 };
 
 const LABEL_ICON = [
@@ -11330,8 +11576,9 @@ function starIcon(filled, size) {
   svg.setAttribute("width", String(size || 16));
   svg.setAttribute("height", String(size || 16));
   svg.setAttribute("aria-hidden", "true");
-  svg.classList.add("star-icon");
+  svg.setAttribute("class", "star-icon ico ico-star");
   const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("class", "ico-p ico-star-shape");
   path.setAttribute("d", STAR_PATH);
   if (filled) {
     path.setAttribute("fill", "currentColor");
@@ -11350,17 +11597,21 @@ function starIcon(filled, size) {
 }
 
 function readerIcon(name) {
-  const d = READER_ICON[name];
-  if (!d) return null;
+  const spec = READER_ICON[name];
+  if (!spec) return null;
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("width", "16");
   svg.setAttribute("height", "16");
   svg.setAttribute("aria-hidden", "true");
-  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  path.setAttribute("fill", "currentColor");
-  path.setAttribute("d", d);
-  svg.appendChild(path);
+  svg.setAttribute("class", "ico ico-" + spec.icon);
+  for (const part of spec.parts) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("class", "ico-p " + part.cls);
+    path.setAttribute("fill", "currentColor");
+    path.setAttribute("d", part.d);
+    svg.appendChild(path);
+  }
   return svg;
 }
 
@@ -11393,7 +11644,7 @@ function localMessageLinkUnavailable(email) {
 
 function openInNewWindowButton(email) {
   return readerButton("open-in-new-window", "Open in new window", () => openSenderReader(email),
-    strokeIcon(["M13 5h6v6", "M19 5l-9 9", "M19 13v6H5V5h6"]));
+    strokeIcon(["M13 5h6v6", "M19 5l-9 9", "M19 13v6H5V5h6"], undefined, { icon: "external", parts: ["ico-arrow", "ico-arrow", "ico-frame"] }));
 }
 
 let sentFollowups;
@@ -11407,12 +11658,12 @@ function liveReaderEmail(email) {
 function renderActions(pane, email) {
   const current = () => liveReaderEmail(email);
   const saveEml = () => readerButton("export-local", "Save EML", () => window.morrowEmlExport.saveSingle(current()),
-    strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"]));
+    strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"], undefined, { icon: "download", parts: ["ico-tray", "ico-arrow", "ico-arrow"] }));
   if (isLocalMail(email)) {
     const bar = document.createElement("div"); bar.className = "reader-actions";
     bar.append(readerButton("star", email.isStarred ? "Unstar" : "Star", () => toggleStar(current()), starIcon(!!email.isStarred)),
       readerButton("move", "Move locally", () => openLocalTransfer([current()], "move")),
-      readerButton("copy-local", "Copy locally", () => openLocalTransfer([current()], "copy"), strokeIcon(["M9 9h12v12H9z", "M5 15H3V3h12v2"])),
+      readerButton("copy-local", "Copy locally", () => openLocalTransfer([current()], "copy"), strokeIcon(["M9 9h12v12H9z", "M5 15H3V3h12v2"], undefined, { icon: "copy", parts: ["ico-front", "ico-back"] })),
       saveEml());
     if (!isReaderWindow()) bar.appendChild(openInNewWindowButton(email));
     bar.appendChild(readerButton("trash", readerDeleteLabel(), () => deleteFromReader(current())));
@@ -11467,19 +11718,19 @@ function renderActions(pane, email) {
   const suggestPending = !!(state.suggestions && state.suggestions.emailId === email.id && state.suggestions.pending);
   const suggest = readerButton("suggest", "Suggest", () => {
     requestReplySuggestions(email);
-  }, strokeIcon(SUGGEST_ICON));
+  }, strokeIcon(SUGGEST_ICON, undefined, { icon: "sparkles", parts: ["ico-spark-main", "ico-spark-a", "ico-spark-a", "ico-spark-b", "ico-spark-b"] }));
   suggest.title = "Suggest a reply";
   suggest.setAttribute("aria-label", "Suggest a reply");
   suggest.setAttribute("aria-busy", suggestPending ? "true" : "false");
   suggest.disabled = suggestPending;
   const summary = readerButton("summary", "Summary", () => { requestMessageSummary(email); },
-    strokeIcon(["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6", "M8 13h8", "M8 17h5"]));
+    strokeIcon(["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6", "M8 13h8", "M8 17h5"], undefined, { icon: "doc", parts: ["ico-page", "ico-page", "ico-line-1", "ico-line-2"] }));
   summary.setAttribute("aria-controls", "message-summary");
   const summaryActions = document.createElement("div");
   summaryActions.className = "reader-summary-actions";
   summaryActions.appendChild(summary);
   const timeline = readerButton("timeline", "Timeline", () => timelineView?.open(email),
-    strokeIcon(["M4 3v18", "M8 5h12", "M8 12h9", "M8 19h12"]));
+    strokeIcon(["M4 3v18", "M8 5h12", "M8 12h9", "M8 19h12"], undefined, { icon: "list", parts: ["ico-axis", "ico-line-1", "ico-line-2", "ico-line-3"] }));
   timeline.setAttribute("aria-haspopup", "dialog");
   timeline.setAttribute("aria-controls", "timeline-dialog");
   const forward = readerButton("forward", "Forward", () => openReaderCompose("forward"));
@@ -11535,7 +11786,7 @@ function renderActions(pane, email) {
   bar.append(menus);
   if (email.dsnRedraftAvailable) {
     const review = readerButton("dsn-redraft", "Review delivery report", () => openDsnRedraft(email),
-      strokeIcon(["M3 5h18v14H3z", "M3 6l9 7 9-7", "M12 15v1"]));
+      strokeIcon(["M3 5h18v14H3z", "M3 6l9 7 9-7", "M12 15v1"], undefined, { icon: "alert", parts: ["ico-ring", "ico-ring", "ico-stem"] }));
     review.setAttribute("aria-haspopup", "dialog");
     review.setAttribute("aria-controls", "dsn-redraft");
     bar.appendChild(review);
@@ -11772,7 +12023,7 @@ function renderMessageSummary(pane, email) {
   close.className = "ghost message-summary-close";
   close.setAttribute("aria-label", "Dismiss summary");
   close.title = "Close summary";
-  close.append(strokeIcon(["M18 6L6 18", "M6 6l12 12"]));
+  close.append(strokeIcon(["M18 6L6 18", "M6 6l12 12"], undefined, { icon: "close", parts: ["ico-cross", "ico-cross"] }));
   close.onclick = () => { clearMessageSummary(); paintMessageSummary(state.email); pane.querySelector('[data-action="summary"]')?.focus(); };
   top.append(title, ai, close);
   const status = document.createElement("p");
@@ -11955,7 +12206,7 @@ function appendLabelActions(bar, email) {
   const labels = providerLabelTree(view.folders);
   if (payload.source === "gmail" || payload.provider === "google") {
     if (!labels.some((folder) => folder.editable)) return;
-    const button = readerButton("labels", "Labels", () => openLabelPicker([liveReaderEmail(email)], false), strokeIcon(LABEL_ICON));
+    const button = readerButton("labels", "Labels", () => openLabelPicker([liveReaderEmail(email)], false), strokeIcon(LABEL_ICON, undefined, { icon: "tag", parts: ["ico-body", "ico-body"] }));
     button.title = "Edit Gmail labels";
     button.setAttribute("aria-haspopup", "dialog");
     placeReaderMenu(bar, button, "organize");
@@ -13004,16 +13255,20 @@ function translateIcon() {
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "ico ico-globe");
   const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+  circle.setAttribute("class", "ico-p ico-ring");
   circle.setAttribute("cx", "12");
   circle.setAttribute("cy", "12");
   circle.setAttribute("r", "10");
   const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+  line.setAttribute("class", "ico-p ico-equator");
   line.setAttribute("x1", "2");
   line.setAttribute("y1", "12");
   line.setAttribute("x2", "22");
   line.setAttribute("y2", "12");
   const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("class", "ico-p ico-meridian");
   path.setAttribute("d", "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z");
   svg.append(circle, line, path);
   return svg;
@@ -13900,13 +14155,15 @@ function attachmentIcon(kind) {
     svg.appendChild(node);
   };
   if (kind === "download") {
-    add("path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" });
-    add("polyline", { points: "7 10 12 15 17 10" });
-    add("line", { x1: "12", y1: "15", x2: "12", y2: "3" });
+    svg.setAttribute("class", "ico ico-download");
+    add("path", { class: "ico-p ico-tray", d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" });
+    add("polyline", { class: "ico-p ico-arrow", points: "7 10 12 15 17 10" });
+    add("line", { class: "ico-p ico-arrow", x1: "12", y1: "15", x2: "12", y2: "3" });
   } else if (kind === "chevron") {
     add("polyline", { points: "6 9 12 15 18 9" });
   } else {
-    add("path", { d: "M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" });
+    svg.setAttribute("class", "ico ico-paperclip");
+    add("path", { class: "ico-p ico-clip", d: "M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" });
   }
   return svg;
 }
@@ -14912,6 +15169,16 @@ function rememberUndoItems(items) {
 function undoPopoverOpen() {
   const pop = $("undo-details-popover");
   return !!(pop && pop.hidden === false);
+}
+
+function openPopoverMenu() {
+  if (typeof window === "object" && window && window.morrowCompactMail?.hasOpenPanel?.() === true) return true;
+  if (typeof document !== "object" || !document || typeof document.querySelector !== "function") return false;
+  try {
+    return !!document.querySelector(".compact-menu:popover-open") || !!document.querySelector(":popover-open");
+  } catch {
+    return false;
+  }
 }
 
 function eventInsideUndoDetails(event) {
@@ -16469,7 +16736,7 @@ function noteMailListLoaded(gen) {
 
 function currentMailListScope() {
   return JSON.stringify([state.allInbox, aggregateMailView(), state.outbox, state.accountId, state.folderId, state.query, state.searchAccountId, state.toMeOnly,
-    state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), state.hasFilesOnly]]);
+    state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), activeSenderFilter(), state.hasFilesOnly]]);
 }
 
 function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, useKnownTotal = false) {
@@ -16487,6 +16754,7 @@ function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cach
     hasFilesOnly: state.hasFilesOnly,
     cacheOnly,
     recipientFilter: activeRecipientFilter(),
+    senderFilter: activeSenderFilter(),
     allInbox: state.allInbox,
     aggregateView: aggregateMailView(),
     unreadOnly: state.allInbox && state.allInboxUnreadOnly,
@@ -16519,7 +16787,7 @@ async function loadList(fromNetwork, requestedOffset, options) {
   const scopeChanged = state.listScope !== scope;
   const filterChanged = state.loadedListFilter !== listFilter;
   const currentSortKey = JSON.stringify(state.listSort || null);
-  const unfilteredView = !listFilter && !state.hasFilesOnly && !state.toMeOnly && !state.recipientFilter;
+  const unfilteredView = !listFilter && !state.hasFilesOnly && !state.toMeOnly && !state.recipientFilter && !state.senderFilter;
   state.loadedListFilter = listFilter;
   if (filterChanged) {
     state.listOffset = 0;
@@ -17149,9 +17417,11 @@ function appendFolderMenuItem(menu, item, run) {
 
 const strokeIconCache = new Map();
 
-function strokeIcon(shapes, size) {
+function strokeIcon(shapes, size, meta) {
   const px = String(size || 16);
-  const key = px + "|" + shapes.join("|");
+  const iconCls = meta?.icon || "";
+  const parts = Array.isArray(meta?.parts) ? meta.parts : [];
+  const key = px + "|" + iconCls + "|" + parts.join(",") + "|" + shapes.join("|");
   let template = strokeIconCache.get(key);
   if (!template) {
     template = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -17164,11 +17434,13 @@ function strokeIcon(shapes, size) {
     template.setAttribute("stroke-width", "2");
     template.setAttribute("stroke-linecap", "round");
     template.setAttribute("stroke-linejoin", "round");
-    for (const d of shapes) {
+    if (iconCls) template.setAttribute("class", "ico ico-" + iconCls);
+    shapes.forEach((d, index) => {
       const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      if (parts[index]) path.setAttribute("class", "ico-p " + parts[index]);
       path.setAttribute("d", d);
       template.appendChild(path);
-    }
+    });
     strokeIconCache.set(key, template);
   }
   return template.cloneNode(true);
@@ -18239,6 +18511,16 @@ function openOrganizeMenu(email, x, y, origin, { reader = false, body = null } =
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(context.rows));
   appendMenuAction(menu, "Archive", context.run((rows, current) => contextRemoval(rows, "archive", current)));
   appendEmlExportAction(menu, context.rows, null, context.current);
+  if (!isReaderWindow()) {
+    const senderAddr = bareSenderAddress(email);
+    const localBg = !state.allInbox && state.accountId === LOCAL_ACCOUNT_ID;
+    const senderReason = email.outbox
+      ? "Outbox messages cannot be filtered by sender."
+      : localBg
+        ? "Switch to an account folder or All Account Mail to filter by sender."
+        : senderAddr ? "" : "This message has no sender email address.";
+    appendMenuAction(menu, "More from this sender", context.run(() => applySenderFilter(senderAddr)), senderReason);
+  }
   window.morrowSpamBlock?.appendOrganizeActions?.(menu, email, context, { appendMenuAction });
   if (model.outlook.length) appendMenuAction(menu, "Move in Outlook…", context.run((rows, current) => openContextMove(rows, current, "outlook")));
   if (reader) appendGoogleGroupLeaveAction(menu, email);
@@ -18655,6 +18937,7 @@ function openSelectionMenu(x, y, origin) {
   appendMenuAction(menu, "Move to trash", context.run((rows, current) => contextRemoval(rows, "trash", current)), contextTrashReason(messages));
   appendMenuAction(menu, "Archive", context.run((rows, current) => contextRemoval(rows, "archive", current)));
   appendEmlExportAction(menu, messages, { ids: state.selectedIds.slice(), view: mailboxViewKey() }, context.current);
+  appendSelectionDigestAction(menu, messages, { ids: state.selectedIds.slice(), view: mailboxViewKey() }, context.current);
   if (oneAccount && model.outlook.length) appendMenuAction(menu, "Move in Outlook…", context.run((rows, current) => openContextMove(rows, current, "outlook")));
   appendMenuAction(menu, "Clear selection", () => commitSelection(clearListSelection()));
   if (model.note && !model.add.length && !model.remove.length && !model.outlook.length) {
@@ -18666,14 +18949,14 @@ function openSelectionMenu(x, y, origin) {
   placeMenu(menu, x, y, origin);
 }
 
-function selectionButton(id, label, paths, run) {
+function selectionButton(id, label, paths, run, meta) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "selection-action";
   button.id = id;
   button.setAttribute("aria-label", label);
   button.title = label;
-  button.appendChild(strokeIcon(paths, 15));
+  button.appendChild(strokeIcon(paths, 15, meta));
   const text = document.createElement("span");
   text.textContent = label;
   button.appendChild(text);
@@ -18714,6 +18997,9 @@ function wireSelection() {
     guard(applyRecipientFilter);
   });
   $("recipient-filter-clear")?.addEventListener("click", () => guard(() => applyRecipientFilter(true)));
+  $("sender-keep-latest")?.addEventListener("click", selectSenderKeepLatest);
+  $("sender-keep-unread")?.addEventListener("click", selectSenderKeepUnread);
+  $("sender-filter-clear")?.addEventListener("click", () => guard(() => applySenderFilter("")));
   $("search-dates-clear")?.addEventListener("click", () => {
     clearSearchDateRange();
     state.selectedIds = [];
@@ -18731,28 +19017,28 @@ function wireSelection() {
   const tag = ["M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z", "M7 7h.01"];
   const clear = ["M18 6L6 18", "M6 6l12 12"];
   bar.append(
-    selectionButton("selection-read", "Mark read", mail, () => bulkSetRead(true)),
-    selectionButton("selection-unread", "Mark unread", mail, () => bulkSetRead(false)),
+    selectionButton("selection-read", "Mark read", mail, () => bulkSetRead(true), { icon: "mail ico-mail-open", parts: ["ico-body", "ico-flap"] }),
+    selectionButton("selection-unread", "Mark unread", mail, () => bulkSetRead(false), { icon: "mail", parts: ["ico-body", "ico-flap"] }),
     selectionButton("selection-star", "Star", star, () => {
       const messages = selectedMessages();
       const starred = messages.length > 0 && messages.every((email) => email.isStarred);
       return bulkStar(!starred);
-    }),
-    selectionButton("selection-archive", "Archive", archive, bulkArchive),
-    selectionButton("selection-trash", "Trash", trash, bulkTrash),
-    selectionButton("selection-move", "Move…", [MOVE_FOLDER], () => openSelectionMove("imap")),
-    selectionButton("selection-outlook", "Move in Outlook…", [MOVE_FOLDER], () => openSelectionMove("outlook")),
+    }, { icon: "star", parts: ["ico-star-shape"] }),
+    selectionButton("selection-archive", "Archive", archive, bulkArchive, { icon: "archive", parts: ["ico-box", "ico-lid", "ico-box"] }),
+    selectionButton("selection-trash", "Trash", trash, bulkTrash, { icon: "trash", parts: ["ico-lid", "ico-lid", "ico-bin"] }),
+    selectionButton("selection-move", "Move…", [MOVE_FOLDER], () => openSelectionMove("imap"), { icon: "folder", parts: ["ico-tab"] }),
+    selectionButton("selection-outlook", "Move in Outlook…", [MOVE_FOLDER], () => openSelectionMove("outlook"), { icon: "folder", parts: ["ico-tab"] }),
   );
-  const labels = selectionButton("selection-labels", "Labels", tag, () => openLabelPicker(selectionMoveMessages(), true));
+  const labels = selectionButton("selection-labels", "Labels", tag, () => openLabelPicker(selectionMoveMessages(), true), { icon: "tag", parts: ["ico-body", "ico-body"] });
   labels.hidden = true;
   labels.setAttribute("aria-haspopup", "dialog");
   labels.title = "Edit Gmail labels";
   const table = ["M3 4h18v16H3z", "M3 10h18", "M11 4v16"];
-  bar.append(labels, selectionButton("selection-copy-table", "Copy as table", table, copySelectionAsTable),
+  bar.append(labels, selectionButton("selection-copy-table", "Copy as table", table, copySelectionAsTable, { icon: "format", parts: ["", "ico-table-line", ""] }),
     selectionButton("selection-clear", "Clear", clear, () => {
       if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
       commitSelection(clearListSelection());
-    }));
+    }, { icon: "close", parts: ["ico-cross", "ico-cross"] }));
   const selectAll = $("select-visible");
   if (selectAll) {
     selectAll.addEventListener("change", () => {
@@ -18781,22 +19067,36 @@ function typingInputTarget(target) {
 }
 
 function onSelectionKey(event) {
-  if (state.view !== "mail" || $("mail-view-menu")?.hidden === false) return;
+  if (state.view !== "mail" || isReaderWindow()) return;
+  if ($("mail-view-menu")?.hidden === false || $("mail-column-menu")?.hidden === false) return;
   const menu = $("organize-menu");
   const menuOpen = menu && !menu.hidden;
+  const popoverOpen = undoPopoverOpen() || openPopoverMenu();
   const typing = typingInputTarget(event.target);
   if (event.key === "Escape") {
-    if (menuOpen || document.querySelector("dialog[open]") || document.querySelector("form.reader-find:not([hidden])")) return;
+    if (menuOpen || popoverOpen || document.querySelector("dialog[open]") || document.querySelector("form.reader-find:not([hidden])")) return;
     // Details is a role=dialog popover, not a <dialog>. Close it without clearing the mailbox selection.
-    if (undoPopoverOpen()) return;
-    if (event.target && typeof event.target.closest === "function" && event.target.closest("[role='dialog']")) return;
+    if (event.target && typeof event.target.closest === "function" && event.target.closest("[role='dialog'], [role='menu'], .compact-menu")) return;
     if (selectionShortcut({ key: "Escape" }, typing) !== "clear") return;
     if (!state.selectedIds.length && !state.selectionAnchor) return;
     event.preventDefault();
     commitSelection(clearListSelection());
     return;
   }
-  const blocked = typing || !!event.target?.closest?.("#undo-details-popover, #body-sync")
+  const readerEl = $("reader");
+  const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+  const selNode = sel && sel.anchorNode ? sel.anchorNode : null;
+  const activeEl = typeof document === "object" && document ? document.activeElement : null;
+  const inList = !!event.target?.closest?.("#message-list, .message-row");
+  let readerHasFocusOrSelection = false;
+  if (!inList && readerEl && typeof readerEl.contains === "function") {
+    try {
+      readerHasFocusOrSelection = (selNode && readerEl.contains(selNode)) || (activeEl && readerEl.contains(activeEl));
+    } catch {}
+  }
+  const inReader = !!event.target?.closest?.("#reader") || !!readerHasFocusOrSelection;
+  const blocked = typing || menuOpen || popoverOpen || inReader
+    || !!event.target?.closest?.("#undo-details-popover, #body-sync, [role='dialog'], [role='menu'], .compact-menu")
     || !!document.querySelector("dialog[open]") || state.view !== "mail";
   const shortcut = selectionShortcut({
     key: event.key,
@@ -19235,6 +19535,7 @@ async function selectOutbox() {
   cancelCrossMailboxMoveOnNavigation();
   invalidateReaderOpen();
   state.outbox = true;
+  state.senderFilter = "";
   clearSnoozeExpiryTimer();
   snoozedMode = "";
   state.allInbox = false;
@@ -19271,7 +19572,7 @@ async function selectAggregateMail(view, historyContext = null) {
     && state.allInboxFolder === nextFolder && state.allInboxStarredOnly === starredOnly;
   const hasSearchDate = !!(state.searchDateRange || $("search-date-from")?.value || $("search-date-through")?.value);
   if (staying && state.allInboxUnreadOnly === nextUnread && state.searchAccountId !== LOCAL_ACCOUNT_ID
-      && !historyContext && !state.listFilterError && !hasSearchDate && state.listScope === currentMailListScope()) return;
+      && !historyContext && !state.listFilterError && !state.senderFilter && !hasSearchDate && state.listScope === currentMailListScope()) return;
   checkpointReaderHistory(true);
   if (!state.allInbox) readerHistory?.reset();
   defaultMailSearchScope(null);
@@ -19281,6 +19582,7 @@ async function selectAggregateMail(view, historyContext = null) {
   cancelCrossMailboxMoveOnNavigation();
   const wasBusy = invalidateReaderOpenWasBusy();
   if (!staying) {
+    state.senderFilter = "";
     state.email = null;
     state.thread = [];
     state.selectedIds = [];
@@ -19288,7 +19590,8 @@ async function selectAggregateMail(view, historyContext = null) {
     state.query = "";
     $("search-query").value = "";
     clearListFilterInput();
-  } else if (state.allInboxUnreadOnly !== nextUnread) {
+  } else if (state.allInboxUnreadOnly !== nextUnread || state.senderFilter) {
+    state.senderFilter = "";
     state.selectedIds = [];
     state.selectionAnchor = "";
   }
@@ -19324,7 +19627,7 @@ async function selectFolderFromControl(accountId, folderId) {
   if (sameFolder && loadedFolderListGen === listGen && state.listScope === currentMailListScope()) {
     const hasSearch = state.query || $("search-query").value || state.searchDateRange
       || $("search-date-from")?.value || $("search-date-through")?.value;
-    const hasFilter = state.loadedListFilter || $("list-filter").value || filterBeforeComposition !== null;
+    const hasFilter = state.loadedListFilter || $("list-filter").value || filterBeforeComposition !== null || state.senderFilter;
     const localSearch = state.searchAccountId === LOCAL_ACCOUNT_ID;
     if (!hasSearch && !hasFilter && localSearch === (accountId === LOCAL_ACCOUNT_ID)
         && !isVirtualMailbox(selectedFolderNode()) && currentFolderSync()?.state !== "error") return;
@@ -19354,7 +19657,8 @@ async function selectFolder(accountId, folderId, reveal = null) {
   state.accountId = accountId;
   defaultMailSearchScope(accountId);
   state.folderId = folderId;
-  if (reveal) {
+  state.senderFilter = "";
+  if (reveal || previous !== accountId) {
     state.hasFilesOnly = false;
     state.toMeOnly = false;
     state.recipientFilter = null;
@@ -19447,6 +19751,7 @@ function restoreReaderHistoryFilters(entry) {
   state.toMeOnly = entry.toMeOnly;
   state.hasFilesOnly = entry.hasFilesOnly;
   state.recipientFilter = entry.recipientFilter;
+  state.senderFilter = "";
   state.listSort = { ...entry.listSort };
   $("list-filter").value = entry.listFilter;
 }
@@ -19766,6 +20071,7 @@ function pumpBodyRefreshes() {
 function acceptBodyAccounts(accounts) {
   const previous = new Map(state.accounts.map(account => [account.id, account.bodyEpoch || 0]));
   state.accounts = Array.isArray(accounts) ? accounts : [];
+  window.morrowSelectionDigest?.pruneRemovedAccounts?.(state.accounts.map(account => account.id));
   if (state.composeMeta) {
     syncComposeCalendarSlots();
     syncComposeReplyScope();
@@ -20044,6 +20350,7 @@ async function applySearch() {
   invalidateReaderOpen();
   const wasOutbox = state.outbox;
   if (query) {
+    state.senderFilter = "";
     if (state.outbox) searchReturnOutbox = true;
     state.outbox = false;
   } else if (searchReturnOutbox) {
@@ -20207,6 +20514,7 @@ function onAccountsUpdated(payload) {
   const accounts = payload && Array.isArray(payload.accounts) ? payload.accounts : null;
   if (accounts) {
     acceptBodyAccounts(accounts);
+    window.morrowSelectionDigest?.pruneRemovedAccounts?.(accounts.map(account => account.id));
     rememberSelection(preferred);
     renderAccounts();
     syncRemove();
@@ -21191,7 +21499,12 @@ function syncComposeActions() {
   for (const id of ["compose-save", "compose-send", "compose-schedule"]) $(id).disabled = !live || locked || !!state.composeIdentityError;
   $("compose-schedule").disabled = !live || locked || !!state.composeIdentityError || !!state.botDraftReview;
   const sendButton = $("compose-send");
-  if (sendButton) sendButton.textContent = sendButtonLabel(state.prefs.scheduleDelay, state.botDraftReview);
+  if (sendButton) {
+    const label = sendButtonLabel(state.prefs.scheduleDelay, state.botDraftReview);
+    const span = sendButton.querySelector?.(".compose-send-label");
+    if (span) span.textContent = label;
+    else sendButton.textContent = label;
+  }
   const sendNow = $("compose-send-now");
   if (sendNow) {
     const offerNow = !state.botDraftReview && scheduleDelayMinutes(state.prefs.scheduleDelay) > 0;
@@ -24183,7 +24496,7 @@ function readerCloseButton() {
   close.dataset.action = "close-reader";
   close.setAttribute("aria-label", "Close");
   close.title = "Close";
-  close.appendChild(strokeIcon(READER_CLOSE_ICON, 16));
+  close.appendChild(strokeIcon(READER_CLOSE_ICON, 16, { icon: "close", parts: ["ico-cross", "ico-cross"] }));
   const text = document.createElement("span");
   text.textContent = "Close";
   close.appendChild(text);
@@ -26048,6 +26361,7 @@ async function removeAccount() {
   endLocalFilterSearch();
   state.accountId = null;
   state.folderId = null;
+  state.senderFilter = "";
   state.query = "";
   const searchQuery = $("search-query");
   if (searchQuery) searchQuery.value = "";
@@ -26323,6 +26637,7 @@ function mailShortcutTarget() {
 function mailShortcutContext(event) {
   const menu = $("organize-menu");
   const top = topOpenDialog();
+  const target = event && event.target;
   let textSelected = false;
   if (typeof window.getSelection === "function") {
     const selection = window.getSelection();
@@ -26333,10 +26648,11 @@ function mailShortcutContext(event) {
   const deleteTargets = selection === null ? (openTarget ? [openTarget] : []) : selection;
   const trashBlocked = typeof contextTrashReason === "function" && deleteTargets.length > 0 && !!contextTrashReason(deleteTargets);
   return {
-    typing: !!editableField(event && event.target),
-    dialog: !!top || undoPopoverOpen() || !!event?.target?.closest?.("#body-sync"),
+    typing: !!editableField(target),
+    dialog: !!top || undoPopoverOpen() || !!target?.closest?.("#body-sync, [role='dialog']"),
     menu: !!(menu && menu.hidden === false) || $("mail-view-menu")?.hidden === false
-      || window.morrowCompactMail?.hasOpenPanel() === true,
+      || $("mail-column-menu")?.hidden === false || openPopoverMenu()
+      || !!target?.closest?.("[role='menu'], .compact-menu"),
     topDialog: top && top.id ? top.id : "",
     composeWindow: typeof isComposeWindow === "function" && isComposeWindow(),
     translateWindow: typeof isTranslateWindow === "function" && isTranslateWindow(),
@@ -26542,7 +26858,9 @@ function cliCopyIcon() {
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "ico ico-copy");
   const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+  rect.setAttribute("class", "ico-p ico-front");
   rect.setAttribute("x", "9");
   rect.setAttribute("y", "9");
   rect.setAttribute("width", "13");
@@ -26550,6 +26868,7 @@ function cliCopyIcon() {
   rect.setAttribute("rx", "2");
   rect.setAttribute("ry", "2");
   const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("class", "ico-p ico-back");
   path.setAttribute("d", "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1");
   svg.append(rect, path);
   return svg;
@@ -27148,16 +27467,35 @@ function composeHasRecipient() {
 function remoteImageSrcs(html) {
   const source = String(html || "");
   const remoteUrl = (value) => {
-    const clean = String(value || "").replace(/\s+/g, "").trim();
-    return /^https?:\/\/[^/?#\s"'<>\\]+(?:[/?#][^\s"'<>]*)?$/i.test(clean) ? clean : "";
+    const raw = String(value || "");
+    let start = 0;
+    let end = raw.length;
+    while (start < end && raw.charCodeAt(start) === 32) start += 1;
+    while (end > start && raw.charCodeAt(end - 1) === 32) end -= 1;
+    const v = start === 0 && end === raw.length ? raw : raw.slice(start, end);
+    if (!v || v.length > 2000 || /[\u0000-\u001f\u007f]/.test(v)) return "";
+    const match = v.match(/^(https?:\/\/[^/?#\s"'<>\\]+)([/?#][^"'<>]*)?$/i);
+    if (!match) return "";
+    const tail = match[2] ? match[2].replace(/ /g, "%20") : "";
+    if (/\s/.test(tail)) return "";
+    const normalized = match[1] + tail;
+    if (normalized.length > 2000) return "";
+    const UrlCtor = (typeof window === "object" && window && window.URL) || (typeof globalThis === "object" && globalThis && globalThis.URL);
+    if (typeof UrlCtor === "function") {
+      try {
+        const parsed = new UrlCtor(normalized);
+        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname && !/^\.+$/.test(parsed.hostname)) return normalized;
+      } catch {}
+      return "";
+    }
+    const host = match[1].replace(/^https?:\/\//i, "").replace(/:\d+$/, "");
+    return host && !/^\.+$/.test(host) ? normalized : "";
   };
   const cssRemoteUrls = (css, seen, out) => {
     const cleanCss = String(css || "").replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "");
     const urlRe = /url\(\s*(?:"([^"<>]*)"|'([^'<>]*)'|([^\s)'"<>]+))\s*\)/gi;
     for (const match of cleanCss.matchAll(urlRe)) {
-      const raw = String(match[1] ?? match[2] ?? match[3] ?? "").trim();
-      if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) continue;
-      const src = /^https?:\/\/[^/?#\s"'<>\\]+(?:[/?#][^\s"'<>]*)?$/i.test(raw) ? raw : "";
+      const src = remoteUrl(match[1] ?? match[2] ?? match[3] ?? "");
       if (src && !seen.has(src)) {
         out.push({ src, alt: "" });
         seen.add(src);
@@ -28747,6 +29085,10 @@ function showAgentTab(name) {
   }
   $("agent-skill-chips").hidden = name !== "home";
   $("agent-safety-review").hidden = name !== "home";
+  const manageSkills = $("agent-manage-skills");
+  if (manageSkills) manageSkills.hidden = name === "tools";
+  const triageBtn = $("agent-triage");
+  if (triageBtn) triageBtn.hidden = name === "tools";
   const actionSurface = $("agent-actions-surface");
   if (actionSurface) actionSurface.hidden = name !== "home";
   // Switching sections should never scroll two competing containers.
@@ -31693,11 +32035,19 @@ function followButton(follow, draft) {
 
 const agentSuggestionSurfaces = new Map();
 
+function syncAgentResultVisibility() {
+  const root = $("agent-result");
+  if (root) root.hidden = !root.childElementCount;
+}
+
 function paintSkillBlocks(root, data) {
   if (!root) return;
   if (root.isConnected) agentSuggestionSurfaces.set(root, { kind: "skill", data });
   root.replaceChildren();
-  if (!data || data.accepted === false) return;
+  if (!data || data.accepted === false) {
+    if (root.id === "agent-result") syncAgentResultVisibility();
+    return;
+  }
   for (const block of skillBlocks(data)) {
     const wrap = document.createElement("div");
     wrap.className = "skill-block";
@@ -31744,6 +32094,7 @@ function paintSkillBlocks(root, data) {
     root.appendChild(row);
   }
   paintProposals(root, data.proposals, true);
+  if (root.id === "agent-result") syncAgentResultVisibility();
 }
 
 const agentProposalDisclaimer = "Having no pending proposals only means no folder or label moves are waiting for confirmation. Important mail may still be in your inbox.";
@@ -31765,6 +32116,11 @@ function paintProposals(root, proposals, append) {
   const pending = pendingMoveProposals(proposals);
   const visible = pending.filter(item => !suggestionSuppressed(item.labelName || "Filing"));
   const rows = filter ? pending.filter(item => item.runId === filter) : visible;
+  if (agentReview && filter && !rows.length && pending.length > 0) {
+    activeProposalRunFilter = "";
+    paintProposals(root, proposals, append);
+    return;
+  }
   const runLabel = (runId) => {
     if (!agentReview || !runId) return "";
     const run = latestAgentRuns.find(item => item.id === runId);
@@ -31781,7 +32137,7 @@ function paintProposals(root, proposals, append) {
   if (!append) root.replaceChildren();
   if (filter) {
     const banner = document.createElement("div");
-    banner.className = "row";
+    banner.className = "row proposal-filter-bar";
     const label = document.createElement("p");
     label.className = "hint";
     label.textContent = filterLabel ? `Pending proposals for ${filterLabel}` : "Pending proposals for this run";
@@ -31897,10 +32253,19 @@ function setAgentSkillStatus(text, isError, payload = null) {
 }
 
 const AGENT_ICON = {
-  open: ["M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", "M22 6l-10 7L2 6"],
-  done: ["M20 6 9 17l-5-5"],
-  dismiss: ["M18 6 6 18", "M6 6l12 12"],
-  draft: ["M12 20h9", "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"],
+  open: { icon: "mail", parts: [
+    { d: "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", cls: "ico-body" },
+    { d: "M22 6l-10 7L2 6", cls: "ico-flap" },
+  ] },
+  done: { icon: "check", parts: [{ d: "M20 6 9 17l-5-5", cls: "ico-tick" }] },
+  dismiss: { icon: "close", parts: [
+    { d: "M18 6 6 18", cls: "ico-cross" },
+    { d: "M6 6l12 12", cls: "ico-cross" },
+  ] },
+  draft: { icon: "pen", parts: [
+    { d: "M12 20h9", cls: "ico-line" },
+    { d: "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z", cls: "ico-nib" },
+  ] },
   attachment: ["M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"],
 };
 
@@ -31909,7 +32274,14 @@ const agentPendingReads = new Map();
 
 function iconShapes(spec) {
   if (!spec) return [];
-  return Array.isArray(spec) ? spec : [spec];
+  if (Array.isArray(spec)) return spec;
+  if (typeof spec === "object" && Array.isArray(spec.parts)) return spec.parts.map(part => part.d);
+  return [spec];
+}
+
+function iconMeta(spec) {
+  if (!spec || typeof spec !== "object" || !spec.icon) return null;
+  return { icon: spec.icon, parts: Array.isArray(spec.parts) ? spec.parts.map(part => part.cls) : [] };
 }
 
 function agentIconSpec(action) {
@@ -31934,7 +32306,7 @@ function agentActionButton(action, label, run) {
   button.setAttribute("aria-label", label);
   button.title = label;
   const spec = agentIconSpec(action);
-  if (spec) button.appendChild(strokeIcon(iconShapes(spec), 16));
+  if (spec) button.appendChild(strokeIcon(iconShapes(spec), 16, iconMeta(spec)));
   const text = document.createElement("span");
   text.textContent = label;
   button.appendChild(text);
@@ -31969,7 +32341,7 @@ function styleFollowButton(follow) {
   button.classList.add("agent-action");
   const kind = follow && follow.kind === "draft" ? "draft" : follow && follow.kind === "flag-attachment" ? "attachment" : "open";
   const spec = kind === "open" ? AGENT_ICON.open : AGENT_ICON[kind];
-  if (spec) button.prepend(strokeIcon(iconShapes(spec), 16));
+  if (spec) button.prepend(strokeIcon(iconShapes(spec), 16, iconMeta(spec)));
   return button;
 }
 
@@ -32080,6 +32452,7 @@ function paintStoredRun(run) {
       }
       root.appendChild(block);
     }
+    syncAgentResultVisibility();
     return;
   }
   paintSkillBlocks(root, {
@@ -32097,13 +32470,6 @@ function paintStoredRun(run) {
 
 function paintHistory(root, runs, proposals) {
   if (!root) return;
-  if (!$("agent-history-disclaimer")) {
-    const hint = document.createElement("p");
-    hint.id = "agent-history-disclaimer";
-    hint.className = "hint";
-    hint.textContent = agentProposalDisclaimer;
-    root.after(hint);
-  }
   const rows = Array.isArray(runs) ? runs.filter(run => run && typeof run === "object" && !Array.isArray(run)) : [];
   if (!rows.length) {
     const note = document.createElement("p");
@@ -32140,7 +32506,10 @@ function paintHistory(root, runs, proposals) {
         header.appendChild(chip);
       }
       const summary = historyLine(run) || "Run";
-      button.append(header, document.createTextNode(summary));
+      const summaryLine = document.createElement("span");
+      summaryLine.className = "history-summary";
+      summaryLine.textContent = summary;
+      button.append(header, summaryLine);
       button.addEventListener("click", () => {
         if (meta.outcome === "Not started") {
           setAgentSkillStatus(summary, run.reason !== "unchanged_cache", run);
@@ -32177,6 +32546,10 @@ function paintHistory(root, runs, proposals) {
 }
 
 function paintAgentHistory(data) {
+  if (
+    (Array.isArray(data?.runs) && data.runs !== latestAgentRuns) ||
+    (Array.isArray(data?.proposals) && data.proposals !== latestAgentProposals)
+  ) agentHistoryGen += 1;
   if (Array.isArray(data?.runs)) latestAgentRuns = data.runs;
   if (Array.isArray(data?.proposals)) {
     latestAgentProposals = data.proposals;
@@ -32191,7 +32564,10 @@ function paintAgentHistory(data) {
 }
 
 async function refreshAgentHistory() {
-  paintAgentHistory(await call("nativeAgent:history"));
+  const gen = ++agentHistoryGen;
+  const data = await call("nativeAgent:history");
+  if (gen !== agentHistoryGen) return;
+  paintAgentHistory(data);
   paintThread();
 }
 
@@ -32348,8 +32724,50 @@ function onScheduleFired(payload) {
   Promise.all([loadBrainSkills(), loadStudio()]).catch(() => {});
 }
 
+function appendUnifiedSkillActions(actions, row, mode, surface, makeManageButton) {
+  const skillId = skillIdOf(row);
+  if (!actions || !skillId) return;
+  const name = (row && typeof row === "object" ? String(row.name || row.title || "").trim() : "") || skillName(row) || skillLine(row) || "Skill";
+  const custom = !!(row && row.custom === true);
+  if (mode === "install") {
+    const install = skillActionButton("primary", "install", false);
+    install.textContent = "Install";
+    install.setAttribute("aria-label", "Install " + name);
+    install.addEventListener("click", () => {
+      installBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
+    });
+    actions.appendChild(install);
+  } else {
+    const run = skillActionButton("primary", "run", brainSkillBusy || !!dryRunSkillState.reqId);
+    run.textContent = "Run";
+    run.setAttribute("aria-label", "Run " + name);
+    run.addEventListener("click", () => {
+      runBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
+    });
+    actions.appendChild(run);
+    actions.appendChild(makeDryRunButton(row, name, skillId));
+  }
+  if (surface === "list") {
+    const manage = typeof makeManageButton === "function" ? makeManageButton() : (() => {
+      const btn = skillActionButton("ghost", "manage", false);
+      btn.textContent = "Manage";
+      btn.setAttribute("aria-label", "Manage " + name);
+      btn.addEventListener("click", () => openBrainSkillDialog(row, mode));
+      return btn;
+    })();
+    actions.appendChild(manage);
+  } else if (mode !== "install") {
+    const remove = skillActionButton("ghost", "remove", brainSkillBusy || !!dryRunSkillState.reqId);
+    remove.textContent = custom ? "Delete" : "Remove";
+    remove.setAttribute("aria-label", (custom ? "Delete " : "Remove ") + name);
+    remove.addEventListener("click", () => {
+      removeBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
+    });
+    actions.appendChild(remove);
+  }
+}
+
 function paintSkillList(root, rows, empty, mode) {
-  const previous = new Map([...root.children].filter((row) => row.dataset.skillId).map((row) => [row.dataset.skillId, row]));
   const rendered = [];
   if (!rows.length) {
     root.replaceChildren();
@@ -32363,11 +32781,6 @@ function paintSkillList(root, rows, empty, mode) {
     const name = skillName(row) || "Skill";
     const detail = skillDetail(row);
     const skillId = skillIdOf(row);
-    const retained = previous.get(skillId);
-    if (retained && keepSkillSchedule(retained)) {
-      rendered.push(retained);
-      continue;
-    }
     const wrap = document.createElement("div");
     wrap.className = "studio-row";
     if (skillId) wrap.dataset.skillId = skillId;
@@ -32383,16 +32796,27 @@ function paintSkillList(root, rows, empty, mode) {
       hint.textContent = detail;
       copy.appendChild(hint);
     }
+    const chips = document.createElement("div");
+    chips.className = "studio-chips";
     if (row && row.custom === true) {
-      const kind = document.createElement("p");
-      kind.className = "hint";
-      kind.textContent = "Custom skill. Saved on this computer.";
-      copy.appendChild(kind);
+      const customChip = document.createElement("span");
+      customChip.className = "brain-skill-chip is-custom";
+      customChip.textContent = "Custom";
+      chips.appendChild(customChip);
     }
-    const modeLine = document.createElement("p");
-    modeLine.className = "hint";
-    modeLine.textContent = runModeLabel(row);
-    if (modeLine.textContent) copy.appendChild(modeLine);
+    const chipInfo = skillStatusChip(row, mode);
+    const chip = document.createElement("span");
+    chip.className = "brain-skill-chip" + (chipInfo.tone ? " is-" + chipInfo.tone : "");
+    chip.textContent = chipInfo.label;
+    chips.appendChild(chip);
+    copy.appendChild(chips);
+    const lastError = row && typeof row === "object" ? String(row.lastError || "").trim() : "";
+    if (lastError) {
+      const errLine = document.createElement("p");
+      errLine.className = "hint";
+      errLine.textContent = "Last run: " + lastError;
+      copy.appendChild(errLine);
+    }
     wrap.appendChild(copy);
     if (!skillId) {
       rendered.push(wrap);
@@ -32400,39 +32824,8 @@ function paintSkillList(root, rows, empty, mode) {
     }
     const actions = document.createElement("div");
     actions.className = "studio-actions";
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = mode === "install" ? "ghost" : "primary";
-    button.textContent = mode === "install" ? "Install" : "Run";
-    button.setAttribute("aria-label", (mode === "install" ? "Install " : "Run ") + name);
-    button.addEventListener("click", () => {
-      const action = mode === "install" ? installBrainSkill(row) : runBrainSkill(row);
-      action.catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-    });
-    actions.appendChild(button);
-    if (mode === "run") {
-      if (row && row.custom === true) {
-        const edit = document.createElement("button");
-        edit.type = "button";
-        edit.className = "ghost";
-        edit.textContent = "Edit";
-        edit.setAttribute("aria-label", "Edit " + name);
-        edit.addEventListener("click", () => openBrainSkillDialog(row, "run"));
-        actions.appendChild(edit);
-      }
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "ghost";
-      const custom = row && row.custom === true;
-      remove.textContent = custom ? "Delete" : "Remove";
-      remove.setAttribute("aria-label", (custom ? "Delete " : "Remove ") + name);
-      remove.addEventListener("click", () => {
-        removeBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      actions.appendChild(remove);
-    }
+    appendUnifiedSkillActions(actions, row, mode, "list");
     wrap.appendChild(actions);
-    if (mode === "run") appendSkillSchedule(wrap, row);
     rendered.push(wrap);
   }
   const wanted = new Set(rendered);
@@ -32497,28 +32890,13 @@ function paintBrainSkillList(root, rows, empty, mode) {
     });
     const actions = document.createElement("div");
     actions.className = "row brain-skill-actions";
-    if (mode === "install") {
-      const install = skillActionButton("primary", "install", false);
-      install.textContent = "Install";
-      install.setAttribute("aria-label", "Install " + title.textContent);
-      install.addEventListener("click", () => {
-        installBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      actions.appendChild(install);
-    } else {
-      const run = skillActionButton("primary", "run", brainSkillBusy);
-      run.textContent = "Run";
-      run.setAttribute("aria-label", "Run " + title.textContent);
-      run.addEventListener("click", () => {
-        runBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      actions.appendChild(run);
-    }
-    const manage = skillActionButton("ghost", "manage", false);
-    manage.textContent = "Manage";
-    manage.setAttribute("aria-label", "Manage " + title.textContent);
-    manage.addEventListener("click", () => openBrainSkillDialog(row, mode));
-    actions.appendChild(manage);
+    appendUnifiedSkillActions(actions, row, mode, "list", () => {
+      const manage = skillActionButton("ghost", "manage", false);
+      manage.textContent = "Manage";
+      manage.setAttribute("aria-label", "Manage " + title.textContent);
+      manage.addEventListener("click", () => openBrainSkillDialog(row, mode));
+      return manage;
+    });
     card.appendChild(actions);
     root.appendChild(card);
   }
@@ -32570,10 +32948,8 @@ function paintBrainSkillDialog(row, mode) {
   const detail = $("brain-skill-dialog-detail");
   const description = row && typeof row === "object" ? String(row.description || "").trim() : "";
   if (detail) {
-    detail.textContent = custom
-      ? "Custom skill. Stored on this computer and kept across app updates. Nothing is sent."
-      : description;
-    detail.hidden = custom ? false : !description;
+    detail.textContent = description || (custom ? "Custom skill saved on this computer." : "");
+    detail.hidden = !detail.textContent;
   }
   const modeLine = $("brain-skill-dialog-mode");
   if (modeLine) modeLine.textContent = mode === "install" ? "This skill is in the library until you install it." : runModeLabel(row);
@@ -32584,29 +32960,7 @@ function paintBrainSkillDialog(row, mode) {
   const actions = $("brain-skill-dialog-actions");
   if (actions) {
     actions.replaceChildren();
-    if (mode === "install") {
-      const install = skillActionButton("primary", "install", false);
-      install.textContent = "Install";
-      install.setAttribute("aria-label", "Install " + name);
-      install.addEventListener("click", () => {
-        installBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      actions.appendChild(install);
-    } else {
-      const run = skillActionButton("primary", "run", brainSkillBusy);
-      run.textContent = "Run";
-      run.setAttribute("aria-label", "Run " + name);
-      run.addEventListener("click", () => {
-        runBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      const remove = skillActionButton("ghost", "remove", brainSkillBusy);
-      remove.textContent = custom ? "Delete" : "Remove";
-      remove.setAttribute("aria-label", (custom ? "Delete " : "Remove ") + name);
-      remove.addEventListener("click", () => {
-        removeBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
-      });
-      actions.append(run, remove);
-    }
+    appendUnifiedSkillActions(actions, row, mode, "dialog");
   }
   const schedule = $("brain-skill-dialog-schedule");
   if (schedule) {
@@ -32882,18 +33236,281 @@ async function showStoredRun(run) {
   paintStoredRun(run);
 }
 
+let dryRunSkillState = { reqId: "", skillId: "" };
+
+function makeDryRunReqId() {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return "dry-" + crypto.randomUUID();
+    }
+  } catch { /* fallback below */ }
+  return "dry-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+}
+
+function makeDryRunButton(row, name, skillId) {
+  const isActive = !!dryRunSkillState.skillId && dryRunSkillState.skillId === skillId;
+  const button = skillActionButton("ghost", "dry-run", brainSkillBusy || (!!dryRunSkillState.skillId && !isActive));
+  button.dataset.skillId = skillId;
+  button.dataset.skillName = name;
+  button.textContent = isActive ? "Cancel test" : "Test run";
+  button.setAttribute("aria-label", (isActive ? "Cancel test run for " : "Test run ") + name);
+  if (isActive) button.classList.add("is-active");
+  button.addEventListener("click", () => {
+    dryRunBrainSkill(row).catch((error) => setSkillStatus(error instanceof Error ? error.message : String(error), true));
+  });
+  return button;
+}
+
+function syncDryRunButtons() {
+  const activeId = dryRunSkillState.skillId || "";
+  for (const button of document.querySelectorAll("[data-skill-action='dry-run']")) {
+    const rowId = button.dataset.skillId || "";
+    const isActive = !!activeId && rowId === activeId;
+    const label = button.dataset.skillName || "skill";
+    button.textContent = isActive ? "Cancel test" : "Test run";
+    button.setAttribute("aria-label", (isActive ? "Cancel test run for " : "Test run ") + label);
+    button.disabled = brainSkillBusy || (!!activeId && !isActive);
+    button.classList.toggle("is-active", isActive);
+  }
+  for (const button of document.querySelectorAll("[data-skill-action='run'], [data-skill-action='remove']")) {
+    button.disabled = brainSkillBusy || !!activeId;
+  }
+}
+
+function dryRunTargetContainers(skillId) {
+  const targets = [$("brain-skill-result"), $("agent-result")];
+  const dialog = $("brain-skill-dialog");
+  if (dialog && dialog.open && brainSkillDialogId === skillId) {
+    targets.push($("brain-skill-dialog-result"));
+  }
+  return targets.filter(Boolean);
+}
+
+function clearDryRunPreview(root) {
+  if (!root) return;
+  const existing = root.querySelector(":scope > .dry-run-preview");
+  if (existing) existing.remove();
+  if (root.id === "agent-result") syncAgentResultVisibility();
+}
+
+function paintDryRunPreview(root, data) {
+  if (!root) return;
+  root.replaceChildren();
+  if (!data) {
+    if (root.id === "agent-result") syncAgentResultVisibility();
+    return;
+  }
+  if (root.id === "agent-result") root.hidden = false;
+  const wrap = document.createElement("section");
+  wrap.className = "dry-run-preview";
+  wrap.setAttribute("role", "region");
+  wrap.setAttribute("aria-label", "Dry-run preview");
+
+  const head = document.createElement("div");
+  head.className = "dry-run-head";
+  const title = document.createElement("strong");
+  title.textContent = "Dry-run preview · " + String(data.name || data.title || "Skill");
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.className = "ghost";
+  dismiss.textContent = "Dismiss preview";
+  dismiss.addEventListener("click", () => clearDryRunPreview(root));
+  head.append(title, dismiss);
+  wrap.appendChild(head);
+
+  if (data.status === "cancelled" || data.reason === "cancelled") {
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = "Test run cancelled. Nothing was saved or changed.";
+    wrap.appendChild(note);
+    root.appendChild(wrap);
+    return;
+  }
+
+  if (data.accepted === false) {
+    const err = document.createElement("p");
+    err.className = "hint dry-run-error";
+    err.textContent = String(data.error || "Test run could not start. Nothing was saved or changed.");
+    wrap.appendChild(err);
+    if (isAutomaticProcessingPrompt(data, data.error)) {
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "ghost";
+      openBtn.textContent = "Open AI Settings";
+      openBtn.addEventListener("click", () => {
+        openAiAutomaticSettings().catch((e) => showStatus(e instanceof Error ? e.message : String(e), true));
+      });
+      wrap.appendChild(openBtn);
+    }
+    root.appendChild(wrap);
+    return;
+  }
+
+  const matched = Array.isArray(data.matched) ? data.matched : [];
+  const skipped = Array.isArray(data.skipped) ? data.skipped : [];
+  const evaluated = Number.isFinite(Number(data.evaluatedCount)) ? Number(data.evaluatedCount) : matched.length + skipped.length;
+
+  const badge = document.createElement("p");
+  badge.className = "dry-run-badge";
+  badge.textContent = "Evaluated " + evaluated + " recent emails · " + matched.length + " matched · " + skipped.length + " skipped · Nothing saved or changed";
+  wrap.appendChild(badge);
+
+  if (data.summary) {
+    const summary = document.createElement("p");
+    summary.className = "dry-run-summary";
+    summary.textContent = String(data.summary);
+    wrap.appendChild(summary);
+  }
+
+  if (data.automaticConsentReady === false) {
+    const consentRow = document.createElement("div");
+    consentRow.className = "dry-run-consent-note";
+    const consentText = document.createElement("span");
+    consentText.textContent = "To run this skill automatically on a schedule, allow Run background AI in Settings → AI.";
+    const openAi = document.createElement("button");
+    openAi.type = "button";
+    openAi.className = "ghost";
+    openAi.textContent = "Open AI Settings";
+    openAi.addEventListener("click", () => {
+      openAiAutomaticSettings().catch((e) => showStatus(e instanceof Error ? e.message : String(e), true));
+    });
+    consentRow.append(consentText, openAi);
+    wrap.appendChild(consentRow);
+  }
+
+  if (matched.length) {
+    const group = document.createElement("div");
+    group.className = "dry-run-group";
+    const heading = document.createElement("h4");
+    heading.textContent = "Matched messages (" + matched.length + ")";
+    group.appendChild(heading);
+    for (const item of matched) {
+      const row = document.createElement("div");
+      row.className = "dry-run-item";
+      const meta = document.createElement("p");
+      meta.className = "dry-run-meta";
+      const parts = [String(item.subject || "(No subject)"), String(item.from || "")];
+      const when = item.date ? formatBrainTime(item.date) : "";
+      if (when) parts.push(when);
+      meta.textContent = parts.filter(Boolean).join(" · ");
+      row.appendChild(meta);
+      const actions = Array.isArray(item.actions) ? item.actions : [];
+      if (actions.length) {
+        const actList = document.createElement("div");
+        actList.className = "dry-run-actions";
+        for (const act of actions) {
+          const chip = document.createElement("span");
+          chip.className = "dry-run-action-chip";
+          chip.textContent = String(act.label || act.kind || "Action") + (act.detail ? " — " + String(act.detail) : "");
+          actList.appendChild(chip);
+        }
+        row.appendChild(actList);
+      }
+      if (item.messageId) {
+        const peek = document.createElement("button");
+        peek.type = "button";
+        peek.className = "ghost";
+        peek.textContent = "Peek";
+        peek.setAttribute("aria-label", "Peek " + String(item.subject || "message"));
+        peek.addEventListener("click", () => {
+          peekMessage(String(item.messageId), false, item.accountId ? String(item.accountId) : "").catch((e) => showStatus(e instanceof Error ? e.message : String(e), true));
+        });
+        row.appendChild(peek);
+      }
+      group.appendChild(row);
+    }
+    wrap.appendChild(group);
+  } else {
+    const empty = document.createElement("p");
+    empty.className = "hint";
+    empty.textContent = "No messages matched this skill's instructions.";
+    wrap.appendChild(empty);
+  }
+
+  if (skipped.length) {
+    const details = document.createElement("details");
+    details.className = "dry-run-skipped";
+    if (matched.length === 0) details.open = true;
+    const sum = document.createElement("summary");
+    sum.textContent = "Skipped messages (" + skipped.length + ")";
+    details.appendChild(sum);
+    for (const item of skipped) {
+      const row = document.createElement("p");
+      row.className = "dry-run-skipped-item";
+      const subject = String(item.subject || "(No subject)");
+      const from = String(item.from || "");
+      const reason = String(item.reason || "No action proposed.");
+      row.textContent = subject + (from ? " · " + from : "") + " — " + reason;
+      details.appendChild(row);
+    }
+    wrap.appendChild(details);
+  }
+
+  root.appendChild(wrap);
+}
+
+async function cancelDryRunBrainSkill() {
+  const reqId = dryRunSkillState.reqId;
+  if (!reqId) return;
+  setSkillStatus("Cancelling test run…", false);
+  try {
+    await call("emailBrain:runSkill", { action: "cancelDryRun", reqId });
+  } catch (error) {
+    setSkillStatus(error instanceof Error ? error.message : String(error), true);
+  }
+}
+
+async function dryRunBrainSkill(row) {
+  const skillId = skillIdOf(row);
+  if (!skillId) {
+    setSkillStatus("That skill has no id.", true);
+    return;
+  }
+  if (dryRunSkillState.reqId && dryRunSkillState.skillId === skillId) {
+    await cancelDryRunBrainSkill();
+    return;
+  }
+  if (dryRunSkillState.reqId || brainSkillBusy) return;
+  const reqId = makeDryRunReqId();
+  dryRunSkillState = { reqId, skillId };
+  syncDryRunButtons();
+  setSkillStatus("Running test preview (nothing saved)…", false);
+  try {
+    const payload = { ...skillPayload(row), dryRun: true, reqId, limit: 20 };
+    const data = await call("emailBrain:runSkill", payload);
+    const targets = dryRunTargetContainers(skillId);
+    for (const target of targets) paintDryRunPreview(target, data);
+    if (data && data.status === "cancelled") {
+      setSkillStatus("Test run cancelled. Nothing saved.", false, data);
+    } else if (data && data.accepted === false) {
+      setSkillStatus(String(data.error || "Test run could not start."), true, data);
+    } else {
+      const matchedCount = Array.isArray(data && data.matched) ? data.matched.length : 0;
+      const skippedCount = Array.isArray(data && data.skipped) ? data.skipped.length : 0;
+      setSkillStatus("Dry-run preview ready: " + matchedCount + " matched, " + skippedCount + " skipped. Nothing saved.", false, data);
+    }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const errData = { accepted: false, dryRun: true, name: skillName(row) || skillId, error: msg };
+    for (const target of dryRunTargetContainers(skillId)) paintDryRunPreview(target, errData);
+    setSkillStatus(msg, true);
+  } finally {
+    if (dryRunSkillState.reqId === reqId) {
+      dryRunSkillState = { reqId: "", skillId: "" };
+    }
+    syncDryRunButtons();
+  }
+}
+
 async function runBrainSkill(row) {
   const skillId = skillIdOf(row);
   if (!skillId) {
     setSkillStatus("That skill has no id.", true);
     return;
   }
-  if (!brainIsOpen() && state.view === "agent") {
-    await sendAgentText(skillName(row) || skillId, skillId);
-    return;
-  }
-  if (brainSkillBusy) return;
+  if (brainSkillBusy || dryRunSkillState.reqId) return;
   brainSkillBusy = true;
+  syncDryRunButtons();
   setSkillStatus("Running…", false);
   if (brainIsOpen()) paintBrainSkills(brainSkillCache, "");
   try {
@@ -32910,6 +33527,7 @@ async function runBrainSkill(row) {
     setSkillStatus(error instanceof Error ? error.message : String(error), true);
   } finally {
     brainSkillBusy = false;
+    syncDryRunButtons();
     if (brainIsOpen()) paintBrainSkills(brainSkillCache, "");
   }
 }
@@ -34463,6 +35081,7 @@ async function loadAgent(options) {
     syncAgentPageBusy();
   };
   if (agentLoaded && agentPaintPayload) paintAgent(agentPaintPayload, "");
+  const historyGen = agentHistoryGen;
   hold(!quiet);
   try {
     const [triage, history, chat] = await Promise.all([
@@ -34473,8 +35092,9 @@ async function loadAgent(options) {
     if (gen !== agentGen || state.view !== "agent") return;
     agentTurns = chat && Array.isArray(chat.turns) ? chat.turns : [];
     if (memoryVersion === agentMemoryVersion) applyAgentMemory((chat && chat.memory && chat.memory.notes) || "");
-    const runs = history && Array.isArray(history.runs) ? history.runs : triage && triage.runs;
-    const proposals = history && Array.isArray(history.proposals) ? history.proposals : triage && triage.proposals;
+    const staleHistory = historyGen !== agentHistoryGen;
+    const runs = staleHistory ? latestAgentRuns : (history && Array.isArray(history.runs) ? history.runs : triage && triage.runs);
+    const proposals = staleHistory ? latestAgentProposals : (history && Array.isArray(history.proposals) ? history.proposals : triage && triage.proposals);
     const payload = Object.assign({}, triage, { runs, proposals });
     paintAgent(payload, "");
     agentLoaded = true;
@@ -34489,10 +35109,14 @@ async function loadAgent(options) {
       status.setAttribute("aria-busy", "true");
       syncAutomaticProcessingButton("agent-open-ai-settings", false);
     }
+    const triageHistoryGen = agentHistoryGen;
     if (!agentTriageLoad) agentTriageLoad = call("nativeAgent:triage", { source: "open" }).finally(() => { agentTriageLoad = null; });
     const fresh = await agentTriageLoad;
     if (gen !== agentGen || state.view !== "agent") return;
-    paintAgent(fresh, "");
+    const nextPayload = fresh && typeof fresh === "object" && agentHistoryGen !== triageHistoryGen
+      ? Object.assign({}, fresh, { runs: latestAgentRuns, proposals: latestAgentProposals })
+      : fresh;
+    paintAgent(nextPayload, "");
   } catch (error) {
     if (gen === agentGen && state.view === "agent") paintAgent(agentPaintPayload, error.message || String(error));
     throw error;
@@ -35282,7 +35906,7 @@ function paintMiniMonth(year, month) {
   prev.type = "button";
   prev.className = "ghost icon-btn";
   prev.setAttribute("aria-label", "Previous month");
-  prev.appendChild(strokeIcon(["M15 18l-6-6 6-6"], 16));
+  prev.appendChild(strokeIcon(["M15 18l-6-6 6-6"], 16, { icon: "chev-l", parts: ["ico-head"] }));
   prev.addEventListener("click", () => shiftMonth(-1));
   const label = document.createElement("span");
   label.textContent = monthRange(year, month).label;
@@ -35290,7 +35914,7 @@ function paintMiniMonth(year, month) {
   next.type = "button";
   next.className = "ghost icon-btn";
   next.setAttribute("aria-label", "Next month");
-  next.appendChild(strokeIcon([MOVE_CHEVRON_RIGHT], 16));
+  next.appendChild(strokeIcon([MOVE_CHEVRON_RIGHT], 16, { icon: "chev-r", parts: ["ico-head"] }));
   next.addEventListener("click", () => shiftMonth(1));
   bar.append(prev, label, next);
   const grid = document.createElement("div");
@@ -36198,25 +36822,28 @@ function botIcon(name) {
   svg.setAttribute("aria-hidden", "true");
   const paths = {
     refresh: [
-      ["polyline", { points: "23 4 23 10 17 10" }],
-      ["polyline", { points: "1 20 1 14 7 14" }],
-      ["path", { d: "M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" }],
+      ["polyline", { class: "ico-p ico-arcs", points: "23 4 23 10 17 10" }],
+      ["polyline", { class: "ico-p ico-arcs", points: "1 20 1 14 7 14" }],
+      ["path", { class: "ico-p ico-arcs", d: "M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" }],
     ],
     x: [
-      ["line", { x1: "18", y1: "6", x2: "6", y2: "18" }],
-      ["line", { x1: "6", y1: "6", x2: "18", y2: "18" }],
+      ["line", { class: "ico-p ico-cross", x1: "18", y1: "6", x2: "6", y2: "18" }],
+      ["line", { class: "ico-p ico-cross", x1: "6", y1: "6", x2: "18", y2: "18" }],
     ],
     trash: [
-      ["polyline", { points: "3 6 5 6 21 6" }],
-      ["path", { d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }],
-      ["line", { x1: "10", y1: "11", x2: "10", y2: "17" }],
-      ["line", { x1: "14", y1: "11", x2: "14", y2: "17" }],
+      ["polyline", { class: "ico-p ico-lid", points: "3 6 5 6 21 6" }],
+      ["path", { class: "ico-p ico-lid", d: "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }],
+      ["path", { class: "ico-p ico-bin", d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" }],
+      ["line", { class: "ico-p ico-bin", x1: "10", y1: "11", x2: "10", y2: "17" }],
+      ["line", { class: "ico-p ico-bin", x1: "14", y1: "11", x2: "14", y2: "17" }],
     ],
     mail: [
-      ["path", { d: "M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z" }],
-      ["polyline", { points: "22,6 12,13 2,6" }],
+      ["path", { class: "ico-p ico-body", d: "M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z" }],
+      ["polyline", { class: "ico-p ico-flap", points: "22,6 12,13 2,6" }],
     ],
   };
+  const iconNames = { refresh: "refresh", x: "close", trash: "trash", mail: "mail" };
+  if (iconNames[name]) svg.setAttribute("class", "ico ico-" + iconNames[name]);
   for (const [tag, attrs] of paths[name] || []) {
     const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
     for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
@@ -36818,14 +37445,14 @@ function botCapabilityTierSummary(capabilities) {
 
 function buildBotMcpReadiness(access, selectedId, configFormat) {
   const grant = access.grants?.find(row => row.clientId === selectedId);
-  let selected = "None. Create a bot in step 1 (Create bot).";
+  let selected = "None — create a bot in step 1.";
   if (grant) {
     const label = `${grant.label} · ${botPlatformLabel(grant.platform)}`;
     const expiry = shownWhen(new Date(grant.expiry?.expiresAt)) || "Unknown time";
     if (grant.revokedAt) {
-      selected = `${label} · Revoked (${shownWhen(new Date(grant.revokedAt)) || "Unknown time"}). This bot cannot connect.`;
+      selected = `${label} · Revoked (${shownWhen(new Date(grant.revokedAt)) || "Unknown time"})`;
     } else if (grant.expired) {
-      selected = `${label} · Expired (${expiry}). Create a new bot to connect.`;
+      selected = `${label} · Expired (${expiry})`;
     } else {
       selected = `${label} · Active (${grant.expiry?.kind === "never" ? "No expiry" : `Expires ${expiry}`})`;
     }
@@ -36836,34 +37463,34 @@ function buildBotMcpReadiness(access, selectedId, configFormat) {
   });
   const listen = access.listen || {};
   const mcp = access.mcp;
-  const switchStatus = access.available === false ? "Bot access storage is unavailable."
+  const switchStatus = access.available === false ? "Storage unavailable."
     : access.enabled === true ? "On."
-    : access.enabled === false ? "Off. Turn on access in step 2 to allow MCP calls."
-    : "Local status has not loaded yet.";
-  let listener = access.enabled === undefined ? "Local status has not loaded yet."
-    : "Not listening yet. Open Turn on access to check the switch and active bots.";
+    : access.enabled === false ? "Off. Enable in step 2."
+    : "Not loaded yet.";
+  let listener = access.enabled === undefined ? "Not loaded yet."
+    : "Not listening yet.";
   if (listen.listening) {
-    listener = `Listening on ${listen.address || "127.0.0.1"}:${listen.port || 47831}.`;
+    listener = `Listening (${listen.address || "127.0.0.1"}:${listen.port || 47831})`;
   } else if (listen.error === "port_in_use") {
-    listener = "Port conflict. Port 47831 is in use. Quit the conflicting program or restart Morrow, then retry in Turn on access.";
+    listener = "Port conflict (47831 in use).";
   } else if (listen.error) {
     listener = `Not listening (${listen.error}).`;
   } else if (mcp?.launcherAvailable === false) {
-    listener = "Disabled in this standalone build (no MCP adapter).";
+    listener = "No MCP adapter in this build.";
   }
-  const adapter = !mcp?.launcherAvailable ? "MCP adapter unavailable."
-    : isNativeMcpInfo(mcp) ? "Native stdio adapter included. Node.js is unnecessary."
-    : `${mcp.sourceCheckout ? "Source" : "Bundled"} stdio adapter. Requires Node.js 20+.`;
-  const unverified = "External MCP client handshake, private secret-file existence, permissions and contents, and the external Node.js executable.";
+  const adapter = !mcp?.launcherAvailable ? "Adapter unavailable."
+    : isNativeMcpInfo(mcp) ? "Native stdio adapter (no Node.js)."
+    : `${mcp.sourceCheckout ? "Source" : "Bundled"} stdio adapter (Node.js 20+).`;
+  const unverified = "Client handshake, secret-file permissions, and external Node.js.";
   return [
     ["Selected bot", selected],
-    ["Granted mailboxes", accounts.join(", ") || "No mailboxes granted."],
-    ["Effective permissions", grant
+    ["Mailboxes", accounts.join(", ") || "None granted."],
+    ["Permissions", grant
       ? botCapabilityTierSummary(grant.capabilities || []) + (grant.live ? "" : " These permissions are inactive.")
-      : "Choose a bot to see its permissions."],
-    ["Access switch on this computer", switchStatus],
-    ["Local listener (127.0.0.1:47831)", listener],
-    ["MCP adapter & config format", `${adapter} ${configFormat}`],
+      : "Select a bot."],
+    ["Local access", switchStatus],
+    ["Listener", listener],
+    ["Adapter & config", `${adapter} ${configFormat}`],
     ["Not checked", unverified],
   ];
 }
@@ -36968,15 +37595,16 @@ function paintBotAccess(data) {
     : "Access on this computer: off.";
   const standaloneDisabled = !!(access && (!access.listen || !access.listen.listening) && access.mcp && access.mcp.launcherAvailable === false);
   $("bot-retry").hidden = !access.enabled || !!(access.listen && access.listen.listening) || standaloneDisabled;
-  $("bot-review-link").textContent = "Review draft proposals (" + ((access.drafts || []).length) + ")";
+  $("bot-draft-heading").textContent = "Draft proposals (" + ((access.drafts || []).length) + ")";
   $("bot-install").textContent = access.installationId
     ? `Installation id ${access.installationId}`
     : "The installation id appears after you create the first bot.";
   const grants = access.grants || [];
   const live = grants.some((grant) => grant.live);
+  const hasBots = grants.length > 0;
   const setup = $("bot-add-client");
   if (!setup.dataset.initialized) {
-    setup.open = !live;
+    setup.open = !hasBots;
     setup.dataset.initialized = "true";
   }
   const endpoints = access.endpoints || {};
@@ -37241,12 +37869,6 @@ function wireBot() {
       await navigator.clipboard.writeText($("bot-mcp-config").textContent);
       $("bot-mcp-status").textContent = "MCP configuration copied. It contains a file path, never the secret. Merge it into your client’s config and keep Morrow open.";
     } catch { $("bot-mcp-status").textContent = "Could not copy. Select the configuration above and copy it manually."; }
-  });
-  $("bot-review-link").addEventListener("click", () => {
-    showBotSection("activity");
-    $("bot-review").open = true;
-    $("bot-draft-heading").scrollIntoView({ block: "center" });
-    $("bot-draft-heading").focus({ preventScroll: true });
   });
   $("bot-copy-setup").addEventListener("click", () => botGuard(async () => {
     const text = await call("bot:setupText", { target: botSetupChoice(), clientId: $("bot-setup-client").value || undefined });
@@ -38661,6 +39283,7 @@ function wire() {
   $("settings").addEventListener("close", () => {
     closeAiSettings();
     clearBotSecret();
+    delete $("bot-add-client")?.dataset.initialized;
     loadShellPrefs().then(() => {
       paintPrefs();
       if ($("compose") && $("compose").open) syncCompose();

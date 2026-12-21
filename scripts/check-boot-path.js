@@ -1076,8 +1076,14 @@ assert.equal(attachmentUi.includes("readerIcon("), false);
   const drawn = new Function("document", `${readerIconMap}\n${functionSource(appJs, "readerIcon")}\n${functionSource(appJs, "attachmentIcon")}\nreturn { READER_ICON, readerIcon, attachmentIcon };`)(iconDom);
   for (const name of ["reply", "reply-all", "forward", "archive", "trash", "move", "organize"]) {
     const node = drawn.readerIcon(name);
-    assert.ok(node && node.children[0], name);
-    assert.strictEqual(node.children[0].attrs.d, drawn.READER_ICON[name], name);
+    const spec = drawn.READER_ICON[name];
+    assert.ok(node && spec && Array.isArray(spec.parts) && spec.parts.length > 0, name);
+    assert.strictEqual(node.attrs.class, `ico ico-${spec.icon}`, name);
+    assert.strictEqual(node.children.length, spec.parts.length, name);
+    spec.parts.forEach((part, index) => {
+      assert.strictEqual(node.children[index].attrs.d, part.d, `${name}[${index}].d`);
+      assert.strictEqual(node.children[index].attrs.class, `ico-p ${part.cls}`, `${name}[${index}].class`);
+    });
   }
   assert.strictEqual(drawn.readerIcon("paperclip"), null);
   assert.strictEqual(drawn.readerIcon("download"), null);
@@ -3902,10 +3908,15 @@ assert.ok(
 for (const readerOnly of ["./timeline.js", "./forward-originals.js", "./sent-followup.js", "./eml-export.js"]) {
   assert.ok(!composeScripts.includes(readerOnly), `Compose role must skip ${readerOnly}`);
 }
-for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js"]) {
+for (const mainOnly of ["./features-catalog.js", "../shared/changelog.js", "./chatgpt-settings.js", "./motion.bundle.js", "./calendar-overlaps.js", "./calendar-search.js", "./selection-digest.js"]) {
   assert.ok(!readerScripts.includes(mainOnly), `Reader role must skip main-only script ${mainOnly}`);
   assert.ok(!composeScripts.includes(mainOnly), `Compose role must skip main-only script ${mainOnly}`);
 }
+assert.ok(
+  mainScripts.indexOf("./selection-digest.js") >= 0
+  && mainScripts.indexOf("./selection-digest.js") < mainScripts.indexOf("./app.js"),
+  "Main role must load ./selection-digest.js before ./app.js",
+);
 assert.deepStrictEqual(translateScripts, ["../shared/translate-lang.js", "./app.js"], "Translate role must load translate-lang and ./app.js beyond the role/loader scripts");
 assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: { window: "reader" } } }, null), "reader");
 assert.strictEqual(windowScripts.detectWindowRole({ documentElement: { dataset: {} } }, { location: { search: "?role=compose" } }), "compose");

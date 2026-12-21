@@ -788,6 +788,14 @@ impl Drop for SlotEpochGuard<'_> {
     }
 }
 
+struct DryRunCancelGuard(PathBuf);
+
+impl Drop for DryRunCancelGuard {
+    fn drop(&mut self) {
+        morrow_ai_assistant::cancel_dry_runs_for_dir(&self.0);
+    }
+}
+
 struct ActiveQueryGuard<'a> {
     slot: &'a QueryInterruptSlot,
     gen: u64,
@@ -855,6 +863,7 @@ pub struct LiveCore<E: PlatformEffects> {
     idle_thread: Arc<Option<ImapIdleThreadGuard>>,
     pub(crate) skill_schedule_wake: Arc<skill_scheduler::SkillScheduleWake>,
     skill_schedule_thread: Arc<Option<skill_scheduler::SkillScheduleThreadGuard>>,
+    dry_run_cancel_guard: Arc<DryRunCancelGuard>,
     pub(crate) updater_wake: Arc<updater::UpdaterWake>,
     updater_thread: Arc<Mutex<Option<UpdaterThreadGuard>>>,
     pub(crate) ai_http_client: Arc<Mutex<Option<ai_draft_write::SharedAiHttp>>>,
@@ -902,6 +911,7 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             idle_thread: Arc::clone(&self.idle_thread),
             skill_schedule_wake: Arc::clone(&self.skill_schedule_wake),
             skill_schedule_thread: Arc::clone(&self.skill_schedule_thread),
+            dry_run_cancel_guard: Arc::clone(&self.dry_run_cancel_guard),
             updater_wake: Arc::clone(&self.updater_wake),
             updater_thread: Arc::clone(&self.updater_thread),
             ai_http_client: Arc::clone(&self.ai_http_client),
@@ -989,7 +999,7 @@ impl<E: PlatformEffects> LiveCore<E> {
         let bot_controller = (live_sqlite && !sandboxed)
             .then(|| Arc::new(morrow_bot_server::runtime_bridge::ListenerController::new()));
         let mut core = Self {
-            directory,
+            directory: directory.clone(),
             effects: Arc::new(Mutex::new(effects)),
             session: Arc::new(Mutex::new(session)),
             state: Arc::new(Mutex::new(LiveState {
@@ -1052,6 +1062,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_thread: Arc::new(None),
             skill_schedule_wake: Arc::new(skill_scheduler::SkillScheduleWake::default()),
             skill_schedule_thread: Arc::new(None),
+            dry_run_cancel_guard: Arc::new(DryRunCancelGuard(directory)),
             updater_wake: Arc::new(updater::UpdaterWake::default()),
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::new(Mutex::new(None)),
@@ -1211,6 +1222,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             idle_thread: Arc::new(None),
             skill_schedule_wake: Arc::clone(&self.skill_schedule_wake),
             skill_schedule_thread: Arc::new(None),
+            dry_run_cancel_guard: Arc::clone(&self.dry_run_cancel_guard),
             updater_wake: Arc::clone(&self.updater_wake),
             updater_thread: Arc::new(Mutex::new(None)),
             ai_http_client: Arc::clone(&self.ai_http_client),
@@ -1406,6 +1418,7 @@ impl<E: PlatformEffects> LiveCore<E> {
 
     pub(crate) fn cancel_in_flight_skill_schedule(&self) {
         self.skill_schedule_wake.cancel_and_notify();
+        morrow_ai_assistant::cancel_dry_runs_for_dir(&self.directory);
     }
 
     pub fn activate_notification(&self, notification_id: &str) -> bool {
@@ -2173,10 +2186,18 @@ impl<E: PlatformEffects> LiveCore<E> {
             "messageId": target.message_id,
             "keepUnread": true,
         });
+        let mut replaced_existing = false;
         self.with_state(|state| {
+            if state.reader_seed.is_some() {
+                replaced_existing = true;
+                state.receipts.cancel();
+            }
             state.reader_seed = Some(seed.clone());
             state.last_link_notice = None;
         });
+        if replaced_existing {
+            ai_summary_translate::cancel_reader_tasks(self);
+        }
         self.with_effects(|effects| effects.on_reader_open(&seed));
         Ok(seed)
     }

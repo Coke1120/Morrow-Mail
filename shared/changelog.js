@@ -7,6 +7,12 @@
   else root.morrowChangelog = api;
 })(typeof window === "object" ? window : globalThis, function () {
   const NOTES = {
+    "2.3.14": [
+      "Upgrade interactive toolbar and action icons with per-icon semantic SVG motion that respects reduced-motion preferences, and streamline AI and Agent pages with unified Skills controls and refined history and MCP layouts.",
+      "Summarize 2 to 15 selected messages into a linked digest, preview AI skills safely with read-only dry runs before execution, and clean up mail faster with exact sender filtering and bulk-clean helpers.",
+      "Harden native open/save dialogs with explicit authorization checks, enforce OS CSPRNG, manual AI consent, nofollow file opens, sidecar and job ID validation, loopback env gating in release builds, and bot-call safeguards.",
+      "Fix IMAP draft folder syncing, RFC 2231/quoted header parsing, Trash COPYUID updates, Gmail 401 retries, Windows and desktop-runtime reader/close/scheduler races, cross-account filter resets, and recurring baseline CI and test-browser cleanup issues.",
+    ],
     "2.3.13": [
       "Surface mail conversations that need follow-up (unowned requests and overdue sent threads with local closures and opt-in semantic checks), deliver quiet-first due reminder notifications, and wire a background skill schedule timer with Agent history tracking scheduled and manual skill outcomes alongside pending filing proposals.",
       "Preview Reply and Reply All changes directly inside the same draft, flag newer conversation messages in reply previews, add per-mailbox options to skip automatic reply signatures, and export original EML files from any mailbox.",

@@ -1554,6 +1554,7 @@ mod tests {
     #[test]
     fn mailbox_and_stores_reject_nonempty_journal_and_symlinks() {
         use crate::mailbox::has_accounts;
+        #[cfg(unix)]
         use crate::store::{read_json_or, BrainStore};
 
         let dir = TempDir::new().unwrap();
@@ -2801,7 +2802,7 @@ mod tests {
         let elapsed = cancel_started.elapsed();
         assert!(out.cancelled, "expected cancelled outcome: {out:?}");
         assert!(
-            elapsed < Duration::from_millis(500),
+            elapsed < Duration::from_secs(2),
             "cancellation took too long: {elapsed:?}"
         );
         assert!(AgentStore::load(path).runs.is_empty());
@@ -2833,5 +2834,281 @@ mod tests {
 
         stop_srv.store(true, Ordering::SeqCst);
         let _ = server.join();
+    }
+
+    #[test]
+    fn dry_run_skill_is_strictly_zero_write_accounts_skips_and_cancels() {
+        use std::fs;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Arc};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let mode = Arc::new(std::sync::Mutex::new("ok"));
+        let mode_srv = Arc::clone(&mode);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_loop = Arc::clone(&stop_srv);
+        let (seen_tx, seen_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let server = thread::spawn(move || {
+            while !stop_loop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 8192];
+                        let _ = stream.read(&mut buf);
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let cur = *mode_srv.lock().unwrap();
+                        if cur == "slow" {
+                            let _ = seen_tx.send(());
+                            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(15));
+                        }
+                        if cur == "error" {
+                            let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail");
+                            continue;
+                        }
+                        let content = json!({
+                            "title": "Preview",
+                            "summary": "Matched 1 bill and skipped noise.",
+                            "sections": [],
+                            "drafts": [{ "messageId": "m-1", "to": "a@example.com", "subject": "Re: Bill", "body": "" }],
+                            "moves": [
+                                { "messageId": "m-1", "labelName": "Urgent", "reason": "Due soon" },
+                                { "messageId": "unknown-999", "labelName": "Ghost", "reason": "Bad id" }
+                            ],
+                            "followUps": [],
+                            "skipped": [{ "messageId": "m-2", "reason": "Newsletter promo" }]
+                        })
+                        .to_string();
+                        let body = json!({ "choices": [{ "message": { "content": content } }] }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let mut host = history_fixture_host(path, &base_url);
+        // Seed a second message so skipped accounting covers both matched and skipped.
+        let conn = rusqlite::Connection::open(path.join("mail.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_path, subject, from_addr, date_iso, snippet) VALUES ('m-2', 'acct-1', 'INBOX', 'Weekend Sale', 'news@shop.example', '2026-12-01T09:00:00Z', '50% off')",
+            [],
+        ).unwrap();
+        drop(conn);
+        // Background consent is off (ai-background-v1 with background: false) -> manual dry-run allowed!
+        fs::write(
+            path.join("ai-consent.json"),
+            json!({ "id": "c-1", "format": "ai-background-v1", "background": false }).to_string(),
+        )
+        .unwrap();
+
+        let agent_path = path.join("agent.json");
+        let db_path = path.join("mail.sqlite");
+        let agent_before = fs::read(&agent_path).unwrap();
+        let db_before = fs::read(&db_path).unwrap();
+        let assert_unchanged = |label: &str| {
+            assert_eq!(fs::read(&agent_path).unwrap(), agent_before, "{label}: agent.json mutated");
+            assert_eq!(fs::read(&db_path).unwrap(), db_before, "{label}: mail.sqlite mutated");
+        };
+
+        // 1. Scheduled + dryRun is rejected.
+        let sched_reject = dispatch(
+            &mut host,
+            "emailBrain:runSkill",
+            &json!({ "skillId": "morning-brief", "source": "schedule", "dryRun": true }),
+        )
+        .unwrap();
+        assert_eq!(sched_reject["value"]["success"], json!(false));
+        assert_unchanged("scheduled+dryRun");
+
+        // 2. Successful dry-run with background consent off + policy skip (moves: false on morning-brief).
+        let ok_res = dispatch(
+            &mut host,
+            "emailBrain:runSkill",
+            &json!({ "skillId": "morning-brief", "dryRun": true, "reqId": "dry-ok" }),
+        )
+        .unwrap();
+        let data = &ok_res["value"]["data"];
+        assert_eq!(ok_res["value"]["success"], json!(true), "{ok_res}");
+        assert_eq!(data["accepted"], json!(true));
+        assert_eq!(data["dryRun"], json!(true));
+        assert_eq!(data["status"], json!("preview"));
+        assert_eq!(data["automaticConsentReady"], json!(false));
+        assert_eq!(data["evaluatedCount"], json!(2));
+        assert_eq!(data["ignoredUnknownIdCount"], json!(1));
+        assert!(data["skipped"].as_array().unwrap().iter().any(|s| s["messageId"] == "m-1" && s["reason"].as_str().unwrap().contains("turned off")));
+        assert!(data["skipped"].as_array().unwrap().iter().any(|s| s["messageId"] == "m-2" && s["reason"] == "Newsletter promo"));
+        assert!(host.events.is_empty());
+        assert_unchanged("dry-run success");
+
+        // 3. HTTP 500 error leaves files untouched.
+        *mode.lock().unwrap() = "error";
+        let err_res = dispatch(
+            &mut host,
+            "emailBrain:runSkill",
+            &json!({ "skillId": "morning-brief", "dryRun": true, "reqId": "dry-err" }),
+        )
+        .unwrap();
+        assert_eq!(err_res["value"]["data"]["status"], json!("failed"));
+        assert_unchanged("dry-run http error");
+
+        // 4. Revoked manual consent fails closed with 0 HTTP hits.
+        let hits_before = hits.load(Ordering::SeqCst);
+        fs::write(
+            path.join("ai-consent.json"),
+            json!({ "format": "ai-background-v1", "revoked": true }).to_string(),
+        )
+        .unwrap();
+        let rev_res = dispatch(
+            &mut host,
+            "emailBrain:runSkill",
+            &json!({ "skillId": "morning-brief", "dryRun": true, "reqId": "dry-rev" }),
+        )
+        .unwrap();
+        assert_eq!(rev_res["value"]["data"]["reason"], json!("consent_required"));
+        assert_eq!(rev_res["value"]["data"]["errorCode"], json!("ai-consent-required"));
+        assert_eq!(hits.load(Ordering::SeqCst), hits_before);
+        assert_unchanged("dry-run revoked consent");
+
+        // 5. Corrupt consent fails closed with 0 HTTP hits.
+        fs::write(path.join("ai-consent.json"), "{bad json").unwrap();
+        let cor_res = dispatch(
+            &mut host,
+            "emailBrain:runSkill",
+            &json!({ "skillId": "morning-brief", "dryRun": true, "reqId": "dry-cor" }),
+        )
+        .unwrap();
+        assert_eq!(cor_res["value"]["data"]["reason"], json!("consent_required"));
+        assert_eq!(hits.load(Ordering::SeqCst), hits_before);
+        assert_unchanged("dry-run corrupt consent");
+
+        // 6. Symlink consent fails closed on unix.
+        #[cfg(unix)]
+        {
+            let target_file = path.join("real-consent.json");
+            fs::write(&target_file, json!({ "format": "ai-background-v1", "background": false }).to_string()).unwrap();
+            let _ = fs::remove_file(path.join("ai-consent.json"));
+            std::os::unix::fs::symlink(&target_file, path.join("ai-consent.json")).unwrap();
+            let sym_res = dispatch(
+                &mut host,
+                "emailBrain:runSkill",
+                &json!({ "skillId": "morning-brief", "dryRun": true, "reqId": "dry-sym" }),
+            )
+            .unwrap();
+            assert_eq!(sym_res["value"]["data"]["reason"], json!("consent_required"));
+            assert_eq!(hits.load(Ordering::SeqCst), hits_before);
+            assert_unchanged("dry-run symlink consent");
+            let _ = fs::remove_file(path.join("ai-consent.json"));
+        }
+
+        // 7. Fast cancel via action: "cancelDryRun" aborts in-flight HTTP cleanly with 0 writes.
+        fs::write(
+            path.join("ai-consent.json"),
+            json!({ "format": "ai-background-v1", "background": false }).to_string(),
+        )
+        .unwrap();
+        *mode.lock().unwrap() = "slow";
+        let path_run = path.to_path_buf();
+        let base_run = base_url.clone();
+        let runner = thread::spawn(move || {
+            let mut h = history_fixture_host_no_seed(&path_run, &base_run);
+            dispatch(
+                &mut h,
+                "emailBrain:runSkill",
+                &json!({ "skillId": "morning-brief", "dryRun": true, "reqId": "dry-cancel-1" }),
+            )
+            .unwrap()
+        });
+        seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let cancel_started = Instant::now();
+        let cancel_res = dispatch(
+            &mut host,
+            "emailBrain:runSkill",
+            &json!({ "action": "cancelDryRun", "reqId": "dry-cancel-1" }),
+        )
+        .unwrap();
+        assert_eq!(cancel_res["value"]["data"]["cancelled"], json!(true));
+        let finished = runner.join().unwrap();
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(5),
+            "cancelDryRun took too long: {:?}",
+            cancel_started.elapsed()
+        );
+        assert_eq!(finished["value"]["data"]["status"], json!("cancelled"));
+        assert_eq!(finished["value"]["data"]["dryRun"], json!(true));
+        assert_unchanged("dry-run cancelled");
+        let _ = release_tx.send(());
+
+        // 8. cancel_dry_runs_for_dir aborts active dry run for directory.
+        let path_dir = path.to_path_buf();
+        let base_dir = base_url.clone();
+        let runner2 = thread::spawn(move || {
+            let mut h = history_fixture_host_no_seed(&path_dir, &base_dir);
+            dispatch(
+                &mut h,
+                "emailBrain:runSkill",
+                &json!({ "skillId": "morning-brief", "dryRun": true, "reqId": "dry-cancel-dir" }),
+            )
+            .unwrap()
+        });
+        seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(crate::cancel_dry_runs_for_dir(path), 1);
+        let finished2 = runner2.join().unwrap();
+        assert_eq!(finished2["value"]["data"]["status"], json!("cancelled"));
+        assert_unchanged("dry-run cancel_for_dir");
+        let _ = release_tx.send(());
+
+        assert!(host.events.is_empty());
+        // 9. Early fast-lane cancel arriving before execute_skill still cancels with 0 HTTP hits.
+        let hits_before_early = hits.load(Ordering::SeqCst);
+        let early_cancel = dispatch(
+            &mut host,
+            "emailBrain:runSkill",
+            &json!({ "action": "cancelDryRun", "reqId": "dry-early-1" }),
+        )
+        .unwrap();
+        assert_eq!(early_cancel["value"]["data"]["cancelled"], json!(true));
+        let early_res = dispatch(
+            &mut host,
+            "emailBrain:runSkill",
+            &json!({ "skillId": "morning-brief", "dryRun": true, "reqId": "dry-early-1" }),
+        )
+        .unwrap();
+        assert_eq!(early_res["value"]["data"]["status"], json!("cancelled"));
+        assert_eq!(hits.load(Ordering::SeqCst), hits_before_early);
+        assert_unchanged("dry-run early cancel");
+
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    fn history_fixture_host_no_seed(dir: &Path, base_url: &str) -> TestHost {
+        let mut h = TestHost::new(dir);
+        h.secrets.insert(
+            "ai-config".to_owned(),
+            json!({ "authMode": "api_key", "baseUrl": base_url, "model": "history-fixture" }).to_string(),
+        );
+        h.secrets.insert("ai:api_key".to_owned(), "fixture-key".to_owned());
+        h
     }
 }

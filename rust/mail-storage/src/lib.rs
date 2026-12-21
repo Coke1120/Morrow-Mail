@@ -151,12 +151,16 @@ fn open_writable(path: &Path) -> io::Result<File> {
     regular_file(path)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
+    apply_nofollow_flags(&mut options);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    let open_meta = file.metadata()?;
+    check_regular_single_link_meta(&open_meta)?;
+    Ok(file)
 }
 
 fn authorize(context: AuthContext<'_>, own_sql: bool) -> Authorization {
@@ -236,8 +240,27 @@ impl Storage {
 
         let working = WorkingCopy::open(&profile)?;
         let live = working.0.join("mail.sqlite");
-        fs::copy(&checkpoint, &live)?;
-        let db = Connection::open(&live)?;
+        {
+            let mut src = open_readonly_nofollow(&checkpoint)?;
+            let mut dst_opts = OpenOptions::new();
+            dst_opts.write(true).create_new(true);
+            apply_nofollow_flags(&mut dst_opts);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                dst_opts.mode(0o600);
+            }
+            let mut dst = dst_opts.open(&live)?;
+            check_regular_single_link_meta(&dst.metadata()?)?;
+            io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
+        }
+        let db = Connection::open_with_flags(
+            &live,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
         db.pragma_update(None, "trusted_schema", false)?;
         db.pragma_update(None, "journal_mode", "DELETE")?;
@@ -275,7 +298,11 @@ impl Storage {
             _lock: lock,
         };
         if regular_file(&pending_path)? {
-            journal::replay(&mut storage, &mut File::open(pending_path)?, false)?;
+            journal::replay(
+                &mut storage,
+                &mut open_readonly_nofollow(&pending_path)?,
+                false,
+            )?;
         }
         let mut active = storage.active.try_clone()?;
         journal::replay(&mut storage, &mut active, true)?;
@@ -495,8 +522,7 @@ fn remove_verified_regular_file(path: &Path) -> io::Result<bool> {
 }
 
 struct SettlementLock {
-    file: Option<File>,
-    path: PathBuf,
+    _file: File,
 }
 
 impl SettlementLock {
@@ -524,17 +550,7 @@ impl SettlementLock {
         check_regular_single_link_meta(&open_meta)?;
         #[cfg(unix)]
         file.try_lock()?;
-        Ok(Self {
-            file: Some(file),
-            path: path.to_path_buf(),
-        })
-    }
-}
-
-impl Drop for SettlementLock {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = remove_verified_regular_file(&self.path);
+        Ok(Self { _file: file })
     }
 }
 
@@ -1237,7 +1253,7 @@ mod tests {
                 "{suffix} should be removed"
             );
         }
-        assert!(!dir.path().join("morrow-storage.lock").exists());
+        assert!(dir.path().join("morrow-storage.lock").exists());
 
         let db = Connection::open(&file)?;
         let (count, seq): (i64, i64) = db.query_row(
@@ -1263,7 +1279,7 @@ mod tests {
 
         assert!(settle_legacy_checkpoint(dir.path()).is_err());
         assert_eq!(fs::read(&journal_path)?, bytes);
-        assert!(!dir.path().join("morrow-storage.lock").exists());
+        assert!(dir.path().join("morrow-storage.lock").exists());
 
         let db = Connection::open(&file)?;
         let (count, seq): (i64, i64) = db.query_row(
@@ -1469,7 +1485,7 @@ mod tests {
         assert_eq!(fs::read(&journal_path)?, bytes);
         assert_eq!(fs::read(&file)?, original_db_bytes);
         assert!(live_path.exists(), ".live must not be deleted on failure");
-        assert!(!dir.path().join("morrow-storage.lock").exists());
+        assert!(dir.path().join("morrow-storage.lock").exists());
 
         let db = Connection::open(&file)?;
         let (count, seq): (i64, i64) = db.query_row(
@@ -1546,6 +1562,63 @@ mod tests {
             assert_eq!(count, 0, "partial commit persisted for: {frame_257_sql}");
             assert_eq!(seq, 0, "sequence advanced for: {frame_257_sql}");
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settlement_lock_preserves_lockfile_inode_on_drop() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let lock_path = dir.path().join("morrow-storage.lock");
+        let first = SettlementLock::acquire(&lock_path)?;
+        let first_ino = fs::symlink_metadata(&lock_path)?.ino();
+        drop(first);
+        assert!(lock_path.exists(), "lockfile must not be unlinked on drop");
+        let second = SettlementLock::acquire(&lock_path)?;
+        let second_ino = fs::symlink_metadata(&lock_path)?.ino();
+        assert_eq!(first_ino, second_ino, "lockfile inode must remain stable");
+        drop(second);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_writable_and_storage_open_reject_symlink_and_hardlink() -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        let real = dir.path().join("real.bin");
+        fs::write(&real, b"ok")?;
+        let sym = dir.path().join("sym.bin");
+        std::os::unix::fs::symlink(&real, &sym)?;
+        assert!(open_writable(&sym).is_err());
+
+        let hard = dir.path().join("hard.bin");
+        fs::hard_link(&real, &hard)?;
+        assert!(open_writable(&hard).is_err());
+
+        let pending_link = sidecar(&file, ".journal.pending");
+        fs::hard_link(&real, &pending_link)?;
+        assert!(Storage::open(&file).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn journal_replay_rejects_oversized_frame_length_before_allocating() -> Result<()> {
+        let (dir, file) = checkpoint()?;
+        let mut header = [0u8; journal::HEADER_SIZE];
+        header[..8].copy_from_slice(journal::MAGIC);
+        header[8..12].copy_from_slice(&(MAX_REPLAY_FRAME_BYTES + 1).to_be_bytes());
+        header[12..16].copy_from_slice(&1u32.to_be_bytes());
+        let digest = journal::header_digest(&header);
+        header[16..48].copy_from_slice(&digest);
+        fs::write(sidecar(&file, ".journal"), header)?;
+
+        let err = Storage::open(&file).err().expect("oversized frame must fail");
+        assert!(
+            err.to_string().contains("invalid mail journal length"),
+            "unexpected error: {err}"
+        );
+        let _ = dir;
         Ok(())
     }
 }

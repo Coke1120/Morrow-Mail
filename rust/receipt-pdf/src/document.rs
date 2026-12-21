@@ -256,10 +256,15 @@ fn stored_date(date: &str) -> Option<String> {
     {
         return None;
     }
-    let date_time =
-        NaiveDate::from_ymd_opt(captures[1].parse().ok()?, captures[2].parse().ok()?, 1)?
-            .checked_add_days(Days::new(u64::from(day - 1) + u64::from(hour == 24)))?
-            .and_hms_milli_opt(hour % 24, minute, second, millis)?;
+    let year: i32 = captures[1].parse().ok()?;
+    let month: u32 = captures[2].parse().ok()?;
+    let base_date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let adjusted_date = if hour == 24 {
+        base_date.checked_add_days(Days::new(1))?
+    } else {
+        base_date
+    };
+    let date_time = adjusted_date.and_hms_milli_opt(hour % 24, minute, second, millis)?;
     let original = format!("{} {}{fraction}", &date[..10], &date[11..19]);
     match captures.get(8).map(|value| value.as_str()) {
         None => Some(format!("{original} (time zone unavailable)")),
@@ -418,5 +423,26 @@ mod tests {
                 Err(ReceiptError::TooLarge)
             );
         }
+    }
+
+    #[test]
+    fn stored_date_rejects_invalid_calendar_dates_instead_of_rolling_over() {
+        for invalid in [
+            "2026-02-31T10:00:00Z",
+            "2026-02-29T10:00:00Z",
+            "2026-04-31T10:00:00Z",
+            "2026-06-31T12:30:00+08:00",
+            "1900-02-29T00:00:00Z",
+        ] {
+            assert_eq!(stored_date(invalid), None, "expected rejection for {invalid}");
+        }
+        assert_eq!(
+            stored_date("2024-02-29T10:00:00Z").as_deref(),
+            Some("2024-02-29 10:00:00.000 UTC")
+        );
+        assert_eq!(
+            stored_date("2024-02-29T24:00:00Z").as_deref(),
+            Some("2024-03-01 00:00:00.000 UTC")
+        );
     }
 }

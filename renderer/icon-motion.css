@@ -1,0 +1,429 @@
+/* Per-icon semantic SVG part-level micro-motion (CSP-compliant pure CSS, zero layout shift). */
+
+:root {
+  --motion-icon-enter: 180ms;
+  --motion-icon-settle: var(--motion-holdover, 180ms);
+  --motion-icon-play: 420ms;
+  --ease-icon-spring: cubic-bezier(0.22, 1.18, 0.36, 1);
+}
+
+svg.ico {
+  overflow: visible;
+}
+
+svg.ico .ico-p {
+  transform-box: view-box;
+  transform-origin: 12px 12px;
+  transition: transform var(--motion-icon-settle) var(--ease-out), opacity var(--motion-icon-settle) var(--ease-out);
+}
+
+/* Specific origins in 24x24 viewBox space (cross-engine WKWebView + WebView2 parity). */
+svg.ico-mail .ico-flap { transform-origin: 12px 6px; }
+svg.ico-trash .ico-lid { transform-origin: 6px 6px; }
+svg.ico-archive .ico-lid { transform-origin: 12px 6px; }
+svg.ico-pen .ico-nib { transform-origin: 5px 19px; }
+svg.ico-search .ico-lens { transform-origin: 11px 11px; }
+svg.ico-calendar .ico-body { transform-origin: 12px 6px; }
+svg.ico-folder .ico-tab { transform-origin: 4px 19px; }
+svg.ico-briefcase .ico-case,
+svg.ico-briefcase .ico-handle { transform-origin: 12px 5px; }
+svg.ico-paperclip .ico-clip { transform-origin: 16px 6px; }
+svg.ico-tag .ico-body { transform-origin: 7px 7px; }
+svg.ico-key .ico-key-body { transform-origin: 8px 16px; }
+svg.ico-format .ico-underline-bar { transform-origin: 12px 21px; }
+
+/* Self-centered micro-parts use fill-box center. */
+svg.ico-sparkles :is(.ico-spark-a, .ico-spark-b),
+svg.ico-agent .ico-eyes,
+svg.ico-brain :is(.ico-hemi-l, .ico-hemi-r),
+svg.ico-keyboard :is(.ico-keys-a, .ico-keys-b, .ico-space),
+svg.ico-grid :is(.ico-tile-1, .ico-tile-2, .ico-tile-3, .ico-tile-4),
+svg.ico-eye .ico-pupil,
+svg.ico-info .ico-dot,
+svg.ico-alert .ico-dot {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+/* One-shot expressive keyframes (strictly 1 iteration, zero infinite loops). */
+@keyframes ico-star-pop {
+  0% { transform: scale(1) rotate(0deg); }
+  40% { transform: scale(1.18) rotate(-8deg); }
+  72% { transform: scale(0.96) rotate(4deg); }
+  100% { transform: scale(1.06) rotate(0deg); }
+}
+
+@keyframes ico-plane-glide {
+  0% { transform: translate(0, 0); }
+  25% { transform: translate(-0.8px, 0.8px); }
+  65% { transform: translate(1.8px, -1.8px); }
+  100% { transform: translate(1.2px, -1.2px); }
+}
+
+@keyframes ico-pen-write {
+  0% { transform: rotate(0deg) translate(0, 0); }
+  25% { transform: rotate(-10deg) translate(0.5px, -0.5px); }
+  55% { transform: rotate(6deg) translate(1.4px, -0.2px); }
+  80% { transform: rotate(-4deg) translate(0.4px, -0.1px); }
+  100% { transform: rotate(0deg) translate(0, 0); }
+}
+
+@keyframes ico-search-scan {
+  0% { transform: rotate(0deg) translate(0, 0) scale(1); }
+  35% { transform: rotate(-10deg) translate(-0.8px, -0.6px) scale(1.03); }
+  70% { transform: rotate(8deg) translate(0.8px, 0.4px) scale(1.05); }
+  100% { transform: rotate(0deg) translate(0, 0) scale(1.05); }
+}
+
+@keyframes ico-spark-breathe {
+  0% { transform: scale(1) rotate(0deg); }
+  45% { transform: scale(1.1) rotate(8deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+
+@keyframes ico-spark-twinkle {
+  0% { transform: scale(1); opacity: 1; }
+  38% { transform: scale(0.45); opacity: 0.55; }
+  72% { transform: scale(1.2); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+@keyframes ico-blink {
+  0% { transform: scaleY(1); }
+  35% { transform: scaleY(0.15); }
+  70% { transform: scaleY(1); }
+  100% { transform: scaleY(1); }
+}
+
+@keyframes ico-hop-up {
+  0% { transform: translateY(0); }
+  45% { transform: translateY(-1px); }
+  100% { transform: translateY(0); }
+}
+
+@keyframes ico-cal-nod {
+  0% { transform: rotate(0deg) translateY(0); }
+  32% { transform: rotate(-4deg) translateY(0.5px); }
+  66% { transform: rotate(2deg) translateY(0.25px); }
+  100% { transform: rotate(0deg) translateY(0); }
+}
+
+@keyframes ico-brain-l {
+  0% { transform: translateX(0) scale(1); }
+  45% { transform: translateX(-0.6px) scale(1.04); }
+  100% { transform: translateX(0) scale(1); }
+}
+
+@keyframes ico-brain-r {
+  0% { transform: translateX(0) scale(1); }
+  45% { transform: translateX(0.6px) scale(1.04); }
+  100% { transform: translateX(0) scale(1); }
+}
+
+@keyframes ico-line-nudge {
+  0% { transform: translateX(0); }
+  45% { transform: translateX(1.2px); }
+  100% { transform: translateX(0); }
+}
+
+@keyframes ico-key-tap {
+  0% { transform: translateY(0); opacity: 1; }
+  40% { transform: translateY(0.8px); opacity: 0.72; }
+  100% { transform: translateY(0); opacity: 1; }
+}
+
+@keyframes ico-dot-bounce {
+  0% { transform: translateY(0); }
+  40% { transform: translateY(-1.4px); }
+  72% { transform: translateY(0.2px); }
+  100% { transform: translateY(0); }
+}
+
+@keyframes ico-alert-rock {
+  0% { transform: rotate(0deg); }
+  28% { transform: rotate(-5deg); }
+  62% { transform: rotate(5deg); }
+  100% { transform: rotate(0deg); }
+}
+
+@keyframes ico-swing {
+  0% { transform: rotate(0deg); }
+  35% { transform: rotate(-5deg); }
+  70% { transform: rotate(4deg); }
+  100% { transform: rotate(0deg); }
+}
+
+@keyframes ico-clip-sway {
+  0% { transform: rotate(0deg); }
+  35% { transform: rotate(-10deg); }
+  70% { transform: rotate(6deg); }
+  100% { transform: rotate(0deg); }
+}
+
+@keyframes ico-tag-swing {
+  0% { transform: rotate(0deg); }
+  35% { transform: rotate(-9deg); }
+  70% { transform: rotate(5deg); }
+  100% { transform: rotate(0deg); }
+}
+
+@keyframes ico-key-jiggle {
+  0% { transform: rotate(0deg); }
+  32% { transform: rotate(-10deg); }
+  66% { transform: rotate(6deg); }
+  100% { transform: rotate(0deg); }
+}
+
+@keyframes ico-tile-pop {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.12); }
+  100% { transform: scale(1); }
+}
+
+@keyframes ico-ban-twitch {
+  0% { transform: rotate(0deg); }
+  35% { transform: rotate(-8deg); }
+  70% { transform: rotate(6deg); }
+  100% { transform: rotate(0deg); }
+}
+
+@keyframes ico-check-pop {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.14) translateY(-0.6px); }
+  100% { transform: scale(1); }
+}
+
+@keyframes ico-globe-turn {
+  0% { transform: scaleX(1); }
+  50% { transform: scaleX(0.68); }
+  100% { transform: scaleX(1); }
+}
+
+/* Stateful transition enter timing on guarded hover + focus-visible. */
+@media (hover: hover) and (pointer: fine) {
+  :where(button, .btn, label.compose-color):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):hover svg.ico .ico-p {
+    transition-duration: var(--motion-icon-enter);
+    transition-timing-function: var(--ease-icon-spring);
+  }
+
+  /* 1. Mail / Read / Unread */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-mail .ico-flap { transform: translateY(-1.2px) scaleY(0.76); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-mail .ico-body { transform: translateY(0.4px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-mail.ico-mail-open .ico-flap { transform: translateY(-0.8px) scaleY(1.12); }
+
+  /* 2. Trash */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-trash .ico-lid { transform: translateY(-1.6px) rotate(-14deg); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-trash .ico-bin { transform: translateY(0.6px); }
+
+  /* 3. Archive */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-archive .ico-lid { transform: translateY(-1.8px) rotate(-3deg); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-archive .ico-box { transform: translateY(0.5px); }
+
+  /* 4. Star */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-star .ico-star-shape { animation: ico-star-pop 380ms var(--ease-out) 1 forwards; }
+
+  /* 5. Send (Paper Plane) */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-send .ico-plane { animation: ico-plane-glide var(--motion-icon-play) var(--ease-out) 1 forwards; }
+
+  /* 6. Pen / Compose / Signatures / Highlight */
+  :where(button, .btn, label.compose-color):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(:has(input:disabled))):hover svg.ico-pen .ico-nib { animation: ico-pen-write var(--motion-icon-play) ease-in-out 1 both; }
+  :where(button, .btn, label.compose-color):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(:has(input:disabled))):hover svg.ico-pen .ico-line { transform: scaleX(1.08); }
+
+  /* 7. Gear */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-gear .ico-teeth { transform: rotate(45deg); transition-duration: 240ms; }
+
+  /* 8. Search */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-search .ico-lens { animation: ico-search-scan var(--motion-icon-play) var(--ease-out) 1 forwards; }
+
+  /* 9. Refresh / Undo (idle only — never preempt sync-spin) */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):hover svg.ico-refresh .ico-arcs { transform: rotate(45deg); transition-duration: 220ms; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):hover svg.ico-refresh-ccw .ico-arcs { transform: rotate(-45deg); transition-duration: 220ms; }
+
+  /* 10. Sparkles */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-sparkles .ico-spark-main { animation: ico-spark-breathe 440ms var(--ease-out) 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-sparkles .ico-spark-a { animation: ico-spark-twinkle 400ms var(--ease-out) 0ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-sparkles .ico-spark-b { animation: ico-spark-twinkle 400ms var(--ease-out) 70ms 1 both; }
+
+  /* 11. Clock */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-clock .ico-hand-min { transform: rotate(45deg); transition-duration: 220ms; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-clock .ico-hand-hr { transform: rotate(12deg); transition-duration: 220ms; }
+
+  /* 12. Agent */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-agent .ico-eyes { animation: ico-blink 380ms ease-in-out 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-agent .ico-head { animation: ico-hop-up 380ms var(--ease-out) 1 both; }
+
+  /* 13. Calendar */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-calendar .ico-body { animation: ico-cal-nod 360ms var(--ease-out) 1 both; }
+
+  /* 14. Brain */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-brain .ico-hemi-l { animation: ico-brain-l 400ms var(--ease-out) 0ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-brain .ico-hemi-r { animation: ico-brain-r 400ms var(--ease-out) 55ms 1 both; }
+
+  /* 15. Folder */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-folder .ico-tab { transform: translateY(-1px) rotate(-3.5deg); }
+
+  /* 16. Doc / List lines */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-doc .ico-line-1 { animation: ico-line-nudge 360ms var(--ease-out) 0ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-doc .ico-line-2 { animation: ico-line-nudge 360ms var(--ease-out) 45ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-doc .ico-line-3 { animation: ico-line-nudge 360ms var(--ease-out) 90ms 1 both; }
+
+  /* 17. Keyboard */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-keyboard .ico-keys-a { animation: ico-key-tap 380ms var(--ease-out) 0ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-keyboard .ico-keys-b { animation: ico-key-tap 380ms var(--ease-out) 50ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-keyboard .ico-space { animation: ico-key-tap 380ms var(--ease-out) 100ms 1 both; }
+
+  /* 18. Info / Alert */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg:is(.ico-info, .ico-alert) .ico-dot { animation: ico-dot-bounce 360ms var(--ease-icon-spring) 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-alert :is(.ico-stem, .ico-dot) { animation: ico-alert-rock 380ms var(--ease-out) 1 both; }
+
+  /* 19. Briefcase */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-briefcase :is(.ico-case, .ico-handle) { animation: ico-swing 400ms var(--ease-out) 1 both; }
+
+  /* 20. Copy */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-copy .ico-front { transform: translate(1px, -1px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-copy .ico-back { transform: translate(-0.7px, 0.7px); }
+
+  /* 21. Reply / Reply All / Forward */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-reply .ico-arrow-main { transform: translateX(-1.6px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-reply-all .ico-arrow-lead { transform: translateX(-2px); transition-delay: 0ms; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-reply-all .ico-arrow-main { transform: translateX(-1.2px); transition-delay: 40ms; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-forward .ico-arrow-main { transform: translateX(1.6px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-forward .ico-shaft { transform: translateX(0.6px); }
+
+  /* 22. Arrows / Chevrons / Collapse All */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-arrow-l .ico-head { transform: translateX(-1.8px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-arrow-l .ico-shaft { transform: translateX(-0.8px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-arrow-r .ico-head { transform: translateX(1.8px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-arrow-r .ico-shaft { transform: translateX(0.8px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-chev-l .ico-head { transform: translateX(-1.6px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-chev-r .ico-head { transform: translateX(1.6px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-collapse-all .ico-chev-top { transform: translateY(-1.6px); transition-delay: 0ms; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-collapse-all .ico-chev-bot { transform: translateY(-1px); transition-delay: 40ms; }
+
+  /* 23. External */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-external .ico-arrow { transform: translate(1.6px, -1.6px); }
+
+  /* 24. Download / Upload */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-download .ico-arrow { transform: translateY(1.6px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-upload .ico-arrow { transform: translateY(-1.6px); }
+
+  /* 25. Paperclip */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-paperclip .ico-clip { animation: ico-clip-sway 400ms var(--ease-out) 1 both; }
+
+  /* 26. Utility set (globe, tag, shield, key, link, filter, layout, plus, close, grid, list, eye, ban, check, format) */
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-globe .ico-meridian { animation: ico-globe-turn 420ms var(--ease-out) 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-tag .ico-body { animation: ico-tag-swing 400ms var(--ease-out) 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-shield :is(.ico-stem, .ico-dot) { animation: ico-dot-bounce 360ms var(--ease-icon-spring) 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-shield .ico-shield-body { transform: scale(1.04); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-key .ico-key-body { animation: ico-key-jiggle 400ms var(--ease-out) 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-link .ico-link-a { transform: translate(-0.8px, 0.8px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-link .ico-link-b { transform: translate(0.8px, -0.8px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-filter .ico-funnel { transform: rotate(-6deg); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-layout .ico-divider { transform: translateX(1.5px); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-plus .ico-cross { transform: rotate(90deg); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-close .ico-cross { transform: rotate(90deg); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-grid .ico-tile-1 { animation: ico-tile-pop 340ms var(--ease-out) 0ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-grid .ico-tile-2 { animation: ico-tile-pop 340ms var(--ease-out) 35ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-grid .ico-tile-3 { animation: ico-tile-pop 340ms var(--ease-out) 70ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-grid .ico-tile-4 { animation: ico-tile-pop 340ms var(--ease-out) 105ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-list .ico-line-1 { animation: ico-line-nudge 360ms var(--ease-out) 0ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-list .ico-line-2 { animation: ico-line-nudge 360ms var(--ease-out) 45ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-list .ico-line-3 { animation: ico-line-nudge 360ms var(--ease-out) 90ms 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-eye .ico-pupil { animation: ico-blink 380ms ease-in-out 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-eye .ico-slash { transform: rotate(-6deg); }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-ban .ico-slash { animation: ico-ban-twitch 380ms var(--ease-out) 1 both; }
+  :where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):hover svg.ico-check .ico-tick { animation: ico-check-pop 360ms var(--ease-icon-spring) 1 both; }
+  :where(button, .btn, label.compose-color):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(:has(input:disabled))):hover svg.ico-format .ico-bold { transform: scale(1.06); }
+  :where(button, .btn, label.compose-color):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(:has(input:disabled))):hover svg.ico-format .ico-italic { transform: skewX(-6deg); }
+  :where(button, .btn, label.compose-color):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(:has(input:disabled))):hover svg.ico-format .ico-underline-bar { transform: scaleX(1.12); }
+  :where(button, .btn, label.compose-color):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(:has(input:disabled))):hover svg.ico-format .ico-glyph { transform: translateY(-0.6px); }
+  :where(button, .btn, label.compose-color):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(:has(input:disabled))):hover svg.ico-format .ico-color-bar { transform: translateX(0.8px); }
+  :where(button, .btn, label.compose-color):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(:has(input:disabled))):hover svg.ico-format .ico-slash { transform: rotate(-10deg); }
+  :where(button, .btn, label.compose-color):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(:has(input:disabled))):hover svg.ico-format .ico-table-line { transform: translateY(0.8px); }
+}
+
+/* Keyboard :focus-visible parity (applies on any pointer type). */
+:where(button, .btn, label.compose-color):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):focus-visible svg.ico .ico-p {
+  transition-duration: var(--motion-icon-enter);
+  transition-timing-function: var(--ease-icon-spring);
+}
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-mail .ico-flap { transform: translateY(-1.2px) scaleY(0.76); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-trash .ico-lid { transform: translateY(-1.6px) rotate(-14deg); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-archive .ico-lid { transform: translateY(-1.8px) rotate(-3deg); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-star .ico-star-shape { animation: ico-star-pop 380ms var(--ease-out) 1 forwards; }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-send .ico-plane { animation: ico-plane-glide var(--motion-icon-play) var(--ease-out) 1 forwards; }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-pen .ico-nib { animation: ico-pen-write var(--motion-icon-play) ease-in-out 1 both; }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-gear .ico-teeth { transform: rotate(45deg); transition-duration: 240ms; }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-search .ico-lens { animation: ico-search-scan var(--motion-icon-play) var(--ease-out) 1 forwards; }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):focus-visible svg.ico-refresh .ico-arcs { transform: rotate(45deg); transition-duration: 220ms; }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):focus-visible svg.ico-refresh-ccw .ico-arcs { transform: rotate(-45deg); transition-duration: 220ms; }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-clock .ico-hand-min { transform: rotate(45deg); transition-duration: 220ms; }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-folder .ico-tab { transform: translateY(-1px) rotate(-3.5deg); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-copy .ico-front { transform: translate(1px, -1px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-copy .ico-back { transform: translate(-0.7px, 0.7px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-reply .ico-arrow-main { transform: translateX(-1.6px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-reply-all .ico-arrow-lead { transform: translateX(-2px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-reply-all .ico-arrow-main { transform: translateX(-1.2px); transition-delay: 40ms; }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-forward .ico-arrow-main { transform: translateX(1.6px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-layout .ico-divider { transform: translateX(1.5px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-filter .ico-funnel { transform: rotate(-6deg); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-external .ico-arrow { transform: translate(1.6px, -1.6px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-download .ico-arrow { transform: translateY(1.6px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-upload .ico-arrow { transform: translateY(-1.6px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-chev-l .ico-head { transform: translateX(-1.6px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-chev-r .ico-head { transform: translateX(1.6px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-arrow-l .ico-head { transform: translateX(-1.8px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-arrow-r .ico-head { transform: translateX(1.8px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-plus .ico-cross { transform: rotate(90deg); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-close .ico-cross { transform: rotate(90deg); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-link .ico-link-a { transform: translate(-0.8px, 0.8px); }
+:where(button, .btn):where(:not(.message):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading)):focus-visible svg.ico-link .ico-link-b { transform: translate(0.8px, -0.8px); }
+
+/* Popup/popover holdover postures (excludes tree rows). */
+button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-syncing):not(.is-fetching):not(.is-loading):not(.folder):not(.account):not(.folder-twist):not(.favorite-folder) svg.ico-layout .ico-divider {
+  transform: translateX(1.5px);
+}
+button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-syncing):not(.is-fetching):not(.is-loading):not(.folder):not(.account):not(.folder-twist):not(.favorite-folder) svg.ico-filter .ico-funnel {
+  transform: rotate(-6deg);
+}
+button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-syncing):not(.is-fetching):not(.is-loading):not(.folder):not(.account):not(.folder-twist):not(.favorite-folder) svg.ico-search .ico-lens {
+  transform: rotate(-8deg) scale(1.04);
+}
+button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-syncing):not(.is-fetching):not(.is-loading):not(.folder):not(.account):not(.folder-twist):not(.favorite-folder) svg:is(.ico-info, .ico-alert) .ico-dot {
+  transform: translateY(-0.8px);
+}
+
+/* Never leak semantic icon motion into mail HTML bodies or compose rich text. */
+#reader .body :is(svg.ico, svg.ico .ico-p),
+#compose-editor :is(svg.ico, svg.ico .ico-p),
+button.message :is(svg.ico, svg.ico .ico-p) {
+  animation: none !important;
+  transition: none !important;
+  transform: none !important;
+  scale: none !important;
+  translate: none !important;
+  rotate: none !important;
+}
+
+/* Dual reduced-motion kill switch (OS preference + app toggle). */
+@media (prefers-reduced-motion: reduce) {
+  svg.ico,
+  svg.ico .ico-p {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+    scale: none !important;
+    translate: none !important;
+    rotate: none !important;
+  }
+}
+
+:root[data-reduced-motion="1"] svg.ico,
+:root[data-reduced-motion="1"] svg.ico .ico-p {
+  animation: none !important;
+  transition: none !important;
+  transform: none !important;
+  scale: none !important;
+  translate: none !important;
+  rotate: none !important;
+}

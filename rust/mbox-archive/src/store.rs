@@ -243,6 +243,18 @@ pub(crate) fn open_existing_regular_nofollow(
     Ok((file, fmeta))
 }
 
+pub(crate) fn check_sqlite_sidecars(dir: &Path, filename: &str) -> Result<(), StoreError> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = dir.join(format!("{filename}{suffix}"));
+        match fs::symlink_metadata(&sidecar) {
+            Ok(meta) => check_regular_single_link(&meta)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StoreError::new("local_archive", err.to_string())),
+        }
+    }
+    Ok(())
+}
+
 impl LocalStore {
     pub fn open_readonly(profile_dir: &Path) -> Result<Option<Self>, StoreError> {
         ensure_safe_path_shape(profile_dir)?;
@@ -260,14 +272,7 @@ impl LocalStore {
         check_dir_no_symlink(profile_dir)?;
         let safe_dir = canonical_dir_for_sqlite(profile_dir)?;
         let db_path = safe_dir.join("local-folders.sqlite");
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecar = safe_dir.join(format!("local-folders.sqlite{suffix}"));
-            match fs::symlink_metadata(&sidecar) {
-                Ok(meta) => check_regular_single_link(&meta)?,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(StoreError::new("local_archive", err.to_string())),
-            }
-        }
+        check_sqlite_sidecars(&safe_dir, "local-folders.sqlite")?;
         match fs::symlink_metadata(&db_path) {
             Ok(meta) => {
                 check_regular_single_link(&meta)?;
@@ -349,6 +354,7 @@ impl LocalStore {
         }
 
         let db_path = safe_dir.join("local-folders.sqlite");
+        check_sqlite_sidecars(&safe_dir, "local-folders.sqlite")?;
         let existed = match fs::symlink_metadata(&db_path) {
             Ok(meta) => {
                 check_regular_single_link(&meta)?;
@@ -381,15 +387,6 @@ impl LocalStore {
             let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
         }
         conn.pragma_update(None, "trusted_schema", "OFF")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        let current_mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-        if !current_mode.eq_ignore_ascii_case("delete") {
-            conn.pragma_update(None, "journal_mode", "DELETE")?;
-        }
-        conn.pragma_update(None, "synchronous", "EXTRA")?;
-        conn.pragma_update(None, "fullfsync", "ON")?;
-        register_functions(&conn)?;
-
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > 1 {
             return Err(StoreError::new(
@@ -428,6 +425,14 @@ impl LocalStore {
             )?;
             needs_schema_init = !has_jobs_table || folder_count < 2;
         }
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let current_mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        if !current_mode.eq_ignore_ascii_case("delete") {
+            conn.pragma_update(None, "journal_mode", "DELETE")?;
+        }
+        conn.pragma_update(None, "synchronous", "EXTRA")?;
+        conn.pragma_update(None, "fullfsync", "ON")?;
+        register_functions(&conn)?;
 
         if needs_schema_init {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1189,7 +1194,18 @@ impl LocalStore {
         Ok(Value::Array(results))
     }
 
+    #[cfg(test)]
+    pub(crate) fn conn_for_test(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn job_read(&self, id: &str) -> Result<ImportJobRecord, StoreError> {
+        if !is_valid_job_id(id) {
+            return Err(StoreError::new(
+                "local_archive",
+                "Invalid import job identifier.",
+            ));
+        }
         let row: Option<(String, String)> = self
             .conn
             .query_row(
@@ -1210,7 +1226,15 @@ impl LocalStore {
                 "Import progress verification failed. Archive and source files were retained.",
             ));
         }
-        serde_json::from_str(&state).map_err(|e| StoreError::new("local_archive", e.to_string()))
+        let record: ImportJobRecord = serde_json::from_str(&state)
+            .map_err(|e| StoreError::new("local_archive", e.to_string()))?;
+        if record.id != id || !is_valid_job_id(&record.id) {
+            return Err(StoreError::new(
+                "local_archive",
+                "Import progress verification failed. Archive and source files were retained.",
+            ));
+        }
+        Ok(record)
     }
 
     pub fn job_list(&self) -> Result<Vec<ImportJobRecord>, StoreError> {
@@ -1372,6 +1396,23 @@ pub(crate) fn now_unix_ms() -> i64 {
             .map_or(0, |d| d.as_millis()),
     )
     .unwrap_or(0)
+}
+
+pub(crate) fn is_valid_job_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() || b.is_ascii_uppercase() {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn sync_dir(dir: &Path) {

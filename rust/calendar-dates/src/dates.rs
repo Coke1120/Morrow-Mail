@@ -294,7 +294,7 @@ fn parse_iso_time(s: &str) -> Option<(u32, u32, u32, u32, bool)> {
     let hour: u32 = h_str.parse().ok()?;
     let minute: u32 = m_str.parse().ok()?;
 
-    let (second, milli) = if let Some(sec_part) = parts.next() {
+    let (second, milli, has_nonzero_frac) = if let Some(sec_part) = parts.next() {
         if parts.next().is_some() {
             return None;
         }
@@ -307,23 +307,24 @@ fn parse_iso_time(s: &str) -> Option<(u32, u32, u32, u32, bool)> {
                 return None;
             }
             let sec: u32 = sec_str.parse().ok()?;
+            let has_nonzero_frac = frac_str.bytes().any(|b| b != b'0');
             let mut ms_buf = [b'0'; 3];
             for (dst, src) in ms_buf.iter_mut().zip(frac_str.bytes()) {
                 *dst = src;
             }
             let ms: u32 = std::str::from_utf8(&ms_buf).ok()?.parse().ok()?;
-            (sec, ms)
+            (sec, ms, has_nonzero_frac)
         } else {
             if sec_part.len() != 2 || !sec_part.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            (sec_part.parse::<u32>().ok()?, 0)
+            (sec_part.parse::<u32>().ok()?, 0, false)
         }
     } else {
-        (0, 0)
+        (0, 0, false)
     };
 
-    if hour == 24 && minute == 0 && second == 0 && milli == 0 {
+    if hour == 24 && minute == 0 && second == 0 && !has_nonzero_frac {
         return Some((0, 0, 0, 0, true));
     }
     if hour > 23 || minute > 59 || second > 59 {
@@ -458,5 +459,19 @@ mod tests {
         // `local_timezone()` resolves without panicking or calling `TimeZone::system()`.
         let local_tz = local_timezone();
         assert!(parse_ecmascript_date_in_tz("2026-06-01T12:00:00", &local_tz).is_some());
+    }
+
+    #[test]
+    fn parse_iso_time_rejects_nonzero_submillis_at_hour_24() {
+        assert_eq!(parse_iso_time("24:00:00"), Some((0, 0, 0, 0, true)));
+        assert_eq!(parse_iso_time("24:00:00.000"), Some((0, 0, 0, 0, true)));
+        assert_eq!(parse_iso_time("24:00:00.00000"), Some((0, 0, 0, 0, true)));
+        assert_eq!(parse_iso_time("24:00:00.0001"), None);
+        assert_eq!(parse_iso_time("24:00:00.1"), None);
+        assert_eq!(parse_ecmascript_date("2026-05-01T24:00:00.0001Z"), None);
+        assert_eq!(
+            parse_ecmascript_date("2026-05-01T24:00:00.000Z").and_then(format_iso_ms),
+            Some("2026-05-02T00:00:00.000Z".to_owned())
+        );
     }
 }

@@ -542,17 +542,7 @@ pub fn reply_with_key_with_shell_save_auth<E: PlatformEffects>(
     };
     let payload = body.get("payload").unwrap_or(&Value::Null);
     let mut reply = match window {
-        Window::Main if channel == "mail:exportLocalMessage" => {
-            dispatch_spoke_with_shell_save_auth(
-                core,
-                window_key,
-                channel,
-                payload,
-                shell_save_authorized,
-            )
-            .unwrap_or_else(|| json!({ "error": "Unsupported channel" }))
-        }
-        Window::Main => reply_main(core, channel, payload),
+        Window::Main => reply_main(core, channel, payload, shell_save_authorized),
         Window::Reader => reply_reader(core, window_key, channel, payload, shell_save_authorized),
         Window::Compose => reply_compose(core, window_key, channel, payload),
         Window::Translate => reply_translate_boot(core, window_key, channel, payload),
@@ -805,7 +795,12 @@ fn reply_reader<E: PlatformEffects>(
     }
 }
 
-fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &Value) -> Value {
+fn reply_main<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    channel: &str,
+    payload: &Value,
+    shell_save_authorized: bool,
+) -> Value {
     if channel == "reader:open" {
         return handle_reader_open_with_mode(core, payload, false, None);
     }
@@ -838,7 +833,7 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             core.with_state(|state| state.live_reads += 1);
             json!({ "value": super::app_package_version() })
         }
-        "host:getDebugLog" => handle_get_debug_log(core, payload),
+        "host:getDebugLog" => handle_get_debug_log(core, payload, shell_save_authorized),
         "mail:getNotificationSettings" => handle_notification_settings(core),
         "mail:listImapSmtpPresets" => {
             core.with_state(|state| state.live_reads += 1);
@@ -957,8 +952,14 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
         }
         "mail:listFromNetwork" => handle_list_from_network(core, payload),
         "mail:setOnline" => {
-            let reply = dispatch_spoke(core, WindowKey::Main, channel, payload)
-                .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
+            let reply = dispatch_spoke_with_shell_save_auth(
+                core,
+                WindowKey::Main,
+                channel,
+                payload,
+                shell_save_authorized,
+            )
+            .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
             let online = morrow_mail_engine::transport::is_online();
             if online {
                 core.with_state(|state| {
@@ -1261,8 +1262,14 @@ fn reply_main<E: PlatformEffects>(core: &LiveCore<E>, channel: &str, payload: &V
             let _bg_removal_guard = payload_remove_id
                 .as_deref()
                 .map(|id| begin_bg_account_removal(core, id));
-            let reply = dispatch_spoke(core, WindowKey::Main, channel, payload)
-                .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
+            let reply = dispatch_spoke_with_shell_save_auth(
+                core,
+                WindowKey::Main,
+                channel,
+                payload,
+                shell_save_authorized,
+            )
+            .unwrap_or_else(|| json!({ "error": "Unsupported channel" }));
             if matches!(
                 channel,
                 "mail:addAccount"
@@ -2243,9 +2250,28 @@ pub(super) fn spoke_or<E: PlatformEffects>(
     dispatch_spoke(core, window_key, channel, payload).unwrap_or_else(|| fallback(core))
 }
 
+pub(super) fn should_cancel_skill_schedule_on_reply(
+    channel: &str,
+    payload: &Value,
+    reply_val: &Value,
+) -> bool {
+    reply_val["value"]["success"] == true
+        && (matches!(
+            channel,
+            "emailBrain:deleteSkillSchedule"
+                | "emailBrain:removeSkill"
+                | "emailBrain:deleteCustomSkill"
+        ) || (matches!(
+            channel,
+            "emailBrain:setSkillSchedule" | "emailBrain:setSkillTrigger"
+        ) && (reply_val["value"]["data"]["schedule"]["paused"] == true
+            || payload["paused"] == true
+            || payload["enabled"] == false)))
+}
+
 pub(super) type SpokeDispatch = fn(&mut dyn SpokeHost, &str, &Value) -> Option<Value>;
 
-fn spoke_requires_db_cache_release(channel: &str) -> bool {
+pub(super) fn spoke_requires_db_cache_release(channel: &str) -> bool {
     matches!(
         channel,
         // mailbox_state (all write mail.sqlite)
@@ -2291,6 +2317,7 @@ fn spoke_requires_db_cache_release(channel: &str) -> bool {
             | "mail:reviewForwardOriginals"
             | "mail:prepareDraft"
             | "mail:prepareForward"
+            | "mail:sentFollowups"
             // mailbox_transfer writes
             | "mail:createProviderFolder"
             | "mail:renameProviderFolder"
@@ -2474,6 +2501,21 @@ fn dispatch_spoke<E: PlatformEffects>(
     dispatch_spoke_with_shell_save_auth(core, window_key, channel, payload, false)
 }
 
+fn untrusted_dialog_path_keys(channel: &str, payload: &Value) -> &'static [&'static str] {
+    let action = payload.get("action").and_then(Value::as_str);
+    match channel {
+        "mail:mboxPick" | "mail:emlPick" => &["paths", "filePaths"],
+        "mail:importGoogleOauth" => &["json", "raw", "filePath"],
+        "mail:attachmentSaveList" if action == Some("prepare") => &["directory"],
+        "mail:downloadAttachment" | "mail:downloadAttachmentsZip" => {
+            &["targetPath", "path", "filePath", "directory"]
+        }
+        "mail:exportLocalMbox" if action == Some("save") => &["filePath", "destination", "path"],
+        "mail:exportLocalMessage" => &["filePath", "destination", "path", "directory"],
+        _ => &[],
+    }
+}
+
 fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
     core: &LiveCore<E>,
     window_key: WindowKey,
@@ -2481,6 +2523,29 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
     payload: &Value,
     shell_save_authorized: bool,
 ) -> Option<Value> {
+    let sanitized_payload_owned;
+    let payload = if !shell_save_authorized {
+        let strip_keys = untrusted_dialog_path_keys(channel, payload);
+        if !strip_keys.is_empty() && payload.is_object() {
+            let mut fields = payload.as_object().unwrap().clone();
+            let mut removed = false;
+            for key in strip_keys {
+                if fields.remove(*key).is_some() {
+                    removed = true;
+                }
+            }
+            if removed {
+                sanitized_payload_owned = Value::Object(fields);
+                &sanitized_payload_owned
+            } else {
+                payload
+            }
+        } else {
+            payload
+        }
+    } else {
+        payload
+    };
     let window = window_key.window();
     let is_ui_send = channel == "mail:send" && matches!(window, Window::Main | Window::Compose);
     let _fg_guard = is_ui_send.then(|| core.enter_foreground_mail_activity());
@@ -2548,17 +2613,6 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
         && channel == "mail:exportLocalMessage"
     {
         let mut transport = LiveCoreTransferTransport { core, window_key };
-        let sanitized;
-        let payload = if !shell_save_authorized && payload.is_object() {
-            let mut fields = payload.as_object().unwrap().clone();
-            for field in ["filePath", "destination", "path", "directory"] {
-                fields.remove(field);
-            }
-            sanitized = Value::Object(fields);
-            &sanitized
-        } else {
-            payload
-        };
         morrow_mbox_archive::ipc::dispatch_export_eml_with_transport(
             &mut host,
             payload,
@@ -2790,15 +2844,14 @@ fn dispatch_spoke_with_shell_save_auth<E: PlatformEffects>(
             core.notify_action_wake();
         }
         if core.live_sqlite {
-            if (matches!(
+            if should_cancel_skill_schedule_on_reply(channel, payload, reply_val) {
+                core.cancel_in_flight_skill_schedule();
+            } else if (matches!(
                 channel,
                 "emailBrain:setSkillSchedule"
                     | "emailBrain:setSkillTrigger"
-                    | "emailBrain:deleteSkillSchedule"
                     | "emailBrain:installSkill"
-                    | "emailBrain:removeSkill"
                     | "emailBrain:saveCustomSkill"
-                    | "emailBrain:deleteCustomSkill"
             ) && reply_val["value"]["success"] == true)
                 || (channel == "host:aiConsentGrant" && reply_val.get("error").is_none())
             {
@@ -4230,6 +4283,7 @@ fn handle_reader_open_with_mode<E: PlatformEffects>(
         "messageId": message_id,
         "keepUnread": keep_unread,
     });
+    let mut replaced_existing = false;
     let rejected = core.with_state(|state| {
         if let Some((exp_acc, exp_msg)) = expected_reader_seed {
             let matches_current = state.reader_seed.as_ref().is_some_and(|cur| {
@@ -4243,12 +4297,19 @@ fn handle_reader_open_with_mode<E: PlatformEffects>(
         if state.reader_seed.is_some() && !replace_existing {
             return Some("Reader is already open");
         }
+        if state.reader_seed.is_some() {
+            replaced_existing = true;
+            state.receipts.cancel();
+        }
         state.reader_seed = Some(seed.clone());
         state.live_reads += 1;
         None
     });
     if let Some(err) = rejected {
         return json!({ "error": err });
+    }
+    if replaced_existing {
+        ai_summary_translate::cancel_reader_tasks(core);
     }
     core.with_effects(|effects| effects.on_reader_open(&seed));
     json!({
@@ -4521,11 +4582,29 @@ fn write_debug_export_atomic(
     Ok(real_target)
 }
 
-fn handle_get_debug_log<E: PlatformEffects>(core: &LiveCore<E>, payload: &Value) -> Value {
+fn handle_get_debug_log<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    payload: &Value,
+    shell_save_authorized: bool,
+) -> Value {
     core.with_state(|state| state.live_reads += 1);
     if payload.get("action").and_then(Value::as_str) == Some("export") {
         let cancelled = payload.get("cancelled").and_then(Value::as_bool) == Some(true)
             || payload.get("canceled").and_then(Value::as_bool) == Some(true);
+        let has_renderer_path = payload.get("targetPath").is_some_and(|v| !v.is_null())
+            || payload.get("path").is_some_and(|v| !v.is_null());
+        if !core.live_sqlite && !cancelled && has_renderer_path {
+            return core.wrap_result(Err(error_envelope(
+                "sandbox",
+                "Debug log export is disabled in read-only mode.",
+            )));
+        }
+        if !shell_save_authorized && has_renderer_path {
+            return core.wrap_result(Err(error_envelope(
+                "invalid",
+                "Debug log export path requires a shell save dialog.",
+            )));
+        }
         let target_opt = payload
             .get("targetPath")
             .and_then(Value::as_str)
@@ -5168,19 +5247,118 @@ struct ClaimedScheduled {
     payload_json: String,
 }
 
+const SCHEDULED_SETTLE_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+];
+
+pub(super) enum OpenScheduledOutcome {
+    Ready(rusqlite::Connection),
+    MissingTable,
+    Unavailable(String),
+}
+
+pub(super) fn classify_scheduled_table_conn(conn: rusqlite::Connection) -> OpenScheduledOutcome {
+    match conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_list('scheduled_sends') WHERE schema = 'main' AND type = 'table')",
+        [],
+        |row| row.get::<_, bool>(0),
+    ) {
+        Ok(true) => OpenScheduledOutcome::Ready(conn),
+        Ok(false) => OpenScheduledOutcome::MissingTable,
+        Err(err) => OpenScheduledOutcome::Unavailable(err.to_string()),
+    }
+}
+
+fn open_mail_rw_for_scheduled_outcome<E: PlatformEffects>(
+    core: &LiveCore<E>,
+) -> OpenScheduledOutcome {
+    let open_file = |dir: &Path, name: &str| {
+        core.with_effects(|effects| effects.open_regular_profile_file(dir, name))
+    };
+    match db::open_mail_db_rw_with_mode_and_opener(
+        &open_file,
+        &core.directory,
+        core.sidecar_mode,
+        true,
+        false,
+    ) {
+        Ok(Some(conn)) => classify_scheduled_table_conn(conn),
+        Ok(None) => OpenScheduledOutcome::Unavailable("database unavailable or busy".to_owned()),
+        Err(_) => OpenScheduledOutcome::Unavailable("failed to open database".to_owned()),
+    }
+}
+
 fn open_mail_rw_for_scheduled<E: PlatformEffects>(
     core: &LiveCore<E>,
 ) -> Option<rusqlite::Connection> {
-    let conn = core
-        .with_effects(|effects| {
-            db::open_mail_db_rw_with_mode(effects, &core.directory, core.sidecar_mode, true, false)
-        })
-        .ok()
-        .flatten()?;
-    if !db::has_table(&conn, "scheduled_sends") {
-        return None;
+    match open_mail_rw_for_scheduled_outcome(core) {
+        OpenScheduledOutcome::Ready(conn) => Some(conn),
+        OpenScheduledOutcome::MissingTable | OpenScheduledOutcome::Unavailable(_) => None,
     }
-    Some(conn)
+}
+
+pub(super) fn settle_scheduled_send_row_with_retry<O, R>(
+    id: &str,
+    success: bool,
+    delivery: &str,
+    err_msg: &str,
+    retry_delays: &[Duration],
+    mut open_conn: O,
+    mut before_retry: R,
+) -> Result<(), String>
+where
+    O: FnMut() -> OpenScheduledOutcome,
+    R: FnMut(),
+{
+    let mut last_err = String::new();
+    for attempt in 0..=retry_delays.len() {
+        match open_conn() {
+            OpenScheduledOutcome::MissingTable => return Ok(()),
+            OpenScheduledOutcome::Ready(mut conn) => {
+                let res = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .and_then(|tx| {
+                        if success {
+                            tx.execute(
+                                "DELETE FROM scheduled_sends WHERE id = ?1 AND status = 'sending'",
+                                [id],
+                            )?;
+                        } else if delivery == "unknown" {
+                            tx.execute(
+                                "UPDATE scheduled_sends SET status = 'unknown', error = ?1 WHERE id = ?2 AND status = 'sending'",
+                                params![err_msg, id],
+                            )?;
+                        } else {
+                            tx.execute(
+                                "UPDATE scheduled_sends SET status = 'failed', error = ?1 WHERE id = ?2 AND status = 'sending'",
+                                params![err_msg, id],
+                            )?;
+                        }
+                        tx.commit()
+                    });
+                match res {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        last_err = err.to_string();
+                    }
+                }
+            }
+            OpenScheduledOutcome::Unavailable(reason) => {
+                last_err = reason;
+            }
+        }
+        if let Some(delay) = retry_delays.get(attempt) {
+            before_retry();
+            if !delay.is_zero() {
+                std::thread::sleep(*delay);
+            }
+        }
+    }
+    Err(redact_sync_message(&last_err))
 }
 
 struct LiveCoreFolderSecretProvider<E: PlatformEffects> {
@@ -5529,26 +5707,28 @@ fn settle_scheduled_send<E: PlatformEffects>(
         .unwrap_or("Scheduled send failed.");
     let err_msg = redact_sync_message(raw_err);
 
-    if let Some(mut conn) = open_mail_rw_for_scheduled(core) {
-        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-            if success {
-                let _ = tx.execute(
-                    "DELETE FROM scheduled_sends WHERE id = ?1 AND status = 'sending'",
-                    [&claimed.id],
-                );
-            } else if delivery == "unknown" {
-                let _ = tx.execute(
-                    "UPDATE scheduled_sends SET status = 'unknown', error = ?1 WHERE id = ?2 AND status = 'sending'",
-                    params![err_msg, claimed.id],
-                );
-            } else {
-                let _ = tx.execute(
-                    "UPDATE scheduled_sends SET status = 'failed', error = ?1 WHERE id = ?2 AND status = 'sending'",
-                    params![err_msg, claimed.id],
-                );
-            }
-            let _ = tx.commit();
-        }
+    if let Err(err) = settle_scheduled_send_row_with_retry(
+        &claimed.id,
+        success,
+        delivery,
+        &err_msg,
+        &SCHEDULED_SETTLE_RETRY_DELAYS,
+        || open_mail_rw_for_scheduled_outcome(core),
+        || core.release_cached_db_for_write(),
+    ) {
+        let outcome = if success {
+            "sent-delete"
+        } else if delivery == "unknown" {
+            "unknown-update"
+        } else {
+            "failed-update"
+        };
+        eprintln!(
+            "morrow: failed to settle scheduled send {} ({outcome}) after {} retries: {}",
+            claimed.id,
+            SCHEDULED_SETTLE_RETRY_DELAYS.len(),
+            err
+        );
     }
 
     if success {
@@ -8062,7 +8242,7 @@ mod transfer_to_local_tests {
 
     #[test]
     fn live_core_transfer_to_local_blocks_reader_window_and_supports_main_window_gmail_unlabel() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         struct EnvReset;
         impl Drop for EnvReset {
             fn drop(&mut self) {
@@ -9717,15 +9897,34 @@ mod transfer_to_local_tests {
             )
             .unwrap();
         assert_eq!(pending_ol, 0);
-        let fts_ol: i64 = db
-            .query_row(
+        let query_fts_ol = |conn: &Connection| -> i64 {
+            conn.query_row(
                 "SELECT COUNT(*) FROM message_fts_doc WHERE message_id = 'm-ol'",
                 [],
                 |r| r.get(0),
             )
-            .unwrap();
+            .unwrap()
+        };
+        let mut fts_ol = query_fts_ol(&db);
+        if fts_ol == 0 {
+            assert!(
+                !core.fts_catch_up_clean.load(Ordering::SeqCst) || core.has_pending_fts_resync(),
+                "m-ol missing from message_fts_doc without pending FTS catch-up"
+            );
+            drop(db);
+            for _ in 0..8 {
+                let _ = core.run_fts_catch_up_slice();
+                let check = Connection::open(dir.join("mail.sqlite")).unwrap();
+                fts_ol = query_fts_ol(&check);
+                if fts_ol == 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            drop(db);
+        }
         assert_eq!(fts_ol, 1);
-        drop(db);
 
         // 2. Reader rejects mail:undoRemoval; Main executes undoRemoval -> UID MOVE 901 "INBOX" -> uid=902.
         let reader_undo = core.reply(
@@ -11886,12 +12085,13 @@ mod transfer_to_local_tests {
 
         let dl_dir = std::env::temp_dir().join(format!("morrow-w22-dl-{unique}"));
         std::fs::create_dir_all(&dl_dir).unwrap();
-        let dl_zip = core.reply(
-            Window::Main,
+        let dl_zip = core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "mail:downloadAttachmentsZip",
                 "payload": { "accountId": "g-c7", "emailId": "m-c7", "directory": dl_dir, "filename": "bundle.zip" }
             }),
+            true,
         );
         assert_eq!(dl_zip["value"]["success"], true, "{dl_zip}");
         assert!(dl_dir.join("bundle.zip").exists());
@@ -15603,12 +15803,13 @@ mod bg_body_2_tests {
 
         let dest = dir.join("local-sl-dest");
         std::fs::create_dir_all(&dest).unwrap();
-        let prep_local = core.reply(
-            Window::Main,
+        let prep_local = core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "mail:attachmentSaveList",
                 "payload": { "action": "prepare", "directory": &dest }
             }),
+            true,
         );
         assert_eq!(prep_local["value"]["success"], true, "{prep_local}");
         let review_id = prep_local["value"]["data"]["reviewId"].as_str().unwrap().to_owned();
@@ -15672,8 +15873,8 @@ mod bg_body_2_tests {
             &json!({ "operation": "subscribe", "channel": "mail:attachmentProgress" }),
         );
         let zip_out = dest.join("local-bundle.zip");
-        let zip_ok = core.reply(
-            Window::Main,
+        let zip_ok = core.reply_for_key_with_shell_save_auth(
+            WindowKey::Main,
             &json!({
                 "channel": "mail:downloadAttachmentsZip",
                 "payload": {
@@ -15684,6 +15885,7 @@ mod bg_body_2_tests {
                     "targetPath": &zip_out,
                 }
             }),
+            true,
         );
         assert_eq!(zip_ok["value"]["success"], true, "{zip_ok}");
         let zip_events: Vec<&Value> = zip_ok["events"]
@@ -15799,8 +16001,8 @@ mod bg_body_2_tests {
         let dl_target = dest.join("slow.bin");
         let dl_target_clone = dl_target.clone();
         let dl_handle = std::thread::spawn(move || {
-            dl_core.reply(
-                Window::Main,
+            dl_core.reply_for_key_with_shell_save_auth(
+                WindowKey::Main,
                 &json!({
                     "channel": "mail:downloadAttachment",
                     "payload": {
@@ -15811,6 +16013,7 @@ mod bg_body_2_tests {
                         "targetPath": &dl_target_clone,
                     }
                 }),
+                true,
             )
         });
 

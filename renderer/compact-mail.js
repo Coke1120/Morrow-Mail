@@ -43,7 +43,7 @@
     }, true);
   }
 
-  function iconSvg(shapes, size = 14) {
+  function iconSvg(shapes, size = 14, meta = null) {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("width", String(size));
@@ -54,15 +54,28 @@
     svg.setAttribute("stroke-linecap", "round");
     svg.setAttribute("stroke-linejoin", "round");
     svg.setAttribute("aria-hidden", "true");
-    for (const [tag, attrs] of shapes) {
+    if (meta?.icon) svg.setAttribute("class", `ico ico-${meta.icon}`);
+    if (meta?.wrap) {
+      const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
+      group.setAttribute("class", `ico-p ${meta.wrap}`);
+      for (const [tag, attrs] of shapes) {
+        const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+        group.appendChild(el);
+      }
+      svg.appendChild(group);
+      return svg;
+    }
+    shapes.forEach(([tag, attrs], index) => {
       const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
       for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      if (meta?.parts?.[index]) el.setAttribute("class", `ico-p ${meta.parts[index]}`);
       svg.appendChild(el);
-    }
+    });
     return svg;
   }
 
-  function button(label, id, shapes = null) {
+  function button(label, id, shapes = null, meta = null) {
     const node = document.createElement("button");
     node.type = "button";
     node.className = "ghost compact-trigger";
@@ -73,7 +86,7 @@
       const span = document.createElement("span");
       span.className = "compact-btn-label";
       span.textContent = label;
-      node.append(iconSvg(shapes), span);
+      node.append(iconSvg(shapes, 14, meta), span);
     } else {
       node.textContent = label;
     }
@@ -81,8 +94,8 @@
     return node;
   }
 
-  function panel(id, label, actionKeys = false, shapes = null) {
-    const trigger = button(label, id + "-open", shapes);
+  function panel(id, label, actionKeys = false, shapes = null, meta = null) {
+    const trigger = button(label, id + "-open", shapes, meta);
     const popup = document.createElement("div");
     popup.id = id;
     popup.className = "compact-menu";
@@ -189,8 +202,8 @@
     const form = get("search-form");
     if (!row || !form) return;
 
-    const filters = panel("compact-filters", "Filters", false, [["polygon", { points: "22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" }]]);
-    const search = panel("compact-search", "Search mail", false, [["circle", { cx: "11", cy: "11", r: "8" }], ["path", { d: "m21 21-4.3-4.3" }]]);
+    const filters = panel("compact-filters", "Filters", false, [["polygon", { points: "22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" }]], { icon: "filter", parts: ["ico-funnel"] });
+    const search = panel("compact-search", "Search mail", false, [["circle", { cx: "11", cy: "11", r: "8" }], ["path", { d: "m21 21-4.3-4.3" }]], { icon: "search", wrap: "ico-lens" });
     const searchInput = get("search-query");
     searchInput.setAttribute("autofocus", "");
     const recipient = get("recipient-filter");

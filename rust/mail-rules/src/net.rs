@@ -131,11 +131,21 @@ pub struct TestLoopbackEndpoints {
 }
 
 impl TestLoopbackEndpoints {
+    #[cfg(any(test, debug_assertions))]
     pub fn from_env() -> Self {
-        let Ok(raw) = std::env::var("MORROW_MAIL_TEST_LOOPBACK_JSON") else {
-            return Self::default();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let raw = std::env::var("MORROW_MAIL_TEST_LOOPBACK_JSON").ok();
+        Self::parse_raw(raw.as_deref())
+    }
+
+    #[cfg(not(any(test, debug_assertions)))]
+    pub fn from_env() -> Self {
+        Self::default()
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn parse_raw(raw: Option<&str>) -> Self {
+        raw.and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default()
     }
 }
 
@@ -1508,5 +1518,15 @@ pub(crate) mod tests {
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_loopback_endpoints_parse_raw_handles_valid_and_invalid_json() {
+        let parsed = TestLoopbackEndpoints::parse_raw(Some(r#"{"gmailPort":8080,"sievePort":4190}"#));
+        assert_eq!(parsed.gmail_port, Some(8080));
+        assert_eq!(parsed.sieve_port, Some(4190));
+        assert_eq!(parsed.graph_port, None);
+        assert_eq!(TestLoopbackEndpoints::parse_raw(Some("{bad")).gmail_port, None);
+        assert_eq!(TestLoopbackEndpoints::parse_raw(None).sieve_port, None);
     }
 }

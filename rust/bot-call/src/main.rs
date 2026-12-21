@@ -2,7 +2,13 @@
 
 use reqwest::{redirect, retry, Client, Url};
 use serde_json::json;
-use std::{env, fs, process::ExitCode, time::Duration};
+use std::{
+    env,
+    fs::{self, OpenOptions},
+    io::Read,
+    process::ExitCode,
+    time::Duration,
+};
 use uuid::Uuid;
 
 const API_VERSION: &str = "1.0";
@@ -10,6 +16,8 @@ const HOST: &str = "127.0.0.1";
 const CALL_PATH: &str = "/api/bot/v1/call";
 const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:47831/api/bot/v1/call";
 const MARKER: &str = r#"{"com.coke1120.morrow-mail/bot-access":[{"readBridge":true}]}"#;
+const MAX_TOKEN_BYTES: usize = 512;
+const MAX_PARAMS_FILE_BYTES: usize = 48 * 1024;
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 const INVALID_RESPONSE: &str = "The endpoint did not return a bridge response.";
 
@@ -17,8 +25,110 @@ struct Call {
     endpoint: Url,
     token: String,
     installation: String,
+    request_id: String,
     body: String,
     send: bool,
+}
+
+fn read_token_file(path: &str) -> Result<String, String> {
+    let unreadable = || "Could not read the token file.".to_owned();
+    let before = fs::symlink_metadata(path).map_err(|_| unreadable())?;
+    if !before.file_type().is_file() || before.file_type().is_symlink() {
+        return Err(unreadable());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.nlink() != 1 {
+            return Err(unreadable());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(unreadable());
+        }
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let handle = options.open(path).map_err(|_| unreadable())?;
+    let stat = handle.metadata().map_err(|_| unreadable())?;
+    if !stat.is_file()
+        || stat.file_type().is_symlink()
+        || stat.len() < 1
+        || stat.len() > MAX_TOKEN_BYTES as u64
+    {
+        return Err(unreadable());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if stat.dev() != before.dev()
+            || stat.ino() != before.ino()
+            || stat.nlink() != 1
+            || (stat.mode() & 0o077) != 0
+            || stat.uid() != rustix::process::getuid().as_raw()
+        {
+            return Err(unreadable());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (stat.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || stat.creation_time() != before.creation_time()
+            || stat.file_size() != before.file_size()
+        {
+            return Err(unreadable());
+        }
+    }
+
+    let mut buf = Vec::with_capacity(MAX_TOKEN_BYTES + 1);
+    handle
+        .take((MAX_TOKEN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| unreadable())?;
+    if buf.len() > MAX_TOKEN_BYTES {
+        return Err(unreadable());
+    }
+    let text = String::from_utf8(buf).map_err(|_| unreadable())?;
+    // Match String.prototype.trim(), including a UTF-8 BOM.
+    let token =
+        text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'));
+    if token.is_empty() || token.contains(['\r', '\n']) {
+        return Err("The token file must hold one line.".into());
+    }
+    Ok(token.to_owned())
+}
+
+fn read_params_file(path: &str) -> Result<serde_json::Value, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|_| "Could not read the params file.".to_owned())?;
+    let mut bytes = Vec::new();
+    file.take((MAX_PARAMS_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Could not read the params file.".to_owned())?;
+    if bytes.len() > MAX_PARAMS_FILE_BYTES {
+        return Err("The request is too large.".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "Could not read the params file.".to_owned())
 }
 
 impl Call {
@@ -55,21 +165,11 @@ impl Call {
             "" => DEFAULT_ENDPOINT,
             endpoint => endpoint,
         })?;
-        let token = fs::read(token_file).map_err(|_| "Could not read the token file.")?;
-        let token = String::from_utf8_lossy(&token);
-        // Match String.prototype.trim(), including a UTF-8 BOM.
-        let token =
-            token.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'));
-        if token.is_empty() || token.contains(['\r', '\n']) {
-            return Err("The token file must hold one line.".into());
-        }
+        let token = read_token_file(token_file)?;
 
         let params = match flag("--params-file") {
             "" => json!({}),
-            path => fs::read(path)
-                .ok()
-                .and_then(|bytes| serde_json::from_str(&String::from_utf8_lossy(&bytes)).ok())
-                .ok_or("Could not read the params file.")?,
+            path => read_params_file(path)?,
         };
         let request_id = if request_id.is_empty() {
             Uuid::new_v4().to_string()
@@ -94,8 +194,9 @@ impl Call {
         }
         Ok(Self {
             endpoint,
-            token: token.to_owned(),
+            token,
             installation: installation.to_owned(),
+            request_id,
             body,
             send,
         })
@@ -129,6 +230,13 @@ impl Call {
         if status.is_redirection() {
             return Err("The bridge endpoint redirected. Check the paired endpoint.");
         }
+        let is_json = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(str::trim)
+            .is_some_and(|mime| mime.eq_ignore_ascii_case("application/json"));
         let mut body = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -140,10 +248,17 @@ impl Call {
             }
             body.extend_from_slice(&chunk);
         }
+        if !is_json {
+            return Err(INVALID_RESPONSE);
+        }
         let parsed: serde_json::Value =
-            serde_json::from_str(&String::from_utf8_lossy(&body)).map_err(|_| INVALID_RESPONSE)?;
+            serde_json::from_slice(&body).map_err(|_| INVALID_RESPONSE)?;
         let ok = parsed["ok"].as_bool().ok_or(INVALID_RESPONSE)?;
-        if parsed["apiVersion"] != API_VERSION {
+        let request_field = parsed.get("requestId");
+        let request_matches = request_field.and_then(serde_json::Value::as_str)
+            == Some(self.request_id.as_str())
+            || (!ok && request_field == Some(&serde_json::Value::Null));
+        if parsed["apiVersion"] != API_VERSION || !request_matches {
             return Err(INVALID_RESPONSE);
         }
         if ok
@@ -225,6 +340,11 @@ mod tests {
             ));
             let token = format!("mmb_v1_fixture1.{}", "x".repeat(43));
             fs::write(&path, format!("{token}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
             Self(path)
         }
     }
@@ -235,22 +355,16 @@ mod tests {
         }
     }
 
-    fn execute_with_mock_server(
+    fn execute_with_raw_reply(
         cli_installation: &str,
-        response_installation: serde_json::Value,
+        content_type: &str,
+        response_body: String,
     ) -> Result<bool, &'static str> {
         let token_file = TempTokenFile::new();
         let listener = TcpListener::bind((HOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let request_id = "11111111-2222-4333-8444-555555555555";
-        let response_body = json!({
-            "apiVersion": API_VERSION,
-            "requestId": request_id,
-            "installationId": response_installation,
-            "ok": true,
-            "data": {},
-        })
-        .to_string();
+        let content_type = content_type.to_owned();
 
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -285,7 +399,7 @@ mod tests {
                 buf.extend_from_slice(&tmp[..read]);
             }
             let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 response_body.len(),
                 response_body
             );
@@ -354,5 +468,85 @@ mod tests {
             execute_with_mock_server(upper, serde_json::Value::Null),
             Err("The bridge response does not match the paired installation.")
         );
+    }
+
+    fn execute_with_mock_server(
+        cli_installation: &str,
+        response_installation: serde_json::Value,
+    ) -> Result<bool, &'static str> {
+        let request_id = "11111111-2222-4333-8444-555555555555";
+        let response_body = json!({
+            "apiVersion": API_VERSION,
+            "requestId": request_id,
+            "installationId": response_installation,
+            "ok": true,
+            "data": {},
+        })
+        .to_string();
+        execute_with_raw_reply(cli_installation, "application/json", response_body)
+    }
+
+    #[test]
+    fn rejects_non_json_content_type_and_mismatched_request_id() {
+        let inst = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let good_body = json!({
+            "apiVersion": API_VERSION,
+            "requestId": "11111111-2222-4333-8444-555555555555",
+            "installationId": inst,
+            "ok": true,
+            "data": {},
+        })
+        .to_string();
+        assert_eq!(
+            execute_with_raw_reply(inst, "text/plain", good_body),
+            Err(INVALID_RESPONSE)
+        );
+        let wrong_id = json!({
+            "apiVersion": API_VERSION,
+            "requestId": "99999999-2222-4333-8444-555555555555",
+            "installationId": inst,
+            "ok": true,
+            "data": {},
+        })
+        .to_string();
+        assert_eq!(
+            execute_with_raw_reply(inst, "application/json; charset=utf-8", wrong_id),
+            Err(INVALID_RESPONSE)
+        );
+    }
+
+    #[test]
+    fn read_params_file_enforces_48kb_cap() {
+        let path = env::temp_dir().join(format!("morrow-bot-call-params-{}.json", std::process::id()));
+        let oversized = format!(r#"{{"x":"{}"}}"#, "a".repeat(MAX_PARAMS_FILE_BYTES));
+        fs::write(&path, oversized).unwrap();
+        let err = read_params_file(&path.to_string_lossy()).unwrap_err();
+        let _ = fs::remove_file(&path);
+        assert_eq!(err, "The request is too large.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_token_file_rejects_symlinks_hardlinks_bad_mode_and_oversized_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let token_file = TempTokenFile::new();
+        let path = &token_file.0;
+        let sym = path.with_extension("sym");
+        let hard = path.with_extension("hard");
+        std::os::unix::fs::symlink(path, &sym).unwrap();
+        assert!(read_token_file(&sym.to_string_lossy()).is_err());
+        let _ = fs::remove_file(&sym);
+
+        fs::hard_link(path, &hard).unwrap();
+        assert!(read_token_file(&path.to_string_lossy()).is_err());
+        let _ = fs::remove_file(&hard);
+
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_token_file(&path.to_string_lossy()).is_err());
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_token_file(&path.to_string_lossy()).is_ok());
+
+        fs::write(path, "x".repeat(MAX_TOKEN_BYTES + 1)).unwrap();
+        assert!(read_token_file(&path.to_string_lossy()).is_err());
     }
 }

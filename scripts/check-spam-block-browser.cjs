@@ -5,6 +5,8 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 
+const { resolveChromiumExecutable } = require("./lib/test-chromium");
+
 function resolvePlaywright() {
   const candidates = [
     process.env.MORROW_PLAYWRIGHT_MODULE,
@@ -18,20 +20,8 @@ function resolvePlaywright() {
   throw new Error("Playwright not found. Set MORROW_PLAYWRIGHT_MODULE.");
 }
 
-function resolveChromiumExecutable() {
-  const candidates = [
-    process.env.MORROW_CHROMIUM,
-    process.env.CHROMIUM_PATH,
-    "/usr/bin/chromium",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return undefined;
-}
-
-const { chromium } = resolvePlaywright();
+const pw = resolvePlaywright();
+const { chromium } = pw;
 const root = path.resolve(__dirname, "..");
 
 const MIME = {
@@ -59,17 +49,18 @@ const MIME = {
     res.end(body);
   });
 
+  const executablePath = resolveChromiumExecutable({ playwrightModule: pw });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const executablePath = resolveChromiumExecutable();
-  const browser = await chromium.launch({
-    ...(executablePath ? { executablePath } : {}),
-    headless: true,
-    args: ["--no-sandbox", "--disable-dev-shm-usage"],
-  });
 
+  let browser;
   const errors = [];
   const externalRequests = [];
   try {
+    browser = await chromium.launch({
+      ...(executablePath ? { executablePath } : {}),
+      headless: true,
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    });
     const page = await browser.newPage({ viewport: { width: 1360, height: 900 }, reducedMotion: "reduce" });
     page.on("pageerror", err => errors.push(err.message));
     page.on("console", msg => {
@@ -420,7 +411,7 @@ const MIME = {
     assert.deepEqual(externalRequests, [], `External network blocked: ${externalRequests.join(", ")}`);
     console.log("spam-block-browser-ok");
   } finally {
-    await browser.close();
+    if (browser) await browser.close();
     server.close();
   }
 })();

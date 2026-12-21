@@ -17,7 +17,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
+const { resolveChromiumExecutable, launchCdpBrowser, waitForDevToolsUrl } = require("./lib/test-chromium");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -198,11 +198,15 @@ async function testBug2RemoteImageSrcs() {
       assert.deepEqual(runCheck('<script><img src="https://evil.invalid/x.png"></script><noscript><img src="https://ns.invalid/y.png"></noscript>'), []);
       assert.deepEqual(
         runCheck('<p>Hi</p><img alt="Hero" src="https://cdn.example/img/\nhero.png?a=1">'),
-        [{ src: "https://cdn.example/img/hero.png?a=1", alt: "Hero" }]
+        []
       );
       assert.deepEqual(
         runCheck('<style>\n/* url(https://comment.invalid/c.png) */\n.box { background-image: url("https://cdn.example/bg.png"); }\n</style>'),
         [{ src: "https://cdn.example/bg.png", alt: "" }]
+      );
+      assert.deepEqual(
+        runCheck('<style>.box { background-image: url("https://cdn.example/Quarter 4.png"); }</style>'),
+        [{ src: "https://cdn.example/Quarter%204.png", alt: "" }]
       );
     }
 
@@ -231,7 +235,17 @@ async function testBug2RemoteImageSrcs() {
       const btn = [...box.querySelectorAll("button")].find(b => /load remote/i.test(b.textContent));
       return btn ? btn.textContent : "";
     })()`);
-    assert.match(multilineButton, /load remote/i);
+    assert.equal(multilineButton, "", "newline img src rejected by mailRemoteUrl must not show Load remote banner");
+
+    const spaceBgButton = h.run(`(() => {
+      const box = document.createElement("div");
+      const msg = { id: "e3", accountId: "a1", htmlBody: '<div style="background-image: url(&quot;https://cdn.example/Quarter 4.png&quot;)">Hi</div>', textBody: "Hi" };
+      renderRemoteGate(box, msg);
+      renderBody(box, msg);
+      const btn = [...box.querySelectorAll("button")].find(b => /load remote/i.test(b.textContent));
+      return btn ? btn.textContent : "";
+    })()`);
+    assert.match(spaceBgButton, /load remote/i, "CSS url with space loaded by mailRemoteUrl must show Load remote banner");
   } finally {
     h.dom.window.close();
   }
@@ -1065,17 +1079,7 @@ async function runOfflineTests() {
 
 // ---------- Live Headless Chrome CDP Verification ----------
 function findChrome() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return null;
+  return resolveChromiumExecutable({ required: false }) || null;
 }
 
 function startStaticServer() {
@@ -1119,36 +1123,26 @@ function startStaticServer() {
 }
 
 async function connectCdp(chromePath) {
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-r11w2-cdp-"));
-  const chrome = spawn(chromePath, [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-sandbox",
-    "--remote-debugging-port=0",
-    `--user-data-dir=${userDataDir}`,
-    "about:blank",
-  ], { stdio: ["ignore", "pipe", "pipe"] });
-
-  const wsUrl = await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error("Chrome DevTools startup timed out")), 15000);
-    let stderr = "";
-    chrome.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) {
-        clearTimeout(timeout);
-        resolve(match[1]);
-      }
-    });
-    chrome.on("exit", (code) => {
-      clearTimeout(timeout);
-      reject(new Error(`Chrome exited early (${code}): ${stderr}`));
-    });
+  const session = launchCdpBrowser({
+    executablePath: chromePath,
+    args: [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-sandbox",
+      "--remote-debugging-port=0",
+      "about:blank",
+    ],
+    profilePrefix: "morrow-cdp-r11w2-",
+    spawnOptions: { stdio: ["ignore", "pipe", "pipe"] },
   });
+  const { chrome, userDataDir } = session;
+  let ws = null;
+  try {
+    const wsUrl = await waitForDevToolsUrl({ child: chrome, userDataDir, timeoutMs: 15000 });
 
-  const targetRes = await fetch(`${wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "")}/json/new?about:blank`, { method: "PUT" });
-  const target = await targetRes.json();
-  const ws = new WebSocket(target.webSocketDebuggerUrl);
+    const targetRes = await fetch(`${wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "")}/json/new?about:blank`, { method: "PUT" });
+    const target = await targetRes.json();
+    ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     ws.addEventListener("open", resolve, { once: true });
     ws.addEventListener("error", reject, { once: true });
@@ -1186,7 +1180,12 @@ async function connectCdp(chromePath) {
   await cdp("Page.enable");
   await cdp("Runtime.enable");
   await cdp("Log.enable");
-  return { chrome, ws, userDataDir, cdp, evalPage, errors };
+  return { session, chrome, ws, userDataDir, cdp, evalPage, errors };
+  } catch (err) {
+    try { ws?.close(); } catch {}
+    await session.close();
+    throw err;
+  }
 }
 
 async function runCdpTests() {
@@ -1195,13 +1194,19 @@ async function runCdpTests() {
     throw new Error("Headless Chrome binary not found for --cdp run");
   }
   const { server, baseUrl } = await startStaticServer();
-  const { chrome, ws, userDataDir, cdp, evalPage, errors } = await connectCdp(chromePath);
-  const cleanup = () => {
-    try { ws.close(); } catch {}
-    try { chrome.kill("SIGKILL"); } catch {}
+  let session, ws;
+  const cleanup = async () => {
+    try { ws?.close(); } catch {}
     try { server.close(); } catch {}
-    try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+    try { await session?.close(); } catch {}
   };
+  let cdp, evalPage, errors;
+  try {
+    ({ session, ws, cdp, evalPage, errors } = await connectCdp(chromePath));
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
 
   try {
     // Part 1: Main Window checks in live Chromium
@@ -1637,7 +1642,7 @@ async function runCdpTests() {
     assert.deepEqual(errors, [], `Unexpected Chromium console/runtime errors: ${errors.join("; ")}`);
     console.log("cdp-r11-w2-ok");
   } finally {
-    cleanup();
+    await cleanup();
   }
 }
 

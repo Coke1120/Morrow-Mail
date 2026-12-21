@@ -18,6 +18,8 @@ const root = path.resolve(__dirname, "..");
 const rendererRoot = path.join(root, "renderer");
 const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
 
+const { resolveChromiumExecutable } = require("./lib/test-chromium");
+
 function resolvePlaywright() {
   for (const candidate of [process.env.MORROW_PLAYWRIGHT_MODULE, "playwright"].filter(Boolean)) {
     try {
@@ -25,18 +27,6 @@ function resolvePlaywright() {
     } catch { /* try next */ }
   }
   return null;
-}
-
-function resolveChromiumExecutable() {
-  for (const candidate of [
-    process.env.MORROW_CHROMIUM,
-    process.env.CHROMIUM_PATH,
-    "/usr/bin/chromium",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  ].filter(Boolean)) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return undefined;
 }
 
 function syntheticPdfBytes(pageCount, width, height, labelText) {
@@ -441,7 +431,7 @@ async function testRealChromiumSubmodulesAndPreview() {
     console.log("motion-submodules-and-preview-browser-skipped (playwright not installed)");
     return;
   }
-  const executablePath = resolveChromiumExecutable();
+  const executablePath = resolveChromiumExecutable({ playwrightModule: pw });
   const server = http.createServer((req, res) => {
     const pathname = new URL(req.url, "http://127.0.0.1").pathname;
     if (pathname === "/favicon.ico") return res.writeHead(204).end();

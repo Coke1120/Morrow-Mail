@@ -1,0 +1,6 @@
+[
+  "sender-bulk-clean",
+  "More from this sender and bulk clean",
+  "Mail",
+  "Right-click any connected-account message in the mail list and choose More from this sender to filter the current folder or All Inboxes / All Account Mail view to downloaded messages whose sender address matches that exact email address, using the local SQLite and FTS cache with zero network requests, background scans, or new server rules. The inline sender bar provides Keep latest 1, Keep unread, and Clear controls using individual-message selection without expanding conversation threads, so bulk Archive or Trash runs through the existing selection bar and reversible Undo flow while Local Folders remains isolated."
+]

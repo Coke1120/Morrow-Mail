@@ -63,7 +63,8 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
             }
             !matches!(
                 channel,
-                "reader:pullSeed"
+                "reader:open"
+                    | "reader:pullSeed"
                     | "reader:arrangePair"
                     | "reader:privateChecklist"
                     | "mail:readCachedBody"
@@ -97,6 +98,9 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
             }
             if channel == "compose:translateSelection" {
                 return is_slow_compose_translate_selection(body);
+            }
+            if channel == "emailBrain:runSkill" && is_cancel_dry_run(body) {
+                return false;
             }
             !matches!(
                 channel,
@@ -157,6 +161,11 @@ pub fn is_slow_spoke_channel(window: Window, body: &Value) -> bool {
     }
 }
 
+fn is_cancel_dry_run(body: &Value) -> bool {
+    body.pointer("/payload/action").and_then(Value::as_str) == Some("cancelDryRun")
+        || body.pointer("/payload/0/action").and_then(Value::as_str) == Some("cancelDryRun")
+}
+
 fn is_slow_compose_translate_selection(body: &Value) -> bool {
     let Some(payload) = body.get("payload") else {
         return false;
@@ -176,7 +185,7 @@ pub fn is_ai_lane_spoke_channel(window: Window, body: &Value) -> bool {
     }
     match body.get("channel").and_then(Value::as_str) {
         Some("compose:translateSelection") => is_slow_compose_translate_selection(body),
-        Some("mail:summarizeEmail") => true,
+        Some("mail:summarizeEmail" | "emailBrain:runSkill") => true,
         _ => false,
     }
 }
@@ -378,6 +387,14 @@ mod tests {
     }
 
     #[test]
+    fn issue_1381_reader_open_uses_reader_fast_lane() {
+        assert!(!is_slow_spoke_channel(
+            Window::Reader,
+            &json!({ "channel": "reader:open" })
+        ));
+    }
+
+    #[test]
     fn mbox_status_and_cancel_use_main_fast_lane_while_start_stays_slow() {
         assert!(!is_slow_spoke_channel(
             Window::Main,
@@ -399,5 +416,17 @@ mod tests {
             Window::Reader,
             &json!({ "channel": "mail:mboxCancel", "payload": { "jobId": "job-1" } })
         ));
+    }
+
+    #[test]
+    fn cancel_dry_run_uses_main_fast_lane_while_dry_run_uses_ai_lane() {
+        let cancel_obj = json!({ "channel": "emailBrain:runSkill", "payload": { "action": "cancelDryRun", "reqId": "dry-1" } });
+        let cancel_arr = json!({ "channel": "emailBrain:runSkill", "payload": [{ "action": "cancelDryRun", "reqId": "dry-1" }] });
+        let dry_run = json!({ "channel": "emailBrain:runSkill", "payload": { "skillId": "morning-brief", "dryRun": true, "reqId": "dry-1" } });
+        assert!(!is_slow_spoke_channel(Window::Main, &cancel_obj));
+        assert!(!is_slow_spoke_channel(Window::Main, &cancel_arr));
+        assert!(is_slow_spoke_channel(Window::Main, &dry_run));
+        assert!(is_ai_lane_spoke_channel(Window::Main, &dry_run));
+        assert!(!is_ai_lane_spoke_channel(Window::Main, &cancel_obj));
     }
 }

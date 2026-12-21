@@ -508,6 +508,8 @@ fn ensure_safe_dir_for_atomic_write(path: &Path) -> Result<&Path, String> {
 }
 
 pub fn write_json_atomic(path: &Path, value: &Value, private_mode: bool) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = private_mode;
     let parent = ensure_safe_dir_for_atomic_write(path)?;
     let tmp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     #[cfg(unix)]

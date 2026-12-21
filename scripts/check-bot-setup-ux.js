@@ -32,12 +32,18 @@ function run() {
   assert.equal($('bot-serve-host').value, 'mac.tailnet.ts.net:8443');
   assert.equal(state.botAccess.installationId, 'fixture-install');
   nodes.clear();
-  ctx.paintBotAccess({ grants: [{ live: true }], enabled: false });
+  ctx.paintBotAccess({ grants: [{ live: true }], enabled: false, drafts: [{ id: 'd1' }, { id: 'd2' }] });
   assert.equal($('bot-add-client').open, false, 'existing clients start with setup collapsed');
   assert.equal($('bot-enabled').disabled, false, 'existing local grant can still enable listener');
+  assert.equal($('bot-draft-heading').textContent, 'Draft proposals (2)');
+  nodes.clear();
+  ctx.paintBotAccess({ grants: [{ live: false, expired: true }], enabled: false, drafts: [] });
+  assert.equal($('bot-add-client').open, false, 'expired or revoked bots also start with setup collapsed');
+  assert.equal($('bot-draft-heading').textContent, 'Draft proposals (0)');
   const html = fs.readFileSync(require.resolve('../renderer/index.html'), 'utf8');
   const { JSDOM } = require('jsdom');
   const doc = new JSDOM(html).window.document;
+  assert.equal(doc.getElementById('bot-review-link'), null, 'redundant review link removed');
   for (const id of ['bot-grants','bot-enabled','bot-serve-host','bot-mint','bot-caps','bot-expiry','bot-install']) {
     assert.equal(doc.querySelectorAll(`#${id}`).length, 1, id + ' preserved exactly once');
   }

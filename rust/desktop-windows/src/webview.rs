@@ -13,8 +13,9 @@ use crate::{
     native_shell::{
         apply_dialog_outcome, dialog_error_envelope, native_dialog_spec, normalize_clean_path,
         parse_smoke_native_panel, plan_external_open_action, resolve_reveal_saved_reply,
-        sanitize_unhandled_timeline_export_request, ActiveDialogEntry, ActiveDialogTracker,
-        DialogSlot, NativeDialogKind, NativeDialogOutcome, SavedLocationLru, ShellActionKind,
+        sanitize_unhandled_timeline_export_request, shell_action_error_message, ActiveDialogEntry,
+        ActiveDialogTracker, DialogSlot, NativeDialogKind, NativeDialogOutcome, SavedLocationLru,
+        ShellActionKind,
     },
     receipt::{sample_pdf_len, ReceiptWindows, SAVE_UNAVAILABLE},
     run_directory::{open_regular, PinnedDirectory, RunDirectory},
@@ -25,8 +26,9 @@ use crate::{
     templates::Desktop,
     translate::{reply_translate_boot, TranslateOrigin, TranslateWindows, OPEN_FAILED},
     webview_policy::{
-        asset_content_security_policy, read_asset_bytes, ChildWindowCounts, SecondInstanceAction,
-        ShellLifecycle,
+        asset_content_security_policy, read_asset_bytes, replace_pending_slot, resolve_main_close,
+        ChildWindowCounts, MainClosePlan, SecondInstanceAction, ShellLifecycle,
+        READER_OPEN_CLOSED_ERROR, READER_OPEN_SUPERSEDED_ERROR,
     },
     webview_profile,
     windows_protocol::{register_message_link_protocol, Win32ProtocolRegistry},
@@ -569,37 +571,60 @@ fn try_close_main_window(
     pending_reader_open: &mut Option<(Source, Option<u64>, BridgeRequest)>,
     control: &mut ControlFlow,
 ) {
-    if quit_guard.pending_update_install && !compose_windows.is_empty() {
-        cancel_pending_update_and_resume(
-            webview,
-            backend,
-            quit_guard,
-            shell_lifecycle.is_shell_closed(),
-        );
-        for child in compose_windows.values_mut() {
-            let _ = child.request_close();
-        }
-        return;
-    }
-    if !smoke {
-        if let Backend::Live(live) = backend {
-            if !check_before_quit(live, webview, quit_guard) {
-                window.set_visible(true);
-                window.set_minimized(false);
-                window.set_focus();
-                let _ = webview.focus();
-                return;
+    match resolve_main_close(
+        pending_main_close,
+        quit_guard.pending_update_install,
+        !compose_windows.is_empty(),
+        active_dialogs.any_active(),
+        || {
+            if !smoke {
+                if let Backend::Live(live) = backend {
+                    return check_before_quit(live, webview, quit_guard);
+                }
             }
+            true
+        },
+    ) {
+        MainClosePlan::CancelUpdateAndCloseCompose => {
+            cancel_pending_update_and_resume(
+                webview,
+                backend,
+                quit_guard,
+                shell_lifecycle.is_shell_closed(),
+            );
+            for child in compose_windows.values_mut() {
+                let _ = child.request_close();
+            }
+            return;
         }
+        MainClosePlan::AbortBeforeQuit => {
+            window.set_visible(true);
+            window.set_minimized(false);
+            window.set_focus();
+            let _ = webview.focus();
+            return;
+        }
+        MainClosePlan::WaitForActiveDialogs => {
+            active_dialogs.cancel_all(crate::os_dialogs_ffi::cancel_owned_dialog);
+            return;
+        }
+        MainClosePlan::CloseMain => {}
     }
-    if active_dialogs.any_active() {
-        active_dialogs.cancel_all(crate::os_dialogs_ffi::cancel_owned_dialog);
-        *pending_main_close = true;
-        return;
-    }
-    *pending_main_close = false;
     *pending_reader_close = false;
-    *pending_reader_open = None;
+    if let Some((prev_source, prev_id, _)) = pending_reader_open.take() {
+        reject_pending_reader_open(
+            prev_source,
+            prev_id,
+            READER_OPEN_CLOSED_ERROR,
+            shell_lifecycle.is_shell_closed(),
+            webview,
+            reader,
+            receipt,
+            receipts,
+            compose_windows,
+            translate_windows,
+        );
+    }
     save_window_state(window, WindowKind::Main, backend);
     drop(receipt_render.take());
     if close_reader_window(reader, backend, active_dialogs) {
@@ -1148,11 +1173,7 @@ fn spawn_winrt_shell_action(
     mut reply: Value,
     action: ShellActionKind,
 ) {
-    let err_msg = if channel == "mail:revealSavedAttachment" {
-        "This save location is no longer available. The file may have moved or changed."
-    } else {
-        "That attachment could not be opened."
-    };
+    let err_msg = shell_action_error_message(&channel);
     std::thread::spawn(move || {
         if let Err(err) = execute_winrt_shell_action(&action) {
             eprintln!("Windows attachment shell action failed: {err}");
@@ -1324,12 +1345,7 @@ fn dispatch_or_record_shell_action(
     if smoke {
         if *fail_next_shell_action {
             *fail_next_shell_action = false;
-            let err_msg = if channel == "mail:revealSavedAttachment" {
-                "This save location is no longer available. The file may have moved or changed."
-            } else {
-                "That attachment could not be opened."
-            };
-            let mut err = dialog_error_envelope(err_msg);
+            let mut err = dialog_error_envelope(shell_action_error_message(channel));
             reply["value"] = err["value"].take();
             return false;
         }
@@ -1362,15 +1378,38 @@ fn native_save_authorized(
     dialog: &NativeDialogKind,
     outcome: &NativeDialogOutcome,
 ) -> bool {
-    matches!(outcome, NativeDialogOutcome::SinglePath(_))
-        && match channel {
-            "timeline:export" => matches!(dialog, NativeDialogKind::SaveFile { .. }),
-            "mail:exportLocalMessage" => matches!(
-                dialog,
-                NativeDialogKind::SaveFile { .. } | NativeDialogKind::PickFolder
-            ),
-            _ => false,
-        }
+    match (channel, dialog, outcome) {
+        (
+            "mail:mboxPick" | "mail:emlPick",
+            NativeDialogKind::OpenMultiFiles { .. },
+            NativeDialogOutcome::MultiPaths(paths),
+        ) => !paths.is_empty(),
+        (
+            "mail:importGoogleOauth",
+            NativeDialogKind::OpenJsonFile,
+            NativeDialogOutcome::SinglePath(_),
+        ) => true,
+        (
+            "mail:attachmentSaveList",
+            NativeDialogKind::PickFolder,
+            NativeDialogOutcome::SinglePath(_),
+        ) => true,
+        (
+            "timeline:export"
+            | "mail:downloadAttachment"
+            | "mail:downloadAttachmentsZip"
+            | "mail:exportLocalMbox"
+            | "host:getDebugLog",
+            NativeDialogKind::SaveFile { .. },
+            NativeDialogOutcome::SinglePath(_),
+        ) => true,
+        (
+            "mail:exportLocalMessage",
+            NativeDialogKind::SaveFile { .. } | NativeDialogKind::PickFolder,
+            NativeDialogOutcome::SinglePath(_),
+        ) => true,
+        _ => false,
+    }
 }
 
 fn extract_reveal_token(source: Source, channel: &str, request: &Value) -> Option<String> {
@@ -1386,6 +1425,46 @@ fn extract_reveal_token(source: Source, channel: &str, request: &Value) -> Optio
             .map(str::to_owned)
     } else {
         None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reject_pending_reader_open(
+    source: Source,
+    id: Option<u64>,
+    reason: &str,
+    shell_closed: bool,
+    webview: &WebView,
+    reader: &Option<Reader>,
+    receipt: &Option<ReceiptWindow>,
+    receipts: &ReceiptWindows,
+    compose_windows: &HashMap<u64, ComposeWindow>,
+    translate_windows: &HashMap<u64, TranslateWindow>,
+) {
+    let Some(req_id) = id else {
+        return;
+    };
+    let reply_view = match source {
+        Source::Main if !shell_closed => Some(webview),
+        Source::Reader(gen_id) => reader
+            .as_ref()
+            .filter(|child| child.generation == gen_id)
+            .map(|child| &child.webview),
+        Source::ReceiptPdf(gen_id) => receipt
+            .as_ref()
+            .filter(|child| child.generation == gen_id && receipts.status(gen_id).is_some())
+            .map(|child| &child.webview),
+        Source::Compose(compose_id) => compose_windows.get(&compose_id).map(|child| &child.webview),
+        Source::Translate(translate_id) => translate_windows
+            .get(&translate_id)
+            .map(|child| &child.webview),
+        _ => None,
+    };
+    if let Some(view) = reply_view {
+        let reply = json!({ "error": reason });
+        if let Ok(script) = build_reply_script(Some(req_id), &reply, &[]) {
+            let _ = view.evaluate_script(&script);
+        }
     }
 }
 
@@ -2498,12 +2577,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 match shell_lifecycle.handle_second_instance(link_arg.is_some()) {
                     SecondInstanceAction::OpenMessageLink => {
                         let link_opt = link_arg.expect("message link argument");
-                        close_reader(
+                        if !close_reader(
                             &mut reader,
                             &mut backend,
                             &active_dialogs,
                             !shell_lifecycle.is_shell_closed(),
-                        );
+                        ) {
+                            pending_second_instance = Some(args);
+                            let _ = active_dialogs.cancel_slot(
+                                DialogSlot::Reader,
+                                crate::os_dialogs_ffi::cancel_owned_dialog,
+                            );
+                            return;
+                        }
                         let open_res = match &mut backend {
                             Backend::Live(live) => Some(live.open_local_message_link(link_opt.as_deref())),
                             Backend::Fixture(_) => None,
@@ -2923,7 +3009,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let request = &bridge.value;
                 if matches!(
                     source,
-                    Source::Main | Source::ReceiptPdf(_) | Source::Reader(_)
+                    Source::Main | Source::Compose(_) | Source::ReceiptPdf(_) | Source::Reader(_)
                 ) && request["operation"] == "invoke"
                     && request["channel"].as_str() == Some("reader:open")
                     && active_dialogs.cancel_slot(
@@ -2931,7 +3017,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         crate::os_dialogs_ffi::cancel_owned_dialog,
                     )
                 {
-                    pending_reader_open = Some((source, id, bridge));
+                    if let Some((prev_source, prev_id, _)) =
+                        replace_pending_slot(&mut pending_reader_open, (source, id, bridge))
+                    {
+                        reject_pending_reader_open(
+                            prev_source,
+                            prev_id,
+                            READER_OPEN_SUPERSEDED_ERROR,
+                            shell_lifecycle.is_shell_closed(),
+                            &webview,
+                            &reader,
+                            &receipt,
+                            &receipts,
+                            &compose_windows,
+                            &translate_windows,
+                        );
+                    }
                     return;
                 }
                 let body = &bridge.wire[bridge.body_span];
@@ -3263,15 +3364,35 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                             } else {
-                                let reveal_token = extract_reveal_token(source, channel, &request);
+                                let sanitized_opt = matches!(
+                                    channel,
+                                    "timeline:export"
+                                        | "host:getDebugLog"
+                                        | "mail:mboxPick"
+                                        | "mail:emlPick"
+                                        | "mail:importGoogleOauth"
+                                        | "mail:attachmentSaveList"
+                                        | "mail:downloadAttachment"
+                                        | "mail:downloadAttachmentsZip"
+                                        | "mail:exportLocalMbox"
+                                        | "mail:exportLocalMessage"
+                                )
+                                .then(|| sanitize_unhandled_timeline_export_request(channel, &request));
+                                let req_ref = sanitized_opt.as_ref().unwrap_or(&request);
+                                let raw_ref = if sanitized_opt.is_some() {
+                                    None
+                                } else {
+                                    Some(body)
+                                };
+                                let reveal_token = extract_reveal_token(source, channel, req_ref);
                                 dispatch_standard_backend(
                                     &mut backend,
                                     origin,
                                     source,
                                     id,
                                     channel,
-                                    &request,
-                                    Some(body),
+                                    req_ref,
+                                    raw_ref,
                                     reveal_token,
                                     &spoke_pool,
                                     &proxy,
