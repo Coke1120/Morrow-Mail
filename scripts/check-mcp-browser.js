@@ -55,7 +55,11 @@ const MODES = [
           window.fixtureAccess = () => ({ enabled: true, installationId: "11111111-1111-4111-8111-111111111111", listen: { listening: true }, mcp,
             accounts: [{ accountId: "alpha", email: "synthetic@example.test" }],
             grants: [{ clientId: "synthetic-mcp", label: "Synthetic MCP", platform: "mcp_agent", live: true, revision: 1,
-              accountIds: ["alpha"], capabilities: ["accounts.read", "mail.headers.read", "health.read"], proactive: null }], drafts: [], sends: [], audit: [] });
+              accountIds: ["alpha"], capabilities: ["accounts.read", "mail.headers.read", "health.read"], proactive: null }],
+            drafts: [],
+            sends: [{ auditId: "aud-1", state: "sent", accountId: "alpha", subject: "Quarterly update", recipientSummary: { to: ["alex@example.test"] }, claimedAt: "2026-12-21T10:00:00Z", finishedAt: "2026-12-21T10:01:00Z" }],
+            mailActions: [{ operation: "mail.archive", state: "confirmed", accountId: "alpha", messageId: "msg-9", requestId: "req-9", finishedAt: "2026-12-21T10:02:00Z" }],
+            audit: [] });
           window.morrow = { on() { return () => {}; }, async invoke(channel) {
             requests.push(channel);
             if (channel === "bot:getAccess") return { success: true, data: fixtureAccess() };
@@ -122,8 +126,15 @@ const MODES = [
         await page.locator("#bot-legacy-setup > summary").click();
         await page.locator("#bot-copy-setup").click();
         await page.waitForFunction(() => requests.includes("bot:setupText"));
-        await page.locator("#bot-tab-tailscale").click(); await page.locator("#bot-serve-host").waitFor({ state: "visible" });
+        await page.locator("#bot-tab-tailscale").click();
+        assert.equal(await page.locator("#bot-tailscale-compat").evaluate(node => node.open), false, "Tailscale compatibility stays collapsed by default");
+        await page.locator("#bot-tailscale-compat > summary").click();
+        await page.locator("#bot-serve-host").waitFor({ state: "visible" });
         await page.locator("#bot-tab-activity").click(); await page.locator("#bot-audit").waitFor({ state: "visible" });
+        assert.equal(await page.locator("#bot-sends .bot-receipt-card").count(), 1, "Send receipt renders as structured card");
+        assert.equal(await page.locator("#bot-mail-actions .bot-receipt-card").count(), 1, "Mail change receipt renders as structured card");
+        assert.match(await page.locator("#bot-sends .bot-receipt-card").textContent(), /Quarterly update.*alex@example\.test.*synthetic@example\.test/s);
+        assert.match(await page.locator("#bot-mail-actions .bot-receipt-card").textContent(), /Archive mail.*mail\.archive.*confirmed/s);
         await page.keyboard.press("Escape");
         await page.evaluate(() => { showFeatures(); showFeaturesTab("cli"); });
         await page.locator("#cli-mcp").waitFor({ state: "visible" });
