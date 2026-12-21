@@ -132,6 +132,29 @@ function checkStylesheetContracts() {
     assert.match(motionSrc, pattern, `motion-ui.js missing ${label}`);
     assert.match(motionBundle, pattern, `motion.bundle.js out of sync (missing ${label})`);
   }
+
+  // Per-icon semantic SVG motion contracts (Issue #1412).
+  const iconCss = fs.readFileSync(path.join(root, "renderer/icon-motion.css"), "utf8");
+  const iconCssRules = iconCss.replace(/\/\*[\s\S]*?\*\//g, "");
+  const indexHtml = fs.readFileSync(path.join(root, "renderer/index.html"), "utf8");
+  assert.equal(/transition\s*:\s*all\b/i.test(iconCssRules), false, "icon-motion.css must never use transition: all");
+  assert.equal(/will-change\s*:/i.test(iconCssRules), false, "icon-motion.css must not set persistent will-change");
+  assert.equal(/\binfinite\b/i.test(iconCssRules), false, "icon-motion.css must not contain infinite animation loops");
+  assert.equal(/transition[^;]*\b(?:width|height|padding|margin|border-width|top|left)\b/i.test(iconCssRules), false, "icon-motion.css transitions must stay GPU/paint-only");
+  assert.match(iconCss, /@media \(prefers-reduced-motion: reduce\)/, "icon-motion.css missing prefers-reduced-motion kill switch");
+  assert.match(iconCss, /:root\[data-reduced-motion="1"\]/, "icon-motion.css missing data-reduced-motion kill switch");
+  assert.match(iconCss, /transform-box:\s*view-box;/, "icon-motion.css must default animated parts to view-box");
+  assert.match(css, /svg:not\(\.ico\)/, "app.css must narrow legacy whole-SVG hover zoom to svg:not(.ico)");
+  assert.match(indexHtml, /<link rel="stylesheet" href="\.\/icon-motion\.css"\s*\/>/, "index.html must link ./icon-motion.css");
+  for (const tag of indexHtml.match(/<svg[^>]*>/g) || []) {
+    assert.equal(/\sstyle=/i.test(tag), false, `Inline style forbidden on <svg>: ${tag}`);
+    if (/\bico\b/.test(tag)) {
+      assert.match(tag, /viewBox="0 0 24 24"/, `svg.ico must use viewBox="0 0 24 24": ${tag}`);
+      assert.match(tag, /aria-hidden="true"/, `svg.ico must set aria-hidden="true": ${tag}`);
+    }
+  }
+  assert.equal(/class="[^"]*\bico-p\b[^"]*"[^>]*\sstyle=/i.test(indexHtml), false, "Inline style forbidden on .ico-p elements");
+  assert.match(indexHtml, /id="compose-send"[\s\S]{0,400}class="ico ico-send"/, "#compose-send must include paper-plane .ico-send SVG");
 }
 
 async function run() {
@@ -645,38 +668,99 @@ async function checkHoverHoldoverCdp() {
       }
     }
 
-    // C1 across rail, folder, compose-open, mail-view-open, reader-actions, semantic icons & favorites.
-    await checkC1Target("#rail-calendar", "svg", "1.045");
-    await checkC1Target('button.folder[data-folder-id="PROJECTS"]', ".folder-icon", "1.05", "1px");
-    await checkC1Target("#side-mail #compose-open", "svg", "1.045", "0.5px");
-    await checkC1Target("#mail-view-open", "svg", "1.045");
-    await checkC1Target('.reader-actions button[data-action="reply"]', "svg", "1.045", "-1px");
+    // Helper to assert semantic per-part .ico-p motion (or emoji .folder-icon) on hover and :focus-visible invariants.
+    async function checkPartMotion(btnSel, partSel, { checkButtonTiming = true, expectAnimation = null, expectTransform = true } = {}) {
+      await page.mouse.move(10, 10);
+      await page.waitForTimeout(240);
+      if (checkButtonTiming) {
+        const rest = await page.locator(btnSel).first().evaluate((el) => {
+          const cs = getComputedStyle(el);
+          return { duration: cs.transitionDuration, property: cs.transitionProperty };
+        });
+        assert.ok(rest.duration.includes("0.18s"), `${btnSel} rest transitionDuration must include 0.18s (got ${rest.duration})`);
+        assert.equal(/\b(width|height|padding|margin|border-width|top|left|all)\b/.test(rest.property), false, `${btnSel} transitionProperty must be GPU/paint-only (got ${rest.property})`);
+      }
+      await page.locator(btnSel).first().hover();
+      await page.waitForTimeout(140);
+      const hovered = await page.locator(btnSel).first().evaluate((el, pSel) => {
+        const cs = getComputedStyle(el);
+        const part = el.querySelector(pSel);
+        const pcs = part ? getComputedStyle(part) : null;
+        return {
+          transform: cs.transform,
+          translate: cs.translate,
+          duration: cs.transitionDuration,
+          partFound: !!part,
+          partTransform: pcs ? pcs.transform : null,
+          partAnim: pcs ? pcs.animationName : null,
+        };
+      }, partSel);
+      assert.equal(hovered.transform, "none", `${btnSel} hover transform must be none`);
+      assert.equal(hovered.translate, "none", `${btnSel} hover translate must be none (0px jump)`);
+      if (checkButtonTiming) {
+        assert.ok(hovered.duration.includes("0.14s"), `${btnSel} hover transitionDuration must include 0.14s (got ${hovered.duration})`);
+      }
+      assert.equal(hovered.partFound, true, `${btnSel} missing inner part ${partSel}`);
+      if (expectAnimation) {
+        assert.equal(hovered.partAnim, expectAnimation, `${btnSel} ${partSel} expected animationName=${expectAnimation}, got ${hovered.partAnim}`);
+      } else if (expectTransform) {
+        assert.notEqual(hovered.partTransform, "none", `${btnSel} ${partSel} expected non-none hover transform`);
+      }
+    }
 
-    // Semantic icon specificity regression: .reader-actions star -> 1.08, #list-prev -> 1.03 + -1.5px, #selection-star -> 1.08.
-    const starMenuId = await page.locator('.reader-actions button[data-action="star"]').first().evaluate((el) => el.closest(".compact-menu")?.id || null);
-    if (starMenuId) {
-      await page.locator(`button[aria-controls="${starMenuId}"]`).first().click();
-      await page.waitForTimeout(160);
+    // C1 across rail, sidebar emoji + SVG, toolbar, selection bar, reader actions, and #refresh.is-syncing sync-spin.
+    await checkPartMotion("#rail-mail", ".ico-flap");
+    await checkPartMotion("#settings-open", ".ico-teeth");
+    await checkC1Target('button.folder[data-folder-id="PROJECTS"]', ".folder-icon", "1.05", "1px");
+    await checkPartMotion("#side-mail #compose-open", ".ico-nib", { expectAnimation: "ico-pen-write" });
+    await checkPartMotion("#scheduled-open", ".ico-hand-min");
+    await checkPartMotion("#mail-view-open", ".ico-divider");
+    if (await page.locator("#compact-search-open").count() > 0) {
+      await checkPartMotion("#compact-search-open", ".ico-lens", { expectAnimation: "ico-search-scan" });
     }
-    await checkC1Target('.reader-actions button[data-action="star"]', "svg", "1.08");
-    if (starMenuId) {
-      await page.keyboard.press("Escape");
-      await page.waitForTimeout(160);
+    async function checkReaderPart(action, partSel, opts) {
+      const sel = `.reader-actions button[data-action="${action}"]`;
+      const menuId = await page.locator(sel).first().evaluate((el) => el.closest(".compact-menu")?.id || null);
+      if (menuId) {
+        await page.locator(`button[aria-controls="${menuId}"]`).first().click();
+        await page.waitForTimeout(160);
+      }
+      await checkPartMotion(sel, partSel, opts);
+      if (menuId) {
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(160);
+      }
     }
+    await checkReaderPart("reply", ".ico-arrow-main");
+    await checkReaderPart("trash", ".ico-lid");
+    await checkReaderPart("archive", ".ico-lid");
+    await checkReaderPart("star", ".ico-star-shape", { expectAnimation: "ico-star-pop" });
 
     await page.evaluate(() => {
       document.getElementById("list-prev").disabled = false;
     });
-    await checkC1Target("#list-prev", "svg", "1.03", "-1.5px");
+    await checkPartMotion("#list-prev", ".ico-head");
     await page.evaluate(() => {
       commitSelection({ ids: ["m1"], anchor: "m1" });
     });
     await page.waitForTimeout(120);
-    await checkC1Target("#selection-star", "svg", "1.08");
+    await checkPartMotion("#selection-star", ".ico-star-shape", { expectAnimation: "ico-star-pop" });
     await page.evaluate(() => {
       commitSelection(clearListSelection());
     });
     await page.waitForTimeout(120);
+
+    // #refresh.is-syncing must keep sync-spin active even while hovered.
+    await page.evaluate(() => {
+      document.getElementById("refresh").classList.add("is-syncing");
+    });
+    await page.locator("#refresh").hover();
+    await page.waitForTimeout(120);
+    const syncAnim = await page.locator("#refresh svg").evaluate((el) => getComputedStyle(el).animationName);
+    assert.equal(syncAnim, "sync-spin", `#refresh.is-syncing svg must keep sync-spin (got ${syncAnim})`);
+    await page.evaluate(() => {
+      document.getElementById("refresh").classList.remove("is-syncing");
+    });
 
     // Active favorite-folder hover must keep rgba(255, 255, 255, 0.16) (must not dim to 0.11); non-current favorite gets hover pill.
     const activeFavSel = 'button.favorite-folder[data-folder-id="INBOX"][aria-current="true"]';
@@ -718,7 +802,7 @@ async function checkHoverHoldoverCdp() {
     const holdoverState = await page.evaluate(() => {
       const opener = document.getElementById("mail-view-open");
       const cs = getComputedStyle(opener);
-      const svg = opener.querySelector("svg");
+      const divider = opener.querySelector(".ico-divider");
       const probe = document.createElement("div");
       probe.style.backgroundColor = "var(--control-pill-holdover)";
       document.body.appendChild(probe);
@@ -731,7 +815,7 @@ async function checkHoverHoldoverCdp() {
         expectedBg,
         transform: cs.transform,
         translate: cs.translate,
-        svgScale: svg ? getComputedStyle(svg).scale : null,
+        dividerTransform: divider ? getComputedStyle(divider).transform : null,
         treeFolderFound: !!expandedFolder,
         treeFolderBg: expandedFolder ? getComputedStyle(expandedFolder).backgroundColor : null,
       };
@@ -741,7 +825,7 @@ async function checkHoverHoldoverCdp() {
     assert.equal(holdoverState.translate, "none");
     assert.equal(holdoverState.bg, holdoverState.expectedBg, `Popup holdover bg ${holdoverState.bg} !== ${holdoverState.expectedBg}`);
     assert.notEqual(holdoverState.bg, restViewBg);
-    assert.equal(holdoverState.svgScale, "1.03");
+    assert.notEqual(holdoverState.dividerTransform, "none", "Popup holdover must keep #mail-view-open .ico-divider poised");
     assert.equal(holdoverState.treeFolderFound, true, "Expected expanded non-current tree folder");
     assert.equal(holdoverState.treeFolderBg, "rgba(0, 0, 0, 0)", "Expanded tree folder must not trigger popup holdover");
 
@@ -810,7 +894,7 @@ async function checkHoverHoldoverCdp() {
         btn.type = "button";
         btn.className = "btn";
         btn.dataset.motionIsolationProbe = "1";
-        btn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M4 12h16"/></svg><span>Probe</span>';
+        btn.innerHTML = '<svg class="ico ico-trash" viewBox="0 0 24 24" width="14" height="14"><polyline class="ico-p ico-lid" points="3 6 5 6 21 6"></polyline><path class="ico-p ico-bin" d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"></path></svg><span>Probe</span>';
         host.prepend(btn);
       }, containerSel);
       const probeSel = `${containerSel} button.btn[data-motion-isolation-probe="1"]`;
@@ -818,22 +902,37 @@ async function checkHoverHoldoverCdp() {
       await page.waitForTimeout(180);
       const hoverIso = await page.locator(probeSel).evaluate((el) => {
         const cs = getComputedStyle(el);
-        const svgCs = getComputedStyle(el.querySelector("svg"));
+        const svgCs = getComputedStyle(el.querySelector("svg.ico"));
+        const partCs = getComputedStyle(el.querySelector(".ico-p.ico-lid"));
         return {
           btnProp: cs.transitionProperty,
           btnDur: cs.transitionDuration,
           btnScale: cs.scale,
           svgProp: svgCs.transitionProperty,
           svgDur: svgCs.transitionDuration,
+          svgAnim: svgCs.animationName,
+          svgTransform: svgCs.transform,
           svgScale: svgCs.scale,
+          partProp: partCs.transitionProperty,
+          partDur: partCs.transitionDuration,
+          partAnim: partCs.animationName,
+          partTransform: partCs.transform,
+          partScale: partCs.scale,
         };
       });
       assert.equal(hoverIso.btnProp, "none", `${probeSel} hover transitionProperty must stay none`);
       assert.equal(hoverIso.btnDur, "0s", `${probeSel} hover transitionDuration must stay 0s`);
       assert.equal(hoverIso.btnScale, "none", `${probeSel} hover scale must stay none`);
-      assert.equal(hoverIso.svgProp, "none", `${probeSel} svg hover transitionProperty must stay none`);
-      assert.equal(hoverIso.svgDur, "0s", `${probeSel} svg hover transitionDuration must stay 0s`);
-      assert.equal(hoverIso.svgScale, "none", `${probeSel} svg hover scale must stay none`);
+      assert.equal(hoverIso.svgProp, "none", `${probeSel} svg.ico hover transitionProperty must stay none`);
+      assert.equal(hoverIso.svgDur, "0s", `${probeSel} svg.ico hover transitionDuration must stay 0s`);
+      assert.equal(hoverIso.svgAnim, "none", `${probeSel} svg.ico hover animationName must stay none`);
+      assert.equal(hoverIso.svgTransform, "none", `${probeSel} svg.ico hover transform must stay none`);
+      assert.equal(hoverIso.svgScale, "none", `${probeSel} svg.ico hover scale must stay none`);
+      assert.equal(hoverIso.partProp, "none", `${probeSel} .ico-lid hover transitionProperty must stay none`);
+      assert.equal(hoverIso.partDur, "0s", `${probeSel} .ico-lid hover transitionDuration must stay 0s`);
+      assert.equal(hoverIso.partAnim, "none", `${probeSel} .ico-lid hover animationName must stay none`);
+      assert.equal(hoverIso.partTransform, "none", `${probeSel} .ico-lid hover transform must stay none`);
+      assert.equal(hoverIso.partScale, "none", `${probeSel} .ico-lid hover scale must stay none`);
 
       const box = await page.locator(probeSel).boundingBox();
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
@@ -856,7 +955,9 @@ async function checkHoverHoldoverCdp() {
       openDialog("compose");
     });
     await page.waitForTimeout(260);
-    await checkC1Target(".compose-format button", "svg", "1.045");
+    await checkPartMotion(".compose-format button", ".ico-bold");
+    await checkPartMotion("#compose-ai-open", ".ico-spark-a", { expectAnimation: "ico-spark-twinkle" });
+    await checkPartMotion("#compose-send", ".ico-plane", { checkButtonTiming: false, expectAnimation: "ico-plane-glide" });
     await checkContentIsolation("#compose-editor");
     await page.evaluate(() => {
       state.composeBaseline = composeSnapshot();
@@ -888,6 +989,98 @@ async function checkHoverHoldoverCdp() {
       assert.equal(res.activated, false, `${sel} must not get is-btn-activated`);
     }
 
+    // C4 (badges): non-interactive SVG badges inside button.message must stay static on hover & :focus-visible.
+    await page.evaluate(() => {
+      const btn = document.querySelector("button.message");
+      const rf = btn.querySelector(".mail-reply-forward");
+      if (rf && !rf.querySelector("svg.ico")) {
+        rf.replaceWith(mailReplyForwardCell({ replied: true, forwarded: true }));
+      }
+      if (!btn.querySelector(".mail-attachment-prefix")) {
+        const subject = btn.querySelector(".subject");
+        if (subject) subject.before(mailAttachmentPrefix());
+      }
+      const from = btn.querySelector(".from");
+      if (from && !from.querySelector(".star")) {
+        const star = document.createElement("span");
+        star.className = "star";
+        star.setAttribute("aria-hidden", "true");
+        star.dataset.c4BadgeProbe = "1";
+        star.appendChild(starIcon(true, 13));
+        from.prepend(star);
+      }
+    });
+    async function assertMessageBadgesStatic(mode) {
+      const badges = await page.evaluate(() => {
+        const btn = document.querySelector("button.message");
+        const targets = [];
+        for (const badgeSel of [".mail-reply-forward", ".mail-attachment-prefix", ".star"]) {
+          const host = btn.querySelector(badgeSel);
+          if (!host) {
+            targets.push({ badgeSel, found: false });
+            continue;
+          }
+          const nodes = host.querySelectorAll("svg.ico, svg.ico .ico-p");
+          targets.push({
+            badgeSel,
+            found: true,
+            count: nodes.length,
+            nodes: Array.from(nodes).map((n) => {
+              const cs = getComputedStyle(n);
+              return {
+                tag: n.tagName,
+                cls: n.getAttribute("class") || "",
+                transitionDuration: cs.transitionDuration,
+                animationName: cs.animationName,
+                transform: cs.transform,
+              };
+            }),
+          });
+        }
+        return { focusedVisible: btn.matches(":focus-visible"), targets };
+      });
+      if (mode === "focus-visible") {
+        assert.equal(badges.focusedVisible, true, "button.message must match :focus-visible during badge check");
+      }
+      for (const t of badges.targets) {
+        assert.equal(t.found, true, `button.message ${t.badgeSel} badge must exist for ${mode} check`);
+        assert.ok(t.count >= 2, `button.message ${t.badgeSel} must contain svg.ico and .ico-p nodes (got ${t.count})`);
+        for (const n of t.nodes) {
+          assert.equal(n.transitionDuration, "0s", `button.message ${t.badgeSel} ${n.tag}.${n.cls} transitionDuration must stay 0s on ${mode}`);
+          assert.equal(n.animationName, "none", `button.message ${t.badgeSel} ${n.tag}.${n.cls} animationName must stay none on ${mode}`);
+          assert.equal(n.transform, "none", `button.message ${t.badgeSel} ${n.tag}.${n.cls} transform must stay none on ${mode}`);
+        }
+      }
+    }
+    await page.locator("button.message").first().hover();
+    await page.waitForTimeout(180);
+    await assertMessageBadgesStatic("hover");
+    await page.mouse.move(10, 10);
+    const firstCheck = page.locator("button.message").first().locator("xpath=preceding-sibling::*[1]//input[@type='checkbox']");
+    if (await firstCheck.count()) {
+      await firstCheck.first().focus();
+      await page.keyboard.press("Tab");
+    } else {
+      await page.keyboard.press("Tab");
+      await page.locator("button.message").first().focus();
+    }
+    await page.waitForTimeout(180);
+    await assertMessageBadgesStatic("focus-visible");
+    // Sibling interactive row button (.row-star-overlay button) must retain icon motion timing.
+    const rowStarBtn = page.locator(".row-star-overlay button[data-action='star']").first();
+    if (await rowStarBtn.count()) {
+      await rowStarBtn.hover({ force: true });
+      await page.waitForTimeout(180);
+      const starDur = await rowStarBtn.evaluate((el) => {
+        const part = el.querySelector("svg.ico .ico-p");
+        return part ? getComputedStyle(part).transitionDuration : null;
+      });
+      assert.equal(starDur, "0.18s", `.row-star-overlay button icon part must keep 0.18s transitionDuration (got ${starDur})`);
+    }
+    await page.evaluate(() => {
+      document.querySelector('button.message .star[data-c4-badge-probe="1"]')?.remove();
+    });
+
     // C5: CDP Emulation.setEmulatedMedia prefers-reduced-motion: reduce + data-reduced-motion="1".
     const cdp = await context.newCDPSession(page);
     await cdp.send("Emulation.setEmulatedMedia", {
@@ -898,17 +1091,48 @@ async function checkHoverHoldoverCdp() {
     await page.mouse.move(10, 10);
     const restRailBg = await page.locator("#rail-calendar").evaluate((el) => getComputedStyle(el).backgroundColor);
     await page.locator("#rail-calendar").hover();
+    await page.waitForTimeout(80);
+    const c5CalMedia = await page.evaluate(() => {
+      const cal = document.getElementById("rail-calendar");
+      const calBody = cal.querySelector(".ico-body");
+      const cs = getComputedStyle(calBody);
+      return {
+        hovered: cal.matches(":hover"),
+        transitionDuration: cs.transitionDuration,
+        animationName: cs.animationName,
+        transform: cs.transform,
+      };
+    });
+    assert.equal(c5CalMedia.hovered, true, "#rail-calendar must be hovered under reduced-motion media check");
+    assert.equal(c5CalMedia.transitionDuration, "0s", "#rail-calendar .ico-body transitionDuration must stay 0s while hovered under reduce");
+    assert.equal(c5CalMedia.animationName, "none", "#rail-calendar .ico-body animationName must stay none while hovered under reduce");
+    assert.equal(c5CalMedia.transform, "none", "#rail-calendar .ico-body transform must stay none while hovered under reduce");
+    await page.locator("#rail-mail").hover();
+    await page.waitForTimeout(80);
+    const c5RailMedia = await page.evaluate(() => {
+      const rail = document.getElementById("rail-mail");
+      const railSvg = rail.querySelector("svg.ico");
+      const railPart = rail.querySelector(".ico-flap");
+      const railCs = getComputedStyle(rail);
+      const railSvgCs = getComputedStyle(railSvg);
+      const railPartCs = getComputedStyle(railPart);
+      return {
+        hovered: rail.matches(":hover"),
+        railTransition: railCs.transitionDuration,
+        railSvgScale: railSvgCs.scale,
+        railPartTransition: railPartCs.transitionDuration,
+        railPartAnim: railPartCs.animationName,
+        railPartTransform: railPartCs.transform,
+      };
+    });
+    assert.equal(c5RailMedia.hovered, true, "#rail-mail must be hovered under reduced-motion media check");
     await page.locator('button.folder[data-folder-id="PROJECTS"]').hover();
-    const c5Media = await page.evaluate(() => {
+    const c5Media = await page.evaluate((railData) => {
       const folder = document.querySelector('button.folder[data-folder-id="PROJECTS"]');
       const folderIcon = folder.querySelector(".folder-icon");
       const collapsedTwistSvg = document.querySelector('button.folder-twist[aria-expanded="false"] svg');
-      const rail = document.getElementById("rail-calendar");
-      const railSvg = rail.querySelector("svg");
       const folderCs = getComputedStyle(folder);
       const iconCs = getComputedStyle(folderIcon);
-      const railCs = getComputedStyle(rail);
-      const railSvgCs = getComputedStyle(railSvg);
       return {
         reduced: window.morrowMotion.reduced(),
         folderTransition: folderCs.transitionDuration,
@@ -919,12 +1143,15 @@ async function checkHoverHoldoverCdp() {
         iconTransition: iconCs.transitionDuration,
         iconScale: iconCs.scale,
         iconTranslate: iconCs.translate,
-        railTransition: railCs.transitionDuration,
-        railSvgScale: railSvgCs.scale,
+        railTransition: railData.railTransition,
+        railSvgScale: railData.railSvgScale,
+        railPartTransition: railData.railPartTransition,
+        railPartAnim: railData.railPartAnim,
+        railPartTransform: railData.railPartTransform,
         twistFound: !!collapsedTwistSvg,
         twistTransform: collapsedTwistSvg ? getComputedStyle(collapsedTwistSvg).transform : null,
       };
-    });
+    }, c5RailMedia);
     await page.evaluate(() => { document.getElementById("rail-mail")?.focus(); });
     await page.keyboard.press("Tab");
     const focusOutlineStyle = await page.evaluate(() => {
@@ -943,6 +1170,9 @@ async function checkHoverHoldoverCdp() {
     assert.equal(c5Media.iconTranslate, "none");
     assert.equal(c5Media.railTransition, "0s");
     assert.equal(c5Media.railSvgScale, "none");
+    assert.equal(c5Media.railPartTransition, "0s");
+    assert.equal(c5Media.railPartAnim, "none");
+    assert.equal(c5Media.railPartTransform, "none");
     assert.equal(c5Media.twistFound, true);
     assert.match(c5Media.twistTransform, /^matrix\([^,]+,\s*-1,\s*1,\s*[^,]+,\s*0,\s*0\)$/, `Collapsed twist must retain -90deg matrix under reduced motion (got ${c5Media.twistTransform})`);
 
@@ -953,14 +1183,21 @@ async function checkHoverHoldoverCdp() {
     await page.evaluate(() => { document.documentElement.dataset.reducedMotion = "1"; });
     await page.locator("#rail-calendar").hover();
     const c5Attr = await page.evaluate(() => {
-      const rail = document.getElementById("rail-calendar");
-      const svg = rail.querySelector("svg");
+      const cal = document.getElementById("rail-calendar");
+      const calSvg = cal.querySelector("svg.ico");
+      const calPart = cal.querySelector(".ico-body");
+      const railMail = document.getElementById("rail-mail");
+      const mailPart = railMail.querySelector(".ico-flap");
       const collapsedTwistSvg = document.querySelector('button.folder-twist[aria-expanded="false"] svg');
       return {
         reduced: window.morrowMotion.reduced(),
-        railTransition: getComputedStyle(rail).transitionDuration,
-        railBg: getComputedStyle(rail).backgroundColor,
-        svgScale: getComputedStyle(svg).scale,
+        railTransition: getComputedStyle(cal).transitionDuration,
+        railBg: getComputedStyle(cal).backgroundColor,
+        svgScale: getComputedStyle(calSvg).scale,
+        partTransition: getComputedStyle(calPart).transitionDuration,
+        partAnim: getComputedStyle(calPart).animationName,
+        partTransform: getComputedStyle(calPart).transform,
+        mailPartTransform: getComputedStyle(mailPart).transform,
         twistTransform: collapsedTwistSvg ? getComputedStyle(collapsedTwistSvg).transform : null,
       };
     });
@@ -968,6 +1205,10 @@ async function checkHoverHoldoverCdp() {
     assert.equal(c5Attr.railTransition, "0s");
     assert.notEqual(c5Attr.railBg, restRailBg, "Hover background must still apply under data-reduced-motion=1");
     assert.equal(c5Attr.svgScale, "none");
+    assert.equal(c5Attr.partTransition, "0s");
+    assert.equal(c5Attr.partAnim, "none");
+    assert.equal(c5Attr.partTransform, "none");
+    assert.equal(c5Attr.mailPartTransform, "none");
     assert.match(c5Attr.twistTransform, /^matrix\([^,]+,\s*-1,\s*1,\s*[^,]+,\s*0,\s*0\)$/);
     assert.deepEqual(errors, [], `CDP browser errors: ${JSON.stringify(errors)}`);
 

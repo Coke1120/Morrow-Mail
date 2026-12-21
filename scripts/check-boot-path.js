@@ -1076,8 +1076,14 @@ assert.equal(attachmentUi.includes("readerIcon("), false);
   const drawn = new Function("document", `${readerIconMap}\n${functionSource(appJs, "readerIcon")}\n${functionSource(appJs, "attachmentIcon")}\nreturn { READER_ICON, readerIcon, attachmentIcon };`)(iconDom);
   for (const name of ["reply", "reply-all", "forward", "archive", "trash", "move", "organize"]) {
     const node = drawn.readerIcon(name);
-    assert.ok(node && node.children[0], name);
-    assert.strictEqual(node.children[0].attrs.d, drawn.READER_ICON[name], name);
+    const spec = drawn.READER_ICON[name];
+    assert.ok(node && spec && Array.isArray(spec.parts) && spec.parts.length > 0, name);
+    assert.strictEqual(node.attrs.class, `ico ico-${spec.icon}`, name);
+    assert.strictEqual(node.children.length, spec.parts.length, name);
+    spec.parts.forEach((part, index) => {
+      assert.strictEqual(node.children[index].attrs.d, part.d, `${name}[${index}].d`);
+      assert.strictEqual(node.children[index].attrs.class, `ico-p ${part.cls}`, `${name}[${index}].class`);
+    });
   }
   assert.strictEqual(drawn.readerIcon("paperclip"), null);
   assert.strictEqual(drawn.readerIcon("download"), null);
