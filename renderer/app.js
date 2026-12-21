@@ -20716,10 +20716,18 @@ async function reviewConnectGmailMigration() {
   }
 }
 
+let connectCancelPending = false;
+
 async function dismissConnect() {
-  closeDialog("connect");
-  if (!state.oauthPending || (gmailMigrationBusy && !connectOAuthBusy)) return;
+  if (!state.oauthPending || (gmailMigrationBusy && !connectOAuthBusy)) {
+    closeDialog("connect");
+    return;
+  }
+  if (connectCancelPending) return;
   const operation = connectOAuthOperation;
+  const closeButton = $("connect-close");
+  connectCancelPending = true;
+  if (closeButton) closeButton.disabled = true;
   try {
     await call("mail:cancelOAuth");
     if (state.oauthPending && operation === connectOAuthOperation && (!gmailMigrationBusy || connectOAuthBusy)) {
@@ -20729,11 +20737,15 @@ async function dismissConnect() {
       setConnectStatus("Sign-in canceled.");
       paintConnectPending();
     }
+    closeDialog("connect");
   } catch (error) {
     if (state.oauthPending && operation === connectOAuthOperation) {
       setConnectStatus("Cancellation could not be confirmed. Sign-in may still finish. " + (error?.message || String(error)), true);
       paintConnectPending();
     }
+  } finally {
+    connectCancelPending = false;
+    if (closeButton) closeButton.disabled = false;
   }
 }
 
