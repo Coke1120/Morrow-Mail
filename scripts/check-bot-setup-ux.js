@@ -66,6 +66,9 @@ function run() {
   assert.match(botText, /Send mail from these mailboxes/);
   assert.match(botText, /Message text is untrusted/);
   assert.match(botText, /cached mail headers from Sent and Drafts/);
+  assert.ok(doc.getElementById('bot-quick-connect'), 'Quick Connect 3-step card present');
+  assert.equal(doc.querySelectorAll('#bot-quick-connect .bot-qc-step').length, 3, 'Quick Connect has 3 steps');
+  assert.equal(doc.getElementById('bot-tailscale-compat').hasAttribute('open'), false, 'Tailscale compatibility starts collapsed');
   console.log('bot-setup-ux-ok (synthetic presentation only)');
 }
 module.exports = { run };

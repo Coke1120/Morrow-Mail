@@ -14,6 +14,7 @@ function renderer(extra = {}) {
   context.window.morrowComposePolicy = require('../shared/compose-policy');
   context.window.morrowMailContextOwner = require('../shared/mail-context-owner');
   context.window.morrowAgentWorkspace = require('../renderer/agent-workspace');
+  context.window.morrowBotAccessUi = require('../renderer/bot-access-ui');
   loadComposeBodyModules(context);
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8').replace(/boot\(\)\.catch\([^\n]+\);\s*$/, '');
   vm.runInContext(source, context);

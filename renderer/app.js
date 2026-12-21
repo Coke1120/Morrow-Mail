@@ -37879,9 +37879,33 @@ function paintBotAudit(rows, access = state.botAccess) {
   list.append(group);
 }
 
+function botAccessUi() {
+  return typeof window !== "undefined" && window.morrowBotAccessUi ? window.morrowBotAccessUi : null;
+}
+
+function syncBotQuickConnect(configReady = null) {
+  const ui = botAccessUi();
+  if (!ui || typeof document === "undefined") return;
+  const copyButton = $("bot-mcp-copy");
+  const tokenField = $("bot-mcp-token-file");
+  const clientField = $("bot-setup-client");
+  const ready = configReady === null ? Boolean(copyButton && !copyButton.disabled) : Boolean(configReady);
+  ui.paintBotQuickConnect(document, {
+    access: state.botAccess || {},
+    selectedId: clientField ? clientField.value : "",
+    tokenPath: tokenField ? tokenField.value : "",
+    configReady: ready,
+  });
+}
+
 function paintBotSends(rows) {
   const list = $("bot-sends");
   if (!list || typeof list.replaceChildren !== "function") return;
+  const ui = botAccessUi();
+  if (ui && typeof ui.paintBotSendReceipts === "function") {
+    ui.paintBotSendReceipts(list, rows || [], state.botAccess?.accounts || [], shownWhen);
+    return;
+  }
   list.replaceChildren();
   const items = rows || [];
   if (!items.length) {
@@ -37893,18 +37917,23 @@ function paintBotSends(rows) {
   for (const row of items) {
     const item = document.createElement("li");
     const to = row.recipientSummary && row.recipientSummary.to ? row.recipientSummary.to.join(", ") : "";
-    item.textContent = `${row.auditId || ""} · ${row.state || ""} · ${row.accountId || ""} · ${to} · ${row.subject || ""} · ${row.claimedAt || ""} · ${row.finishedAt || ""}` + (row.warning ? " · " + row.warning : "");
+    item.textContent = `${row.subject || "(No subject)"} · ${row.state || ""} · ${to}`;
     list.append(item);
   }
 }
 
 function paintBotMailActions(rows, available = true) {
   const list = $("bot-mail-actions");
+  if (!list || typeof list.replaceChildren !== "function") return;
+  const ui = botAccessUi();
+  if (ui && typeof ui.paintBotMailActionReceipts === "function") {
+    ui.paintBotMailActionReceipts(list, rows || [], available, state.botAccess?.accounts || [], shownWhen);
+    return;
+  }
   list.replaceChildren();
   for (const row of rows || []) {
     const item = document.createElement("li");
-    item.textContent = `${row.operation} · ${row.state} · ${row.accountId} · ${row.messageId} · ${row.requestId}`
-      + (row.undoOpId ? " · Undo available in Mail while this operation remains valid." : "");
+    item.textContent = `${row.operation} · ${row.state}`;
     list.append(item);
   }
   if (!list.children.length) { const item = document.createElement("li");
@@ -38091,6 +38120,7 @@ function paintBotMcp() {
       : error.message;
   }
   paintBotMcpReadiness(configFormat);
+  if (typeof syncBotQuickConnect === "function") syncBotQuickConnect(!button.disabled);
 }
 
 function paintBotAccess(data) {
@@ -38143,6 +38173,7 @@ function paintBotAccess(data) {
   if (typeof paintBotSends === "function") paintBotSends(access.sends || []);
   if (typeof paintBotMailActions === "function") paintBotMailActions(access.mailActions || [], access.mailActionsAvailable !== false);
   paintBotProbe(access);
+  if (typeof syncBotQuickConnect === "function") syncBotQuickConnect();
   if (typeof applyAgentMcpStripData === "function") applyAgentMcpStripData(access);
 }
 
@@ -38362,6 +38393,43 @@ function wireBotSections() {
 
 function wireBot() {
   wireBotSections();
+  $("bot-qc-step-1-action")?.addEventListener("click", () => {
+    showBotSection("grants");
+    const grants = state.botAccess?.grants || [];
+    const hasLive = grants.some(g => g && g.live);
+    if (!hasLive) {
+      const addClient = $("bot-add-client");
+      if (addClient) addClient.open = true;
+      $("bot-label")?.focus({ preventScroll: true });
+    } else {
+      $("bot-grants")?.focus?.({ preventScroll: true });
+    }
+  });
+  $("bot-qc-step-2-action")?.addEventListener("click", () => {
+    const access = state.botAccess || {};
+    const enabled = $("bot-enabled");
+    if (!enabled) return;
+    if (access.enabled === true && access.listen && access.listen.error === "port_in_use") {
+      $("bot-retry")?.click();
+      return;
+    }
+    if (enabled.disabled) {
+      showBotSection("grants");
+      return;
+    }
+    enabled.checked = !enabled.checked;
+    enabled.dispatchEvent(new Event("change"));
+  });
+  $("bot-qc-step-3-action")?.addEventListener("click", () => {
+    const copy = $("bot-mcp-copy");
+    if (copy && !copy.disabled) {
+      showBotSection("agent");
+      copy.click();
+      return;
+    }
+    showBotSection("agent");
+    $("bot-mcp-token-file")?.focus({ preventScroll: true });
+  });
   $("bot-mcp-check-readiness")?.addEventListener("click", checkBotMcpReadiness);
   $("bot-mcp-open-local")?.addEventListener("click", () => {
     showBotSection("local");

@@ -2038,6 +2038,38 @@
           <div class="fold-panel" id="settings-bot-panel" hidden>
           <h3 id="settings-bot-title">Agent access / MCP</h3>
           <p class="hint">Connect a local agent over stdio MCP to chosen mailboxes only; sending and changes need separate permission.</p>
+          <section id="bot-quick-connect" class="bot-quick-connect" aria-label="Quick MCP connection">
+            <div class="bot-qc-head">
+              <strong>Quick Connect (Local MCP)</strong>
+              <p id="bot-qc-summary" class="bot-qc-summary" role="status" aria-live="polite">Next: Step 1 — create an active bot for chosen mailboxes.</p>
+            </div>
+            <ol class="bot-qc-grid">
+              <li class="bot-qc-step" id="bot-qc-step-1" data-state="pending">
+                <div class="bot-qc-step-top">
+                  <span class="bot-qc-step-title">1. Bot</span>
+                  <span id="bot-qc-step-1-state" class="bot-qc-badge is-pending">Step 1</span>
+                </div>
+                <p id="bot-qc-step-1-detail" class="bot-qc-detail">Create a bot with scoped mailboxes.</p>
+                <button type="button" class="ghost bot-qc-btn" id="bot-qc-step-1-action">Create bot</button>
+              </li>
+              <li class="bot-qc-step" id="bot-qc-step-2" data-state="pending">
+                <div class="bot-qc-step-top">
+                  <span class="bot-qc-step-title">2. Local bridge</span>
+                  <span id="bot-qc-step-2-state" class="bot-qc-badge is-pending">Off</span>
+                </div>
+                <p id="bot-qc-step-2-detail" class="bot-qc-detail">Create an active bot first.</p>
+                <button type="button" class="ghost bot-qc-btn" id="bot-qc-step-2-action" disabled>Turn on bridge</button>
+              </li>
+              <li class="bot-qc-step" id="bot-qc-step-3" data-state="pending">
+                <div class="bot-qc-step-top">
+                  <span class="bot-qc-step-title">3. MCP JSON</span>
+                  <span id="bot-qc-step-3-state" class="bot-qc-badge is-pending">Step 3</span>
+                </div>
+                <p id="bot-qc-step-3-detail" class="bot-qc-detail">Enter the absolute private token-file path.</p>
+                <button type="button" class="ghost bot-qc-btn" id="bot-qc-step-3-action">Configure MCP</button>
+              </li>
+            </ol>
+          </section>
           <div class="section-nav" id="bot-sections" role="tablist" aria-label="Agent access / MCP steps">
             <button type="button" id="bot-tab-grants" role="tab" data-bot-section="grants" aria-controls="bot-panel-grants" aria-selected="true" tabindex="0"><span class="bot-step-num" aria-hidden="true">1</span>Create bot</button>
             <button type="button" id="bot-tab-local" role="tab" data-bot-section="local" aria-controls="bot-panel-local" aria-selected="false" tabindex="-1"><span class="bot-step-num" aria-hidden="true">2</span>Turn on access</button>
@@ -2065,6 +2097,8 @@
           <div id="bot-panel-tailscale" role="tabpanel" aria-labelledby="bot-tab-tailscale" hidden>
           <h4>Existing API connections from another device</h4>
           <p class="hint">Compatibility only: private HTTPS setup is for existing API/CLI clients; MCP uses local stdio only.</p>
+          <details class="settings-disclosure bot-compat-disclosure" id="bot-tailscale-compat">
+            <summary>Tailscale HTTPS Compatibility (optional)</summary>
           <details class="settings-disclosure" id="bot-tailscale-details">
             <summary>How private HTTPS forwarding works</summary>
             <p class="hint">Morrow does not forward HTTPS to <code>http://127.0.0.1:47831</code>. On this computer, Tailscale Serve is what makes a private HTTPS address reach the listener. Saving a name here does not set that up.</p>
@@ -2136,6 +2170,7 @@
             <summary>Advanced: marker</summary>
             <p id="bot-marker" class="hint"></p>
             <p class="hint">Programs on this computer do not need the HTTPS address. They use the listener on 127.0.0.1.</p>
+          </details>
           </details>
           </div>
           <div id="bot-panel-grants" role="tabpanel" aria-labelledby="bot-tab-grants" hidden>
@@ -2719,6 +2754,7 @@
     { "src": "./agent-safety-review.js" },
     { "src": "./agent-actions.js" },
     { "src": "./agent-workspace.js" },
+    { "src": "./bot-access-ui.js" },
     { "src": "./compose-attachments.js", "roles": ["compose"] },
     { "src": "../shared/attachment-filename.js", "roles": ["reader", "compose"] },
     { "src": "./reader-attachment-save-list.js", "roles": ["reader"] },
