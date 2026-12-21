@@ -8031,6 +8031,41 @@ fn local_first_needs_auth_stops_retry_and_settles_on_reconnect() {
         "eyJhbGciOiJub25lIn0.eyJhdWQiOiJodHRwczovL291dGxvb2sub2ZmaWNlLmNvbSJ9.sig".to_owned();
     let ms_graph_jwt =
         "eyJhbGciOiJub25lIn0.eyJhdWQiOiJodHRwczovL2dyYXBoLm1pY3Jvc29mdC5jb20ifQ.sig".to_owned();
+    let ms_id_token = {
+        fn b64url(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+                let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+                let triple = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+                out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+                }
+                if chunk.len() > 2 {
+                    out.push(TABLE[(triple & 0x3f) as usize] as char);
+                }
+            }
+            out
+        }
+        let header = b64url(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = b64url(
+            json!({
+                "aud": "2ca9ca19-add5-4807-bfa1-c2a7ac3cc6bf",
+                "iss": "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+                "exp": 4_102_444_800_i64,
+                "preferred_username": "bob@outlook.com",
+                "name": "Bob"
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        format!("{header}.{payload}.sig")
+    };
 
     let tok_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let tok_port = tok_listener.local_addr().unwrap().port();
@@ -8050,6 +8085,7 @@ fn local_first_needs_auth_stops_retry_and_settles_on_reconnect() {
         let refresh_srv = Arc::clone(&refresh_hits);
         let outlook_jwt = ms_outlook_jwt.clone();
         let graph_jwt = ms_graph_jwt.clone();
+        let id_tok = ms_id_token.clone();
         std::thread::spawn(move || {
             while !stop_srv.load(Ordering::SeqCst) {
                 let Ok((mut s, _)) = tok_listener.accept() else {
@@ -8110,8 +8146,9 @@ fn local_first_needs_auth_stops_retry_and_settles_on_reconnect() {
                         json!({
                             "access_token": outlook_jwt,
                             "refresh_token": "ms-rt-fresh",
+                            "id_token": id_tok,
                             "expires_in": 3600,
-                            "scope": "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
+                            "scope": "openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"
                         })
                         .to_string(),
                     )
@@ -8129,6 +8166,7 @@ fn local_first_needs_auth_stops_retry_and_settles_on_reconnect() {
 
     let api_handle = {
         let stop_srv = Arc::clone(&stop);
+        let graph_jwt_api = ms_graph_jwt.clone();
         std::thread::spawn(move || {
             while !stop_srv.load(Ordering::SeqCst) {
                 let Ok((mut s, _)) = api_listener.accept() else {
@@ -8141,16 +8179,37 @@ fn local_first_needs_auth_stops_retry_and_settles_on_reconnect() {
                 if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
                     continue;
                 }
+                let mut auth_header = String::new();
                 loop {
                     let mut h = String::new();
                     if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
                         break;
                     }
+                    if let Some((name, val)) = h.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            auth_header = val.trim().to_owned();
+                        }
+                    }
                 }
-                let resp = r#"{"mail":"bob@outlook.com","displayName":"Bob"}"#;
+                let bearer = auth_header
+                    .split_once(' ')
+                    .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                    .map(|(_, tok)| tok.trim())
+                    .unwrap_or("");
+                let (status_line, resp) = if bearer == graph_jwt_api {
+                    (
+                        "200 OK",
+                        r#"{"mail":"bob@outlook.com","displayName":"Bob"}"#,
+                    )
+                } else {
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":{"code":"InvalidAuthenticationToken","message":"Access token validation failure. Invalid audience."}}"#,
+                    )
+                };
                 let _ = s.write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
                         resp.len()
                     )
                     .as_bytes(),
