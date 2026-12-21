@@ -610,20 +610,21 @@ async function runCdp() {
     } catch { res.writeHead(404).end(); }
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const session = launchCdpBrowser({
-    args: [
-      "--headless=new",
-      "--remote-debugging-port=0",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "about:blank",
-    ],
-    profilePrefix: "morrow-cdp-r15-w1a-",
-    spawnOptions: { stdio: ["ignore", "ignore", "pipe"] },
-  });
-  const { chrome, userDataDir } = session;
+  let session = null;
   let ws;
   try {
+    session = launchCdpBrowser({
+      args: [
+        "--headless=new",
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "about:blank",
+      ],
+      profilePrefix: "morrow-cdp-r15-w1a-",
+      spawnOptions: { stdio: ["ignore", "ignore", "pipe"] },
+    });
+    const { chrome, userDataDir } = session;
     const wsUrl = await waitForDevToolsUrl({ child: chrome, userDataDir, timeoutMs: 10000 });
     const port = Number(new URL(wsUrl).port);
     const pages = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json());
@@ -764,7 +765,7 @@ async function runCdp() {
   } finally {
     try { ws?.close(); } catch {}
     await new Promise((resolve) => server.close(resolve));
-    await session.close();
+    if (session) await session.close();
   }
 }
 

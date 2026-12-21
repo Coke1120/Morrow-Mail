@@ -603,14 +603,15 @@ async function runReceiptPreviewCheck(browser, baseUrl) {
 }
 
 async function main() {
-  const { server, baseUrl } = await startStaticServer();
   const executablePath = resolveChromiumExecutable({ playwrightModule: pw });
-  const browser = await chromium.launch({
-    ...(executablePath ? { executablePath } : {}),
-    headless: true,
-    args: ["--no-sandbox"],
-  });
+  const { server, baseUrl } = await startStaticServer();
+  let browser;
   try {
+    browser = await chromium.launch({
+      ...(executablePath ? { executablePath } : {}),
+      headless: true,
+      args: ["--no-sandbox"],
+    });
     const matrix = [
       { width: 1280, height: 900, theme: "light", reducedMotion: "no-preference" },
       { width: 1280, height: 900, theme: "dark", reducedMotion: "reduce" },
@@ -623,7 +624,7 @@ async function main() {
     await runReceiptPreviewCheck(browser, baseUrl);
     console.log("spinner-centre-browser-ok");
   } finally {
-    await browser.close();
+    if (browser) await browser.close();
     server.close();
   }
 }

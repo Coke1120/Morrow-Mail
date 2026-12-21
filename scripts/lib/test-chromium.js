@@ -254,16 +254,29 @@ function launchCdpBrowser(options = {}) {
     detached,
   });
 
-  let closed = false;
+  let onCleanupRan = false;
+  let profileRemoved = false;
   let closePromise = null;
   let handlersRemoved = false;
 
-  const syncTeardown = () => {
-    if (closed) return;
-    closed = true;
+  const runOnCleanupOnce = () => {
+    if (onCleanupRan) return;
+    onCleanupRan = true;
     try { if (typeof onCleanup === "function") onCleanup(); } catch {}
-    killProcessTree(child, "SIGKILL");
-    if (removeUserDataDir) removeDirSync(profileDir);
+  };
+
+  const removeProfileOnce = () => {
+    if (!removeUserDataDir || profileRemoved) return;
+    profileRemoved = true;
+    removeDirSync(profileDir);
+  };
+
+  const syncTeardown = () => {
+    runOnCleanupOnce();
+    if (child.exitCode === null && child.signalCode === null) {
+      killProcessTree(child, "SIGKILL");
+    }
+    removeProfileOnce();
   };
 
   const onExit = () => {
@@ -333,9 +346,8 @@ function launchCdpBrowser(options = {}) {
 
   const close = ({ killTimeoutMs = 1500 } = {}) => {
     if (closePromise) return closePromise;
-    closed = true;
     closePromise = (async () => {
-      try { if (typeof onCleanup === "function") onCleanup(); } catch {}
+      runOnCleanupOnce();
       if (child.exitCode === null && child.signalCode === null) {
         killProcessTree(child, "SIGTERM");
         const exitedGracefully = await waitForExit(killTimeoutMs);
@@ -344,7 +356,7 @@ function launchCdpBrowser(options = {}) {
           await waitForExit(1000);
         }
       }
-      if (removeUserDataDir) removeDirSync(profileDir);
+      removeProfileOnce();
       unregisterHandlers();
     })();
     return closePromise;
@@ -409,7 +421,7 @@ function waitForDevToolsUrl({ child, userDataDir, timeoutMs = 15000 }) {
           const lines = fs.readFileSync(portFile, "utf8").split(/\r?\n/).filter(Boolean);
           const port = lines[0]?.trim();
           const wsPath = lines[1]?.trim() || "";
-          if (port && /^\d+$/.test(port)) {
+          if (port && /^\d+$/.test(port) && wsPath.startsWith("/")) {
             finish(null, `ws://127.0.0.1:${port}${wsPath}`);
           }
         } catch {

@@ -10,6 +10,7 @@ const {
   assertSafeChromiumExecutable,
   resolveChromiumExecutable,
   launchCdpBrowser,
+  waitForDevToolsUrl,
 } = require("./lib/test-chromium");
 
 function testSystemChromeRejection() {
@@ -121,11 +122,82 @@ function testSignalAndUncaughtCleanup() {
   }
 }
 
+function testSigtermDuringCloseKillsChildAndRemovesProfile() {
+  const helperPath = path.join(__dirname, "lib", "test-chromium.js");
+  const markerDir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-chromium-race-"));
+  const markerFile = path.join(markerDir, "cleanup-count");
+  try {
+    const code = `
+      const fs = require("node:fs");
+      const { launchCdpBrowser } = require(${JSON.stringify(helperPath)});
+      const s = launchCdpBrowser({
+        executablePath: process.execPath,
+        args: ["-e", "process.on('SIGTERM', () => {}); console.log('ready'); setInterval(() => {}, 1000);", "--"],
+        profilePrefix: "morrow-cdp-closetest-",
+        spawnOptions: { stdio: ["ignore", "pipe", "pipe"] },
+        onCleanup: () => fs.appendFileSync(${JSON.stringify(markerFile)}, "1"),
+      });
+      s.chrome.stdout.once("data", () => {
+        console.log(JSON.stringify({ pid: s.chrome.pid, dir: s.userDataDir }));
+        s.close({ killTimeoutMs: 3000 });
+        setTimeout(() => process.kill(process.pid, "SIGTERM"), 120);
+      });
+    `;
+    const started = Date.now();
+    const res = spawnSync(process.execPath, ["-e", code], { encoding: "utf8", timeout: 5000 });
+    const elapsed = Date.now() - started;
+    assert.notEqual(res.status, 0, "SIGTERM during close exits non-zero");
+    assert.ok(elapsed < 2500, `SIGTERM during close must not wait for killTimeoutMs (elapsed=${elapsed}ms)`);
+    const info = JSON.parse(res.stdout.trim().split(/\r?\n/)[0]);
+    assert.equal(fs.existsSync(info.dir), false, "SIGTERM during close removes temp profile");
+    assert.equal(fs.readFileSync(markerFile, "utf8"), "1", "onCleanup runs exactly once across close()+SIGTERM");
+    let alive = true;
+    const deadline = Date.now() + 500;
+    while (alive && Date.now() < deadline) {
+      try {
+        process.kill(info.pid, 0);
+      } catch {
+        alive = false;
+      }
+    }
+    assert.equal(alive, false, "SIGTERM during close SIGKILLs child process");
+  } finally {
+    fs.rmSync(markerDir, { recursive: true, force: true });
+  }
+}
+
+async function testWaitForDevToolsUrlRequiresWsPath() {
+  const { EventEmitter } = require("node:events");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-chromium-port-"));
+  const portFile = path.join(dir, "DevToolsActivePort");
+  const keepAlive = setInterval(() => {}, 100);
+  try {
+    fs.writeFileSync(portFile, "9222\n");
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    let resolvedEarly = false;
+    const urlPromise = waitForDevToolsUrl({ child, userDataDir: dir, timeoutMs: 2000 }).then((url) => {
+      resolvedEarly = true;
+      return url;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    assert.equal(resolvedEarly, false, "waitForDevToolsUrl must wait until wsPath starts with /");
+    fs.writeFileSync(portFile, "9222\n/devtools/browser/test-id\n");
+    const url = await urlPromise;
+    assert.equal(url, "ws://127.0.0.1:9222/devtools/browser/test-id");
+  } finally {
+    clearInterval(keepAlive);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testSystemChromeRejection();
   testEnvPrecedenceAndPlaywrightFallback();
   await testCloseCleansChildAndTempProfile();
   testSignalAndUncaughtCleanup();
+  testSigtermDuringCloseKillsChildAndRemovesProfile();
+  await testWaitForDevToolsUrlRequiresWsPath();
   console.log("test-chromium-ok");
 }
 

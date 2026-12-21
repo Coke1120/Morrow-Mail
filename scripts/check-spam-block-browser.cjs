@@ -49,17 +49,18 @@ const MIME = {
     res.end(body);
   });
 
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const executablePath = resolveChromiumExecutable({ playwrightModule: pw });
-  const browser = await chromium.launch({
-    ...(executablePath ? { executablePath } : {}),
-    headless: true,
-    args: ["--no-sandbox", "--disable-dev-shm-usage"],
-  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 
+  let browser;
   const errors = [];
   const externalRequests = [];
   try {
+    browser = await chromium.launch({
+      ...(executablePath ? { executablePath } : {}),
+      headless: true,
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    });
     const page = await browser.newPage({ viewport: { width: 1360, height: 900 }, reducedMotion: "reduce" });
     page.on("pageerror", err => errors.push(err.message));
     page.on("console", msg => {
@@ -410,7 +411,7 @@ const MIME = {
     assert.deepEqual(externalRequests, [], `External network blocked: ${externalRequests.join(", ")}`);
     console.log("spam-block-browser-ok");
   } finally {
-    await browser.close();
+    if (browser) await browser.close();
     server.close();
   }
 })();

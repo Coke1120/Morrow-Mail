@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 const { resolveChromiumExecutable, launchCdpBrowser, waitForDevToolsUrl } = require("./lib/test-chromium");
 const vm = require("node:vm");
@@ -267,9 +268,20 @@ async function main() {
   await browserShot();
 }
 
+function resolveArtifactDir() {
+  const override = process.env.MORROW_UI_OUTPUT?.trim();
+  if (override) return override;
+  try {
+    fs.accessSync("/opt/cursor", fs.constants.W_OK);
+    return "/opt/cursor/artifacts";
+  } catch {
+    return path.join(os.tmpdir(), "morrow-suggest-artifacts");
+  }
+}
+
 async function browserShot() {
   const root = path.join(__dirname, "..");
-  const out = "/opt/cursor/artifacts";
+  const out = resolveArtifactDir();
   const chrome = resolveChromiumExecutable();
   if (!chrome) {
     console.log("suggest-browser-skipped");
