@@ -1794,4 +1794,145 @@ mod tests {
             .unwrap();
         assert_eq!(new_actions, 0);
     }
+
+    #[test]
+    fn move_to_folder_batch_moves_multiple_messages_and_enforces_account_isolation() {
+        let mut host = TestHost::new("move-to-folder-batch");
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, mail_transport) VALUES ('a2', 'imap');
+             INSERT INTO folders (account_id, path, well_known) VALUES
+                 ('a2', 'INBOX', 'inbox'),
+                 ('a2', 'Archive', 'archive');
+             INSERT INTO messages VALUES ('m_a2', 'a2', 'INBOX', 20, 1, 'ta2', '<a2@x>', '', 1, 0, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. Account isolation: mismatched item accountId or top-level accountId must fail with email-gone
+        //    and leave all messages untouched.
+        for bad_payload in [
+            json!({
+                "targetFolderId": "Archive",
+                "items": [
+                    { "emailId": "m_uid0", "accountId": "a1", "folderId": "INBOX" },
+                    { "emailId": "m_a2", "accountId": "a1", "folderId": "INBOX" }
+                ]
+            }),
+            json!({
+                "accountId": "a1",
+                "targetFolderId": "Archive",
+                "items": [
+                    { "emailId": "m_uid0", "folderId": "INBOX" },
+                    { "emailId": "m_a2", "folderId": "INBOX" }
+                ]
+            }),
+        ] {
+            let bad = dispatch(&mut host, "mail:moveToFolder", &bad_payload).unwrap();
+            assert_eq!(bad["value"]["success"], false, "expected account mismatch failure: {bad}");
+            assert_eq!(bad["value"]["error"]["code"], "email-gone");
+        }
+
+        // 2. Empty items array must fail with invalid.
+        let empty = dispatch(
+            &mut host,
+            "mail:moveToFolder",
+            &json!({ "targetFolderId": "Archive", "items": [] }),
+        )
+        .unwrap();
+        assert_eq!(empty["value"]["success"], false);
+        assert_eq!(empty["value"]["error"]["code"], "invalid");
+
+        // 3. Reader window must still reject batch mail:moveToFolder without emailId.
+        let mut reader_host = StubWindowHost {
+            dir: host.dir.clone(),
+            win: Window::Reader,
+            seed: Some(json!({ "accountId": "a1", "messageId": "m_uid0" })),
+        };
+        let reader_batch = dispatch(
+            &mut reader_host,
+            "mail:moveToFolder",
+            &json!({
+                "targetFolderId": "Archive",
+                "items": [{ "emailId": "m_uid0", "accountId": "a1", "folderId": "INBOX" }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(reader_batch["value"]["success"], false);
+        assert_eq!(reader_batch["value"]["error"]["code"], "invalid");
+
+        // 4. Batch move of 2 IMAP messages (renderer coalesceProviderCalls payload shape) succeeds.
+        let mv = dispatch(
+            &mut host,
+            "mail:moveToFolder",
+            &json!({
+                "targetFolderId": "Archive",
+                "items": [
+                    { "emailId": "m_uid0", "accountId": "a1", "folderId": "INBOX" },
+                    { "emailId": "m_uid5", "accountId": "a1", "folderId": "INBOX" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(mv["value"]["success"], true, "bulk moveToFolder failed: {mv}");
+        let outcomes = mv["value"]["data"]["outcomes"].as_array().unwrap();
+        let pending = mv["value"]["data"]["pending"].as_array().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0]["id"], "m_uid0");
+        assert_eq!(outcomes[0]["status"], "completed");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["id"], "m_uid5");
+        let imap_action_id = pending[0]["actionId"].as_str().unwrap();
+        let imap_info = crate::actions::read_accepted_imap_move_info(&host.dir, imap_action_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(imap_info.src_folder, "INBOX");
+        assert_eq!(imap_info.dest_folder, "Archive");
+        assert_eq!(imap_info.uid, 5);
+
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let moved_folders: Vec<String> = ["m_uid0", "m_uid5"]
+            .iter()
+            .map(|id| {
+                conn.query_row("SELECT folder_path FROM messages WHERE id = ?1", [id], |r| r.get(0))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(moved_folders, vec!["Archive".to_string(), "Archive".to_string()]);
+        let a2_folder: String = conn
+            .query_row("SELECT folder_path FROM messages WHERE id = 'm_a2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(a2_folder, "INBOX");
+        drop(conn);
+
+        // 5. Main window single-message moveToFolder ignores injected items array.
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES ('m_single', 'a1', 'INBOX', 30, 1, 'ts1', '<s1@x>', '', 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let single_with_items = dispatch(
+            &mut host,
+            "mail:moveToFolder",
+            &json!({
+                "emailId": "m_single",
+                "accountId": "a1",
+                "targetFolderId": "Archive",
+                "items": [{ "accountId": "a2", "emailId": "m_a2" }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(single_with_items["value"]["success"], true);
+        let conn = Connection::open(host.dir.join("mail.sqlite")).unwrap();
+        let single_folder: String = conn
+            .query_row("SELECT folder_path FROM messages WHERE id = 'm_single'", [], |r| r.get(0))
+            .unwrap();
+        let a2_folder_after: String = conn
+            .query_row("SELECT folder_path FROM messages WHERE id = 'm_a2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(single_folder, "Archive");
+        assert_eq!(a2_folder_after, "INBOX");
+    }
 }
