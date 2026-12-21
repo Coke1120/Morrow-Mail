@@ -28,6 +28,7 @@ function mailbox(run) {
   run("check-r11-w2-renderer-ui-fixes.js");
   run("check-1382-renderer-bugs.js");
   run("check-1391-renderer-bugs.js");
+  run("check-stale-refresh-guard.js");
   run("check-draft-conflict-settings-fold.js");
   run("check-r15-w1a-attachment-preview-ux.js");
   run("check-mime-decode-rust.js", 0);

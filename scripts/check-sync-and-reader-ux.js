@@ -156,7 +156,7 @@ async function run() {
     assert.equal(f.document.getElementById("refresh").disabled, false);
     assert.equal(f.run("currentFolderSync()?.state"), "done");
 
-    // 4. Folder switch mid-sync + rejection: catch scopes error to targetScope without polluting switched folder.
+    // 4. Folder switch mid-sync + rejection: catch scopes error to targetScope without rethrowing or polluting switched folder.
     f.run(`
       let rejectPending;
       networkQueue.push(() => new Promise((_, reject) => { rejectPending = reject; }));
@@ -167,7 +167,7 @@ async function run() {
     f.run("state.folderId = 'Archive'; paintSyncControl();");
     assert.equal(f.document.getElementById("refresh").disabled, false);
     f.run("rejectPending(new Error('Network dropped'));");
-    await assert.rejects(f.run("pendingRefresh"), /Network dropped/);
+    await f.run("pendingRefresh");
     assert.equal(f.run("currentFolderSync()"), null);
     assert.equal(f.document.getElementById("refresh").disabled, false);
     assert.equal(f.run("state.syncScopes.get(JSON.stringify(['alpha', 'INBOX']))?.state"), "error");
