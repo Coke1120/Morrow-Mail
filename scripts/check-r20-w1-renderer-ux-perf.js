@@ -805,9 +805,85 @@ async function runCdpChecks() {
   }
 }
 
+async function testSwitchComposeMailboxClearsAttachments() {
+  const f = setupRendererFixture();
+  try {
+    await f.ui.run(`(async () => {
+      state.accounts = [
+        { id: "acc-1", email: "me@alpha.example", name: "Alpha", status: "connected", bodyEpoch: 1 },
+        { id: "acc-2", email: "me@other.example", name: "Other", status: "connected", bodyEpoch: 1 },
+      ];
+      state.composeSession = 9;
+      state.draftId = "draft-1";
+      state.draftRevision = 2;
+      state.composeMeta = { accountId: "acc-1", fromAddress: "me@alpha.example", fromDisplayName: "Alpha", threadId: "t-1", sourceMessageId: "" };
+      state.composeIdentity = {
+        accountId: "acc-1",
+        accountEpoch: 1,
+        kind: "new",
+        sendAs: [{ email: "me@alpha.example", displayName: "Alpha", source: "primary" }],
+        settings: {},
+        signatureFollowsFrom: false,
+      };
+      state.composeAttachments = [
+        { id: "blob-a", storageUrl: "local:blob-a", filename: "report.pdf", size: 128, mimeType: "application/pdf" },
+      ];
+      state.composePdfBytes = new Map([["local:blob-a", new Uint8Array([37, 80, 68, 70])]]);
+      state.composeDraftPdf = {
+        session: 9,
+        accountId: "acc-1",
+        draftId: "draft-1",
+        files: [{ id: "blob-a", storageUrl: "local:blob-a", filename: "report.pdf", size: 128, mimeType: "application/pdf" }],
+      };
+      let failSwitch = true;
+      call = async (ch, payload) => {
+        if (ch === "mail:getComposeContext") {
+          if (failSwitch) throw new Error("Simulated switch error");
+          return {
+            accountId: payload.accountId,
+            sendAs: [{ email: "me@other.example", displayName: "Other", source: "primary" }],
+            settings: {},
+          };
+        }
+        if (ch === "mail:signatures") return [];
+        return { ok: true };
+      };
+      $("compose").showModal();
+      paintComposeFromPicker(state.composeIdentity);
+      paintComposeAttachments();
+
+      // Failed switch must keep existing attachments and PDF bytes intact.
+      await switchComposeMailbox("acc-2", "me@other.example");
+      if (state.composeAttachments.length !== 1 || !state.composePdfBytes.has("local:blob-a")) {
+        throw new Error("Failed mailbox switch should preserve existing attachments");
+      }
+
+      // Successful switch must clear local attachments and inform the user clearly.
+      failSwitch = false;
+      await switchComposeMailbox("acc-2", "me@other.example");
+      if (state.composeAttachments.length !== 0) {
+        throw new Error("Successful mailbox switch must clear existing local attachments");
+      }
+      if (state.composePdfBytes.size !== 0) {
+        throw new Error("Successful mailbox switch must clear cached compose PDF bytes");
+      }
+      if (!$("compose-attachments").hidden || $("compose-attachments").children.length !== 0) {
+        throw new Error("Successful mailbox switch must clear rendered compose attachment list");
+      }
+      const statusText = $("compose-status").textContent || "";
+      if (!/attachment/i.test(statusText) || !/reattach/i.test(statusText)) {
+        throw new Error("Expected clear attachment-cleared status message, got: " + statusText);
+      }
+    })()`);
+  } finally {
+    f.close();
+  }
+}
+
 async function run() {
   await testAiDraftPreservesRichText();
   await testManualSignatureNotOverwritten();
+  await testSwitchComposeMailboxClearsAttachments();
   await testMboxStartingCloseProtection();
   testDisplayFormatCaching();
   await testRenderReaderMetadataFastPath();
