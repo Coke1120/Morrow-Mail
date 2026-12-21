@@ -25,7 +25,7 @@ async function rendererChecks() {
   }
   document.body.innerHTML = `
     <p id="status"></p><div id="notice"></div><button id="status-chip" hidden></button><button id="undo" hidden></button>
-    <section id="agent-panel" data-agent-pane="home">
+    <section id="agent-panel" class="primary-space" data-agent-pane="home">
       <div class="space-head">
         <h2 id="agent-greeting">Agent</h2>
         <div class="agent-view-switch" id="agent-view-switch" role="group" aria-label="Todo view">
@@ -33,12 +33,27 @@ async function rendererChecks() {
           <button type="button" id="agent-view-card" data-agent-view="card" aria-pressed="false">Card</button>
         </div>
       </div>
+      <div id="agent-status-strip">
+        <button type="button" id="agent-strip-ai"><span data-strip-label>AI</span></button>
+        <button type="button" id="agent-strip-background"><span data-strip-label>Background</span></button>
+        <button type="button" id="agent-strip-mcp"><span data-strip-label>MCP</span></button>
+        <button type="button" id="agent-instructions-toggle">Instructions</button>
+      </div>
+      <div id="agent-setup" hidden><p id="agent-setup-copy"></p><button id="agent-setup-ai"></button><button id="agent-setup-connect"></button></div>
+      <div id="agent-nav"><button data-agent-tab="home" aria-controls="agent-home"></button><button data-agent-tab="conversation" aria-controls="agent-conversation"></button><button data-agent-tab="tools" aria-controls="agent-tools"></button></div>
+      <div id="agent-skill-chips"></div><details id="agent-safety-review"></details>
       <p id="agent-status"></p><p id="agent-context"></p>
       <div id="agent-home"></div>
-      <div id="agent-proposals"></div><div id="agent-history"></div><div id="agent-sections"></div>
+      <div id="agent-conversation" hidden><div id="agent-sections"></div></div>
+      <div id="agent-tools" hidden></div>
+      <div id="agent-proposals"></div><div id="agent-history"></div>
     </section>
     <button type="button" id="outside">Outside</button>`;
   const calls = [];
+  let mockBotAccess = { enabled: false, listen: { listening: false }, grants: [{ clientId: "b1", live: true }] };
+  let mockAiConfig = { authMode: "chatgpt", hasKey: false };
+  let mockChatgptStatus = { connected: true, planEnabled: true };
+  let mockAiConsent = { background: true };
   const payload = {
     reason: "ready",
     sections: [
@@ -55,6 +70,11 @@ async function rendererChecks() {
     invoke: async (channel, body) => {
       calls.push({ channel, payload: body });
       if (channel === "nativeAgent:home:todoUpdate") return { success: true, data: payload };
+      if (channel === "bot:getAccess") return { success: true, data: mockBotAccess };
+      if (channel === "host:aiGetConfig") return { success: true, data: mockAiConfig };
+      if (channel === "host:chatgptStatus") return { success: true, data: mockChatgptStatus };
+      if (channel === "host:aiConsentStatus") return { success: true, data: mockAiConsent };
+      if (channel === "nativeAgent:learning:observe") return { success: true, data: { suppressed: [], patterns: [] } };
       return { success: true, data: {} };
     },
     on() { return function () {}; },
@@ -203,9 +223,107 @@ async function rendererChecks() {
 
   document.getElementById("agent-view-list").click();
   assert.equal(home.dataset.todoView, "list");
-  assert.ok(sectionNamed(home, "Needs You").querySelector('[data-testid="agent-todo-actions"]'));
+  const listNeeds = sectionNamed(home, "Needs You");
+  const listActionBar = listNeeds.querySelector('[data-testid="agent-todo-actions"]');
+  assert.ok(listActionBar);
   assert.equal(home.querySelector('[data-testid="agent-card"]'), null);
+  assert.equal(document.getElementById("agent-todo-note"), null, "168-word todo note wall is removed");
   assert.equal(dom.window.localStorage.getItem("morrow.agentTodoView"), "list");
+
+  const primaryButtons = [...listActionBar.querySelectorAll(".agent-primary-actions > button")];
+  assert.equal(primaryButtons.length, 3, "List row renders 2 primary actions (Reply + Done) plus 1 overflow button");
+  const moreBtn = listActionBar.querySelector('[data-action="more"]');
+  assert.ok(moreBtn && moreBtn.getAttribute("aria-haspopup") === "menu");
+  moreBtn.click();
+  const menu = document.querySelector('[data-testid="agent-row-menu"]');
+  assert.ok(menu && menu.getAttribute("role") === "menu");
+  const menuLabels = [...menu.querySelectorAll('[role="menuitem"]')].map((node) => node.textContent);
+  for (const expected of ["Reply All", "Mark as read", "Mark read & done", "Move to FYI", "Move to Other", "Dismiss", "Open in Mail"]) {
+    assert.ok(menuLabels.includes(expected), `Overflow menu includes ${expected}`);
+  }
+  menu.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  assert.equal(document.querySelector('[data-testid="agent-row-menu"]'), null, "Escape closes row menu");
+  assert.equal(document.activeElement, moreBtn, "Escape returns focus to overflow trigger");
+
+  // Finding 4: Right-click context menu — left-clicking same row closes menu without triggering peek; scroll & tab switch close menu
+  calls.length = 0;
+  const firstRow = listNeeds.querySelector(".agent-item.agent-row-interactive");
+  assert.ok(firstRow, "List row has agent-row-interactive class");
+  firstRow.dispatchEvent(new dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 60 }));
+  assert.ok(document.querySelector('[data-testid="agent-row-menu"]'), "Right-click opens context menu");
+  firstRow.dispatchEvent(new dom.window.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+  firstRow.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+  await tick();
+  assert.equal(document.querySelector('[data-testid="agent-row-menu"]'), null, "Left-clicking same row closes context menu");
+  assert.equal(calls.some((row) => row.channel === "mail:openEmail"), false, "Closing context menu by clicking same row does not trigger peek");
+
+  firstRow.dispatchEvent(new dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 60 }));
+  assert.ok(document.querySelector('[data-testid="agent-row-menu"]'));
+  document.getElementById("agent-panel").dispatchEvent(new dom.window.Event("scroll"));
+  assert.equal(document.querySelector('[data-testid="agent-row-menu"]'), null, "Scrolling #agent-panel closes row menu");
+
+  firstRow.dispatchEvent(new dom.window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 60 }));
+  assert.ok(document.querySelector('[data-testid="agent-row-menu"]'));
+  ui.run('showAgentTab("conversation"); showAgentTab("home");');
+  assert.equal(document.querySelector('[data-testid="agent-row-menu"]'), null, "Switching agent tab closes row menu");
+
+  // Finding 1: Real bot:getAccess shape (grants[].live, enabled, listen.listening)
+  const mcpBtn = document.getElementById("agent-strip-mcp");
+  await ui.run("refreshAgentStripMcp()");
+  assert.equal(mcpBtn.querySelector("[data-strip-label]").textContent, "MCP · Off", "!enabled never lights green even with live grants");
+  assert.equal(mcpBtn.dataset.tone, "neutral");
+  mockBotAccess = { enabled: true, listen: { listening: false }, grants: [{ clientId: "b1", live: true }] };
+  await ui.run("refreshAgentStripMcp()");
+  assert.equal(mcpBtn.querySelector("[data-strip-label]").textContent, "MCP · Not listening", "enabled && !listening shows warn");
+  assert.equal(mcpBtn.dataset.tone, "warn");
+  mockBotAccess = { enabled: true, listen: { listening: true }, grants: [{ clientId: "b1", live: true }, { clientId: "b2", live: false }] };
+  await ui.run("refreshAgentStripMcp()");
+  assert.equal(mcpBtn.querySelector("[data-strip-label]").textContent, "MCP · 1 active bot", "enabled && listening counts only live grants");
+  assert.equal(mcpBtn.dataset.tone, "ok");
+
+  // Finding 2: Real AI config + host:aiConsentStatus sync
+  const aiBtn = document.getElementById("agent-strip-ai");
+  const bgBtn = document.getElementById("agent-strip-background");
+  await ui.run("refreshAiSetupState()");
+  assert.equal(aiBtn.querySelector("[data-strip-label]").textContent, "ChatGPT · Ready");
+  assert.equal(aiBtn.dataset.tone, "ok");
+  assert.equal(bgBtn.querySelector("[data-strip-label]").textContent, "Background · Auto");
+  assert.equal(bgBtn.dataset.tone, "ok");
+  mockAiConfig = { authMode: "api_key", hasKey: false };
+  mockAiConsent = { background: false };
+  await ui.run("refreshAiSetupState()");
+  assert.equal(aiBtn.querySelector("[data-strip-label]").textContent, "AI · Set up AI");
+  assert.equal(aiBtn.dataset.tone, "warn");
+  assert.equal(bgBtn.querySelector("[data-strip-label]").textContent, "Background · Manual");
+  assert.equal(bgBtn.dataset.tone, "neutral");
+
+  // Finding 5 (P2): Dismiss dynamicFollow gives immediate 1st-click feedback back to Reply
+  const followPayload = {
+    reason: "ready",
+    sections: [{
+      id: "needs-you",
+      name: "Needs You",
+      items: [{
+        messageId: "m-follow",
+        accountId: "ada",
+        subject: "Invoice attached",
+        unread: true,
+        from: "Billing <billing@example.test>",
+        summary: "Please review the draft.",
+        followUps: [{ kind: "draft", label: "Review reply", messageId: "m-follow" }],
+      }],
+    }],
+  };
+  ui.run(`agentPaintPayload = ${JSON.stringify(followPayload)}; paintAgentHome(agentPaintPayload);`);
+  let followRow = sectionNamed(home, "Needs You").querySelector(".agent-item.agent-row-interactive");
+  assert.ok(followRow.querySelector(".agent-pill-primary").textContent.includes("Review reply"));
+  followRow.querySelector('[data-action="more"]').click();
+  const dismissFollowItem = document.querySelector('[data-testid="agent-row-menu"] [data-action="dismiss-suggestion"]');
+  assert.ok(dismissFollowItem && dismissFollowItem.textContent === "Dismiss Review reply");
+  dismissFollowItem.click();
+  await tick();
+  followRow = sectionNamed(home, "Needs You").querySelector(".agent-item.agent-row-interactive");
+  assert.ok(followRow.querySelector(".agent-pill-primary").textContent.includes("Reply"), "1st-click Dismiss immediately switches primary button back to Reply");
 }
 
 function sourceChecks() {
@@ -220,6 +338,14 @@ function sourceChecks() {
   const css = fs.readFileSync(path.join(root, "renderer/app.css"), "utf8");
   assert.match(css, /@media \(hover: none\), \(max-width: 720px\)/);
   assert.match(css, /\.agent-card-detail\[hidden\]/);
+  const wsCss = fs.readFileSync(path.join(root, "renderer/agent-workspace.css"), "utf8");
+  assert.match(wsCss, /#agent-panel\.primary-space\s*\{[^}]*padding:\s*28px 36px 48px/);
+  assert.match(wsCss, /#agent-panel\.primary-space:not\(\[data-agent-pane="conversation"\]\)\s*\{[^}]*overflow-x:\s*clip/);
+  assert.match(wsCss, /#agent-panel\s+\.agent-item\.agent-row-interactive\s*\{[^}]*flex-direction:\s*row/);
+  assert.match(wsCss, /#agent-panel\s+\.agent-card\s*\{[^}]*border:\s*1px solid/);
+  const appJs = fs.readFileSync(path.join(root, "renderer/app.js"), "utf8");
+  assert.equal(appJs.includes("aiBackgroundEnabled"), false, "non-existent state.prefs.aiBackgroundEnabled removed");
+  assert.match(appJs, /applyAgentMcpStripData\(access\)/, "paintBotAccess syncs MCP strip");
   const catalog = require("../renderer/features-catalog").items.find((row) => row.id === "agent-triage");
   assert.match(catalog.blurb, /Todos switcher includes List and Card/);
   assert.match(catalog.blurb, /page header does not repeat that detail/);

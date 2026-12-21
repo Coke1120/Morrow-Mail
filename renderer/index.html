@@ -22,6 +22,7 @@
     <link rel="stylesheet" href="./timeline.css" />
     <link rel="stylesheet" href="./spam-block.css" />
   <link rel="stylesheet" href="./icon-motion.css" />
+  <link rel="stylesheet" href="./agent-workspace.css" />
     <script src="./compose-role.js"></script>
   </head>
   <body data-ui="first-party">
@@ -504,7 +505,34 @@
           </button>
         </div>
       </div>
-      <p class="hint agent-lead motion-block">Agent helps you ask questions about downloaded mail and review suggested tasks, drafts, and filing actions.</p>
+      <div id="agent-status-strip" class="agent-status-strip motion-block" role="region" aria-label="Agent status">
+        <button type="button" class="agent-strip-pill" id="agent-strip-ai" data-tone="neutral">
+          <span class="agent-strip-dot" aria-hidden="true"></span>
+          <span data-strip-label>AI · Ready</span>
+        </button>
+        <button type="button" class="agent-strip-pill" id="agent-strip-background" data-tone="neutral">
+          <span class="agent-strip-dot" aria-hidden="true"></span>
+          <span data-strip-label>Background · Manual</span>
+        </button>
+        <button type="button" class="agent-strip-pill" id="agent-strip-mcp" data-tone="neutral">
+          <span class="agent-strip-dot" aria-hidden="true"></span>
+          <span data-strip-label>MCP · Off</span>
+        </button>
+        <button type="button" class="agent-strip-pill" id="agent-instructions-toggle" aria-expanded="false" aria-controls="agent-instructions-drawer" data-has-notes="0">
+          <span data-strip-label>Instructions</span>
+        </button>
+      </div>
+      <section id="agent-instructions-drawer" class="agent-instructions-drawer" aria-label="Agent instructions" hidden>
+        <div class="agent-instructions-head">
+          <label for="agent-memory">Standing instructions for the agent</label>
+          <button type="button" class="ghost" id="agent-instructions-close">Close</button>
+        </div>
+        <textarea id="agent-memory" maxlength="2000" placeholder="Standing notes. Saved on this computer."></textarea>
+        <div class="agent-instructions-foot">
+          <button type="button" class="ghost" id="agent-memory-save">Save notes</button>
+          <p id="agent-memory-status" role="status"></p>
+        </div>
+      </section>
       <nav class="section-nav" id="agent-nav" role="tablist" aria-label="Agent sections">
         <button type="button" id="agent-tab-home" data-agent-tab="home" role="tab" aria-controls="agent-home" aria-selected="true" aria-current="true">Todos</button>
         <button type="button" id="agent-tab-conversation" data-agent-tab="conversation" role="tab" aria-controls="agent-conversation" aria-selected="false" tabindex="-1">Conversation</button>
@@ -523,16 +551,7 @@
         <summary>Safety review</summary>
         <p class="hint">Suggestions from recent cached Agent todos only. No message or rule is changed. Check the original mail before acting.</p>
         <div data-review-tiers class="hint"></div>
-        <form hidden aria-label="Preview an exact cleanup scope">
-          <p class="hint">Preview an exact scope. Use the displayed From and subject; a matching sender is not verified.</p>
-          <div class="row">
-            <label>Mailbox <select name="account" required></select></label>
-            <label>Exact displayed sender <input type="text" name="sender" maxlength="400" required /></label>
-            <label>Exact subject <input type="text" name="subject" maxlength="500" required /></label>
-            <button type="submit" class="ghost">Preview cleanup scope</button>
-          </div>
-          <div class="hint" data-review-result role="status"></div>
-        </form>
+        <div class="hint" data-review-result role="status"></div>
       </details>
       <section id="agent-actions-surface" aria-label="Agent decisions and selected messages">
         <div class="agent-batch-toolbar" data-agent-batch-toolbar hidden role="group" aria-label="Selected messages">
@@ -590,12 +609,9 @@
         </section>
         <h3 id="agent-history-title">Run history</h3>
         <div id="agent-history"></div>
-        <label for="agent-memory">Notes for the agent</label>
-        <textarea id="agent-memory" maxlength="2000" placeholder="Standing notes. Saved on this computer."></textarea>
-        <div class="row">
-          <button type="button" class="ghost" id="agent-memory-save">Save notes</button>
+        <div class="row agent-brain-link-row">
+          <button type="button" class="ghost" id="agent-open-brain-link">Email Brain → Profile &amp; Categories</button>
         </div>
-        <p id="agent-memory-status" role="status"></p>
       </section>
 
     </section>
@@ -2680,6 +2696,7 @@
     { "src": "../shared/mail-columns.js" },
     { "src": "./agent-safety-review.js" },
     { "src": "./agent-actions.js" },
+    { "src": "./agent-workspace.js" },
     { "src": "./compose-attachments.js", "roles": ["compose"] },
     { "src": "../shared/attachment-filename.js", "roles": ["reader", "compose"] },
     { "src": "./reader-attachment-save-list.js", "roles": ["reader"] },
