@@ -11,21 +11,11 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 
-const { chromium } = require(process.env.MORROW_PLAYWRIGHT_MODULE || "playwright");
+const { resolveChromiumExecutable } = require("./lib/test-chromium");
+const pw = require(process.env.MORROW_PLAYWRIGHT_MODULE || "playwright");
+const { chromium } = pw;
 
 const root = path.resolve(__dirname, "..");
-
-function resolveChromiumExecutable() {
-  for (const candidate of [
-    process.env.MORROW_CHROMIUM,
-    process.env.CHROMIUM_PATH,
-    "/usr/bin/chromium",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  ].filter(Boolean)) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return undefined;
-}
 
 function startStaticServer() {
   const server = http.createServer((req, res) => {
@@ -614,8 +604,9 @@ async function runReceiptPreviewCheck(browser, baseUrl) {
 
 async function main() {
   const { server, baseUrl } = await startStaticServer();
+  const executablePath = resolveChromiumExecutable({ playwrightModule: pw });
   const browser = await chromium.launch({
-    executablePath: resolveChromiumExecutable(),
+    ...(executablePath ? { executablePath } : {}),
     headless: true,
     args: ["--no-sandbox"],
   });

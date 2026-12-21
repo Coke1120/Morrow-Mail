@@ -11,6 +11,8 @@ const { JSDOM } = require("jsdom");
 const root = path.resolve(__dirname, "..");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+const { resolveChromiumExecutable } = require("./lib/test-chromium");
+
 function resolvePlaywright() {
   for (const candidate of [process.env.MORROW_PLAYWRIGHT_MODULE, "playwright"].filter(Boolean)) {
     try {
@@ -18,18 +20,6 @@ function resolvePlaywright() {
     } catch { /* try next */ }
   }
   return null;
-}
-
-function resolveChromiumExecutable() {
-  for (const candidate of [
-    process.env.MORROW_CHROMIUM,
-    process.env.CHROMIUM_PATH,
-    "/usr/bin/chromium",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  ].filter(Boolean)) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return undefined;
 }
 
 function createShellFixture({ reducedMotion = false } = {}) {
@@ -534,7 +524,7 @@ async function checkHoverHoldoverCdp() {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  const executablePath = resolveChromiumExecutable();
+  const executablePath = resolveChromiumExecutable({ playwrightModule: pw });
   const browser = await pw.chromium.launch({
     ...(executablePath ? { executablePath } : {}),
     headless: true,

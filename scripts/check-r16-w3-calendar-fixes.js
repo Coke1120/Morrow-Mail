@@ -6,7 +6,8 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawn, spawnSync } = require("node:child_process");
+const { spawnSync } = require("node:child_process");
+const { launchCdpBrowser, waitForDevToolsUrl } = require("./lib/test-chromium");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -507,8 +508,6 @@ async function runTimezoneSuite() {
 }
 
 async function runCdpVerification() {
-  const chromePath = process.env.MORROW_CHROMIUM || process.env.CHROMIUM || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-  if (!fs.existsSync(chromePath)) throw new Error(`Chrome binary not found at ${chromePath}`);
   const appSource = fs.readFileSync(path.join(root, "renderer/app.js"), "utf8").replace(/boot\(\)\.catch\([^\n]+\);\s*$/, "");
   const server = http.createServer((req, res) => {
     const pathname = new URL(req.url, "http://127.0.0.1").pathname;
@@ -535,24 +534,15 @@ async function runCdpVerification() {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-r16-w3-cdp-"));
-  const chrome = spawn(
-    chromePath,
-    ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${userDataDir}`, "about:blank"],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
+  const session = launchCdpBrowser({
+    args: ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", "about:blank"],
+    profilePrefix: "morrow-cdp-r16-w3-",
+    spawnOptions: { stdio: ["ignore", "pipe", "pipe"] },
+  });
+  const { chrome, userDataDir } = session;
   let ws = null;
   try {
-    const wsUrl = await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Timed out waiting for Chrome DevTools WS URL")), 10000);
-      let stderr = "";
-      chrome.stderr.on("data", (chunk) => {
-        stderr += chunk.toString("utf8");
-        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (match) { clearTimeout(timeout); resolve(match[1]); }
-      });
-      chrome.once("exit", (code) => { clearTimeout(timeout); reject(new Error(`Chrome exited early (${code})`)); });
-    });
+    const wsUrl = await waitForDevToolsUrl({ child: chrome, userDataDir, timeoutMs: 10000 });
     const targets = await (await fetch(wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/list"))).json();
     const pageTarget = targets.find((t) => t.type === "page");
     assert.ok(pageTarget && pageTarget.webSocketDebuggerUrl);
@@ -693,9 +683,8 @@ async function runCdpVerification() {
     console.log("cdp-r16-w3-calendar-fixes-ok");
   } finally {
     if (ws) ws.close();
-    chrome.kill("SIGKILL");
     server.close();
-    fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 3 });
+    await session.close();
   }
 }
 

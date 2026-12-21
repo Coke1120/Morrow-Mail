@@ -5,13 +5,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const { spawn } = require('node:child_process');
+const { launchCdpBrowser, waitForDevToolsUrl } = require('./lib/test-chromium');
 const { WebSocket } = require('ws');
 const root = path.resolve(__dirname, '..');
 const version = require('../package.json').version;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 (async () => {
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'morrow-startup-browser-'));
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'morrow-cdp-startup-'));
   const evidence = process.env.MORROW_UI_EVIDENCE_DIR;
   if (evidence) fs.mkdirSync(evidence, { recursive: true });
   const server = http.createServer((req, res) => {
@@ -27,13 +27,16 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const chrome = spawn(process.env.CHROMIUM || 'chromium', ['--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
+  const session = launchCdpBrowser({
+    args: ['--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--remote-debugging-port=0', 'about:blank'],
+    userDataDir: profile,
+    spawnOptions: { stdio: 'ignore' },
+  });
+  const { chrome } = session;
   let ws;
   try {
-    let port;
-    for (let i = 0; i < 100; i++) {
-      try { port = fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]; break; } catch { await pause(50); }
-    }
+    const wsUrl = await waitForDevToolsUrl({ child: chrome, userDataDir: profile, timeoutMs: 10000 });
+    const port = new URL(wsUrl).port;
     assert(port, 'Chromium debugging port available');
     const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
     ws = new WebSocket(pages.find(page => page.type === 'page').webSocketDebuggerUrl);
@@ -83,8 +86,8 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
     await shot('startup-features');
     console.log('PASS Chromium full boot: unseen changelog OK/Close/Escape → single focused onboarding; Later/Escape + reload; intervening Settings; newly configured suppression; rendered Features. Synthetic IPC only.');
   } finally {
-    if (ws) ws.close(); chrome.kill(); server.close();
-    await new Promise(resolve => chrome.once('exit', resolve));
-    fs.rmSync(profile, { recursive: true, force: true });
+    if (ws) ws.close();
+    server.close();
+    await session.close();
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

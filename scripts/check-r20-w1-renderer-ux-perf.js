@@ -9,7 +9,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
+const { launchCdpBrowser, waitForDevToolsUrl } = require("./lib/test-chromium");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -611,9 +611,6 @@ async function testRenderReaderMetadataFastPath() {
 }
 
 async function runCdpChecks() {
-  const chromePath = process.env.MORROW_CHROMIUM || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-  if (!fs.existsSync(chromePath)) throw new Error(`Chrome not found at ${chromePath}`);
-
   const contentTypes = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
@@ -642,34 +639,22 @@ async function runCdpChecks() {
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-r20-w1-cdp-"));
-  const chrome = spawn(chromePath, [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-sandbox",
-    "--remote-debugging-port=0",
-    `--user-data-dir=${userDataDir}`,
-    "about:blank",
-  ], { stdio: ["ignore", "pipe", "pipe"] });
+  const session = launchCdpBrowser({
+    args: [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-sandbox",
+      "--remote-debugging-port=0",
+      "about:blank",
+    ],
+    profilePrefix: "morrow-cdp-r20-w1-",
+    spawnOptions: { stdio: ["ignore", "pipe", "pipe"] },
+  });
+  const { chrome, userDataDir } = session;
 
   let ws;
   try {
-    const wsUrl = await new Promise((resolve, reject) => {
-      const deadline = setTimeout(() => reject(new Error("Timed out waiting for Chrome DevTools WS")), 15000);
-      let stderr = "";
-      chrome.stderr.on("data", (chunk) => {
-        stderr += String(chunk);
-        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (match) {
-          clearTimeout(deadline);
-          resolve(match[1]);
-        }
-      });
-      chrome.on("exit", (code) => {
-        clearTimeout(deadline);
-        reject(new Error(`Chrome exited early (${code}): ${stderr.slice(-400)}`));
-      });
-    });
+    const wsUrl = await waitForDevToolsUrl({ child: chrome, userDataDir, timeoutMs: 15000 });
 
     const pages = await fetch(`http://127.0.0.1:${new URL(wsUrl).port}/json/list`).then((r) => r.json());
     const pageTarget = pages.find((t) => t.type === "page") || pages[0];
@@ -815,9 +800,8 @@ async function runCdpChecks() {
     assert.equal(summary.sanitizeCount, 1);
   } finally {
     try { ws?.close(); } catch {}
-    try { chrome.kill("SIGKILL"); } catch {}
     await new Promise((resolve) => server.close(resolve));
-    try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+    await session.close();
   }
 }
 

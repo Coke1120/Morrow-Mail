@@ -12,7 +12,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
+const { launchCdpBrowser, waitForDevToolsUrl } = require("./lib/test-chromium");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -598,8 +598,6 @@ async function testImageZoomShortcutsOnOpen() {
 }
 
 async function runCdp() {
-  const chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-  if (!fs.existsSync(chromePath)) throw new Error("Google Chrome not found for --cdp");
   const server = http.createServer((req, res) => {
     if (req.url === "/favicon.ico") { res.writeHead(204).end(); return; }
     const file = path.resolve(root, "." + req.url.split("?")[0]);
@@ -612,26 +610,22 @@ async function runCdp() {
     } catch { res.writeHead(404).end(); }
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-r15-w1a-cdp-"));
-  const chrome = spawn(chromePath, [
-    "--headless=new",
-    "--remote-debugging-port=0",
-    `--user-data-dir=${userDataDir}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "about:blank",
-  ], { stdio: ["ignore", "ignore", "pipe"] });
+  const session = launchCdpBrowser({
+    args: [
+      "--headless=new",
+      "--remote-debugging-port=0",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "about:blank",
+    ],
+    profilePrefix: "morrow-cdp-r15-w1a-",
+    spawnOptions: { stdio: ["ignore", "ignore", "pipe"] },
+  });
+  const { chrome, userDataDir } = session;
   let ws;
   try {
-    const port = await new Promise((resolve, reject) => {
-      let errBuf = "";
-      const timer = setTimeout(() => reject(new Error("Chrome CDP startup timeout: " + errBuf)), 10000);
-      chrome.stderr.on("data", (chunk) => {
-        errBuf += chunk.toString();
-        const m = errBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
-        if (m) { clearTimeout(timer); resolve(Number(m[1])); }
-      });
-    });
+    const wsUrl = await waitForDevToolsUrl({ child: chrome, userDataDir, timeoutMs: 10000 });
+    const port = Number(new URL(wsUrl).port);
     const pages = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json());
     ws = new WebSocket(pages[0].webSocketDebuggerUrl);
     await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
@@ -769,9 +763,8 @@ async function runCdp() {
     console.log("r15-w1a-cdp-ok: real Headless Chrome verified ZIP filter+filename, image zoom shortcuts, corrupt PDF hide, lazy PDF text, and immediate close on message switch");
   } finally {
     try { ws?.close(); } catch {}
-    chrome.kill("SIGKILL");
-    fs.rmSync(userDataDir, { recursive: true, force: true });
     await new Promise((resolve) => server.close(resolve));
+    await session.close();
   }
 }
 
