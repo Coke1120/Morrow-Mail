@@ -28787,6 +28787,7 @@ async function saveAiSettings() {
 
     await chatgptSettings?.refreshConsent();
     if (view !== aiViewRevision) return;
+    refreshAiSetupState().catch(() => {});
     paintAiDirty(true);
     if (operation === aiOperation) {
       if (aiDirty()) {
@@ -29065,6 +29066,7 @@ function wireSectionNav(id) {
 let agentTab = "home";
 function showAgentTab(name) {
   if (!["home", "conversation", "tools"].includes(name)) return;
+  window.morrowAgentWorkspace?.closeRowMenu?.({ returnFocus: false });
   const changed = agentTab !== name;
   agentTab = name;
   const panel = $("agent-panel");
@@ -31892,15 +31894,29 @@ async function describeDraftSource(node, draft) {
 }
 async function refreshAiSetupState() {
   let configured = null;
+  let providerLabel = "";
+  let backgroundAuto = agentStripAiState.backgroundAuto;
   try {
     const result = await api.invoke("host:aiGetConfig");
     const config = result?.data || result;
     if (config?.authMode === "chatgpt") {
+      providerLabel = "ChatGPT";
       const reply = await api.invoke("host:chatgptStatus");
       const connection = reply?.data || reply;
       configured = connection?.connected === true && connection?.planEnabled === true;
-    } else configured = config?.hasKey === true;
+    } else {
+      configured = config?.hasKey === true;
+      if (configured) providerLabel = "AI";
+    }
   } catch { /* unknown stays actionable */ }
+  try {
+    const consent = await api.invoke("host:aiConsentStatus");
+    const consentData = consent?.data || consent;
+    if (consentData && typeof consentData === "object") {
+      backgroundAuto = consentData.background === true;
+    }
+  } catch { /* keep previous */ }
+  agentStripAiState = { configured, providerLabel, backgroundAuto };
   for (const space of ["agent", "brain"]) {
     const box = $(space + "-setup");
     if (!box) continue;
@@ -31909,6 +31925,7 @@ async function refreshAiSetupState() {
     $(space + "-setup-ai").hidden = configured === true;
     $(space + "-setup-connect").hidden = state.accounts.length > 0;
   }
+  syncAgentStatusStrip();
 }
 let aiAutoFocusRevision = 0;
 
@@ -31939,7 +31956,12 @@ function clearStaleConsentPromptsAfterSettings() {
   if (!agentConsent && !brainConsent) return;
   if (!api || typeof api.invoke !== "function") return;
   api.invoke("host:aiConsentStatus").then((consent) => {
-    if (!consent?.background) return;
+    const consentData = consent?.data || consent;
+    if (consentData && typeof consentData === "object") {
+      agentStripAiState = { ...agentStripAiState, backgroundAuto: consentData.background === true };
+      syncAgentStatusStrip();
+    }
+    if (!consentData?.background) return;
     if (state.view === "agent") {
       const prevError = agentPaintPayload && typeof agentPaintPayload.error === "string" ? agentPaintPayload.error : "";
       const hadPayloadConsent = clearStaleAgentConsentPayload();
@@ -32014,36 +32036,44 @@ function openBotAccessSettings() {
   loadSettingsFold("bot").catch(() => {});
 }
 
-let agentMcpStripState = { enabled: false, activeBots: 0 };
+let agentStripAiState = { configured: null, providerLabel: "", backgroundAuto: false };
+let agentMcpStripState = { enabled: false, listening: false, activeBots: 0 };
 
 function syncAgentStatusStrip(payload) {
   const ws = window.morrowAgentWorkspace;
   if (!ws || typeof ws.paintStatusStrip !== "function") return;
   const activePayload = payload !== undefined ? payload : agentPaintPayload;
   const notesEl = $("agent-memory");
-  const bgAuto = !!(state.prefs && state.prefs.aiBackgroundEnabled);
   ws.paintStatusStrip(document, {
     payload: activePayload,
-    backgroundAuto: bgAuto,
+    aiConfigured: agentStripAiState.configured,
+    providerLabel: agentStripAiState.providerLabel,
+    backgroundAuto: agentStripAiState.backgroundAuto === true,
     mcpEnabled: agentMcpStripState.enabled,
+    mcpListening: agentMcpStripState.listening,
     activeBots: agentMcpStripState.activeBots,
     notes: notesEl ? notesEl.value : "",
   });
+}
+
+function applyAgentMcpStripData(data) {
+  const grants = Array.isArray(data?.grants) ? data.grants : [];
+  const activeBots = grants.filter((g) => g && g.live).length;
+  agentMcpStripState = {
+    enabled: Boolean(data?.enabled),
+    listening: Boolean(data?.listen?.listening),
+    activeBots,
+  };
+  syncAgentStatusStrip();
 }
 
 async function refreshAgentStripMcp() {
   if (!window.morrow || typeof window.morrow.invoke !== "function") return;
   try {
     const data = await call("bot:getAccess");
-    const bots = Array.isArray(data?.bots) ? data.bots : [];
-    const activeBots = bots.filter((bot) => bot && !bot.revokedAt && bot.active !== false).length;
-    agentMcpStripState = {
-      enabled: Boolean(data?.bridge?.running || data?.enabled || activeBots > 0),
-      activeBots,
-    };
-    syncAgentStatusStrip();
+    applyAgentMcpStripData(data);
   } catch {
-    agentMcpStripState = { enabled: false, activeBots: 0 };
+    agentMcpStripState = { enabled: false, listening: false, activeBots: 0 };
     syncAgentStatusStrip();
   }
 }
@@ -33996,7 +34026,7 @@ function retainedAgentCard(item, section, mailboxes) {
   const key = `${section.id || section.name}\0${item.accountId || ""}\0${item.messageId || item.id || JSON.stringify(item)}`;
   const mailbox = mailboxes?.get(item.accountId) || "";
   const signature = JSON.stringify([item, section.name, section.title, agentTodoView, agentLooksUnread(item), agentWhen(item.date),
-    agentReplySelection.has(agentSelectionKey(item)), agentPendingReads.has(String(item.messageId)), learningApplyStamp(state.agentLearning), mailbox]);
+    agentReplySelection.has(agentSelectionKey(item)), agentPendingReads.has(String(item.messageId)), [...agentDismissedSuggestions], learningApplyStamp(state.agentLearning), mailbox]);
   agentHomeUsed.add(key);
   const previous = agentHomeCards.get(key);
   if (previous?.signature === signature) return previous.node;
@@ -34023,10 +34053,11 @@ function paintAgentHome(payload) {
     paintAgentActionSurface();
   }
   const mailboxEntries = state.accounts.length > 1 ? state.accounts.map(({ id, email }) => [id, email]) : [];
-  const key = JSON.stringify([sections, reason, agentTodoView, [...agentReplySelection], [...agentMarkedRead], [...agentPendingReads.keys()], mailboxEntries,
+  const key = JSON.stringify([sections, reason, agentTodoView, [...agentReplySelection], [...agentMarkedRead], [...agentPendingReads.keys()], [...agentDismissedSuggestions], mailboxEntries,
     learningApplyStamp(state.agentLearning), state.prefs.markReadCompletesTodos, sections.flatMap(section => (section.items || []).map(item => agentWhen(item.date)))]);
   if (root.morrowHomeKey === key) return;
   root.morrowHomeKey = key;
+  window.morrowAgentWorkspace?.closeRowMenu?.({ returnFocus: false });
   const mailboxes = new Map(mailboxEntries);
   const focused = root.contains(document.activeElement) ? document.activeElement : null;
   const panel = $("agent-panel");
@@ -34630,6 +34661,32 @@ async function markAgentCategoryRead(items, complete = false, capturedMessages =
   }
 }
 
+const agentDismissedSuggestions = new Set();
+
+function agentDismissedSuggestionKey(context, label) {
+  return `${String(context?.accountId || "")}\0${String(context?.messageId || "")}\0${suggestionClass(label)}`;
+}
+
+function runAgentReadPinned(run) {
+  const pinTodos = agentTab === "home";
+  const panel = pinTodos ? $("agent-panel") : null;
+  const page = pinTodos ? document.scrollingElement : null;
+  const panelTop = panel ? panel.scrollTop : 0;
+  const pageTop = page ? page.scrollTop : 0;
+  const keepTodos = () => {
+    if (!pinTodos || state.view !== "agent" || agentTab !== "home") return;
+    if (panel) panel.scrollTop = panelTop;
+    if (page) page.scrollTop = pageTop;
+  };
+  keepTodos();
+  return Promise.resolve().then(run).catch((error) => {
+    showStatus(error instanceof Error ? error.message : String(error), true);
+  }).finally(() => {
+    keepTodos();
+    if (pinTodos) afterPaint(keepTodos);
+  });
+}
+
 function agentTodoMenuItems(item, section, cardRef, dynamicFollow) {
   const context = agentMessageContext(item);
   if (!context) return [];
@@ -34639,12 +34696,16 @@ function agentTodoMenuItems(item, section, cardRef, dynamicFollow) {
     items.push({
       action: "dismiss-suggestion",
       label: "Dismiss " + dynamicFollow.label,
-      onSelect: () => learnAgent({ kind: "suggestion", choice: "dismiss", className: dynamicFollow.label, begunAt: Date.now() }),
+      onSelect: () => {
+        agentDismissedSuggestions.add(agentDismissedSuggestionKey(context, dynamicFollow.label));
+        if (state.view === "agent" && agentPaintPayload) paintAgentHome(agentPaintPayload);
+        learnAgent({ kind: "suggestion", choice: "dismiss", className: dynamicFollow.label, begunAt: Date.now() });
+      },
     });
   }
   items.push(
     { action: "reply-all", label: "Reply All", onSelect: () => replyToAgentItem(item, "all").catch((e) => showStatus(e instanceof Error ? e.message : String(e), true)) },
-    { action: "read", label: "Mark as read", onSelect: () => markAgentMessageRead(item, cardRef()).catch((e) => showStatus(e instanceof Error ? e.message : String(e), true)) },
+    { action: "read", label: "Mark as read", onSelect: () => runAgentReadPinned(() => markAgentMessageRead(item, cardRef())) },
   );
   if (agentPileRole(section || item) === "reply") {
     items.push({ action: "read-done", label: "Mark read & done", onSelect: () => markAgentMessageRead(item, cardRef(), "done").catch((e) => showStatus(e instanceof Error ? e.message : String(e), true)) });
@@ -34680,7 +34741,7 @@ function agentTodoActions(item, section, cardNode) {
   for (const follow of agentFollowUps(item)) {
     if (!follow || follow.kind === "open") continue;
     const label = suggestionClass(follow.label) || (follow.kind === "draft" ? "Review reply" : "Attachment");
-    if (suggestionSuppressed(label)) continue;
+    if (suggestionSuppressed(label) || agentDismissedSuggestions.has(agentDismissedSuggestionKey(context, label))) continue;
     dynamicFollow = Object.assign({}, follow, { label });
     break;
   }
@@ -35181,6 +35242,7 @@ async function loadAgent(options) {
     const payload = Object.assign({}, triage, { runs, proposals });
     paintAgent(payload, "");
     agentLoaded = true;
+    refreshAiSetupState().catch(() => {});
     refreshAgentStripMcp().catch(() => {});
     if (agentTab === "tools") loadStudio().catch(error => setAgentSkillStatus(error.message, true));
     if (gen !== agentGen || state.view !== "agent") return;
@@ -35278,7 +35340,10 @@ function showPrimary(view, id) {
     cancelCrossMailboxMoveOnNavigation();
     cancelNextUnread();
   }
-  if (view !== "agent") stopAgentPoll();
+  if (view !== "agent") {
+    stopAgentPoll();
+    window.morrowAgentWorkspace?.closeRowMenu?.({ returnFocus: false });
+  }
   markRail(view);
   if (view === "mail" && (mailListDirty || snoozeDirty)) { mailListDirty = false; scheduleReload(); }
   paintBodySyncStatus();
@@ -35308,6 +35373,7 @@ function showAgent() {
   showPrimary("agent", "agent-panel");
   const greet = $("agent-greeting");
   if (greet) greet.textContent = agentGreeting();
+  syncAgentStatusStrip();
   startAgentPoll();
   loadAgent({ overlay: !agentLoaded }).catch(() => {});
 }
@@ -37717,6 +37783,7 @@ function paintBotAccess(data) {
   if (typeof paintBotSends === "function") paintBotSends(access.sends || []);
   if (typeof paintBotMailActions === "function") paintBotMailActions(access.mailActions || [], access.mailActionsAvailable !== false);
   paintBotProbe(access);
+  if (typeof applyAgentMcpStripData === "function") applyAgentMcpStripData(access);
 }
 
 function botServeCommands(serveHost) {
@@ -38897,8 +38964,14 @@ function wire() {
   window.morrowAgentWorkspace?.wireInstructionsDrawer?.(document);
   $("agent-strip-ai")?.addEventListener("click", () => {
     const reason = String(agentPaintPayload?.reason || "");
-    if (reason === "needs_key") openAiSetup();
-    else openAiAutomaticSettings().catch(() => {});
+    const errorCode = String(agentPaintPayload?.errorCode || "");
+    if (reason === "needs_key" || errorCode === "ai-unconfigured" || agentStripAiState.configured === false) {
+      openAiSetup();
+    } else if (reason === "needs_mailbox") {
+      openConnectFor(null);
+    } else {
+      openAiAutomaticSettings().catch(() => {});
+    }
   });
   $("agent-strip-background")?.addEventListener("click", () => { openAiAutomaticSettings().catch(() => {}); });
   $("agent-strip-mcp")?.addEventListener("click", () => { openBotAccessSettings(); });

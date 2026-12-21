@@ -23,11 +23,17 @@
   --aw-shadow-menu: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
   background: var(--aw-canvas);
   color: var(--aw-ink);
-  padding: 28px 36px 48px;
   min-width: 0;
   max-width: 100%;
-  overflow-x: hidden;
   overflow-wrap: anywhere;
+}
+
+#agent-panel.primary-space {
+  padding: 28px 36px 48px;
+}
+
+#agent-panel.primary-space:not([data-agent-pane="conversation"]) {
+  overflow-x: clip;
 }
 
 #agent-panel #agent-nav {
@@ -355,8 +361,9 @@
   font-weight: 600;
 }
 
-#agent-panel .agent-item {
+#agent-panel .agent-item.agent-row-interactive {
   display: flex;
+  flex-direction: row;
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
@@ -371,14 +378,22 @@
   transition: background var(--motion-fast, 140ms) var(--ease-out, ease);
 }
 
-#agent-panel .agent-item:hover {
+#agent-panel .agent-item.agent-row-interactive:hover {
   background: var(--aw-surface);
 }
 
-#agent-panel .agent-item:focus-visible {
+#agent-panel .agent-item.agent-row-interactive:focus-visible {
   outline: 2px solid var(--aw-accent);
   outline-offset: -2px;
   background: var(--aw-surface);
+}
+
+#agent-panel .agent-card {
+  background: var(--aw-surface-elevated);
+  border: 1px solid var(--aw-hairline-strong);
+  border-radius: 14px;
+  padding: 14px 14px 10px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
 }
 
 #agent-panel .agent-item-main {
@@ -595,11 +610,11 @@
 
 /* Responsive layout (640px & 390px zero horizontal overflow) */
 @media (max-width: 720px) {
-  #agent-panel {
+  #agent-panel.primary-space {
     padding: 18px 16px 36px;
   }
 
-  #agent-panel .agent-item {
+  #agent-panel .agent-item.agent-row-interactive {
     flex-direction: column;
     align-items: stretch;
     gap: 10px;
@@ -612,7 +627,7 @@
 }
 
 @media (max-width: 440px) {
-  #agent-panel {
+  #agent-panel.primary-space {
     padding: 14px 12px 28px;
   }
 
@@ -628,7 +643,7 @@
 /* Reduced motion parity */
 @media (prefers-reduced-motion: reduce) {
   #agent-panel .agent-strip-pill,
-  #agent-panel .agent-item,
+  #agent-panel .agent-item.agent-row-interactive,
   #agent-panel .agent-pill-primary,
   #agent-panel .agent-pill-done,
   #agent-panel .agent-more-btn {
@@ -637,7 +652,7 @@
 }
 
 :root[data-reduced-motion="1"] #agent-panel .agent-strip-pill,
-:root[data-reduced-motion="1"] #agent-panel .agent-item,
+:root[data-reduced-motion="1"] #agent-panel .agent-item.agent-row-interactive,
 :root[data-reduced-motion="1"] #agent-panel .agent-pill-primary,
 :root[data-reduced-motion="1"] #agent-panel .agent-pill-done,
 :root[data-reduced-motion="1"] #agent-panel .agent-more-btn {

@@ -10,6 +10,7 @@
   let activeMenu = null;
   let activeMenuAnchor = null;
   let activeMenuCleanup = null;
+  let suppressClickForAnchor = null;
 
   function createSvg(doc, className, size, shapes) {
     const svg = doc.createElementNS(SVG_NS, "svg");
@@ -92,12 +93,16 @@
     const bgTone = bgAuto ? "ok" : "neutral";
 
     const mcpEnabled = data.mcpEnabled === true;
+    const mcpListening = data.mcpListening === true;
     const activeBots = Number.isFinite(Number(data.activeBots)) ? Math.max(0, Math.floor(Number(data.activeBots))) : 0;
     let mcpText = "MCP · Off";
     let mcpTone = "neutral";
-    if (mcpEnabled || activeBots > 0) {
+    if (mcpEnabled && mcpListening) {
       mcpText = activeBots === 1 ? "MCP · 1 active bot" : activeBots > 1 ? `MCP · ${activeBots} active bots` : "MCP · Ready";
       mcpTone = "ok";
+    } else if (mcpEnabled && !mcpListening) {
+      mcpText = "MCP · Not listening";
+      mcpTone = "warn";
     }
 
     const hasNotes = Boolean(String(data.notes || "").trim());
@@ -301,16 +306,51 @@
 
     const onOutsidePointer = (event) => {
       if (menu.contains(event.target)) return;
-      if (anchor && anchor.contains && anchor.contains(event.target) && event.type === "pointerdown") return;
+      const isMenuTriggerAnchor = Boolean(
+        anchor && typeof anchor.getAttribute === "function" && anchor.getAttribute("aria-haspopup") === "menu"
+      );
+      if (isMenuTriggerAnchor && anchor.contains && anchor.contains(event.target) && event.type === "pointerdown") return;
+      const clickedSameRow = Boolean(
+        !isMenuTriggerAnchor && anchor && anchor.contains && anchor.contains(event.target)
+      );
       closeRowMenu({ returnFocus: false });
+      if (clickedSameRow) {
+        suppressClickForAnchor = anchor;
+        const clearSuppress = () => {
+          if (suppressClickForAnchor === anchor) suppressClickForAnchor = null;
+        };
+        const onSuppressClick = (clickEvent) => {
+          doc.removeEventListener("click", onSuppressClick, true);
+          doc.removeEventListener("pointerdown", onNextPointerDown, true);
+          if (suppressClickForAnchor === anchor && anchor.contains && anchor.contains(clickEvent.target)) {
+            clickEvent.preventDefault();
+            clickEvent.stopPropagation();
+          }
+          clearSuppress();
+        };
+        const onNextPointerDown = () => {
+          doc.removeEventListener("click", onSuppressClick, true);
+          doc.removeEventListener("pointerdown", onNextPointerDown, true);
+          clearSuppress();
+        };
+        doc.addEventListener("click", onSuppressClick, true);
+        Promise.resolve().then(() => {
+          if (suppressClickForAnchor === anchor) {
+            doc.addEventListener("pointerdown", onNextPointerDown, true);
+          }
+        });
+      }
     };
     const onResize = () => closeRowMenu({ returnFocus: false });
+    const onScroll = () => closeRowMenu({ returnFocus: false });
     doc.addEventListener("pointerdown", onOutsidePointer, true);
     const win = doc.defaultView;
     if (win) win.addEventListener("resize", onResize);
+    if (host) host.addEventListener("scroll", onScroll, { passive: true });
     activeMenuCleanup = () => {
       doc.removeEventListener("pointerdown", onOutsidePointer, true);
       if (win) win.removeEventListener("resize", onResize);
+      if (host) host.removeEventListener("scroll", onScroll);
     };
 
     if (opts.focusFirst !== false) focusIndex(0);
@@ -380,6 +420,10 @@
     card.classList.add("agent-row-interactive");
 
     card.addEventListener("click", (event) => {
+      if (activeMenu && activeMenuAnchor === card) {
+        closeRowMenu({ returnFocus: false });
+        return;
+      }
       if (isInteractiveTarget(event.target, card)) return;
       if (typeof handlers.onPeek === "function") handlers.onPeek();
     });

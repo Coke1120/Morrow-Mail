@@ -47,6 +47,7 @@ const syntax = [
   "scripts/check-agent-safety-review.js",
   "scripts/check-agent-actions.js",
   "renderer/agent-actions.js",
+  "renderer/agent-workspace.js",
   "scripts/check-agent-card-view.js",
   "scripts/check-agent-run-history.js",
   "shared/translate-lang.js",
