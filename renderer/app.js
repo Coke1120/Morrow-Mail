@@ -6718,7 +6718,9 @@ function connectButton() {
   icon.setAttribute("width", "15");
   icon.setAttribute("height", "15");
   icon.setAttribute("aria-hidden", "true");
+  icon.setAttribute("class", "ico ico-link");
   const link = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  link.setAttribute("class", "ico-p ico-link-a");
   link.setAttribute("fill", "none");
   link.setAttribute("stroke", "currentColor");
   link.setAttribute("stroke-width", "2");
@@ -6726,6 +6728,7 @@ function connectButton() {
   link.setAttribute("stroke-linejoin", "round");
   link.setAttribute("d", "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71");
   const link2 = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  link2.setAttribute("class", "ico-p ico-link-b");
   link2.setAttribute("fill", "none");
   link2.setAttribute("stroke", "currentColor");
   link2.setAttribute("stroke-width", "2");
@@ -7760,7 +7763,7 @@ function favoriteFolderRowElement(fav, totalCount, filtering) {
   unpin.setAttribute("data-testid", "favorite-unpin");
   unpin.setAttribute("aria-label", "Unpin " + fav.label + " from Favorites");
   unpin.title = "Unpin from Favorites";
-  unpin.appendChild(strokeIcon(["M18 6 6 18", "M6 6l12 12"], 12));
+  unpin.appendChild(strokeIcon(["M18 6 6 18", "M6 6l12 12"], 12, { icon: "close", parts: ["ico-cross", "ico-cross"] }));
   unpin.addEventListener("click", (event) => {
     event.stopPropagation();
     unpinFavoriteFolder(fav.accountId, fav.storedFolderId || fav.folderId, fav.providerId);
@@ -7927,7 +7930,7 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         create.setAttribute("aria-label", create.title);
         create.setAttribute("aria-haspopup", "dialog");
         create.setAttribute("aria-controls", "confirm");
-        create.appendChild(strokeIcon(["M12 5v14", "M5 12h14"], 16));
+        create.appendChild(strokeIcon(["M12 5v14", "M5 12h14"], 16, { icon: "plus", parts: ["ico-cross", "ico-cross"] }));
         create.addEventListener("click", () => guard(() => manageLocalFolder("create")));
         const importer = document.createElement("button");
         importer.type = "button"; importer.className = "local-folder-action local-mbox-open";
@@ -7935,13 +7938,13 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         importer.setAttribute("aria-label", importer.title);
         importer.setAttribute("aria-haspopup", "dialog");
         importer.setAttribute("aria-controls", "mbox-import");
-        importer.appendChild(strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"], 16));
+        importer.appendChild(strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"], 16, { icon: "download", parts: ["ico-tray", "ico-arrow", "ico-arrow"] }));
         importer.addEventListener("click", () => guard(() => openMboxImport()));
         const emlImporter = importer.cloneNode(true);
         emlImporter.classList.replace("local-mbox-open", "local-eml-open");
         emlImporter.title = "Import EML…";
         emlImporter.setAttribute("aria-label", emlImporter.title);
-        emlImporter.replaceChildren(strokeIcon(["M6 3h8l4 4v14H6z", "M14 3v5h5", "M9 13h6", "M9 17h6"], 16));
+        emlImporter.replaceChildren(strokeIcon(["M6 3h8l4 4v14H6z", "M14 3v5h5", "M9 13h6", "M9 17h6"], 16, { icon: "doc", parts: ["ico-page", "ico-page", "ico-line-1", "ico-line-2"] }));
         emlImporter.addEventListener("click", () => guard(() => openMboxImport(undefined, "eml")));
         actions.append(create, importer, emlImporter);
         row.append(heading, actions);
@@ -8316,7 +8319,7 @@ function paintFolderManagement() {
         button.setAttribute("aria-pressed", current.selectedId === folder.id ? "true" : "false");
         if (children) button.setAttribute("aria-expanded", expanded ? "true" : "false");
         button.title = folder.name;
-        button.append(children ? folderTwistMark(expanded) : strokeIcon(["M3 7h6l2 2h10v11H3z"], 15));
+        button.append(children ? folderTwistMark(expanded) : strokeIcon(["M3 7h6l2 2h10v11H3z"], 15, { icon: "folder", parts: ["ico-tab"] }));
         const name = document.createElement("span"); name.textContent = folder.name; button.appendChild(name);
         if (folder.readOnly || folder.selectable === false) { const badge = document.createElement("small"); badge.textContent = folder.readOnly ? "Read only" : "Container"; button.appendChild(badge); }
         button.addEventListener("click", () => { current.selectedId = folder.id; if (children && !query) expanded ? current.collapsed.add(folder.id) : current.collapsed.delete(folder.id); paintFolderManagement(); root.querySelectorAll("[data-managed-folder]").forEach(node => { if (node.dataset.managedFolder === folder.id) node.focus(); }); });
@@ -10256,13 +10259,32 @@ function readNavCollapsed() {
 }
 
 const ROW_ICON = {
-  "Mark read": "M4 11h16v8H4v-8Zm0 0 8 5 8-5M4 11 12 5l8 6",
-  "Mark unread": "M4 7h16v11H4V7Zm0 0 8 6 8-6",
-  Delete: "M5 7h14M9.5 7V4.5h5V7M7 7l1 13h8l1-13",
-  Reply: "M9 17 4 12 9 7M20 18v-2a4 4 0 0 0-4-4H4",
-  "Reply All": "M8 17 3 12 8 7M13 17 8 12 13 7M21 18v-2a4 4 0 0 0-4-4H8",
-  Forward: ["M15 14 20 9 15 4", "M4 20v-7a4 4 0 0 1 4-4h12"],
-  "Undo send": "M3 12a9 9 0 1 0 2.5-6.3M3 4v6h6",
+  "Mark read": { icon: "mail ico-mail-open", parts: [
+    { d: "M4 11h16v8H4v-8Zm0 0 8 5 8-5", cls: "ico-body" },
+    { d: "M4 11 12 5l8 6", cls: "ico-flap" },
+  ] },
+  "Mark unread": { icon: "mail", parts: [
+    { d: "M4 7h16v11H4V7Z", cls: "ico-body" },
+    { d: "M4 7l8 6 8-6", cls: "ico-flap" },
+  ] },
+  Delete: { icon: "trash", parts: [
+    { d: "M5 7h14M9.5 7V4.5h5V7", cls: "ico-lid" },
+    { d: "M7 7l1 13h8l1-13", cls: "ico-bin" },
+  ] },
+  Reply: { icon: "reply", parts: [
+    { d: "M9 17 4 12 9 7M20 18v-2a4 4 0 0 0-4-4H4", cls: "ico-arrow-main" },
+  ] },
+  "Reply All": { icon: "reply-all", parts: [
+    { d: "M8 17 3 12 8 7", cls: "ico-arrow-lead" },
+    { d: "M13 17 8 12 13 7M21 18v-2a4 4 0 0 0-4-4H8", cls: "ico-arrow-main" },
+  ] },
+  Forward: { icon: "forward", parts: [
+    { d: "M15 14 20 9 15 4", cls: "ico-arrow-main" },
+    { d: "M4 20v-7a4 4 0 0 1 4-4h12", cls: "ico-shaft" },
+  ] },
+  "Undo send": { icon: "refresh ico-refresh-ccw", parts: [
+    { d: "M3 12a9 9 0 1 0 2.5-6.3M3 4v6h6", cls: "ico-arcs" },
+  ] },
 };
 
 function rowIcon(label) {
@@ -10272,15 +10294,19 @@ function rowIcon(label) {
   svg.setAttribute("height", "16");
   svg.setAttribute("aria-hidden", "true");
   const spec = ROW_ICON[label];
-  const paths = Array.isArray(spec) ? spec : [spec || ""];
-  for (const d of paths) {
+  if (spec && typeof spec === "object" && spec.icon) {
+    svg.setAttribute("class", "ico ico-" + spec.icon);
+  }
+  const parts = spec && Array.isArray(spec.parts) ? spec.parts : [{ d: spec || "", cls: "" }];
+  for (const part of parts) {
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    if (part.cls) path.setAttribute("class", "ico-p " + part.cls);
     path.setAttribute("fill", "none");
     path.setAttribute("stroke", "currentColor");
     path.setAttribute("stroke-width", "1.8");
     path.setAttribute("stroke-linecap", "round");
     path.setAttribute("stroke-linejoin", "round");
-    path.setAttribute("d", d);
+    path.setAttribute("d", part.d);
     svg.appendChild(path);
   }
   return svg;
@@ -11518,14 +11544,23 @@ const SUGGEST_ICON = [
 ];
 
 const READER_ICON = {
-  reply: "M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z",
-  "reply-all": "M7 8V5l-7 7 7 7v-3l-4-4 4-4zm6 1V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z",
-  forward: "M14 9V5l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11z",
-  star: "m12 3.2 2.47 5.01 5.53.8-4 3.9.94 5.5L12 15.9l-4.94 2.51.94-5.5-4-3.9 5.53-.8L12 3.2z",
-  archive: "M4 4h16v3H4V4zm1 5h14v10H5V9zm4 2v2h6v-2H9z",
-  trash: "M9 3h6l1 2h4v2H4V5h4l1-2zm-2 6h10l-.8 12H7.8L7 9zm3 2v8h2v-8H10zm4 0v8h2v-8h-2z",
-  organize: "M3 6h7l2 2h9v11H3V6z",
-  move: "M3 6h7l2 2h9v11H3V6z",
+  reply: { icon: "reply", parts: [{ d: "M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z", cls: "ico-arrow-main" }] },
+  "reply-all": { icon: "reply-all", parts: [
+    { d: "M7 8V5l-7 7 7 7v-3l-4-4 4-4z", cls: "ico-arrow-lead" },
+    { d: "M13 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z", cls: "ico-arrow-main" },
+  ] },
+  forward: { icon: "forward", parts: [{ d: "M14 9V5l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11z", cls: "ico-arrow-main" }] },
+  star: { icon: "star", parts: [{ d: "m12 3.2 2.47 5.01 5.53.8-4 3.9.94 5.5L12 15.9l-4.94 2.51.94-5.5-4-3.9 5.53-.8L12 3.2z", cls: "ico-star-shape" }] },
+  archive: { icon: "archive", parts: [
+    { d: "M4 4h16v3H4V4z", cls: "ico-lid" },
+    { d: "M5 9h14v10H5V9zm4 2v2h6v-2H9z", cls: "ico-box" },
+  ] },
+  trash: { icon: "trash", parts: [
+    { d: "M9 3h6l1 2h4v2H4V5h4l1-2z", cls: "ico-lid" },
+    { d: "M7 9h10l-.8 12H7.8L7 9zm3 2v8h2v-8H10zm4 0v8h2v-8h-2z", cls: "ico-bin" },
+  ] },
+  organize: { icon: "folder", parts: [{ d: "M3 6h7l2 2h9v11H3V6z", cls: "ico-tab" }] },
+  move: { icon: "folder", parts: [{ d: "M3 6h7l2 2h9v11H3V6z", cls: "ico-tab" }] },
 };
 
 const LABEL_ICON = [
@@ -11541,8 +11576,9 @@ function starIcon(filled, size) {
   svg.setAttribute("width", String(size || 16));
   svg.setAttribute("height", String(size || 16));
   svg.setAttribute("aria-hidden", "true");
-  svg.classList.add("star-icon");
+  svg.setAttribute("class", "star-icon ico ico-star");
   const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("class", "ico-p ico-star-shape");
   path.setAttribute("d", STAR_PATH);
   if (filled) {
     path.setAttribute("fill", "currentColor");
@@ -11561,17 +11597,21 @@ function starIcon(filled, size) {
 }
 
 function readerIcon(name) {
-  const d = READER_ICON[name];
-  if (!d) return null;
+  const spec = READER_ICON[name];
+  if (!spec) return null;
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("width", "16");
   svg.setAttribute("height", "16");
   svg.setAttribute("aria-hidden", "true");
-  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  path.setAttribute("fill", "currentColor");
-  path.setAttribute("d", d);
-  svg.appendChild(path);
+  svg.setAttribute("class", "ico ico-" + spec.icon);
+  for (const part of spec.parts) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("class", "ico-p " + part.cls);
+    path.setAttribute("fill", "currentColor");
+    path.setAttribute("d", part.d);
+    svg.appendChild(path);
+  }
   return svg;
 }
 
@@ -11604,7 +11644,7 @@ function localMessageLinkUnavailable(email) {
 
 function openInNewWindowButton(email) {
   return readerButton("open-in-new-window", "Open in new window", () => openSenderReader(email),
-    strokeIcon(["M13 5h6v6", "M19 5l-9 9", "M19 13v6H5V5h6"]));
+    strokeIcon(["M13 5h6v6", "M19 5l-9 9", "M19 13v6H5V5h6"], undefined, { icon: "external", parts: ["ico-arrow", "ico-arrow", "ico-frame"] }));
 }
 
 let sentFollowups;
@@ -11618,12 +11658,12 @@ function liveReaderEmail(email) {
 function renderActions(pane, email) {
   const current = () => liveReaderEmail(email);
   const saveEml = () => readerButton("export-local", "Save EML", () => window.morrowEmlExport.saveSingle(current()),
-    strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"]));
+    strokeIcon(["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"], undefined, { icon: "download", parts: ["ico-tray", "ico-arrow", "ico-arrow"] }));
   if (isLocalMail(email)) {
     const bar = document.createElement("div"); bar.className = "reader-actions";
     bar.append(readerButton("star", email.isStarred ? "Unstar" : "Star", () => toggleStar(current()), starIcon(!!email.isStarred)),
       readerButton("move", "Move locally", () => openLocalTransfer([current()], "move")),
-      readerButton("copy-local", "Copy locally", () => openLocalTransfer([current()], "copy"), strokeIcon(["M9 9h12v12H9z", "M5 15H3V3h12v2"])),
+      readerButton("copy-local", "Copy locally", () => openLocalTransfer([current()], "copy"), strokeIcon(["M9 9h12v12H9z", "M5 15H3V3h12v2"], undefined, { icon: "copy", parts: ["ico-front", "ico-back"] })),
       saveEml());
     if (!isReaderWindow()) bar.appendChild(openInNewWindowButton(email));
     bar.appendChild(readerButton("trash", readerDeleteLabel(), () => deleteFromReader(current())));
@@ -11678,19 +11718,19 @@ function renderActions(pane, email) {
   const suggestPending = !!(state.suggestions && state.suggestions.emailId === email.id && state.suggestions.pending);
   const suggest = readerButton("suggest", "Suggest", () => {
     requestReplySuggestions(email);
-  }, strokeIcon(SUGGEST_ICON));
+  }, strokeIcon(SUGGEST_ICON, undefined, { icon: "sparkles", parts: ["ico-spark-main", "ico-spark-a", "ico-spark-a", "ico-spark-b", "ico-spark-b"] }));
   suggest.title = "Suggest a reply";
   suggest.setAttribute("aria-label", "Suggest a reply");
   suggest.setAttribute("aria-busy", suggestPending ? "true" : "false");
   suggest.disabled = suggestPending;
   const summary = readerButton("summary", "Summary", () => { requestMessageSummary(email); },
-    strokeIcon(["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6", "M8 13h8", "M8 17h5"]));
+    strokeIcon(["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6", "M8 13h8", "M8 17h5"], undefined, { icon: "doc", parts: ["ico-page", "ico-page", "ico-line-1", "ico-line-2"] }));
   summary.setAttribute("aria-controls", "message-summary");
   const summaryActions = document.createElement("div");
   summaryActions.className = "reader-summary-actions";
   summaryActions.appendChild(summary);
   const timeline = readerButton("timeline", "Timeline", () => timelineView?.open(email),
-    strokeIcon(["M4 3v18", "M8 5h12", "M8 12h9", "M8 19h12"]));
+    strokeIcon(["M4 3v18", "M8 5h12", "M8 12h9", "M8 19h12"], undefined, { icon: "list", parts: ["ico-axis", "ico-line-1", "ico-line-2", "ico-line-3"] }));
   timeline.setAttribute("aria-haspopup", "dialog");
   timeline.setAttribute("aria-controls", "timeline-dialog");
   const forward = readerButton("forward", "Forward", () => openReaderCompose("forward"));
@@ -11746,7 +11786,7 @@ function renderActions(pane, email) {
   bar.append(menus);
   if (email.dsnRedraftAvailable) {
     const review = readerButton("dsn-redraft", "Review delivery report", () => openDsnRedraft(email),
-      strokeIcon(["M3 5h18v14H3z", "M3 6l9 7 9-7", "M12 15v1"]));
+      strokeIcon(["M3 5h18v14H3z", "M3 6l9 7 9-7", "M12 15v1"], undefined, { icon: "alert", parts: ["ico-ring", "ico-ring", "ico-stem"] }));
     review.setAttribute("aria-haspopup", "dialog");
     review.setAttribute("aria-controls", "dsn-redraft");
     bar.appendChild(review);
@@ -11983,7 +12023,7 @@ function renderMessageSummary(pane, email) {
   close.className = "ghost message-summary-close";
   close.setAttribute("aria-label", "Dismiss summary");
   close.title = "Close summary";
-  close.append(strokeIcon(["M18 6L6 18", "M6 6l12 12"]));
+  close.append(strokeIcon(["M18 6L6 18", "M6 6l12 12"], undefined, { icon: "close", parts: ["ico-cross", "ico-cross"] }));
   close.onclick = () => { clearMessageSummary(); paintMessageSummary(state.email); pane.querySelector('[data-action="summary"]')?.focus(); };
   top.append(title, ai, close);
   const status = document.createElement("p");
@@ -12166,7 +12206,7 @@ function appendLabelActions(bar, email) {
   const labels = providerLabelTree(view.folders);
   if (payload.source === "gmail" || payload.provider === "google") {
     if (!labels.some((folder) => folder.editable)) return;
-    const button = readerButton("labels", "Labels", () => openLabelPicker([liveReaderEmail(email)], false), strokeIcon(LABEL_ICON));
+    const button = readerButton("labels", "Labels", () => openLabelPicker([liveReaderEmail(email)], false), strokeIcon(LABEL_ICON, undefined, { icon: "tag", parts: ["ico-body", "ico-body"] }));
     button.title = "Edit Gmail labels";
     button.setAttribute("aria-haspopup", "dialog");
     placeReaderMenu(bar, button, "organize");
@@ -13215,16 +13255,20 @@ function translateIcon() {
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "ico ico-globe");
   const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+  circle.setAttribute("class", "ico-p ico-ring");
   circle.setAttribute("cx", "12");
   circle.setAttribute("cy", "12");
   circle.setAttribute("r", "10");
   const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+  line.setAttribute("class", "ico-p ico-equator");
   line.setAttribute("x1", "2");
   line.setAttribute("y1", "12");
   line.setAttribute("x2", "22");
   line.setAttribute("y2", "12");
   const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("class", "ico-p ico-meridian");
   path.setAttribute("d", "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z");
   svg.append(circle, line, path);
   return svg;
@@ -14111,13 +14155,15 @@ function attachmentIcon(kind) {
     svg.appendChild(node);
   };
   if (kind === "download") {
-    add("path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" });
-    add("polyline", { points: "7 10 12 15 17 10" });
-    add("line", { x1: "12", y1: "15", x2: "12", y2: "3" });
+    svg.setAttribute("class", "ico ico-download");
+    add("path", { class: "ico-p ico-tray", d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" });
+    add("polyline", { class: "ico-p ico-arrow", points: "7 10 12 15 17 10" });
+    add("line", { class: "ico-p ico-arrow", x1: "12", y1: "15", x2: "12", y2: "3" });
   } else if (kind === "chevron") {
     add("polyline", { points: "6 9 12 15 18 9" });
   } else {
-    add("path", { d: "M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" });
+    svg.setAttribute("class", "ico ico-paperclip");
+    add("path", { class: "ico-p ico-clip", d: "M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" });
   }
   return svg;
 }
@@ -17371,9 +17417,11 @@ function appendFolderMenuItem(menu, item, run) {
 
 const strokeIconCache = new Map();
 
-function strokeIcon(shapes, size) {
+function strokeIcon(shapes, size, meta) {
   const px = String(size || 16);
-  const key = px + "|" + shapes.join("|");
+  const iconCls = meta?.icon || "";
+  const parts = Array.isArray(meta?.parts) ? meta.parts : [];
+  const key = px + "|" + iconCls + "|" + parts.join(",") + "|" + shapes.join("|");
   let template = strokeIconCache.get(key);
   if (!template) {
     template = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -17386,11 +17434,13 @@ function strokeIcon(shapes, size) {
     template.setAttribute("stroke-width", "2");
     template.setAttribute("stroke-linecap", "round");
     template.setAttribute("stroke-linejoin", "round");
-    for (const d of shapes) {
+    if (iconCls) template.setAttribute("class", "ico ico-" + iconCls);
+    shapes.forEach((d, index) => {
       const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      if (parts[index]) path.setAttribute("class", "ico-p " + parts[index]);
       path.setAttribute("d", d);
       template.appendChild(path);
-    }
+    });
     strokeIconCache.set(key, template);
   }
   return template.cloneNode(true);
@@ -18899,14 +18949,14 @@ function openSelectionMenu(x, y, origin) {
   placeMenu(menu, x, y, origin);
 }
 
-function selectionButton(id, label, paths, run) {
+function selectionButton(id, label, paths, run, meta) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "selection-action";
   button.id = id;
   button.setAttribute("aria-label", label);
   button.title = label;
-  button.appendChild(strokeIcon(paths, 15));
+  button.appendChild(strokeIcon(paths, 15, meta));
   const text = document.createElement("span");
   text.textContent = label;
   button.appendChild(text);
@@ -18967,28 +19017,28 @@ function wireSelection() {
   const tag = ["M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z", "M7 7h.01"];
   const clear = ["M18 6L6 18", "M6 6l12 12"];
   bar.append(
-    selectionButton("selection-read", "Mark read", mail, () => bulkSetRead(true)),
-    selectionButton("selection-unread", "Mark unread", mail, () => bulkSetRead(false)),
+    selectionButton("selection-read", "Mark read", mail, () => bulkSetRead(true), { icon: "mail ico-mail-open", parts: ["ico-body", "ico-flap"] }),
+    selectionButton("selection-unread", "Mark unread", mail, () => bulkSetRead(false), { icon: "mail", parts: ["ico-body", "ico-flap"] }),
     selectionButton("selection-star", "Star", star, () => {
       const messages = selectedMessages();
       const starred = messages.length > 0 && messages.every((email) => email.isStarred);
       return bulkStar(!starred);
-    }),
-    selectionButton("selection-archive", "Archive", archive, bulkArchive),
-    selectionButton("selection-trash", "Trash", trash, bulkTrash),
-    selectionButton("selection-move", "Move…", [MOVE_FOLDER], () => openSelectionMove("imap")),
-    selectionButton("selection-outlook", "Move in Outlook…", [MOVE_FOLDER], () => openSelectionMove("outlook")),
+    }, { icon: "star", parts: ["ico-star-shape"] }),
+    selectionButton("selection-archive", "Archive", archive, bulkArchive, { icon: "archive", parts: ["ico-box", "ico-lid", "ico-box"] }),
+    selectionButton("selection-trash", "Trash", trash, bulkTrash, { icon: "trash", parts: ["ico-lid", "ico-lid", "ico-bin"] }),
+    selectionButton("selection-move", "Move…", [MOVE_FOLDER], () => openSelectionMove("imap"), { icon: "folder", parts: ["ico-tab"] }),
+    selectionButton("selection-outlook", "Move in Outlook…", [MOVE_FOLDER], () => openSelectionMove("outlook"), { icon: "folder", parts: ["ico-tab"] }),
   );
-  const labels = selectionButton("selection-labels", "Labels", tag, () => openLabelPicker(selectionMoveMessages(), true));
+  const labels = selectionButton("selection-labels", "Labels", tag, () => openLabelPicker(selectionMoveMessages(), true), { icon: "tag", parts: ["ico-body", "ico-body"] });
   labels.hidden = true;
   labels.setAttribute("aria-haspopup", "dialog");
   labels.title = "Edit Gmail labels";
   const table = ["M3 4h18v16H3z", "M3 10h18", "M11 4v16"];
-  bar.append(labels, selectionButton("selection-copy-table", "Copy as table", table, copySelectionAsTable),
+  bar.append(labels, selectionButton("selection-copy-table", "Copy as table", table, copySelectionAsTable, { icon: "format", parts: ["ico-glyph", "ico-table-line", "ico-table-line"] }),
     selectionButton("selection-clear", "Clear", clear, () => {
       if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
       commitSelection(clearListSelection());
-    }));
+    }, { icon: "close", parts: ["ico-cross", "ico-cross"] }));
   const selectAll = $("select-visible");
   if (selectAll) {
     selectAll.addEventListener("change", () => {
@@ -21449,7 +21499,12 @@ function syncComposeActions() {
   for (const id of ["compose-save", "compose-send", "compose-schedule"]) $(id).disabled = !live || locked || !!state.composeIdentityError;
   $("compose-schedule").disabled = !live || locked || !!state.composeIdentityError || !!state.botDraftReview;
   const sendButton = $("compose-send");
-  if (sendButton) sendButton.textContent = sendButtonLabel(state.prefs.scheduleDelay, state.botDraftReview);
+  if (sendButton) {
+    const label = sendButtonLabel(state.prefs.scheduleDelay, state.botDraftReview);
+    const span = sendButton.querySelector?.(".compose-send-label");
+    if (span) span.textContent = label;
+    else sendButton.textContent = label;
+  }
   const sendNow = $("compose-send-now");
   if (sendNow) {
     const offerNow = !state.botDraftReview && scheduleDelayMinutes(state.prefs.scheduleDelay) > 0;
@@ -24441,7 +24496,7 @@ function readerCloseButton() {
   close.dataset.action = "close-reader";
   close.setAttribute("aria-label", "Close");
   close.title = "Close";
-  close.appendChild(strokeIcon(READER_CLOSE_ICON, 16));
+  close.appendChild(strokeIcon(READER_CLOSE_ICON, 16, { icon: "close", parts: ["ico-cross", "ico-cross"] }));
   const text = document.createElement("span");
   text.textContent = "Close";
   close.appendChild(text);
@@ -26803,7 +26858,9 @@ function cliCopyIcon() {
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "ico ico-copy");
   const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+  rect.setAttribute("class", "ico-p ico-front");
   rect.setAttribute("x", "9");
   rect.setAttribute("y", "9");
   rect.setAttribute("width", "13");
@@ -26811,6 +26868,7 @@ function cliCopyIcon() {
   rect.setAttribute("rx", "2");
   rect.setAttribute("ry", "2");
   const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("class", "ico-p ico-back");
   path.setAttribute("d", "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1");
   svg.append(rect, path);
   return svg;
@@ -32195,10 +32253,19 @@ function setAgentSkillStatus(text, isError, payload = null) {
 }
 
 const AGENT_ICON = {
-  open: ["M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", "M22 6l-10 7L2 6"],
-  done: ["M20 6 9 17l-5-5"],
-  dismiss: ["M18 6 6 18", "M6 6l12 12"],
-  draft: ["M12 20h9", "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"],
+  open: { icon: "mail", parts: [
+    { d: "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", cls: "ico-body" },
+    { d: "M22 6l-10 7L2 6", cls: "ico-flap" },
+  ] },
+  done: { icon: "check", parts: [{ d: "M20 6 9 17l-5-5", cls: "ico-tick" }] },
+  dismiss: { icon: "close", parts: [
+    { d: "M18 6 6 18", cls: "ico-cross" },
+    { d: "M6 6l12 12", cls: "ico-cross" },
+  ] },
+  draft: { icon: "pen", parts: [
+    { d: "M12 20h9", cls: "ico-line" },
+    { d: "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z", cls: "ico-nib" },
+  ] },
   attachment: ["M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"],
 };
 
@@ -32207,7 +32274,14 @@ const agentPendingReads = new Map();
 
 function iconShapes(spec) {
   if (!spec) return [];
-  return Array.isArray(spec) ? spec : [spec];
+  if (Array.isArray(spec)) return spec;
+  if (typeof spec === "object" && Array.isArray(spec.parts)) return spec.parts.map(part => part.d);
+  return [spec];
+}
+
+function iconMeta(spec) {
+  if (!spec || typeof spec !== "object" || !spec.icon) return null;
+  return { icon: spec.icon, parts: Array.isArray(spec.parts) ? spec.parts.map(part => part.cls) : [] };
 }
 
 function agentIconSpec(action) {
@@ -32232,7 +32306,7 @@ function agentActionButton(action, label, run) {
   button.setAttribute("aria-label", label);
   button.title = label;
   const spec = agentIconSpec(action);
-  if (spec) button.appendChild(strokeIcon(iconShapes(spec), 16));
+  if (spec) button.appendChild(strokeIcon(iconShapes(spec), 16, iconMeta(spec)));
   const text = document.createElement("span");
   text.textContent = label;
   button.appendChild(text);
@@ -32267,7 +32341,7 @@ function styleFollowButton(follow) {
   button.classList.add("agent-action");
   const kind = follow && follow.kind === "draft" ? "draft" : follow && follow.kind === "flag-attachment" ? "attachment" : "open";
   const spec = kind === "open" ? AGENT_ICON.open : AGENT_ICON[kind];
-  if (spec) button.prepend(strokeIcon(iconShapes(spec), 16));
+  if (spec) button.prepend(strokeIcon(iconShapes(spec), 16, iconMeta(spec)));
   return button;
 }
 
@@ -35832,7 +35906,7 @@ function paintMiniMonth(year, month) {
   prev.type = "button";
   prev.className = "ghost icon-btn";
   prev.setAttribute("aria-label", "Previous month");
-  prev.appendChild(strokeIcon(["M15 18l-6-6 6-6"], 16));
+  prev.appendChild(strokeIcon(["M15 18l-6-6 6-6"], 16, { icon: "chev-l", parts: ["ico-head"] }));
   prev.addEventListener("click", () => shiftMonth(-1));
   const label = document.createElement("span");
   label.textContent = monthRange(year, month).label;
@@ -35840,7 +35914,7 @@ function paintMiniMonth(year, month) {
   next.type = "button";
   next.className = "ghost icon-btn";
   next.setAttribute("aria-label", "Next month");
-  next.appendChild(strokeIcon([MOVE_CHEVRON_RIGHT], 16));
+  next.appendChild(strokeIcon([MOVE_CHEVRON_RIGHT], 16, { icon: "chev-r", parts: ["ico-head"] }));
   next.addEventListener("click", () => shiftMonth(1));
   bar.append(prev, label, next);
   const grid = document.createElement("div");
@@ -36748,25 +36822,27 @@ function botIcon(name) {
   svg.setAttribute("aria-hidden", "true");
   const paths = {
     refresh: [
-      ["polyline", { points: "23 4 23 10 17 10" }],
-      ["polyline", { points: "1 20 1 14 7 14" }],
-      ["path", { d: "M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" }],
+      ["polyline", { class: "ico-p ico-arcs", points: "23 4 23 10 17 10" }],
+      ["polyline", { class: "ico-p ico-arcs", points: "1 20 1 14 7 14" }],
+      ["path", { class: "ico-p ico-arcs", d: "M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" }],
     ],
     x: [
-      ["line", { x1: "18", y1: "6", x2: "6", y2: "18" }],
-      ["line", { x1: "6", y1: "6", x2: "18", y2: "18" }],
+      ["line", { class: "ico-p ico-cross", x1: "18", y1: "6", x2: "6", y2: "18" }],
+      ["line", { class: "ico-p ico-cross", x1: "6", y1: "6", x2: "18", y2: "18" }],
     ],
     trash: [
-      ["polyline", { points: "3 6 5 6 21 6" }],
-      ["path", { d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }],
-      ["line", { x1: "10", y1: "11", x2: "10", y2: "17" }],
-      ["line", { x1: "14", y1: "11", x2: "14", y2: "17" }],
+      ["polyline", { class: "ico-p ico-lid", points: "3 6 5 6 21 6" }],
+      ["path", { class: "ico-p ico-bin", d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }],
+      ["line", { class: "ico-p ico-bin", x1: "10", y1: "11", x2: "10", y2: "17" }],
+      ["line", { class: "ico-p ico-bin", x1: "14", y1: "11", x2: "14", y2: "17" }],
     ],
     mail: [
-      ["path", { d: "M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z" }],
-      ["polyline", { points: "22,6 12,13 2,6" }],
+      ["path", { class: "ico-p ico-body", d: "M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z" }],
+      ["polyline", { class: "ico-p ico-flap", points: "22,6 12,13 2,6" }],
     ],
   };
+  const iconNames = { refresh: "refresh", x: "close", trash: "trash", mail: "mail" };
+  if (iconNames[name]) svg.setAttribute("class", "ico ico-" + iconNames[name]);
   for (const [tag, attrs] of paths[name] || []) {
     const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
     for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);

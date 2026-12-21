@@ -8290,7 +8290,7 @@ button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[ar
   color: #fff;
 }
 
-button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-syncing):not(.is-fetching):not(.is-loading):not(.folder):not(.account):not(.folder-twist):not(.favorite-folder) svg {
+button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[aria-expanded="true"]:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-syncing):not(.is-fetching):not(.is-loading):not(.folder):not(.account):not(.folder-twist):not(.favorite-folder) svg:not(.ico) {
   scale: 1.03;
   transition: scale var(--motion-fast) var(--ease-icon-spring), translate var(--motion-fast) var(--ease-out), rotate var(--motion-fast) var(--ease-out);
 }
@@ -8329,12 +8329,12 @@ button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[ar
     #next-unread,
     #calendar-prev,
     #calendar-next
-  ):where(:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):hover svg {
+  ):where(:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):hover svg:not(.ico) {
     scale: 1.045;
     transition: scale var(--motion-fast) var(--ease-icon-spring), translate var(--motion-fast) var(--ease-out), rotate var(--motion-fast) var(--ease-out);
   }
 
-  :where(.row-action, .folder-filter-clear, button.favorite-unpin, .recipient-chip-remove):where(:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):hover svg {
+  :where(.row-action, .folder-filter-clear, button.favorite-unpin, .recipient-chip-remove):where(:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-loading):not(.is-syncing):not(.is-fetching)):hover svg:not(.ico) {
     scale: 1.06;
     transition: scale var(--motion-fast) var(--ease-icon-spring), translate var(--motion-fast) var(--ease-out), rotate var(--motion-fast) var(--ease-out);
   }
@@ -8347,57 +8347,57 @@ button:is([aria-haspopup], [popovertarget], #compose-find-open, #status-chip)[ar
     transition: scale var(--motion-fast) var(--ease-icon-spring), translate var(--motion-fast) var(--ease-out), opacity var(--motion-fast) var(--ease-out);
   }
 
-  #reader .reader-history-btn[data-action="reader-back"]:not(:disabled):not([aria-disabled="true"]):hover svg,
-  #list-prev:not(:disabled):not([aria-disabled="true"]):hover svg,
-  #calendar-prev:not(:disabled):not([aria-disabled="true"]):hover svg,
-  [data-image-previous]:not(:disabled):not([aria-disabled="true"]):hover svg {
+  #reader .reader-history-btn[data-action="reader-back"]:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico),
+  #list-prev:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico),
+  #calendar-prev:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico),
+  [data-image-previous]:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico) {
     translate: -1.5px 0;
     scale: 1.03;
   }
 
-  #reader .reader-history-btn[data-action="reader-forward"]:not(:disabled):not([aria-disabled="true"]):hover svg,
-  #list-next:not(:disabled):not([aria-disabled="true"]):hover svg,
-  #calendar-next:not(:disabled):not([aria-disabled="true"]):hover svg,
-  [data-image-next]:not(:disabled):not([aria-disabled="true"]):hover svg {
+  #reader .reader-history-btn[data-action="reader-forward"]:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico),
+  #list-next:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico),
+  #calendar-next:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico),
+  [data-image-next]:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico) {
     translate: 1.5px 0;
     scale: 1.03;
   }
 
-  #nav-collapse:not(:disabled):hover svg.chev-right {
+  #nav-collapse:not(:disabled):hover svg.chev-right:not(.ico) {
     translate: 1px 0;
   }
 
-  html[data-nav="expanded"] #nav-collapse:not(:disabled):hover svg.chev-left {
+  html[data-nav="expanded"] #nav-collapse:not(:disabled):hover svg.chev-left:not(.ico) {
     translate: -1px 0;
   }
 
-  [data-action="reply"]:not(:disabled):not([aria-disabled="true"]):hover svg,
-  [data-action="reply-all"]:not(:disabled):not([aria-disabled="true"]):hover svg {
+  [data-action="reply"]:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico),
+  [data-action="reply-all"]:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico) {
     translate: -1px 0;
     scale: 1.045;
   }
 
-  [data-action="forward"]:not(:disabled):not([aria-disabled="true"]):hover svg {
+  [data-action="forward"]:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico) {
     translate: 1px 0;
     scale: 1.045;
   }
 
-  [data-action="open-in-new-window"]:not(:disabled):not([aria-disabled="true"]):hover svg {
+  [data-action="open-in-new-window"]:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico) {
     translate: 1px -1px;
     scale: 1.045;
   }
 
-  [data-action="star"]:not(:disabled):not([aria-disabled="true"]):hover svg,
-  #selection-star:not(:disabled):not([aria-disabled="true"]):hover svg {
+  [data-action="star"]:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico),
+  #selection-star:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico) {
     scale: 1.08;
   }
 
-  #side-mail #compose-open:not(:disabled):not([aria-disabled="true"]):hover svg {
+  #side-mail #compose-open:not(:disabled):not([aria-disabled="true"]):hover svg:not(.ico) {
     translate: 0.5px -0.5px;
     scale: 1.045;
   }
 
-  :is(#refresh, #mail-ooo-refresh, #brain-compose-refresh, #blocked-senders-refresh, #log-refresh):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-syncing):not(.is-fetching):not(.is-loading):hover svg {
+  :is(#refresh, #mail-ooo-refresh, #brain-compose-refresh, #blocked-senders-refresh, #log-refresh):not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.is-syncing):not(.is-fetching):not(.is-loading):hover svg:not(.ico) {
     rotate: 24deg;
     scale: 1.045;
   }

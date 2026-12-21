@@ -83,9 +83,12 @@
     svg.setAttribute("stroke-linecap", "round");
     svg.setAttribute("stroke-linejoin", "round");
     svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("class", direction < 0 ? "ico ico-arrow-l" : "ico ico-arrow-r");
     const line = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    line.setAttribute("class", "ico-p ico-shaft");
     line.setAttribute("d", direction < 0 ? "M19 12H5" : "M5 12h14");
     const arrow = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+    arrow.setAttribute("class", "ico-p ico-head");
     arrow.setAttribute("points", direction < 0 ? "12 19 5 12 12 5" : "12 5 19 12 12 19");
     svg.append(line, arrow);
     return svg;
