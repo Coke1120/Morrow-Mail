@@ -574,6 +574,9 @@
         <div id="agent-home" class="motion-block" role="tabpanel" aria-labelledby="agent-tab-home" aria-label="Suggested todos"></div>
       </section>
       <section id="agent-conversation" role="tabpanel" aria-labelledby="agent-tab-conversation" hidden>
+        <div id="agent-scope-bar" class="agent-scope-bar">
+          <span id="agent-scope-pill" class="agent-scope-pill" role="status" data-scope="all">Scope: All connected mailboxes</span>
+        </div>
         <div id="agent-sections" class="agent-thread" role="log" aria-live="polite"></div>
       <form id="agent-composer" class="agent-composer">
         <p class="hint" data-ai-provider hidden>Using ChatGPT plan · <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">Manage usage</a></p>
@@ -583,15 +586,18 @@
       </form>
       </section>
       <section id="agent-tools" role="tabpanel" aria-labelledby="agent-tab-tools" hidden>
-        <h3>Skills and history</h3>
+        <h3>Skills and activity</h3>
         <p class="hint">Run skills on demand or set a schedule via Manage. Drafts and filing moves always wait for your review.</p>
         <div class="agent-status-bar">
           <p id="agent-skill-status" role="status"></p>
           <button type="button" class="ghost agent-open-ai-settings" id="agent-skill-open-ai-settings" hidden>Open AI Settings</button>
         </div>
+        <div id="agent-skill-progress" class="agent-progress-inline" role="status" aria-live="polite" hidden></div>
         <div id="agent-result" hidden></div>
-        <label for="agent-contact">Person <span class="optional">(Brief This Person)</span></label>
-        <input id="agent-contact" type="email" spellcheck="false" autocomplete="off" placeholder="name@example.com" />
+        <div id="agent-contact-slot" class="agent-contact-inline" hidden>
+          <label for="agent-contact">Person <span class="optional">(Brief This Person)</span></label>
+          <input id="agent-contact" type="email" spellcheck="false" autocomplete="off" placeholder="name@example.com" />
+        </div>
         <div class="row brain-skill-head">
           <h3 id="agent-skills-title">Home skills</h3>
           <button type="button" class="ghost icon-label" id="agent-skill-new">
@@ -602,13 +608,29 @@
         <div id="studio-home"></div>
         <h3>Library skills</h3>
         <div id="studio-library"></div>
-        <section id="agent-proposals-wrap" aria-labelledby="agent-proposals-title">
-          <h3 id="agent-proposals-title">Proposed moves</h3>
-          <p class="hint">Filing changes your mailbox only after confirmation.</p>
-          <div id="agent-proposals"></div>
+        <section id="agent-review-activity" class="agent-review-activity" aria-labelledby="agent-review-activity-title">
+          <div class="agent-review-header">
+            <h3 id="agent-review-activity-title">Review &amp; Activity</h3>
+            <span id="agent-review-count" class="agent-count" hidden>0</span>
+          </div>
+          <section id="agent-proposals-wrap" class="agent-review-group" aria-labelledby="agent-proposals-title">
+            <h4 id="agent-proposals-title">Proposed moves</h4>
+            <p class="hint">Filing changes your mailbox only after confirmation.</p>
+            <div id="agent-proposals" class="agent-review-stack"></div>
+          </section>
+          <section id="agent-bot-drafts-wrap" class="agent-review-group" aria-labelledby="agent-bot-drafts-title">
+            <h4 id="agent-bot-drafts-title">External MCP Bot drafts</h4>
+            <div id="agent-bot-drafts" class="agent-review-stack"></div>
+          </section>
+          <section id="agent-review-decisions-wrap" class="agent-review-group" aria-labelledby="agent-review-decisions-title" hidden>
+            <h4 id="agent-review-decisions-title">Pending decisions</h4>
+            <div id="agent-review-decisions" class="agent-review-stack"></div>
+          </section>
+          <div class="agent-review-group">
+            <h4 id="agent-history-title">Run history</h4>
+            <div id="agent-history"></div>
+          </div>
         </section>
-        <h3 id="agent-history-title">Run history</h3>
-        <div id="agent-history"></div>
         <div class="row agent-brain-link-row">
           <button type="button" class="ghost" id="agent-open-brain-link">Email Brain → Profile &amp; Categories</button>
         </div>

@@ -40,6 +40,383 @@
     ]);
   }
 
+  function folderIcon(doc) {
+    return createSvg(doc, "ico ico-folder", 16, [
+      ["path", { class: "ico-p ico-tab", d: "M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" }],
+    ]);
+  }
+
+  function botDraftIcon(doc) {
+    return createSvg(doc, "ico ico-pen", 16, [
+      ["path", { class: "ico-p ico-line", d: "M12 20h9" }],
+      ["path", { class: "ico-p ico-nib", d: "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" }],
+    ]);
+  }
+
+  function shieldIcon(doc) {
+    return createSvg(doc, "ico ico-alert", 16, [
+      ["circle", { cx: 12, cy: 12, r: 10 }],
+      ["line", { class: "ico-p", x1: 12, y1: 8, x2: 12, y2: 12 }],
+      ["line", { class: "ico-p ico-dot", x1: 12, y1: 16, x2: 12.01, y2: 16 }],
+    ]);
+  }
+
+  function checkCircleIcon(doc) {
+    return createSvg(doc, "ico ico-check", 15, [
+      ["circle", { cx: 12, cy: 12, r: 9.5 }],
+      ["path", { class: "ico-p ico-tick", d: "M8.5 12.5 11 15l4.5-5" }],
+    ]);
+  }
+
+  function clockIcon(doc) {
+    return createSvg(doc, "ico ico-clock", 15, [
+      ["circle", { cx: 12, cy: 12, r: 9.5 }],
+      ["path", { class: "ico-p", d: "M12 7v5l3 2" }],
+    ]);
+  }
+
+  function sparkIcon(doc) {
+    return createSvg(doc, "ico ico-sparkles", 16, [
+      ["path", { class: "ico-p ico-spark-a", d: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z" }],
+    ]);
+  }
+
+  function historyStatusIcon(doc, outcome) {
+    if (!doc) return null;
+    const text = String(outcome || "").toLowerCase();
+    const wrap = doc.createElement("span");
+    wrap.setAttribute("aria-hidden", "true");
+    if (text === "failed") {
+      wrap.setAttribute("class", "agent-history-icon is-failed");
+      wrap.appendChild(shieldIcon(doc));
+    } else if (text === "not started") {
+      wrap.setAttribute("class", "agent-history-icon is-skipped");
+      wrap.appendChild(clockIcon(doc));
+    } else {
+      wrap.setAttribute("class", "agent-history-icon is-completed");
+      wrap.appendChild(checkCircleIcon(doc));
+    }
+    return wrap;
+  }
+
+  function actionCardIcon(doc, kind) {
+    if (kind === "filing") return folderIcon(doc);
+    if (kind === "bot-draft") return botDraftIcon(doc);
+    if (kind === "decision") return shieldIcon(doc);
+    return sparkIcon(doc);
+  }
+
+  function buildActionCard(doc, spec) {
+    if (!doc || !spec) return null;
+    const card = doc.createElement("article");
+    const extraClass = spec.className ? " " + String(spec.className).trim() : "";
+    card.setAttribute("class", "agent-action-card" + extraClass);
+    if (spec.kind) card.dataset.cardKind = String(spec.kind);
+    if (spec.testId) card.setAttribute("data-testid", String(spec.testId));
+
+    const head = doc.createElement("div");
+    head.setAttribute("class", "agent-action-card-head");
+
+    const iconWrap = doc.createElement("span");
+    iconWrap.setAttribute("class", "agent-action-card-icon is-" + String(spec.tone || spec.kind || "neutral"));
+    iconWrap.setAttribute("aria-hidden", "true");
+    iconWrap.appendChild(actionCardIcon(doc, spec.kind));
+    head.appendChild(iconWrap);
+
+    const headCopy = doc.createElement("div");
+    headCopy.setAttribute("class", "agent-action-card-copy");
+
+    if (spec.eyebrow) {
+      const eyebrow = doc.createElement("p");
+      eyebrow.setAttribute("class", "agent-action-card-eyebrow hint");
+      eyebrow.textContent = String(spec.eyebrow);
+      headCopy.appendChild(eyebrow);
+    }
+
+    const titleRow = doc.createElement("div");
+    titleRow.setAttribute("class", "agent-action-card-title-row");
+    const title = doc.createElement("h4");
+    title.setAttribute("class", "agent-action-card-title");
+    title.textContent = String(spec.title || "(no subject)");
+    titleRow.appendChild(title);
+
+    if (spec.targetBadge) {
+      const badge = doc.createElement("span");
+      badge.setAttribute("class", "agent-target-badge");
+      badge.textContent = "→ " + String(spec.targetBadge);
+      titleRow.appendChild(badge);
+    }
+    headCopy.appendChild(titleRow);
+    head.appendChild(headCopy);
+    card.appendChild(head);
+
+    const body = doc.createElement("div");
+    body.setAttribute("class", "agent-action-card-body");
+    let hasBody = false;
+
+    if (Array.isArray(spec.metaLines)) {
+      for (const lineText of spec.metaLines) {
+        if (!lineText) continue;
+        const p = doc.createElement("p");
+        p.setAttribute("class", "agent-action-card-meta");
+        p.textContent = String(lineText);
+        body.appendChild(p);
+        hasBody = true;
+      }
+    }
+
+    if (spec.summary) {
+      const summary = doc.createElement("p");
+      summary.setAttribute("class", "agent-action-card-summary");
+      summary.textContent = String(spec.summary);
+      body.appendChild(summary);
+      hasBody = true;
+    }
+
+    if (typeof spec.previewText === "string" && spec.previewText.trim()) {
+      const rawPreview = spec.previewText.trim();
+      const previewWrap = doc.createElement("div");
+      previewWrap.setAttribute("class", "agent-draft-preview-wrap");
+      const pre = doc.createElement("pre");
+      pre.setAttribute("class", "agent-draft-preview");
+      pre.textContent = rawPreview;
+      const isLong = rawPreview.length > 180 || rawPreview.split(/\r?\n/).length > 3;
+      if (isLong) {
+        pre.setAttribute("class", "agent-draft-preview is-clamped");
+        const toggle = doc.createElement("button");
+        toggle.type = "button";
+        toggle.setAttribute("class", "ghost agent-preview-toggle");
+        toggle.setAttribute("aria-expanded", "false");
+        toggle.textContent = "Show full preview";
+        toggle.addEventListener("click", () => {
+          const expanded = toggle.getAttribute("aria-expanded") === "true";
+          toggle.setAttribute("aria-expanded", expanded ? "false" : "true");
+          toggle.textContent = expanded ? "Show full preview" : "Hide preview";
+          pre.setAttribute("class", expanded ? "agent-draft-preview is-clamped" : "agent-draft-preview");
+        });
+        previewWrap.append(pre, toggle);
+      } else {
+        previewWrap.appendChild(pre);
+      }
+      body.appendChild(previewWrap);
+      hasBody = true;
+    }
+
+    if (spec.statusNote) {
+      const note = doc.createElement("p");
+      note.setAttribute("class", "agent-action-card-status hint");
+      note.setAttribute("role", "status");
+      note.textContent = String(spec.statusNote);
+      body.appendChild(note);
+      hasBody = true;
+    }
+
+    if (hasBody) card.appendChild(body);
+
+    const actions = Array.isArray(spec.actions) ? spec.actions.filter(Boolean) : [];
+    if (actions.length || spec.footerNote) {
+      const footer = doc.createElement("div");
+      footer.setAttribute("class", "agent-action-card-foot");
+      if (spec.footerNote) {
+        const footNote = doc.createElement("span");
+        footNote.setAttribute("class", "agent-action-card-foot-note");
+        footNote.textContent = String(spec.footerNote);
+        footer.appendChild(footNote);
+      }
+      if (actions.length) {
+        const btnRow = doc.createElement("div");
+        btnRow.setAttribute("class", "row agent-action-card-buttons");
+        for (const item of actions) {
+          const btn = doc.createElement("button");
+          btn.type = "button";
+          btn.setAttribute("class", item.primary ? "primary agent-card-btn-primary" : "ghost agent-card-btn-secondary");
+          btn.textContent = String(item.label || "");
+          if (item.disabled) btn.disabled = true;
+          if (item.action) btn.dataset.cardAction = String(item.action);
+          if (typeof item.onClick === "function") {
+            btn.addEventListener("click", item.onClick);
+          }
+          btnRow.appendChild(btn);
+        }
+        footer.appendChild(btnRow);
+      }
+      card.appendChild(footer);
+    }
+
+    return card;
+  }
+
+  function updateConversationScopePill(doc, info) {
+    if (!doc) return;
+    const pill = doc.getElementById("agent-scope-pill");
+    if (!pill) return;
+    const email = info && info.email && info.email.id ? info.email : null;
+    const accountCount = Number.isFinite(Number(info && info.accountCount)) ? Number(info.accountCount) : 0;
+    if (email) {
+      const subject = String(email.subject || "").trim() || "(no subject)";
+      const shortSubject = subject.length > 56 ? subject.slice(0, 55) + "…" : subject;
+      pill.textContent = "Scope: Selected mail · " + shortSubject;
+      if (pill.dataset) pill.dataset.scope = "email";
+    } else {
+      pill.textContent = accountCount === 1 ? "Scope: Connected mailbox" : "Scope: All connected mailboxes";
+      if (pill.dataset) pill.dataset.scope = "all";
+    }
+  }
+
+  function buildConversationEmptyState(doc, handlers) {
+    const wrap = doc.createElement("div");
+    wrap.setAttribute("class", "agent-empty-state");
+    wrap.setAttribute("data-testid", "agent-conversation-empty");
+
+    const head = doc.createElement("div");
+    head.setAttribute("class", "agent-empty-head");
+    const title = doc.createElement("h3");
+    title.setAttribute("class", "agent-empty-title");
+    title.textContent = "Ask about your mail or start a quick email task";
+    const sub = doc.createElement("p");
+    sub.setAttribute("class", "hint agent-empty-sub");
+    sub.textContent = "Drafts and filing suggestions always wait for your review.";
+    head.append(title, sub);
+    wrap.appendChild(head);
+
+    const grid = doc.createElement("div");
+    grid.setAttribute("class", "agent-starter-grid");
+    grid.setAttribute("role", "group");
+    grid.setAttribute("aria-label", "Quick email starters");
+
+    const starters = [
+      {
+        id: "morning-brief",
+        title: "Morning Brief",
+        caption: "Key highlights and action items from recent inbox mail.",
+        onSelect: handlers && handlers.onMorningBrief,
+      },
+      {
+        id: "needs-reply",
+        title: "Needs reply today",
+        caption: "Find messages where someone is waiting on your answer.",
+        onSelect: handlers && handlers.onNeedsReply,
+      },
+      {
+        id: "summarize-fyi",
+        title: "Summarize unread FYI",
+        caption: "Catch up on unread newsletters, receipts, and updates.",
+        onSelect: handlers && handlers.onSummarizeFyi,
+      },
+      {
+        id: "organize-dry-run",
+        title: "Organize Inbox test preview",
+        caption: "Preview proposed folder moves without changing your mailbox.",
+        onSelect: handlers && handlers.onOrganizePreview,
+      },
+    ];
+
+    for (const starter of starters) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.setAttribute("class", "agent-starter-card");
+      btn.dataset.starterId = starter.id;
+
+      const labelRow = doc.createElement("span");
+      labelRow.setAttribute("class", "agent-starter-title-row");
+      labelRow.appendChild(sparkIcon(doc));
+      const label = doc.createElement("span");
+      label.setAttribute("class", "agent-starter-title");
+      label.textContent = starter.title;
+      labelRow.appendChild(label);
+
+      const caption = doc.createElement("span");
+      caption.setAttribute("class", "agent-starter-caption");
+      caption.textContent = starter.caption;
+
+      btn.append(labelRow, caption);
+      if (typeof starter.onSelect === "function") {
+        btn.addEventListener("click", () => starter.onSelect());
+      }
+      grid.appendChild(btn);
+    }
+
+    wrap.appendChild(grid);
+    return wrap;
+  }
+
+  function createProgressController(doc, container) {
+    let timer = null;
+    let startedAt = 0;
+    let stageText = "";
+    let labelEl = null;
+
+    function renderText() {
+      if (!labelEl) return;
+      const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+      labelEl.textContent = elapsedSec >= 5 ? `${stageText} · ${elapsedSec}s` : stageText;
+    }
+
+    function stop() {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      startedAt = 0;
+      stageText = "";
+      labelEl = null;
+      if (container) {
+        container.hidden = true;
+        container.replaceChildren();
+      }
+    }
+
+    function start(text) {
+      stop();
+      if (!doc || !container) return;
+      stageText = String(text || "Working…");
+      startedAt = Date.now();
+      const spin = doc.createElement("span");
+      spin.setAttribute("class", "agent-inline-spinner");
+      spin.setAttribute("aria-hidden", "true");
+      labelEl = doc.createElement("span");
+      labelEl.setAttribute("class", "agent-progress-text");
+      renderText();
+      container.replaceChildren(spin, labelEl);
+      container.hidden = false;
+      timer = setInterval(renderText, 1000);
+    }
+
+    function update(text) {
+      stageText = String(text || stageText || "Working…");
+      renderText();
+    }
+
+    return { start, update, stop };
+  }
+
+  const pageBusyTimers = new WeakMap();
+
+  function syncPageBusyElapsed(panel, on, baseLabel) {
+    if (!panel) return;
+    const prev = pageBusyTimers.get(panel);
+    if (prev) {
+      clearInterval(prev);
+      pageBusyTimers.delete(panel);
+    }
+    if (!on) return;
+    const startedAt = Date.now();
+    const labelText = String(baseLabel || "Working…");
+    const timer = setInterval(() => {
+      const overlay = panel.querySelector ? panel.querySelector(":scope > .page-busy") : null;
+      if (!overlay) {
+        clearInterval(timer);
+        pageBusyTimers.delete(panel);
+        return;
+      }
+      const textEl = overlay.querySelector(".page-busy-label");
+      if (!textEl) return;
+      const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+      if (elapsedSec >= 5) textEl.textContent = `${labelText} · ${elapsedSec}s`;
+    }, 1000);
+    pageBusyTimers.set(panel, timer);
+  }
+
   function isEditableTarget(target) {
     if (!target || typeof target !== "object") return false;
     const tag = String(target.tagName || "").toUpperCase();
@@ -489,5 +866,11 @@
     buildTodoActions,
     bindTodoRowInteractions,
     buildShortcutLegend,
+    buildActionCard,
+    historyStatusIcon,
+    updateConversationScopePill,
+    buildConversationEmptyState,
+    createProgressController,
+    syncPageBusyElapsed,
   };
 });
