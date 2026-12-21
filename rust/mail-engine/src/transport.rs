@@ -14786,6 +14786,14 @@ struct BlobOwnership {
     same_account_nondraft: bool,
 }
 
+fn main_table_exists(db: &rusqlite::Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = 'main' AND type = 'table')",
+        [name],
+        |row| row.get::<_, bool>(0),
+    )
+}
+
 fn blob_ownership(
     db: &rusqlite::Connection,
     account_id: &str,
@@ -14797,45 +14805,43 @@ fn blob_ownership(
         same_account_draft_or_scheduled: false,
         same_account_nondraft: false,
     };
-    if table_exists(db, "messages") {
-        // Include escaped JSON in the prefilter so encoded IDs are checked after decoding.
-        let mut stmt = db.prepare(
-            "SELECT account_id, is_draft, attachments_json FROM main.messages
-             WHERE instr(attachments_json, ?1) > 0 OR instr(attachments_json, char(92)) > 0",
-        )?;
-        let rows = stmt.query_map([blob_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (msg_account_id, is_draft, attachments_json) = row?;
-            let items = serde_json::from_str::<Value>(&attachments_json)
-                .ok()
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
-            for item in items {
-                let item_url = item.get("storageUrl").and_then(Value::as_str).unwrap_or("");
-                let matches_url = item_url == storage_url;
-                let matches_legacy_id =
-                    item_url.is_empty() && item.get("id").and_then(Value::as_str) == Some(blob_id);
-                if !matches_url && !matches_legacy_id {
-                    continue;
-                }
-                if msg_account_id != account_id {
-                    ownership.other_account = true;
-                } else if is_draft == 0 {
-                    ownership.same_account_nondraft = true;
-                } else if matches_url {
-                    // A draft's legacy ID alone cannot grant access to an existing blob.
-                    ownership.same_account_draft_or_scheduled = true;
-                }
+    // Include escaped JSON in the prefilter so encoded IDs are checked after decoding.
+    let mut stmt = db.prepare(
+        "SELECT account_id, is_draft, attachments_json FROM main.messages
+         WHERE instr(attachments_json, ?1) > 0 OR instr(attachments_json, char(92)) > 0",
+    )?;
+    let rows = stmt.query_map([blob_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (msg_account_id, is_draft, attachments_json) = row?;
+        let items = serde_json::from_str::<Value>(&attachments_json)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        for item in items {
+            let item_url = item.get("storageUrl").and_then(Value::as_str).unwrap_or("");
+            let matches_url = item_url == storage_url;
+            let matches_legacy_id =
+                item_url.is_empty() && item.get("id").and_then(Value::as_str) == Some(blob_id);
+            if !matches_url && !matches_legacy_id {
+                continue;
+            }
+            if msg_account_id != account_id {
+                ownership.other_account = true;
+            } else if is_draft == 0 {
+                ownership.same_account_nondraft = true;
+            } else if matches_url {
+                // A draft's legacy ID alone cannot grant access to an existing blob.
+                ownership.same_account_draft_or_scheduled = true;
             }
         }
     }
-    if table_exists(db, "scheduled_sends") {
+    if main_table_exists(db, "scheduled_sends")? {
         let mut stmt = db.prepare(
             "SELECT account_id, payload_json FROM main.scheduled_sends
              WHERE instr(payload_json, ?1) > 0 OR instr(payload_json, char(92)) > 0",
@@ -34203,5 +34209,40 @@ mod tests {
             assert_eq!(list.len(), 1);
             assert_eq!(list[0].blob_id, allowed);
         }
+    }
+
+    #[test]
+    fn resolve_outgoing_attachments_fails_closed_when_ownership_rows_cannot_be_read() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT, mime TEXT, data BLOB);
+             INSERT INTO blobs VALUES ('attachment', 'doc.txt', 'text/plain', X'6869');",
+        )
+        .unwrap();
+        let payload = json!([{
+            "storageUrl": "local:attachment",
+            "filename": "doc.txt",
+            "mimeType": "text/plain"
+        }]);
+
+        // (a) Missing `messages` table must fail closed with `mail_db`, never Ok.
+        let err = match resolve_outgoing_attachments(&db, "owner", &payload) {
+            Err(err) => err,
+            Ok(_) => panic!("expected missing messages table to fail closed"),
+        };
+        assert_eq!(err["value"]["error"]["code"], "mail_db");
+
+        // (b) Unreadable NULL `account_id` row in `scheduled_sends` must fail closed with `mail_db`.
+        db.execute_batch(
+            "CREATE TABLE messages (account_id TEXT, is_draft INTEGER, attachments_json TEXT);
+             CREATE TABLE scheduled_sends (account_id TEXT, payload_json TEXT);
+             INSERT INTO scheduled_sends VALUES (NULL, '{\"attachments\":[{\"storageUrl\":\"local:attachment\"}]}');",
+        )
+        .unwrap();
+        let err = match resolve_outgoing_attachments(&db, "owner", &payload) {
+            Err(err) => err,
+            Ok(_) => panic!("expected unreadable scheduled_sends row to fail closed"),
+        };
+        assert_eq!(err["value"]["error"]["code"], "mail_db");
     }
 }
