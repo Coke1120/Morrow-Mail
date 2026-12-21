@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { spawn } = require('node:child_process');
+const { launchCdpBrowser, waitForDevToolsUrl } = require('./lib/test-chromium');
 const assert = require('node:assert/strict');
 const root = path.resolve(process.argv[2] || path.join(__dirname, '..'));
 const output = path.resolve(process.argv[3] || '/tmp/morrow-inbox-qa');
@@ -20,7 +20,7 @@ state.email=state.emails[0]; wire(); renderAccounts(); renderList(); renderReade
 window.fixture={state,paint:()=>{renderList();renderReader();},sync:kind=>{state.syncScopes.set(JSON.stringify([state.accountId,state.folderId]),{state:kind,phase:'headers',message:kind,updatedAt:1});renderList();}};
 window.fixtureReady=true;
 `;
-let browser, socket;
+let browserSession, browser, socket;
 const trackingRequests = [];
 const server = http.createServer((req,res)=>{
   const pathname = new URL(req.url,'http://localhost').pathname;
@@ -39,9 +39,10 @@ const server = http.createServer((req,res)=>{
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
  await new Promise(r=>server.listen(0,'127.0.0.1',r));
- browser=spawn(process.env.CHROMIUM||'/usr/bin/chromium',['--headless','--no-sandbox','--disable-dev-shm-usage','--disable-background-networking','--remote-debugging-port=0','--user-data-dir='+path.join(output,'profile'),'about:blank'],{stdio:['ignore','ignore','pipe']});
- let endpoint=''; browser.stderr.on('data',b=>{const m=b.toString().match(/DevTools listening on (ws:\/\/[^\s]+)/);if(m)endpoint=m[1];});
- for(let i=0;i<100&&!endpoint;i++)await delay(100);assert(endpoint,'Chromium started');
+ browserSession=launchCdpBrowser({args:['--headless','--no-sandbox','--disable-dev-shm-usage','--disable-background-networking','--remote-debugging-port=0','about:blank'],profilePrefix:'morrow-cdp-inbox-',spawnOptions:{stdio:['ignore','ignore','pipe']}});
+ browser=browserSession.chrome;
+ const endpoint=await waitForDevToolsUrl({child:browser,userDataDir:browserSession.userDataDir,timeoutMs:10000});
+ assert(endpoint,'Chromium started');
  const origin=endpoint.replace(/^ws:/,'http:').split('/devtools')[0];
  const target=await (await fetch(origin+'/json/new?about:blank',{method:'PUT'})).json();
  socket=new WebSocket(target.webSocketDebuggerUrl);await new Promise(r=>socket.addEventListener('open',r,{once:true}));
@@ -221,4 +222,4 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  if(revised){assert(await evaluate('document.documentElement.scrollWidth<=innerWidth'));assert(await evaluate('document.getElementById("message-list").clientHeight>=64'));}
  assert.deepEqual(errors,[]);fs.writeFileSync(path.join(output,'results.json'),JSON.stringify({source:root,revised,errors,checks:revised?'Sync hover bridge, wheel/keyboard scrolling and containment, description clipping, Undo focus/selection/short window, rendered Features; keyboard Space selection, tri-state, filter, pagination, history loading, busy/paused/completed sync, search, refresh relocation, high contrast, narrow overflow':'baseline screenshots'},null,2));
  console.log('Inbox browser QA passed: '+output);
-})().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>{socket?.close();browser?.kill();server.close();});
+})().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{socket?.close();await browserSession?.close();server.close();});

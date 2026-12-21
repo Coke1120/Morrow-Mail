@@ -8,7 +8,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
+const { resolveChromiumExecutable, launchCdpBrowser, waitForDevToolsUrl } = require("./lib/test-chromium");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -568,17 +568,7 @@ async function runOfflineTests() {
 }
 
 function findChrome() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return null;
+  return resolveChromiumExecutable({ required: false }) || null;
 }
 
 function startStaticServer() {
@@ -616,36 +606,26 @@ function startStaticServer() {
 }
 
 async function connectCdp(chromePath) {
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "morrow-r14w3b-cdp-"));
-  const chrome = spawn(chromePath, [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-sandbox",
-    "--remote-debugging-port=0",
-    `--user-data-dir=${userDataDir}`,
-    "about:blank",
-  ], { stdio: ["ignore", "pipe", "pipe"] });
-
-  const wsUrl = await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error("Chrome DevTools startup timed out")), 15000);
-    let stderr = "";
-    chrome.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) {
-        clearTimeout(timeout);
-        resolve(match[1]);
-      }
-    });
-    chrome.on("exit", (code) => {
-      clearTimeout(timeout);
-      reject(new Error(`Chrome exited early (${code}): ${stderr}`));
-    });
+  const session = launchCdpBrowser({
+    executablePath: chromePath,
+    args: [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-sandbox",
+      "--remote-debugging-port=0",
+      "about:blank",
+    ],
+    profilePrefix: "morrow-cdp-r14w3b-",
+    spawnOptions: { stdio: ["ignore", "pipe", "pipe"] },
   });
+  const { chrome, userDataDir } = session;
+  let ws = null;
+  try {
+    const wsUrl = await waitForDevToolsUrl({ child: chrome, userDataDir, timeoutMs: 15000 });
 
-  const targetRes = await fetch(`${wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "")}/json/new?about:blank`, { method: "PUT" });
-  const target = await targetRes.json();
-  const ws = new WebSocket(target.webSocketDebuggerUrl);
+    const targetRes = await fetch(`${wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "")}/json/new?about:blank`, { method: "PUT" });
+    const target = await targetRes.json();
+    ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     ws.addEventListener("open", resolve, { once: true });
     ws.addEventListener("error", reject, { once: true });
@@ -683,20 +663,31 @@ async function connectCdp(chromePath) {
   await cdp("Page.enable");
   await cdp("Runtime.enable");
   await cdp("Log.enable");
-  return { chrome, ws, userDataDir, cdp, evalPage, errors };
+  return { session, chrome, ws, userDataDir, cdp, evalPage, errors };
+  } catch (err) {
+    try { ws?.close(); } catch {}
+    await session.close();
+    throw err;
+  }
 }
 
 async function runCdpTests() {
   const chromePath = findChrome();
   if (!chromePath) throw new Error("Headless Chrome binary not found for --cdp run");
   const { server, baseUrl } = await startStaticServer();
-  const { chrome, ws, userDataDir, cdp, evalPage, errors } = await connectCdp(chromePath);
-  const cleanup = () => {
-    try { ws.close(); } catch {}
-    try { chrome.kill("SIGKILL"); } catch {}
+  let session, ws;
+  const cleanup = async () => {
+    try { ws?.close(); } catch {}
     try { server.close(); } catch {}
-    try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+    try { await session?.close(); } catch {}
   };
+  let cdp, evalPage, errors;
+  try {
+    ({ session, ws, cdp, evalPage, errors } = await connectCdp(chromePath));
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
 
   const pressEscape = async () => {
     await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
@@ -926,7 +917,7 @@ async function runCdpTests() {
     assert.deepEqual(errors, [], `Unexpected Chromium console/runtime errors: ${errors.join("; ")}`);
     console.log("cdp-r14-w3b-app-dialog-esc-status-fixes-ok");
   } finally {
-    cleanup();
+    await cleanup();
   }
 }
 

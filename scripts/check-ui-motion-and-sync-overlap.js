@@ -11,6 +11,8 @@ const { JSDOM } = require("jsdom");
 const root = path.resolve(__dirname, "..");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+const { resolveChromiumExecutable } = require("./lib/test-chromium");
+
 function resolvePlaywright() {
   for (const candidate of [process.env.MORROW_PLAYWRIGHT_MODULE, "playwright"].filter(Boolean)) {
     try {
@@ -18,18 +20,6 @@ function resolvePlaywright() {
     } catch { /* try next */ }
   }
   return null;
-}
-
-function resolveChromiumExecutable() {
-  for (const candidate of [
-    process.env.MORROW_CHROMIUM,
-    process.env.CHROMIUM_PATH,
-    "/usr/bin/chromium",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  ].filter(Boolean)) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return undefined;
 }
 
 function createShellFixture({ reducedMotion = false } = {}) {
@@ -532,16 +522,16 @@ async function checkHoverHoldoverCdp() {
     res.setHeader("Content-Type", type);
     res.end(body);
   });
+  const executablePath = resolveChromiumExecutable({ playwrightModule: pw });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  const executablePath = resolveChromiumExecutable();
-  const browser = await pw.chromium.launch({
-    ...(executablePath ? { executablePath } : {}),
-    headless: true,
-    args: ["--no-sandbox", "--disable-dev-shm-usage"],
-  });
-
+  let browser;
   try {
+    browser = await pw.chromium.launch({
+      ...(executablePath ? { executablePath } : {}),
+      headless: true,
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    });
     const context = await browser.newContext({
       viewport: { width: 1440, height: 960 },
       reducedMotion: "no-preference",
@@ -984,7 +974,7 @@ async function checkHoverHoldoverCdp() {
     await context.close();
     console.log("cdp-hover-holdover-c1-c5-ok");
   } finally {
-    await browser.close();
+    if (browser) await browser.close();
     await new Promise((resolve) => server.close(resolve));
   }
 }
