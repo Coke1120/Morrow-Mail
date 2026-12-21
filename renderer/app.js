@@ -26003,8 +26003,13 @@ async function saveDraft() {
       if (error.code !== "draft_conflict" || !payload.emailId || !payload.draftRevision || !window.morrowComposeDraftTools) throw error;
       const session = state.composeSession;
       const bodyEpoch = account.bodyEpoch ?? 0;
-      const newer = await call("mail:readDraftWording", { emailId: payload.emailId, accountId: account.id, bodyEpoch,
-        revision: payload.draftRevision, purpose: "compare" });
+      let newer;
+      try {
+        newer = await call("mail:readDraftWording", { emailId: payload.emailId, accountId: account.id, bodyEpoch,
+          revision: payload.draftRevision, purpose: "compare" });
+      } catch {
+        throw error;
+      }
       if (!newer || newer.id !== payload.emailId || newer.accountId !== account.id || newer.bodyEpoch !== bodyEpoch
           || newer.revision === payload.draftRevision || session !== state.composeSession || !$("compose").open
           || composeAccount()?.id !== account.id || (composeAccount()?.bodyEpoch ?? 0) !== bodyEpoch) throw error;
@@ -28239,6 +28244,17 @@ function setSettingsFoldLoading(fold, label) {
 function settingsFoldKey(name) {
   return name + ":" + (["mailbox", "ooo"].includes(name) ? settingsAccount()?.id || "" : "");
 }
+function clearSettingsFoldLoadingIfIdle(name) {
+  if ([...settingsFoldPending.keys()].some(other => other.startsWith(name + ":"))) return;
+  const fold = document.querySelector('#settings .fold[data-fold="' + name + '"]');
+  if (!fold) return;
+  const panel = fold.querySelector(".fold-panel");
+  if (panel) {
+    panel.inert = false;
+    panel.removeAttribute("aria-busy");
+  }
+  setSettingsFoldLoading(fold, "");
+}
 function loadComposeSettings() {
   if (!window.morrowBrainCompose) return Promise.resolve();
   return window.morrowBrainCompose.load({
@@ -28293,14 +28309,8 @@ function loadSettingsFold(name) {
     else if (name === "bot") setBotStatus(message, true);
     else { $("settings-status").textContent = message; $("settings-status").classList.add("error"); }
   }).finally(() => {
-    if (settingsFoldPending.get(key) !== pending) return;
-    settingsFoldPending.delete(key);
-    const pendingForFold = [...settingsFoldPending.keys()].some(other => other.startsWith(name + ":"));
-    if (!pendingForFold) {
-      panel.inert = false;
-      panel.removeAttribute("aria-busy");
-      setSettingsFoldLoading(fold, "");
-    }
+    if (settingsFoldPending.get(key) === pending) settingsFoldPending.delete(key);
+    clearSettingsFoldLoadingIfIdle(name);
   });
   settingsFoldPending.set(key, pending);
   return pending;
@@ -28637,6 +28647,7 @@ function closeAiSettings() {
   const key = settingsFoldKey("ai");
   settingsFoldLoaded.delete(key);
   settingsFoldPending.delete(key);
+  clearSettingsFoldLoadingIfIdle("ai");
 }
 
 async function resumeAiSettings() {
@@ -29828,6 +29839,8 @@ async function changeSettingsMailbox(id) {
   renderSettingsAccounts();
   for (const key of settingsFoldLoaded) if (key.startsWith("mailbox:") || key.startsWith("ooo:")) settingsFoldLoaded.delete(key);
   for (const key of settingsFoldPending.keys()) if (key.startsWith("mailbox:") || key.startsWith("ooo:")) settingsFoldPending.delete(key);
+  clearSettingsFoldLoadingIfIdle("mailbox");
+  clearSettingsFoldLoadingIfIdle("ooo");
   const fold = document.querySelector("#settings .fold.is-open");
   if (fold) await loadSettingsFold(fold.dataset.fold);
   return true;
