@@ -24201,7 +24201,21 @@ async function switchComposeMailbox(accountId, fromAddress) {
     window.morrowComposeRecipientReview?.reset();
     state.composeDraftPdf = null;
     state.composeInboxDraft = null;
-    if (previous.draftId) setComposeStatus("The earlier draft stays in the original mailbox. Save draft stores a new copy here.");
+    const clearedAttachments = composeAttachmentList(state.composeAttachments).length;
+    if (clearedAttachments > 0) {
+      state.composeAttachments = [];
+      state.composePdfBytes?.clear();
+      if (state.composePdfPreview) closeAttachmentPreview();
+      setComposeAttachError("");
+      paintComposeAttachments();
+    }
+    if (previous.draftId && clearedAttachments > 0) {
+      setComposeStatus("The earlier draft stays in the original mailbox. Attachments were cleared for the new mailbox; reattach files before saving or sending.");
+    } else if (clearedAttachments > 0) {
+      setComposeStatus("Attachments were cleared when switching mailboxes. Reattach files before saving or sending.");
+    } else if (previous.draftId) {
+      setComposeStatus("The earlier draft stays in the original mailbox. Save draft stores a new copy here.");
+    }
   } catch (error) {
     if (session !== state.composeSession) return;
     state.composeMeta.accountId = previous.accountId;

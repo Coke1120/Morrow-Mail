@@ -13340,7 +13340,7 @@ pub fn sync_saved_draft_remote(
         } else {
             serde_json::from_str(&fetched.14).map_err(|_| "invalid draft attachments".to_owned())?
         };
-        let loaded_atts = resolve_outgoing_attachments(&db, &att_val)
+        let loaded_atts = resolve_outgoing_attachments(&db, account_id, &att_val)
             .map_err(|err| SyncError::from_error_value(&err).message)?;
         (
             DraftRow {
@@ -14780,8 +14780,106 @@ fn encode_base64_wrapped(bytes: &[u8]) -> String {
         .join("\r\n")
 }
 
+struct BlobOwnership {
+    other_account: bool,
+    same_account_draft_or_scheduled: bool,
+    same_account_nondraft: bool,
+}
+
+fn blob_ownership(
+    db: &rusqlite::Connection,
+    account_id: &str,
+    blob_id: &str,
+) -> rusqlite::Result<BlobOwnership> {
+    let storage_url = format!("local:{blob_id}");
+    let mut ownership = BlobOwnership {
+        other_account: false,
+        same_account_draft_or_scheduled: false,
+        same_account_nondraft: false,
+    };
+    if table_exists(db, "messages") {
+        // Include escaped JSON in the prefilter so encoded IDs are checked after decoding.
+        let mut stmt = db.prepare(
+            "SELECT account_id, is_draft, attachments_json FROM main.messages
+             WHERE instr(attachments_json, ?1) > 0 OR instr(attachments_json, char(92)) > 0",
+        )?;
+        let rows = stmt.query_map([blob_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (msg_account_id, is_draft, attachments_json) = row?;
+            let items = serde_json::from_str::<Value>(&attachments_json)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            for item in items {
+                let item_url = item.get("storageUrl").and_then(Value::as_str).unwrap_or("");
+                let matches_url = item_url == storage_url;
+                let matches_legacy_id =
+                    item_url.is_empty() && item.get("id").and_then(Value::as_str) == Some(blob_id);
+                if !matches_url && !matches_legacy_id {
+                    continue;
+                }
+                if msg_account_id != account_id {
+                    ownership.other_account = true;
+                } else if is_draft == 0 {
+                    ownership.same_account_nondraft = true;
+                } else if matches_url {
+                    // A draft's legacy ID alone cannot grant access to an existing blob.
+                    ownership.same_account_draft_or_scheduled = true;
+                }
+            }
+        }
+    }
+    if table_exists(db, "scheduled_sends") {
+        let mut stmt = db.prepare(
+            "SELECT account_id, payload_json FROM main.scheduled_sends
+             WHERE instr(payload_json, ?1) > 0 OR instr(payload_json, char(92)) > 0",
+        )?;
+        let rows = stmt.query_map([storage_url.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (sched_account_id, payload_json) = row?;
+            let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+                continue;
+            };
+            let matches_url = payload["attachments"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("storageUrl").and_then(Value::as_str) == Some(storage_url.as_str())
+                })
+            });
+            if !matches_url {
+                continue;
+            }
+            if sched_account_id != account_id {
+                ownership.other_account = true;
+            } else {
+                ownership.same_account_draft_or_scheduled = true;
+            }
+        }
+    }
+    Ok(ownership)
+}
+
+fn can_use_local_blob(
+    db: &rusqlite::Connection,
+    account_id: &str,
+    blob_id: &str,
+) -> Result<bool, Value> {
+    let ownership = blob_ownership(db, account_id, blob_id)
+        .map_err(|_| fail("mail_db", "Could not verify local attachment ownership."))?;
+    Ok(!ownership.other_account
+        && (!ownership.same_account_nondraft || ownership.same_account_draft_or_scheduled))
+}
+
 fn resolve_outgoing_attachments(
     db: &rusqlite::Connection,
+    account_id: &str,
     raw_attachments: &Value,
 ) -> Result<Vec<OutgoingAttachment>, Value> {
     if raw_attachments.is_null() {
@@ -14816,7 +14914,7 @@ fn resolve_outgoing_attachments(
         let Some(blob_id) = storage_url
             .strip_prefix("local:")
             .map(str::trim)
-            .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+            .filter(|id| (1..=200).contains(&id.len()) && !id.chars().any(char::is_control))
         else {
             return Err(fail(
                 "invalid",
@@ -14825,7 +14923,7 @@ fn resolve_outgoing_attachments(
         };
         let blob_row: Option<(String, String, Vec<u8>)> = db
             .query_row(
-                "SELECT filename, mime, data FROM blobs WHERE id = ?1",
+                "SELECT filename, mime, data FROM blobs WHERE id COLLATE BINARY = ?1",
                 [blob_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -14840,6 +14938,12 @@ fn resolve_outgoing_attachments(
         };
         if data.is_empty() {
             return Err(fail("invalid", "An attachment file is empty."));
+        }
+        if !can_use_local_blob(db, account_id, blob_id)? {
+            return Err(fail(
+                "invalid",
+                "That attachment cannot be used with this draft or mailbox.",
+            ));
         }
         total_bytes = total_bytes.saturating_add(data.len());
         if total_bytes > MAX_OUTGOING_ATTACHMENT_BYTES {
@@ -15065,7 +15169,7 @@ pub fn send_mail(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         Some(t) => t.to_owned(),
         None => strip_html_tags(html_body),
     };
-    let attachments = match resolve_outgoing_attachments(&db, &payload["attachments"]) {
+    let attachments = match resolve_outgoing_attachments(&db, account_id, &payload["attachments"]) {
         Ok(list) => list,
         Err(err) => return err,
     };
@@ -34039,5 +34143,65 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         tok_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_outgoing_attachments_enforces_local_blob_ownership() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT, mime TEXT, data BLOB);
+               CREATE TABLE messages (account_id TEXT, is_draft INTEGER, attachments_json TEXT);
+               CREATE TABLE scheduled_sends (account_id TEXT, payload_json TEXT);
+               INSERT INTO blobs VALUES
+                 ('other-draft', 'secret.txt', 'text/plain', X'6869'),
+                 ('other-inbox', 'secret2.txt', 'text/plain', X'6869'),
+                 ('other-sched', 'secret3.txt', 'text/plain', X'6869'),
+                 ('same-nondraft', 'inbox.txt', 'text/plain', X'6869'),
+                 ('archive', 'escaped.txt', 'text/plain', X'6869'),
+                 ('same-draft', 'draft.txt', 'text/plain', X'6869'),
+                 ('same-sched', 'sched.txt', 'text/plain', X'6869'),
+                 ('fresh-blob', 'fresh.txt', 'text/plain', X'6869');
+               INSERT INTO messages VALUES
+                 ('other', 1, '[{"storageUrl":"local:other-draft"}]'),
+                 ('other', 0, '[{"id":"other-inbox"}]'),
+                 ('owner', 0, '[{"storageUrl":"local:same-nondraft"}]'),
+                 ('other', 0, '[{"id":"\u0061rchive"}]'),
+                 ('owner', 1, '[{"storageUrl":"local:same-draft"}]');
+               INSERT INTO scheduled_sends VALUES
+                 ('other', '{"attachments":[{"storageUrl":"local:other-sched"}]}'),
+                 ('owner', '{"attachments":[{"storageUrl":"local:same-sched"}]}');"#,
+        )
+        .unwrap();
+
+        for forbidden in [
+            "other-draft",
+            "other-inbox",
+            "other-sched",
+            "same-nondraft",
+            "archive",
+        ] {
+            let payload = json!([{
+                "storageUrl": format!("local:{forbidden}"),
+                "filename": "test.txt",
+                "mimeType": "text/plain"
+            }]);
+            let err = match resolve_outgoing_attachments(&db, "owner", &payload) {
+                Err(err) => err,
+                Ok(_) => panic!("expected forbidden blob {forbidden} to be rejected"),
+            };
+            assert_eq!(err["value"]["error"]["code"], "invalid", "{forbidden}");
+        }
+
+        for allowed in ["same-draft", "same-sched", "fresh-blob"] {
+            let payload = json!([{
+                "storageUrl": format!("local:{allowed}"),
+                "filename": "test.txt",
+                "mimeType": "text/plain"
+            }]);
+            let list = resolve_outgoing_attachments(&db, "owner", &payload)
+                .expect(&format!("expected allowed blob {allowed} to succeed"));
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].blob_id, allowed);
+        }
     }
 }
