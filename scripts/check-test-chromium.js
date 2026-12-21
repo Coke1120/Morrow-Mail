@@ -14,9 +14,9 @@ const {
 
 function testSystemChromeRejection() {
   assert.equal(isSystemChromeApp("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"), true);
-  assert.equal(isSystemChromeApp("/Users/demo/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"), true);
+  assert.equal(isSystemChromeApp("/Users/alice/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"), true);
   assert.equal(
-    isSystemChromeApp("/Users/demo/Library/Caches/ms-playwright/chromium-1259/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+    isSystemChromeApp("/Users/alice/Library/Caches/ms-playwright/chromium-1259/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
     false,
   );
   assert.equal(isSystemChromeApp("/usr/bin/chromium"), false);
