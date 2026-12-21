@@ -47,6 +47,7 @@ const syntax = [
   "scripts/check-agent-safety-review.js",
   "scripts/check-agent-actions.js",
   "renderer/agent-actions.js",
+  "renderer/agent-workspace.js",
   "scripts/check-agent-card-view.js",
   "scripts/check-agent-run-history.js",
   "shared/translate-lang.js",
@@ -2836,10 +2837,13 @@ assert.ok(html.includes('id="agent-peek"') && !html.includes('id="agent-open"') 
 assert.ok(!functionSource(appJs, "peekMessage").includes("showMail"));
 assert.ok(functionSource(appJs, "openPeekInMail").includes("showMail"));
 assert.ok(!appJs.includes("Done and Dismiss only update this local Agent list. They do not archive, delete, or reply."));
-assert.ok(appJs.includes("Mark todo done and Dismiss only update this local Agent list. They do not archive, delete, mark read, or reply."));
-assert.ok(appJs.includes('agentActionButton("open", "Open"') && appJs.includes('agentActionButton("reply", "Reply"'));
-assert.ok(appJs.includes('agentActionButton("reply-all", "Reply All"') && appJs.includes('agentActionButton("read", "Mark as read"'));
-assert.ok(appJs.includes('agentActionButton("done", "Mark todo done"') && appJs.includes('agentActionButton("dismiss", "Dismiss"'));
+assert.ok(!appJs.includes("Mark todo done and Dismiss only update this local Agent list. They do not archive, delete, mark read, or reply."));
+assert.ok(!appJs.includes('note.id = "agent-todo-note"'));
+assert.ok(html.includes('./agent-workspace.css') && html.includes('./agent-workspace.js'));
+assert.ok(html.includes('id="agent-status-strip"') && html.includes('id="agent-instructions-drawer"'));
+assert.ok(appJs.includes('agentActionButton("reply", "Reply"') && appJs.includes('agentActionButton("done", "Done"'));
+assert.ok(appJs.includes('label: "Reply All"') && appJs.includes('label: "Mark as read"') && appJs.includes('label: "Dismiss"') && appJs.includes('label: "Open in Mail"'));
+assert.ok(appJs.includes('$("agent-manage-skills").addEventListener("click", () => { showAgentTab("tools"); })'));
 assert.ok(functionSource(appJs, "replyToAgentItem").includes("presentCompose"));
 assert.ok(functionSource(appJs, "presentCompose").includes("openComposeWindow"));
 assert.ok(preload.includes('"compose:open"') && preload.includes("compose:requestClose"));
