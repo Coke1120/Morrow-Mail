@@ -4575,9 +4575,13 @@ function clearFieldErrors(ids) {
 let agentLoadOverlay = false;
 let agentLoaded = false;
 let agentTriageLoad = null;
+let agentBusyStage = "Working…";
 
 function syncAgentPageBusy() {
-  setPageBusy("agent-panel", !!(agentChatBusy || agentLoadOverlay), "Working…");
+  const on = !!(agentChatBusy || agentLoadOverlay);
+  const label = agentBusyStage || "Working…";
+  setPageBusy("agent-panel", on, label);
+  window.morrowAgentWorkspace?.syncPageBusyElapsed?.($("agent-panel"), on, label);
 }
 
 function hidePane(id) {
@@ -29095,6 +29099,7 @@ function showAgentTab(name) {
   // Switching sections should never scroll two competing containers.
   if (!changed) return;
   if (name === "conversation") {
+    syncAgentScopePill();
     const thread = $("agent-sections");
     thread.scrollTop = thread.scrollHeight;
   } else panel.scrollTop = 0;
@@ -32037,6 +32042,117 @@ function openBotAccessSettings() {
 
 let agentStripAiState = { configured: null, providerLabel: "", backgroundAuto: false };
 let agentMcpStripState = { enabled: false, listening: false, activeBots: 0 };
+let agentBotDraftsCache = [];
+let agentBotGrantsCache = [];
+let agentBotDraftsAvailable = true;
+let agentSkillProgressCtrl = null;
+
+function getAgentSkillProgress() {
+  const host = $("agent-skill-progress");
+  if (!host || !window.morrowAgentWorkspace?.createProgressController) return null;
+  if (!agentSkillProgressCtrl) {
+    agentSkillProgressCtrl = window.morrowAgentWorkspace.createProgressController(document, host);
+  }
+  return agentSkillProgressCtrl;
+}
+
+function syncAgentScopePill() {
+  window.morrowAgentWorkspace?.updateConversationScopePill?.(document, {
+    email: state.email,
+    accountCount: Array.isArray(state.accounts) ? state.accounts.length : 0,
+  });
+}
+
+function syncAgentReviewBadge() {
+  const badge = $("agent-review-count");
+  if (!badge) return;
+  const pendingMoves = pendingMoveProposals(latestAgentProposals).filter(item => !suggestionSuppressed(item.labelName || "Filing")).length;
+  const pendingBotDrafts = Array.isArray(agentBotDraftsCache) ? agentBotDraftsCache.length : 0;
+  const unresolvedDecisions = agentUxRows().filter((row) => row.reason && agentDecisionValue(row) !== "own").length;
+  const total = pendingMoves + pendingBotDrafts + unresolvedDecisions;
+  badge.textContent = String(total);
+  badge.hidden = total === 0;
+}
+
+function botGrantLabel(grantId) {
+  if (!grantId) return "External MCP Bot";
+  const match = (agentBotGrantsCache || []).find((g) => g && g.id === grantId);
+  const name = match && String(match.label || match.name || "").trim();
+  return name ? `MCP Bot · ${name}` : "External MCP Bot";
+}
+
+function paintAgentBotDrafts(data) {
+  const root = $("agent-bot-drafts");
+  if (!root) return;
+  if (data && typeof data === "object") {
+    agentBotDraftsAvailable = data.draftsAvailable !== false;
+    agentBotDraftsCache = Array.isArray(data.drafts) ? data.drafts : [];
+    agentBotGrantsCache = Array.isArray(data.grants) ? data.grants : agentBotGrantsCache;
+  }
+  root.replaceChildren();
+  if (!agentBotDraftsAvailable) {
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = "External MCP Bot draft proposals cannot be read.";
+    root.appendChild(note);
+    syncAgentReviewBadge();
+    return;
+  }
+  if (!agentBotDraftsCache.length) {
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = "No external MCP Bot draft proposals waiting.";
+    root.appendChild(note);
+    syncAgentReviewBadge();
+    return;
+  }
+  const ws = window.morrowAgentWorkspace;
+  for (const row of agentBotDraftsCache) {
+    const toText = Array.isArray(row.to) && row.to.length ? `To: ${row.to.join(", ")}` : "";
+    const ccText = Array.isArray(row.cc) && row.cc.length ? `Cc: ${row.cc.join(", ")}` : "";
+    const metaLines = [toText, ccText].filter(Boolean);
+    const eyebrow = [botGrantLabel(row.grantId), row.createdAt ? formatBrainTime(row.createdAt) : ""].filter(Boolean).join(" · ");
+    const onOpen = () => {
+      openBotDraft(row.proposalId).catch((error) => {
+        setAgentSkillStatus(error instanceof Error ? error.message : String(error), true);
+      });
+    };
+    const onDismiss = () => {
+      call("bot:dismissDraftProposal", { proposalId: row.proposalId }).then((next) => {
+        if (next && typeof paintBotAccess === "function" && $("bot-listen")) paintBotAccess(next);
+        else applyAgentMcpStripData(next || { drafts: agentBotDraftsCache.filter((item) => item.proposalId !== row.proposalId) });
+        setAgentSkillStatus("Draft proposal dismissed. Nothing was sent.", false);
+      }).catch((error) => {
+        setAgentSkillStatus(error instanceof Error ? error.message : String(error), true);
+      });
+    };
+    if (ws && typeof ws.buildActionCard === "function") {
+      const card = ws.buildActionCard(document, {
+        kind: "bot-draft",
+        className: "agent-bot-draft-card",
+        testId: "agent-bot-draft-card",
+        eyebrow,
+        title: row.subject || "(no subject)",
+        metaLines,
+        previewText: String(row.bodyText || ""),
+        footerNote: "Nothing is sent until you press Send in compose.",
+        actions: [
+          { label: "Open in compose", primary: true, action: "open-compose", onClick: onOpen },
+          { label: "Dismiss", primary: false, action: "dismiss", onClick: onDismiss },
+        ],
+      });
+      if (card) root.appendChild(card);
+    } else {
+      const fallback = document.createElement("div");
+      fallback.className = "agent-action-card agent-bot-draft-card";
+      const title = document.createElement("p");
+      title.textContent = row.subject || "(no subject)";
+      fallback.appendChild(title);
+      root.appendChild(fallback);
+    }
+  }
+  syncAgentReviewBadge();
+}
 
 function syncAgentStatusStrip(payload) {
   const ws = window.morrowAgentWorkspace;
@@ -32064,6 +32180,7 @@ function applyAgentMcpStripData(data) {
     activeBots,
   };
   syncAgentStatusStrip();
+  paintAgentBotDrafts(data);
 }
 
 async function refreshAgentStripMcp() {
@@ -32238,9 +32355,83 @@ function paintProposals(root, proposals, append) {
     }
     return;
   }
+  const ws = window.morrowAgentWorkspace;
   for (const [index, proposal] of rows.entries()) {
+    const waiting = proposal.filing?.status === "pending";
+    const uncertain = proposal.filing?.status === "unknown";
+    const account = state.accounts.find(row => row.id === proposal.accountId);
+    const mailboxLine = account?.email ? `Mailbox: ${account.email}` : "";
+    const statusNote = proposal.filing
+      ? (waiting
+        ? "Waiting for mailbox confirmation. This proposal stays visible until completion."
+        : uncertain
+          ? "Filing is uncertain. Open the message in Mail and check its folder before any retry. Morrow will not retry automatically."
+          : proposal.filing.error || "Filing was not completed. Review before retrying.")
+      : "";
+    let cardNode = null;
+    const onConfirm = () => {
+      const begunAt = Date.now();
+      confirmProposal(proposal).then((data) => {
+        if (!data) return;
+        if (data.accepted !== false) {
+          learnAgent({ kind: "suggestion", choice: "open", className: proposal.labelName || "Filing", begunAt });
+        }
+        if (data.accepted !== false && cardNode) cardNode.remove();
+        syncAgentReviewBadge();
+        if (brainIsOpen()) setSkillStatus(data.pending ? data.error || "Waiting for mailbox confirmation." : data.detail || "Move confirmed.", false);
+      }).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (brainIsOpen()) setSkillStatus(message, true);
+        else showStatus(message, true);
+      });
+    };
+    const onDismiss = () => {
+      const begunAt = Date.now();
+      dismissProposal(proposal).then(() => {
+        learnAgent({ kind: "suggestion", choice: "dismiss", className: proposal.labelName || "Filing", begunAt });
+        if (cardNode) cardNode.remove();
+        syncAgentReviewBadge();
+        if (brainIsOpen()) setSkillStatus("Move dismissed.", false);
+      }).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (brainIsOpen()) setSkillStatus(message, true);
+        else showStatus(message, true);
+      });
+    };
+
+    if (agentReview && ws && typeof ws.buildActionCard === "function") {
+      const cardActions = [];
+      if (proposal.filing) {
+        cardActions.push({
+          label: "Open in Mail",
+          primary: false,
+          action: "open-mail",
+          onClick: () => guard(async () => { showMail(); await openMessage(proposal.messageId, true); }),
+        });
+      }
+      cardActions.push(
+        { label: "Apply filing…", primary: true, disabled: waiting || uncertain, action: "confirm", onClick: onConfirm },
+        { label: "Dismiss", primary: false, action: "dismiss", onClick: onDismiss },
+      );
+      cardNode = ws.buildActionCard(document, {
+        kind: "filing",
+        className: "proposal-row",
+        testId: "agent-proposal-card",
+        eyebrow: attributions[index] || "Filing suggestion",
+        title: proposal.subject || "(no subject)",
+        targetBadge: proposal.labelName || "Folder",
+        metaLines: mailboxLine ? [mailboxLine] : [],
+        statusNote,
+        footerNote: "Changes your mailbox only after confirmation.",
+        actions: cardActions,
+      });
+      if (cardNode) root.appendChild(cardNode);
+      continue;
+    }
+
     const wrap = document.createElement("div");
     wrap.className = "proposal-row";
+    cardNode = wrap;
     if (attributions[index]) {
       const attribution = document.createElement("p");
       attribution.className = "hint";
@@ -32256,15 +32447,13 @@ function paintProposals(root, proposals, append) {
     const confirm = document.createElement("button");
     confirm.type = "button";
     confirm.className = "primary";
-    confirm.textContent = "Review filing…";
-    const waiting = proposal.filing?.status === "pending";
-    const uncertain = proposal.filing?.status === "unknown";
+    confirm.textContent = "Apply filing…";
     confirm.disabled = waiting || uncertain;
     if (proposal.filing) {
       const receipt = document.createElement("p");
       receipt.className = "hint";
       receipt.setAttribute("role", "status");
-      receipt.textContent = waiting ? "Waiting for mailbox confirmation. This proposal stays visible until completion." : uncertain ? "Filing is uncertain. Open the message in Mail and check its folder before any retry. Morrow will not retry automatically." : proposal.filing.error || "Filing was not completed. Review before retrying.";
+      receipt.textContent = statusNote;
       wrap.appendChild(receipt);
       const open = document.createElement("button");
       open.type = "button";
@@ -32273,41 +32462,17 @@ function paintProposals(root, proposals, append) {
       open.addEventListener("click", () => guard(async () => { showMail(); await openMessage(proposal.messageId, true); }));
       actions.appendChild(open);
     }
-    confirm.addEventListener("click", () => {
-      const begunAt = Date.now();
-      confirmProposal(proposal).then((data) => {
-        if (!data) return;
-        if (data.accepted !== false) {
-          learnAgent({ kind: "suggestion", choice: "open", className: proposal.labelName || "Filing", begunAt });
-        }
-        if (data.accepted !== false) wrap.remove();
-        if (brainIsOpen()) setSkillStatus(data.pending ? data.error || "Waiting for mailbox confirmation." : data.detail || "Move confirmed.", false);
-      }).catch((error) => {
-        const message = error instanceof Error ? error.message : String(error);
-        if (brainIsOpen()) setSkillStatus(message, true);
-        else showStatus(message, true);
-      });
-    });
+    confirm.addEventListener("click", onConfirm);
     const dismiss = document.createElement("button");
     dismiss.type = "button";
     dismiss.className = "ghost";
     dismiss.textContent = "Dismiss";
-    dismiss.addEventListener("click", () => {
-      const begunAt = Date.now();
-      dismissProposal(proposal).then(() => {
-        learnAgent({ kind: "suggestion", choice: "dismiss", className: proposal.labelName || "Filing", begunAt });
-        wrap.remove();
-        if (brainIsOpen()) setSkillStatus("Move dismissed.", false);
-      }).catch((error) => {
-        const message = error instanceof Error ? error.message : String(error);
-        if (brainIsOpen()) setSkillStatus(message, true);
-        else showStatus(message, true);
-      });
-    });
+    dismiss.addEventListener("click", onDismiss);
     actions.append(confirm, dismiss);
     wrap.appendChild(actions);
     root.appendChild(wrap);
   }
+  syncAgentReviewBadge();
 }
 
 function setAgentSkillStatus(text, isError, payload = null) {
@@ -32564,6 +32729,8 @@ function paintHistory(root, runs, proposals) {
       button.className = "history-row";
       const header = document.createElement("span");
       header.className = "row";
+      const statusIcon = window.morrowAgentWorkspace?.historyStatusIcon?.(document, meta.outcome);
+      if (statusIcon) header.appendChild(statusIcon);
       const time = document.createElement(at ? "time" : "span");
       if (at) time.dateTime = meta.at;
       time.textContent = at || "Time not recorded";
@@ -32838,7 +33005,14 @@ function appendUnifiedSkillActions(actions, row, mode, surface, makeManageButton
 
 function paintSkillList(root, rows, empty, mode) {
   const rendered = [];
+  const contactSlot = root && root.id === "studio-home" ? $("agent-contact-slot") : null;
+  let mountedContactSlot = false;
   if (!rows.length) {
+    if (contactSlot && root.contains(contactSlot)) {
+      contactSlot.hidden = true;
+      const tools = $("agent-tools");
+      if (tools) tools.appendChild(contactSlot);
+    }
     root.replaceChildren();
     const note = document.createElement("p");
     note.className = "hint";
@@ -32886,6 +33060,11 @@ function paintSkillList(root, rows, empty, mode) {
       errLine.textContent = "Last run: " + lastError;
       copy.appendChild(errLine);
     }
+    if (contactSlot && !mountedContactSlot && (skillId === "brief-this-person" || (row && row.person === true))) {
+      contactSlot.hidden = false;
+      copy.appendChild(contactSlot);
+      mountedContactSlot = true;
+    }
     wrap.appendChild(copy);
     if (!skillId) {
       rendered.push(wrap);
@@ -32896,6 +33075,11 @@ function paintSkillList(root, rows, empty, mode) {
     appendUnifiedSkillActions(actions, row, mode, "list");
     wrap.appendChild(actions);
     rendered.push(wrap);
+  }
+  if (contactSlot && !mountedContactSlot) {
+    contactSlot.hidden = true;
+    const tools = $("agent-tools");
+    if (tools && contactSlot.parentNode !== tools) tools.appendChild(contactSlot);
   }
   const wanted = new Set(rendered);
   for (const child of [...root.children]) if (!wanted.has(child)) child.remove();
@@ -33543,7 +33727,9 @@ async function dryRunBrainSkill(row) {
   const reqId = makeDryRunReqId();
   dryRunSkillState = { reqId, skillId };
   syncDryRunButtons();
-  setSkillStatus("Running test preview (nothing saved)…", false);
+  const stageLabel = "Previewing " + (skillName(row) || skillId) + " (nothing saved)…";
+  setSkillStatus(stageLabel, false);
+  getAgentSkillProgress()?.start(stageLabel);
   try {
     const payload = { ...skillPayload(row), dryRun: true, reqId, limit: 20 };
     const data = await call("emailBrain:runSkill", payload);
@@ -33564,6 +33750,7 @@ async function dryRunBrainSkill(row) {
     for (const target of dryRunTargetContainers(skillId)) paintDryRunPreview(target, errData);
     setSkillStatus(msg, true);
   } finally {
+    getAgentSkillProgress()?.stop();
     if (dryRunSkillState.reqId === reqId) {
       dryRunSkillState = { reqId: "", skillId: "" };
     }
@@ -33580,7 +33767,9 @@ async function runBrainSkill(row) {
   if (brainSkillBusy || dryRunSkillState.reqId) return;
   brainSkillBusy = true;
   syncDryRunButtons();
-  setSkillStatus("Running…", false);
+  const stageLabel = "Running " + (skillName(row) || skillId) + "…";
+  setSkillStatus(stageLabel, false);
+  getAgentSkillProgress()?.start(stageLabel);
   if (brainIsOpen()) paintBrainSkills(brainSkillCache, "");
   try {
     const data = await call("emailBrain:runSkill", skillPayload(row));
@@ -33595,6 +33784,7 @@ async function runBrainSkill(row) {
   } catch (error) {
     setSkillStatus(error instanceof Error ? error.message : String(error), true);
   } finally {
+    getAgentSkillProgress()?.stop();
     brainSkillBusy = false;
     syncDryRunButtons();
     if (brainIsOpen()) paintBrainSkills(brainSkillCache, "");
@@ -33976,6 +34166,7 @@ let agentThreadTurns = "";
 function paintThread() {
   const root = $("agent-sections");
   if (!root) return;
+  syncAgentScopePill();
   const turnsKey = JSON.stringify(agentTurns);
   const key = turnsKey + "\n" + JSON.stringify(agentProposalIds) + "\n" + learningApplyStamp(state.agentLearning);
   if (key === agentThreadKey) return;
@@ -33983,9 +34174,22 @@ function paintThread() {
   agentThreadKey = key;
   agentThreadTurns = turnsKey;
   if (!agentTurns.length) {
+    const ws = window.morrowAgentWorkspace;
+    if (ws && typeof ws.buildConversationEmptyState === "function") {
+      root.replaceChildren(ws.buildConversationEmptyState(document, {
+        onMorningBrief: () => sendAgentText("Morning Brief", "morning-brief").catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true)),
+        onNeedsReply: () => sendAgentText("Which emails need a reply today?").catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true)),
+        onSummarizeFyi: () => sendAgentText("Summarize my unread FYI emails").catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true)),
+        onOrganizePreview: () => {
+          showAgentTab("tools");
+          dryRunBrainSkill({ id: "organize-inbox", name: "Organize Inbox" }).catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true));
+        },
+      }));
+      return;
+    }
     const empty = document.createElement("p");
     empty.className = "agent-empty hint";
-    empty.textContent = "No Agent conversations saved on this computer. Ask a question or run a skill.";
+    empty.textContent = "Ask about your mail or start a quick email task.";
     root.replaceChildren(empty);
     return;
   }
@@ -34319,6 +34523,90 @@ function paintAgentActionSurface() {
       paintAgentActionSurface();
     },
   });
+  paintAgentReviewDecisions(cards);
+  syncAgentReviewBadge();
+}
+
+function paintAgentReviewDecisions(cards) {
+  const wrap = $("agent-review-decisions-wrap");
+  const list = $("agent-review-decisions");
+  if (!wrap || !list) return;
+  const rows = Array.isArray(cards) ? cards : [];
+  wrap.hidden = rows.length === 0;
+  list.replaceChildren();
+  if (!rows.length) return;
+  const ws = window.morrowAgentWorkspace;
+  for (const row of rows) {
+    const statusText = row.decision === "own" ? "Recognized this time · no rule saved."
+      : row.decision === "not-me" ? "Not me · still unresolved. Check the account directly."
+        : row.reason.kind === "security" ? "Unresolved · check the account directly before deciding."
+          : "Unresolved · review the source for your next step.";
+    const actions = [
+      {
+        label: "Open source",
+        primary: false,
+        action: "open-source",
+        onClick: () => guard(() => {
+          const current = currentAgentDecisionRow(row);
+          if (!current) throw new Error("This source changed. Refresh Agent and review again.");
+          return peekMessage(current.messageId, false, current.accountId);
+        }),
+      },
+    ];
+    if (!agentUxStale && row.reason.kind === "security" && row.decision !== "own") {
+      actions.push({
+        label: "Recognize this time",
+        primary: true,
+        action: "recognize",
+        onClick: () => {
+          const current = currentAgentDecisionRow(row);
+          if (agentUxStale || !current || current.reason.kind !== "security") return;
+          agentLocalDecisions.set(current.key, { connection: current.connection, subject: current.subject, sender: current.sender, value: "own" });
+          paintAgentActionSurface();
+        },
+      });
+      if (!row.decision) {
+        actions.push({
+          label: "Not me",
+          primary: false,
+          action: "not-me",
+          onClick: () => {
+            const current = currentAgentDecisionRow(row);
+            if (agentUxStale || !current || current.reason.kind !== "security") return;
+            agentLocalDecisions.set(current.key, { connection: current.connection, subject: current.subject, sender: current.sender, value: "not-me" });
+            paintAgentActionSurface();
+          },
+        });
+      }
+    }
+    if (!agentUxStale && row.decision) {
+      actions.push({
+        label: "Clear local decision",
+        primary: false,
+        action: "clear-decision",
+        onClick: () => {
+          const current = currentAgentDecisionRow(row);
+          if (agentUxStale || !current) return;
+          agentLocalDecisions.delete(current.key);
+          paintAgentActionSurface();
+        },
+      });
+    }
+    if (ws && typeof ws.buildActionCard === "function") {
+      const card = ws.buildActionCard(document, {
+        kind: "decision",
+        tone: row.reason.kind === "security" ? "warn" : "decision",
+        testId: "agent-review-decision-card",
+        eyebrow: `${row.mailbox} · ${row.read ? "Read" : "Unread"}`,
+        title: row.subject || "(no subject)",
+        targetBadge: row.reason.date ? `Due ${row.reason.date}` : "",
+        summary: row.reason.why + (row.reason.date ? ` Subject deadline: ${row.reason.date}.` : ""),
+        statusNote: statusText,
+        actions,
+      });
+      if (card) list.appendChild(card);
+    }
+  }
 }
 
 function selectedReplyItems(block, items) {
@@ -35114,7 +35402,21 @@ function applyChatPayload(data, memoryVersion = agentMemoryVersion) {
   if (data.turn) setAgentSkillStatus(data.turn.text || "", !!data.turn.error, data.result || data.turn);
 }
 
-function agentChatRequest(text) {
+function isPersonScopedRequest(text, skillId) {
+  const id = String(skillId || "").trim();
+  if (id === "brief-this-person") return true;
+  if (id) {
+    const homeRows = skillRows(brainSkillCache?.["brain-skills"] || []);
+    const match = homeRows.find((row) => skillIdOf(row) === id);
+    if (match && match.person === true) return true;
+    return false;
+  }
+  const normalized = String(text || "").trim().toLowerCase();
+  return normalized === "brief this person" || normalized === "brief-this-person"
+    || normalized === "run brief this person" || normalized === "run brief-this-person";
+}
+
+function agentChatRequest(text, skillId) {
   const email = state.email;
   const account = email
     ? (state.accounts.find((item) => item.id === email.accountId) || selectedAccount())
@@ -35129,14 +35431,18 @@ function agentChatRequest(text) {
       snippet: email.snippet || "",
     };
   }
-  const contact = $("agent-contact");
-  const address = agentContact(contact ? contact.value : "");
-  if (address) payload.contactEmail = address;
+  if (isPersonScopedRequest(payload.text, skillId)) {
+    const contact = $("agent-contact");
+    const address = agentContact(contact ? contact.value : "");
+    if (address) payload.contactEmail = address;
+  }
   return payload;
 }
 
-function setAgentBusy(busy) {
+function setAgentBusy(busy, stageLabel) {
   agentChatBusy = busy;
+  if (busy) agentBusyStage = stageLabel || "Checking cached mail…";
+  else agentBusyStage = "Working…";
   const send = $("agent-send");
   const triage = $("agent-triage");
   const input = $("agent-input");
@@ -35154,10 +35460,10 @@ function setAgentBusy(busy) {
   syncAgentPageBusy();
 }
 
-function resetAgentBusyStatus() {
+function resetAgentBusyStatus(stageLabel) {
   const status = $("agent-status");
   if (status) {
-    status.textContent = "Working…";
+    status.textContent = stageLabel || "Checking cached mail…";
     status.classList.remove("error");
   }
   syncAutomaticProcessingButton("agent-open-ai-settings", false);
@@ -35167,13 +35473,14 @@ async function sendAgentText(text, skillId) {
   const trimmed = String(text || "").trim();
   if (!trimmed || agentChatBusy) return;
   showAgentTab("conversation");
-  setAgentBusy(true);
+  const stageLabel = skillId ? `Running ${trimmed}…` : "Checking cached mail…";
+  setAgentBusy(true, stageLabel);
   const input = $("agent-input");
   if (input && input.value.trim() === trimmed) input.value = "";
-  resetAgentBusyStatus();
+  resetAgentBusyStatus(stageLabel);
   try {
     const memoryVersion = agentMemoryVersion;
-    const request = agentChatRequest(trimmed);
+    const request = agentChatRequest(trimmed, skillId);
     if (skillId) request.skillId = skillId;
     const data = await call("nativeAgent:chat", request);
     applyChatPayload(data, memoryVersion);
