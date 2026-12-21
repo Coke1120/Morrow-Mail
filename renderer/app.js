@@ -28787,7 +28787,6 @@ async function saveAiSettings() {
 
     await chatgptSettings?.refreshConsent();
     if (view !== aiViewRevision) return;
-    refreshAiSetupState().catch(() => {});
     paintAiDirty(true);
     if (operation === aiOperation) {
       if (aiDirty()) {
