@@ -19034,7 +19034,7 @@ function wireSelection() {
   labels.setAttribute("aria-haspopup", "dialog");
   labels.title = "Edit Gmail labels";
   const table = ["M3 4h18v16H3z", "M3 10h18", "M11 4v16"];
-  bar.append(labels, selectionButton("selection-copy-table", "Copy as table", table, copySelectionAsTable, { icon: "format", parts: ["ico-glyph", "ico-table-line", "ico-table-line"] }),
+  bar.append(labels, selectionButton("selection-copy-table", "Copy as table", table, copySelectionAsTable, { icon: "format", parts: ["", "ico-table-line", ""] }),
     selectionButton("selection-clear", "Clear", clear, () => {
       if (typeof closeMailColumnMenu === "function") closeMailColumnMenu(true);
       commitSelection(clearListSelection());
@@ -36832,7 +36832,8 @@ function botIcon(name) {
     ],
     trash: [
       ["polyline", { class: "ico-p ico-lid", points: "3 6 5 6 21 6" }],
-      ["path", { class: "ico-p ico-bin", d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }],
+      ["path", { class: "ico-p ico-lid", d: "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }],
+      ["path", { class: "ico-p ico-bin", d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" }],
       ["line", { class: "ico-p ico-bin", x1: "10", y1: "11", x2: "10", y2: "17" }],
       ["line", { class: "ico-p ico-bin", x1: "14", y1: "11", x2: "14", y2: "17" }],
     ],
