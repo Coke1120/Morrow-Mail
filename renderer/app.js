@@ -34304,10 +34304,17 @@ function paintThread() {
   if (!agentTurns.length) {
     const ws = window.morrowAgentWorkspace;
     if (ws && typeof ws.buildConversationEmptyState === "function") {
+      const reportStarterError = (error) => paintAgent(agentPaintPayload, error instanceof Error ? error.message : String(error));
       root.replaceChildren(ws.buildConversationEmptyState(document, {
-        onMorningBrief: () => sendAgentText("Morning Brief", "morning-brief").catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true)),
-        onNeedsReply: () => sendAgentText("Which emails need a reply today?").catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true)),
-        onSummarizeFyi: () => sendAgentText("Summarize my unread FYI emails").catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true)),
+        onMorningBrief: () => sendAgentText("Morning Brief", "morning-brief").catch((error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          if (/no longer installed/i.test(message)) {
+            return sendAgentText("Give me a morning brief of my recent inbox mail").catch(reportStarterError);
+          }
+          reportStarterError(error);
+        }),
+        onNeedsReply: () => sendAgentText("Which emails need a reply today?").catch(reportStarterError),
+        onSummarizeFyi: () => sendAgentText("Summarize my unread FYI emails").catch(reportStarterError),
         onOrganizePreview: () => {
           showAgentTab("tools");
           dryRunBrainSkill({ id: "organize-inbox", name: "Organize Inbox" }).catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true));
@@ -34561,8 +34568,9 @@ function agentDecisionValue(row) {
     ? saved.value : "";
 }
 
-function currentAgentDecisionRow(candidate) {
-  if (state.view !== "agent" || agentTab !== "home") return null;
+function currentAgentDecisionRow(candidate, expectedTab) {
+  if (state.view !== "agent") return null;
+  if (expectedTab ? agentTab !== expectedTab : (agentTab !== "home" && agentTab !== "tools")) return null;
   return agentUxRows().find((row) => row.key === candidate.key && row.connection === candidate.connection
     && row.subject === candidate.subject && row.sender === candidate.sender && row.reason) || null;
 }
@@ -34639,12 +34647,12 @@ function paintAgentActionSurface() {
       paintReplySelectionLabels();
     },
     open: (candidate) => guard(() => {
-      const row = currentAgentDecisionRow(candidate);
+      const row = currentAgentDecisionRow(candidate, "home");
       if (!row) throw new Error("This source changed. Refresh Agent and review again.");
       return peekMessage(row.messageId, false, row.accountId);
     }),
     decide: (candidate, value) => {
-      const row = currentAgentDecisionRow(candidate);
+      const row = currentAgentDecisionRow(candidate, "home");
       if (agentUxStale || !row || row.reason.kind !== "security" || !["own", "not-me", ""].includes(value)) return;
       if (value) agentLocalDecisions.set(row.key, { connection: row.connection, subject: row.subject, sender: row.sender, value });
       else agentLocalDecisions.delete(row.key);
@@ -34675,7 +34683,7 @@ function paintAgentReviewDecisions(cards) {
         primary: false,
         action: "open-source",
         onClick: () => guard(() => {
-          const current = currentAgentDecisionRow(row);
+          const current = currentAgentDecisionRow(row, "tools");
           if (!current) throw new Error("This source changed. Refresh Agent and review again.");
           return peekMessage(current.messageId, false, current.accountId);
         }),
@@ -34687,7 +34695,7 @@ function paintAgentReviewDecisions(cards) {
         primary: true,
         action: "recognize",
         onClick: () => {
-          const current = currentAgentDecisionRow(row);
+          const current = currentAgentDecisionRow(row, "tools");
           if (agentUxStale || !current || current.reason.kind !== "security") return;
           agentLocalDecisions.set(current.key, { connection: current.connection, subject: current.subject, sender: current.sender, value: "own" });
           paintAgentActionSurface();
@@ -34699,7 +34707,7 @@ function paintAgentReviewDecisions(cards) {
           primary: false,
           action: "not-me",
           onClick: () => {
-            const current = currentAgentDecisionRow(row);
+            const current = currentAgentDecisionRow(row, "tools");
             if (agentUxStale || !current || current.reason.kind !== "security") return;
             agentLocalDecisions.set(current.key, { connection: current.connection, subject: current.subject, sender: current.sender, value: "not-me" });
             paintAgentActionSurface();
@@ -34713,7 +34721,7 @@ function paintAgentReviewDecisions(cards) {
         primary: false,
         action: "clear-decision",
         onClick: () => {
-          const current = currentAgentDecisionRow(row);
+          const current = currentAgentDecisionRow(row, "tools");
           if (agentUxStale || !current) return;
           agentLocalDecisions.delete(current.key);
           paintAgentActionSurface();
