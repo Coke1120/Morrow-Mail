@@ -2312,11 +2312,10 @@ fn handle_local_open_attachment_externally_inner(
     let selected = files
         .first()
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let raw_name = payload
+    let raw_name = selected
         .get("filename")
         .and_then(Value::as_str)
-        .or_else(|| selected.get("filename").and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or("attachment");
     if let Some(s) = session.as_deref_mut() {
         s.emit_progress(
@@ -2462,8 +2461,8 @@ mod tests {
         let effects = LocalOpenTestEffects::default();
         for (att_id, expected_end) in [
             ("a-trail", "-notes.txt"),
-            ("a-space120", &format!("-{}", "b".repeat(119))),
-            ("a-dot120", &format!("-{}", "c".repeat(119))),
+            ("a-space120", &format!("-{}.txt", "b".repeat(116))),
+            ("a-dot120", &format!("-{}.txt", "c".repeat(116))),
             ("a-dots", "-attachment"),
         ] {
             let res = handle_local_open_attachment_externally(
