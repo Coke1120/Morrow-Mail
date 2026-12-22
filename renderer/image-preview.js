@@ -30,6 +30,7 @@
     let mode = "fit";
     let scale = 1;
     let drag;
+    let suppressDblClick = false;
     const resize = new ResizeObserver(sizeImage);
 
     function imagesOf(email) {
@@ -60,7 +61,8 @@
 
     function endDrag() {
       if (!drag) return;
-      if (stage.hasPointerCapture(drag.id)) stage.releasePointerCapture(drag.id);
+      suppressDblClick = drag.moved;
+      if (image.hasPointerCapture(drag.id)) image.releasePointerCapture(drag.id);
       drag = undefined;
       stage.classList.remove("is-dragging-image");
     }
@@ -68,6 +70,7 @@
     function resetImage() {
       resize.disconnect();
       endDrag();
+      suppressDblClick = false;
       mode = "fit";
       scale = 1;
       stage.scrollLeft = stage.scrollTop = 0;
@@ -166,6 +169,10 @@
     actual.addEventListener("click", () => setZoom(1));
     fit.addEventListener("click", () => setZoom("fit"));
     image.addEventListener("dblclick", () => {
+      if (suppressDblClick) {
+        suppressDblClick = false;
+        return;
+      }
       if (index < 0 || image.hidden || !image.naturalWidth) return;
       setZoom(mode === "fit" ? 1 : "fit");
     });
@@ -215,12 +222,13 @@
       if (event.target !== image || event.button !== 0 || event.pointerType === "touch" ||
           !stage.classList.contains("can-pan-image")) return;
       stage.focus({ preventScroll: true });
-      stage.setPointerCapture(event.pointerId);
+      image.setPointerCapture(event.pointerId);
       stage.classList.add("is-dragging-image");
-      drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: stage.scrollLeft, top: stage.scrollTop };
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: stage.scrollLeft, top: stage.scrollTop, moved: false };
     });
     stage.addEventListener("pointermove", event => {
       if (event.pointerId !== drag?.id) return;
+      if (Math.abs(event.clientX - drag.x) > 3 || Math.abs(event.clientY - drag.y) > 3) drag.moved = true;
       stage.scrollLeft = drag.left + drag.x - event.clientX;
       stage.scrollTop = drag.top + drag.y - event.clientY;
     });

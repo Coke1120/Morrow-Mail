@@ -34,11 +34,13 @@ function makeElement(tagName, extra = {}) {
   const listeners = new Map();
   const attrs = new Map();
   const styleMap = new Map();
+  const captures = new Set();
   const el = {
     tagName: tagName.toUpperCase(),
     hidden: false,
     textContent: "",
     type: extra.type || "",
+    parent: null,
     isContentEditable: Boolean(extra.isContentEditable),
     classList: makeClassList(extra.classes || []),
     style: {
@@ -56,10 +58,19 @@ function makeElement(tagName, extra = {}) {
     },
     dispatchEvent(event) {
       if (!event.target) event.target = el;
-      const list = listeners.get(event.type) || [];
-      for (const fn of list) fn(event);
+      let cur = el;
+      while (cur) {
+        const list = cur._listeners.get(event.type) || [];
+        for (const fn of list) fn(event);
+        if (event.propagationStopped) break;
+        cur = cur.parent;
+      }
       return !event.defaultPrevented;
     },
+    _listeners: listeners,
+    hasPointerCapture(id) { return captures.has(id); },
+    setPointerCapture(id) { captures.add(id); },
+    releasePointerCapture(id) { captures.delete(id); },
     closest(selector) {
       const tags = selector.split(",").map(s => s.trim().toUpperCase());
       return tags.includes(el.tagName) ? el : null;
@@ -121,13 +132,11 @@ function createHarness() {
       const h = parseFloat(image.style.height) || 0;
       return Math.max(this.clientHeight, Math.ceil(h) + 24);
     },
-    hasPointerCapture() { return false; },
-    setPointerCapture() {},
-    releasePointerCapture() {},
     getBoundingClientRect() {
       return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight };
     },
   });
+  image.parent = stage;
 
   const selectors = {
     ".image-preview-controls": controls,
@@ -187,6 +196,40 @@ function createHarness() {
   };
 }
 
+function simulateDoubleClickOnImage(h, pointerId = 1, x = 200, y = 150) {
+  let lastUpTarget = h.image;
+  for (let click = 0; click < 2; click += 1) {
+    h.image.dispatchEvent({
+      type: "pointerdown",
+      target: h.image,
+      pointerId,
+      button: 0,
+      pointerType: "mouse",
+      clientX: x,
+      clientY: y,
+    });
+    const captureTarget = h.stage.hasPointerCapture(pointerId)
+      ? h.stage
+      : h.image.hasPointerCapture(pointerId)
+        ? h.image
+        : h.image;
+    captureTarget.dispatchEvent({
+      type: "pointerup",
+      target: captureTarget,
+      pointerId,
+      button: 0,
+      pointerType: "mouse",
+      clientX: x,
+      clientY: y,
+    });
+    lastUpTarget = captureTarget;
+  }
+  // Per W3C Pointer Events + Chromium behavior: if pointerup was retargeted to
+  // stage via stage.setPointerCapture, dblclick is dispatched to stage, not image.
+  const dblTarget = lastUpTarget === h.stage ? h.stage : h.image;
+  dblTarget.dispatchEvent({ type: "dblclick", target: dblTarget });
+}
+
 function testImagePreviewBehavior() {
   const h = createHarness();
   const multiEmail = {
@@ -239,8 +282,8 @@ function testImagePreviewBehavior() {
   h.dialog.dispatchEvent(altRight);
   assert.equal(altRight.defaultPrevented, false, "Alt+ArrowRight must not be intercepted");
 
-  // 6. Double-click on image toggles Fit -> 100% -> Fit
-  h.image.dispatchEvent({ type: "dblclick", target: h.image });
+  // 6. Double-click on image toggles Fit -> 100% -> Fit (including W3C pointer capture)
+  simulateDoubleClickOnImage(h, 1);
   assert.equal(h.zoom.textContent, "100%", "double-click in Fit mode should switch to 100%");
   assert.equal(h.actual.getAttribute("aria-pressed"), "true");
   assert.equal(h.fit.getAttribute("aria-pressed"), "false");
@@ -260,13 +303,60 @@ function testImagePreviewBehavior() {
   assert.equal(arrowCloseZoomed.defaultPrevented, false, "ArrowRight on closeBtn while zoomed must not be intercepted");
   assert.equal(h.selected.length, 3);
 
-  // Double-click again returns to Fit mode and resets scroll
+  // Double-click on blank stage area while zoomed must NOT toggle zoom
+  h.stage.dispatchEvent({ type: "dblclick", target: h.stage });
+  assert.equal(h.zoom.textContent, "100%", "double-click on blank stage while zoomed must not toggle zoom");
+
+  // Dragging/panning the image must pan cleanly, release capture, and NOT trigger dblclick zoom toggle
+  const dragLeftBefore = h.stage.scrollLeft;
+  const dragTopBefore = h.stage.scrollTop;
+  h.image.dispatchEvent({
+    type: "pointerdown",
+    target: h.image,
+    pointerId: 7,
+    button: 0,
+    pointerType: "mouse",
+    clientX: 200,
+    clientY: 150,
+  });
+  assert.equal(h.image.hasPointerCapture(7), true, "pointer capture during drag should be held on image");
+  assert.equal(h.stage.hasPointerCapture(7), false, "stage must not steal pointer capture from image");
+  assert.equal(h.stage.classList.contains("is-dragging-image"), true);
+  h.image.dispatchEvent({
+    type: "pointermove",
+    target: h.image,
+    pointerId: 7,
+    clientX: 140,
+    clientY: 110,
+  });
+  assert.equal(h.stage.scrollLeft, dragLeftBefore + 60, "drag-pan should update scrollLeft");
+  assert.equal(h.stage.scrollTop, dragTopBefore + 40, "drag-pan should update scrollTop");
+  h.image.dispatchEvent({
+    type: "pointerup",
+    target: h.image,
+    pointerId: 7,
+    button: 0,
+    pointerType: "mouse",
+    clientX: 140,
+    clientY: 110,
+  });
+  assert.equal(h.image.hasPointerCapture(7), false, "pointer capture on image must be released on pointerup");
+  assert.equal(h.stage.classList.contains("is-dragging-image"), false);
   h.image.dispatchEvent({ type: "dblclick", target: h.image });
+  assert.equal(h.zoom.textContent, "100%", "dblclick immediately after drag movement must not toggle zoom");
+
+  // Clean second double-click on image (with pointer capture) returns to Fit mode and resets scroll
+  simulateDoubleClickOnImage(h, 2);
   assert.match(h.zoom.textContent, /^Fit · /, "second double-click should return to Fit mode");
   assert.equal(h.fit.getAttribute("aria-pressed"), "true");
   assert.equal(h.actual.getAttribute("aria-pressed"), "false");
+  assert.equal(h.stage.classList.contains("can-pan-image"), false);
   assert.equal(h.stage.scrollLeft, 0);
   assert.equal(h.stage.scrollTop, 0);
+
+  // Double-click on blank stage area in Fit mode must NOT toggle zoom
+  h.stage.dispatchEvent({ type: "dblclick", target: h.stage });
+  assert.match(h.zoom.textContent, /^Fit · /, "double-click on blank stage in Fit mode must not toggle zoom");
 
   // 8. Single-image Fit mode preserves existing contract: ArrowRight on closeBtn is NOT intercepted
   const singleEmail = {
