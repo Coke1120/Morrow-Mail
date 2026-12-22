@@ -1,0 +1,6 @@
+[
+  "ics-attachment-preview",
+  "Preview calendar (.ics) attachments",
+  "Mail",
+  "Choose Preview on an attached .ics or text/calendar file to inspect its events in read-only mode with local-time conversion, original timezone, location, organizer, status, and plain-text notes. Links stay non-interactive, and files up to 256 KiB and 50 events are shown. In the main Mail window with Calendar loaded for that mailbox, choose Prepare calendar event… on any event to prefill the editable Add event form and check for overlaps across checked calendars. Cancelled invites show a clear warning. Nothing is saved or sent unless you confirm Add event; Cancel closes the form with zero calendar writes."
+]
