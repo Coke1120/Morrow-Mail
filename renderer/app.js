@@ -271,6 +271,7 @@ const state = {
     quoteWidth: 420,
     syncHorizon: 0,
     compactList: true,
+    dateSeparators: readMailDateSeparators(),
     mailNotifications: true,
     mailNotificationPreview: "hidden",
     collapsedFolders: {},
@@ -5238,6 +5239,7 @@ function applyMailView() {
   for (const button of shell.ownerDocument.querySelectorAll("[data-mail-view]")) {
     button.setAttribute("aria-checked", String(button.dataset.mailView === pref.layout));
   }
+  paintMailDateSeparatorsControl();
 }
 
 async function loadMailView() {
@@ -5389,7 +5391,7 @@ function wireMailView() {
   if (!control || control.dataset.wired) return;
   control.dataset.wired = "1";
   wireSyncDropdown();
-  const items = [...menu.querySelectorAll("[data-mail-view]")];
+  const items = [...menu.querySelectorAll("[data-mail-view], [data-mail-date-separators]")];
   const open = (last = false) => {
     suppressBodySync(true);
     if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
@@ -5434,6 +5436,11 @@ function wireMailView() {
     event.preventDefault(); event.stopPropagation(); items[next].focus();
   });
   for (const item of items) item.addEventListener("click", () => {
+    if (item.dataset.mailDateSeparators) {
+      setMailDateSeparators(!state.prefs.dateSeparators);
+      closeMailViewMenu(true);
+      return;
+    }
     saveMailView({ ...mailViewPref(state.prefs.mailView), layout: item.dataset.mailView }).catch(() => {});
     closeMailViewMenu(true);
   });
@@ -10972,6 +10979,82 @@ function mailListDateText(date, now = new Date()) {
   return displayStamp(date, date.toDateString() === now.toDateString() ? "time" : "date");
 }
 
+function readMailDateSeparators() {
+  try { return localStorage.getItem("morrow.mailDateSeparators") === "true"; }
+  catch { return false; }
+}
+
+function paintMailDateSeparatorsControl() {
+  const enabled = state.prefs.dateSeparators === true;
+  const menuItem = $("mail-view-date-separators");
+  if (menuItem) menuItem.setAttribute("aria-checked", String(enabled));
+  const checkbox = $("pref-date-separators");
+  if (checkbox) checkbox.checked = enabled;
+}
+
+function setMailDateSeparators(enabled) {
+  const next = enabled === true;
+  state.prefs.dateSeparators = next;
+  try { localStorage.setItem("morrow.mailDateSeparators", next ? "true" : "false"); } catch { /* Keep window choice. */ }
+  paintMailDateSeparatorsControl();
+  if ($("message-list")) renderList();
+}
+
+function mailDateSeparatorsActive() {
+  return state.prefs.dateSeparators === true
+    && !state.outbox
+    && state.listSort?.sortBy === "date";
+}
+
+function mailDateSeparatorGroup(email, now = new Date()) {
+  const date = email && email.date ? new Date(email.date) : null;
+  if (!date || Number.isNaN(date.getTime())) {
+    return { key: "invalid", label: "No date" };
+  }
+  const pad2 = (value) => String(value).padStart(2, "0");
+  const dayKey = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const key = dayKey(date);
+  const formatted = displayStamp(date, "date") || key;
+  const clock = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const todayKey = dayKey(clock);
+  const yesterday = new Date(clock.getFullYear(), clock.getMonth(), clock.getDate() - 1);
+  const yesterdayKey = dayKey(yesterday);
+  if (key === todayKey) return { key, label: `Today · ${formatted}` };
+  if (key === yesterdayKey) return { key, label: `Yesterday · ${formatted}` };
+  return { key, label: formatted };
+}
+
+function createMailDateSeparator(group) {
+  const heading = document.createElement("div");
+  heading.className = "mail-date-separator";
+  heading.setAttribute("role", "heading");
+  heading.setAttribute("aria-level", "3");
+  heading.dataset.dateGroup = group.key;
+  const label = document.createElement("span");
+  label.className = "mail-date-separator-label";
+  label.textContent = group.label;
+  heading.appendChild(label);
+  return heading;
+}
+
+function repaintMailDateSeparators(now = new Date()) {
+  const list = $("message-list");
+  if (!list) return;
+  for (const heading of list.querySelectorAll(":scope > .mail-date-separator")) {
+    const key = heading.dataset.dateGroup || "";
+    let group;
+    if (key === "invalid" || !/^\d{4}-\d{2}-\d{2}$/.test(key)) {
+      group = { key: "invalid", label: "No date" };
+    } else {
+      const parts = key.split("-");
+      const sample = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 12, 0, 0, 0);
+      group = mailDateSeparatorGroup({ date: sample.toISOString() }, now);
+    }
+    const label = heading.querySelector(".mail-date-separator-label");
+    if (label && label.textContent !== group.label) label.textContent = group.label;
+  }
+}
+
 let mailListDateDay = "";
 function refreshMailListDates(now = new Date()) {
   const day = now.toDateString() + "|" + now.getTimezoneOffset();
@@ -10985,6 +11068,7 @@ function refreshMailListDates(now = new Date()) {
     const text = mailListDateText(email.date ? new Date(email.date) : null, now);
     if (when.textContent !== text) when.textContent = text;
   }
+  repaintMailDateSeparators(now);
 }
 
 function watchMailListDates() {
@@ -11986,10 +12070,15 @@ function renderList() {
   } else {
     existingPending?.remove();
   }
+  const existingSeparators = [...list.querySelectorAll(":scope > .mail-date-separator")];
+  let separatorPoolIndex = 0;
   if (!shown.length && !pendingCopy) {
+    for (const sep of existingSeparators) sep.remove();
     list.appendChild(buildMailListEmptyState({ listQuery, folder, account }));
   } else if (shown.length) {
     let previous = columnHeader;
+    const showDateSeparators = mailDateSeparatorsActive();
+    let lastDateGroupKey = null;
     const selected = new Set(state.selectedIds);
     const columns = visibleMailColumns();
     const columnKey = columns.join(",");
@@ -11998,6 +12087,23 @@ function renderList() {
       [id, retrievalFolderPaths(mailbox)])) : null;
     const listNow = new Date();
     for (const email of shown) {
+      if (showDateSeparators) {
+        const group = mailDateSeparatorGroup(email, listNow);
+        if (group.key !== lastDateGroupKey) {
+          let sep = existingSeparators[separatorPoolIndex++];
+          if (!sep) {
+            sep = createMailDateSeparator(group);
+          } else {
+            if (sep.dataset.dateGroup !== group.key) sep.dataset.dateGroup = group.key;
+            const label = sep.querySelector(".mail-date-separator-label");
+            if (label && label.textContent !== group.label) label.textContent = group.label;
+          }
+          const nextAfterPrev = previous ? previous.nextElementSibling : list.firstElementChild;
+          if (nextAfterPrev !== sep) list.insertBefore(sep, nextAfterPrev);
+          previous = sep;
+          lastDateGroupKey = group.key;
+        }
+      }
       const key = email.accountId + "\0" + email.id;
       // Compare displayed fields only: bodies and attachments can be large.
       // Retained rows keep keyboard focus and read the latest message for actions.
@@ -12063,6 +12169,11 @@ function renderList() {
       if (next !== row) list.insertBefore(row, next);
       previous = row;
     }
+    for (let i = separatorPoolIndex; i < existingSeparators.length; i += 1) {
+      existingSeparators[i].remove();
+    }
+  } else {
+    for (const sep of existingSeparators) sep.remove();
   }
   paintSelectionBar(visibleMessageRows);
   if (returnStarFocus) {
@@ -28570,6 +28681,7 @@ async function loadShellPrefs(selectedChannels = null) {
     next.accountExpanded = state.prefs.accountExpanded;
   }
   next.mailView = state.prefs.mailView;
+  next.dateSeparators = state.prefs.dateSeparators;
   state.prefs = next;
   if (has("config:getTheme") || has("morrow:configGetAccent")) applyLook(next);
   if (has("morrow:configGetLayoutPanes")) applyLayoutPanes(next.layout);
@@ -28842,6 +28954,7 @@ async function loadSettings() {
   }
   const triagePreference = $("pref-keep-inbox-unread");
   if (triagePreference && typeof mailTriage !== "undefined") triagePreference.checked = mailTriage.keepInboxUnread();
+  paintMailDateSeparatorsControl();
   syncAccentPicker(state.prefs.accent);
   paintScheduleDelay(state.prefs.scheduleDelay);
   if (!$("settings-prefs").hidden) await paintAgentLearned();
@@ -40979,6 +41092,9 @@ function wire() {
       control.checked = mailTriage.keepInboxUnread();
       showStatus("Could not save the Inbox reading preference.", true);
     }
+  });
+  $("pref-date-separators")?.addEventListener("change", event => {
+    setMailDateSeparators(event.currentTarget.checked);
   });
   for (const row of prefRows()) {
     $(row[0]).addEventListener("change", () => {
