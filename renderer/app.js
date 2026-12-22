@@ -14055,6 +14055,8 @@ function attachmentPreviewKind(file) {
   if (mime.startsWith("image/") && mime !== "image/svg+xml" && !mime.includes("tiff") && !mime.includes("heic") && !mime.includes("heif")) return "image";
   const dataKind = window.morrowAttachmentDataKind?.(file);
   if (dataKind) return dataKind;
+  if (mime === "text/calendar" || mime === "application/ics") return "ics";
+  if ((generic || mime === "text/plain") && name.endsWith(".ics")) return "ics";
   if (!generic) return "";
   if (name.endsWith(".pdf")) return "pdf";
   if (/\.(png|jpe?g|gif|webp|bmp|avif|apng|ico)$/.test(name)) return "image";
@@ -14620,7 +14622,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   if (!kind || !file || !file.id) return;
   const isImage = kind === "image";
   const isMessage = kind === "message";
-  const isData = kind === "csv" || kind === "tsv" || kind === "zip";
+  const isData = kind === "csv" || kind === "tsv" || kind === "zip" || kind === "ics";
   if (isMessage && !source.messageOwner()) return;
   if (isData && !source?.dataOwner?.()) return;
   const inCompose = !!(composeBytes || draftPdf);
@@ -14716,7 +14718,13 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   if (isData) {
     if (task?.cancelRequested) return;
     setAttachmentPreviewBusy(false);
-    window.morrowAttachmentDataPreview.render(data, status);
+    const canPrepareCalendar = data?.type === "ics" && email && !isReaderWindow() && !isLocalMail(email);
+    const previewOptions = canPrepareCalendar ? {
+      onPrepareCalendarEvent: (icsEvent, eventIndex, payload) => {
+        openCalendarEditorFromIcsEvent(email, file, icsEvent, eventIndex, payload, () => Boolean(source?.dataOwner?.()));
+      },
+    } : undefined;
+    window.morrowAttachmentDataPreview.render(data, status, previewOptions);
     return;
   }
   const bytes = composeBytes || attachmentBytes(data);
@@ -37036,6 +37044,203 @@ function openCalendarEditorFromSelection(email, text, current) {
   $("calendar-reader-timing").textContent = start && end
     ? `Review the start and end in this device’s local time (${Intl.DateTimeFormat().resolvedOptions().timeZone}). The original date and offset are shown above.`
     : "No unambiguous start and end could be prefilled. Enter and verify both times yourself.";
+  $("calendar-reader-source").hidden = false;
+  $("calendar-reader-source").focus();
+}
+
+function resolveIcsDateTimeForEditor(dt) {
+  if (!dt || !dt.iso) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(Z)?)?$/.exec(String(dt.iso));
+  if (!m) return null;
+  const date = `${m[1]}-${m[2]}-${m[3]}`;
+  if (dt.dateOnly || !m[4]) return { dateOnly: true, date, instant: null, floating: "" };
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const wallUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+  if (dt.utc || m[7]) {
+    const instant = new Date(wallUtc);
+    return Number.isFinite(instant.getTime()) ? { dateOnly: false, date, instant, floating: "" } : null;
+  }
+  const tzid = typeof dt.tzid === "string" ? dt.tzid.trim() : "";
+  if (tzid) {
+    try {
+      const offsetMs = (utcMs) => {
+        const formatter = new Intl.DateTimeFormat("en-US", {
+          timeZone: tzid,
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hourCycle: "h23",
+        });
+        const parts = Object.create(null);
+        for (const part of formatter.formatToParts(new Date(utcMs))) {
+          if (part.type !== "literal") parts[part.type] = Number(part.value);
+        }
+        const h = parts.hour === 24 ? 0 : parts.hour;
+        return Date.UTC(parts.year, parts.month - 1, parts.day, h, parts.minute, parts.second) - utcMs;
+      };
+      const guess1 = wallUtc - offsetMs(wallUtc);
+      const guess2 = wallUtc - offsetMs(guess1);
+      const instant = new Date(guess2);
+      return Number.isFinite(instant.getTime()) ? { dateOnly: false, date, instant, floating: "" } : null;
+    } catch {
+      return null;
+    }
+  }
+  return { dateOnly: false, date, instant: null, floating: `${date}T${m[4]}:${m[5]}` };
+}
+
+function openCalendarEditorFromIcsEvent(email, file, icsEvent, eventIndex, payload, current) {
+  const destination = readerCalendarDestination(email?.accountId);
+  if (!destination) {
+    const message = "Open Calendar for this message’s mailbox and load its calendars, then return to Mail and try again.";
+    const previewStatus = $("attachment-preview-status");
+    if ($("attachment-preview")?.open && previewStatus) {
+      previewStatus.hidden = false;
+      previewStatus.textContent = message;
+    }
+    return showStatus(message, true);
+  }
+  if (!current() || calendarWritePending || $("calendar-event-dialog")?.open) return;
+  fillCalendarPick(destination.calendars);
+  openCalendarEditor(null);
+  calendarReaderDraft = { accountId: email.accountId, current };
+
+  const cleanLine = (value, maxLen) => String(value || "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, maxLen);
+  const cleanNotes = (value, maxLen) => String(value || "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").trim().slice(0, maxLen);
+  const titleEl = $("calendar-event-title");
+  const locationEl = $("calendar-location");
+  const descriptionEl = $("calendar-description");
+  const allDayEl = $("calendar-all-day");
+  const startEl = $("calendar-start");
+  const endEl = $("calendar-end");
+
+  if (titleEl) titleEl.value = cleanLine(icsEvent?.summary, 200);
+  if (locationEl) locationEl.value = cleanLine(icsEvent?.location, 200);
+  if (descriptionEl) descriptionEl.value = cleanNotes(icsEvent?.description, 8000);
+
+  const isAllDay = Boolean(icsEvent?.allDay || icsEvent?.start?.dateOnly);
+  const startInfo = resolveIcsDateTimeForEditor(icsEvent?.start);
+  const endInfo = resolveIcsDateTimeForEditor(icsEvent?.end);
+  let prefilled = false;
+  let inferredEnd = false;
+
+  if (isAllDay) {
+    if (allDayEl) allDayEl.checked = true;
+    startEl.type = endEl.type = "date";
+    const startDate = startInfo?.date || "";
+    let endDate = endInfo?.date || "";
+    if (startDate) {
+      if (!endDate || endDate <= startDate) endDate = plusDays(startDate, 1);
+      startEl.value = startDate;
+      endEl.value = endDate;
+      prefilled = true;
+    } else {
+      startEl.value = "";
+      endEl.value = "";
+    }
+    syncAllDayInputs();
+  } else {
+    if (allDayEl) allDayEl.checked = false;
+    startEl.type = endEl.type = "datetime-local";
+    let startVal = "";
+    let endVal = "";
+    if (startInfo?.instant) {
+      let endInstant = endInfo?.instant || null;
+      if (!endInstant && !icsEvent?.end) {
+        endInstant = new Date(startInfo.instant.getTime() + 3600000);
+        inferredEnd = true;
+      }
+      if (endInstant && endInstant.getTime() > startInfo.instant.getTime()) {
+        const localStart = toDateTimeLocal(startInfo.instant.toISOString());
+        const localEnd = toDateTimeLocal(endInstant.toISOString());
+        const roundTrip = calendarDraft({
+          accountId: email.accountId,
+          calendarId: destination.calendars[0].id,
+          allDay: false,
+          start: localStart,
+          end: localEnd,
+        }, true);
+        if (!roundTrip.error && roundTrip.start === startInfo.instant.toISOString()
+            && roundTrip.end === endInstant.toISOString()) {
+          startVal = localStart;
+          endVal = localEnd;
+          prefilled = true;
+        }
+      }
+    } else if (startInfo?.floating) {
+      let candidateEnd = endInfo?.floating || "";
+      if (!candidateEnd && !icsEvent?.end) {
+        const startMs = Date.parse(startInfo.floating);
+        if (Number.isFinite(startMs)) {
+          candidateEnd = toDateTimeLocal(new Date(startMs + 3600000).toISOString());
+          inferredEnd = true;
+        }
+      }
+      if (candidateEnd) {
+        const roundTrip = calendarDraft({
+          accountId: email.accountId,
+          calendarId: destination.calendars[0].id,
+          allDay: false,
+          start: startInfo.floating,
+          end: candidateEnd,
+        }, true);
+        if (!roundTrip.error) {
+          startVal = startInfo.floating;
+          endVal = candidateEnd;
+          prefilled = true;
+        }
+      }
+    }
+    startEl.value = startVal;
+    endEl.value = endVal;
+    syncAllDayInputs();
+  }
+
+  paintCalendarOverlaps();
+
+  const totalEvents = Array.isArray(payload?.events) ? payload.events.length : 1;
+  const rawStatus = String(icsEvent?.status || "").trim().toUpperCase();
+  const rawMethod = String(payload?.method || "").trim().toUpperCase();
+  const isCancelled = rawStatus === "CANCELLED" || rawMethod === "CANCEL";
+
+  const excerptParts = [`Attachment: ${file?.filename || "invite.ics"}`];
+  if (totalEvents > 1 && Number.isInteger(eventIndex)) {
+    excerptParts.push(`Event ${eventIndex + 1} of ${totalEvents}`);
+  }
+  if (isCancelled) excerptParts.push("Status: Cancelled");
+  else if (rawStatus === "TENTATIVE") excerptParts.push("Status: Tentative");
+  if (icsEvent?.start?.iso) {
+    const tz = icsEvent.start.utc ? "UTC" : (icsEvent.start.tzid || (isAllDay ? "All day" : "Local"));
+    const range = icsEvent.end?.iso ? `${icsEvent.start.iso} – ${icsEvent.end.iso}` : icsEvent.start.iso;
+    excerptParts.push(`Original (${tz}): ${range}`);
+  }
+
+  let timingNote = "";
+  if (isCancelled) {
+    timingNote = "Warning: This invite is marked Cancelled in the .ics file. Review carefully before adding it to your calendar. ";
+  }
+  if (prefilled && isAllDay) {
+    timingNote += "Review the all-day dates (end date is exclusive) before adding the event.";
+  } else if (prefilled) {
+    const tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || "local time";
+    timingNote += inferredEnd
+      ? `No end time was in the .ics file, so a 1-hour duration was suggested in ${tzName}. Review both times before saving.`
+      : `Review the start and end in this device’s local time (${tzName}). The original attachment timing is shown above.`;
+  } else {
+    timingNote += "No unambiguous start and end could be prefilled from this .ics event. Enter and verify both times yourself.";
+  }
+
+  $("calendar-reader-mailbox").textContent = destination.account.email || email.accountId;
+  $("calendar-reader-excerpt").textContent = excerptParts.join(" · ");
+  $("calendar-reader-timing").textContent = timingNote;
   $("calendar-reader-source").hidden = false;
   $("calendar-reader-source").focus();
 }
