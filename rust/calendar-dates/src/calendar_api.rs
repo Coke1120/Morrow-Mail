@@ -604,7 +604,7 @@ pub fn normalize_graph_event(item: &Value, calendar_id: &str) -> Option<Value> {
     Some(Value::Object(map))
 }
 
-fn google_event_body(draft: &Map<String, Value>) -> Value {
+fn google_event_body(draft: &Map<String, Value>, is_patch: bool) -> Value {
     let all_day = draft
         .get("allDay")
         .and_then(Value::as_bool)
@@ -617,13 +617,29 @@ fn google_event_body(draft: &Map<String, Value>) -> Value {
         let end = draft.get("end").and_then(Value::as_str).unwrap_or("");
         let start_s = start.as_str().unwrap_or("");
         if all_day {
+            let start_date: String = start_s.chars().take(10).collect();
+            let end_date: String = end.chars().take(10).collect();
+            if is_patch {
+                body.insert(
+                    "start".to_owned(),
+                    json!({ "date": start_date, "dateTime": Value::Null, "timeZone": Value::Null }),
+                );
+                body.insert(
+                    "end".to_owned(),
+                    json!({ "date": end_date, "dateTime": Value::Null, "timeZone": Value::Null }),
+                );
+            } else {
+                body.insert("start".to_owned(), json!({ "date": start_date }));
+                body.insert("end".to_owned(), json!({ "date": end_date }));
+            }
+        } else if is_patch {
             body.insert(
                 "start".to_owned(),
-                json!({ "date": start_s.chars().take(10).collect::<String>() }),
+                json!({ "date": Value::Null, "dateTime": start_s, "timeZone": "UTC" }),
             );
             body.insert(
                 "end".to_owned(),
-                json!({ "date": end.chars().take(10).collect::<String>() }),
+                json!({ "date": Value::Null, "dateTime": end, "timeZone": "UTC" }),
             );
         } else {
             body.insert(
@@ -1431,7 +1447,7 @@ fn send_event(
     }
     match provider {
         Provider::Google => {
-            let mut payload = google_event_body(body);
+            let mut payload = google_event_body(body, method == "PATCH");
             if let Some(op_id) = body.get("operationId") {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("id".to_owned(), op_id.clone());
@@ -1519,7 +1535,7 @@ pub fn create_event(
             let encoded: String = url::form_urlencoded::byte_serialize(op_id.as_bytes()).collect();
             let existing = api_json(http, &format!("{url}/{encoded}"), "GET", token, &[], None)?;
             let event = normalize_google_event(&existing, calendar_id);
-            let mut expected_raw = google_event_body(&body);
+            let mut expected_raw = google_event_body(&body, false);
             if let Some(obj) = expected_raw.as_object_mut() {
                 obj.insert("id".to_owned(), json!(op_id));
             }
@@ -1769,6 +1785,7 @@ mod tests {
         method: String,
         path: String,
         headers: Vec<(String, String)>,
+        body: String,
     }
 
     fn spawn_test_http<F>(
@@ -1835,6 +1852,7 @@ mod tests {
                     method: method.clone(),
                     path: path.clone(),
                     headers,
+                    body: body.clone(),
                 });
                 let (status, resp_body) = handler(&base_for_thread, &method, &path, &body);
                 let reason = if status == 200 { "OK" } else { "Error" };
@@ -2289,5 +2307,203 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn google_patch_clears_mutually_exclusive_date_fields_while_create_stays_clean() {
+        let (base, handle) = spawn_test_http(5, |_base, method, path, body| {
+            let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+            match (method, path) {
+                ("POST", "/gcal/calendars/primary/events") => {
+                    if parsed["start"]
+                        .get("date")
+                        .and_then(Value::as_str)
+                        .is_some()
+                    {
+                        (
+                            200,
+                            json!({
+                                "id": "ev-create-allday",
+                                "summary": "Created All Day",
+                                "start": { "date": "2026-05-05" },
+                                "end": { "date": "2026-05-06" },
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "id": "ev-create-timed",
+                                "summary": "Created Timed",
+                                "start": { "dateTime": "2026-05-05T10:00:00.000Z" },
+                                "end": { "dateTime": "2026-05-05T11:00:00.000Z" },
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                ("PATCH", "/gcal/calendars/primary/events/ev-to-allday") => (
+                    200,
+                    json!({
+                        "id": "ev-to-allday",
+                        "summary": "Now All Day",
+                        "start": { "date": "2026-05-07" },
+                        "end": { "date": "2026-05-08" },
+                    })
+                    .to_string(),
+                ),
+                ("PATCH", "/gcal/calendars/primary/events/ev-to-timed") => (
+                    200,
+                    json!({
+                        "id": "ev-to-timed",
+                        "summary": "Now Timed",
+                        "start": { "dateTime": "2026-05-07T09:00:00.000Z" },
+                        "end": { "dateTime": "2026-05-07T10:00:00.000Z" },
+                    })
+                    .to_string(),
+                ),
+                ("PATCH", "/gcal/calendars/primary/events/ev-title-only") => (
+                    200,
+                    json!({
+                        "id": "ev-title-only",
+                        "summary": "Renamed Only",
+                        "start": { "date": "2026-05-07" },
+                        "end": { "date": "2026-05-08" },
+                    })
+                    .to_string(),
+                ),
+                _ => (500, format!("unexpected {method} {path}")),
+            }
+        });
+
+        let endpoints = CalendarEndpoints {
+            google_root: format!("{base}/gcal"),
+            graph_root: format!("{base}/graph"),
+            graph_next_origin: Some(base.clone()),
+        };
+        let http = build_http_client().unwrap();
+        let mut tok = StaticToken;
+
+        // 1. POST create all-day: clean, no null fields.
+        create_event(
+            &http,
+            &endpoints,
+            Provider::Google,
+            &mut tok,
+            "primary",
+            &json!({
+                "title": "Created All Day",
+                "allDay": true,
+                "start": "2026-05-05",
+                "end": "2026-05-06",
+            }),
+        )
+        .unwrap();
+
+        // 2. POST create timed: clean, no null fields.
+        create_event(
+            &http,
+            &endpoints,
+            Provider::Google,
+            &mut tok,
+            "primary",
+            &json!({
+                "title": "Created Timed",
+                "allDay": false,
+                "start": "2026-05-05T10:00:00Z",
+                "end": "2026-05-05T11:00:00Z",
+            }),
+        )
+        .unwrap();
+
+        // 3. PATCH timed -> all-day: must explicitly null out dateTime and timeZone.
+        update_event(
+            &http,
+            &endpoints,
+            Provider::Google,
+            &mut tok,
+            "primary",
+            "ev-to-allday",
+            &json!({
+                "title": "Now All Day",
+                "allDay": true,
+                "start": "2026-05-07",
+                "end": "2026-05-08",
+            }),
+        )
+        .unwrap();
+
+        // 4. PATCH all-day -> timed: must explicitly null out date.
+        update_event(
+            &http,
+            &endpoints,
+            Provider::Google,
+            &mut tok,
+            "primary",
+            "ev-to-timed",
+            &json!({
+                "title": "Now Timed",
+                "allDay": false,
+                "start": "2026-05-07T09:00:00Z",
+                "end": "2026-05-07T10:00:00Z",
+            }),
+        )
+        .unwrap();
+
+        // 5. PATCH title-only: must not send start/end at all.
+        update_event(
+            &http,
+            &endpoints,
+            Provider::Google,
+            &mut tok,
+            "primary",
+            "ev-title-only",
+            &json!({
+                "title": "Renamed Only",
+            }),
+        )
+        .unwrap();
+
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 5);
+
+        let create_allday: Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(create_allday["start"], json!({ "date": "2026-05-05" }));
+        assert_eq!(create_allday["end"], json!({ "date": "2026-05-06" }));
+
+        let create_timed: Value = serde_json::from_str(&requests[1].body).unwrap();
+        assert_eq!(
+            create_timed["start"],
+            json!({ "dateTime": "2026-05-05T10:00:00.000Z", "timeZone": "UTC" })
+        );
+        assert_eq!(
+            create_timed["end"],
+            json!({ "dateTime": "2026-05-05T11:00:00.000Z", "timeZone": "UTC" })
+        );
+
+        let patch_to_allday: Value = serde_json::from_str(&requests[2].body).unwrap();
+        assert_eq!(
+            patch_to_allday["start"],
+            json!({ "date": "2026-05-07", "dateTime": null, "timeZone": null })
+        );
+        assert_eq!(
+            patch_to_allday["end"],
+            json!({ "date": "2026-05-08", "dateTime": null, "timeZone": null })
+        );
+
+        let patch_to_timed: Value = serde_json::from_str(&requests[3].body).unwrap();
+        assert_eq!(
+            patch_to_timed["start"],
+            json!({ "date": null, "dateTime": "2026-05-07T09:00:00.000Z", "timeZone": "UTC" })
+        );
+        assert_eq!(
+            patch_to_timed["end"],
+            json!({ "date": null, "dateTime": "2026-05-07T10:00:00.000Z", "timeZone": "UTC" })
+        );
+
+        let patch_title_only: Value = serde_json::from_str(&requests[4].body).unwrap();
+        assert!(patch_title_only.get("start").is_none());
+        assert!(patch_title_only.get("end").is_none());
     }
 }
