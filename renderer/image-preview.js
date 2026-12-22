@@ -101,7 +101,12 @@
       owner = getOwner;
       checkedEmail = email;
       controls.hidden = false;
-      stage.setAttribute("aria-label", "Image preview. Arrow keys pan when zoomed. Plus or minus zoom, 1 shows actual size, and 0 fits.");
+      stage.setAttribute(
+        "aria-label",
+        files.length > 1
+          ? "Image preview. Left and right arrow keys switch images when fit; arrow keys pan when zoomed. Double-click toggles actual size and fit. Plus or minus zoom, 1 shows actual size, and 0 fits."
+          : "Image preview. Arrow keys pan when zoomed. Double-click toggles actual size and fit. Plus or minus zoom, 1 shows actual size, and 0 fits.",
+      );
       count.textContent = `Image ${index + 1} of ${files.length} · ${file.filename || "Attachment"}`;
       previous.setAttribute("aria-disabled", String(index === 0));
       next.setAttribute("aria-disabled", String(index === files.length - 1));
@@ -148,8 +153,10 @@
         return;
       }
       const after = image.getBoundingClientRect();
-      stage.scrollLeft += after.left + after.width * (x - before.left) / before.width - x;
-      stage.scrollTop += after.top + after.height * (y - before.top) / before.height - y;
+      if (before.width > 0 && before.height > 0) {
+        stage.scrollLeft += after.left + after.width * (x - before.left) / before.width - x;
+        stage.scrollTop += after.top + after.height * (y - before.top) / before.height - y;
+      }
     }
 
     previous.addEventListener("click", () => navigate(-1));
@@ -158,6 +165,10 @@
     zoomIn.addEventListener("click", () => setZoom(scale * ZOOM_STEP));
     actual.addEventListener("click", () => setZoom(1));
     fit.addEventListener("click", () => setZoom("fit"));
+    image.addEventListener("dblclick", () => {
+      if (index < 0 || image.hidden || !image.naturalWidth) return;
+      setZoom(mode === "fit" ? 1 : "fit");
+    });
 
     function isTextEntry(target) {
       if (!target) return false;
@@ -189,8 +200,11 @@
     };
     dialog.addEventListener("keydown", event => {
       if (index < 0 || event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
+      const canFitBrowse = mode === "fit" && files.length > 1 && !stage.classList.contains("can-pan-image");
       if (event.key === "PageUp") navigate(-1);
       else if (event.key === "PageDown") navigate(1);
+      else if (!isTextEntry(event.target) && canFitBrowse && event.key === "ArrowLeft") navigate(-1);
+      else if (!isTextEntry(event.target) && canFitBrowse && event.key === "ArrowRight") navigate(1);
       else if (!isTextEntry(event.target) && Object.hasOwn(zoomKeys, event.key)) zoomKeys[event.key]();
       else if (event.target === stage && Object.hasOwn(stageKeys, event.key)) stageKeys[event.key]();
       else return;
