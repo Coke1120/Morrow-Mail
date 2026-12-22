@@ -10,6 +10,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashSet},
     path::Path,
+    sync::{Mutex, MutexGuard},
 };
 
 pub const THRESHOLD: u64 = 3;
@@ -80,6 +81,12 @@ fn make_pattern_id(prefix: &str, key: &str) -> String {
 struct LearningStore {
     patterns: Vec<Value>,
     revoked: BTreeMap<String, f64>,
+}
+
+// Serialize read/modify/write sections on agent-learning.json (mirrors AgentStore::lock()).
+fn lock_store() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 fn load_store(ai_dir: &Path) -> Option<LearningStore> {
@@ -495,6 +502,7 @@ fn thread_of(item: &Value, profile_dir: Option<&Path>) -> String {
 }
 
 pub fn observe(ai_dir: &Path, profile_dir: Option<&Path>, input: &Value) -> Option<Value> {
+    let _guard = lock_store();
     let mut store = load_store(ai_dir)?;
     let Some(obj) = input.as_object() else {
         return Some(present(&store));
@@ -648,6 +656,7 @@ pub fn observe(ai_dir: &Path, profile_dir: Option<&Path>, input: &Value) -> Opti
 }
 
 pub fn forget(ai_dir: &Path, params: &Value) -> Option<Value> {
+    let _guard = lock_store();
     let mut store = load_store(ai_dir)?;
     let id = params["id"].as_str().unwrap_or("").trim();
     if !valid_pattern_id(id) || !store.patterns.iter().any(|r| r["id"].as_str() == Some(id)) {
@@ -657,4 +666,96 @@ pub fn forget(ai_dir: &Path, params: &Value) -> Option<Value> {
     store.revoked.insert(id.to_owned(), now_ms() as f64);
     save_store(ai_dir, &store).ok()?;
     Some(present(&store))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use tempfile::TempDir;
+
+    #[test]
+    fn concurrent_observe_and_forget_does_not_lose_updates_or_resurrect_rules() {
+        let dir = TempDir::new().unwrap();
+        let ai_dir = dir.path().to_path_buf();
+
+        // Pre-seed 20 patterns to forget concurrently while another thread observes 20 new patterns.
+        let mut forget_ids = Vec::new();
+        for i in 0..20 {
+            let class_name = format!("seed-rule-{i}");
+            let id = make_pattern_id("suggestion:open:", &class_name);
+            forget_ids.push(id);
+            for _ in 0..THRESHOLD {
+                observe(
+                    &ai_dir,
+                    None,
+                    &json!({
+                        "kind": "suggestion",
+                        "choice": "open",
+                        "className": class_name,
+                    }),
+                )
+                .unwrap();
+            }
+        }
+
+        let barrier = Arc::new(Barrier::new(2));
+
+        let ai_dir_forget = ai_dir.clone();
+        let barrier_forget = Arc::clone(&barrier);
+        let forget_ids_clone = forget_ids.clone();
+        let t_forget = thread::spawn(move || {
+            barrier_forget.wait();
+            for id in &forget_ids_clone {
+                forget(&ai_dir_forget, &json!({ "id": id })).unwrap();
+            }
+        });
+
+        let ai_dir_observe = ai_dir.clone();
+        let barrier_observe = Arc::clone(&barrier);
+        let t_observe = thread::spawn(move || {
+            barrier_observe.wait();
+            for i in 0..20 {
+                observe(
+                    &ai_dir_observe,
+                    None,
+                    &json!({
+                        "kind": "suggestion",
+                        "choice": "dismiss",
+                        "className": format!("live-rule-{i}"),
+                    }),
+                )
+                .unwrap();
+            }
+        });
+
+        t_forget.join().unwrap();
+        t_observe.join().unwrap();
+
+        let store = load_store(&ai_dir).expect("agent-learning.json must remain valid");
+        let remaining_ids: HashSet<String> = store
+            .patterns
+            .iter()
+            .filter_map(|p| p["id"].as_str().map(str::to_owned))
+            .collect();
+
+        for id in &forget_ids {
+            assert!(
+                !remaining_ids.contains(id),
+                "forgotten rule was resurrected: {id}"
+            );
+            assert!(
+                store.revoked.contains_key(id),
+                "forgotten rule lost from revoked map: {id}"
+            );
+        }
+        for i in 0..20 {
+            let expected = make_pattern_id("suggestion:dismiss:", &format!("live-rule-{i}"));
+            assert!(
+                remaining_ids.contains(&expected),
+                "observed rule lost under concurrent forget: {expected}"
+            );
+        }
+    }
 }
