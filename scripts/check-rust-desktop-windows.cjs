@@ -232,11 +232,25 @@ async function checkPreload() {
     }, `non-binary channel must pass through untouched (${tier.name})`);
   }
 
-  // Large-payload allowlist alignment with ipc-dispatcher: ghosts rejected >4KiB, all real additions accepted.
+  // Large-payload allowlist alignment with ipc-dispatcher: ghosts rejected as Unsupported channel, all real additions accepted.
   const largePayload = "x".repeat(5000);
   for (const ghost of ["nativeAgent:sendChat", "nativeAgent:saveMemory", "emailBrain:saveRules", "receipt-pdf:prepare"]) {
-    await assert.rejects(window.morrow.invoke(ghost, largePayload), /Invalid bridge request/, ghost);
+    await assert.rejects(window.morrow.invoke(ghost, largePayload), /Unsupported channel/, ghost);
   }
+  // Helper-only channels must not be callable through generic window.morrow.invoke.
+  for (const helperOnly of ["reader:arrangePair", "receipt-pdf:bytes", "receipt-pdf:ready", "receipt-pdf:save", "receipt-pdf:cancel"]) {
+    await assert.rejects(window.morrow.invoke(helperOnly), /Unsupported channel/, helperOnly);
+  }
+  // Zero-arg dedicated invokes must omit payload (Payload::None contract).
+  assert.equal(await window.morrow.arrangeReaderPair(), true);
+  const arrangeCall = calls.pop();
+  assert.equal(arrangeCall.operation, "invoke");
+  assert.equal(arrangeCall.channel, "reader:arrangePair");
+  assert.equal("payload" in arrangeCall, false, "Zero-arg invoke must omit payload");
+  // Empty nonce must be dropped in replyUpdatePreparation.
+  const callsBeforeNonce = calls.length;
+  window.morrow.replyUpdatePreparation({ nonce: "", ok: true });
+  assert.equal(calls.length, callsBeforeNonce);
   const dispatcherLib = fs.readFileSync(path.join(root, "rust/ipc-dispatcher/src/lib.rs"), "utf8");
   const preloadSrc = fs.readFileSync(path.join(fixture, "src/preload.js"), "utf8");
   const largeChannels = [...preloadSrc.matchAll(/const LARGE_PAYLOAD_CHANNELS = new Set\(\[([\s\S]*?)\]\);/g)]
@@ -290,7 +304,7 @@ async function checkPreload() {
   for (const [index, name] of Object.keys(electron.receiptPdf).entries()) {
     const value = await receipt.window.receiptPdf[name]("ignored extra argument");
     assert.deepEqual(receipt.calls[index], {
-      id: index + 1, operation: "invoke", channel: electron.receiptPdf[name](), payload: null,
+      id: index + 1, operation: "invoke", channel: electron.receiptPdf[name](),
     });
     if (name === "bytes") {
       assert.equal(Object.prototype.toString.call(value), "[object Uint8Array]");
@@ -299,6 +313,13 @@ async function checkPreload() {
       assert.deepEqual(value, { ready: true, save: { error: "fixture" }, cancel: null }[name]);
     }
   }
+  // receiptPdf.bytes() must decode base64 string (and envelope) instead of zero-filling via Uint8Array.from(string).
+  const receiptB64 = load(receiptEntry, { reply: () => ({ value: "JVBERi0=" }) });
+  const decodedB64 = await receiptB64.window.receiptPdf.bytes();
+  assert.equal(Object.prototype.toString.call(decodedB64), "[object Uint8Array]");
+  assert.deepEqual(Array.from(decodedB64), [37, 80, 68, 70, 45]);
+  const receiptBad = load(receiptEntry, { reply: () => ({ value: "!!!not-base64!!!" }) });
+  await assert.rejects(receiptBad.window.receiptPdf.bytes(), /Invalid base64 attachment payload/);
   const smoke = load(entry, { smoke: true });
   smoke.events.get("load")();
   await new Promise(resolve => setImmediate(resolve));

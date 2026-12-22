@@ -1074,9 +1074,11 @@ impl LiveProfile {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn close_reader(&self) {
+    pub fn close_reader(&self, generation: Option<u64>) {
         self.core.close_reader();
-        self.core.close_window(WindowKey::Reader(1));
+        if let Some(gen_id) = generation {
+            self.core.close_window(WindowKey::Reader(gen_id));
+        }
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -2082,7 +2084,7 @@ mod tests {
         assert!(live.take_arrange_reader_pair_request());
         assert!(!live.take_arrange_reader_pair_request());
 
-        live.close_reader();
+        live.close_reader(Some(1));
         let after_close = live.reply_for_key(
             WindowKey::Main,
             &json!({ "operation": "invoke", "channel": "reader:arrangePair" }),
@@ -2123,6 +2125,44 @@ mod tests {
             !smoke_dir.path().join(MAIL_DB).exists(),
             "--live-profile --smoke must keep live_sqlite == false without creating mail.sqlite"
         );
+    }
+
+    #[test]
+    fn close_reader_scopes_teardown_by_generation_and_closes_receipt_and_ai_setup() {
+        let dir = temp_profile();
+        let live = LiveProfile::new(dir.path().to_owned()).unwrap();
+
+        let sub1 = live.reply_for_key(
+            WindowKey::Reader(1),
+            &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+        );
+        assert!(sub1["value"]["subscriptionId"].is_u64());
+        let sub2 = live.reply_for_key(
+            WindowKey::Reader(2),
+            &json!({ "operation": "subscribe", "channel": "mail:emailsUpdated" }),
+        );
+        assert!(sub2["value"]["subscriptionId"].is_u64());
+
+        // Closing Reader generation 1 must not dispose generation 2's session.
+        live.close_reader(Some(1));
+        assert!(!live.close_window(WindowKey::Reader(1)));
+        assert!(live.close_window(WindowKey::Reader(2)));
+        assert!(!live.close_window(WindowKey::Reader(2)));
+
+        // ReceiptPdf(gen) and AiSetup windows are cleanly closed via close_window.
+        let _ = live.reply_for_key(
+            WindowKey::ReceiptPdf(7),
+            &json!({ "operation": "invoke", "channel": "receipt-pdf:ready" }),
+        );
+        assert!(live.close_window(WindowKey::ReceiptPdf(7)));
+        assert!(!live.close_window(WindowKey::ReceiptPdf(7)));
+
+        let _ = live.reply_for_key(
+            WindowKey::AiSetup,
+            &json!({ "operation": "invoke", "channel": "host:aiGetConfig" }),
+        );
+        assert!(live.close_window(WindowKey::AiSetup));
+        assert!(!live.close_window(WindowKey::AiSetup));
     }
 }
 
