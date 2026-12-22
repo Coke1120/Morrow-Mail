@@ -16323,3 +16323,604 @@ fn instant_open_s1_open_surface_respects_explicit_surface_over_include_thread() 
         super::OpenSurface::ComposeFull
     );
 }
+
+#[test]
+fn instant_open_s3_inbox_sync_warms_up_to_four_before_secondary_folders() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let events_srv = Arc::clone(&events);
+
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut rd = BufReader::new(stream.try_clone().unwrap());
+                    let mut wr = stream;
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                    let _ = wr.flush();
+                    let mut line = String::new();
+                    let mut current_folder = String::new();
+                    while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                        let t = line.trim();
+                        let tag = t.split_whitespace().next().unwrap_or("A001");
+                        let upper = t.to_ascii_uppercase();
+                        if upper.contains("CAPABILITY") {
+                            let _ = wr.write_all(
+                                format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n").as_bytes(),
+                            );
+                        } else if upper.contains("LOGIN") {
+                            let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                        } else if upper.contains(" LIST ") {
+                            let _ = wr.write_all(
+                                format!(
+                                    "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+                                     * LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"\r\n\
+                                     {tag} OK list\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("SELECT ") {
+                            current_folder = if upper.contains("ARCHIVE") {
+                                "Archive".to_owned()
+                            } else {
+                                "INBOX".to_owned()
+                            };
+                            events_srv
+                                .lock()
+                                .unwrap()
+                                .push(format!("SELECT:{current_folder}"));
+                            let exists = if current_folder == "INBOX" { 6 } else { 1 };
+                            let _ = wr.write_all(
+                                format!(
+                                    "* {exists} EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK select\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("UID SEARCH") {
+                            if current_folder == "INBOX" {
+                                let _ = wr.write_all(
+                                    format!("* SEARCH 101 102 103 104 105 106\r\n{tag} OK search\r\n")
+                                        .as_bytes(),
+                                );
+                            } else {
+                                let _ = wr.write_all(
+                                    format!("* SEARCH 201\r\n{tag} OK search\r\n").as_bytes(),
+                                );
+                            }
+                        } else if upper.contains("UID FETCH") && upper.contains("RFC822.SIZE)") {
+                            let _ = wr.write_all(format!("{tag} OK size\r\n").as_bytes());
+                        } else if upper.contains("UID FETCH") && upper.contains("BODY.PEEK[]") {
+                            let uid: i64 = upper
+                                .split("UID FETCH ")
+                                .nth(1)
+                                .and_then(|rest| rest.split_whitespace().next())
+                                .and_then(|tok| tok.parse().ok())
+                                .unwrap_or(0);
+                            events_srv
+                                .lock()
+                                .unwrap()
+                                .push(format!("BODY_PEEK:{uid}"));
+                            let raw = format!(
+                                "From: Alice <alice@example.test>\r\n\
+                                 To: user@example.test\r\n\
+                                 Subject: Warmed {uid}\r\n\
+                                 Content-Type: text/plain; charset=utf-8\r\n\r\n\
+                                 Body for {uid}\r\n"
+                            );
+                            let _ = wr.write_all(
+                                format!(
+                                    "* 1 FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{raw})\r\n{tag} OK fetch\r\n",
+                                    raw.len()
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("UID FETCH") {
+                            let _ = wr.write_all(format!("{tag} OK fetch\r\n").as_bytes());
+                        } else if upper.contains("LOGOUT") {
+                            let _ = wr.write_all(format!("* BYE\r\n{tag} OK logout\r\n").as_bytes());
+                            let _ = wr.flush();
+                            break;
+                        } else {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes());
+                        }
+                        let _ = wr.flush();
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_instant_open_imap_db(
+        dir.path(),
+        &mut effects,
+        "acct-s3-warm",
+        port,
+        "INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+           ('acct-s3-warm', 'Archive', 'Archive', 'archive', 77);
+         INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, from_addr, to_json, subject, snippet, text_body, html_body, body_complete, unread, is_draft, draft_pending, body_retry_blocked, date_iso, list_sort_ts) VALUES
+           ('m-101', 'acct-s3-warm', 'INBOX', 101, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S101', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T01:00:00Z', 1766365200000),
+           ('m-102', 'acct-s3-warm', 'INBOX', 102, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S102', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T02:00:00Z', 1766368800000),
+           ('m-103', 'acct-s3-warm', 'INBOX', 103, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S103', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T03:00:00Z', 1766372400000),
+           ('m-104', 'acct-s3-warm', 'INBOX', 104, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S104', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T04:00:00Z', 1766376000000),
+           ('m-105', 'acct-s3-warm', 'INBOX', 105, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S105', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T05:00:00Z', 1766379600000),
+           ('m-106', 'acct-s3-warm', 'INBOX', 106, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S106', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T06:00:00Z', 1766383200000),
+           ('m-201', 'acct-s3-warm', 'Archive', 201, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S201', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T00:00:00Z', 1766361600000);",
+    );
+
+    let core = LiveCore::new(dir.path().to_path_buf(), effects).unwrap();
+    let sub = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:bodyUpdated" }),
+    );
+    assert!(sub["value"]["subscriptionId"].is_u64(), "{sub}");
+    core.with_state(|state| {
+        let bg = state.bg_accounts.entry("acct-s3-warm".to_owned()).or_default();
+        bg.healthy = true;
+        bg.last_poll_at_ms = 0; // folder_due = true
+        bg.folder_cursor = 0;
+        bg.idle_requested_inbox = true;
+    });
+
+    let _ = super::handlers::run_background_sync_tick(&core);
+
+    let log = events.lock().unwrap().clone();
+    let archive_pos = log
+        .iter()
+        .position(|e| e == "SELECT:Archive")
+        .expect("expected Archive folder to be synced in tick");
+    let before_archive_fetches: Vec<String> = log[..archive_pos]
+        .iter()
+        .filter(|e| e.starts_with("BODY_PEEK:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        before_archive_fetches,
+        vec![
+            "BODY_PEEK:106",
+            "BODY_PEEK:105",
+            "BODY_PEEK:104",
+            "BODY_PEEK:103",
+        ],
+        "INBOX micro-warmup must fetch top 4 newest bodies before secondary Archive sync: {log:?}"
+    );
+
+    // Broadcasted mail:bodyUpdated events must remain availability-only (no embedded email payload).
+    let mut body_updated_ids = Vec::new();
+    for (_, evs) in core.drain_all_events() {
+        for ev in evs {
+            if ev["channel"] == "mail:bodyUpdated" {
+                assert!(
+                    ev["payload"].get("email").is_none(),
+                    "mail:bodyUpdated must be availability-only: {ev}"
+                );
+                assert_eq!(ev["payload"]["bodyComplete"], true, "{ev}");
+                assert_eq!(ev["payload"]["bodyWarning"], "", "{ev}");
+                if let Some(id) = ev["payload"]["emailId"].as_str() {
+                    body_updated_ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    for id in ["m-106", "m-105", "m-104", "m-103"] {
+        assert!(
+            body_updated_ids.iter().any(|seen| seen == id),
+            "expected mail:bodyUpdated for {id}, saw {body_updated_ids:?}"
+        );
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn instant_open_s3_list_from_cache_scope_switch_debounces_wake_and_respects_offline() {
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok(_) => {
+                    accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_instant_open_imap_db(
+        dir.path(),
+        &mut effects,
+        "acct-s3-deb",
+        port,
+        "INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+           ('acct-s3-deb', 'Archive', 'Archive', 'archive', 77),
+           ('acct-s3-deb', 'Projects', 'Projects', '', 77),
+           ('acct-s3-deb', 'Trash', 'Trash', 'trash', 77);
+         INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, from_addr, to_json, subject, snippet, text_body, html_body, body_complete, unread, is_draft, draft_pending, body_retry_blocked, date_iso, list_sort_ts) VALUES
+           ('m-in-1', 'acct-s3-deb', 'INBOX', 1, 77, 'a@ex.test', '[\"u@ex.test\"]', 'In1', 's', 'full', '', 1, 0, 0, 0, 0, '2026-12-22T01:00:00Z', 1766365200000),
+           ('m-ar-1', 'acct-s3-deb', 'Archive', 2, 77, 'a@ex.test', '[\"u@ex.test\"]', 'Ar1', 's', '', '', 0, 1, 0, 0, 0, '2026-12-22T02:00:00Z', 1766368800000),
+           ('m-pr-1', 'acct-s3-deb', 'Projects', 3, 77, 'a@ex.test', '[\"u@ex.test\"]', 'Pr1', 's', '', '', 0, 1, 0, 0, 0, '2026-12-22T03:00:00Z', 1766372400000),
+           ('m-tr-1', 'acct-s3-deb', 'Trash', 4, 77, 'a@ex.test', '[\"u@ex.test\"]', 'Tr1', 's', '', '', 0, 1, 0, 0, 0, '2026-12-22T04:00:00Z', 1766376000000);",
+    );
+
+    let core = LiveCore::new(dir.path().to_path_buf(), effects).unwrap();
+    let far_future = u64::MAX / 4;
+    let reset_bg = |core: &LiveCore<TestEffects>, folder: &str| {
+        core.with_state(|state| {
+            state.active_scope = Some(("acct-s3-deb".to_owned(), folder.to_owned()));
+            let bg = state.bg_accounts.entry("acct-s3-deb".to_owned()).or_default();
+            bg.healthy = true;
+            bg.last_poll_at_ms = u64::MAX / 4;
+            bg.body_caught_up = true;
+            bg.next_body_fill_at_ms = far_future;
+        });
+    };
+
+    // 1. Offline: scope switch must NOT wake body fill and must do 0 network calls.
+    reset_bg(&core, "INBOX");
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": false } }),
+    );
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "acct-s3-deb", "folderId": "Archive", "limit": 20, "offset": 0 }
+        }),
+    );
+    core.with_state(|state| {
+        let bg = &state.bg_accounts["acct-s3-deb"];
+        assert!(bg.body_caught_up, "offline scope switch must not wake body fill");
+        assert_eq!(bg.next_body_fill_at_ms, far_future);
+    });
+    assert!(super::handlers::run_background_sync_tick(&core).is_none());
+    assert_eq!(accept_count.load(Ordering::SeqCst), 0, "offline must make 0 network requests");
+
+    // 2. Online: switching to Trash (excluded) does NOT wake; switching to Archive DOES wake.
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+    );
+    reset_bg(&core, "INBOX");
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "acct-s3-deb", "folderId": "Trash", "limit": 20, "offset": 0 }
+        }),
+    );
+    core.with_state(|state| {
+        let bg = &state.bg_accounts["acct-s3-deb"];
+        assert!(bg.body_caught_up, "Trash folder must not trigger scope warmup wake");
+    });
+
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "acct-s3-deb", "folderId": "Archive", "limit": 20, "offset": 0 }
+        }),
+    );
+    core.with_state(|state| {
+        let bg = &state.bg_accounts["acct-s3-deb"];
+        assert!(!bg.body_caught_up, "Archive switch must clear body_caught_up");
+        assert_eq!(bg.next_body_fill_at_ms, 0, "Archive switch must zero next_body_fill_at_ms");
+    });
+
+    // 3. Rapid switch within 400 ms must be debounced (no second wake).
+    reset_bg(&core, "Archive");
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "acct-s3-deb", "folderId": "Projects", "limit": 20, "offset": 0 }
+        }),
+    );
+    core.with_state(|state| {
+        let bg = &state.bg_accounts["acct-s3-deb"];
+        assert!(bg.body_caught_up, "rapid switch within 400ms must be debounced");
+        assert_eq!(bg.next_body_fill_at_ms, far_future);
+    });
+
+    // 4. After >= 400 ms, switching scope wakes again.
+    std::thread::sleep(Duration::from_millis(450));
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "acct-s3-deb", "folderId": "Archive", "limit": 20, "offset": 0 }
+        }),
+    );
+    core.with_state(|state| {
+        let bg = &state.bg_accounts["acct-s3-deb"];
+        assert!(!bg.body_caught_up, "switch after >=400ms must wake again");
+        assert_eq!(bg.next_body_fill_at_ms, 0);
+    });
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let warmup_started = Arc::new(AtomicBool::new(false));
+    let warmup_started_srv = Arc::clone(&warmup_started);
+    let fg_entered = Arc::new(AtomicBool::new(false));
+    let fg_entered_srv = Arc::clone(&fg_entered);
+    let bg_done = Arc::new(AtomicBool::new(false));
+    let bg_done_srv = Arc::clone(&bg_done);
+    let bg_fetches = Arc::new(AtomicUsize::new(0));
+    let bg_fetches_srv = Arc::clone(&bg_fetches);
+    let archive_synced = Arc::new(AtomicBool::new(false));
+    let archive_synced_srv = Arc::clone(&archive_synced);
+
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let stop_conn = Arc::clone(&stop_srv);
+                    let warmup_started_c = Arc::clone(&warmup_started_srv);
+                    let fg_entered_c = Arc::clone(&fg_entered_srv);
+                    let bg_done_c = Arc::clone(&bg_done_srv);
+                    let bg_fetches_c = Arc::clone(&bg_fetches_srv);
+                    let archive_synced_c = Arc::clone(&archive_synced_srv);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let mut rd = BufReader::new(stream.try_clone().unwrap());
+                        let mut wr = stream;
+                        let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                        let _ = wr.flush();
+                        let mut line = String::new();
+                        let mut current_folder = String::new();
+                        while !stop_conn.load(Ordering::SeqCst)
+                            && rd.read_line(&mut line).unwrap_or(0) > 0
+                        {
+                            let t = line.trim();
+                            let tag = t.split_whitespace().next().unwrap_or("A001");
+                            let upper = t.to_ascii_uppercase();
+                            if upper.contains("CAPABILITY") {
+                                let _ = wr.write_all(
+                                    format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n")
+                                        .as_bytes(),
+                                );
+                            } else if upper.contains("LOGIN") {
+                                let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                            } else if upper.contains(" LIST ") {
+                                let _ = wr.write_all(
+                                    format!(
+                                        "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+                                         * LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"\r\n\
+                                         {tag} OK list\r\n"
+                                    )
+                                    .as_bytes(),
+                                );
+                            } else if upper.contains("SELECT ") {
+                                current_folder = if upper.contains("ARCHIVE") {
+                                    archive_synced_c.store(true, Ordering::SeqCst);
+                                    "Archive".to_owned()
+                                } else {
+                                    "INBOX".to_owned()
+                                };
+                                let _ = wr.write_all(
+                                    format!(
+                                        "* 7 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK select\r\n"
+                                    )
+                                    .as_bytes(),
+                                );
+                            } else if upper.contains("UID SEARCH") {
+                                if current_folder == "INBOX" {
+                                    let _ = wr.write_all(
+                                        format!(
+                                            "* SEARCH 101 102 103 104 105 106 301\r\n{tag} OK search\r\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                } else {
+                                    let _ = wr.write_all(
+                                        format!("* SEARCH 201\r\n{tag} OK search\r\n").as_bytes(),
+                                    );
+                                }
+                            } else if upper.contains("UID FETCH") && upper.contains("RFC822.SIZE)")
+                            {
+                                let _ = wr.write_all(format!("{tag} OK size\r\n").as_bytes());
+                            } else if upper.contains("UID FETCH") && upper.contains("BODY.PEEK[]") {
+                                let uid: i64 = upper
+                                    .split("UID FETCH ")
+                                    .nth(1)
+                                    .and_then(|rest| rest.split_whitespace().next())
+                                    .and_then(|tok| tok.parse().ok())
+                                    .unwrap_or(0);
+                                if uid != 301 {
+                                    bg_fetches_c.fetch_add(1, Ordering::SeqCst);
+                                    warmup_started_c.store(true, Ordering::SeqCst);
+                                    // Hold the 1st warmup item until foreground mail:openEmail is actively fetching (so should_yield() is true when item 1 returns).
+                                    let wait_deadline =
+                                        std::time::Instant::now() + Duration::from_secs(5);
+                                    while !fg_entered_c.load(Ordering::SeqCst)
+                                        && !stop_conn.load(Ordering::SeqCst)
+                                        && std::time::Instant::now() < wait_deadline
+                                    {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                } else {
+                                    fg_entered_c.store(true, Ordering::SeqCst);
+                                    // Keep foreground open active until bg_handle finishes yielding after item 1, avoiding scheduler-dependent races on slow CI runners.
+                                    let wait_deadline =
+                                        std::time::Instant::now() + Duration::from_secs(5);
+                                    while !bg_done_c.load(Ordering::SeqCst)
+                                        && !stop_conn.load(Ordering::SeqCst)
+                                        && std::time::Instant::now() < wait_deadline
+                                    {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                }
+                                let raw = format!(
+                                    "From: Alice <alice@example.test>\r\n\
+                                     To: user@example.test\r\n\
+                                     Subject: Msg {uid}\r\n\
+                                     Content-Type: text/plain; charset=utf-8\r\n\r\n\
+                                     Full body {uid}\r\n"
+                                );
+                                let _ = wr.write_all(
+                                    format!(
+                                        "* 1 FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{raw})\r\n{tag} OK fetch\r\n",
+                                        raw.len()
+                                    )
+                                    .as_bytes(),
+                                );
+                            } else if upper.contains("UID FETCH") {
+                                let _ = wr.write_all(format!("{tag} OK fetch\r\n").as_bytes());
+                            } else if upper.contains("LOGOUT") {
+                                let _ =
+                                    wr.write_all(format!("* BYE\r\n{tag} OK logout\r\n").as_bytes());
+                                let _ = wr.flush();
+                                break;
+                            } else {
+                                let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes());
+                            }
+                            let _ = wr.flush();
+                            line.clear();
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_instant_open_imap_db(
+        dir.path(),
+        &mut effects,
+        "acct-s3-fg",
+        port,
+        "INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+           ('acct-s3-fg', 'Archive', 'Archive', 'archive', 77);
+         INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, from_addr, to_json, subject, snippet, text_body, html_body, body_complete, unread, is_draft, draft_pending, body_retry_blocked, date_iso, list_sort_ts) VALUES
+           ('m-101', 'acct-s3-fg', 'INBOX', 101, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S101', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T01:00:00Z', 1766365200000),
+           ('m-102', 'acct-s3-fg', 'INBOX', 102, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S102', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T02:00:00Z', 1766368800000),
+           ('m-103', 'acct-s3-fg', 'INBOX', 103, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S103', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T03:00:00Z', 1766372400000),
+           ('m-104', 'acct-s3-fg', 'INBOX', 104, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S104', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T04:00:00Z', 1766376000000),
+           ('m-105', 'acct-s3-fg', 'INBOX', 105, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S105', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T05:00:00Z', 1766379600000),
+           ('m-106', 'acct-s3-fg', 'INBOX', 106, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S106', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T06:00:00Z', 1766383200000),
+           ('m-fg',  'acct-s3-fg', 'INBOX', 301, 77, 'a@ex.test', '[\"u@ex.test\"]', 'FG',   'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T00:30:00Z', 1766363400000),
+           ('m-201', 'acct-s3-fg', 'Archive', 201, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S201', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T00:00:00Z', 1766361600000);",
+    );
+
+    let core = Arc::new(LiveCore::new(dir.path().to_path_buf(), effects).unwrap());
+    core.with_state(|state| {
+        let bg = state.bg_accounts.entry("acct-s3-fg".to_owned()).or_default();
+        bg.healthy = true;
+        bg.last_poll_at_ms = 0;
+        bg.folder_cursor = 0;
+        bg.idle_requested_inbox = true;
+    });
+
+    let bg_core = Arc::clone(&core);
+    let bg_done_bg = Arc::clone(&bg_done);
+    let bg_handle = std::thread::spawn(move || {
+        let _ = super::handlers::run_background_sync_tick(&bg_core);
+        bg_done_bg.store(true, Ordering::SeqCst);
+    });
+
+    // Wait until post-INBOX micro-warmup begins (before Archive is synced).
+    let wait_start = std::time::Instant::now();
+    while !warmup_started.load(Ordering::SeqCst)
+        && wait_start.elapsed() < Duration::from_secs(10)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        warmup_started.load(Ordering::SeqCst),
+        "expected post-INBOX micro-warmup to start"
+    );
+    assert!(
+        !archive_synced.load(Ordering::SeqCst),
+        "micro-warmup must start before secondary Archive sync"
+    );
+
+    // Foreground mail:openEmail must preempt and complete immediately, and micro-warmup must yield.
+    let fg_reply = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": {
+                "emailId": "m-fg",
+                "accountId": "acct-s3-fg",
+                "includeThread": false
+            }
+        }),
+    );
+    assert_eq!(fg_reply["value"]["success"], true, "{fg_reply}");
+    assert_eq!(fg_reply["value"]["data"]["email"]["bodyComplete"], true, "{fg_reply}");
+
+    bg_handle.join().unwrap();
+    assert_eq!(
+        bg_fetches.load(Ordering::SeqCst),
+        1,
+        "micro-warmup must yield immediately after item 1 on foreground mail:openEmail"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}

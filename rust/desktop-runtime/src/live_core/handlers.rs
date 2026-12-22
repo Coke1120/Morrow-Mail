@@ -892,12 +892,18 @@ fn reply_main<E: PlatformEffects>(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("INBOX")
                 .to_owned();
+            let mut scope_changed = false;
             if !account_id.is_empty() && account_id != "*" {
                 core.with_state(|state| {
-                    state.active_scope = Some((account_id.clone(), folder_id.clone()));
+                    let next_scope = Some((account_id.clone(), folder_id.clone()));
+                    if state.active_scope != next_scope {
+                        scope_changed = true;
+                        state.active_scope = next_scope;
+                    }
                 });
             }
             let mut db_sync_snapshot: Option<Value> = None;
+            let mut has_recent_incomplete = false;
             let res = core.with_cancellable_mail_db(
                 QueryLane::List,
                 gen,
@@ -913,6 +919,14 @@ fn reply_main<E: PlatformEffects>(
                 |cached| {
                     let data = db::handle_list_from_cache_with_db(cached, payload)?;
                     if !account_id.is_empty() && data.get("interrupted") != Some(&json!(true)) {
+                        if scope_changed && morrow_mail_engine::transport::is_online() {
+                            has_recent_incomplete = db::has_recent_incomplete_in_folder(
+                                &cached.conn,
+                                &account_id,
+                                &folder_id,
+                                BG_SCOPE_WARMUP_LOOKAHEAD,
+                            );
+                        }
                         if let Some((acct_lbl, fld_lbl, synced_at)) =
                             db::read_sync_scope_labels_and_synced_at(
                                 &cached.conn,
@@ -935,6 +949,35 @@ fn reply_main<E: PlatformEffects>(
                     Ok(data)
                 },
             );
+            if scope_changed
+                && has_recent_incomplete
+                && morrow_mail_engine::transport::is_online()
+                && res
+                    .as_ref()
+                    .is_ok_and(|data| data.get("interrupted") != Some(&json!(true)))
+            {
+                let now_ms = now_epoch_ms();
+                let eligible = core.with_state(|state| {
+                    state
+                        .bg_accounts
+                        .get(&account_id)
+                        .is_none_or(|entry| !entry.needs_auth && entry.paused_until_ms <= now_ms)
+                });
+                if eligible && claim_scope_warmup_debounce(core, &account_id, now_ms) {
+                    let should_wake = core.with_state(|state| {
+                        let entry = state.bg_accounts.entry(account_id.clone()).or_default();
+                        if entry.needs_auth || entry.paused_until_ms > now_ms {
+                            return false;
+                        }
+                        entry.body_caught_up = false;
+                        entry.next_body_fill_at_ms = 0;
+                        true
+                    });
+                    if should_wake {
+                        core.notify_bg_sync_wake();
+                    }
+                }
+            }
             let res = res.map(|mut data| {
                 if !account_id.is_empty() && data.get("interrupted") != Some(&json!(true)) {
                     let scope_key = sync_scope_key(&account_id, &folder_id);
@@ -1508,6 +1551,7 @@ fn purge_removed_account_sync_memory<E: PlatformEffects>(core: &LiveCore<E>, acc
     if account_id.is_empty() || account_id == "*" {
         return;
     }
+    clear_scope_warmup_debounce(core, account_id);
     core.with_state(|state| purge_removed_account_sync_state(state, account_id));
 }
 
@@ -7400,10 +7444,52 @@ fn read_syncable_accounts_and_folders_checked<E: PlatformEffects>(
 }
 
 const BG_BODY_BATCH_MAX: usize = 8;
+const BG_FIRST_SCREEN_WARMUP_BATCH_MAX: usize = 4;
+const BG_SCOPE_WARMUP_DEBOUNCE_MS: u64 = 400;
+const BG_SCOPE_WARMUP_LOOKAHEAD: usize = 20;
 const BG_BODY_BATCH_DELAY_MS: u64 = 2_500;
 const BG_BODY_BATCH_DELAY_LOOPBACK_MS: u64 = 25;
 const BG_BODY_TRANSIENT_COOLDOWN_MS: u64 = 60_000;
 const BG_BODY_FAILURE_CACHE_CAP: usize = 512;
+
+type ScopeWarmupKey = (usize, std::path::PathBuf, String);
+
+static BG_SCOPE_WARMUP_MS: std::sync::LazyLock<std::sync::Mutex<HashMap<ScopeWarmupKey, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn scope_warmup_key<E: PlatformEffects>(core: &LiveCore<E>, account_id: &str) -> ScopeWarmupKey {
+    (
+        std::sync::Arc::as_ptr(&core.state) as usize,
+        core.directory.clone(),
+        account_id.to_owned(),
+    )
+}
+
+fn claim_scope_warmup_debounce<E: PlatformEffects>(
+    core: &LiveCore<E>,
+    account_id: &str,
+    now_ms: u64,
+) -> bool {
+    let key = scope_warmup_key(core, account_id);
+    let mut map = BG_SCOPE_WARMUP_MS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(&last_ms) = map.get(&key) {
+        if now_ms.saturating_sub(last_ms) < BG_SCOPE_WARMUP_DEBOUNCE_MS {
+            return false;
+        }
+    }
+    map.insert(key, now_ms);
+    true
+}
+
+fn clear_scope_warmup_debounce<E: PlatformEffects>(core: &LiveCore<E>, account_id: &str) {
+    let key = scope_warmup_key(core, account_id);
+    let mut map = BG_SCOPE_WARMUP_MS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.remove(&key);
+}
 
 #[derive(Default)]
 struct BgAccountCancelState {
@@ -7516,6 +7602,7 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
     open_folder: Option<&str>,
     should_yield: &F,
     started_gen: u64,
+    max_batch: usize,
 ) {
     let now_body_ms = now_epoch_ms();
     let is_cancelled = || is_bg_account_cancelled(core, account_id, started_gen);
@@ -7579,7 +7666,7 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
                             horizon_now_ms,
                             cooldown_now_ms: now_body_ms,
                             cooldown_map: &cooldown_map,
-                            max_batch: BG_BODY_BATCH_MAX,
+                            max_batch,
                         },
                     )
                 } else {
@@ -8064,6 +8151,46 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
                     had_error = true;
                     break;
                 }
+                let is_primary_folder = folder.eq_ignore_ascii_case("INBOX")
+                    || open_folder.is_some_and(|of| of == folder);
+                if visited == 1 && is_primary_folder && !should_yield() {
+                    let warmup_folder = open_folder.or(Some(folder.as_str()));
+                    let warmup_now_ms = now_epoch_ms();
+                    let can_warmup = !is_bg_account_cancelled(core, &acct.id, bg_gen)
+                        && mail_account_exists(core, &acct.id)
+                        && core.with_state(|state| {
+                            let entry = state.bg_accounts.entry(acct.id.clone()).or_default();
+                            !entry.needs_auth
+                                && entry.paused_until_ms <= warmup_now_ms
+                                && entry.backoff_until_ms <= warmup_now_ms
+                                && !entry.body_caught_up
+                                && warmup_now_ms >= entry.next_body_fill_at_ms
+                        });
+                    if can_warmup && !should_yield() {
+                        run_background_body_fill_batch(
+                            core,
+                            &acct.id,
+                            warmup_folder,
+                            &should_yield,
+                            bg_gen,
+                            BG_FIRST_SCREEN_WARMUP_BATCH_MAX,
+                        );
+                        let after_warmup_ms = now_epoch_ms();
+                        let stop_after_warmup = is_bg_account_cancelled(core, &acct.id, bg_gen)
+                            || !mail_account_exists(core, &acct.id)
+                            || core.with_state(|state| {
+                                state.bg_accounts.get(&acct.id).is_some_and(|entry| {
+                                    entry.needs_auth
+                                        || entry.paused_until_ms > after_warmup_ms
+                                        || entry.backoff_until_ms > after_warmup_ms
+                                })
+                            });
+                        if stop_after_warmup {
+                            had_error = true;
+                            break;
+                        }
+                    }
+                }
             }
 
             let after_folder_ms = now_epoch_ms();
@@ -8107,7 +8234,14 @@ pub(crate) fn run_background_sync_tick<E: PlatformEffects>(core: &LiveCore<E>) -
                     && body_check_ms >= entry.next_body_fill_at_ms
             });
             if can_run_body_fill && !should_yield() {
-                run_background_body_fill_batch(core, &acct.id, open_folder, &should_yield, bg_gen);
+                run_background_body_fill_batch(
+                    core,
+                    &acct.id,
+                    open_folder,
+                    &should_yield,
+                    bg_gen,
+                    BG_BODY_BATCH_MAX,
+                );
             }
         }
 
