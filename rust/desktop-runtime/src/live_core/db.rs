@@ -4791,10 +4791,16 @@ pub(crate) fn handle_list_from_cache_with_db(
     if let Some(kind) = attachment_kind {
         if cols.has_attachments_json {
             let pk = push_param(&mut bindings, kind.as_key().to_owned().into());
-            if kind == AttachmentKindFilter::All && cols.has_has_attachments {
-                where_parts.push(format!(
-                    "((has_attachments = 1 AND morrow_not_only_inline_attachments(attachments_json) = 1) OR morrow_has_attachment_kind(attachments_json, {pk}) = 1)"
-                ));
+            if cols.has_has_attachments {
+                if kind == AttachmentKindFilter::All {
+                    where_parts.push(format!(
+                        "has_attachments = 1 AND (morrow_not_only_inline_attachments(attachments_json) = 1 OR morrow_has_attachment_kind(attachments_json, {pk}) = 1)"
+                    ));
+                } else {
+                    where_parts.push(format!(
+                        "has_attachments = 1 AND morrow_has_attachment_kind(attachments_json, {pk}) = 1"
+                    ));
+                }
             } else {
                 where_parts.push(format!(
                     "morrow_has_attachment_kind(attachments_json, {pk}) = 1"
@@ -4930,9 +4936,15 @@ pub(crate) fn handle_list_from_cache_with_db(
             "morrow_list_matches(subject, from_addr, snippet, {pn}) = 1"
         )];
         if cols.has_attachments_json {
-            or_terms.push(format!(
-                "morrow_attachment_name_matches(attachments_json, {pn}) = 1"
-            ));
+            if cols.has_has_attachments {
+                or_terms.push(format!(
+                    "(has_attachments = 1 AND morrow_attachment_name_matches(attachments_json, {pn}) = 1)"
+                ));
+            } else {
+                or_terms.push(format!(
+                    "morrow_attachment_name_matches(attachments_json, {pn}) = 1"
+                ));
+            }
         }
         if cols.has_to_json {
             if is_drafts_scope {
@@ -5445,19 +5457,34 @@ fn handle_search_inner(
                 row.get::<_, i64>(0).map(|n| n as u64)
             })
         };
-        if let Some(planned) = build_query(&options, count)
+        if let Some(mut planned) = build_query(&options, count)
             .map_err(|err| map_db_err(err, "search_index", "Search index query failed."))?
         {
+            let fts_att_filtered = inject_attachment_filter_into_fts_query(
+                &mut planned,
+                cols,
+                req.filter_attachments,
+                attachment_kind,
+            );
             let mut id_stmt = tx
                 .prepare_cached(&planned.sql)
                 .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?;
-            let collected = id_stmt
+            let mut collected = id_stmt
                 .query_map(params_from_iter(&planned.bindings), |row| {
                     row.get::<_, String>(0)
                 })
                 .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|err| map_db_err(err, "search_index", "Search query failed."))?;
+            if !fts_att_filtered && (req.filter_attachments || attachment_kind.is_some()) {
+                filter_search_ids_by_attachments(
+                    &tx,
+                    cols,
+                    &mut collected,
+                    req.filter_attachments,
+                    attachment_kind,
+                )?;
+            }
             collected
         } else {
             Vec::new()
@@ -5488,6 +5515,8 @@ fn handle_search_inner(
             &search_terms,
             exclude_indexed,
             dirty_ids,
+            req.filter_attachments,
+            attachment_kind,
             limit as i64,
         )?;
         merge_fallback_search_ids(
@@ -5526,6 +5555,8 @@ fn handle_search_inner(
                 &search_terms,
                 false,
                 &[],
+                req.filter_attachments,
+                attachment_kind,
                 100,
             )?;
             merge_fallback_search_ids(
@@ -5561,15 +5592,6 @@ fn handle_search_inner(
             &options,
             &search_terms,
             limit,
-        )?;
-    }
-    if req.filter_attachments || attachment_kind.is_some() {
-        filter_search_ids_by_attachments(
-            &tx,
-            cols,
-            &mut ids,
-            req.filter_attachments,
-            attachment_kind,
         )?;
     }
     if ids.is_empty() {
@@ -6281,6 +6303,8 @@ fn like_fallback_ids(
     terms: &[&str],
     exclude_indexed: bool,
     dirty_ids: &[String],
+    filter_attachments: bool,
+    attachment_kind: Option<AttachmentKindFilter>,
     limit: i64,
 ) -> Result<Vec<String>, Value> {
     #[cfg(test)]
@@ -6349,6 +6373,16 @@ fn like_fallback_ids(
         filters.push(
             "EXISTS (SELECT 1 FROM main.accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)"
                 .to_owned(),
+        );
+    }
+    if filter_attachments || attachment_kind.is_some() {
+        push_attachment_filter_clause(
+            &mut filters,
+            &mut bindings,
+            cols,
+            filter_attachments,
+            attachment_kind,
+            "m.",
         );
     }
 
@@ -6435,9 +6469,15 @@ fn like_fallback_ids(
         }
         if cols.has_attachments_json {
             let p_att = push_param(&mut bindings, fold_nfc_lower(terms[term_idx]).into());
-            all_branches.push(format!(
-                "morrow_attachment_name_matches(COALESCE(m.attachments_json, '[]'), {p_att}) = 1"
-            ));
+            if cols.has_has_attachments {
+                all_branches.push(format!(
+                    "(m.has_attachments = 1 AND morrow_attachment_name_matches(COALESCE(m.attachments_json, '[]'), {p_att}) = 1)"
+                ));
+            } else {
+                all_branches.push(format!(
+                    "morrow_attachment_name_matches(COALESCE(m.attachments_json, '[]'), {p_att}) = 1"
+                ));
+            }
         }
         filters.push(format!("({})", all_branches.join(" OR ")));
         if options.sort.is_none() {
@@ -6498,10 +6538,16 @@ fn push_attachment_filter_clause(
     if let Some(kind) = attachment_kind {
         if cols.has_attachments_json {
             let pk = push_param(bindings, kind.as_key().to_owned().into());
-            if kind == AttachmentKindFilter::All && cols.has_has_attachments {
-                filters.push(format!(
-                    "(({table_prefix}has_attachments = 1 AND morrow_not_only_inline_attachments({table_prefix}attachments_json) = 1) OR morrow_has_attachment_kind({table_prefix}attachments_json, {pk}) = 1)"
-                ));
+            if cols.has_has_attachments {
+                if kind == AttachmentKindFilter::All {
+                    filters.push(format!(
+                        "{table_prefix}has_attachments = 1 AND (morrow_not_only_inline_attachments({table_prefix}attachments_json) = 1 OR morrow_has_attachment_kind({table_prefix}attachments_json, {pk}) = 1)"
+                    ));
+                } else {
+                    filters.push(format!(
+                        "{table_prefix}has_attachments = 1 AND morrow_has_attachment_kind({table_prefix}attachments_json, {pk}) = 1"
+                    ));
+                }
             } else {
                 filters.push(format!(
                     "morrow_has_attachment_kind({table_prefix}attachments_json, {pk}) = 1"
@@ -6523,6 +6569,69 @@ fn push_attachment_filter_clause(
             filters.push("0 = 1".to_owned());
         }
     }
+}
+
+/// Injects an attachment filter clause directly into the materialized `search_page` CTE
+/// generated by `morrow_sqlite_fts::build_query` so `LIMIT ?` is applied AFTER filtering.
+/// Returns `true` if no attachment filter was needed or injection succeeded.
+fn inject_attachment_filter_into_fts_query(
+    planned: &mut morrow_sqlite_fts::Query,
+    cols: SummaryColumns,
+    filter_attachments: bool,
+    attachment_kind: Option<AttachmentKindFilter>,
+) -> bool {
+    if !filter_attachments && attachment_kind.is_none() {
+        return true;
+    }
+    const ANCHOR: &str = "CROSS JOIN accounts connected ON connected.id = m.account_id";
+    let Some(anchor_pos) = planned.sql.find(ANCHOR) else {
+        return false;
+    };
+    let after_anchor = anchor_pos + ANCHOR.len();
+    let Some(rel_order_pos) = planned.sql[after_anchor..].find("ORDER BY ") else {
+        return false;
+    };
+    let order_pos = after_anchor + rel_order_pos;
+    let Some(limit_binding) = planned.bindings.pop() else {
+        return false;
+    };
+
+    let mut extra_bindings: Vec<morrow_sqlite_fts::Value> = Vec::new();
+    let clause = if let Some(kind) = attachment_kind {
+        if cols.has_attachments_json {
+            extra_bindings.push(kind.as_key().to_owned().into());
+            if cols.has_has_attachments {
+                if kind == AttachmentKindFilter::All {
+                    "m.has_attachments = 1 AND (morrow_not_only_inline_attachments(m.attachments_json) = 1 OR morrow_has_attachment_kind(m.attachments_json, ?) = 1)"
+                } else {
+                    "m.has_attachments = 1 AND morrow_has_attachment_kind(m.attachments_json, ?) = 1"
+                }
+            } else {
+                "morrow_has_attachment_kind(m.attachments_json, ?) = 1"
+            }
+        } else {
+            "0 = 1"
+        }
+    } else if cols.has_has_attachments {
+        if cols.has_attachments_json {
+            "m.has_attachments = 1 AND morrow_not_only_inline_attachments(m.attachments_json) = 1"
+        } else {
+            "m.has_attachments = 1"
+        }
+    } else {
+        "0 = 1"
+    };
+
+    let has_where = planned.sql[after_anchor..order_pos].contains(" WHERE ");
+    let snippet = if has_where {
+        format!(" AND ({clause}) ")
+    } else {
+        format!(" WHERE ({clause}) ")
+    };
+    planned.sql.insert_str(order_pos, &snippet);
+    planned.bindings.extend(extra_bindings);
+    planned.bindings.push(limit_binding);
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6551,11 +6660,13 @@ fn attachment_filename_search_ids(
             bindings.push(val);
             format!("?{}", bindings.len())
         };
-    let mut filters: Vec<String> = vec![
-        "m.attachments_json IS NOT NULL".to_owned(),
-        "m.attachments_json != ''".to_owned(),
-        "m.attachments_json != '[]'".to_owned(),
-    ];
+    let mut filters: Vec<String> = Vec::new();
+    if cols.has_has_attachments {
+        filters.push("m.has_attachments = 1".to_owned());
+    }
+    filters.push("m.attachments_json IS NOT NULL".to_owned());
+    filters.push("m.attachments_json != ''".to_owned());
+    filters.push("m.attachments_json != '[]'".to_owned());
 
     if let Some(account) = options.account.filter(|v| !v.is_empty()) {
         let p = push_param(&mut bindings, account.to_owned().into());
@@ -6580,6 +6691,16 @@ fn attachment_filename_search_ids(
         filters.push(
             "EXISTS (SELECT 1 FROM main.accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)"
                 .to_owned(),
+        );
+    }
+    if filter_attachments || attachment_kind.is_some() {
+        push_attachment_filter_clause(
+            &mut filters,
+            &mut bindings,
+            cols,
+            filter_attachments,
+            attachment_kind,
+            "m.",
         );
     }
     if filter_attachments || attachment_kind.is_some() {

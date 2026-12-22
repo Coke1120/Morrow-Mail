@@ -1002,6 +1002,7 @@ pub(crate) fn handle_local_search(
         let att_slice = info
             .get("attachments")
             .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
             .or_else(|| body_map.get("attachments").and_then(Value::as_array))
             .map(Vec::as_slice)
             .unwrap_or(&[]);

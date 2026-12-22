@@ -17427,3 +17427,207 @@ fn w2_rust_b_attachment_kind_validation_and_inline_pdf_preserved() {
     );
     assert_eq!(bad["value"]["success"], false, "{bad}");
 }
+
+#[test]
+fn w2_rust_b_search_local_attachment_filter_not_dropped_by_limit() {
+    // 1) FTS-complete path: newer non-PDF subject hits must not crowd out older PDF hits under small limit.
+    let dir_fts = temp_profile();
+    {
+        let conn = Connection::open(dir_fts.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('acct-lim', 'me@example.invalid', 'Me', 'custom', 'Me');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-lim', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL, date_source TEXT DEFAULT 'header',
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]',
+               has_body INTEGER DEFAULT 1
+             );
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));",
+        )
+        .unwrap();
+
+        let rows = [
+            ("m-new-1", "Quarterly sync 1", "No file", 1780000000900_i64, 0_i64, "[]", true, false),
+            ("m-new-2", "Quarterly sync 2", "No file", 1780000000800_i64, 0_i64, "[]", true, false),
+            (
+                "m-new-3",
+                "Quarterly sync 3",
+                "Has txt only",
+                1780000000700_i64,
+                1_i64,
+                r#"[{"id":"1","filename":"notes.txt","mimeType":"text/plain"}]"#,
+                true,
+                false,
+            ),
+            (
+                "m-pdf-body",
+                "Older update",
+                "See quarterly figures in body",
+                1780000000200_i64,
+                1_i64,
+                r#"[{"id":"1","filename":"summary.pdf","mimeType":"application/pdf"}]"#,
+                false,
+                true,
+            ),
+            (
+                "m-pdf-name",
+                "Archive drop",
+                "Attached",
+                1780000000100_i64,
+                1_i64,
+                r#"[{"id":"1","filename":"quarterly-report.pdf","mimeType":"application/pdf"}]"#,
+                false,
+                false,
+            ),
+        ];
+        for (id, subj, body, ts, has_att, att_json, fts_subj, fts_body) in rows {
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, snippet, from_addr, from_address, from_display_name, date_iso, list_sort_ts, has_attachments, text_body, attachments_json)
+                 VALUES (?1, 'acct-lim', 'INBOX', ?2, ?3, 'Boss <boss@example.invalid>', 'boss@example.invalid', 'Boss', '2026-07-10T10:00:00Z', ?4, ?5, ?3, ?6)",
+                rusqlite::params![id, subj, body, ts, has_att, att_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES (?1, ?2, 'boss@example.invalid', ?3)",
+                rusqlite::params![id, subj, body],
+            )
+            .unwrap();
+            if fts_subj {
+                conn.execute(
+                    "INSERT INTO message_fts (term, message_id, field) VALUES ('quarterly', ?1, 'subject')",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+            }
+            if fts_body {
+                conn.execute(
+                    "INSERT INTO message_fts (term, message_id, field) VALUES ('quarterly', ?1, 'body')",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    let core_fts = LiveCore::new(dir_fts.path().to_owned(), TestEffects::default()).unwrap();
+    let res_fts = core_fts.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "query": "quarterly",
+                "accountId": "acct-lim",
+                "attachmentKind": "pdf",
+                "limit": 2
+            }
+        }),
+    );
+    assert_eq!(res_fts["value"]["success"], true, "{res_fts}");
+    let mut fts_ids: Vec<&str> = res_fts["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    fts_ids.sort_unstable();
+    assert_eq!(fts_ids, vec!["m-pdf-body", "m-pdf-name"], "{res_fts}");
+
+    // 2) LIKE-fallback path (no FTS tables): newer non-PDF hits must not crowd out older PDF hits under limit=2.
+    let dir_like = temp_profile();
+    {
+        let conn = Connection::open(dir_like.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('acct-lim', 'me@example.invalid', 'Me', 'custom', 'Me');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-lim', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL, date_source TEXT DEFAULT 'header',
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]',
+               has_body INTEGER DEFAULT 1
+             );",
+        )
+        .unwrap();
+
+        let rows: &[(&str, &str, &str, i64, i64, &str)] = &[
+            ("m-new-1", "Quarterly sync 1", "No file", 1780000000900, 0, "[]"),
+            ("m-new-2", "Quarterly sync 2", "No file", 1780000000800, 0, "[]"),
+            (
+                "m-new-3",
+                "Quarterly sync 3",
+                "Has txt only",
+                1780000000700,
+                1,
+                r#"[{"id":"1","filename":"notes.txt","mimeType":"text/plain"}]"#,
+            ),
+            (
+                "m-pdf-body",
+                "Older update",
+                "See quarterly figures in body",
+                1780000000200,
+                1,
+                r#"[{"id":"1","filename":"summary.pdf","mimeType":"application/pdf"}]"#,
+            ),
+            (
+                "m-pdf-name",
+                "Archive drop",
+                "Attached",
+                1780000000100,
+                1,
+                r#"[{"id":"1","filename":"quarterly-report.pdf","mimeType":"application/pdf"}]"#,
+            ),
+        ];
+        for (id, subj, body, ts, has_att, att_json) in rows {
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, snippet, from_addr, from_address, from_display_name, date_iso, list_sort_ts, has_attachments, text_body, attachments_json)
+                 VALUES (?1, 'acct-lim', 'INBOX', ?2, ?3, 'Boss <boss@example.invalid>', 'boss@example.invalid', 'Boss', '2026-07-10T10:00:00Z', ?4, ?5, ?3, ?6)",
+                rusqlite::params![id, subj, body, ts, has_att, att_json],
+            )
+            .unwrap();
+        }
+    }
+
+    let core_like = LiveCore::new(dir_like.path().to_owned(), TestEffects::default()).unwrap();
+    let res_like = core_like.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "query": "quarterly",
+                "accountId": "acct-lim",
+                "attachmentKind": "pdf",
+                "limit": 2
+            }
+        }),
+    );
+    assert_eq!(res_like["value"]["success"], true, "{res_like}");
+    let mut like_ids: Vec<&str> = res_like["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    like_ids.sort_unstable();
+    assert_eq!(like_ids, vec!["m-pdf-body", "m-pdf-name"], "{res_like}");
+}
