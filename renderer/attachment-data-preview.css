@@ -14,3 +14,166 @@
   white-space: pre-wrap;
   unicode-bidi: plaintext;
 }
+
+#attachment-preview-data .ics-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+#attachment-preview-data .ics-preview-header {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+#attachment-preview-data .ics-empty {
+  margin: 0;
+  color: var(--muted);
+}
+
+#attachment-preview-data .ics-event-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#attachment-preview-data .ics-event-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+#attachment-preview-data .ics-event-title {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.35;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
+
+#attachment-preview-data .ics-status-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid var(--line);
+  background: var(--hover);
+  color: var(--ink-mid);
+}
+
+#attachment-preview-data .ics-status-badge.is-confirmed {
+  background: var(--badge-bg);
+  color: var(--badge-ink);
+  border-color: transparent;
+}
+
+#attachment-preview-data .ics-status-badge.is-cancelled {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: transparent;
+}
+
+#attachment-preview-data .ics-status-badge.is-tentative {
+  color: var(--ink-mid);
+  border-style: dashed;
+}
+
+#attachment-preview-data .ics-event-meta {
+  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(76px, auto) minmax(0, 1fr);
+  gap: 6px 12px;
+  font-size: 13px;
+}
+
+#attachment-preview-data .ics-event-meta dt {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+#attachment-preview-data .ics-event-meta dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
+
+#attachment-preview-data .ics-event-time {
+  font-weight: 500;
+}
+
+#attachment-preview-data .ics-event-tz {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+#attachment-preview-data .ics-plain-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  color: var(--ink-mid);
+  user-select: text;
+}
+
+#attachment-preview-data .ics-event-notes-wrap {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#attachment-preview-data .ics-event-notes-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+#attachment-preview-data .ics-event-notes {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-mid);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
+
+#attachment-preview-data .ics-event-actions {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: 4px;
+}
+
+#attachment-preview-data .ics-prepare-btn {
+  min-height: 30px;
+  padding: 5px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+#attachment-preview-data .ics-prepare-btn:hover {
+  background: var(--hover);
+}
+
+#attachment-preview-data .ics-prepare-btn:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}

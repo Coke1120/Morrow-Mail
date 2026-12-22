@@ -8,9 +8,285 @@
     container.hidden = true;
   }
 
-  function render(data, status) {
+  function resolvedLocalTimeZone(options) {
+    if (options && typeof options.timeZone === "string" && options.timeZone.trim()) {
+      return options.timeZone.trim();
+    }
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch {
+      return "";
+    }
+  }
+
+  function parseDateParts(iso) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(Z)?)?$/.exec(String(iso || ""));
+    if (!m) return null;
+    return {
+      year: Number(m[1]),
+      month: Number(m[2]),
+      day: Number(m[3]),
+      hour: m[4] ? Number(m[4]) : 0,
+      minute: m[5] ? Number(m[5]) : 0,
+      second: m[6] ? Number(m[6]) : 0,
+      hasTime: Boolean(m[4]),
+      utc: Boolean(m[7]),
+    };
+  }
+
+  function zoneOffsetMs(utcMs, timeZone) {
+    const formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    const parts = Object.create(null);
+    for (const part of formatter.formatToParts(new Date(utcMs))) {
+      if (part.type !== "literal") parts[part.type] = Number(part.value);
+    }
+    const hour = parts.hour === 24 ? 0 : parts.hour;
+    const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day, hour, parts.minute, parts.second);
+    return asUtc - utcMs;
+  }
+
+  function resolveIcsInstant(dt) {
+    if (!dt || !dt.iso || dt.dateOnly) return null;
+    const parts = parseDateParts(dt.iso);
+    if (!parts || !parts.hasTime) return null;
+    const wallUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+    if (dt.utc || parts.utc) return new Date(wallUtc);
+    const tzid = typeof dt.tzid === "string" ? dt.tzid.trim() : "";
+    if (!tzid) return null;
+    try {
+      const guess1 = wallUtc - zoneOffsetMs(wallUtc, tzid);
+      const guess2 = wallUtc - zoneOffsetMs(guess1, tzid);
+      return new Date(guess2);
+    } catch {
+      return null;
+    }
+  }
+
+  function formatDateOnly(iso, locale) {
+    const parts = parseDateParts(iso);
+    if (!parts) return String(iso || "");
+    try {
+      const date = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
+      return new Intl.DateTimeFormat(locale || undefined, {
+        timeZone: "UTC",
+        dateStyle: "medium",
+      }).format(date);
+    } catch {
+      return String(iso || "");
+    }
+  }
+
+  function formatInstant(date, timeZone, locale) {
+    try {
+      const opts = { dateStyle: "medium", timeStyle: "short" };
+      if (timeZone) opts.timeZone = timeZone;
+      return new Intl.DateTimeFormat(locale || undefined, opts).format(date);
+    } catch {
+      return date.toISOString();
+    }
+  }
+
+  function formatWallClock(dt) {
+    if (!dt || !dt.iso) return dt?.raw || "";
+    return dt.iso.replace("T", " ").replace(/Z$/, " UTC");
+  }
+
+  function describeTiming(event, options) {
+    const start = event?.start || null;
+    const end = event?.end || null;
+    const localTz = resolvedLocalTimeZone(options);
+    const locale = options?.locale;
+
+    if (!start) {
+      return { primary: "Time not specified", original: "" };
+    }
+
+    if (event.allDay || start.dateOnly) {
+      const startText = formatDateOnly(start.iso, locale);
+      let primary = `All day · ${startText}`;
+      if (end && end.iso && end.iso !== start.iso) {
+        primary = `All day · ${startText} – ${formatDateOnly(end.iso, locale)}`;
+      }
+      return { primary, original: "All-day date (no timezone)" };
+    }
+
+    const startInstant = resolveIcsInstant(start);
+    const endInstant = end ? resolveIcsInstant(end) : null;
+    const tzLabel = start.utc ? "UTC" : (start.tzid || "");
+
+    if (startInstant) {
+      let primary = formatInstant(startInstant, localTz, locale);
+      if (endInstant) {
+        primary += ` – ${formatInstant(endInstant, localTz, locale)}`;
+      }
+      const localSuffix = localTz ? ` (${localTz})` : "";
+      const origRange = end ? `${formatWallClock(start)} – ${formatWallClock(end)}` : formatWallClock(start);
+      const original = tzLabel
+        ? `Original timezone: ${tzLabel} · ${origRange}`
+        : `Original: ${origRange}`;
+      return { primary: `${primary}${localSuffix}`, original };
+    }
+
+    const fallbackRange = end ? `${formatWallClock(start)} – ${formatWallClock(end)}` : formatWallClock(start);
+    const original = tzLabel
+      ? `Original timezone: ${tzLabel} (not converted locally)`
+      : "Floating local time (no timezone specified)";
+    return { primary: fallbackRange, original };
+  }
+
+  function statusLabelAndClass(rawStatus) {
+    const normalized = String(rawStatus || "").trim().toUpperCase();
+    if (normalized === "CANCELLED") return { label: "Cancelled", cls: "is-cancelled" };
+    if (normalized === "TENTATIVE") return { label: "Tentative", cls: "is-tentative" };
+    if (normalized === "CONFIRMED") return { label: "Confirmed", cls: "is-confirmed" };
+    return null;
+  }
+
+  function appendMetaRow(dl, label, value, extraClass) {
+    if (!value) return;
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    if (extraClass) dd.className = extraClass;
+    dd.textContent = value;
+    dl.append(dt, dd);
+  }
+
+  function renderIcs(container, data, status, options) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "ics-preview";
+
+    const events = Array.isArray(data.events) ? data.events : [];
+    const total = typeof data.total === "number" ? data.total : events.length;
+
+    if (data.calendarName || data.method) {
+      const heading = document.createElement("div");
+      heading.className = "ics-preview-header";
+      const parts = [];
+      if (data.calendarName) parts.push(data.calendarName);
+      if (data.method) parts.push(`Method: ${data.method}`);
+      heading.textContent = parts.join(" · ");
+      wrapper.append(heading);
+    }
+
+    if (!events.length) {
+      const empty = document.createElement("p");
+      empty.className = "ics-empty";
+      empty.textContent = "No calendar events found in this file.";
+      wrapper.append(empty);
+    } else {
+      const canPrepare = typeof options?.onPrepareCalendarEvent === "function";
+      events.forEach((event, index) => {
+        const card = document.createElement("article");
+        card.className = "ics-event-card";
+
+        const header = document.createElement("div");
+        header.className = "ics-event-header";
+
+        const title = document.createElement("h3");
+        title.className = "ics-event-title";
+        title.textContent = event?.summary || "Untitled event";
+        header.append(title);
+
+        const badgeInfo = statusLabelAndClass(event?.status);
+        if (badgeInfo) {
+          const badge = document.createElement("span");
+          badge.className = `ics-status-badge ${badgeInfo.cls}`;
+          badge.textContent = badgeInfo.label;
+          header.append(badge);
+        }
+        card.append(header);
+
+        const dl = document.createElement("dl");
+        dl.className = "ics-event-meta";
+
+        const timing = describeTiming(event, options);
+        const whenDt = document.createElement("dt");
+        whenDt.textContent = "When";
+        const whenDd = document.createElement("dd");
+        const whenMain = document.createElement("div");
+        whenMain.className = "ics-event-time";
+        whenMain.textContent = timing.primary;
+        whenDd.append(whenMain);
+        if (timing.original) {
+          const whenTz = document.createElement("div");
+          whenTz.className = "ics-event-tz";
+          whenTz.textContent = timing.original;
+          whenDd.append(whenTz);
+        }
+        dl.append(whenDt, whenDd);
+
+        appendMetaRow(dl, "Location", event?.location || "");
+
+        const organizerText = event?.organizer && event?.organizerEmail && event.organizer !== event.organizerEmail
+          ? `${event.organizer} <${event.organizerEmail}>`
+          : (event?.organizer || event?.organizerEmail || "");
+        appendMetaRow(dl, "Organizer", organizerText);
+
+        // URLs remain plain non-interactive text in the read-only preview.
+        appendMetaRow(dl, "Link", event?.url || "", "ics-plain-url");
+
+        card.append(dl);
+
+        if (event?.description) {
+          const notesWrap = document.createElement("div");
+          notesWrap.className = "ics-event-notes-wrap";
+          const notesLabel = document.createElement("div");
+          notesLabel.className = "ics-event-notes-label";
+          notesLabel.textContent = "Notes";
+          const notes = document.createElement("div");
+          notes.className = "ics-event-notes";
+          notes.textContent = event.description;
+          notesWrap.append(notesLabel, notes);
+          card.append(notesWrap);
+        }
+
+        if (canPrepare) {
+          const actions = document.createElement("div");
+          actions.className = "ics-event-actions";
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "ghost ics-prepare-btn";
+          button.textContent = "Prepare calendar event…";
+          button.addEventListener("click", () => {
+            options.onPrepareCalendarEvent(event, index, data);
+          });
+          actions.append(button);
+          card.append(actions);
+        }
+
+        wrapper.append(card);
+      });
+    }
+
+    container.replaceChildren(wrapper);
+    container.hidden = false;
+
+    if (!status) return;
+    status.hidden = false;
+    const noun = total === 1 ? "event" : "events";
+    status.textContent = `Showing ${events.length} of ${total} ${noun} · 50-event preview limit. Read-only preview.`;
+    if (data.shortened) {
+      status.textContent += " Some long fields or extra events were shortened for preview.";
+    }
+  }
+
+  function render(data, status, options) {
     const container = panel();
     if (!container) return;
+    if (data && data.type === "ics") {
+      renderIcs(container, data, status, options);
+      return;
+    }
     const zip = data.type === "zip";
     const values = zip ? data.entries.map(entry => [entry.name, String(entry.bytes)]) : data.rows;
     const headings = zip ? ["Entry path", "Uncompressed bytes"]
