@@ -2649,6 +2649,243 @@ function wireMailColumns() {
   });
 }
 
+let generalListSortBeforeChange = null;
+let activeFolderSortOverride = false;
+let generalListSort = null;
+
+function cleanFolderSortId(value, max) {
+  if (typeof value !== "string") return "";
+  const id = value.trim();
+  if (!id || id.length > max) return "";
+  if (id === "__proto__" || id === "constructor" || id === "prototype") return "";
+  return id;
+}
+
+function normalizeFolderListSorts(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const accountId = cleanFolderSortId(String(raw.accountId || ""), 200);
+    const folderId = cleanFolderSortId(String(raw.folderId || ""), 500);
+    const providerId = cleanFolderSortId(String(raw.providerId || ""), 500);
+    const sortBy = raw.sortBy;
+    const sortDirection = raw.sortDirection;
+    if (!accountId || !folderId) continue;
+    if (!["date", "recipient", "sender", "subject"].includes(sortBy)) continue;
+    if (!["asc", "desc"].includes(sortDirection)) continue;
+    const dedupeKey = providerId
+      ? "p:" + accountId + "\0" + providerId
+      : "f:" + accountId + "\0" + folderId;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(providerId
+      ? { accountId, folderId, providerId, sortBy, sortDirection }
+      : { accountId, folderId, sortBy, sortDirection });
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+function readFolderListSorts() {
+  try {
+    const raw = localStorage.getItem("morrow.folderListSorts.v1");
+    if (!raw) return [];
+    return normalizeFolderListSorts(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+function writeFolderListSorts(list) {
+  const next = normalizeFolderListSorts(list);
+  try {
+    if (next.length) localStorage.setItem("morrow.folderListSorts.v1", JSON.stringify(next));
+    else localStorage.removeItem("morrow.folderListSorts.v1");
+  } catch { /* Keep in-memory state if storage is unavailable. */ }
+  return next;
+}
+
+function sameFolderSortTarget(entry, accountId, folderId, providerId = "") {
+  if (!entry || entry.accountId !== accountId) return false;
+  if (providerId && entry.providerId) return entry.providerId === providerId;
+  return entry.folderId === folderId;
+}
+
+function findFolderListSortOverride(accountId, folder) {
+  const acct = cleanFolderSortId(String(accountId || ""), 200);
+  if (!acct || !folder || isVirtualMailbox(folder)) return null;
+  const folderId = cleanFolderSortId(String(folder.id || ""), 500);
+  const providerId = cleanFolderSortId(String(folder.providerId || ""), 500);
+  if (!folderId) return null;
+  const entries = readFolderListSorts();
+  if (providerId) {
+    const byProvider = entries.filter((entry) => entry.accountId === acct && entry.providerId === providerId);
+    if (byProvider.length === 1) {
+      const matched = byProvider[0];
+      if (matched.folderId !== folderId) {
+        const migrated = { ...matched, folderId };
+        const updated = entries.map((entry) => (entry === matched ? migrated : entry));
+        writeFolderListSorts(updated);
+        return migrated;
+      }
+      return matched;
+    }
+    if (byProvider.length > 1) return null;
+  }
+  const exact = entries.find(
+    (entry) => entry.accountId === acct && entry.folderId === folderId && (!providerId || !entry.providerId)
+  );
+  if (!exact) return null;
+  if (providerId && !exact.providerId) {
+    const updated = entries.map((entry) => (entry === exact ? { ...entry, providerId } : entry));
+    writeFolderListSorts(updated);
+    return { ...exact, providerId };
+  }
+  return exact;
+}
+
+function activeRealFolderSortTarget() {
+  if (state.outbox || state.allInbox || state.query) return null;
+  const accountId = cleanFolderSortId(String(state.accountId || ""), 200);
+  if (!accountId || !state.folderId) return null;
+  const folder = selectedFolderNode();
+  if (!folder || isVirtualMailbox(folder)) return null;
+  const folderId = cleanFolderSortId(String(folder.id || ""), 500);
+  if (!folderId) return null;
+  const providerId = cleanFolderSortId(String(folder.providerId || ""), 500);
+  return { accountId, folderId, providerId, folder };
+}
+
+function mailListSortSummary(sort) {
+  const key = sort?.sortBy || "date";
+  const label = mailColumnLabels[key] || "Date";
+  const asc = sort?.sortDirection === "asc";
+  return `${label} ${asc ? "↑" : "↓"}`;
+}
+
+function paintFolderSortControls() {
+  const separator = $("mail-view-folder-sort-separator");
+  const rememberBtn = $("mail-view-remember-folder-sort");
+  const clearBtn = $("mail-view-clear-folder-sort");
+  const indicator = $("folder-sort-indicator");
+  const target = activeRealFolderSortTarget();
+  if (!target) {
+    if (separator) separator.hidden = true;
+    if (rememberBtn) { rememberBtn.hidden = true; rememberBtn.disabled = true; }
+    if (clearBtn) { clearBtn.hidden = true; clearBtn.disabled = true; }
+    if (indicator) indicator.hidden = true;
+    return;
+  }
+  const override = findFolderListSortOverride(target.accountId, target.folder);
+  const currentSort = state.listSort || readMailListSort();
+  const matchesOverride = !!(override
+    && override.sortBy === currentSort.sortBy
+    && override.sortDirection === currentSort.sortDirection);
+  if (separator) separator.hidden = false;
+  if (rememberBtn) {
+    rememberBtn.hidden = false;
+    rememberBtn.disabled = false;
+    rememberBtn.textContent = override
+      ? (matchesOverride ? `Folder sort saved (${mailListSortSummary(override)})` : `Update folder sort (${mailListSortSummary(currentSort)})`)
+      : `Remember sort for this folder`;
+  }
+  if (clearBtn) {
+    clearBtn.hidden = !override;
+    clearBtn.disabled = !override;
+    if (override) clearBtn.textContent = "Use general sort";
+  }
+  if (indicator) {
+    indicator.hidden = !override;
+    if (override) {
+      const summary = mailListSortSummary(override);
+      indicator.textContent = `Folder sort: ${summary}`;
+      const dirWord = override.sortDirection === "asc" ? "ascending" : "descending";
+      const colName = mailColumnLabels[override.sortBy] || override.sortBy;
+      const tip = `This folder uses a remembered sort (${colName} ${dirWord}). Click to use the general sort.`;
+      indicator.title = tip;
+      indicator.setAttribute("aria-label", tip);
+    }
+  }
+}
+
+function syncMailListSortForCurrentView() {
+  generalListSortBeforeChange = null;
+  const target = activeRealFolderSortTarget();
+  const override = target ? findFolderListSortOverride(target.accountId, target.folder) : null;
+  const prev = state.listSort
+    ? { sortBy: state.listSort.sortBy, sortDirection: state.listSort.sortDirection }
+    : readMailListSort();
+  let next;
+  if (override) {
+    if (!activeFolderSortOverride) generalListSort = { ...prev };
+    activeFolderSortOverride = true;
+    next = { sortBy: override.sortBy, sortDirection: override.sortDirection };
+  } else if (activeFolderSortOverride) {
+    next = generalListSort ? { ...generalListSort } : readMailListSort();
+    activeFolderSortOverride = false;
+    generalListSort = null;
+  } else {
+    next = prev;
+  }
+  const changed = prev.sortBy !== next.sortBy || prev.sortDirection !== next.sortDirection;
+  state.listSort = next;
+  if (changed) state.listCursors = [];
+  paintFolderSortControls();
+  return changed;
+}
+
+function rememberCurrentFolderSort() {
+  const target = activeRealFolderSortTarget();
+  if (!target) return false;
+  const sort = state.listSort || readMailListSort();
+  const current = readFolderListSorts().filter(
+    (entry) => !sameFolderSortTarget(entry, target.accountId, target.folderId, target.providerId)
+  );
+  const entry = target.providerId
+    ? { accountId: target.accountId, folderId: target.folderId, providerId: target.providerId, sortBy: sort.sortBy, sortDirection: sort.sortDirection }
+    : { accountId: target.accountId, folderId: target.folderId, sortBy: sort.sortBy, sortDirection: sort.sortDirection };
+  writeFolderListSorts(current.concat([entry]));
+  if (generalListSortBeforeChange
+      && generalListSortBeforeChange.accountId === target.accountId
+      && generalListSortBeforeChange.folderId === target.folderId) {
+    generalListSort = { ...generalListSortBeforeChange.sort };
+    try { localStorage.setItem("morrow.mailListSort", JSON.stringify(generalListSortBeforeChange.sort)); } catch { /* Keep window choice. */ }
+    generalListSortBeforeChange = null;
+  } else if (!activeFolderSortOverride) {
+    generalListSort = state.listSort ? { ...state.listSort } : readMailListSort();
+  }
+  activeFolderSortOverride = true;
+  paintFolderSortControls();
+  showStatus(`Remembered ${mailListSortSummary(sort)} for this folder.`);
+  return true;
+}
+
+async function clearCurrentFolderSort() {
+  const target = activeRealFolderSortTarget();
+  if (!target) return false;
+  const existing = readFolderListSorts();
+  const next = existing.filter(
+    (entry) => !sameFolderSortTarget(entry, target.accountId, target.folderId, target.providerId)
+  );
+  writeFolderListSorts(next);
+  generalListSortBeforeChange = null;
+  const general = generalListSort ? { ...generalListSort } : readMailListSort();
+  activeFolderSortOverride = false;
+  generalListSort = null;
+  const changed = state.listSort.sortBy !== general.sortBy || state.listSort.sortDirection !== general.sortDirection;
+  state.listSort = general;
+  paintFolderSortControls();
+  if (changed) {
+    state.listCursors = [];
+    await loadList(false, 0);
+    if ($("message-list")) $("message-list").scrollTop = 0;
+  }
+  showStatus(`Using general sort (${mailListSortSummary(general)}).`);
+  return true;
+}
+
 function readMailListSort() {
   try {
     const saved = JSON.parse(localStorage.getItem("morrow.mailListSort"));
@@ -2663,8 +2900,26 @@ async function changeMailListSort(sortBy) {
   const sameColumn = state.listSort.sortBy === sortBy;
   const sortDirection = sameColumn
     ? (state.listSort.sortDirection === "asc" ? "desc" : "asc") : (sortBy === "date" ? "desc" : "asc");
+  const target = activeRealFolderSortTarget();
+  const hasOverride = !!(target && findFolderListSortOverride(target.accountId, target.folder));
+  if (target && !hasOverride) {
+    if (!generalListSortBeforeChange
+        || generalListSortBeforeChange.accountId !== target.accountId
+        || generalListSortBeforeChange.folderId !== target.folderId) {
+      generalListSortBeforeChange = {
+        accountId: target.accountId,
+        folderId: target.folderId,
+        sort: state.listSort ? { ...state.listSort } : readMailListSort(),
+      };
+    }
+  } else {
+    generalListSortBeforeChange = null;
+  }
   state.listSort = { sortBy, sortDirection };
-  try { localStorage.setItem("morrow.mailListSort", JSON.stringify(state.listSort)); } catch { /* Keep window choice. */ }
+  if (!hasOverride) {
+    try { localStorage.setItem("morrow.mailListSort", JSON.stringify(state.listSort)); } catch { /* Keep window choice. */ }
+  }
+  paintFolderSortControls();
   state.listCursors = [];
   await loadList(false, 0);
   $("message-list").scrollTop = 0;
@@ -5391,8 +5646,10 @@ function wireMailView() {
   if (!control || control.dataset.wired) return;
   control.dataset.wired = "1";
   wireSyncDropdown();
-  const items = [...menu.querySelectorAll("[data-mail-view], [data-mail-date-separators]")];
+  const items = [...menu.querySelectorAll("[data-mail-view], [data-mail-date-separators], [data-mail-folder-sort]")];
+  const visibleItems = () => items.filter(item => !item.hidden && !item.disabled);
   const open = (last = false) => {
+    paintFolderSortControls();
     suppressBodySync(true);
     if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
     control.classList?.add("is-open");
@@ -5408,7 +5665,8 @@ function wireMailView() {
       }
     }
     motionApi()?.menuIn?.(menu, "top");
-    (last ? items[items.length - 1] : items.find(item => item.getAttribute("aria-checked") === "true") || items[0]).focus();
+    const active = visibleItems();
+    (last ? active[active.length - 1] : active.find(item => item.getAttribute("aria-checked") === "true") || active[0])?.focus();
   };
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
     document.addEventListener("toggle", (event) => {
@@ -5428,12 +5686,14 @@ function wireMailView() {
     if (event.key === "Escape") {
       event.preventDefault(); event.stopPropagation(); closeMailViewMenu(true); return;
     }
-    const index = items.indexOf(document.activeElement);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
-      : event.key === "ArrowDown" ? (index + 1) % items.length
-      : event.key === "ArrowUp" ? (index + items.length - 1) % items.length : -1;
+    const active = visibleItems();
+    if (!active.length) return;
+    const index = active.indexOf(document.activeElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? active.length - 1
+      : event.key === "ArrowDown" ? (index + 1) % active.length
+      : event.key === "ArrowUp" ? (index + active.length - 1) % active.length : -1;
     if (next < 0) return;
-    event.preventDefault(); event.stopPropagation(); items[next].focus();
+    event.preventDefault(); event.stopPropagation(); active[next].focus();
   });
   for (const item of items) item.addEventListener("click", () => {
     if (item.dataset.mailDateSeparators) {
@@ -5441,9 +5701,26 @@ function wireMailView() {
       closeMailViewMenu(true);
       return;
     }
+    if (item.dataset.mailFolderSort === "remember") {
+      rememberCurrentFolderSort();
+      closeMailViewMenu(true);
+      return;
+    }
+    if (item.dataset.mailFolderSort === "clear") {
+      closeMailViewMenu(true);
+      guard(() => clearCurrentFolderSort());
+      return;
+    }
     saveMailView({ ...mailViewPref(state.prefs.mailView), layout: item.dataset.mailView }).catch(() => {});
     closeMailViewMenu(true);
   });
+  const folderSortIndicator = $("folder-sort-indicator");
+  if (folderSortIndicator && !folderSortIndicator.dataset.wired) {
+    folderSortIndicator.dataset.wired = "1";
+    folderSortIndicator.addEventListener("click", () => {
+      guard(() => clearCurrentFolderSort());
+    });
+  }
   document.addEventListener("pointerdown", event => { if (!control.contains(event.target)) closeMailViewMenu(); });
   control.addEventListener("focusout", event => { if (!control.contains(event.relatedTarget)) closeMailViewMenu(); });
   if (typeof window.ResizeObserver === "function") {
@@ -17194,7 +17471,15 @@ async function loadSnoozed(options = {}) {
 
 function rememberSelection(preferredId) {
   const previous = state.accountId;
+  const previousFolderId = state.folderId;
   const wasAggregate = state.allInbox;
+  const finishSelectionSort = () => {
+    if (!state.query && (previous !== state.accountId || previousFolderId !== state.folderId || !reloadListStarted)) {
+      syncMailListSortForCurrentView();
+    } else {
+      paintFolderSortControls();
+    }
+  };
   const forgetChangedAccount = () => {
     const source = readerHistory?.current();
     const unavailable = source && !accounts.some(account => account.id === source.accountId);
@@ -17233,6 +17518,7 @@ function rememberSelection(preferredId) {
     state.thread = [];
     if (state.accountId !== previous) defaultMailSearchScope(state.accountId);
     forgetChangedAccount();
+    finishSelectionSort();
     return;
   }
   if (!foldersOf(selectedAccount()).some((folder) => folder.id === state.folderId)) {
@@ -17243,6 +17529,7 @@ function rememberSelection(preferredId) {
   }
   if (state.accountId !== previous) defaultMailSearchScope(state.accountId);
   forgetChangedAccount();
+  finishSelectionSort();
 }
 
 function paintListPaging() {
@@ -20260,6 +20547,7 @@ async function selectOutbox() {
   state.selectedIds = [];
   state.selectionAnchor = "";
   state.listScope = "";
+  syncMailListSortForCurrentView();
   renderAccounts();
   renderReader(false);
   await loadList(false);
@@ -20314,7 +20602,8 @@ async function selectAggregateMail(view, historyContext = null) {
   renderAccounts();
   if (state.view === "folders") paintProviderPage();
   syncRemove();
-  if (historyContext) restoreReaderHistoryFilters(historyContext);
+  if (historyContext) { restoreReaderHistoryFilters(historyContext); paintFolderSortControls(); }
+  else syncMailListSortForCurrentView();
   if (!staying || state.email || wasBusy) renderReader(false);
   if (!undoOpIds && !sendTimer) showStatus("");
   await loadList(false, historyContext?.offset, historyContext ? { cacheOnly: true, restoreOffset: true } : undefined);
@@ -20379,7 +20668,8 @@ async function selectFolder(accountId, folderId, reveal = null) {
   state.thread = [];
   state.selectedIds = [];
   state.selectionAnchor = "";
-  if (reveal?.historyContext) restoreReaderHistoryFilters(reveal.historyContext);
+  if (reveal?.historyContext) { restoreReaderHistoryFilters(reveal.historyContext); paintFolderSortControls(); }
+  else syncMailListSortForCurrentView();
   renderAccounts();
   if (state.view === "folders") paintProviderPage();
   syncRemove();
@@ -20458,12 +20748,23 @@ function recordReaderHistory(email) {
 }
 
 function restoreReaderHistoryFilters(entry) {
+  const prevSort = state.listSort ? { ...state.listSort } : readMailListSort();
   state.toMeOnly = entry.toMeOnly;
   state.hasFilesOnly = Boolean(entry.hasFilesOnly);
   state.attachmentKind = state.hasFilesOnly ? normalizeAttachmentKind(entry.attachmentKind) : "";
   state.recipientFilter = entry.recipientFilter;
   state.senderFilter = "";
   state.listSort = { ...entry.listSort };
+  generalListSortBeforeChange = null;
+  const target = activeRealFolderSortTarget();
+  const hasOverride = !!(target && findFolderListSortOverride(target.accountId, target.folder));
+  if (hasOverride) {
+    if (!activeFolderSortOverride) generalListSort = prevSort;
+    activeFolderSortOverride = true;
+  } else {
+    activeFolderSortOverride = false;
+    generalListSort = null;
+  }
   $("list-filter").value = entry.listFilter;
 }
 
@@ -21178,6 +21479,7 @@ async function applySearch() {
   }
   if (wasOutbox !== state.outbox) renderAccounts();
   state.query = query;
+  syncMailListSortForCurrentView();
   const origin = query ? null : endLocalFilterSearch();
   if (origin && origin.folderId === localFilterSearchFolder()?.id) {
     clearListFilterInput();

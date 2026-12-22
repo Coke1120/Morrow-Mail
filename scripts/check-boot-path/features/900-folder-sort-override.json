@@ -1,0 +1,6 @@
+[
+  "folder-sort-override",
+  "Remember a sort for a specific folder",
+  "Mail",
+  "Explicitly remember the current mail-list sort for a specific real folder from the Mail View menu, and clear it anytime from the View menu or the folder sort indicator chip to return to the general mail-list sort. Overrides store only sort keys and stable folder identity (account plus folder and provider ID) so same-name folders across accounts stay independent, survive restarts and stable-ID renames, keep multi-page ordering consistent, and leave un-overridden folders and special views such as Outbox, Search, All Inboxes, and virtual folders unchanged."
+]
