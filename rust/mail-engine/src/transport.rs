@@ -15941,17 +15941,12 @@ fn send_via_smtp(
                         receipt_id: line.trim().to_owned(),
                     }
                 }
-                Some((code @ 400..=599, _)) => {
+                Some((code @ 500..=599, _)) => {
                     let _ = wr.write_all(b"QUIT\r\n").await;
                     let _ = wr.flush().await;
-                    let message = if (400..=499).contains(&code) {
-                        format!(
-                            "Mail server temporarily rejected the message (SMTP {code}). Please try again."
-                        )
-                    } else {
-                        format!("Mail server rejected the message (SMTP {code}).")
-                    };
-                    SendOutcome::FailedPreSend { message }
+                    SendOutcome::FailedPreSend {
+                        message: format!("Mail server rejected the message (SMTP {code})."),
+                    }
                 }
                 _ => SendOutcome::Unknown {
                     message: "The mail server did not confirm this message.".to_owned(),
@@ -34440,8 +34435,9 @@ mod tests {
             std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let smtp_port = smtp_listener.local_addr().unwrap().port();
         smtp_listener.set_nonblocking(true).unwrap();
-        let smtp_temp_reject = Arc::new(AtomicBool::new(true));
-        let smtp_temp_srv = Arc::clone(&smtp_temp_reject);
+        // 0 = 250 OK, 1 = pre-DATA 450 on RCPT TO (not_sent), 2 = post-DATA 451 after '.' (unknown)
+        let smtp_mode = Arc::new(std::sync::atomic::AtomicU8::new(1));
+        let smtp_mode_srv = Arc::clone(&smtp_mode);
         let stop_smtp = Arc::clone(&stop);
         let smtp_srv = std::thread::spawn(move || {
             while !stop_smtp.load(Ordering::SeqCst) {
@@ -34462,9 +34458,8 @@ mod tests {
                     if in_data {
                         if line == ".\r\n" {
                             in_data = false;
-                            if smtp_temp_srv.load(Ordering::SeqCst) {
-                                let _ = tcp
-                                    .write_all(b"450 4.7.1 Mailbox temporarily busy, try again\r\n");
+                            if smtp_mode_srv.load(Ordering::SeqCst) == 2 {
+                                let _ = tcp.write_all(b"451 4.3.0 Temporary error after DATA\r\n");
                             } else {
                                 let _ = tcp.write_all(b"250 2.0.0 Ok: queued\r\n");
                             }
@@ -34477,8 +34472,15 @@ mod tests {
                         let _ = tcp.write_all(b"250-smtp.example\r\n250 AUTH XOAUTH2\r\n");
                     } else if cmd.starts_with("AUTH XOAUTH2 ") {
                         let _ = tcp.write_all(b"235 2.7.0 Accepted\r\n");
-                    } else if cmd.starts_with("MAIL FROM:") || cmd.starts_with("RCPT TO:") {
+                    } else if cmd.starts_with("MAIL FROM:") {
                         let _ = tcp.write_all(b"250 2.1.0 Ok\r\n");
+                    } else if cmd.starts_with("RCPT TO:") {
+                        if smtp_mode_srv.load(Ordering::SeqCst) == 1 {
+                            let _ = tcp
+                                .write_all(b"450 4.7.1 Mailbox temporarily busy, try again\r\n");
+                        } else {
+                            let _ = tcp.write_all(b"250 2.1.5 Ok\r\n");
+                        }
                     } else if cmd == "DATA" {
                         in_data = true;
                         let _ = tcp.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n");
@@ -34594,7 +34596,7 @@ mod tests {
         assert_eq!(gm_retry["value"]["success"], true, "{gm_retry}");
         assert_eq!(gm_retry["value"]["data"]["receiptId"], "gm-429-recovered");
 
-        // 2. SMTP post-DATA 450 must return delivery="not_sent" (not quarantined as unknown) and allow retry.
+        // 2. SMTP pre-DATA 450 (RCPT TO) must return delivery="not_sent" and allow retry.
         let smtp_450 = send_mail(
             &mut host,
             &json!({
@@ -34608,20 +34610,9 @@ mod tests {
         assert_eq!(smtp_450["value"]["success"], false);
         assert_eq!(
             smtp_450["value"]["error"]["delivery"], "not_sent",
-            "SMTP post-DATA 450 must return not_sent, not unknown: {smtp_450}"
+            "SMTP pre-DATA 450 must return not_sent, not unknown: {smtp_450}"
         );
-        {
-            let db = open_mail_db(Some(&dir)).unwrap();
-            let unk_cnt: i64 = db
-                .query_row(
-                    "SELECT COUNT(*) FROM scheduled_sends WHERE status = 'unknown'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            assert_eq!(unk_cnt, 0, "SMTP post-DATA 450 must not quarantine as unknown");
-        }
-        smtp_temp_reject.store(false, Ordering::SeqCst);
+        smtp_mode.store(0, Ordering::SeqCst);
         let smtp_retry = send_mail(
             &mut host,
             &json!({
@@ -34633,6 +34624,24 @@ mod tests {
             }),
         );
         assert_eq!(smtp_retry["value"]["success"], true, "{smtp_retry}");
+
+        // 3. SMTP post-DATA 451 (after '.') must remain delivery="unknown" per RFC 5321.
+        smtp_mode.store(2, Ordering::SeqCst);
+        let smtp_451 = send_mail(
+            &mut host,
+            &json!({
+                "requestId": "req-smtp-451-post-data",
+                "accountId": "o-450",
+                "to": ["rcpt@ex.test"],
+                "subject": "SMTP 451 post-DATA",
+                "body": "<p>Uncertain</p>"
+            }),
+        );
+        assert_eq!(smtp_451["value"]["success"], false);
+        assert_eq!(
+            smtp_451["value"]["error"]["delivery"], "unknown",
+            "SMTP post-DATA 451 must remain unknown: {smtp_451}"
+        );
 
         stop.store(true, Ordering::SeqCst);
         let _ = http_srv.join();
