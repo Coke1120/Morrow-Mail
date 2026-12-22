@@ -464,9 +464,107 @@ textarea:focus-visible {
 .local-folder-action:focus-visible { background: rgba(255, 255, 255, 0.18); }
 
 #side-mail .folder-collapse-all:focus-visible,
-#side-mail .local-folder-action:focus-visible {
+#side-mail .local-folder-action:focus-visible,
+#side-mail .folder-unread-toggle:focus-visible,
+#side-mail .folder-show-all:focus-visible {
   outline: 2px solid #b9d5ad;
   outline-offset: 2px;
+}
+
+.folder-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin: 0 8px 6px;
+  min-width: 0;
+}
+
+.folder-unread-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  margin: 0;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.folder-unread-toggle:hover,
+.folder-unread-toggle:focus-visible {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.folder-unread-toggle[aria-pressed="true"] {
+  background: var(--badge-bg);
+  border-color: var(--badge-bg);
+  color: var(--badge-ink);
+}
+
+.folder-unread-toggle[aria-pressed="true"]:hover,
+.folder-unread-toggle[aria-pressed="true"]:focus-visible {
+  background: color-mix(in srgb, var(--badge-bg) 88%, #ffffff);
+}
+
+.folder-unread-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+  flex: none;
+}
+
+.folder-unread-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 2px 0 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.folder-unread-banner-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #ffffff;
+}
+
+.folder-show-all {
+  align-self: flex-start;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px 10px;
+  margin: 0;
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.folder-show-all:hover,
+.folder-show-all:focus-visible {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+@media (forced-colors: active) {
+  #side-mail .folder-unread-toggle:focus-visible,
+  #side-mail .folder-show-all:focus-visible {
+    outline-color: Highlight;
+  }
 }
 
 .folder-filter {
@@ -5012,6 +5110,12 @@ button.message .star svg { display: block; }
   font-size: 11px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+}
+
+.count.count-unknown {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  border: 1px dashed rgba(255, 255, 255, 0.65);
 }
 
 .thread {

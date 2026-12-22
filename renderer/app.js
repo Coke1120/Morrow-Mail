@@ -477,6 +477,7 @@ let brainDragIndex = -1;
 let listMotionKey = "";
 let listOpenKey = "";
 let folderRenderKey = "";
+let sidebarUnreadFoldersOnly = false;
 let folderCollapseGen = 0;
 let accountExpansionRevision = 0;
 const accountExpansionGenerations = new Map();
@@ -7016,6 +7017,128 @@ function folderFilterQuery() {
   return input ? String(input.value || "") : "";
 }
 
+function sidebarFolderUnreadState(folder) {
+  if (!folder) return { state: "unknown", count: null };
+  const virtual = isVirtualMailbox(folder);
+  if (virtual) {
+    const isUnreadVirtual = canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === "unread" || folder.view?.unread === true;
+    const raw = isUnreadVirtual ? (folder.totalCount ?? folder.unreadCount) : folder.unreadCount;
+    const n = Number(raw);
+    const count = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    return { state: count > 0 ? "unread" : "zero", count };
+  }
+  const raw = folder.unreadCount;
+  if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") {
+    return { state: "unknown", count: null };
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return { state: "unknown", count: null };
+  const count = Math.floor(n);
+  return { state: count > 0 ? "unread" : "zero", count };
+}
+
+function sidebarUnreadFoldersActive() {
+  return !!sidebarUnreadFoldersOnly;
+}
+
+function syncSidebarUnreadFoldersToggle() {
+  const button = $("folder-unread-only");
+  if (!button) return;
+  const active = sidebarUnreadFoldersActive();
+  button.setAttribute("aria-pressed", active ? "true" : "false");
+  button.classList.toggle("is-active", active);
+  button.title = active
+    ? "Showing folders with downloaded unread mail, unknown counts, and the active folder. Activate to show all folders."
+    : "Show only folders with downloaded unread mail (keeps active folder and unknown counts).";
+}
+
+function ensureSidebarUnreadFoldersControl() {
+  if (typeof document === "undefined") return null;
+  let button = $("folder-unread-only");
+  if (button) {
+    syncSidebarUnreadFoldersToggle();
+    return button;
+  }
+  const sideMail = $("side-mail");
+  const nav = $("folders");
+  if (!sideMail || !nav) return null;
+  const bar = document.createElement("div");
+  bar.className = "folder-mode-bar";
+  bar.setAttribute("role", "group");
+  bar.setAttribute("aria-label", "Folder view mode");
+  button = document.createElement("button");
+  button.type = "button";
+  button.id = "folder-unread-only";
+  button.className = "folder-unread-toggle";
+  button.setAttribute("data-testid", "folder-unread-only");
+  button.setAttribute("aria-pressed", sidebarUnreadFoldersActive() ? "true" : "false");
+  button.setAttribute("aria-controls", "folders");
+  const dot = document.createElement("span");
+  dot.className = "folder-unread-dot";
+  dot.setAttribute("aria-hidden", "true");
+  const label = document.createElement("span");
+  label.className = "folder-unread-toggle-label";
+  label.textContent = "Unread folders";
+  button.append(dot, label);
+  button.addEventListener("click", () => {
+    setSidebarUnreadFoldersMode(!sidebarUnreadFoldersActive());
+  });
+  button.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && sidebarUnreadFoldersActive()) {
+      event.preventDefault();
+      event.stopPropagation();
+      setSidebarUnreadFoldersMode(false, { focusToggle: true });
+    }
+  });
+  bar.appendChild(button);
+  sideMail.insertBefore(bar, nav);
+  syncSidebarUnreadFoldersToggle();
+  return button;
+}
+
+function setSidebarUnreadFoldersMode(enabled, options = {}) {
+  sidebarUnreadFoldersOnly = !!enabled;
+  if (typeof state === "object" && state) state.sidebarUnreadFoldersOnly = sidebarUnreadFoldersOnly;
+  syncSidebarUnreadFoldersToggle();
+  paintSidebarFolderTree();
+  if (options && options.focusToggle) {
+    const toggle = $("folder-unread-only");
+    if (toggle && typeof toggle.focus === "function") toggle.focus();
+  }
+}
+
+function filterUnreadSidebarTree(rows, options = {}) {
+  const list = Array.isArray(rows) ? rows.filter((folder) => folder && folder.id != null && folder.id !== "") : [];
+  const byId = new Map(list.map((folder) => [String(folder.id), folder]));
+  const keep = new Set();
+  const match = new Set();
+  const selectedAccountId = options.selectedAccountId || "";
+  const selectedFolderId = options.selectedFolderId != null ? String(options.selectedFolderId) : "";
+  const accountId = options.accountId || "";
+  const checkSelected = !options.allInbox && !options.outbox && !!selectedAccountId && selectedAccountId === accountId && !!selectedFolderId;
+  for (const folder of list) {
+    const id = String(folder.id);
+    const unreadInfo = sidebarFolderUnreadState(folder);
+    const isSelected = checkSelected && id === selectedFolderId;
+    if (unreadInfo.state !== "unread" && unreadInfo.state !== "unknown" && !isSelected) continue;
+    match.add(id);
+    keep.add(id);
+    let parent = folder.parentId ? String(folder.parentId) : "";
+    while (parent && byId.has(parent) && !keep.has(parent)) {
+      keep.add(parent);
+      const next = byId.get(parent);
+      parent = next && next.parentId ? String(next.parentId) : "";
+    }
+  }
+  const out = [];
+  for (const folder of list) {
+    const id = String(folder.id);
+    if (!keep.has(id)) continue;
+    out.push(Object.assign({}, folder, { filterMatch: match.has(id) }));
+  }
+  return out;
+}
+
 function filterSidebarTree(rows, query) {
   const list = Array.isArray(rows) ? rows.filter((folder) => folder && folder.id != null && folder.id !== "") : [];
   const q = String(query || "").trim().toLowerCase();
@@ -7047,9 +7170,26 @@ function filterSidebarTree(rows, query) {
   return out;
 }
 
-function sidebarRowsFor(tree, accountId, collapsed, query, collapse) {
+function sidebarRowsFor(tree, accountId, collapsed, query, collapse, options) {
   const q = String(query || "").trim().toLowerCase();
   const list = Array.isArray(tree) ? tree : [];
+  const unreadOnly = !!(options && options.unreadOnly === true);
+  if (unreadOnly) {
+    const unreadFiltered = filterUnreadSidebarTree(list, Object.assign({}, options, { accountId }));
+    const filtered = q ? filterSidebarTree(unreadFiltered, q) : unreadFiltered;
+    const parents = new Set();
+    for (const folder of filtered) {
+      if (folder && folder.parentId) parents.add(String(folder.parentId));
+    }
+    return filtered.map((folder) => {
+      const hasChild = parents.has(String(folder.id));
+      return Object.assign({}, folder, {
+        hasChild: hasChild,
+        expanded: hasChild,
+        filtering: true,
+      });
+    });
+  }
   if (q) {
     const filtered = filterSidebarTree(list, q);
     const parents = new Set();
@@ -7171,9 +7311,13 @@ function applyFolderNavFocus(nav, navNodes, restoreFocus = folderNavRestore) {
     const nextTab = node === current ? 0 : -1;
     if (node.tabIndex !== nextTab) node.tabIndex = nextTab;
   }
-  if (restoreFocus && found) {
-    current.focus();
-    if (current.scrollIntoView) current.scrollIntoView({ block: "nearest" });
+  if (restoreFocus) {
+    const activeLost = typeof document !== "undefined"
+      && (!document.activeElement || !document.activeElement.isConnected || document.activeElement === document.body);
+    if (found || activeLost) {
+      current.focus();
+      if (current.scrollIntoView) current.scrollIntoView({ block: "nearest" });
+    }
   }
 }
 
@@ -7329,21 +7473,42 @@ function syncSidebarFolderRowBadges(entry, row, folder, isCurrent) {
   if (!folder) return;
   const account = entry.account;
   const virtual = !!(isVirtualMailbox(folder) || row.virtual);
-  const rawBadge = virtual ? Number(folder.totalCount) : Number(folder.unreadCount);
+  const unreadInfo = virtual ? null : sidebarFolderUnreadState(folder);
+  const rawBadge = virtual ? Number(folder.totalCount) : (unreadInfo.state === "unread" ? unreadInfo.count : 0);
   const badgeCount = Number.isFinite(rawBadge) && rawBadge > 0 ? Math.floor(rawBadge) : 0;
-  if (row.unreadCount !== badgeCount) {
-    row.unreadCount = badgeCount;
-    row.count.textContent = badgeCount ? String(badgeCount) : "";
-    row.count.hidden = !badgeCount;
+  const showUnknown = !virtual && sidebarUnreadFoldersActive() && unreadInfo.state === "unknown";
+  const badgeKey = virtual ? `v:${badgeCount}` : (showUnknown ? "u:?" : `n:${badgeCount}`);
+  if (row.badgeKey !== badgeKey) {
+    row.badgeKey = badgeKey;
+    row.unreadCount = showUnknown ? -1 : badgeCount;
+    if (showUnknown) {
+      row.count.textContent = "?";
+      row.count.hidden = false;
+      row.count.classList.add("count-unknown");
+      row.count.setAttribute("title", "Unread count unknown");
+      row.count.setAttribute("aria-hidden", "true");
+      row.button.dataset.unreadState = "unknown";
+    } else {
+      row.count.textContent = badgeCount ? String(badgeCount) : "";
+      row.count.hidden = !badgeCount;
+      row.count.classList.remove("count-unknown");
+      row.count.removeAttribute("title");
+      row.count.removeAttribute("aria-hidden");
+      row.button.dataset.unreadState = badgeCount ? "unread" : "zero";
+    }
     const isUnreadBadge = !virtual || canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === "unread" || folder.view?.unread === true;
-    const badgeLabel = badgeCount ? (isUnreadBadge ? `, ${badgeCount} unread` : `, ${badgeCount}`) : "";
+    const badgeLabel = showUnknown
+      ? ", unread count unknown"
+      : (badgeCount ? (isUnreadBadge ? `, ${badgeCount} unread` : `, ${badgeCount}`) : "");
     if (virtual) {
       row.button.title = folder.title || row.folderTitle || row.labelText;
       row.button.setAttribute("aria-label", (folder.ariaLabel || row.folderAriaLabel || row.labelText) + badgeLabel);
     } else if (account.isLocal) {
-      row.button.title = row.baseTitle + ". Stored on this computer. Right-click to manage.";
+      row.button.title = row.baseTitle + (showUnknown ? ". Unread count unknown." : ".") + " Stored on this computer. Right-click to manage.";
       row.button.setAttribute("aria-label", row.labelText + badgeLabel + ". Local folder");
     } else {
+      if (showUnknown) row.button.title = row.baseTitle + ". Unread count unknown.";
+      else row.button.title = row.baseTitle;
       const baseLabel = `${row.labelText || "Folder"}${badgeLabel}. Right-click to move.`;
       const nest = entry.recoveryBlocked ? { ok: false, reason: entry.recoveryBlocked } : (row.nest || folder._nest || folderCanNest("imap", folder));
       row.button.setAttribute("aria-label", nest.ok ? baseLabel + " Drag onto a folder to nest, or onto Top level to unnest." : baseLabel + (nest.reason ? " " + nest.reason : ""));
@@ -7775,15 +7940,29 @@ function favoriteFolderRowElement(fav, totalCount, filtering) {
   }
   button.appendChild(label);
 
+  const unreadInfo = fav.available ? sidebarFolderUnreadState(fav.folder || fav) : null;
+  const showUnknown = !!(fav.available && sidebarUnreadFoldersActive() && unreadInfo && unreadInfo.state === "unknown");
   const count = document.createElement("span");
   count.className = "count";
-  count.textContent = fav.available && fav.unreadCount ? String(fav.unreadCount) : "";
-  count.hidden = !(fav.available && fav.unreadCount);
+  if (showUnknown) {
+    count.textContent = "?";
+    count.hidden = false;
+    count.classList.add("count-unknown");
+    count.setAttribute("title", "Unread count unknown");
+    count.setAttribute("aria-hidden", "true");
+    button.dataset.unreadState = "unknown";
+  } else {
+    count.textContent = fav.available && fav.unreadCount ? String(fav.unreadCount) : "";
+    count.hidden = !(fav.available && fav.unreadCount);
+    button.dataset.unreadState = fav.available && fav.unreadCount ? "unread" : "zero";
+  }
   button.appendChild(count);
 
-  const unreadCopy = fav.available && fav.unreadCount ? ", " + fav.unreadCount + " unread" : "";
+  const unreadCopy = showUnknown
+    ? ", unread count unknown"
+    : (fav.available && fav.unreadCount ? ", " + fav.unreadCount + " unread" : "");
   if (fav.available) {
-    button.title = fav.label + " · " + fav.fullMailboxLabel;
+    button.title = fav.label + " · " + fav.fullMailboxLabel + (showUnknown ? ". Unread count unknown." : "");
     button.setAttribute("aria-label", fav.label + ", " + fav.fullMailboxLabel + unreadCopy + ". Favorite");
   } else {
     button.title = "Unavailable folder · " + fav.fullMailboxLabel + ". Unpin to remove.";
@@ -7839,6 +8018,7 @@ function favoriteFolderRowElement(fav, totalCount, filtering) {
 function syncFavoriteRowsBadges(nav, models) {
   const buttons = nav.querySelectorAll("button.favorite-folder");
   if (!buttons.length) return;
+  const unreadOnly = sidebarUnreadFoldersActive();
   const resolved = resolvedFavoriteFolders(models);
   const byKey = new Map(resolved.map((fav) => [fav.accountId + "\0" + fav.folderId, fav]));
   for (const button of buttons) {
@@ -7850,11 +8030,29 @@ function syncFavoriteRowsBadges(nav, models) {
     else button.removeAttribute("aria-current");
     const count = button.querySelector(".count");
     if (count && fav) {
+      const unreadInfo = fav.available ? sidebarFolderUnreadState(fav.folder || fav) : null;
+      const showUnknown = !!(fav.available && unreadOnly && unreadInfo && unreadInfo.state === "unknown");
       const n = fav.available ? fav.unreadCount : 0;
-      count.textContent = n ? String(n) : "";
-      count.hidden = !n;
-      const unreadCopy = n ? ", " + n + " unread" : "";
+      if (showUnknown) {
+        count.textContent = "?";
+        count.hidden = false;
+        count.classList.add("count-unknown");
+        count.setAttribute("title", "Unread count unknown");
+        count.setAttribute("aria-hidden", "true");
+        button.dataset.unreadState = "unknown";
+      } else {
+        count.textContent = n ? String(n) : "";
+        count.hidden = !n;
+        count.classList.remove("count-unknown");
+        count.removeAttribute("title");
+        count.removeAttribute("aria-hidden");
+        button.dataset.unreadState = n ? "unread" : "zero";
+      }
+      const unreadCopy = showUnknown
+        ? ", unread count unknown"
+        : (n ? ", " + n + " unread" : "");
       if (fav.available) {
+        button.title = fav.label + " · " + fav.fullMailboxLabel + (showUnknown ? ". Unread count unknown." : "");
         button.setAttribute("aria-label", fav.label + ", " + fav.fullMailboxLabel + unreadCopy + ". Favorite");
       }
     }
@@ -7866,6 +8064,7 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   pendingFolderExpandMotion = false;
   const nav = $("folders");
   if (!nav) return;
+  ensureSidebarUnreadFoldersControl();
   const accounts = mailAccounts();
   const activeIds = new Set(accounts.map((account) => account.id));
   for (const cachedId of sidebarAccountTreeCache.keys()) {
@@ -7875,7 +8074,23 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   const rawFavorites = readFavoriteFolders();
   const favCollapsed = readFavoriteFoldersCollapsed();
   const folderQuery = String(folderFilterQuery() || "").trim().toLowerCase();
-  // Sync status and folder selection do not change the folder tree.
+  const unreadOnly = sidebarUnreadFoldersActive();
+  const unreadSig = unreadOnly
+    ? [
+      state.folderId || "",
+      state.allInbox ? "1" : "0",
+      state.outbox ? "1" : "0",
+      models.map((entry) => {
+        const list = foldersOf(entry.account);
+        return entry.account.id + ":" + list.map((f) => {
+          if (!f || f.id == null || f.id === "") return "";
+          const info = sidebarFolderUnreadState(f);
+          return f.id + "=" + (info.state === "unknown" ? "?" : String(info.count));
+        }).join(",");
+      }).join(";"),
+    ].join("\x05")
+    : "";
+  // Sync status and folder selection do not change the folder tree unless Unread folders mode is active.
   const key = [
     models.map((entry) => entry.sig).join("\x03"),
     JSON.stringify(rawFavorites),
@@ -7886,6 +8101,8 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     JSON.stringify(state.prefs.accountExpanded || {}),
     JSON.stringify(state.prefs.collapsedFolders || {}),
     folderQuery,
+    unreadOnly ? "1" : "0",
+    unreadSig,
   ].join("\x04");
   if (key === folderRenderKey) {
     for (const entry of models) {
@@ -7915,14 +8132,45 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   }
   const domNodes = [];
   const navNodes = [];
-  const filtering = !!folderQuery;
+  const filtering = !!folderQuery || unreadOnly;
   let shownFolder = false;
+  let unreadMatchedCount = 0;
+  let unknownMatchedCount = 0;
+  let unreadBannerNode = null;
+  let unreadBannerText = null;
+  if (unreadOnly) {
+    unreadBannerNode = document.createElement("div");
+    unreadBannerNode.className = "folder-unread-banner";
+    unreadBannerNode.setAttribute("role", "status");
+    unreadBannerText = document.createElement("p");
+    unreadBannerText.className = "folder-unread-banner-text";
+    const showAllBtn = document.createElement("button");
+    showAllBtn.type = "button";
+    showAllBtn.id = "folder-show-all";
+    showAllBtn.className = "folder-show-all";
+    showAllBtn.setAttribute("data-testid", "folder-show-all");
+    showAllBtn.textContent = "Show all folders";
+    showAllBtn.addEventListener("click", () => {
+      setSidebarUnreadFoldersMode(false, { focusToggle: true });
+    });
+    unreadBannerNode.append(unreadBannerText, showAllBtn);
+    domNodes.push(unreadBannerNode);
+  }
   const resolvedFavs = resolvedFavoriteFolders(models, rawFavorites);
   if (resolvedFavs.length) {
-    const favMatches = filtering
-      ? resolvedFavs.filter((fav) => favoriteMatchesFilter(fav, folderQuery)).map((fav) => ({ ...fav, filterMatch: true }))
+    const favBase = unreadOnly
+      ? resolvedFavs.filter((fav) => {
+        if (!fav.available) return false;
+        const isCurrent = !state.allInbox && !state.outbox && fav.accountId === state.accountId && fav.folderId === state.folderId;
+        if (isCurrent) return true;
+        const info = sidebarFolderUnreadState(fav.folder || fav);
+        return info.state === "unread" || info.state === "unknown";
+      })
       : resolvedFavs;
-    const favTitleMatch = !filtering || "favorites".includes(folderQuery);
+    const favMatches = folderQuery
+      ? favBase.filter((fav) => favoriteMatchesFilter(fav, folderQuery)).map((fav) => ({ ...fav, filterMatch: true }))
+      : favBase;
+    const favTitleMatch = !filtering || (!unreadOnly && "favorites".includes(folderQuery));
     const showFavorites = favTitleMatch || favMatches.length > 0;
     const favOpen = filtering ? favMatches.length > 0 : !favCollapsed;
     if (showFavorites) {
@@ -7956,7 +8204,9 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   const draftsMatch = !folderQuery || "drafts".includes(folderQuery);
   const sectionHasChild = inboxMatch || outboxMatch || starredMatch || unreadMatch || sentMatch || draftsMatch;
   const sectionOpen = filtering ? sectionHasChild : allAccountSectionOpen();
-  const showSection = allAccountMailMatches(folderQuery) || (filtering && sectionHasChild);
+  const showSection = unreadOnly
+    ? !!(state.allInbox || state.outbox)
+    : (allAccountMailMatches(folderQuery) || (!!folderQuery && sectionHasChild));
   if (showSection) {
     shownFolder = true;
     const allRow = allAccountMailRow(sectionOpen, sectionHasChild, filtering);
@@ -7974,8 +8224,33 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     const account = entry.account;
     const provider = folderProvider(account);
     const expanded = filtering || accountFoldersExpanded(account);
-    const rows = expanded ? sidebarRowsFor(entry.tree, account.id, state.prefs.collapsedFolders, folderQuery, collapse) : [];
+    const liveFolders = new Map();
+    for (const item of foldersOf(account)) if (item && item.id && !liveFolders.has(item.id)) liveFolders.set(item.id, item);
+    const treeForFilter = unreadOnly
+      ? entry.tree.map((folder) => {
+        const live = folder && folder.id != null ? liveFolders.get(folder.id) : null;
+        return live ? Object.assign({}, folder, { unreadCount: live.unreadCount, totalCount: live.totalCount }) : folder;
+      })
+      : entry.tree;
+    const rows = expanded
+      ? sidebarRowsFor(treeForFilter, account.id, state.prefs.collapsedFolders, folderQuery, collapse, unreadOnly
+        ? {
+          unreadOnly: true,
+          selectedAccountId: state.accountId || "",
+          selectedFolderId: state.folderId || "",
+          allInbox: !!state.allInbox,
+          outbox: !!state.outbox,
+        }
+        : undefined)
+      : [];
     if (filtering && !rows.length) continue;
+    if (unreadOnly) {
+      for (const folder of rows) {
+        const info = sidebarFolderUnreadState(folder);
+        if (info.state === "unread") unreadMatchedCount += 1;
+        else if (info.state === "unknown") unknownMatchedCount += 1;
+      }
+    }
     shownFolder = true;
     const heading = sidebarAccountHeading(entry, expanded, filtering, provider);
     navNodes.push(heading);
@@ -8033,8 +8308,6 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         if (!entry.rootDrop) entry.rootDrop = folderRootDrop("imap", account.id);
         domNodes.push(entry.rootDrop);
       }
-      const liveFolders = new Map();
-      for (const item of foldersOf(account)) if (item && item.id && !liveFolders.has(item.id)) liveFolders.set(item.id, item);
       for (const folder of rows) {
         const row = sidebarFolderRowElement(entry, folder, liveFolders.get(folder.id));
         domNodes.push(row.line);
@@ -8042,12 +8315,26 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
       }
     }
   }
-  if (!shownFolder) {
+  if (unreadOnly && unreadBannerText) {
+    if (unreadMatchedCount === 0 && unknownMatchedCount === 0) {
+      unreadBannerText.textContent = shownFolder
+        ? "No folders have downloaded unread mail. Showing the active selection."
+        : "No folders with downloaded unread mail.";
+    } else if (unknownMatchedCount > 0 && unreadMatchedCount === 0) {
+      unreadBannerText.textContent = "Showing folders with unknown unread counts (downloaded counts only).";
+    } else if (unknownMatchedCount > 0) {
+      unreadBannerText.textContent = "Showing unread folders and unknown counts (downloaded counts only).";
+    } else {
+      unreadBannerText.textContent = "Showing folders with downloaded unread mail.";
+    }
+  }
+  if (!shownFolder && !unreadOnly) {
     const empty = document.createElement("p");
     empty.className = "empty";
     empty.textContent = "No matching folders.";
     domNodes.push(empty);
   }
+  const activeWasShowAll = typeof document !== "undefined" && document.activeElement?.id === "folder-show-all";
   const restoreFocus = folderNavRestore || !!(typeof document !== "undefined" && document.activeElement && nav.contains(document.activeElement) && document.activeElement !== nav);
   const previousLines = animateExpand ? new Set(nav.querySelectorAll(".folder-line")) : null;
   if (!sameDomSequence(nav, domNodes)) {
@@ -8059,7 +8346,20 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
       if (addedLines.length) motionApi()?.rows?.(addedLines);
     }
   }
-  applyFolderNavFocus(nav, navNodes, restoreFocus);
+  if (activeWasShowAll && !folderNavRestore) {
+    const showAllBtn = $("folder-show-all");
+    if (showAllBtn && typeof showAllBtn.focus === "function") {
+      if (navNodes.length) applyFolderNavFocus(nav, navNodes, false);
+      showAllBtn.focus();
+      return;
+    }
+  }
+  if (navNodes.length) {
+    applyFolderNavFocus(nav, navNodes, restoreFocus);
+  } else if (restoreFocus) {
+    const fallback = $("folder-show-all") || $("folder-unread-only");
+    if (fallback && typeof fallback.focus === "function") fallback.focus();
+  }
 }
 
 function renderAccounts() {
@@ -40223,6 +40523,7 @@ function wire() {
     listFilter.addEventListener("input", applyListFilter);
     listFilter.addEventListener("search", applyListFilter);
   }
+  ensureSidebarUnreadFoldersControl();
   const folderFilter = $("folder-filter");
   const folderFilterClear = $("folder-filter-clear");
   if (folderFilter) {
