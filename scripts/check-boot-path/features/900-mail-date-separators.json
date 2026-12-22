@@ -1,0 +1,6 @@
+[
+  "mail-date-separators",
+  "Chronological mail list date separators",
+  "Mail",
+  "Toggle Show date separators from the Mail View menu or Settings → Message list & sync to display non-selectable visual day headings between dates on chronological downloaded-mail pages (newest-first and oldest-first). Headings follow the Date column's local timezone and date format, repeat for the first group on every page, handle equal timestamps, local midnight and invalid dates gracefully, hide under non-date sorting or Outbox, and preserve global ordering, range selection, counts and keyboard navigation."
+]

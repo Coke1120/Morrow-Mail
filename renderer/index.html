@@ -225,6 +225,8 @@
                 <button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-mail-view="right">Right preview</button>
                 <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="bottom">Bottom preview</button>
                 <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-mail-view="window">Separate window</button>
+                <div class="mail-view-separator" role="separator"></div>
+                <button type="button" role="menuitemcheckbox" aria-checked="false" tabindex="-1" id="mail-view-date-separators" data-mail-date-separators="toggle">Show date separators</button>
               </div>
               <p id="mail-view-help" class="sr">Separate window: single-click to select, double-click or press Enter to open. Delete and Backspace review the selected messages for Trash. The main reader Delete button uses the same selection. Outbox keeps a bottom preview. Small windows stack previews below the list.</p>
             </div>
@@ -1744,6 +1746,7 @@
             </div>
             <div class="checks">
               <label class="check" for="pref-compact-list"><input id="pref-compact-list" type="checkbox" checked /> Compact message list <span class="hint">· one line per message</span></label>
+              <label class="check" for="pref-date-separators"><input id="pref-date-separators" type="checkbox" /> Show date separators <span class="hint">· group chronological lists by local day</span></label>
             </div>
             <details class="settings-disclosure" id="pref-sync-details"><summary>How history downloads</summary>
               <p class="hint">Every listed folder downloads in the background while Morrow Mail is open. You do not need to open a folder first. Folders take turns, so one large folder does not block the others. All history with many folders takes longer the first time and uses more disk. Browse downloaded mail with Previous and Next, 200 messages at a time.</p>
