@@ -7476,12 +7476,12 @@ function syncSidebarFolderRowBadges(entry, row, folder, isCurrent) {
   const unreadInfo = virtual ? null : sidebarFolderUnreadState(folder);
   const rawBadge = virtual ? Number(folder.totalCount) : (unreadInfo.state === "unread" ? unreadInfo.count : 0);
   const badgeCount = Number.isFinite(rawBadge) && rawBadge > 0 ? Math.floor(rawBadge) : 0;
-  const isUnknown = !virtual && unreadInfo.state === "unknown";
-  const badgeKey = virtual ? `v:${badgeCount}` : (isUnknown ? "u:?" : `n:${badgeCount}`);
+  const showUnknown = !virtual && sidebarUnreadFoldersActive() && unreadInfo.state === "unknown";
+  const badgeKey = virtual ? `v:${badgeCount}` : (showUnknown ? "u:?" : `n:${badgeCount}`);
   if (row.badgeKey !== badgeKey) {
     row.badgeKey = badgeKey;
-    row.unreadCount = isUnknown ? -1 : badgeCount;
-    if (isUnknown) {
+    row.unreadCount = showUnknown ? -1 : badgeCount;
+    if (showUnknown) {
       row.count.textContent = "?";
       row.count.hidden = false;
       row.count.classList.add("count-unknown");
@@ -7497,17 +7497,17 @@ function syncSidebarFolderRowBadges(entry, row, folder, isCurrent) {
       row.button.dataset.unreadState = badgeCount ? "unread" : "zero";
     }
     const isUnreadBadge = !virtual || canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === "unread" || folder.view?.unread === true;
-    const badgeLabel = isUnknown
+    const badgeLabel = showUnknown
       ? ", unread count unknown"
       : (badgeCount ? (isUnreadBadge ? `, ${badgeCount} unread` : `, ${badgeCount}`) : "");
     if (virtual) {
       row.button.title = folder.title || row.folderTitle || row.labelText;
       row.button.setAttribute("aria-label", (folder.ariaLabel || row.folderAriaLabel || row.labelText) + badgeLabel);
     } else if (account.isLocal) {
-      row.button.title = row.baseTitle + (isUnknown ? ". Unread count unknown." : ".") + " Stored on this computer. Right-click to manage.";
+      row.button.title = row.baseTitle + (showUnknown ? ". Unread count unknown." : ".") + " Stored on this computer. Right-click to manage.";
       row.button.setAttribute("aria-label", row.labelText + badgeLabel + ". Local folder");
     } else {
-      if (isUnknown) row.button.title = row.baseTitle + ". Unread count unknown.";
+      if (showUnknown) row.button.title = row.baseTitle + ". Unread count unknown.";
       else row.button.title = row.baseTitle;
       const baseLabel = `${row.labelText || "Folder"}${badgeLabel}. Right-click to move.`;
       const nest = entry.recoveryBlocked ? { ok: false, reason: entry.recoveryBlocked } : (row.nest || folder._nest || folderCanNest("imap", folder));
@@ -7940,15 +7940,29 @@ function favoriteFolderRowElement(fav, totalCount, filtering) {
   }
   button.appendChild(label);
 
+  const unreadInfo = fav.available ? sidebarFolderUnreadState(fav.folder || fav) : null;
+  const showUnknown = !!(fav.available && sidebarUnreadFoldersActive() && unreadInfo && unreadInfo.state === "unknown");
   const count = document.createElement("span");
   count.className = "count";
-  count.textContent = fav.available && fav.unreadCount ? String(fav.unreadCount) : "";
-  count.hidden = !(fav.available && fav.unreadCount);
+  if (showUnknown) {
+    count.textContent = "?";
+    count.hidden = false;
+    count.classList.add("count-unknown");
+    count.setAttribute("title", "Unread count unknown");
+    count.setAttribute("aria-hidden", "true");
+    button.dataset.unreadState = "unknown";
+  } else {
+    count.textContent = fav.available && fav.unreadCount ? String(fav.unreadCount) : "";
+    count.hidden = !(fav.available && fav.unreadCount);
+    button.dataset.unreadState = fav.available && fav.unreadCount ? "unread" : "zero";
+  }
   button.appendChild(count);
 
-  const unreadCopy = fav.available && fav.unreadCount ? ", " + fav.unreadCount + " unread" : "";
+  const unreadCopy = showUnknown
+    ? ", unread count unknown"
+    : (fav.available && fav.unreadCount ? ", " + fav.unreadCount + " unread" : "");
   if (fav.available) {
-    button.title = fav.label + " · " + fav.fullMailboxLabel;
+    button.title = fav.label + " · " + fav.fullMailboxLabel + (showUnknown ? ". Unread count unknown." : "");
     button.setAttribute("aria-label", fav.label + ", " + fav.fullMailboxLabel + unreadCopy + ". Favorite");
   } else {
     button.title = "Unavailable folder · " + fav.fullMailboxLabel + ". Unpin to remove.";
@@ -8004,6 +8018,7 @@ function favoriteFolderRowElement(fav, totalCount, filtering) {
 function syncFavoriteRowsBadges(nav, models) {
   const buttons = nav.querySelectorAll("button.favorite-folder");
   if (!buttons.length) return;
+  const unreadOnly = sidebarUnreadFoldersActive();
   const resolved = resolvedFavoriteFolders(models);
   const byKey = new Map(resolved.map((fav) => [fav.accountId + "\0" + fav.folderId, fav]));
   for (const button of buttons) {
@@ -8015,11 +8030,29 @@ function syncFavoriteRowsBadges(nav, models) {
     else button.removeAttribute("aria-current");
     const count = button.querySelector(".count");
     if (count && fav) {
+      const unreadInfo = fav.available ? sidebarFolderUnreadState(fav.folder || fav) : null;
+      const showUnknown = !!(fav.available && unreadOnly && unreadInfo && unreadInfo.state === "unknown");
       const n = fav.available ? fav.unreadCount : 0;
-      count.textContent = n ? String(n) : "";
-      count.hidden = !n;
-      const unreadCopy = n ? ", " + n + " unread" : "";
+      if (showUnknown) {
+        count.textContent = "?";
+        count.hidden = false;
+        count.classList.add("count-unknown");
+        count.setAttribute("title", "Unread count unknown");
+        count.setAttribute("aria-hidden", "true");
+        button.dataset.unreadState = "unknown";
+      } else {
+        count.textContent = n ? String(n) : "";
+        count.hidden = !n;
+        count.classList.remove("count-unknown");
+        count.removeAttribute("title");
+        count.removeAttribute("aria-hidden");
+        button.dataset.unreadState = n ? "unread" : "zero";
+      }
+      const unreadCopy = showUnknown
+        ? ", unread count unknown"
+        : (n ? ", " + n + " unread" : "");
       if (fav.available) {
+        button.title = fav.label + " · " + fav.fullMailboxLabel + (showUnknown ? ". Unread count unknown." : "");
         button.setAttribute("aria-label", fav.label + ", " + fav.fullMailboxLabel + unreadCopy + ". Favorite");
       }
     }
@@ -8130,7 +8163,7 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         if (!fav.available) return false;
         const isCurrent = !state.allInbox && !state.outbox && fav.accountId === state.accountId && fav.folderId === state.folderId;
         if (isCurrent) return true;
-        const info = sidebarFolderUnreadState(fav);
+        const info = sidebarFolderUnreadState(fav.folder || fav);
         return info.state === "unread" || info.state === "unknown";
       })
       : resolvedFavs;
@@ -8301,6 +8334,7 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     empty.textContent = "No matching folders.";
     domNodes.push(empty);
   }
+  const activeWasShowAll = typeof document !== "undefined" && document.activeElement?.id === "folder-show-all";
   const restoreFocus = folderNavRestore || !!(typeof document !== "undefined" && document.activeElement && nav.contains(document.activeElement) && document.activeElement !== nav);
   const previousLines = animateExpand ? new Set(nav.querySelectorAll(".folder-line")) : null;
   if (!sameDomSequence(nav, domNodes)) {
@@ -8310,6 +8344,14 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     if (previousLines) {
       const addedLines = [...nav.querySelectorAll(".folder-line")].filter((node) => !previousLines.has(node)).slice(0, 8);
       if (addedLines.length) motionApi()?.rows?.(addedLines);
+    }
+  }
+  if (activeWasShowAll && !folderNavRestore) {
+    const showAllBtn = $("folder-show-all");
+    if (showAllBtn && typeof showAllBtn.focus === "function") {
+      if (navNodes.length) applyFolderNavFocus(nav, navNodes, false);
+      showAllBtn.focus();
+      return;
     }
   }
   if (navNodes.length) {

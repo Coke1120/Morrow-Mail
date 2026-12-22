@@ -349,6 +349,12 @@ class FakeElement {
     this.ownerDocument.activeElement = this;
   }
 
+  cloneNode() {
+    const copy = new FakeElement(this.tagName, this.ownerDocument);
+    copy.className = this.className;
+    return copy;
+  }
+
   scrollIntoView() {}
 }
 
@@ -491,8 +497,16 @@ check("DOM flow: keyboard toggle, unknown count badge, active 0-unread retention
       { id: "INBOX", name: "Inbox", unreadCount: 0 },
       { id: "Ops", name: "Ops", unreadCount: 0 },
       { id: "Ops/Urgent", name: "Urgent", parentId: "Ops", unreadCount: 2 },
-      { id: "UnknownBox", name: "UnknownBox", unreadCount: null },
+      { id: "UnknownBox", name: "UnknownBox", unreadCount: undefined },
       { id: "Quiet", name: "Quiet", unreadCount: 0 },
+    ],
+  };
+  const localAccount = {
+    id: "__morrow_local__",
+    isLocal: true,
+    name: "Local Folders",
+    folders: [
+      { id: "saved", name: "Saved", type: "local" },
     ],
   };
 
@@ -506,7 +520,7 @@ check("DOM flow: keyboard toggle, unknown count badge, active 0-unread retention
       snooze: true,
       gmailOpen: true,
       outlookOpen: true,
-      accountExpanded: { acc1: true },
+      accountExpanded: { acc1: true, __morrow_local__: true },
       collapsedFolders: { acc1: ["Ops"] },
     },
   };
@@ -522,7 +536,7 @@ check("DOM flow: keyboard toggle, unknown count badge, active 0-unread retention
     pendingFolderExpandMotion: false,
     sidebarAccountTreeCache: new Map(),
     sidebarUnreadFoldersOnly: false,
-    mailAccounts: () => [account1],
+    mailAccounts: () => [account1, localAccount],
     foldersOf: (acc) => acc.folders || [],
     accountDelimiter: () => "/",
     folderManagementRecoveryBlocked: () => "",
@@ -537,12 +551,12 @@ check("DOM flow: keyboard toggle, unknown count badge, active 0-unread retention
     folderCollapse: () => folderCollapse,
     folderProvider: () => "imap",
     accountFoldersExpanded: () => true,
-    accountLabel: (a) => a.email,
+    accountLabel: (a) => a.email || a.name,
     sidebarAccountIdentity: (a) => {
       const wrap = doc.createElement("span");
       const detail = doc.createElement("span");
       detail.className = "account-detail";
-      detail.textContent = a.email;
+      detail.textContent = a.email || a.name;
       wrap.appendChild(detail);
       return wrap;
     },
@@ -555,10 +569,37 @@ check("DOM flow: keyboard toggle, unknown count badge, active 0-unread retention
       d.className = "root-drop";
       return d;
     },
-    readFavoriteFolders: () => [],
+    readFavoriteFolders: () => [{ accountId: "acc1", folderId: "UnknownBox" }],
     readFavoriteFoldersCollapsed: () => false,
-    resolvedFavoriteFolders: () => [],
-    syncFavoriteRowsBadges: () => {},
+    resolvedFavoriteFolders: () => {
+      const matched = account1.folders.find((f) => f.id === "UnknownBox");
+      const rawCount = matched ? Number(matched.unreadCount) : 0;
+      const unreadCount = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+      return [{
+        index: 0,
+        accountId: "acc1",
+        folderId: "UnknownBox",
+        storedFolderId: "UnknownBox",
+        providerId: "",
+        available: true,
+        account: account1,
+        folder: matched,
+        label: "UnknownBox",
+        rawName: "UnknownBox",
+        mailboxLabel: "duty@example.org",
+        fullMailboxLabel: "duty@example.org",
+        unreadCount,
+        wellKnownName: "",
+      }];
+    },
+    favoriteSectionHeading: () => {
+      const btn = doc.createElement("button");
+      btn.className = "favorites-heading";
+      btn.dataset.navKey = "favorites";
+      return btn;
+    },
+    openFavoriteFolderMenu: () => {},
+    unpinFavoriteFolder: () => {},
     applyAllAccountMailChrome: () => {},
     applyOutboxChrome: () => {},
     inboxMatches: () => true,
@@ -619,6 +660,8 @@ check("DOM flow: keyboard toggle, unknown count badge, active 0-unread retention
     "syncSidebarFolderRowBadges",
     "sidebarFolderRowElement",
     "sidebarAccountHeading",
+    "favoriteFolderRowElement",
+    "syncFavoriteRowsBadges",
     "paintSidebarFolderTree",
   ];
   vm.runInNewContext(fnNames.map((n) => extractFunction(appSource, n)).join("\n"), ctx);
@@ -631,8 +674,25 @@ check("DOM flow: keyboard toggle, unknown count badge, active 0-unread retention
 
   // Initial full tree paint
   ctx.paintSidebarFolderTree();
-  let folderButtons = nav.querySelectorAll(".folder");
+  let folderButtons = nav.querySelectorAll(".folder").filter((b) => !b.classList.contains("favorite-folder"));
   assert.strictEqual(folderButtons.some((b) => b.dataset.folderId === "Quiet"), true, "Quiet visible in full mode");
+
+  // Regression 1: Full tree mode must NOT show '?' or alter title/aria-label for unreadCount === undefined (SF-4 contract)
+  const fullLocalBtn = folderButtons.find((b) => b.dataset.folderId === "saved");
+  assert.ok(fullLocalBtn, "expected local folder in full tree mode");
+  assert.strictEqual(fullLocalBtn.querySelector(".count").hidden, true, "full mode local undefined count must stay hidden");
+  assert.strictEqual(fullLocalBtn.querySelector(".count").textContent, "", "full mode local undefined count must be empty");
+  assert.strictEqual(fullLocalBtn.querySelector(".count").classList.contains("count-unknown"), false);
+  assert.strictEqual(fullLocalBtn.title, "Saved. Stored on this computer. Right-click to manage.");
+  assert.strictEqual(fullLocalBtn.getAttribute("aria-label"), "Saved. Local folder");
+
+  const fullUnknownBtn = folderButtons.find((b) => b.dataset.folderId === "UnknownBox");
+  assert.ok(fullUnknownBtn, "expected UnknownBox in full tree mode");
+  assert.strictEqual(fullUnknownBtn.querySelector(".count").hidden, true, "full mode IMAP undefined count must stay hidden");
+  assert.strictEqual(fullUnknownBtn.querySelector(".count").textContent, "");
+  assert.strictEqual(fullUnknownBtn.querySelector(".count").classList.contains("count-unknown"), false);
+  assert.doesNotMatch(fullUnknownBtn.title, /unread count unknown/i);
+  assert.doesNotMatch(fullUnknownBtn.getAttribute("aria-label") || "", /unread count unknown/i);
 
   // Keyboard focus & toggle on
   toggle.focus();
@@ -641,9 +701,19 @@ check("DOM flow: keyboard toggle, unknown count badge, active 0-unread retention
   assert.strictEqual(syncCalls, 0, "toggling Unread folders must not trigger sync");
   assert.strictEqual(state.selectedId, openMessageId, "toggling Unread folders must not change open message");
 
-  folderButtons = nav.querySelectorAll(".folder");
+  folderButtons = nav.querySelectorAll(".folder").filter((b) => !b.classList.contains("favorite-folder"));
   const visibleIds = folderButtons.map((b) => b.dataset.folderId);
-  assert.deepStrictEqual(visibleIds, ["INBOX", "Ops", "Ops/Urgent", "UnknownBox"]);
+  assert.deepStrictEqual(visibleIds, ["INBOX", "Ops", "Ops/Urgent", "UnknownBox", "saved"]);
+
+  // Regression 2: Favorites pinned folder with unknown unreadCount (fav.unreadCount===0, fav.folder.unreadCount===undefined)
+  // must remain visible in Unread folders mode with '?' badge and unknown accessible copy.
+  const favButtons = nav.querySelectorAll("button.favorite-folder");
+  assert.strictEqual(favButtons.length, 1, "pinned favorite with unknown unreadCount must be retained in Unread folders mode");
+  const favUnknownCount = favButtons[0].querySelector(".count");
+  assert.strictEqual(favUnknownCount.hidden, false, "favorite unknown count badge must be visible in Unread folders mode");
+  assert.strictEqual(favUnknownCount.textContent, "?");
+  assert.strictEqual(favUnknownCount.classList.contains("count-unknown"), true);
+  assert.match(favButtons[0].getAttribute("aria-label") || "", /unread count unknown/i);
 
   // Verify active 0-unread folder has aria-current="true"
   const inboxBtn = folderButtons.find((b) => b.dataset.folderId === "INBOX");
@@ -662,7 +732,16 @@ check("DOM flow: keyboard toggle, unknown count badge, active 0-unread retention
   assert.strictEqual(inboxCount.hidden, true);
   assert.strictEqual(inboxCount.classList.contains("count-unknown"), false);
 
+  // Regression 3: Focusing #folder-show-all must preserve focus across local unread-count re-paint
+  const showAllDuringUnread = doc.getElementById("folder-show-all");
+  assert.ok(showAllDuringUnread, "expected #folder-show-all in Unread folders mode");
+  showAllDuringUnread.focus();
+  account1.folders.find((f) => f.id === "Ops/Urgent").unreadCount = 3;
+  ctx.paintSidebarFolderTree();
+  assert.strictEqual(doc.activeElement, doc.getElementById("folder-show-all"), "focus must stay on #folder-show-all across unread-count re-paint");
+
   // Focus Ops/Urgent, then simulate local unread-count change dropping it to 0 and raising Quiet to 1
+  folderButtons = nav.querySelectorAll(".folder").filter((b) => !b.classList.contains("favorite-folder"));
   const urgentBtn = folderButtons.find((b) => b.dataset.folderId === "Ops/Urgent");
   urgentBtn.focus();
   ctx.folderNavKey = urgentBtn.dataset.navKey;
@@ -670,27 +749,40 @@ check("DOM flow: keyboard toggle, unknown count badge, active 0-unread retention
   account1.folders.find((f) => f.id === "Quiet").unreadCount = 1;
   ctx.paintSidebarFolderTree();
 
-  folderButtons = nav.querySelectorAll(".folder");
-  assert.deepStrictEqual(folderButtons.map((b) => b.dataset.folderId), ["INBOX", "UnknownBox", "Quiet"]);
+  folderButtons = nav.querySelectorAll(".folder").filter((b) => !b.classList.contains("favorite-folder"));
+  assert.deepStrictEqual(folderButtons.map((b) => b.dataset.folderId), ["INBOX", "UnknownBox", "Quiet", "saved"]);
   assert.notStrictEqual(doc.activeElement, doc.body, "focus must not drop to body when focused folder leaves unread tree");
   assert.strictEqual(nav.contains(doc.activeElement), true, "focus should remain inside #folders");
 
-  // Drop all folders to 0 unread (including UnknownBox -> 0, Quiet -> 0) and deselect account folder (e.g. All Account Mail)
+  // Drop all folders to 0 unread (including UnknownBox -> 0, Quiet -> 0, saved -> 0) and deselect account folder (e.g. All Account Mail)
   account1.folders.forEach((f) => { f.unreadCount = 0; });
+  localAccount.folders.forEach((f) => { f.unreadCount = 0; });
   state.allInbox = true;
   ctx.paintSidebarFolderTree();
   const showAllBtn = doc.getElementById("folder-show-all");
   assert.ok(showAllBtn, "Show all folders button must be rendered in Unread folders mode");
   assert.match(showAllBtn.textContent, /Show all folders/i);
 
-  // Activate Show all folders via keyboard/click and verify focus returns to toggle button & full tree returns
+  // Restore UnknownBox & saved back to undefined, then activate Show all folders and verify cached rows + Favorites restore cleanly
+  account1.folders.find((f) => f.id === "UnknownBox").unreadCount = undefined;
+  localAccount.folders.find((f) => f.id === "saved").unreadCount = undefined;
   showAllBtn.focus();
   showAllBtn.click();
   assert.strictEqual(toggle.getAttribute("aria-pressed"), "false");
   assert.strictEqual(doc.activeElement, toggle, "focus should return to #folder-unread-only after Show all folders");
   assert.strictEqual(doc.getElementById("folder-show-all"), null, "Show all folders banner should clear in full tree mode");
-  folderButtons = nav.querySelectorAll(".folder");
+  folderButtons = nav.querySelectorAll(".folder").filter((b) => !b.classList.contains("favorite-folder"));
   assert.strictEqual(folderButtons.some((b) => b.dataset.folderId === "Quiet"), true);
+  const restoredLocal = folderButtons.find((b) => b.dataset.folderId === "saved");
+  assert.strictEqual(restoredLocal.querySelector(".count").hidden, true, "restored full mode local row must hide count");
+  assert.strictEqual(restoredLocal.querySelector(".count").textContent, "");
+  assert.strictEqual(restoredLocal.title, "Saved. Stored on this computer. Right-click to manage.");
+  assert.strictEqual(restoredLocal.getAttribute("aria-label"), "Saved. Local folder");
+  const restoredFav = nav.querySelector("button.favorite-folder");
+  assert.ok(restoredFav);
+  assert.strictEqual(restoredFav.querySelector(".count").hidden, true, "restored full mode favorite must hide unknown count");
+  assert.strictEqual(restoredFav.querySelector(".count").textContent, "");
+  assert.doesNotMatch(restoredFav.getAttribute("aria-label") || "", /unread count unknown/i);
 });
 
 // 3. CSS & A11y rules check
