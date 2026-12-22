@@ -13210,6 +13210,8 @@ mod w3_s4_tests {
             while !stop_srv.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut rd = SyncBufReader::new(stream.try_clone().unwrap());
                         let mut wr = stream;
                         let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
@@ -13220,7 +13222,16 @@ mod w3_s4_tests {
                             if t.contains("XOAUTH2") {
                                 auth_seen_srv.store(true, Ordering::SeqCst);
                             }
-                            if t.contains("LOGIN") {
+                            if t.contains("CAPABILITY") {
+                                let _ = wr.write_all(
+                                    format!("* CAPABILITY IMAP4rev1\r\n{tag} OK capability\r\n")
+                                        .as_bytes(),
+                                );
+                            } else if t.contains("LOGIN") {
+                                let _ = wr.write_all(
+                                    format!("{tag} OK logged in\r\n").as_bytes(),
+                                );
+                            } else if t.contains("SELECT") || t.contains("EXAMINE") {
                                 let _ = wr.write_all(
                                     format!("{tag} NO transient failure\r\n").as_bytes(),
                                 );
@@ -16816,6 +16827,7 @@ mod bg_body_2_tests {
             "empty-folder auth failure must broadcast mail:accountsUpdated with needsReauth=true; events={emitted:?}"
         );
 
+        drop(_oauth_env);
         drop(_lp);
         stop_gm.store(true, Ordering::SeqCst);
         gm_thread.join().unwrap();
