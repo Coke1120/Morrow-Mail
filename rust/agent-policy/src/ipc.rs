@@ -212,6 +212,8 @@ mod tests {
         secrets: HashMap<String, String>,
         opened_urls: Vec<String>,
         fail_open_browser: bool,
+        fail_write_secret: bool,
+        fail_delete_secret: bool,
     }
 
     impl TestHost {
@@ -222,6 +224,8 @@ mod tests {
                 secrets: HashMap::new(),
                 opened_urls: Vec::new(),
                 fail_open_browser: false,
+                fail_write_secret: false,
+                fail_delete_secret: false,
             }
         }
 
@@ -245,11 +249,17 @@ mod tests {
             Ok(self.secrets.get(account).cloned())
         }
         fn write_secret(&mut self, account: &str, secret_json: &str) -> Result<(), String> {
+            if self.fail_write_secret {
+                return Err("Keychain write failed".to_owned());
+            }
             self.secrets
                 .insert(account.to_owned(), secret_json.to_owned());
             Ok(())
         }
         fn delete_secret(&mut self, account: &str) -> Result<bool, String> {
+            if self.fail_delete_secret {
+                return Err("Keychain delete failed".to_owned());
+            }
             Ok(self.secrets.remove(account).is_some())
         }
         fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
@@ -2169,5 +2179,119 @@ mod tests {
         assert_eq!(after_term["registrations"][0]["connected"], false);
         assert!(after_term["registrations"][0].get("accessToken").is_none());
         assert!(after_term["registrations"][0].get("refreshToken").is_none());
+    }
+
+    #[test]
+    fn save_config_secret_write_failure_preserves_previous_ai_json_and_consent() {
+        let profile = TempProfile::new("save-order-keychain-fail");
+        let mut host = TestHost::new(&profile.0, Window::AiSetup);
+
+        let initial_url = "https://old.example.invalid/v1";
+        let initial_saved = host.call(
+            "host:aiSaveConfig",
+            json!({
+                "baseUrl": initial_url,
+                "model": "old-model",
+                "apiKey": "sk-old-secret-1111"
+            }),
+        );
+        assert_eq!(initial_saved["value"]["baseUrl"], initial_url);
+        assert_eq!(initial_saved["value"]["keyHint"], "••••1111");
+
+        // Grant background consent on the initial configuration.
+        let consent_before = host.call("host:aiConsentStatus", Value::Null);
+        let token = consent_before["value"]["token"].as_str().unwrap().to_owned();
+        let granted = host.call(
+            "host:aiConsentGrant",
+            json!({ "token": token, "background": true }),
+        );
+        assert_eq!(granted["value"]["background"], true);
+
+        // Simulate OS keychain failure on the second write_secret while changing baseUrl + apiKey.
+        host.fail_write_secret = true;
+        let failed = host.call(
+            "host:aiSaveConfig",
+            json!({
+                "baseUrl": "https://new.example.invalid/v1",
+                "model": "new-model",
+                "apiKey": "sk-new-secret-2222"
+            }),
+        );
+        assert!(
+            failed["error"].is_string(),
+            "expected keychain error, got {failed}"
+        );
+
+        // ai.json must still point to the previous baseUrl/model so the old API key is never paired with the new endpoint.
+        let disk_ai: Value =
+            serde_json::from_str(&fs::read_to_string(profile.0.join("ai.json")).unwrap()).unwrap();
+        assert_eq!(disk_ai["baseUrl"], initial_url);
+        assert_eq!(disk_ai["model"], "old-model");
+        assert!(host.secrets[runtime::API_KEY_SECRET].contains("sk-old-secret-1111"));
+
+        let reloaded = host.call("host:aiGetConfig", Value::Null);
+        assert_eq!(reloaded["value"]["baseUrl"], initial_url);
+        assert_eq!(reloaded["value"]["model"], "old-model");
+        assert_eq!(reloaded["value"]["keyHint"], "••••1111");
+
+        // Once keychain recovers, saving the new endpoint updates ai.json, updates keychain, and revokes prior consent.
+        host.fail_write_secret = false;
+        let recovered = host.call(
+            "host:aiSaveConfig",
+            json!({
+                "baseUrl": "https://new.example.invalid/v1",
+                "model": "new-model",
+                "apiKey": "sk-new-secret-2222"
+            }),
+        );
+        assert_eq!(recovered["value"]["baseUrl"], "https://new.example.invalid/v1");
+        assert_eq!(recovered["value"]["keyHint"], "••••2222");
+        assert!(host.secrets[runtime::API_KEY_SECRET].contains("sk-new-secret-2222"));
+
+        let consent_after = host.call("host:aiConsentStatus", Value::Null);
+        assert_eq!(consent_after["value"]["background"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_config_disk_write_failure_rolls_back_keychain_secret() {
+        use std::os::unix::fs::symlink;
+
+        let profile = TempProfile::new("save-order-disk-fail");
+        let mut host = TestHost::new(&profile.0, Window::AiSetup);
+
+        let initial_url = "https://old.example.invalid/v1";
+        let initial_saved = host.call(
+            "host:aiSaveConfig",
+            json!({
+                "baseUrl": initial_url,
+                "model": "old-model",
+                "apiKey": "sk-old-secret-1111"
+            }),
+        );
+        assert_eq!(initial_saved["value"]["baseUrl"], initial_url);
+
+        // Replace ai.json with a symlink so write_json_atomic rejects the disk write.
+        let ai_path = profile.0.join("ai.json");
+        let target_path = profile.0.join("ai-target.json");
+        fs::rename(&ai_path, &target_path).unwrap();
+        symlink(&target_path, &ai_path).unwrap();
+
+        let failed = host.call(
+            "host:aiSaveConfig",
+            json!({
+                "baseUrl": "https://new.example.invalid/v1",
+                "model": "new-model",
+                "apiKey": "sk-new-secret-2222"
+            }),
+        );
+        assert!(
+            failed["error"].is_string(),
+            "expected disk write failure, got {failed}"
+        );
+        assert!(
+            host.secrets[runtime::API_KEY_SECRET].contains("sk-old-secret-1111"),
+            "keychain secret must roll back when ai.json write fails"
+        );
     }
 }

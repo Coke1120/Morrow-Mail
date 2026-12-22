@@ -621,6 +621,17 @@ fn read_api_key_secret(host: &dyn SpokeHost) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+fn rollback_api_key_secret(host: &mut dyn SpokeHost, previous_secret: &str) {
+    if previous_secret.is_empty() {
+        let _ = host.delete_secret(API_KEY_SECRET);
+    } else {
+        let _ = host.write_secret(
+            API_KEY_SECRET,
+            &json!({ "apiKey": previous_secret }).to_string(),
+        );
+    }
+}
+
 pub(crate) fn save_config_record(
     host: &mut dyn SpokeHost,
     profile_dir: &Path,
@@ -629,7 +640,7 @@ pub(crate) fn save_config_record(
     let mut current_file = read_json_or_empty(&profile_dir.join("ai.json"));
     let current_secret = read_api_key_secret(host)?;
     if !current_secret.is_empty() {
-        current_file["apiKey"] = Value::String(current_secret);
+        current_file["apiKey"] = Value::String(current_secret.clone());
     }
     let previous = config::load(&current_file, &json!({}));
     let account = chatgpt_status(host, profile_dir)?;
@@ -642,6 +653,34 @@ pub(crate) fn save_config_record(
         .trim()
         .to_owned();
 
+    let prev_target = consent::target(previous.host_record(), &account, None);
+    let next_target = consent::target(next_record, &account, None).map_err(|e| e.message)?;
+    let should_revoke_consent =
+        consent::configuration_changed(prev_target, Ok(next_target)).unwrap_or(true);
+
+    // Persist or clear the keychain secret before touching ai.json so a keychain
+    // failure never leaves a new baseUrl paired with a stale API key.
+    let secret_changed = next_key != current_secret;
+    if next_key.is_empty() {
+        if !current_secret.is_empty() {
+            host.delete_secret(API_KEY_SECRET)?;
+        } else {
+            let _ = host.delete_secret(API_KEY_SECRET);
+        }
+    } else {
+        host.write_secret(API_KEY_SECRET, &json!({ "apiKey": next_key }).to_string())?;
+    }
+
+    // Revoke prior background consent before switching ai.json to the new destination.
+    if should_revoke_consent {
+        if let Err(err) = write_revoked_consent(profile_dir) {
+            if secret_changed {
+                rollback_api_key_secret(host, &current_secret);
+            }
+            return Err(err);
+        }
+    }
+
     // Never persist the plaintext API key back into ai.json.
     let disk_record = json!({
         "baseUrl": next_record["baseUrl"],
@@ -649,21 +688,11 @@ pub(crate) fn save_config_record(
         "authMode": next_record["authMode"],
         "chatgptModel": next_record["chatgptModel"],
     });
-    write_json_atomic(&profile_dir.join("ai.json"), &disk_record)?;
-
-    if next_key.is_empty() {
-        let _ = host.delete_secret(API_KEY_SECRET);
-    } else {
-        host.write_secret(API_KEY_SECRET, &json!({ "apiKey": next_key }).to_string())?;
-    }
-
-    let prev_target = consent::target(previous.host_record(), &account, None);
-    let next_target = consent::target(next_record, &account, None).map_err(|e| e.message)?;
-    if consent::configuration_changed(prev_target, consent::target(next_record, &account, None))
-        .unwrap_or(true)
-    {
-        let _ = next_target;
-        revoke_consent(host, profile_dir)?;
+    if let Err(err) = write_json_atomic(&profile_dir.join("ai.json"), &disk_record) {
+        if secret_changed {
+            rollback_api_key_secret(host, &current_secret);
+        }
+        return Err(err);
     }
 
     if prepared.invalidate_chatgpt_requests {
@@ -770,10 +799,7 @@ pub(crate) fn grant_consent(
     consent_status(host, profile_dir)
 }
 
-pub(crate) fn revoke_consent(
-    host: &mut dyn SpokeHost,
-    profile_dir: &Path,
-) -> Result<Value, String> {
+fn write_revoked_consent(profile_dir: &Path) -> Result<(), String> {
     with_runtime(profile_dir, |rt| {
         rt.consent_epoch += 1;
     })?;
@@ -782,7 +808,14 @@ pub(crate) fn revoke_consent(
         "format": "ai-background-v1",
         "background": false,
     });
-    write_json_atomic(&profile_dir.join("ai-consent.json"), &record)?;
+    write_json_atomic(&profile_dir.join("ai-consent.json"), &record)
+}
+
+pub(crate) fn revoke_consent(
+    host: &mut dyn SpokeHost,
+    profile_dir: &Path,
+) -> Result<Value, String> {
+    write_revoked_consent(profile_dir)?;
     consent_status(host, profile_dir)
 }
 
