@@ -23,6 +23,7 @@ window.addEventListener("pagehide", () => {
 const actions = save.parentElement;
 let retryButton = null;
 let rendering = false;
+let cachedPdfBytes = null;
 
 function setRetryVisible(visible) {
   if (!visible) {
@@ -73,11 +74,18 @@ async function render() {
   pages.classList.remove("is-revealed");
   pages.replaceChildren();
   try {
-    const data = await api.bytes();
-    if (!data?.byteLength) throw new Error("No PDF bytes");
+    if (!cachedPdfBytes) {
+      const data = await api.bytes();
+      if (!data?.byteLength) throw new Error("No PDF bytes");
+      cachedPdfBytes = data instanceof Uint8Array
+        ? data.slice()
+        : ArrayBuffer.isView(data)
+          ? new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength))
+          : new Uint8Array(data).slice();
+    }
     let firstPage = false;
     await window.morrowPdf.render({
-      data,
+      data: cachedPdfBytes.slice(),
       pages,
       stage,
       signal: preview.signal,

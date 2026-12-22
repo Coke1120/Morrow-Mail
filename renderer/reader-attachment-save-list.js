@@ -202,8 +202,14 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
     event.preventDefault();
     if (saveRequest) cancelSave();
     else if (!busy) {
-      if (results) void dismiss();
-      else void closePreservingSelection();
+      if (results || retrying) void dismiss();
+      else if (review) {
+        void run(async () => {
+          await request("revise");
+          review = null;
+          await closePreservingSelection();
+        });
+      } else void closePreservingSelection();
     }
   }, true);
   return {
@@ -216,6 +222,7 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
       opener.disabled = true;
       addTail = addTail.then(async () => {
         ({ items } = await request("add", source));
+        review = null;
         notify(`${filename} is in the save list.`);
       }).catch(error => notify(error.message, true)).finally(() => {
         adding--;

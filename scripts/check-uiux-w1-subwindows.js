@@ -158,6 +158,13 @@ async function testSaveListEscapeAndFocus() {
       if (ch === "mail:attachmentSaveList" && payload.action === "prepare") {
         return { reviewId: "rev-1", directory: "/tmp/out", files: items };
       }
+      if (ch === "mail:attachmentSaveList" && payload.action === "revise") {
+        return { ok: true };
+      }
+      if (ch === "mail:attachmentSaveList" && payload.action === "retry") {
+        items = [{ id: "att3", filename: "c.pdf", from: "a@b.test", subject: "Subj", date: "2026-12-22" }];
+        return { items };
+      }
       if (ch === "mail:attachmentSaveList" && payload.action === "save") {
         return await new Promise(resolve => { releaseSave = resolve; });
       }
@@ -220,6 +227,47 @@ async function testSaveListEscapeAndFocus() {
   dialog.dispatchEvent(escOnResults);
   await flush();
   assert.equal(dialog.open, false, "Escape on completed results closes dialog cleanly");
+
+  // 5. In review state, Escape must call action=revise, clear review, and preserve selection.
+  await api.add({ id: "m4", accountId: "a1", folderId: "INBOX", bodyEpoch: 1 }, { id: "att4", filename: "d.pdf" });
+  opener.click();
+  next.click(); // prepare -> enters review state
+  await flush();
+  assert.equal(next.textContent, "Save selected files", "Dialog must enter review state after prepare");
+  const clearBeforeReviewEsc = calls.filter(c => c.payload?.action === "clear").length;
+  const reviseBeforeReviewEsc = calls.filter(c => c.payload?.action === "revise").length;
+  const escOnReview = { type: "cancel", defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  dialog.dispatchEvent(escOnReview);
+  await flush();
+  assert.equal(dialog.open, false, "Escape in review state closes dialog");
+  assert.equal(calls.filter(c => c.payload?.action === "revise").length, reviseBeforeReviewEsc + 1, "Escape in review state must call action=revise");
+  assert.equal(calls.filter(c => c.payload?.action === "clear").length, clearBeforeReviewEsc, "Escape in review state must preserve selection");
+  assert.equal(opener.hidden, false, "Opener stays visible after Escape in review state");
+  assert.equal(doc.activeElement, opener, "Escape in review state restores focus to opener");
+  opener.click();
+  assert.equal(next.textContent, "Choose folder…", "Reopening after Escape in review state must not show stale review state");
+  close.click();
+  await flush();
+
+  // 6. In retrying state, Escape must call dismiss() (action=clear), not closePreservingSelection().
+  await api.add({ id: "m5", accountId: "a1", folderId: "INBOX", bodyEpoch: 1 }, { id: "att5", filename: "e.pdf" });
+  opener.click();
+  next.click(); // prepare
+  await flush();
+  next.click(); // save
+  await flush();
+  releaseSave({ files: [{ id: "att5", filename: "e.pdf", status: "write-failed", retryable: true, from: "a@b.test", subject: "Subj", date: "2026-12-22" }] });
+  await flush();
+  next.click(); // retry -> enters retrying state
+  await flush();
+  const clearBeforeRetryEsc = calls.filter(c => c.payload?.action === "clear").length;
+  const escOnRetrying = { type: "cancel", defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  dialog.dispatchEvent(escOnRetrying);
+  await flush();
+  assert.equal(dialog.open, false, "Escape in retrying state closes dialog");
+  assert.equal(calls.filter(c => c.payload?.action === "clear").length, clearBeforeRetryEsc + 1, "Escape in retrying state must call dismiss (action=clear)");
+  assert.equal(opener.hidden, true, "Opener must hide after dismiss from retrying state");
+  assert.equal(doc.activeElement, reader, "Dismiss from retrying state focuses #reader");
 }
 
 async function testAiSetupDarkThemeAndGuards() {
@@ -417,11 +465,74 @@ async function testReceiptPdfPreviewFeedbackAndRetry() {
   assert.equal(status.textContent, "Disk full");
 }
 
+async function testReceiptPdfOneShotBytesRetry() {
+  const { doc, makeEl } = createFakeDom();
+  const actions = makeEl("div");
+  const cancel = makeEl("button", "cancel");
+  const save = makeEl("button", "save");
+  save.disabled = true;
+  actions.append(cancel, save);
+  const status = makeEl("p", "status");
+  const stage = makeEl("main", "stage");
+  const stageBusy = makeEl("div", "stage-busy");
+  const pages = makeEl("div", "pages");
+  doc.body.append(actions, status, stage, stageBusy, pages);
+
+  let bytesCalls = 0;
+  let renderCalls = 0;
+  const win = {
+    receiptPdf: {
+      bytes: async () => {
+        bytesCalls++;
+        // One-shot channel: only the first call returns PDF bytes; subsequent calls return null.
+        if (bytesCalls === 1) return new Uint8Array([37, 80, 68, 70]);
+        return null;
+      },
+      ready: async () => true,
+      save: async () => ({ ok: true }),
+      cancel: async () => {},
+    },
+    morrowPdf: {
+      render: async ({ data, onFirstPage }) => {
+        renderCalls++;
+        assert.deepEqual(Array.from(data), [37, 80, 68, 70], "Each render attempt must receive intact PDF bytes");
+        if (renderCalls === 1) {
+          // Simulate worker consuming/mutating the passed buffer on first attempt.
+          data.fill(0);
+          throw new Error("render transient failure");
+        }
+        onFirstPage();
+      },
+    },
+    addEventListener() {},
+  };
+
+  const ctx = vm.createContext({ document: doc, window: win, AbortController });
+  vm.runInContext(fs.readFileSync(path.join(root, "renderer/receipt-pdf-preview.js"), "utf8"), ctx, { filename: "receipt-pdf-preview.js" });
+  await flush();
+
+  const retry = doc.getElementById("retry");
+  assert.ok(retry && !retry.hidden, "Render failure must show Retry button");
+  assert.equal(bytesCalls, 1, "Initial render fetches one-shot bytes once");
+  assert.equal(renderCalls, 1);
+  assert.equal(save.disabled, true);
+
+  // Retry must reuse cached bytes (sliced) without re-calling one-shot api.bytes().
+  retry.click();
+  await flush();
+  assert.equal(bytesCalls, 1, "Retry must NOT re-invoke one-shot api.bytes() once bytes are cached");
+  assert.equal(renderCalls, 2, "Retry must re-run morrowPdf.render()");
+  assert.equal(retry.hidden, true, "Retry button must hide after successful retry");
+  assert.equal(save.disabled, false, "Save button must enable after successful retry");
+  assert.equal(status.textContent, "");
+}
+
 (async () => {
   await testSaveListEscapeAndFocus();
   await testAiSetupDarkThemeAndGuards();
   await testReceiptPdfPreviewFeedbackAndRetry();
-  console.log("uiux-w1-subwindows-ok: F-03 save-list Esc/focus, F-10 ai-setup dark/guards/datalist, F-11 receipt-pdf focus/save-feedback/retry");
+  await testReceiptPdfOneShotBytesRetry();
+  console.log("uiux-w1-subwindows-ok: F-03 save-list Esc/focus/review/retrying, F-10 ai-setup dark/guards/datalist, F-11 receipt-pdf focus/save-feedback/one-shot-retry");
 })().catch(err => {
   console.error(err);
   process.exit(1);
