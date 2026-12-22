@@ -2656,6 +2656,18 @@ pub fn handle_preview_attachment_data(
     handle_preview_attachment_data_with_db(&db, seed, payload)
 }
 
+const ICS_TOO_LARGE: &str = "This calendar file exceeds the 256 KiB preview limit.";
+
+fn preview_too_large_message(kind: Option<att_preview::Kind>) -> &'static str {
+    match kind {
+        Some(att_preview::Kind::Zip) | None => zip_directory::TOO_LARGE,
+        Some(att_preview::Kind::Ics) => ICS_TOO_LARGE,
+        Some(att_preview::Kind::Csv | att_preview::Kind::Tsv) => {
+            "This file exceeds the 1 MiB preview limit."
+        }
+    }
+}
+
 pub(crate) fn preview_attachment_bytes(
     filename: &str,
     mime: Option<&str>,
@@ -2667,10 +2679,7 @@ pub(crate) fn preview_attachment_bytes(
         "mimeType": mime.unwrap_or(""),
     });
     let kind = att_preview::kind(&meta);
-    let too_large_msg = match kind {
-        Some(att_preview::Kind::Zip) | None => zip_directory::TOO_LARGE,
-        _ => "This file exceeds the 1 MiB preview limit.",
-    };
+    let too_large_msg = preview_too_large_message(kind);
     let Some(kind) = kind else {
         if allow_extensionless_zip {
             if bytes.len() > zip_directory::MAX_BYTES as usize {
@@ -2800,10 +2809,7 @@ pub(crate) fn handle_preview_attachment_data_with_db(
         "mimeType": meta_mime.unwrap_or(""),
     }));
     let max_bytes = att_preview::max_bytes(preview_kind) as i64;
-    let too_large_msg = match preview_kind {
-        Some(att_preview::Kind::Zip) | None => zip_directory::TOO_LARGE,
-        _ => "This file exceeds the 1 MiB preview limit.",
-    };
+    let too_large_msg = preview_too_large_message(preview_kind);
 
     if has_table(db, "zip_attachments") {
         let mut stmt = db
@@ -6691,16 +6697,6 @@ fn attachment_filename_search_ids(
         filters.push(
             "EXISTS (SELECT 1 FROM main.accounts own WHERE own.id = m.account_id AND morrow_to_me(m.to_json, own.email) = 1)"
                 .to_owned(),
-        );
-    }
-    if filter_attachments || attachment_kind.is_some() {
-        push_attachment_filter_clause(
-            &mut filters,
-            &mut bindings,
-            cols,
-            filter_attachments,
-            attachment_kind,
-            "m.",
         );
     }
     if filter_attachments || attachment_kind.is_some() {

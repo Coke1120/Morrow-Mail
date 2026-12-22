@@ -16355,6 +16355,7 @@ fn instant_open_s3_inbox_sync_warms_up_to_four_before_secondary_folders() {
                     let _ = wr.flush();
                     let mut line = String::new();
                     let mut current_folder = String::new();
+                    let mut is_target_account = false;
                     while rd.read_line(&mut line).unwrap_or(0) > 0 {
                         let t = line.trim();
                         let tag = t.split_whitespace().next().unwrap_or("A001");
@@ -16364,7 +16365,20 @@ fn instant_open_s3_inbox_sync_warms_up_to_four_before_secondary_folders() {
                                 format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n").as_bytes(),
                             );
                         } else if upper.contains("LOGIN") {
-                            let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                            // Reject foreign parallel test accounts redirected by process-global MORROW_MAIL_TEST_LOOPBACK_JSON.
+                            if t.contains("acct-s3-warm@example.test") {
+                                is_target_account = true;
+                                let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                            } else {
+                                let _ = wr
+                                    .write_all(format!("{tag} NO wrong account\r\n").as_bytes());
+                                let _ = wr.flush();
+                                break;
+                            }
+                        } else if !is_target_account {
+                            let _ = wr.write_all(format!("{tag} NO not logged in\r\n").as_bytes());
+                            let _ = wr.flush();
+                            break;
                         } else if upper.contains(" LIST ") {
                             let _ = wr.write_all(
                                 format!(
@@ -16551,11 +16565,46 @@ fn instant_open_s3_list_from_cache_scope_switch_debounces_wake_and_respects_offl
     let accept_count = Arc::new(AtomicUsize::new(0));
     let accept_count_srv = Arc::clone(&accept_count);
     let srv = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
         let _ = listener.set_nonblocking(true);
         while !stop_srv.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok(_) => {
-                    accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                Ok((stream, _)) => {
+                    let accept_count_c = Arc::clone(&accept_count_srv);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut rd = BufReader::new(stream.try_clone().unwrap());
+                        let mut wr = stream;
+                        let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                        let _ = wr.flush();
+                        let mut line = String::new();
+                        while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                            let t = line.trim();
+                            let tag = t.split_whitespace().next().unwrap_or("A001");
+                            let upper = t.to_ascii_uppercase();
+                            if upper.contains("CAPABILITY") {
+                                let _ = wr.write_all(
+                                    format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n")
+                                        .as_bytes(),
+                                );
+                            } else if upper.contains("LOGIN") {
+                                // Only count connections from this test's account, ignoring foreign parallel tests sharing MORROW_MAIL_TEST_LOOPBACK_JSON.
+                                if t.contains("acct-s3-deb@example.test") {
+                                    accept_count_c.fetch_add(1, Ordering::SeqCst);
+                                }
+                                let _ = wr.write_all(format!("{tag} NO offline test\r\n").as_bytes());
+                                let _ = wr.flush();
+                                break;
+                            } else {
+                                let _ = wr.write_all(format!("{tag} NO\r\n").as_bytes());
+                                let _ = wr.flush();
+                                break;
+                            }
+                            let _ = wr.flush();
+                            line.clear();
+                        }
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -16602,6 +16651,7 @@ fn instant_open_s3_list_from_cache_scope_switch_debounces_wake_and_respects_offl
         Window::Main,
         &json!({ "channel": "mail:setOnline", "payload": { "online": false } }),
     );
+    accept_count.store(0, Ordering::SeqCst);
     let _ = core.reply(
         Window::Main,
         &json!({
@@ -16687,26 +16737,28 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
     use std::io::{BufRead, BufReader, Write};
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
     };
     use std::time::Duration;
+
+    #[derive(Default)]
+    struct PreemptSync {
+        warmup_started: bool,
+        archive_synced: bool,
+        fg_entered: bool,
+        bg_done: bool,
+        bg_fetches: usize,
+        stop: bool,
+    }
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let _loopback_guard = acquire_action_loopback_guard(port);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&stop);
-    let warmup_started = Arc::new(AtomicBool::new(false));
-    let warmup_started_srv = Arc::clone(&warmup_started);
-    let fg_entered = Arc::new(AtomicBool::new(false));
-    let fg_entered_srv = Arc::clone(&fg_entered);
-    let bg_done = Arc::new(AtomicBool::new(false));
-    let bg_done_srv = Arc::clone(&bg_done);
-    let bg_fetches = Arc::new(AtomicUsize::new(0));
-    let bg_fetches_srv = Arc::clone(&bg_fetches);
-    let archive_synced = Arc::new(AtomicBool::new(false));
-    let archive_synced_srv = Arc::clone(&archive_synced);
+    let sync_state = Arc::new((Mutex::new(PreemptSync::default()), Condvar::new()));
+    let sync_srv = Arc::clone(&sync_state);
 
     let srv = std::thread::spawn(move || {
         let _ = listener.set_nonblocking(true);
@@ -16714,20 +16766,17 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let stop_conn = Arc::clone(&stop_srv);
-                    let warmup_started_c = Arc::clone(&warmup_started_srv);
-                    let fg_entered_c = Arc::clone(&fg_entered_srv);
-                    let bg_done_c = Arc::clone(&bg_done_srv);
-                    let bg_fetches_c = Arc::clone(&bg_fetches_srv);
-                    let archive_synced_c = Arc::clone(&archive_synced_srv);
+                    let sync_c = Arc::clone(&sync_srv);
                     std::thread::spawn(move || {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
                         let mut rd = BufReader::new(stream.try_clone().unwrap());
                         let mut wr = stream;
                         let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
                         let _ = wr.flush();
                         let mut line = String::new();
                         let mut current_folder = String::new();
+                        let mut is_target_account = false;
                         while !stop_conn.load(Ordering::SeqCst)
                             && rd.read_line(&mut line).unwrap_or(0) > 0
                         {
@@ -16740,7 +16789,22 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
                                         .as_bytes(),
                                 );
                             } else if upper.contains("LOGIN") {
-                                let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                                // Ignore foreign parallel test accounts redirected by process-global MORROW_MAIL_TEST_LOOPBACK_JSON.
+                                if t.contains("acct-s3-fg@example.test") {
+                                    is_target_account = true;
+                                    let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                                } else {
+                                    let _ = wr.write_all(
+                                        format!("{tag} NO wrong account\r\n").as_bytes(),
+                                    );
+                                    let _ = wr.flush();
+                                    break;
+                                }
+                            } else if !is_target_account {
+                                let _ = wr
+                                    .write_all(format!("{tag} NO not logged in\r\n").as_bytes());
+                                let _ = wr.flush();
+                                break;
                             } else if upper.contains(" LIST ") {
                                 let _ = wr.write_all(
                                     format!(
@@ -16752,7 +16816,10 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
                                 );
                             } else if upper.contains("SELECT ") {
                                 current_folder = if upper.contains("ARCHIVE") {
-                                    archive_synced_c.store(true, Ordering::SeqCst);
+                                    let (lk, cv) = &*sync_c;
+                                    let mut st = lk.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.archive_synced = true;
+                                    cv.notify_all();
                                     "Archive".to_owned()
                                 } else {
                                     "INBOX".to_owned()
@@ -16786,29 +16853,28 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
                                     .and_then(|rest| rest.split_whitespace().next())
                                     .and_then(|tok| tok.parse().ok())
                                     .unwrap_or(0);
+                                let (lk, cv) = &*sync_c;
                                 if uid != 301 {
-                                    bg_fetches_c.fetch_add(1, Ordering::SeqCst);
-                                    warmup_started_c.store(true, Ordering::SeqCst);
-                                    // Hold the 1st warmup item until foreground mail:openEmail is actively fetching (so should_yield() is true when item 1 returns).
-                                    let wait_deadline =
-                                        std::time::Instant::now() + Duration::from_secs(5);
-                                    while !fg_entered_c.load(Ordering::SeqCst)
-                                        && !stop_conn.load(Ordering::SeqCst)
-                                        && std::time::Instant::now() < wait_deadline
-                                    {
-                                        std::thread::sleep(Duration::from_millis(5));
-                                    }
+                                    let mut st = lk.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.bg_fetches += 1;
+                                    st.warmup_started = true;
+                                    cv.notify_all();
+                                    // Hold the 1st warmup item deterministically until foreground mail:openEmail is actively fetching.
+                                    let _ = cv.wait_timeout_while(
+                                        st,
+                                        Duration::from_secs(15),
+                                        |s| !s.fg_entered && !s.stop,
+                                    );
                                 } else {
-                                    fg_entered_c.store(true, Ordering::SeqCst);
-                                    // Keep foreground open active until bg_handle finishes yielding after item 1, avoiding scheduler-dependent races on slow CI runners.
-                                    let wait_deadline =
-                                        std::time::Instant::now() + Duration::from_secs(5);
-                                    while !bg_done_c.load(Ordering::SeqCst)
-                                        && !stop_conn.load(Ordering::SeqCst)
-                                        && std::time::Instant::now() < wait_deadline
-                                    {
-                                        std::thread::sleep(Duration::from_millis(5));
-                                    }
+                                    let mut st = lk.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.fg_entered = true;
+                                    cv.notify_all();
+                                    // Keep foreground open active until bg_handle finishes yielding after item 1.
+                                    let _ = cv.wait_timeout_while(
+                                        st,
+                                        Duration::from_secs(15),
+                                        |s| !s.bg_done && !s.stop,
+                                    );
                                 }
                                 let raw = format!(
                                     "From: Alice <alice@example.test>\r\n\
@@ -16877,27 +16943,33 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
     });
 
     let bg_core = Arc::clone(&core);
-    let bg_done_bg = Arc::clone(&bg_done);
+    let sync_bg = Arc::clone(&sync_state);
     let bg_handle = std::thread::spawn(move || {
         let _ = super::handlers::run_background_sync_tick(&bg_core);
-        bg_done_bg.store(true, Ordering::SeqCst);
+        let (lk, cv) = &*sync_bg;
+        let mut st = lk.lock().unwrap_or_else(|p| p.into_inner());
+        let fetches = st.bg_fetches;
+        st.bg_done = true;
+        cv.notify_all();
+        fetches
     });
 
-    // Wait until post-INBOX micro-warmup begins (before Archive is synced).
-    let wait_start = std::time::Instant::now();
-    while !warmup_started.load(Ordering::SeqCst)
-        && wait_start.elapsed() < Duration::from_secs(10)
+    // Wait deterministically until post-INBOX micro-warmup begins (before Archive is synced).
     {
-        std::thread::sleep(Duration::from_millis(10));
+        let (lk, cv) = &*sync_state;
+        let st = lk.lock().unwrap_or_else(|p| p.into_inner());
+        let (st, _) = cv
+            .wait_timeout_while(st, Duration::from_secs(15), |s| !s.warmup_started)
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(
+            st.warmup_started,
+            "expected post-INBOX micro-warmup to start"
+        );
+        assert!(
+            !st.archive_synced,
+            "micro-warmup must start before secondary Archive sync"
+        );
     }
-    assert!(
-        warmup_started.load(Ordering::SeqCst),
-        "expected post-INBOX micro-warmup to start"
-    );
-    assert!(
-        !archive_synced.load(Ordering::SeqCst),
-        "micro-warmup must start before secondary Archive sync"
-    );
 
     // Foreground mail:openEmail must preempt and complete immediately, and micro-warmup must yield.
     let fg_reply = core.reply(
@@ -16914,14 +16986,20 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
     assert_eq!(fg_reply["value"]["success"], true, "{fg_reply}");
     assert_eq!(fg_reply["value"]["data"]["email"]["bodyComplete"], true, "{fg_reply}");
 
-    bg_handle.join().unwrap();
+    let fetches_on_yield = bg_handle.join().unwrap();
     assert_eq!(
-        bg_fetches.load(Ordering::SeqCst),
+        fetches_on_yield,
         1,
         "micro-warmup must yield immediately after item 1 on foreground mail:openEmail"
     );
 
     stop.store(true, Ordering::SeqCst);
+    {
+        let (lk, cv) = &*sync_state;
+        let mut st = lk.lock().unwrap_or_else(|p| p.into_inner());
+        st.stop = true;
+        cv.notify_all();
+    }
     srv.join().unwrap();
 }
 
@@ -17630,4 +17708,67 @@ fn w2_rust_b_search_local_attachment_filter_not_dropped_by_limit() {
         .collect();
     like_ids.sort_unstable();
     assert_eq!(like_ids, vec!["m-pdf-body", "m-pdf-name"], "{res_like}");
+}
+
+#[test]
+fn ics_preview_over_256_kib_reports_ics_limit_error() {
+    let oversized = vec![b'A'; morrow_attachment_store::preview::ICS_MAX_BYTES + 1];
+    let expected_msg = "This calendar file exceeds the 256 KiB preview limit.";
+
+    // 1. Direct bytes preview path must preserve the 256 KiB ICS limit message.
+    let direct_err = super::db::preview_attachment_bytes(
+        "invite.ics",
+        Some("text/calendar"),
+        &oversized,
+        false,
+    )
+    .expect_err("oversized .ics bytes must return too-large error");
+    assert_eq!(direct_err["error"]["code"], "too-large", "{direct_err}");
+    assert_eq!(direct_err["error"]["message"], expected_msg, "{direct_err}");
+
+    // 2. DB-backed attachment_bytes path must also report the 256 KiB ICS limit message.
+    let dir = temp_profile();
+    let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE messages (
+           id TEXT PRIMARY KEY,
+           account_id TEXT NOT NULL,
+           attachments_json TEXT NOT NULL DEFAULT '[]'
+         );
+         CREATE TABLE attachment_bytes (
+           account_id TEXT NOT NULL,
+           email_id TEXT NOT NULL,
+           attachment_id TEXT NOT NULL,
+           data BLOB NOT NULL
+         );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (id, account_id, attachments_json) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            "msg-ics-big",
+            "acct-ics",
+            r#"[{"id":"att-ics-1","filename":"invite.ics","mimeType":"text/calendar"}]"#
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO attachment_bytes (account_id, email_id, attachment_id, data) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params!["acct-ics", "msg-ics-big", "att-ics-1", &oversized],
+    )
+    .unwrap();
+
+    let db_err = super::db::handle_preview_attachment_data_with_db(
+        &conn,
+        None,
+        &json!({
+            "accountId": "acct-ics",
+            "emailId": "msg-ics-big",
+            "attachmentId": "att-ics-1",
+            "filename": "invite.ics"
+        }),
+    )
+    .expect_err("oversized .ics in attachment_bytes must return too-large error");
+    assert_eq!(db_err["error"]["code"], "too-large", "{db_err}");
+    assert_eq!(db_err["error"]["message"], expected_msg, "{db_err}");
 }
