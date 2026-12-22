@@ -81,12 +81,31 @@ enum Backend {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ReaderRequest {
+    Versioned { id: u64, body: Value },
+    Legacy(Value),
+}
+
+impl ReaderRequest {
+    fn into_parts(self) -> (u64, Value) {
+        match self {
+            Self::Versioned { id, body } => (id.max(1), body),
+            Self::Legacy(body) => (1, body),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
 #[serde(tag = "source", content = "request", rename_all = "camelCase")]
 enum HostRequest {
     Main(Value),
-    Reader(Value),
+    Reader(ReaderRequest),
     AiSetup(Value),
+    AiSetupClosed,
     ReaderClosed,
+    ReaderClosedId(u64),
+    ReaderGenerationClosed(u64),
     Compose {
         id: u64,
         body: Value,
@@ -98,6 +117,7 @@ enum HostRequest {
     },
     TranslateClosed(u64),
     ReceiptPdf(Value),
+    ReceiptPdfClosed(u64),
     PlaceWindow {
         #[serde(default)]
         kind: Option<WindowKind>,
@@ -1521,7 +1541,8 @@ fn serve_loop(
                 };
                 reply
             }
-            Some(HostRequest::Reader(body)) if request.len() <= MAX_COMPOSE_BYTES => {
+            Some(HostRequest::Reader(reader_req)) if request.len() <= MAX_COMPOSE_BYTES => {
+                let (reader_id, body) = reader_req.into_parts();
                 let mut ctx = DispatchCtx {
                     backend,
                     compose,
@@ -1535,7 +1556,7 @@ fn serve_loop(
                 };
                 let Some(reply) = try_dispatch_window(
                     Window::Reader,
-                    WindowKey::Reader(1),
+                    WindowKey::Reader(reader_id),
                     &body,
                     request_id,
                     &mut ctx,
@@ -1613,7 +1634,7 @@ fn serve_loop(
                 };
                 reply
             }
-            Some(HostRequest::ReceiptPdf(body)) => {
+            Some(HostRequest::ReceiptPdf(body)) if request.len() <= MAX_COMPOSE_BYTES => {
                 dispatch(Window::ReceiptPdf, &body, |owner, channel| match owner {
                     Owner::ReceiptPdf => match backend {
                         BackendRef::Fixture(_) => json!({ "pdfAction": channel }),
@@ -1621,6 +1642,18 @@ fn serve_loop(
                     },
                     _ => json!({ "error": "Unsupported channel" }),
                 })
+            }
+            Some(HostRequest::ReceiptPdfClosed(id)) => {
+                if let BackendRef::Live(live) = backend {
+                    live.close_window(WindowKey::ReceiptPdf(id.max(1)));
+                }
+                serde_json::json!({ "value": null })
+            }
+            Some(HostRequest::AiSetupClosed) => {
+                if let BackendRef::Live(live) = backend {
+                    live.close_window(WindowKey::AiSetup);
+                }
+                serde_json::json!({ "value": null })
             }
             Some(HostRequest::PlaceWindow {
                 kind,
@@ -1738,6 +1771,19 @@ fn serve_loop(
                 match backend {
                     BackendRef::Fixture(desktop) => desktop.close_reader(),
                     BackendRef::Live(live) => live.close_reader(),
+                }
+                serde_json::json!({ "value": null })
+            }
+            Some(HostRequest::ReaderClosedId(id)) => {
+                match backend {
+                    BackendRef::Fixture(desktop) => desktop.close_reader(),
+                    BackendRef::Live(live) => live.close_reader_generation(id),
+                }
+                serde_json::json!({ "value": null })
+            }
+            Some(HostRequest::ReaderGenerationClosed(id)) => {
+                if let BackendRef::Live(live) = backend {
+                    live.close_window(WindowKey::Reader(id.max(1)));
                 }
                 serde_json::json!({ "value": null })
             }
@@ -2142,7 +2188,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             let (window_target, window_id) = match key {
                                 WindowKey::Main => ("main", None),
-                                WindowKey::Reader(_) => ("reader", None),
+                                WindowKey::Reader(id) => ("reader", Some(id)),
                                 WindowKey::Compose(id) => ("compose", Some(id)),
                                 WindowKey::Translate(id) => ("translate", Some(id)),
                                 WindowKey::AiSetup | WindowKey::ReceiptPdf(_) => continue,
@@ -3498,5 +3544,178 @@ mod tests {
             wait_pos < assert_pos,
             "smoke.js must wait for #profile options before asserting preset parity"
         );
+    }
+
+    fn test_channel_writer() -> (
+        Arc<Mutex<Box<dyn Write + Send>>>,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        struct LineWriter {
+            tx: std::sync::mpsc::Sender<String>,
+            pending: Vec<u8>,
+        }
+        impl Write for LineWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(buf);
+                while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                    self.tx
+                        .send(String::from_utf8_lossy(&line).into_owned())
+                        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        (
+            Arc::new(Mutex::new(Box::new(LineWriter {
+                tx,
+                pending: Vec::new(),
+            }))),
+            rx,
+        )
+    }
+
+    #[test]
+    fn receipt_pdf_and_default_channels_enforce_max_payload_bytes() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-slice4-cap-")
+            .tempdir()
+            .unwrap();
+        let mut live = LiveProfile::new_default_memory_for_test(dir.path().to_path_buf(), true)
+            .expect("live profile");
+        let mut compose = ComposeWindows::default();
+        let mut translate = TranslateWindows::default();
+        let mut backend = BackendRef::Live(&mut live);
+        let (shared_out, rx) = test_channel_writer();
+
+        let oversized_receipt = json!({
+            "requestId": 301,
+            "source": "receiptPdf",
+            "request": {
+                "operation": "invoke",
+                "channel": "receipt-pdf:ready",
+                "payload": "x".repeat(5000),
+            }
+        });
+        let oversized_default = json!({
+            "requestId": 302,
+            "source": "main",
+            "request": {
+                "operation": "invoke",
+                "channel": "config:setTheme",
+                "payload": "x".repeat(5000),
+            }
+        });
+        let input_data = format!("{oversized_receipt}\n{oversized_default}\n");
+        serve_loop(
+            &mut backend,
+            &mut compose,
+            &mut translate,
+            true,
+            None,
+            io::Cursor::new(input_data.into_bytes()),
+            shared_out,
+        )
+        .unwrap();
+
+        let lines: Vec<Value> = rx
+            .try_iter()
+            .map(|s| serde_json::from_str::<Value>(s.trim()).unwrap())
+            .collect();
+        let r301 = lines.iter().find(|v| v["requestId"] == 301).unwrap();
+        let r302 = lines.iter().find(|v| v["requestId"] == 302).unwrap();
+        assert_eq!(r301["error"], "Invalid bridge request");
+        assert_eq!(r302["error"], "Invalid bridge request");
+    }
+
+    #[test]
+    fn reader_generation_ids_isolate_reopened_reader_and_close_ai_setup_and_pdf() {
+        let dir = tempfile::Builder::new()
+            .prefix("morrow-slice4-gen-")
+            .tempdir()
+            .unwrap();
+        let mut live = LiveProfile::new_default_memory_for_test(dir.path().to_path_buf(), true)
+            .expect("live profile");
+        let mut compose = ComposeWindows::default();
+        let mut translate = TranslateWindows::default();
+        let mut backend = BackendRef::Live(&mut live);
+        let (shared_out, rx) = test_channel_writer();
+
+        let sub_gen1 = json!({
+            "requestId": 401,
+            "source": "reader",
+            "request": {
+                "id": 1,
+                "body": { "operation": "subscribe", "channel": "mail:bodyUpdated" }
+            }
+        });
+        let sub_gen2 = json!({
+            "requestId": 402,
+            "source": "reader",
+            "request": {
+                "id": 2,
+                "body": { "operation": "subscribe", "channel": "mail:bodyUpdated" }
+            }
+        });
+        let close_gen1 = json!({
+            "requestId": 403,
+            "source": "readerGenerationClosed",
+            "request": 1
+        });
+        let start_pdf = json!({
+            "requestId": 404,
+            "source": "startReceiptPreview",
+            "request": { "byteLen": 128 }
+        });
+        let cancel_pdf = json!({
+            "requestId": 405,
+            "source": "cancelReceiptPreview"
+        });
+        let close_ai = json!({
+            "requestId": 406,
+            "source": "aiSetupClosed"
+        });
+        let close_gen2 = json!({
+            "requestId": 407,
+            "source": "readerClosedId",
+            "request": 2
+        });
+
+        let input_data = format!(
+            "{sub_gen1}\n{sub_gen2}\n{close_gen1}\n{start_pdf}\n{cancel_pdf}\n{close_ai}\n{close_gen2}\n"
+        );
+        serve_loop(
+            &mut backend,
+            &mut compose,
+            &mut translate,
+            true,
+            None,
+            io::Cursor::new(input_data.into_bytes()),
+            shared_out,
+        )
+        .unwrap();
+
+        let lines: Vec<Value> = rx
+            .try_iter()
+            .map(|s| serde_json::from_str::<Value>(s.trim()).unwrap())
+            .collect();
+        let r401 = lines.iter().find(|v| v["requestId"] == 401).unwrap();
+        let r402 = lines.iter().find(|v| v["requestId"] == 402).unwrap();
+        let r403 = lines.iter().find(|v| v["requestId"] == 403).unwrap();
+        let r404 = lines.iter().find(|v| v["requestId"] == 404).unwrap();
+        let r405 = lines.iter().find(|v| v["requestId"] == 405).unwrap();
+        let r406 = lines.iter().find(|v| v["requestId"] == 406).unwrap();
+        let r407 = lines.iter().find(|v| v["requestId"] == 407).unwrap();
+        assert!(r401["value"]["subscriptionId"].as_u64().is_some(), "r401={r401}");
+        assert!(r402["value"]["subscriptionId"].as_u64().is_some(), "r402={r402}");
+        assert!(r403.get("error").is_none(), "r403={r403}");
+        assert!(r404["value"]["id"].as_u64().is_some(), "r404={r404}");
+        assert!(r405.get("error").is_none(), "r405={r405}");
+        assert!(r406.get("error").is_none(), "r406={r406}");
+        assert!(r407.get("error").is_none(), "r407={r407}");
     }
 }

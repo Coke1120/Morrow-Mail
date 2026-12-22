@@ -34,6 +34,424 @@ const EVENT_CHANNELS = [
   "reader:openFailed",
 ];
 const EVENT_SET = new Set(EVENT_CHANNELS);
+const DEFAULT_MAX_PAYLOAD_BYTES = 4096;
+const LARGE_MAX_PAYLOAD_BYTES = 38_000_000;
+const LARGE_PAYLOAD_CHANNELS = new Set([
+  "compose:open",
+  "compose:setTitle",
+  "compose:translateSelection",
+  "translate:open",
+  "translate:report",
+  "mail:translateStart",
+  "mail:prepareSummary",
+  "mail:summarizeEmail",
+  "mail:prepareDraft",
+  "mail:prepareForward",
+  "mail:dsnRedraft",
+  "mail:upsertDraft",
+  "mail:saveTemplate",
+  "mail:upsertSignature",
+  "mail:scheduleSend",
+  "mail:editScheduled",
+  "mail:send",
+  "mail:uploadAttachment",
+  "mail:previewAttachedMessage",
+  "mail:downloadAttachment",
+  "mail:downloadAttachmentsZip",
+  "mail:attachmentSaveList",
+  "mail:fetchAttachmentBytes",
+  "mail:previewAttachmentData",
+  "mail:openAttachmentExternally",
+  "mail:transferToLocal",
+  "mail:moveLocalMessage",
+  "mail:exportLocalMessage",
+  "mail:exportLocalMbox",
+  "mail:reviewForwardOriginals",
+  "mail:stageForwardOriginals",
+  "mail:saveInboxRule",
+  "mail:vacationPut",
+  "mail-list:copyAsTable",
+  "mail:markReadBatch",
+  "mail:toggleStarBatch",
+  "mail:archiveBatch",
+  "mail:deleteBatch",
+  "mail:moveToFolder",
+  "mail:undoRemoval",
+  "mail:restoreScheduled",
+  "mail:importGoogleOauth",
+  "host:getDebugLog",
+  "aiDraftWrite:start",
+  "aiDraftWrite:replySuggestions",
+  "host:aiSaveConfig",
+  "host:aiTest",
+  "emailBrain:saveComposeSettings",
+  "emailBrain:saveCustomSkill",
+  "emailBrain:addWritingRule",
+  "emailBrain:setWritingRule",
+  "emailBrain:saveCategories",
+  "emailBrain:addCategoryViaPrompt",
+  "emailBrain:runSkill",
+  "morrow:configSetSidebarCollapsedFolders",
+  "nativeAgent:chat",
+  "nativeAgent:memorySet",
+  "nativeAgent:triage",
+  "timeline:prepare",
+  "timeline:generate",
+  "timeline:export",
+  "calendar:createEvent",
+  "calendar:updateEvent",
+  "bot:draftComposeSeed",
+  "bot:setupText",
+  "reader:privateChecklist",
+]);
+
+const GENERIC_INVOKE_SET = new Set([
+  "timeline:check",
+  "timeline:search",
+  "timeline:source",
+  "timeline:prepare",
+  "timeline:download",
+  "timeline:generate",
+  "timeline:cancel",
+  "timeline:list",
+  "timeline:get",
+  "timeline:delete",
+  "timeline:export",
+  "app:getVersion",
+  "host:updateGetState",
+  "host:updateCheck",
+  "host:updateInstall",
+  "host:updateManual",
+  "config:getTheme",
+  "config:setTheme",
+  "morrow:configGetAccent",
+  "morrow:configSetAccent",
+  "morrow:configGetTimeFormat",
+  "morrow:configSetTimeFormat",
+  "morrow:configGetDateFormat",
+  "morrow:configSetDateFormat",
+  "morrow:configGetTranslateTargetLanguage",
+  "morrow:configSetTranslateTargetLanguage",
+  "morrow:configGetConversationViewEnabled",
+  "morrow:configSetConversationViewEnabled",
+  "morrow:configGetAutoLoadRemoteImages",
+  "morrow:configSetAutoLoadRemoteImages",
+  "morrow:configGetUndoSendDelaySeconds",
+  "morrow:configSetUndoSendDelaySeconds",
+  "morrow:configGetSnoozeEffective",
+  "morrow:configSetSnoozeEffective",
+  "morrow:configGetAiWriteAutoOpenOnReply",
+  "morrow:configSetAiWriteAutoOpenOnReply",
+  "morrow:configGetShowFolderChips",
+  "morrow:configSetShowFolderChips",
+  "morrow:configGetSidebarGmailFoldersExpanded",
+  "morrow:configSetSidebarGmailFoldersExpanded",
+  "morrow:configGetSidebarOutlookFoldersExpanded",
+  "morrow:configSetSidebarOutlookFoldersExpanded",
+  "morrow:configGetMarkReadCompletesAgentTodos",
+  "morrow:configSetMarkReadCompletesAgentTodos",
+  "morrow:configGetSidebarCollapsedFolders",
+  "morrow:configSetSidebarCollapsedFolders",
+  "morrow:configGetSidebarAccountFoldersExpanded",
+  "morrow:configSetSidebarAccountFoldersExpanded",
+  "morrow:configGetComposeQuoteWidth",
+  "morrow:configSetComposeQuoteWidth",
+  "morrow:configGetBrainRefreshCadence",
+  "morrow:configSetBrainRefreshCadence",
+  "morrow:configGetSyncHorizonDays",
+  "morrow:configSetSyncHorizonDays",
+  "morrow:configGetCompactMessageList",
+  "morrow:configSetCompactMessageList",
+  "morrow:configGetMailNotificationsEnabled",
+  "morrow:configSetMailNotificationsEnabled",
+  "morrow:configGetMailNotificationPreview",
+  "morrow:configSetMailNotificationPreview",
+  "mail:getNotificationSettings",
+  "mail:takeNotificationTarget",
+  "morrow:configGetDefaultScheduleDelayMinutes",
+  "morrow:configSetDefaultScheduleDelayMinutes",
+  "morrow:configGetLayoutPanes",
+  "morrow:configSetLayoutPanes",
+  "morrow:configGetMailView",
+  "morrow:configSetMailView",
+  "morrow:configGetMailColumnOrder",
+  "morrow:configSetMailColumnOrder",
+  "morrow:configGetMailColumnWidths",
+  "morrow:configSetMailColumnWidths",
+  "morrow:configGetMailHiddenColumns",
+  "morrow:configSetMailHiddenColumns",
+  "morrow:configGetOnboarding",
+  "morrow:configSetOnboarding",
+  "morrow:configGetChangelogSeen",
+  "morrow:configSetChangelogSeen",
+  "host:aiGetConfig",
+  "host:chatgptStatus",
+  "host:chatgptStart",
+  "host:chatgptCallback",
+  "host:chatgptCancel",
+  "host:chatgptSignOut",
+  "host:chatgptSelect",
+  "host:chatgptPreferences",
+  "host:chatgptResumeUsage",
+  "host:aiSaveConfig",
+  "host:aiTest",
+  "host:aiListModels",
+  "host:aiConsentStatus",
+  "host:aiConsentGrant",
+  "host:aiConsentRevoke",
+  "compose:translateSelection",
+  "mail:listAccounts",
+  "mail:localFolders",
+  "mail:mboxPick",
+  "mail:emlPick",
+  "mail:mboxJobs",
+  "mail:mboxStatus",
+  "mail:mboxStart",
+  "mail:mboxCancel",
+  "mail:mboxDiscard",
+  "mail:manageLocalFolder",
+  "mail:transferToLocal",
+  "mail:crossMailboxCopy",
+  "mail:crossMailboxMove",
+  "mail:moveLocalMessage",
+  "mail:exportLocalMessage",
+  "mail:exportLocalMbox",
+  "mail:reviewForwardOriginals",
+  "mail:stageForwardOriginals",
+  "mail:getComposeContext",
+  "emailBrain:getComposeSettings",
+  "emailBrain:saveComposeSettings",
+  "mail:listImapSmtpPresets",
+  "mail:discoverMail",
+  "mail:connectImapSmtp",
+  "mail:addAccount",
+  "mail:migrateGmail",
+  "mail:cancelOAuth",
+  "mail:oauthStatus",
+  "mail:googleOauthStatus",
+  "mail:importGoogleOauth",
+  "mail:clearGoogleOauth",
+  "mail:grantOrganize",
+  "mail:grantVacation",
+  "mail:vacationGet",
+  "mail:vacationPut",
+  "mail:listProviderFolders",
+  "mail:folderManagement",
+  "mail:createProviderFolder",
+  "mail:renameProviderFolder",
+  "mail:deleteProviderFolder",
+  "mail:moveProviderFolder",
+  "mail:moveFolder",
+  "mail:modifyMessageLabels",
+  "mail:moveProviderMessage",
+  "mail:listInboxRules",
+  "mail:saveInboxRule",
+  "mail:deleteInboxRule",
+  "mail:grantRules",
+  "mail:removeAccount",
+  "mail:setAccountLabel",
+  "mail:setOnline",
+  "calendar:status",
+  "calendar:connect",
+  "calendar:list",
+  "calendar:createEvent",
+  "calendar:updateEvent",
+  "calendar:deleteEvent",
+  "mail:listFromCache",
+  "mail:getSyncStatus",
+  "mail:getBodySyncStatus",
+  "mail:getIncompleteBodyTarget",
+  "mail:listFromNetwork",
+  "host:getDebugLog",
+  "mail:openEmail",
+  "mail:unsubscribe",
+  "mail:readCachedBody",
+  "mail:sentFollowups",
+  "mail:prepareDraft",
+  "mail:prepareForward",
+  "mail:dsnRedraft",
+  "mail:markRead",
+  "mail:markReadBatch",
+  "mail:toggleStar",
+  "mail:toggleStarBatch",
+  "mail:search",
+  "mail:searchLocal",
+  "mail:searchSender",
+  "mail:suggestRecipients",
+  "mail:listThreadMessages",
+  "mail:downloadAttachment",
+  "mail:revealSavedAttachment",
+  "mail:downloadAttachmentsZip",
+  "mail:attachmentSaveList",
+  "mail:fetchAttachmentBytes",
+  "mail:previewAttachedMessage",
+  "mail:previewAttachmentData",
+  "mail:cancelAttachmentRequest",
+  "mail:uploadAttachment",
+  "mail:openAttachmentExternally",
+  "mail:archive",
+  "mail:archiveBatch",
+  "mail:threadArchive",
+  "mail:delete",
+  "mail:deleteBatch",
+  "mail:threadTrash",
+  "mail:moveToFolder",
+  "mail:undoRemoval",
+  "mail:snoozeThread",
+  "mail:unsnoozeThread",
+  "mail:listSnoozed",
+  "mail:upsertDraft",
+  "mail:readDraftWording",
+  "mail:send",
+  "mail:scheduleSend",
+  "mail:listScheduled",
+  "mail:cancelScheduled",
+  "mail:restoreScheduled",
+  "mail:editScheduled",
+  "mail:listTemplates",
+  "mail:saveTemplate",
+  "mail:deleteTemplate",
+  "mail:listSignatures",
+  "mail:upsertSignature",
+  "mail:deleteSignature",
+  "mail:translateStart",
+  "mail:translateCancel",
+  "mail:prepareSummary",
+  "mail:summarizeEmail",
+  "mail:cancelSummary",
+  "aiDraftWrite:start",
+  "aiDraftWrite:cancel",
+  "aiDraftWrite:replySuggestions",
+  "emailBrain:getCached",
+  "emailBrain:getRefreshStatus",
+  "emailBrain:refresh",
+  "emailBrain:rebuild",
+  "emailBrain:addWritingRule",
+  "emailBrain:setWritingRule",
+  "emailBrain:deleteWritingRule",
+  "emailBrain:getCategories",
+  "emailBrain:saveCategories",
+  "emailBrain:addCategoryViaPrompt",
+  "emailBrain:fixCategory",
+  "emailBrain:fixItem",
+  "emailBrain:forgetItem",
+  "emailBrain:getSkills",
+  "emailBrain:getLibrarySkills",
+  "emailBrain:installSkill",
+  "emailBrain:removeSkill",
+  "emailBrain:saveCustomSkill",
+  "emailBrain:deleteCustomSkill",
+  "emailBrain:runSkill",
+  "emailBrain:setSkillSchedule",
+  "emailBrain:deleteSkillSchedule",
+  "emailBrain:confirmProposal",
+  "emailBrain:dismissProposal",
+  "nativeAgent:home",
+  "nativeAgent:home:skills",
+  "nativeAgent:home:librarySkills",
+  "nativeAgent:home:todosCached",
+  "nativeAgent:home:refreshTaxonomy",
+  "nativeAgent:home:todoUpdate",
+  "nativeAgent:home:replyTarget",
+  "nativeAgent:learning:list",
+  "nativeAgent:learning:forget",
+  "nativeAgent:learning:observe",
+  "nativeAgent:learning:moveCategory",
+  "nativeAgent:getTriage",
+  "nativeAgent:triage",
+  "nativeAgent:history",
+  "nativeAgent:chat",
+  "nativeAgent:chatHistory",
+  "nativeAgent:chatShow",
+  "nativeAgent:memoryGet",
+  "nativeAgent:memorySet",
+  "bot:getAccess",
+  "bot:setupText",
+  "bot:setEnabled",
+  "bot:setServeHost",
+  "bot:mintGrant",
+  "bot:configureProactive",
+  "bot:rotateGrant",
+  "bot:revokeGrant",
+  "bot:deleteGrant",
+  "bot:probeServe",
+  "bot:draftComposeSeed",
+  "bot:dismissDraftProposal",
+  "compose:open",
+  "compose:pullSeed",
+  "compose:setTitle",
+  "reader:open",
+  "reader:pullSeed",
+  "reader:copyLocalMessageLink",
+  "mail-list:copyAsTable",
+  "reader:privateChecklist",
+  "reader:clearLocalMessageLink",
+  "translate:open",
+  "translate:pullSeed",
+  "translate:report",
+  // Native host channel registered in rust/ipc-bridge/src/registry.rs
+  "reader:openExternalLink",
+  // macOS smoke-only harness channels (host rejects outside --smoke / --live-smoke)
+  "reader:smokeStatus",
+  "live:smokeWindowAction",
+  "compose:smokeWindow",
+  "translate:smokeWindow",
+]);
+
+const utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+const utf8Scratch = utf8Encoder && typeof utf8Encoder.encodeInto === "function"
+  ? new Uint8Array(65536)
+  : null;
+const UTF8_CHUNK_CHARS = 21844;
+
+function utf8ByteLengthExceeds(str, limit) {
+  const len = str.length;
+  if (len > limit) return true;
+  if (len * 3 <= limit) return false;
+  if (utf8Scratch) {
+    let bytes = 0;
+    let offset = 0;
+    while (offset < len) {
+      let end = offset + UTF8_CHUNK_CHARS;
+      if (end >= len) {
+        end = len;
+      } else {
+        const last = str.charCodeAt(end - 1);
+        if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+      }
+      const chunk = offset === 0 && end === len ? str : str.slice(offset, end);
+      bytes += utf8Encoder.encodeInto(chunk, utf8Scratch).written;
+      if (bytes > limit) return true;
+      offset = end;
+    }
+    return false;
+  }
+  let bytes = 0;
+  for (let i = 0; i < len; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < len) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i += 1;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+    if (bytes > limit) return true;
+  }
+  return false;
+}
 
 const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const B64_CHUNK_BYTES = 12288;
@@ -238,6 +656,16 @@ function request(operation, channel, args = []) {
   if (args.length > 1) return Promise.reject(new TypeError("Invalid payload"));
   const body = { operation, channel };
   if (args.length) body.payload = encodeBridgeValue(args[0] ?? null);
+  const cap = LARGE_PAYLOAD_CHANNELS.has(channel) ? LARGE_MAX_PAYLOAD_BYTES : DEFAULT_MAX_PAYLOAD_BYTES;
+  let serialized;
+  try {
+    serialized = JSON.stringify(body);
+  } catch {
+    return Promise.reject(new Error("Invalid bridge request"));
+  }
+  if (typeof serialized !== "string" || utf8ByteLengthExceeds(serialized, cap)) {
+    return Promise.reject(new Error("Invalid bridge request"));
+  }
   const promise = bridge.postMessage(body).catch(error => { throw new Error(String(error.message ?? error)); });
   if (operation === "invoke" && (channel === "mail:fetchAttachmentBytes" || channel === "mail:prepareDraft")) {
     return promise.then(reply => decodeBridgeReply(channel, reply));
@@ -260,7 +688,10 @@ if (location.href === receiptEntry) {
     value: Object.freeze({
       bytes: async () => {
         const data = await request("invoke", "receipt-pdf:bytes");
-        return data === null ? null : Uint8Array.from(atob(data), byte => byte.charCodeAt(0));
+        if (data === null) return null;
+        if (typeof data === "string") return base64ToBytes(data);
+        if (Array.isArray(data)) return Uint8Array.from(data);
+        throw new TypeError("Invalid receipt PDF payload");
       },
       ready: () => request("invoke", "receipt-pdf:ready"),
       save: () => request("invoke", "receipt-pdf:save"),
@@ -290,6 +721,12 @@ if (location.href === receiptEntry) {
   });
 } else if (rendererEntries.includes(location.href)) {
   const invoke = (channel, ...args) => request("invoke", channel, args);
+  const genericInvoke = (channel, ...args) => {
+    if (typeof channel !== "string" || !GENERIC_INVOKE_SET.has(channel)) {
+      return Promise.reject(new Error("Unsupported channel"));
+    }
+    return request("invoke", channel, args);
+  };
   const baseSubscribe = installFixtureEvents();
   const busListeners = new Map(EVENT_CHANNELS.map(ch => [ch, new Set()]));
   let documentActive = true;
@@ -385,12 +822,12 @@ if (location.href === receiptEntry) {
 
   Object.defineProperty(window, "morrow", {
     value: Object.freeze({
-      invoke,
+      invoke: genericInvoke,
       reportUpdateReady() {
         request("send", "host:updateStartupReady").catch(() => {});
       },
       replyUpdatePreparation(payload) {
-        if (typeof payload?.nonce === "string" && typeof payload.ok === "boolean") {
+        if (typeof payload?.nonce === "string" && payload.nonce && typeof payload.ok === "boolean") {
           request("send", "host:updatePrepared", [{ nonce: payload.nonce, ok: payload.ok }]).catch(() => {});
         }
       },

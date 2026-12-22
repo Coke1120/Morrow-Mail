@@ -252,6 +252,8 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NSWindow *readerWindow;
 @property(nonatomic, strong) WKWebView *readerView;
+@property(nonatomic) uint64_t nextReaderId;
+@property(nonatomic) uint64_t readerId;
 @property(nonatomic, strong) NSURL *readerEntry;
 @property(nonatomic) NSUInteger smokeReadersClosed;
 @property(nonatomic, strong) NSWindow *pdfWindow;
@@ -605,6 +607,8 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
 }
 
 - (void)teardownReaderWindow:(NSWindow *)window view:(WKWebView *)view notifyRust:(BOOL)notifyRust {
+    uint64_t closedId = self.readerId;
+    self.readerId = 0;
     self.receiptPreparing = NO;
     if (window) [self saveWindowState:window kind:@"reader"];
     [self clearReceiptRenderView];
@@ -621,7 +625,11 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     if (notifyRust) {
         self.liveReaderAccountId = nil;
         self.liveReaderMessageId = nil;
-        [self rustReply:@{@"source": @"readerClosed"}];
+        if (closedId > 0) {
+            [self rustReply:@{@"source": @"readerClosedId", @"request": @(closedId)}];
+        } else {
+            [self rustReply:@{@"source": @"readerClosed"}];
+        }
         if (!self.shellClosed && self.window.isVisible) [self.window makeKeyWindow];
     }
 }
@@ -631,13 +639,19 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     if (self.readerWindow || self.readerView) {
         NSWindow *oldWindow = self.readerWindow;
         WKWebView *oldView = self.readerView;
+        uint64_t oldId = self.readerId;
         [self teardownReaderWindow:oldWindow view:oldView notifyRust:NO];
         if (oldWindow) {
             oldWindow.delegate = nil;
             [oldWindow close];
         }
+        if (oldId > 0) {
+            [self rustReply:@{@"source": @"readerGenerationClosed", @"request": @(oldId)}];
+        }
     }
     if (self.shellClosed) return;
+    self.nextReaderId += 1;
+    self.readerId = self.nextReaderId;
     NSRect frame = NSMakeRect(0, 0, 900, 680);
     self.readerView = [self makeWebView:frame];
     self.readerWindow = [self makeWindow:frame view:self.readerView kind:@"reader"];
@@ -1858,7 +1872,9 @@ static NSString *attachmentPanelKey(BOOL isReader, id rawRequestId) {
     if ([target isEqualToString:@"main"]) {
         view = !self.shellClosed ? self.webView : nil;
     } else if ([target isEqualToString:@"reader"]) {
-        view = self.readerView;
+        if (!targetId || targetId.unsignedLongLongValue == self.readerId) {
+            view = self.readerView;
+        }
     } else if ([target isEqualToString:@"compose"] && targetId) {
         view = self.composeWindows[targetId].view;
     } else if ([target isEqualToString:@"translate"] && targetId) {
@@ -3135,6 +3151,10 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         }
     }
     if ((reader || translateID) && invoke && [channel isEqual:@"host:closeSecondaryWindow"]) {
+        if (data.length > 4096) {
+            reply(nil, @"Invalid bridge request");
+            return;
+        }
         NSWindow *win = message.webView.window;
         if (self.smoke.length) {
             self.smokeSecondaryClosedCount++;
@@ -3168,7 +3188,8 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
         }
     }
 
-    NSNumber *childID = translateID ?: identifier;
+    NSNumber *readerID = reader ? @(self.readerId) : nil;
+    NSNumber *childID = translateID ?: (identifier ?: readerID);
     PendingWebReply *pending = [PendingWebReply new];
     pending.replyHandler = reply;
     pending.webView = message.webView;
@@ -3181,6 +3202,10 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     id rawPayload = message.body[@"payload"];
     NSDictionary *payloadDict = [rawPayload isKindOfClass:NSDictionary.class] ? (NSDictionary *)rawPayload : nil;
     if ((main || reader) && invoke && [channel isEqual:@"reader:openExternalLink"]) {
+        if (data.length > 4096) {
+            reply(nil, @"Invalid bridge request");
+            return;
+        }
         NSString *raw = [payloadDict[@"url"] isKindOfClass:NSString.class] ? payloadDict[@"url"] : nil;
         [self openExternalLink:raw pending:pending];
         return;
@@ -3231,6 +3256,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
 
         if (isOpenMulti || isOpenJson || isOpenDir || isSaveAttachment || isSaveZip || isSaveEml || isSaveMbox || isSaveTimeline || isSaveDebugLog) {
             NSString *sourceName = reader ? @"reader" : @"main";
+            uint64_t originReaderId = self.readerId;
             WKWebView *originView = message.webView;
             NSMutableDictionary *nextBody = [message.body mutableCopy];
             NSMutableDictionary *nextPayload = [p mutableCopy];
@@ -3283,7 +3309,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             }
 
             void (^dispatchWithPayload)(NSDictionary *, NSString *) = ^(NSDictionary *injectedPayload, NSString *validationError) {
-                if (![self entryForView:originView]) {
+                if (![self entryForView:originView] || (reader && self.readerId != originReaderId)) {
                     reply(nil, @"Window closed");
                     return;
                 }
@@ -3302,7 +3328,8 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
                 if (injectedPayload) {
                     nextBody[@"payload"] = injectedPayload;
                 }
-                NSMutableDictionary *req = [@{ @"source": sourceName, @"request": nextBody } mutableCopy];
+                id reqPayload = reader ? @{ @"id": @(originReaderId), @"body": nextBody } : nextBody;
+                NSMutableDictionary *req = [@{ @"source": sourceName, @"request": reqPayload } mutableCopy];
                 BOOL panelAuthorized = (isOpenMulti && [injectedPayload[@"paths"] isKindOfClass:NSArray.class] && [injectedPayload[@"paths"] count] > 0)
                     || (isOpenJson && injectedPayload[@"filePath"])
                     || (isOpenDir && injectedPayload[@"directory"])
@@ -3498,6 +3525,7 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
     if ((main || reader) && invoke && [channel isEqual:@"mail:unsubscribe"]) {
         NSDictionary *p = payloadDict ?: @{};
         NSString *sourceName = reader ? @"reader" : @"main";
+        uint64_t originReaderId = self.readerId;
         if (self.liveSmoke && self.smokeConfirmQueue.count > 0) {
             NSNumber *queued = self.smokeConfirmQueue.firstObject;
             [self.smokeConfirmQueue removeObjectAtIndex:0];
@@ -3505,7 +3533,8 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             NSMutableDictionary *nextPayload = [p mutableCopy];
             nextPayload[@"confirmed"] = [queued isEqual:@YES] ? @YES : @NO;
             nextBody[@"payload"] = nextPayload;
-            [self sendAsyncRequest:@{ @"source": sourceName, @"request": nextBody } pending:pending];
+            id reqPayload = reader ? @{ @"id": @(originReaderId), @"body": nextBody } : nextBody;
+            [self sendAsyncRequest:@{ @"source": sourceName, @"request": reqPayload } pending:pending];
             return;
         }
         if (!self.smoke.length) {
@@ -3520,13 +3549,14 @@ didReceiveNotificationResponse:(id<MorrowUNNotificationResponse>)response
             [alert addButtonWithTitle:@"Unsubscribe"];
             [alert addButtonWithTitle:@"Cancel"];
             void (^onAlert)(NSModalResponse) = ^(NSModalResponse resp) {
-                if (![self entryForView:originView]) {
+                if (![self entryForView:originView] || (reader && self.readerId != originReaderId)) {
                     reply(nil, @"Window closed");
                     return;
                 }
                 nextPayload[@"confirmed"] = (resp == NSAlertFirstButtonReturn) ? @YES : @NO;
                 nextBody[@"payload"] = nextPayload;
-                [self sendAsyncRequest:@{ @"source": sourceName, @"request": nextBody } pending:pending];
+                id reqPayload = reader ? @{ @"id": @(originReaderId), @"body": nextBody } : nextBody;
+                [self sendAsyncRequest:@{ @"source": sourceName, @"request": reqPayload } pending:pending];
             };
             if (sheetWindow) [alert beginSheetModalForWindow:sheetWindow completionHandler:onAlert];
             else onAlert([alert runModal]);
