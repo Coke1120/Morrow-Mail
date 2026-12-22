@@ -31,8 +31,16 @@ pub const MEMORY_SERVICE: &str = "memory";
 pub const MAX_SECRET_BYTES: usize = 1024 * 1024;
 pub const MAX_CIPHERTEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LEGACY_FILENAME_BYTES: usize = 255;
-const TOMBSTONE_MAGIC: &[u8; 8] = b"MMTOMB1\0";
-const TOMBSTONE_BYTES: usize = 40;
+const TOMBSTONE_V1_MAGIC: &[u8; 8] = b"MMTOMB1\0";
+const TOMBSTONE_V1_BYTES: usize = 40;
+const TOMBSTONE_V2_MAGIC: &[u8; 8] = b"MMTOMB2\0";
+const TOMBSTONE_BYTES: usize = 73;
+const TOMBSTONE_MODE_LEGACY_ONLY: u8 = 0x00;
+const TOMBSTONE_MODE_RETIRING_V2: u8 = 0x01;
+const TOMBSTONE_MODE_RETIRING_UNREADABLE: u8 = 0x02;
+
+#[cfg(windows)]
+const WINDOWS_TRANSIENT_LOCK_BACKOFF_MS: [u64; 5] = [2, 4, 8, 16, 32];
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -690,39 +698,196 @@ pub(crate) fn read_regular_file_bounded(
     Ok(Some(bytes))
 }
 
-fn encode_tombstone(service: &str, account: &str) -> [u8; TOMBSTONE_BYTES] {
-    let mut out = [0u8; TOMBSTONE_BYTES];
-    out[..TOMBSTONE_MAGIC.len()].copy_from_slice(TOMBSTONE_MAGIC);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TombstoneState {
+    LegacyV1,
+    V2LegacyOnly,
+    V2RetiringHash([u8; 32]),
+    V2RetiringUnreadable,
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn encode_tombstone_v1(service: &str, account: &str) -> [u8; TOMBSTONE_V1_BYTES] {
+    let mut out = [0u8; TOMBSTONE_V1_BYTES];
+    out[..TOMBSTONE_V1_MAGIC.len()].copy_from_slice(TOMBSTONE_V1_MAGIC);
     let mut hasher = Sha256::new();
     hasher.update(b"morrow-secrets-store:dpapi-v2-tombstone\0");
     hasher.update((service.len() as u64).to_le_bytes());
     hasher.update(service.as_bytes());
     hasher.update((account.len() as u64).to_le_bytes());
     hasher.update(account.as_bytes());
-    out[TOMBSTONE_MAGIC.len()..].copy_from_slice(&hasher.finalize());
+    out[TOMBSTONE_V1_MAGIC.len()..].copy_from_slice(&hasher.finalize());
     out
 }
 
-fn read_valid_tombstone(dir: &Path, service: &str, key: &SecretKey) -> Result<bool, StoreError> {
+fn encode_tombstone_v2(
+    service: &str,
+    account: &str,
+    mode: u8,
+    retired_v2_sha256: [u8; 32],
+) -> [u8; TOMBSTONE_BYTES] {
+    let mut out = [0u8; TOMBSTONE_BYTES];
+    out[0..8].copy_from_slice(TOMBSTONE_V2_MAGIC);
+    out[8] = mode;
+    out[9..41].copy_from_slice(&retired_v2_sha256);
+    let mut hasher = Sha256::new();
+    hasher.update(b"morrow-secrets-store:dpapi-v2-tombstone-v2\0");
+    hasher.update([mode]);
+    hasher.update(retired_v2_sha256);
+    hasher.update((service.len() as u64).to_le_bytes());
+    hasher.update(service.as_bytes());
+    hasher.update((account.len() as u64).to_le_bytes());
+    hasher.update(account.as_bytes());
+    out[41..73].copy_from_slice(&hasher.finalize());
+    out
+}
+
+fn inspect_tombstone(
+    dir: &Path,
+    service: &str,
+    key: &SecretKey,
+) -> Result<Option<TombstoneState>, StoreError> {
     let tomb_name = key.dpapi_tombstone_filename_for(service);
     let Some(bytes) = read_regular_file_bounded(dir, &tomb_name, TOMBSTONE_BYTES)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let expected = encode_tombstone(service, key.account());
-    if bytes.len() != TOMBSTONE_BYTES || bytes.as_slice() != expected.as_slice() {
+    if bytes.len() == TOMBSTONE_V1_BYTES {
+        let expected = encode_tombstone_v1(service, key.account());
+        if bytes.as_slice() == expected.as_slice() {
+            return Ok(Some(TombstoneState::LegacyV1));
+        }
         return Err(StoreError::new(
             StoreErrorKind::CorruptRecord,
             "Legacy secret tombstone record is invalid",
         ));
     }
-    Ok(true)
+    if bytes.len() == TOMBSTONE_BYTES {
+        let mode = bytes[8];
+        let mut retired_v2_sha256 = [0u8; 32];
+        retired_v2_sha256.copy_from_slice(&bytes[9..41]);
+        let expected = encode_tombstone_v2(service, key.account(), mode, retired_v2_sha256);
+        if bytes.as_slice() != expected.as_slice() {
+            return Err(StoreError::new(
+                StoreErrorKind::CorruptRecord,
+                "Legacy secret tombstone record is invalid",
+            ));
+        }
+        return match mode {
+            TOMBSTONE_MODE_LEGACY_ONLY => {
+                if retired_v2_sha256 != [0u8; 32] {
+                    return Err(StoreError::new(
+                        StoreErrorKind::CorruptRecord,
+                        "Legacy secret tombstone record is invalid",
+                    ));
+                }
+                Ok(Some(TombstoneState::V2LegacyOnly))
+            }
+            TOMBSTONE_MODE_RETIRING_V2 => {
+                Ok(Some(TombstoneState::V2RetiringHash(retired_v2_sha256)))
+            }
+            TOMBSTONE_MODE_RETIRING_UNREADABLE => {
+                if retired_v2_sha256 != [0u8; 32] {
+                    return Err(StoreError::new(
+                        StoreErrorKind::CorruptRecord,
+                        "Legacy secret tombstone record is invalid",
+                    ));
+                }
+                Ok(Some(TombstoneState::V2RetiringUnreadable))
+            }
+            _ => Err(StoreError::new(
+                StoreErrorKind::CorruptRecord,
+                "Legacy secret tombstone record is invalid",
+            )),
+        };
+    }
+    Err(StoreError::new(
+        StoreErrorKind::CorruptRecord,
+        "Legacy secret tombstone record is invalid",
+    ))
 }
 
+#[cfg(windows)]
+fn is_windows_transient_lock_error(err: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        )
+}
+
+#[cfg(not(windows))]
 fn remove_file_if_present(path: &Path, err_context: &'static str) -> Result<bool, StoreError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(StoreError::new(StoreErrorKind::Io, err_context)),
+    }
+}
+
+#[cfg(windows)]
+fn remove_file_if_present(path: &Path, err_context: &'static str) -> Result<bool, StoreError> {
+    let mut attempt = 0usize;
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err)
+                if is_windows_transient_lock_error(&err)
+                    && attempt < WINDOWS_TRANSIENT_LOCK_BACKOFF_MS.len() =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    WINDOWS_TRANSIENT_LOCK_BACKOFF_MS[attempt],
+                ));
+                attempt += 1;
+                if !verify_safe_target_for_write_or_delete(path)? {
+                    return Ok(false);
+                }
+            }
+            Err(_) => return Err(StoreError::new(StoreErrorKind::Io, err_context)),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_secret_file(tmp: &Path, dest: &Path) -> Result<(), StoreError> {
+    fs::rename(tmp, dest).map_err(|_| {
+        StoreError::new(
+            StoreErrorKind::Io,
+            "Unable to atomically publish sealed secret file",
+        )
+    })
+}
+
+#[cfg(windows)]
+fn rename_secret_file(tmp: &Path, dest: &Path) -> Result<(), StoreError> {
+    let mut attempt = 0usize;
+    loop {
+        match fs::rename(tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if is_windows_transient_lock_error(&err)
+                    && attempt < WINDOWS_TRANSIENT_LOCK_BACKOFF_MS.len() =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    WINDOWS_TRANSIENT_LOCK_BACKOFF_MS[attempt],
+                ));
+                attempt += 1;
+                let _ = verify_safe_target_for_write_or_delete(dest)?;
+            }
+            Err(_) => {
+                return Err(StoreError::new(
+                    StoreErrorKind::Io,
+                    "Unable to atomically publish sealed secret file",
+                ))
+            }
+        }
     }
 }
 
@@ -848,12 +1013,9 @@ pub(crate) fn write_atomic_secret_file(
         ));
     }
     drop(file);
-    if fs::rename(&tmp, &dest).is_err() {
+    if let Err(err) = rename_secret_file(&tmp, &dest) {
         let _ = fs::remove_file(&tmp);
-        return Err(StoreError::new(
-            StoreErrorKind::Io,
-            "Unable to atomically publish sealed secret file",
-        ));
+        return Err(err);
     }
     Ok(())
 }
@@ -936,7 +1098,7 @@ impl<C: SealCodec> FileSecretStore<C> {
             return Ok(false);
         }
         verify_safe_existing_dir(&self.dir)?;
-        if read_valid_tombstone(&self.dir, &self.service, key)? {
+        if inspect_tombstone(&self.dir, &self.service, key)?.is_some() {
             return Ok(false);
         }
         let v2_name = key.dpapi_filename_for(&self.service);
@@ -968,17 +1130,41 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
 
     fn get(&self, key: &SecretKey) -> Result<Option<VaultRecord>, StoreError> {
         verify_safe_existing_dir(&self.dir)?;
-        if self.legacy_filename_fallback && read_valid_tombstone(&self.dir, &self.service, key)? {
+        let tomb_state = if self.legacy_filename_fallback {
+            inspect_tombstone(&self.dir, &self.service, key)?
+        } else {
+            None
+        };
+        if matches!(tomb_state, Some(TombstoneState::LegacyV1)) {
             return Ok(None);
         }
+
         let v2_name = key.dpapi_filename_for(&self.service);
-        if let Some(sealed) = read_regular_secret_bytes(&self.dir, &v2_name)? {
-            let plaintext = self
-                .codec
-                .unseal_for(&self.service, key.account(), &sealed)?;
-            return decode_utf8_record(plaintext).map(Some);
+        match read_regular_secret_bytes(&self.dir, &v2_name) {
+            Ok(Some(sealed)) => {
+                if matches!(
+                    tomb_state,
+                    Some(TombstoneState::V2RetiringHash(retired))
+                        if retired == sha256_bytes(&sealed)
+                ) {
+                    return Ok(None);
+                }
+                let plaintext = self
+                    .codec
+                    .unseal_for(&self.service, key.account(), &sealed)?;
+                return decode_utf8_record(plaintext).map(Some);
+            }
+            Err(err)
+                if err.kind() == StoreErrorKind::CorruptRecord
+                    && matches!(tomb_state, Some(TombstoneState::V2RetiringUnreadable)) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+            Ok(None) => {}
         }
-        if !self.legacy_filename_fallback {
+
+        if !self.legacy_filename_fallback || tomb_state.is_some() {
             return Ok(None);
         }
         let Some(legacy_name) = key.legacy_dpapi_filename_for(&self.service) else {
@@ -1008,6 +1194,34 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
 
         let v2_name = key.dpapi_filename_for(&self.service);
         let sealed = self.codec.seal_for(&self.service, key.account(), bytes)?;
+        let new_sha = sha256_bytes(&sealed);
+
+        if had_tomb {
+            match inspect_tombstone(&self.dir, &self.service, key) {
+                Ok(Some(TombstoneState::LegacyV1)) => {
+                    let downgraded = encode_tombstone_v2(
+                        &self.service,
+                        key.account(),
+                        TOMBSTONE_MODE_LEGACY_ONLY,
+                        [0u8; 32],
+                    );
+                    write_atomic_secret_file(&self.dir, &tomb_name, &downgraded)?;
+                }
+                Ok(Some(TombstoneState::V2RetiringHash(retired))) if retired == new_sha => {
+                    let downgraded = encode_tombstone_v2(
+                        &self.service,
+                        key.account(),
+                        TOMBSTONE_MODE_LEGACY_ONLY,
+                        [0u8; 32],
+                    );
+                    write_atomic_secret_file(&self.dir, &tomb_name, &downgraded)?;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == StoreErrorKind::CorruptRecord => {}
+                Err(err) => return Err(err),
+            }
+        }
+
         // Publish v2 before unlinking the tombstone so a crash/ENOSPC cannot expose legacy.
         write_atomic_secret_file(&self.dir, &v2_name, &sealed)?;
 
@@ -1021,7 +1235,7 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
         verify_safe_existing_dir(&self.dir)?;
         let v2_name = key.dpapi_filename_for(&self.service);
         let v2_path = self.dir.join(&v2_name);
-        let had_v2 = verify_safe_target_for_write_or_delete(&v2_path)?;
+        let mut had_v2 = verify_safe_target_for_write_or_delete(&v2_path)?;
         if !self.legacy_filename_fallback {
             if !had_v2 {
                 return Ok(false);
@@ -1032,11 +1246,52 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
         let tomb_name = key.dpapi_tombstone_filename_for(&self.service);
         let tomb_path = self.dir.join(&tomb_name);
         let tomb_entry_exists = verify_safe_target_for_write_or_delete(&tomb_path)?;
-        let already_tombstoned = match read_valid_tombstone(&self.dir, &self.service, key) {
-            Ok(valid) => valid,
-            Err(err) if err.kind() == StoreErrorKind::CorruptRecord => false,
+        let tomb_state = match inspect_tombstone(&self.dir, &self.service, key) {
+            Ok(state) => state,
+            Err(err) if err.kind() == StoreErrorKind::CorruptRecord => None,
             Err(err) => return Err(err),
         };
+
+        let mut is_condemned = false;
+        let mut was_live_v2 = false;
+        let mut retiring_mode = (TOMBSTONE_MODE_RETIRING_UNREADABLE, [0u8; 32]);
+        if had_v2 {
+            match read_regular_secret_bytes(&self.dir, &v2_name) {
+                Ok(Some(v2_bytes)) => {
+                    let v2_sha = sha256_bytes(&v2_bytes);
+                    if matches!(tomb_state, Some(TombstoneState::LegacyV1))
+                        || matches!(
+                            tomb_state,
+                            Some(TombstoneState::V2RetiringHash(retired)) if retired == v2_sha
+                        )
+                    {
+                        is_condemned = true;
+                        was_live_v2 = false;
+                    } else {
+                        is_condemned = false;
+                        was_live_v2 = true;
+                        retiring_mode = (TOMBSTONE_MODE_RETIRING_V2, v2_sha);
+                    }
+                }
+                Ok(None) => {
+                    had_v2 = false;
+                }
+                Err(_) => {
+                    if matches!(
+                        tomb_state,
+                        Some(TombstoneState::LegacyV1 | TombstoneState::V2RetiringUnreadable)
+                    ) {
+                        is_condemned = true;
+                        was_live_v2 = false;
+                    } else {
+                        is_condemned = false;
+                        was_live_v2 = true;
+                        retiring_mode = (TOMBSTONE_MODE_RETIRING_UNREADABLE, [0u8; 32]);
+                    }
+                }
+            }
+        }
+
         let has_legacy_file = key
             .legacy_dpapi_filename_for(&self.service)
             .map(|legacy_name| verify_safe_target_for_write_or_delete(&self.dir.join(legacy_name)))
@@ -1044,24 +1299,63 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
             .unwrap_or(false);
 
         if has_legacy_file {
-            if !already_tombstoned {
-                // Persist the tombstone before removing v2 so legacy never resurrects on crash.
-                let tomb_bytes = encode_tombstone(&self.service, key.account());
-                write_atomic_secret_file(&self.dir, &tomb_name, &tomb_bytes)?;
-            }
+            let existed_before_delete = was_live_v2 || tomb_state.is_none();
             if had_v2 {
+                if !is_condemned {
+                    // Persist a target-bound retiring tombstone before unlinking v2 so
+                    // neither v2 nor legacy can resurrect on crash or AV lock.
+                    let retiring_tomb = encode_tombstone_v2(
+                        &self.service,
+                        key.account(),
+                        retiring_mode.0,
+                        retiring_mode.1,
+                    );
+                    write_atomic_secret_file(&self.dir, &tomb_name, &retiring_tomb)?;
+                }
                 let _ = remove_file_if_present(&v2_path, "Unable to delete sealed secret file")?;
+                let legacy_only_tomb = encode_tombstone_v2(
+                    &self.service,
+                    key.account(),
+                    TOMBSTONE_MODE_LEGACY_ONLY,
+                    [0u8; 32],
+                );
+                let _ = write_atomic_secret_file(&self.dir, &tomb_name, &legacy_only_tomb);
+            } else {
+                match tomb_state {
+                    Some(TombstoneState::V2LegacyOnly | TombstoneState::LegacyV1) => {}
+                    Some(
+                        TombstoneState::V2RetiringHash(_) | TombstoneState::V2RetiringUnreadable,
+                    ) => {
+                        let legacy_only_tomb = encode_tombstone_v2(
+                            &self.service,
+                            key.account(),
+                            TOMBSTONE_MODE_LEGACY_ONLY,
+                            [0u8; 32],
+                        );
+                        let _ = write_atomic_secret_file(&self.dir, &tomb_name, &legacy_only_tomb);
+                    }
+                    None => {
+                        let legacy_only_tomb = encode_tombstone_v2(
+                            &self.service,
+                            key.account(),
+                            TOMBSTONE_MODE_LEGACY_ONLY,
+                            [0u8; 32],
+                        );
+                        write_atomic_secret_file(&self.dir, &tomb_name, &legacy_only_tomb)?;
+                    }
+                }
             }
-            return Ok(!already_tombstoned);
+            return Ok(existed_before_delete);
         }
 
+        let existed_before_delete = was_live_v2 || (tomb_entry_exists && tomb_state.is_none());
         if had_v2 {
             let _ = remove_file_if_present(&v2_path, "Unable to delete sealed secret file")?;
         }
         if tomb_entry_exists {
             let _ = remove_file_if_present(&tomb_path, "Unable to delete legacy secret tombstone")?;
         }
-        Ok(!already_tombstoned && (had_v2 || tomb_entry_exists))
+        Ok(existed_before_delete)
     }
 }
 
@@ -1793,7 +2087,9 @@ mod tests {
 
     #[test]
     fn file_store_tombstone_wins_over_interrupted_v2() {
-        // T7: simultaneous valid v2 file + valid tombstone -> Tombstone-Wins (Ok(None)).
+        // T7: interrupted delete() -> Tombstone-Wins (Ok(None)) for both MMTOMB2 retiring
+        // tombstones and legacy MMTOMB1 tombstones, and retry delete() cleans up v2 and
+        // converges tombstone to MMTOMB2(LEGACY_ONLY).
         let dir = tempfile::tempdir().unwrap();
         let store =
             FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
@@ -1807,17 +2103,59 @@ mod tests {
         assert!(tomb_name.starts_with(".v2-") && tomb_name.ends_with(".tombstone"));
 
         let v2_sealed = SyntheticXorCodec.seal(b"stale-v2-t7").unwrap();
+        let v2_sha = sha256_bytes(&v2_sealed);
+
+        // (a) MMTOMB2(RETIRING_V2, sha256(v2_old)) + v2_old
         write_atomic_secret_file(dir.path(), &v2_name, &v2_sealed).unwrap();
-        let tomb_bytes = encode_tombstone(SERVICE, key.account());
-        write_atomic_secret_file(dir.path(), &tomb_name, &tomb_bytes).unwrap();
+        let retiring_v2 =
+            encode_tombstone_v2(SERVICE, key.account(), TOMBSTONE_MODE_RETIRING_V2, v2_sha);
+        write_atomic_secret_file(dir.path(), &tomb_name, &retiring_v2).unwrap();
 
         assert!(store.get(&key).unwrap().is_none());
         assert!(!store.migrate_legacy(&key).unwrap());
         assert!(!store.delete(&key).unwrap());
         assert!(!dir.path().join(&v2_name).exists());
+        assert_eq!(
+            inspect_tombstone(dir.path(), SERVICE, &key).unwrap(),
+            Some(TombstoneState::V2LegacyOnly)
+        );
 
-        // Re-seed simultaneous state and verify `set` clears tombstone cleanly.
+        // (b) Backward-compatible MMTOMB1 (40B) + v2_old
         write_atomic_secret_file(dir.path(), &v2_name, &v2_sealed).unwrap();
+        let tomb_v1 = encode_tombstone_v1(SERVICE, key.account());
+        write_atomic_secret_file(dir.path(), &tomb_name, &tomb_v1).unwrap();
+
+        assert!(store.get(&key).unwrap().is_none());
+        assert!(!store.migrate_legacy(&key).unwrap());
+        assert!(!store.delete(&key).unwrap());
+        assert!(!dir.path().join(&v2_name).exists());
+        assert_eq!(
+            inspect_tombstone(dir.path(), SERVICE, &key).unwrap(),
+            Some(TombstoneState::V2LegacyOnly)
+        );
+
+        // (c) MMTOMB2(RETIRING_UNREADABLE) + corrupt 0-byte v2
+        write_atomic_secret_file(dir.path(), &v2_name, b"").unwrap();
+        let retiring_unreadable = encode_tombstone_v2(
+            SERVICE,
+            key.account(),
+            TOMBSTONE_MODE_RETIRING_UNREADABLE,
+            [0u8; 32],
+        );
+        write_atomic_secret_file(dir.path(), &tomb_name, &retiring_unreadable).unwrap();
+
+        assert!(store.get(&key).unwrap().is_none());
+        assert!(!store.migrate_legacy(&key).unwrap());
+        assert!(!store.delete(&key).unwrap());
+        assert!(!dir.path().join(&v2_name).exists());
+        assert_eq!(
+            inspect_tombstone(dir.path(), SERVICE, &key).unwrap(),
+            Some(TombstoneState::V2LegacyOnly)
+        );
+
+        // Re-seed MMTOMB1 simultaneous state and verify `set` upgrades and clears tombstone cleanly.
+        write_atomic_secret_file(dir.path(), &v2_name, &v2_sealed).unwrap();
+        write_atomic_secret_file(dir.path(), &tomb_name, &tomb_v1).unwrap();
         store
             .set(&key, &VaultRecord::from_storage("fresh-t7".into()))
             .unwrap();
@@ -1892,7 +2230,12 @@ mod tests {
 
         // Loose permissions (0o644) -> UnsafePath on get, migrate_legacy, delete.
         fs::remove_file(&tomb_b).unwrap();
-        let valid_b = encode_tombstone(SERVICE, key_b.account());
+        let valid_b = encode_tombstone_v2(
+            SERVICE,
+            key_b.account(),
+            TOMBSTONE_MODE_LEGACY_ONLY,
+            [0u8; 32],
+        );
         write_fixture_file(&tomb_b, &valid_b);
         fs::set_permissions(&tomb_b, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
@@ -1954,6 +2297,169 @@ mod tests {
         );
         assert!(store.delete(&key_b).unwrap());
         assert!(store.get(&key_b).unwrap().is_none());
+    }
+
+    #[test]
+    fn file_store_interrupted_set_does_not_mask_new_v2_or_misreport_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
+        let key = SecretKey::new("t9:interrupted-set".into()).unwrap();
+        let legacy_path = dir.path().join(key.legacy_dpapi_filename().unwrap());
+        write_fixture_file(&legacy_path, &SyntheticXorCodec.seal(b"legacy-t9").unwrap());
+
+        // (a) Interrupted set() leaving MMTOMB2(LEGACY_ONLY) beside new v2.
+        assert!(store.delete(&key).unwrap());
+        let tomb_name = key.dpapi_tombstone_filename_for(SERVICE);
+        let tomb_path = dir.path().join(&tomb_name);
+        let legacy_only_tomb = fs::read(&tomb_path).unwrap();
+        assert_eq!(legacy_only_tomb.len(), TOMBSTONE_BYTES);
+
+        store
+            .set(&key, &VaultRecord::from_storage("new-v2".into()))
+            .unwrap();
+        assert!(!tomb_path.exists());
+
+        write_atomic_secret_file(dir.path(), &tomb_name, &legacy_only_tomb).unwrap();
+        assert_eq!(store.get(&key).unwrap().unwrap().as_storage(), "new-v2");
+        assert!(store.delete(&key).unwrap());
+        assert!(store.get(&key).unwrap().is_none());
+        assert!(!store.delete(&key).unwrap());
+
+        // Interrupted set() leaving an older MMTOMB2(RETIRING_V2, sha256(older_v2)) beside new v2.
+        let older_sealed = SyntheticXorCodec.seal(b"older-v2").unwrap();
+        let older_retiring_tomb = encode_tombstone_v2(
+            SERVICE,
+            key.account(),
+            TOMBSTONE_MODE_RETIRING_V2,
+            sha256_bytes(&older_sealed),
+        );
+        store
+            .set(
+                &key,
+                &VaultRecord::from_storage("new-v2-after-retiring".into()),
+            )
+            .unwrap();
+        write_atomic_secret_file(dir.path(), &tomb_name, &older_retiring_tomb).unwrap();
+        assert_eq!(
+            store.get(&key).unwrap().unwrap().as_storage(),
+            "new-v2-after-retiring"
+        );
+        assert!(store.delete(&key).unwrap());
+        assert!(store.get(&key).unwrap().is_none());
+        assert!(!store.delete(&key).unwrap());
+
+        // (b) Deterministic same-ciphertext re-set after interrupted delete():
+        // seed (V_same, MMTOMB2(RETIRING_V2, sha256(V_same)), L), then set("same-secret").
+        let v2_name = key.dpapi_filename();
+        let same_sealed = SyntheticXorCodec.seal(b"same-secret").unwrap();
+        let same_retiring_tomb = encode_tombstone_v2(
+            SERVICE,
+            key.account(),
+            TOMBSTONE_MODE_RETIRING_V2,
+            sha256_bytes(&same_sealed),
+        );
+        write_atomic_secret_file(dir.path(), &v2_name, &same_sealed).unwrap();
+        write_atomic_secret_file(dir.path(), &tomb_name, &same_retiring_tomb).unwrap();
+        assert!(store.get(&key).unwrap().is_none());
+
+        store
+            .set(&key, &VaultRecord::from_storage("same-secret".into()))
+            .unwrap();
+        assert!(!tomb_path.exists());
+        assert_eq!(
+            store.get(&key).unwrap().unwrap().as_storage(),
+            "same-secret"
+        );
+
+        // Simulate crash right after set()'s pre-downgrade + v2 publish (before unlink(T)):
+        // tombstone is now LEGACY_ONLY so same-secret is never masked.
+        write_atomic_secret_file(dir.path(), &tomb_name, &legacy_only_tomb).unwrap();
+        assert_eq!(
+            store.get(&key).unwrap().unwrap().as_storage(),
+            "same-secret"
+        );
+
+        // (c) Tombstone security checks MUST still run fail-closed even when valid v2 exists.
+        // Corrupt / malformed MMTOMB2 bytes (wrong mode, non-zero hash for LEGACY_ONLY, truncated).
+        let bad_mode = encode_tombstone_v2(SERVICE, key.account(), 0x7F, [0u8; 32]);
+        write_atomic_secret_file(dir.path(), &tomb_name, &bad_mode).unwrap();
+        assert_eq!(
+            store.get(&key).unwrap_err().kind(),
+            StoreErrorKind::CorruptRecord
+        );
+
+        let nonzero_legacy_only = encode_tombstone_v2(
+            SERVICE,
+            key.account(),
+            TOMBSTONE_MODE_LEGACY_ONLY,
+            [0xAB; 32],
+        );
+        write_atomic_secret_file(dir.path(), &tomb_name, &nonzero_legacy_only).unwrap();
+        assert_eq!(
+            store.get(&key).unwrap_err().kind(),
+            StoreErrorKind::CorruptRecord
+        );
+
+        let nonzero_unreadable = encode_tombstone_v2(
+            SERVICE,
+            key.account(),
+            TOMBSTONE_MODE_RETIRING_UNREADABLE,
+            [0xCD; 32],
+        );
+        write_atomic_secret_file(dir.path(), &tomb_name, &nonzero_unreadable).unwrap();
+        assert_eq!(
+            store.get(&key).unwrap_err().kind(),
+            StoreErrorKind::CorruptRecord
+        );
+
+        write_atomic_secret_file(dir.path(), &tomb_name, b"short").unwrap();
+        assert_eq!(
+            store.get(&key).unwrap_err().kind(),
+            StoreErrorKind::CorruptRecord
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+            let peer_key = SecretKey::new("t9:peer".into()).unwrap();
+            let peer_tomb = dir
+                .path()
+                .join(peer_key.dpapi_tombstone_filename_for(SERVICE));
+            let peer_bytes = encode_tombstone_v2(
+                SERVICE,
+                peer_key.account(),
+                TOMBSTONE_MODE_LEGACY_ONLY,
+                [0u8; 32],
+            );
+            write_fixture_file(&peer_tomb, &peer_bytes);
+
+            // Symlink tombstone with live v2 present -> UnsafePath.
+            fs::remove_file(&tomb_path).unwrap();
+            symlink(&peer_tomb, &tomb_path).unwrap();
+            assert_eq!(
+                store.get(&key).unwrap_err().kind(),
+                StoreErrorKind::UnsafePath
+            );
+
+            // Hardlink tombstone (nlink == 2) with live v2 present -> UnsafePath.
+            fs::remove_file(&tomb_path).unwrap();
+            fs::hard_link(&peer_tomb, &tomb_path).unwrap();
+            assert_eq!(
+                store.get(&key).unwrap_err().kind(),
+                StoreErrorKind::UnsafePath
+            );
+
+            // Loose permissions (0o644) tombstone with live v2 present -> UnsafePath.
+            fs::remove_file(&tomb_path).unwrap();
+            write_fixture_file(&tomb_path, &legacy_only_tomb);
+            fs::set_permissions(&tomb_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                store.get(&key).unwrap_err().kind(),
+                StoreErrorKind::UnsafePath
+            );
+        }
     }
 
     #[cfg(windows)]
