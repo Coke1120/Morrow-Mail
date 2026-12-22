@@ -3484,4 +3484,19 @@ mod tests {
         );
         assert!(!unauth_path.exists());
     }
+
+    #[test]
+    fn smoke_waits_for_deferred_preset_options_before_asserting_choices() {
+        let smoke = include_str!("../../desktop-fixture/smoke.js");
+        let wait_pos = smoke
+            .find("await wait(() => profile.options.length > 0")
+            .expect("smoke.js must wait for deferred loadPresets() to populate #profile");
+        let assert_pos = smoke
+            .find("Rendered preset choices differ from Electron")
+            .expect("smoke.js must retain the preset parity assertion");
+        assert!(
+            wait_pos < assert_pos,
+            "smoke.js must wait for #profile options before asserting preset parity"
+        );
+    }
 }
