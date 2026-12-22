@@ -145,6 +145,8 @@ pub struct ProfileRuntime {
     windows: HashMap<WindowRole, WindowRuntime>,
     #[cfg(test)]
     test_clock_offset_ms: f64,
+    #[cfg(test)]
+    test_prepare_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ProfileRuntime {
@@ -157,6 +159,8 @@ impl ProfileRuntime {
             windows: HashMap::new(),
             #[cfg(test)]
             test_clock_offset_ms: 0.0,
+            #[cfg(test)]
+            test_prepare_hook: None,
         }
     }
 
@@ -1997,58 +2001,23 @@ pub fn handle_attachment_save_list(
 
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
     let rt = runtime_for_profile(host.profile_dir());
-    {
-        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-        sync_reader_navigation(&mut lock, role, seed_key);
-    }
-
-    if action == "clear" {
-        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-        let win = lock.window_mut(role);
-        if win.save_session.as_ref().is_some_and(|s| s.busy) {
-            return Err(err(
-                "busy",
-                "Wait for the current attachment save to finish.",
-            ));
-        }
-        win.save_session = None;
-        return Ok(json!({ "items": [] }));
-    }
-
-    {
-        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-        let win = lock.window_mut(role);
-        if win.save_session.is_none() && action != "add" {
-            return Err(err(
-                "invalid-review",
-                "Add attachments to the save list first.",
-            ));
-        }
-        if win.save_session.as_ref().is_some_and(|s| s.busy) {
-            return Err(err(
-                "busy",
-                "Wait for the current attachment save to finish.",
-            ));
-        }
-        if let Some(session) = win.save_session.as_ref() {
-            if (session.retry_stage == Some(RetryStage::Results)
-                && !matches!(action, "retry" | "clear"))
-                || (session.retry_stage.is_some() && action == "add")
-            {
-                return Err(err(
-                    "invalid-review",
-                    "Review the previous save results first.",
-                ));
-            }
-        }
-    }
 
     match action {
-        "add" => save_list_add(host, &rt, role, payload),
+        "clear" => {
+            let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+            sync_reader_navigation(&mut lock, role, seed_key);
+            let win = lock.window_mut(role);
+            validate_save_session_state(win, "clear")?;
+            win.save_session = None;
+            Ok(json!({ "items": [] }))
+        }
+        "add" => save_list_add(host, &rt, role, seed_key, payload),
         "remove" => {
             let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
             let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+            sync_reader_navigation(&mut lock, role, seed_key);
             let win = lock.window_mut(role);
+            validate_save_session_state(win, "remove")?;
             let session = win
                 .save_session
                 .as_mut()
@@ -2062,20 +2031,96 @@ pub fn handle_attachment_save_list(
         }
         "revise" => {
             let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-            let session =
-                lock.window_mut(role).save_session.as_mut().ok_or_else(|| {
-                    err("invalid-review", "Add attachments to the save list first.")
-                })?;
+            sync_reader_navigation(&mut lock, role, seed_key);
+            let win = lock.window_mut(role);
+            validate_save_session_state(win, "revise")?;
+            let session = win
+                .save_session
+                .as_mut()
+                .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
             session.review = None;
             Ok(json!({ "items": session.display_list() }))
         }
-        "retry" => save_list_retry(host, &rt, role),
-        "prepare" => save_list_prepare(host, &rt, role, payload),
-        "save" => save_list_save(host, &rt, role, payload),
-        _ => Err(err(
+        "retry" => save_list_retry(host, &rt, role, seed_key),
+        "prepare" => save_list_prepare(host, &rt, role, seed_key, payload),
+        "save" => save_list_save(host, &rt, role, seed_key, payload),
+        _ => {
+            let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+            sync_reader_navigation(&mut lock, role, seed_key);
+            let win = lock.window_mut(role);
+            validate_save_session_state(win, action)?;
+            Err(err(
+                "invalid-review",
+                "This attachment save action is unavailable.",
+            ))
+        }
+    }
+}
+
+fn validate_save_session_state(win: &WindowRuntime, action: &str) -> Result<(), Error> {
+    if action == "clear" {
+        if win.save_session.as_ref().is_some_and(|s| s.busy) {
+            return Err(err(
+                "busy",
+                "Wait for the current attachment save to finish.",
+            ));
+        }
+        return Ok(());
+    }
+    if win.save_session.is_none() && action != "add" {
+        return Err(err(
             "invalid-review",
-            "This attachment save action is unavailable.",
-        )),
+            "Add attachments to the save list first.",
+        ));
+    }
+    if win.save_session.as_ref().is_some_and(|s| s.busy) {
+        return Err(err(
+            "busy",
+            "Wait for the current attachment save to finish.",
+        ));
+    }
+    if let Some(session) = win.save_session.as_ref() {
+        if (session.retry_stage == Some(RetryStage::Results)
+            && !matches!(action, "retry" | "clear"))
+            || (session.retry_stage.is_some() && action == "add")
+        {
+            return Err(err(
+                "invalid-review",
+                "Review the previous save results first.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct SaveSessionBusyGuard {
+    rt: Arc<Mutex<ProfileRuntime>>,
+    role: WindowRole,
+    active: bool,
+}
+
+impl SaveSessionBusyGuard {
+    fn new(rt: Arc<Mutex<ProfileRuntime>>, role: WindowRole) -> Self {
+        Self {
+            rt,
+            role,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for SaveSessionBusyGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut lock = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = lock.window_mut(self.role).save_session.as_mut() {
+                session.busy = false;
+            }
+        }
     }
 }
 
@@ -2246,11 +2291,18 @@ fn save_list_add(
     host: &dyn SpokeHost,
     rt: &Arc<Mutex<ProfileRuntime>>,
     role: WindowRole,
+    seed_key: Option<String>,
     payload: &Value,
 ) -> Result<Value, Error> {
+    {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        sync_reader_navigation(&mut lock, role, seed_key);
+        validate_save_session_state(lock.window_mut(role), "add")?;
+    }
     let entry = capture_save_list_entry(host, payload)?;
     let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
     let win = lock.window_mut(role);
+    validate_save_session_state(win, "add")?;
     let session = win.save_session.get_or_insert_with(SaveListSession::new);
     session.insert_or_update(entry)?;
     Ok(json!({ "items": session.display_list() }))
@@ -2271,13 +2323,26 @@ fn save_list_retry(
     host: &dyn SpokeHost,
     rt: &Arc<Mutex<ProfileRuntime>>,
     role: WindowRole,
+    seed_key: Option<String>,
 ) -> Result<Value, Error> {
-    let has_remote = {
-        let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-        lock.windows
-            .get(&role)
-            .and_then(|w| w.save_session.as_ref())
-            .is_some_and(|s| s.entries.iter().any(|e| e.account_id != LOCAL_ACCOUNT_ID))
+    let (has_remote, mut busy_guard) = {
+        let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+        sync_reader_navigation(&mut lock, role, seed_key);
+        let win = lock.window_mut(role);
+        validate_save_session_state(win, "retry")?;
+        let session = win
+            .save_session
+            .as_mut()
+            .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
+        if session.retry_stage != Some(RetryStage::Results) {
+            return Err(err(
+                "invalid-review",
+                "There are no failed files to review.",
+            ));
+        }
+        session.busy = true;
+        let has_remote = session.entries.iter().any(|e| e.account_id != LOCAL_ACCOUNT_ID);
+        (has_remote, SaveSessionBusyGuard::new(Arc::clone(rt), role))
     };
     let conn = if has_remote {
         open_mail_readonly(host.profile_dir())?
@@ -2285,12 +2350,14 @@ fn save_list_retry(
         None
     };
     let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-    let session = lock
-        .window_mut(role)
+    let win = lock.window_mut(role);
+    let session = win
         .save_session
         .as_mut()
         .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
     if session.retry_stage != Some(RetryStage::Results) {
+        session.busy = false;
+        busy_guard.disarm();
         return Err(err(
             "invalid-review",
             "There are no failed files to review.",
@@ -2313,9 +2380,12 @@ fn save_list_retry(
     }
     if session.entries.is_empty() {
         // Reset session once all retry candidates are unavailable so add/prepare/retry do not deadlock in Review.
-        lock.window_mut(role).save_session = None;
+        win.save_session = None;
+        busy_guard.disarm();
         return Ok(json!({ "items": [], "unavailable": unavailable }));
     }
+    session.busy = false;
+    busy_guard.disarm();
     Ok(json!({ "items": session.display_list(), "unavailable": unavailable }))
 }
 
@@ -2323,13 +2393,16 @@ fn save_list_prepare(
     host: &mut dyn SpokeHost,
     rt: &Arc<Mutex<ProfileRuntime>>,
     role: WindowRole,
+    seed_key: Option<String>,
     payload: &Value,
 ) -> Result<Value, Error> {
     let _guard = RequestGuard::acquire(Arc::clone(rt), role, payload)?;
-    let has_remote = {
+    let (has_remote, mut busy_guard) = {
         let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-        let session = lock
-            .window_mut(role)
+        sync_reader_navigation(&mut lock, role, seed_key);
+        let win = lock.window_mut(role);
+        validate_save_session_state(win, "prepare")?;
+        let session = win
             .save_session
             .as_mut()
             .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
@@ -2341,170 +2414,196 @@ fn save_list_prepare(
         }
         session.review = None;
         session.busy = true;
-        session.entries.iter().any(|e| e.account_id != LOCAL_ACCOUNT_ID)
+        let has_remote = session.entries.iter().any(|e| e.account_id != LOCAL_ACCOUNT_ID);
+        (has_remote, SaveSessionBusyGuard::new(Arc::clone(rt), role))
     };
 
-    let result = (|| -> Result<Value, Error> {
-        if payload.get("canceled").and_then(Value::as_bool) == Some(true)
-            || payload.get("cancelled").and_then(Value::as_bool) == Some(true)
-        {
-            return Ok(json!({ "cancelled": true }));
-        }
-        let dir_str = payload
-            .get("directory")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                err(
-                    "invalid-review",
-                    "Choose a folder and at least one attachment.",
-                )
-            })?;
+    if payload.get("canceled").and_then(Value::as_bool) == Some(true)
+        || payload.get("cancelled").and_then(Value::as_bool) == Some(true)
+    {
+        return Ok(json!({ "cancelled": true }));
+    }
+    let dir_str = payload
+        .get("directory")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            err(
+                "invalid-review",
+                "Choose a folder and at least one attachment.",
+            )
+        })?;
 
-        let mail_conn = if has_remote {
-            open_mail_readonly(host.profile_dir())?
-        } else {
-            None
-        };
-        let snapshot_sources: Vec<Value> = {
-            let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-            let win = lock.window_mut(role);
-            let session = win
-                .save_session
-                .as_mut()
-                .ok_or_else(|| err("invalid-review", "Review session closed."))?;
-            let mut unavailable = 0usize;
-            let mut keep = Vec::with_capacity(session.entries.len());
-            for entry in session.entries.drain(..) {
-                if verify_entry_current(host, mail_conn.as_ref(), &entry) {
-                    keep.push(entry);
-                } else {
-                    unavailable += 1;
-                }
-            }
-            session.entries = keep;
-            session.entry_index.clear();
-            for (idx, item) in session.entries.iter().enumerate() {
-                session.entry_index.insert(item.id.clone(), idx);
-            }
-            if unavailable > 0 {
-                let items = session.display_list();
-                if session.entries.is_empty() {
-                    win.save_session = None;
-                }
-                return Ok(json!({
-                    "items": items,
-                    "unavailable": unavailable,
-                }));
-            }
-            session
-                .entries
-                .iter()
-                .map(|e| {
-                    json!({
-                        "accountId": e.account_id,
-                        "emailId": e.email_id,
-                        "attachmentId": e.attachment_id,
-                        "filename": e.filename,
-                    })
-                })
-                .collect()
-        };
-
-        let dir_path = Path::new(dir_str);
-        let (real_dir, dir_entry) = fs_nofollow::inspect_regular_dir(dir_path)?;
-        let real_str = real_dir.to_string_lossy().into_owned();
-        let existing: Vec<String> = fs::read_dir(&real_dir)
-            .map_err(|_| {
-                err(
-                    "destination-changed",
-                    "The reviewed folder is no longer available.",
-                )
-            })?
-            .filter_map(|res| res.ok())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        let sources_val = Value::Array(snapshot_sources);
-        let planned = save_list::plan(
-            &Value::String(real_str.clone()),
-            &sources_val,
-            &existing,
-            PathStyle::native(),
-        )?;
-        let reviewed_identity = DirectoryIdentity {
-            real: PathBuf::from(&real_str),
-            entry: dir_entry,
-        };
-        let (cur_real, cur_entry) = fs_nofollow::inspect_regular_dir(Path::new(&real_str))?;
-        let current_identity = DirectoryIdentity {
-            real: cur_real,
-            entry: cur_entry,
-        };
-        save_list::check_directory(&reviewed_identity, Some(&current_identity))?;
-
-        let review_id = next_uuid_like();
+    let mail_conn = if has_remote {
+        open_mail_readonly(host.profile_dir())?
+    } else {
+        None
+    };
+    let (snapshot_sources, verified_entry_ids): (Vec<Value>, Vec<String>) = {
         let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-        let session = lock
-            .window_mut(role)
+        let win = lock.window_mut(role);
+        let session = win
             .save_session
             .as_mut()
             .ok_or_else(|| err("invalid-review", "Review session closed."))?;
-        let files_out: Vec<Value> = planned
-            .iter()
-            .enumerate()
-            .map(|(i, row)| {
-                let mut obj = session.entries[i].display.clone();
-                obj["filename"] = Value::String(row.filename.clone());
-                obj["originalName"] = Value::String(session.entries[i].filename.clone());
-                obj
-            })
-            .collect();
-        let cloned_sources = session
+        let mut unavailable = 0usize;
+        let mut keep = Vec::with_capacity(session.entries.len());
+        for entry in session.entries.drain(..) {
+            if verify_entry_current(host, mail_conn.as_ref(), &entry) {
+                keep.push(entry);
+            } else {
+                unavailable += 1;
+            }
+        }
+        session.entries = keep;
+        session.entry_index.clear();
+        for (idx, item) in session.entries.iter().enumerate() {
+            session.entry_index.insert(item.id.clone(), idx);
+        }
+        if unavailable > 0 {
+            let items = session.display_list();
+            if session.entries.is_empty() {
+                win.save_session = None;
+            } else {
+                session.busy = false;
+            }
+            busy_guard.disarm();
+            return Ok(json!({
+                "items": items,
+                "unavailable": unavailable,
+            }));
+        }
+        let sources = session
             .entries
             .iter()
-            .map(|e| SaveListEntry {
-                id: e.id.clone(),
-                account_id: e.account_id.clone(),
-                email_id: e.email_id.clone(),
-                attachment_id: e.attachment_id.clone(),
-                folder_id: e.folder_id.clone(),
-                filename: e.filename.clone(),
-                size: e.size,
-                storage_url: e.storage_url.clone(),
-                display: e.display.clone(),
-                snapshot_fingerprint: e.snapshot_fingerprint.clone(),
+            .map(|e| {
+                json!({
+                    "accountId": e.account_id,
+                    "emailId": e.email_id,
+                    "attachmentId": e.attachment_id,
+                    "filename": e.filename,
+                })
             })
             .collect();
-        session.review = Some(PreparedSavePlan {
-            review_id: review_id.clone(),
-            directory: reviewed_identity,
-            sources: cloned_sources,
-            files: planned,
-        });
-        Ok(json!({
-            "reviewId": review_id,
-            "directory": real_str,
-            "files": files_out,
-        }))
-    })();
+        let ids = session.entries.iter().map(|e| e.id.clone()).collect();
+        (sources, ids)
+    };
 
-    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(session) = lock.window_mut(role).save_session.as_mut() {
-        session.busy = false;
+    let dir_path = Path::new(dir_str);
+    let (real_dir, dir_entry) = fs_nofollow::inspect_regular_dir(dir_path)?;
+    let real_str = real_dir.to_string_lossy().into_owned();
+    let existing: Vec<String> = fs::read_dir(&real_dir)
+        .map_err(|_| {
+            err(
+                "destination-changed",
+                "The reviewed folder is no longer available.",
+            )
+        })?
+        .filter_map(|res| res.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    let sources_val = Value::Array(snapshot_sources);
+    let planned = save_list::plan(
+        &Value::String(real_str.clone()),
+        &sources_val,
+        &existing,
+        PathStyle::native(),
+    )?;
+    let reviewed_identity = DirectoryIdentity {
+        real: PathBuf::from(&real_str),
+        entry: dir_entry,
+    };
+    let (cur_real, cur_entry) = fs_nofollow::inspect_regular_dir(Path::new(&real_str))?;
+    let current_identity = DirectoryIdentity {
+        real: cur_real,
+        entry: cur_entry,
+    };
+    save_list::check_directory(&reviewed_identity, Some(&current_identity))?;
+
+    #[cfg(test)]
+    {
+        let hook = {
+            let lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+            lock.test_prepare_hook.clone()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
     }
-    result
+
+    let review_id = next_uuid_like();
+    let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+    let session = lock
+        .window_mut(role)
+        .save_session
+        .as_mut()
+        .ok_or_else(|| err("invalid-review", "Review session closed."))?;
+    if session.entries.len() != planned.len()
+        || session
+            .entries
+            .iter()
+            .zip(&verified_entry_ids)
+            .any(|(e, id)| e.id != *id)
+    {
+        session.busy = false;
+        busy_guard.disarm();
+        return Err(err("invalid-review", "Review session changed."));
+    }
+    let files_out: Vec<Value> = session
+        .entries
+        .iter()
+        .zip(planned.iter())
+        .map(|(entry, row)| {
+            let mut obj = entry.display.clone();
+            obj["filename"] = Value::String(row.filename.clone());
+            obj["originalName"] = Value::String(entry.filename.clone());
+            obj
+        })
+        .collect();
+    let cloned_sources = session
+        .entries
+        .iter()
+        .map(|e| SaveListEntry {
+            id: e.id.clone(),
+            account_id: e.account_id.clone(),
+            email_id: e.email_id.clone(),
+            attachment_id: e.attachment_id.clone(),
+            folder_id: e.folder_id.clone(),
+            filename: e.filename.clone(),
+            size: e.size,
+            storage_url: e.storage_url.clone(),
+            display: e.display.clone(),
+            snapshot_fingerprint: e.snapshot_fingerprint.clone(),
+        })
+        .collect();
+    session.review = Some(PreparedSavePlan {
+        review_id: review_id.clone(),
+        directory: reviewed_identity,
+        sources: cloned_sources,
+        files: planned,
+    });
+    session.busy = false;
+    busy_guard.disarm();
+    Ok(json!({
+        "reviewId": review_id,
+        "directory": real_str,
+        "files": files_out,
+    }))
 }
 
 fn save_list_save(
     host: &mut dyn SpokeHost,
     rt: &Arc<Mutex<ProfileRuntime>>,
     role: WindowRole,
+    seed_key: Option<String>,
     payload: &Value,
 ) -> Result<Value, Error> {
     let guard = RequestGuard::acquire(Arc::clone(rt), role, payload)?;
-    let plan = {
+    let (plan, mut busy_guard) = {
         let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
-        let session = lock
-            .window_mut(role)
+        sync_reader_navigation(&mut lock, role, seed_key);
+        let win = lock.window_mut(role);
+        validate_save_session_state(win, "save")?;
+        let session = win
             .save_session
             .as_mut()
             .ok_or_else(|| err("invalid-review", "Add attachments to the save list first."))?;
@@ -2529,7 +2628,7 @@ fn save_list_save(
             )
         })?;
         session.busy = true;
-        plan
+        (plan, SaveSessionBusyGuard::new(Arc::clone(rt), role))
     };
 
     let conn = open_mail_readonly_if_needed(host.profile_dir(), &plan.sources);
@@ -2537,8 +2636,7 @@ fn save_list_save(
     let mut outcomes = Vec::with_capacity(plan.sources.len());
     let mut keep_ids = HashSet::new();
 
-    for (index, entry) in plan.sources.iter().enumerate() {
-        let planned_file = &plan.files[index];
+    for (entry, planned_file) in plan.sources.iter().zip(plan.files.iter()) {
         let outcome = (|| -> Result<(Value, bool), Error> {
             guard.check_cancelled()?;
             let current_dir = fs_nofollow::inspect_regular_dir(&plan.directory.real)
@@ -2549,13 +2647,23 @@ fn save_list_save(
                 });
             save_list::check_directory(&plan.directory, current_dir.as_ref())?;
 
-            let c = conn.as_ref().map_err(|_| {
-                err(
-                    "source-unavailable",
-                    "The source attachment changed or is unavailable.",
-                )
-            })?;
-            if !verify_entry_current(host, c.as_ref(), entry) {
+            let mail_conn: Option<&Connection> = if entry.account_id == LOCAL_ACCOUNT_ID {
+                None
+            } else {
+                let c = conn.as_ref().map_err(|_| {
+                    err(
+                        "source-unavailable",
+                        "The source attachment changed or is unavailable.",
+                    )
+                })?;
+                Some(c.as_ref().ok_or_else(|| {
+                    err(
+                        "source-unavailable",
+                        "The source attachment changed or is unavailable.",
+                    )
+                })?)
+            };
+            if !verify_entry_current(host, mail_conn, entry) {
                 return Err(err(
                     "source-unavailable",
                     "The source attachment changed or is unavailable.",
@@ -2584,7 +2692,7 @@ fn save_list_save(
                     }
                 })?
             } else {
-                let c_ref = c.as_ref().ok_or_else(|| {
+                let c_ref = mail_conn.ok_or_else(|| {
                     err(
                         "source-unavailable",
                         "The source attachment changed or is unavailable.",
@@ -2699,6 +2807,7 @@ fn save_list_save(
             win.save_session = Some(session);
         }
     }
+    busy_guard.disarm();
 
     Ok(json!({ "files": outcomes }))
 }
@@ -4000,5 +4109,399 @@ mod tests {
             external_open_safe_suffix(&dot_space_no_ext),
             "a".repeat(119)
         );
+    }
+
+    type LoadMessageHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+    struct LocalArchiveTestHost {
+        profile: PathBuf,
+        messages: HashMap<String, Value>,
+        attachments: HashMap<(String, String), Vec<u8>>,
+        on_load_message: Option<LoadMessageHook>,
+    }
+
+    impl SpokeHost for LocalArchiveTestHost {
+        fn profile_dir(&self) -> Option<&Path> {
+            Some(&self.profile)
+        }
+        fn window(&self) -> Window {
+            Window::Main
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        fn load_local_archive_message(
+            &self,
+            email_id: &str,
+        ) -> Result<Option<Value>, (String, String)> {
+            if let Some(cb) = &self.on_load_message {
+                cb(email_id);
+            }
+            Ok(self.messages.get(email_id).cloned())
+        }
+        fn read_local_archive_attachment(
+            &self,
+            email_id: &str,
+            attachment_id: &str,
+            _max_bytes: usize,
+        ) -> Result<Vec<u8>, (String, String)> {
+            self.attachments
+                .get(&(email_id.to_owned(), attachment_id.to_owned()))
+                .cloned()
+                .ok_or_else(|| ("not-found".to_owned(), "missing".to_owned()))
+        }
+    }
+
+    fn make_local_archive_meta(
+        folder_id: &str,
+        subject: &str,
+        att_id: &str,
+        filename: &str,
+        size: usize,
+        snapshot_key: &str,
+    ) -> Value {
+        json!({
+            "folderId": folder_id,
+            "subject": subject,
+            "from": "Local <local@example.invalid>",
+            "date": "2026-07-10T10:00:00Z",
+            "snapshotKey": snapshot_key,
+            "attachments": [
+                {
+                    "id": att_id,
+                    "filename": filename,
+                    "mimeType": "text/plain",
+                    "size": size,
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn save_list_concurrent_mutations_respect_busy_and_retry_stage_without_panic() {
+        use std::sync::Barrier;
+
+        let dir = TempDirGuard::new("save-list-toctou");
+        let dest = dir.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        let mut messages = HashMap::new();
+        messages.insert(
+            "local-1".to_owned(),
+            make_local_archive_meta("Archive", "L1", "att-1", "one.txt", 3, "snap-1"),
+        );
+        messages.insert(
+            "local-2".to_owned(),
+            make_local_archive_meta("Archive", "L2", "att-2", "two.txt", 3, "snap-2"),
+        );
+        messages.insert(
+            "local-3".to_owned(),
+            make_local_archive_meta("Archive", "L3", "att-3", "three.txt", 5, "snap-3"),
+        );
+        let mut attachments = HashMap::new();
+        attachments.insert(("local-1".to_owned(), "att-1".to_owned()), b"one".to_vec());
+        attachments.insert(("local-2".to_owned(), "att-2".to_owned()), b"two".to_vec());
+        attachments.insert(("local-3".to_owned(), "att-3".to_owned()), b"three".to_vec());
+
+        let mut host = LocalArchiveTestHost {
+            profile: dir.0.clone(),
+            messages: messages.clone(),
+            attachments: attachments.clone(),
+            on_load_message: None,
+        };
+
+        for (email_id, att_id, fname) in [
+            ("local-1", "att-1", "one.txt"),
+            ("local-2", "att-2", "two.txt"),
+        ] {
+            handle_attachment_save_list(
+                &mut host,
+                &json!({
+                    "action": "add",
+                    "accountId": LOCAL_ACCOUNT_ID,
+                    "emailId": email_id,
+                    "attachmentId": att_id,
+                    "folderId": "Archive",
+                    "filename": fname,
+                }),
+            )
+            .unwrap();
+        }
+
+        // Part 1: During prepare's unlocked window, concurrent remove & add (including an add
+        // that passed the initial check before prepare set busy=true) must return code == "busy"
+        // and prepare must complete cleanly without panicking.
+        let add_in_io = Arc::new(Barrier::new(2));
+        let prepare_in_window = Arc::new(Barrier::new(2));
+        let release_prepare = Arc::new(Barrier::new(2));
+
+        let profile_for_add = dir.0.clone();
+        let messages_for_add = messages.clone();
+        let attachments_for_add = attachments.clone();
+        let add_in_io_t = Arc::clone(&add_in_io);
+        let prepare_in_window_t = Arc::clone(&prepare_in_window);
+        let release_prepare_t = Arc::clone(&release_prepare);
+
+        let add_thread = std::thread::spawn(move || {
+            let mut add_host = LocalArchiveTestHost {
+                profile: profile_for_add,
+                messages: messages_for_add,
+                attachments: attachments_for_add,
+                on_load_message: Some(Arc::new(move |email_id| {
+                    if email_id == "local-3" {
+                        add_in_io_t.wait();
+                        prepare_in_window_t.wait();
+                    }
+                })),
+            };
+            let res = handle_attachment_save_list(
+                &mut add_host,
+                &json!({
+                    "action": "add",
+                    "accountId": LOCAL_ACCOUNT_ID,
+                    "emailId": "local-3",
+                    "attachmentId": "att-3",
+                    "folderId": "Archive",
+                    "filename": "three.txt",
+                }),
+            );
+            release_prepare_t.wait();
+            res
+        });
+
+        // Wait until concurrent add has passed the initial check and is inside capture_save_list_entry.
+        add_in_io.wait();
+
+        let profile_for_remove = dir.0.clone();
+        let messages_for_remove = messages.clone();
+        let attachments_for_remove = attachments.clone();
+        let prepare_in_window_h = Arc::clone(&prepare_in_window);
+        let release_prepare_h = Arc::clone(&release_prepare);
+        let remove_result: Arc<Mutex<Option<Result<Value, Error>>>> = Arc::new(Mutex::new(None));
+        let remove_result_h = Arc::clone(&remove_result);
+
+        let rt = runtime_for_profile(Some(&dir.0));
+        {
+            let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+            lock.test_prepare_hook = Some(Arc::new(move || {
+                // Attempt concurrent remove while prepare holds busy=true and released rt lock.
+                let mut rem_host = LocalArchiveTestHost {
+                    profile: profile_for_remove.clone(),
+                    messages: messages_for_remove.clone(),
+                    attachments: attachments_for_remove.clone(),
+                    on_load_message: None,
+                };
+                let rem_id = json!([LOCAL_ACCOUNT_ID, "local-2", "att-2"]).to_string();
+                let rem_res = handle_attachment_save_list(
+                    &mut rem_host,
+                    &json!({ "action": "remove", "id": rem_id }),
+                );
+                *remove_result_h.lock().unwrap() = Some(rem_res);
+
+                // Now let the in-flight add finish capture_save_list_entry and attempt to commit
+                // while prepare is still busy=true.
+                prepare_in_window_h.wait();
+                release_prepare_h.wait();
+            }));
+        }
+
+        let prep = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "prepare", "directory": &dest }),
+        )
+        .unwrap();
+        {
+            let mut lock = rt.lock().unwrap_or_else(|e| e.into_inner());
+            lock.test_prepare_hook = None;
+        }
+        assert_eq!(prep["files"].as_array().unwrap().len(), 2);
+
+        let add_res = add_thread.join().unwrap();
+        assert_eq!(
+            add_res.unwrap_err().code,
+            "busy",
+            "in-flight add must fail with busy when prepare owns the session"
+        );
+        let rem_res = remove_result.lock().unwrap().take().unwrap();
+        assert_eq!(
+            rem_res.unwrap_err().code,
+            "busy",
+            "concurrent remove during prepare must fail with busy"
+        );
+
+        // Part 2: An in-flight add that passed the pre-check before save transitioned into
+        // RetryStage::Results must NOT bypass RetryStage::Results.
+        let add_before_save = Arc::new(Barrier::new(2));
+        let save_entered_results = Arc::new(Barrier::new(2));
+        let add_before_save_t = Arc::clone(&add_before_save);
+        let save_entered_results_t = Arc::clone(&save_entered_results);
+
+        let profile_for_add2 = dir.0.clone();
+        let messages_for_add2 = messages.clone();
+        let attachments_for_add2 = attachments.clone();
+        let add_results_thread = std::thread::spawn(move || {
+            let mut add_host = LocalArchiveTestHost {
+                profile: profile_for_add2,
+                messages: messages_for_add2,
+                attachments: attachments_for_add2,
+                on_load_message: Some(Arc::new(move |email_id| {
+                    if email_id == "local-3" {
+                        add_before_save_t.wait();
+                        save_entered_results_t.wait();
+                    }
+                })),
+            };
+            handle_attachment_save_list(
+                &mut add_host,
+                &json!({
+                    "action": "add",
+                    "accountId": LOCAL_ACCOUNT_ID,
+                    "emailId": "local-3",
+                    "attachmentId": "att-3",
+                    "folderId": "Archive",
+                    "filename": "three.txt",
+                }),
+            )
+        });
+
+        add_before_save.wait();
+
+        // Force collision on one.txt so save transitions session into RetryStage::Results.
+        fs::write(dest.join("one.txt"), b"existing").unwrap();
+        let review_id = prep["reviewId"].as_str().unwrap().to_owned();
+        let saved = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "save", "reviewId": review_id }),
+        )
+        .unwrap();
+        assert_eq!(saved["files"][0]["status"], "collision");
+        assert_eq!(saved["files"][1]["status"], "saved");
+
+        save_entered_results.wait();
+        let add_after_results = add_results_thread.join().unwrap();
+        assert_eq!(
+            add_after_results.unwrap_err().code,
+            "invalid-review",
+            "in-flight add must not bypass RetryStage::Results"
+        );
+
+        let retried = handle_attachment_save_list(&mut host, &json!({ "action": "retry" })).unwrap();
+        assert_eq!(
+            retried["items"].as_array().unwrap().len(),
+            1,
+            "only the failed collision item should remain in retry list"
+        );
+    }
+
+    #[test]
+    fn save_list_save_mixed_local_and_remote_saves_local_when_mail_db_unavailable() {
+        let dir = TempDirGuard::new("save-list-mixed-local-maildb-err");
+        let db = Connection::open(dir.0.join("mail.sqlite")).unwrap();
+        let remote_atts = json!([
+            { "id": "att-remote", "filename": "remote.txt", "mimeType": "text/plain", "size": 6, "storageUrl": "local:b-remote" }
+        ])
+        .to_string();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 1000, 'password', 'imap', 0, 'ada', 'imap.invalid', 993, 1);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, attachments_json TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-remote', 'acct-1', 'INBOX', 'Remote', 'Ada <ada@example.invalid>', '2026-07-10T10:00:00Z', ?1)",
+            [remote_atts],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b-remote', 'remote.txt', 'text/plain', ?1)",
+            [b"remote".as_slice()],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut messages = HashMap::new();
+        messages.insert(
+            "local-msg".to_owned(),
+            make_local_archive_meta("Archive", "Local", "att-local", "local.txt", 10, "snap-local"),
+        );
+        let mut attachments = HashMap::new();
+        attachments.insert(
+            ("local-msg".to_owned(), "att-local".to_owned()),
+            b"local-data".to_vec(),
+        );
+
+        let dest = dir.0.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let mut host = LocalArchiveTestHost {
+            profile: dir.0.clone(),
+            messages,
+            attachments,
+            on_load_message: None,
+        };
+
+        handle_attachment_save_list(
+            &mut host,
+            &json!({
+                "action": "add",
+                "accountId": LOCAL_ACCOUNT_ID,
+                "emailId": "local-msg",
+                "attachmentId": "att-local",
+                "folderId": "Archive",
+                "filename": "local.txt",
+            }),
+        )
+        .unwrap();
+        handle_attachment_save_list(
+            &mut host,
+            &json!({
+                "action": "add",
+                "accountId": "acct-1",
+                "emailId": "msg-remote",
+                "attachmentId": "att-remote",
+                "folderId": "INBOX",
+                "filename": "remote.txt",
+            }),
+        )
+        .unwrap();
+
+        let prep = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "prepare", "directory": &dest }),
+        )
+        .unwrap();
+        let review_id = prep["reviewId"].as_str().unwrap().to_owned();
+
+        // Make mail.db fail open_mail_readonly_if_needed with an Err.
+        fs::write(dir.0.join("mail.sqlite.live"), b"live").unwrap();
+
+        let saved = handle_attachment_save_list(
+            &mut host,
+            &json!({ "action": "save", "reviewId": review_id }),
+        )
+        .unwrap();
+        let files = saved["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            files[0]["status"], "saved",
+            "local archive attachment must still save when mail.db is unavailable: {saved}"
+        );
+        assert_eq!(fs::read(dest.join("local.txt")).unwrap(), b"local-data");
+        assert_eq!(
+            files[1]["status"], "source-unavailable",
+            "remote attachment must fail when mail.db is unavailable: {saved}"
+        );
+        assert!(!dest.join("remote.txt").exists());
     }
 }
