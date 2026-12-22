@@ -596,3 +596,111 @@ test("list summary with hasBody: true but no snippet or cached text does not pai
 
   assert.match(f.get('#reader [aria-label="Message body"]')?.textContent || "", /Synthetic Reader body — 多語 🌱/);
 });
+
+test("Stage-2 failure with epoch-ms bodyVersion does not block subsequent mail:readCachedBody recovery when Rust omits bodyVersion", async (t) => {
+  const f = createFixture(t, async (channel, payload) => {
+    if (channel === "mail:openEmail") {
+      return {
+        success: true,
+        data: {
+          email: {
+            id: payload.emailId,
+            accountId: payload.accountId,
+            folderId: "INBOX",
+            subject: "Recovering Fetch",
+            from: "Sender <sender@fixture.invalid>",
+            to: ["me@fixture.invalid"],
+            date: "2026-12-22T08:00:00Z",
+            snippet: "Snippet stays visible until recovery",
+            unread: true,
+            bodyComplete: false,
+            hasBody: false,
+            bodyLoading: true,
+            bodyEpoch: 1,
+          },
+        },
+      };
+    }
+    if (channel === "mail:readCachedBody") {
+      return {
+        success: true,
+        data: {
+          email: {
+            id: payload.emailId,
+            accountId: payload.accountId,
+            folderId: "INBOX",
+            subject: "Recovering Fetch",
+            from: "Sender <sender@fixture.invalid>",
+            to: ["me@fixture.invalid"],
+            date: "2026-12-22T08:00:00Z",
+            snippet: "Snippet stays visible until recovery",
+            textBody: "Recovered full body after Stage-2 failure.",
+            unread: true,
+            bodyComplete: true,
+            hasBody: true,
+            bodyEpoch: 1,
+            bodyWarning: "",
+          },
+        },
+      };
+    }
+    if (channel === "mail:markRead") {
+      return { success: true, data: { outcomes: [{ id: payload.emailId, status: "completed" }] } };
+    }
+    if (channel === "mail:listFolders") {
+      return { success: true, data: { primary: [{ id: "INBOX", name: "Inbox", wellKnownName: "inbox" }], more: [] } };
+    }
+    return { success: true, data: null };
+  });
+
+  f.ui.run(`
+    state.emails = [{
+      id: "msg-fail-recover-1",
+      accountId: "acc-1",
+      folderId: "INBOX",
+      subject: "Recovering Fetch",
+      from: "Sender <sender@fixture.invalid>",
+      to: ["me@fixture.invalid"],
+      date: "2026-12-22T08:00:00Z",
+      snippet: "Snippet stays visible until recovery",
+      unread: true,
+      bodyComplete: false,
+      hasBody: false,
+      bodyEpoch: 1,
+    }];
+  `);
+
+  await f.ui.run(`openMessage("msg-fail-recover-1", false)`);
+  await settle();
+
+  f.emit("mail:bodyUpdated", {
+    emailId: "msg-fail-recover-1",
+    accountId: "acc-1",
+    bodyEpoch: 1,
+    bodyVersion: 1797930000000,
+    bodyComplete: false,
+    hasBody: false,
+    bodyLoading: false,
+    bodyWarning: "Message body could not be downloaded.",
+  });
+  await settle();
+
+  assert.match(f.get("#reader")?.textContent || "", /Message body could not be downloaded/);
+
+  f.emit("mail:bodyUpdated", {
+    emailId: "msg-fail-recover-1",
+    accountId: "acc-1",
+    bodyEpoch: 1,
+    bodyVersion: 1797930060000,
+    bodyComplete: true,
+    hasBody: true,
+    bodyWarning: "",
+  });
+  await settle();
+
+  assert.equal(f.calls.filter((c) => c.channel === "mail:readCachedBody").length, 1);
+  assert.match(f.get("#reader .body")?.textContent || "", /Recovered full body after Stage-2 failure/);
+  assert.equal(f.ui.run("state.email.bodyComplete"), true);
+  assert.equal(f.ui.run("state.email.bodyWarning"), "");
+  assert.doesNotMatch(f.get("#reader")?.textContent || "", /Message body could not be downloaded/);
+});

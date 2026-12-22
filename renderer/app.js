@@ -20185,7 +20185,6 @@ function applyBodyUpdate(payload) {
           bodyLoading: false,
           bodyComplete: false,
           bodyWarning: incoming.bodyWarning,
-          bodyVersion: Math.max(target.email.bodyVersion || 0, version),
         };
         if (target.peek) { peekEmail = next; paintPeek(next); }
         else { state.email = next; renderReader(false, false, true); }
