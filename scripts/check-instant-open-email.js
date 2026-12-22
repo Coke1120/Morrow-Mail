@@ -540,3 +540,59 @@ test("initializeComposeIdentity backfills inReplyTo, threadId, and references du
   assert.equal(f.ui.run("state.composeMeta.threadId"), "thread-legacy-42");
   assert.deepEqual(clone(f.ui.run("state.composeMeta.references")), ["<root@fixture.invalid>", "<legacy-msg@fixture.invalid>"]);
 });
+
+test("list summary with hasBody: true but no snippet or cached text does not paint empty preview before mail:openEmail resolves", async (t) => {
+  const openGate = deferred();
+  const f = createFixture(t, async (channel, payload) => {
+    if (channel === "mail:openEmail") {
+      return { success: true, data: await openGate.promise };
+    }
+    return { success: true, data: null };
+  });
+
+  f.ui.run(`
+    state.accounts = [{ id: "acc-1", email: "me@fixture.invalid", bodyEpoch: 1 }];
+    state.accountId = "acc-1";
+    state.emails = [{
+      id: "msg-summary-only",
+      accountId: "acc-1",
+      folderId: "archive",
+      subject: "Native fixture message",
+      from: "sender@fixture.invalid",
+      date: "2026-01-01T12:00:00Z",
+      unread: false,
+      hasBody: true,
+    }];
+    state.email = null;
+    renderReader(false);
+  `);
+
+  const openPromise = f.ui.run(`openMessage("msg-summary-only", false)`);
+  await settle();
+
+  assert.equal(
+    f.get('#reader [aria-label="Message body"]'),
+    null,
+    "must not paint an empty reader body before mail:openEmail resolves"
+  );
+  assert.equal(f.get("#reader .reader-body-loading"), null);
+
+  openGate.resolve({
+    email: {
+      id: "msg-summary-only",
+      accountId: "acc-1",
+      folderId: "archive",
+      subject: "Native fixture message",
+      from: "sender@fixture.invalid",
+      date: "2026-01-01T12:00:00Z",
+      unread: false,
+      hasBody: true,
+      bodyComplete: true,
+      textBody: "Synthetic Reader body — 多語 🌱",
+    },
+  });
+  await openPromise;
+  await settle();
+
+  assert.match(f.get('#reader [aria-label="Message body"]')?.textContent || "", /Synthetic Reader body — 多語 🌱/);
+});

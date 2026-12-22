@@ -19962,6 +19962,13 @@ function listedHasBody(email) {
   return email.hasBody === true;
 }
 
+function hasRenderablePreview(email) {
+  if (!email) return false;
+  if (typeof email.htmlBody === "string" && email.htmlBody.trim()) return true;
+  if (typeof email.textBody === "string" && email.textBody.trim()) return true;
+  return typeof email.snippet === "string" && !!email.snippet.trim();
+}
+
 function bodyIdentity(email, current = false) {
   if (!email || email.id == null || !email.accountId) return null;
   const account = mailAccounts().find(row => row.id === email.accountId);
@@ -20281,7 +20288,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   };
   const showing = !!(state.email && String(state.email.id) === String(emailId)
     && (state.email.htmlBody || state.email.textBody));
-  const hasPreview = !!(knownView && !knownView.isDraft && (listedHasBody(knownView) || String(knownView.snippet || "").trim()));
+  const hasPreview = !!(knownView && !knownView.isDraft && hasRenderablePreview(knownView));
   const paintedPreview = !fastCacheOpen && !historyNav && !full && !showing && hasPreview;
   const waitForBody = !historyNav && !showing && !paintedPreview && !fastCacheOpen
     && ((knownView && knownView.bodyComplete === false) || !listedHasBody(knownView));
@@ -33650,7 +33657,7 @@ async function peekMessage(messageId, full, scopedAccountId = "") {
   const wasOpen = !!(dialog && dialog.open && dialog.dataset.closing !== "1");
   const fastCachePeek = !full && known?.bodyComplete === true && !known?.isDraft
     && !!known?.accountId && known.accountId !== "__morrow_local__";
-  const hasPreview = !full && !!known && !known.isDraft && (listedHasBody(known) || !!String(known.snippet || "").trim());
+  const hasPreview = !full && !!known && !known.isDraft && hasRenderablePreview(known);
   let peekTimer = null;
   if (hasPreview) {
     const previewEmail = fastCachePeek ? { ...known, bodyLoading: false } : { ...known, bodyLoading: true };
