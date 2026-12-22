@@ -1744,18 +1744,21 @@ fn is_eml_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn verify_eml_dir(directory: &Path, transport: &dyn TransferTransport) -> Result<(), HandlerError> {
-    ensure_safe_path_shape(directory)?;
+fn verify_dir_ancestors_no_symlink(directory: &Path) -> Result<(), String> {
     for ancestor in directory.ancestors().filter(|path| path.is_absolute()) {
         check_dir_no_symlink(ancestor)
-            .map_err(|_| eml_error("Refusing to write inside a symbolic link directory."))?;
+            .map_err(|_| "Refusing to write inside a symbolic link directory.".to_owned())?;
         #[cfg(windows)]
-        if is_eml_link(&fs::symlink_metadata(ancestor).map_err(|e| eml_error(e.to_string()))?) {
-            return Err(eml_error(
-                "Refusing to write inside a symbolic link directory.",
-            ));
+        if is_eml_link(&fs::symlink_metadata(ancestor).map_err(|e| e.to_string())?) {
+            return Err("Refusing to write inside a symbolic link directory.".to_owned());
         }
     }
+    Ok(())
+}
+
+fn verify_eml_dir(directory: &Path, transport: &dyn TransferTransport) -> Result<(), HandlerError> {
+    ensure_safe_path_shape(directory)?;
+    verify_dir_ancestors_no_symlink(directory).map_err(eml_error)?;
     transport.verify_regular_dir(directory).map_err(eml_error)
 }
 
@@ -2082,17 +2085,26 @@ fn handle_export_local_mbox(host: &dyn SpokeHost, payload: &Value) -> HandlerRes
             "The archive could not be saved safely. Choose a different local destination.",
         )
     })?;
-    check_dir_no_symlink(parent).map_err(|_| {
+    verify_dir_ancestors_no_symlink(parent).map_err(|_| {
         HandlerError::new(
             "local_mbox_export",
             "The archive could not be saved safely. Choose a different local destination.",
         )
     })?;
-    if fs::symlink_metadata(destination).is_ok() {
-        return Err(HandlerError::new(
-            "local_mbox_export",
-            "That destination already exists. Choose a new filename.",
-        ));
+    match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            return Err(HandlerError::new(
+                "local_mbox_export",
+                "That destination already exists. Choose a new filename.",
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(HandlerError::new(
+                "local_mbox_export",
+                "The archive could not be saved safely. Choose a different local destination.",
+            ));
+        }
     }
     let staged_dir = parent.join(format!(".morrow-mbox-{}", new_uuid()));
     create_private_staged_dir(&staged_dir).map_err(|_| {
@@ -2116,7 +2128,7 @@ fn handle_export_local_mbox(host: &dyn SpokeHost, payload: &Value) -> HandlerRes
 
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
-    apply_o_nofollow(&mut opts);
+    eml_nofollow(&mut opts);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -2126,6 +2138,12 @@ fn handle_export_local_mbox(host: &dyn SpokeHost, payload: &Value) -> HandlerRes
         HandlerError::new(
             "local_mbox_export",
             "The selected originals or destination could not be accessed.",
+        )
+    })?;
+    check_eml_file(&temp_file).map_err(|_| {
+        HandlerError::new(
+            "local_mbox_export",
+            "The archive could not be saved safely. Choose a different local destination.",
         )
     })?;
 
@@ -2179,9 +2197,32 @@ fn handle_export_local_mbox(host: &dyn SpokeHost, payload: &Value) -> HandlerRes
     }
     plan.verify(verified_inputs.into_iter().map(Ok))
         .map_err(map_export_error)?;
+    drop(temp_file);
+
+    verify_dir_ancestors_no_symlink(&staged_dir).map_err(|_| {
+        HandlerError::new(
+            "local_mbox_export",
+            "The archive could not be saved safely. Choose a different local destination.",
+        )
+    })?;
+    let temp_meta = fs::symlink_metadata(&temp_archive).map_err(|_| {
+        HandlerError::new(
+            "local_mbox_export",
+            "The archive could not be saved safely. Choose a different local destination.",
+        )
+    })?;
+    if check_regular_single_link(&temp_meta).is_err() || is_eml_link(&temp_meta) {
+        return Err(HandlerError::new(
+            "local_mbox_export",
+            "The archive could not be saved safely. Choose a different local destination.",
+        ));
+    }
 
     match fs::hard_link(&temp_archive, destination) {
-        Ok(()) => Ok(json!({ "saved": true, "count": sources.len() })),
+        Ok(()) => {
+            sync_dir(parent);
+            Ok(json!({ "saved": true, "count": sources.len() }))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(HandlerError::new(
             "local_mbox_export",
             "That destination already exists. Choose a new filename.",
@@ -3756,7 +3797,7 @@ mod tests {
         );
         assert_eq!(bad_save["value"]["success"], false);
 
-        let out_mbox = profile.dir.join("archive.mbox");
+        let out_mbox = export_dir.join("archive.mbox");
         let saved = host.call(
             "mail:exportLocalMbox",
             json!({
@@ -5544,5 +5585,80 @@ mod tests {
         );
         assert_eq!(res["value"]["success"], false);
         assert!(!nested.join("out.eml").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_local_mbox_rejects_ancestor_symlink_and_allows_regular_dir() {
+        use std::os::unix::fs::symlink;
+
+        let profile = TempProfile::new("export-mbox-ancestor");
+        let base = profile.dir.canonicalize().unwrap();
+        let mut host = TestHost::new(&profile.dir);
+
+        let raw_eml = b"From: a@example.invalid\r\nSubject: Hi\r\n\r\nBody\r\n".to_vec();
+        let eml_file = base.join("msg.eml");
+        fs::write(&eml_file, &raw_eml).unwrap();
+        let pick = host.call("mail:emlPick", json!({ "paths": [eml_file] }));
+        let job_id = pick["value"]["data"]["id"].as_str().unwrap().to_owned();
+        call_mbox_start_and_wait(&mut host, json!({ "jobId": job_id, "folderId": ARCHIVE_ID }));
+        let conn = Connection::open(profile.dir.join("local-folders.sqlite")).unwrap();
+        let msg_id: String = conn
+            .query_row("SELECT id FROM messages LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+
+        let review = host.call(
+            "mail:exportLocalMbox",
+            json!({
+                "accountId": ACCOUNT_ID,
+                "action": "review",
+                "sources": [{ "id": msg_id, "folderId": ARCHIVE_ID }]
+            }),
+        );
+        assert_eq!(review["value"]["success"], true);
+        let proof = review["value"]["data"]["proof"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let real_dir = base.join("real");
+        let sub_dir = real_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let alias = base.join("alias");
+        symlink(&real_dir, &alias).unwrap();
+
+        let rejected = host.call(
+            "mail:exportLocalMbox",
+            json!({
+                "accountId": ACCOUNT_ID,
+                "action": "save",
+                "proof": proof,
+                "sources": [{ "id": msg_id, "folderId": ARCHIVE_ID }],
+                "filePath": alias.join("sub").join("archive.mbox"),
+            }),
+        );
+        assert_eq!(rejected["value"]["success"], false);
+        assert_eq!(rejected["value"]["error"]["code"], "local_mbox_export");
+        assert!(!sub_dir.join("archive.mbox").exists());
+        assert!(!fs::read_dir(&sub_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(".morrow-mbox-")));
+
+        let ok_path = sub_dir.join("archive.mbox");
+        let saved = host.call(
+            "mail:exportLocalMbox",
+            json!({
+                "accountId": ACCOUNT_ID,
+                "action": "save",
+                "proof": proof,
+                "sources": [{ "id": msg_id, "folderId": ARCHIVE_ID }],
+                "filePath": ok_path,
+            }),
+        );
+        assert_eq!(saved["value"]["success"], true);
+        assert_eq!(saved["value"]["data"]["count"], 1);
+        assert!(ok_path.exists());
     }
 }
