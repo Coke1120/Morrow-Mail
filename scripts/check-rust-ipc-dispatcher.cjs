@@ -81,7 +81,6 @@ async function check(decide) {
   const peers = windows.map(window => ({ window, ...bind(window) }));
   const translateAllowedInvokes = new Set([
     "translate:pullSeed",
-    "translate:report",
     "config:getTheme",
     "morrow:configGetAccent",
     "morrow:configGetTranslateTargetLanguage",
@@ -89,11 +88,7 @@ async function check(decide) {
     "mail:translateCancel",
   ]);
   const mainBlockedInvokes = new Set([
-    "compose:pullSeed",
-    "compose:setTitle",
     "reader:pullSeed",
-    "translate:pullSeed",
-    "translate:report",
   ]);
   const stringPayloadInvokes = new Set([
     "compose:setTitle",
@@ -114,10 +109,22 @@ async function check(decide) {
     if (window === "translate") return translateAllowedInvokes.has(channel);
     if (window === "main") return !mainBlockedInvokes.has(channel);
     if (window === "reader") {
-      return chOwner === "reader" || chOwner === "bus" || channel === "compose:open" || channel === "translate:open";
+      return (
+        chOwner === "reader"
+        || chOwner === "bus"
+        || chOwner === "translate"
+        || channel === "compose:open"
+        || channel === "compose:pullSeed"
+        || channel === "compose:setTitle"
+      );
     }
     if (window === "compose") {
-      return chOwner === "compose" || chOwner === "bus" || channel === "reader:open";
+      return (
+        chOwner === "compose"
+        || chOwner === "bus"
+        || channel === "reader:open"
+        || channel === "translate:pullSeed"
+      );
     }
     return false;
   }
@@ -197,7 +204,8 @@ async function check(decide) {
   ipc.subscribe(event, "mail:unknown", () => assert.fail("unknown event was delivered"));
   await ipc.publish("mail:unknown", {});
   await assert.rejects(ipc.invoke({ ...event, senderFrame: {} }, "mail:send"), { message: "Unsupported channel" });
-  await assert.rejects(ipc.invoke(event, "compose:setTitle", {}), { message: "Unsupported channel" });
+  await assert.rejects(ipc.invoke(event, "compose:setTitle", {}), { message: "Invalid payload" });
+  await assert.rejects(peers[3].ipc.invoke(peers[3].event, "compose:setTitle", "bad"), { message: "Unsupported channel" });
   await assert.rejects(peers[2].ipc.invoke(peers[2].event, "compose:setTitle", {}), { message: "Invalid payload" });
   for (const ch of ["host:aiSaveConfig", "host:aiConsentGrant", "host:chatgptPreferences"]) {
     await assert.rejects(ipc.invoke(event, ch), { message: "Invalid payload" }, `main ${ch} rejects empty`);
@@ -313,8 +321,20 @@ async function check(decide) {
     { owner: "reader", detail: null },
   );
   assert.deepEqual(
-    await decide({ request: "inspectDedicated", window: "translate", operation: "invoke", channel: "translate:report", arg: { reqId: "tr1", type: "done" } }),
+    await decide({ request: "inspectDedicated", window: "main", operation: "invoke", channel: "translate:report", arg: { reqId: "tr1", type: "done" } }),
     { owner: "translate", detail: null },
+  );
+  assert.deepEqual(
+    await decide({ request: "inspectDedicated", window: "reader", operation: "invoke", channel: "translate:report", arg: { reqId: "tr1", type: "done" } }),
+    { owner: "translate", detail: null },
+  );
+  assert.equal(
+    (await decide({ request: "inspectDedicated", window: "translate", operation: "invoke", channel: "translate:report", arg: { reqId: "tr1", type: "done" } })).rejection,
+    "unsupportedChannel",
+  );
+  assert.equal(
+    (await decide({ request: "inspectDedicated", window: "compose", operation: "invoke", channel: "translate:report", arg: { reqId: "tr1", type: "done" } })).rejection,
+    "unsupportedChannel",
   );
   assert.deepEqual(
     await decide({ request: "inspectDedicated", window: "main", operation: "invoke", channel: "mail-list:copyAsTable", arg: [] }),

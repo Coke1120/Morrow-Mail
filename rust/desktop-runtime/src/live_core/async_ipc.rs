@@ -434,7 +434,6 @@ mod tests {
     fn translate_window_admitted_channels_stay_on_fast_lane() {
         for channel in [
             "translate:pullSeed",
-            "translate:report",
             "config:getTheme",
             "morrow:configGetAccent",
             "morrow:configGetTranslateTargetLanguage",

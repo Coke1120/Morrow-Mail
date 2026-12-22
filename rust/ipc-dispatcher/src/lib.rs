@@ -257,33 +257,23 @@ fn invoke_allowed(window: Window, invoke: InvokeChannel) -> bool {
         Window::Translate => matches!(
             invoke,
             TranslatePullSeed
-                | TranslateReport
                 | ConfigGetTheme
                 | MorrowConfigGetAccent
                 | MorrowConfigGetTranslateTargetLanguage
                 | MailTranslateStart
                 | MailTranslateCancel
         ),
-        Window::Main => !matches!(
-            invoke,
-            ComposePullSeed
-                | ComposeSetTitle
-                | ReaderPullSeed
-                | TranslatePullSeed
-                | TranslateReport
-        ),
+        Window::Main => !matches!(invoke, ReaderPullSeed),
         Window::Reader => match invoke_owner(invoke) {
-            Owner::Reader | Owner::Bus => true,
-            Owner::Compose => matches!(invoke, ComposeOpen),
-            Owner::Translate => matches!(invoke, TranslateOpen),
+            Owner::Reader | Owner::Bus | Owner::Translate => true,
+            Owner::Compose => matches!(invoke, ComposeOpen | ComposePullSeed | ComposeSetTitle),
             Owner::Main | Owner::AiSetup | Owner::ReceiptPdf | Owner::Event => false,
         },
         Window::Compose => match invoke_owner(invoke) {
             Owner::Compose | Owner::Bus => true,
             Owner::Reader => matches!(invoke, ReaderOpen),
-            Owner::Main | Owner::Translate | Owner::AiSetup | Owner::ReceiptPdf | Owner::Event => {
-                false
-            }
+            Owner::Translate => matches!(invoke, TranslatePullSeed),
+            Owner::Main | Owner::AiSetup | Owner::ReceiptPdf | Owner::Event => false,
         },
     }
 }
@@ -380,13 +370,10 @@ mod tests {
     fn enforces_window_role_perimeter_and_ai_payload_shapes_across_windows() {
         let call = |window, operation, channel, payload| route(window, operation, channel, payload);
 
-        // Window::Translate is locked to Translate channels, theme/accent/target-lang reads, and mail:translate*.
+        // Window::Translate is locked to translate:pullSeed, theme/accent/target-lang reads, and mail:translate*.
+        // Translate is a consumer window: translate:open and translate:report belong to producers (Main/Reader).
         assert_eq!(
             call(Window::Translate, Operation::Invoke, "translate:pullSeed", Payload::None),
-            Ok(Owner::Translate)
-        );
-        assert_eq!(
-            call(Window::Translate, Operation::Invoke, "translate:report", Payload::Object),
             Ok(Owner::Translate)
         );
         for allowed in [
@@ -405,6 +392,7 @@ mod tests {
         for blocked in [
             "host:updateInstall",
             "mail-list:copyAsTable",
+            "compose:open",
             "compose:pullSeed",
             "compose:setTitle",
             "reader:pullSeed",
@@ -412,6 +400,7 @@ mod tests {
             "mail:send",
             "host:aiSaveConfig",
             "translate:open",
+            "translate:report",
         ] {
             assert_eq!(
                 call(Window::Translate, Operation::Invoke, blocked, Payload::Object),
@@ -420,21 +409,42 @@ mod tests {
             );
         }
 
+        // Legitimate cross-role producer / probe channels used by renderer & desktop smoke.
+        for (win, channel, payload, owner) in [
+            (Window::Main, "translate:open", Payload::Object, Owner::Translate),
+            (Window::Main, "translate:report", Payload::Object, Owner::Translate),
+            (Window::Main, "translate:pullSeed", Payload::None, Owner::Translate),
+            (Window::Main, "compose:pullSeed", Payload::None, Owner::Compose),
+            (Window::Main, "compose:setTitle", Payload::String, Owner::Compose),
+            (Window::Reader, "translate:open", Payload::Object, Owner::Translate),
+            (Window::Reader, "translate:report", Payload::Object, Owner::Translate),
+            (Window::Reader, "translate:pullSeed", Payload::None, Owner::Translate),
+            (Window::Reader, "compose:open", Payload::Object, Owner::Compose),
+            (Window::Reader, "compose:pullSeed", Payload::None, Owner::Compose),
+            (Window::Reader, "compose:setTitle", Payload::String, Owner::Compose),
+            (Window::Compose, "reader:open", Payload::Object, Owner::Reader),
+            (Window::Compose, "translate:pullSeed", Payload::None, Owner::Translate),
+        ] {
+            assert_eq!(
+                call(win, Operation::Invoke, channel, payload),
+                Ok(owner),
+                "expected {win:?} to allow {channel}"
+            );
+        }
+
         // Cross-role Invoke isolation for Main / Reader / Compose.
         for (win, blocked) in [
-            (Window::Main, "compose:pullSeed"),
-            (Window::Main, "compose:setTitle"),
             (Window::Main, "reader:pullSeed"),
-            (Window::Main, "translate:pullSeed"),
-            (Window::Main, "translate:report"),
             (Window::Reader, "host:updateInstall"),
             (Window::Reader, "mail-list:copyAsTable"),
-            (Window::Reader, "compose:pullSeed"),
+            (Window::Reader, "compose:translateSelection"),
             (Window::Reader, "host:aiSaveConfig"),
             (Window::Compose, "host:updateInstall"),
+            (Window::Compose, "mail-list:copyAsTable"),
             (Window::Compose, "reader:pullSeed"),
             (Window::Compose, "reader:privateChecklist"),
-            (Window::Compose, "translate:pullSeed"),
+            (Window::Compose, "translate:open"),
+            (Window::Compose, "translate:report"),
             (Window::Compose, "host:aiSaveConfig"),
         ] {
             assert_eq!(
