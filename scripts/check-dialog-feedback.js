@@ -40,6 +40,78 @@ async function run(){
   assert.equal(ui.run(`calls.includes('mail:cancelOAuth')`),false);
   await connected;
   assert.match(get('status').textContent,/Connected ada@example.com/);
+  // Verify dismissConnect cancels pending OAuth cleanly: guards re-entry, keeps #connect open
+  // when cancel fails so #connect-status is visible for retry, closes #connect only after
+  // confirmed cancel, ignores stale late completion, and allows retry.
+  ui.run(`
+    calls.length = 0;
+    globalThis.resolvePendingAdd = null;
+    globalThis.resolveCancelOAuth = null;
+    globalThis.rejectCancelOAuth = null;
+    globalThis.loadAccountsCount = 0;
+    globalThis.connectCloseCalls = 0;
+    const connectDlg = $('connect');
+    connectDlg.open = true;
+    connectDlg.dataset = {};
+    connectDlg.style = {};
+    connectDlg.showModal = () => { connectDlg.open = true; };
+    connectDlg.close = () => { connectDlg.open = false; connectCloseCalls += 1; };
+    loadAccounts = async () => { loadAccountsCount += 1; };
+    call = async (channel) => {
+      calls.push(channel);
+      if (channel === 'mail:cancelOAuth') {
+        return new Promise((resolve, reject) => {
+          resolveCancelOAuth = resolve;
+          rejectCancelOAuth = reject;
+        });
+      }
+      if (channel === 'mail:addAccount') {
+        return new Promise((resolve) => { resolvePendingAdd = resolve; });
+      }
+      return {};
+    };
+  `);
+  const pendingAdd = ui.run(`connectOAuth('microsoft')`);
+  assert.equal(ui.run('state.oauthPending'), true);
+  assert.equal(get('connect-close').textContent, 'Cancel sign-in');
+  const failedCancel = ui.run('dismissConnect()');
+  assert.equal(get('connect-close').disabled, true, 'cancel button must be disabled while cancel IPC is in flight');
+  assert.equal(get('connect').open, true, 'dialog must stay open while cancel IPC is in flight');
+  assert.equal(ui.run('connectCloseCalls'), 0);
+  await ui.run('dismissConnect()');
+  assert.equal(ui.run(`calls.filter((c) => c === 'mail:cancelOAuth').length`), 1, 're-entrant dismissConnect must be ignored while cancel IPC is in flight');
+  ui.run(`rejectCancelOAuth(new Error('Synthetic cancel IPC error'))`);
+  await failedCancel;
+  assert.equal(ui.run('state.oauthPending'), true, 'unconfirmed cancel must keep oauthPending locked');
+  assert.equal(get('connect').open, true, 'failed cancel must keep #connect open so error status stays visible');
+  assert.equal(ui.run('connectCloseCalls'), 0);
+  assert.equal(get('connect-close').disabled, false, 'cancel button must re-enable after failed cancel for retry');
+  assert.match(get('connect-status').textContent, /Cancellation could not be confirmed/);
+  const confirmedCancel = ui.run('dismissConnect()');
+  assert.equal(get('connect-close').disabled, true);
+  assert.equal(get('connect').open, true);
+  assert.equal(ui.run(`calls.filter((c) => c === 'mail:cancelOAuth').length`), 2);
+  ui.run(`resolveCancelOAuth({ canceled: true })`);
+  await confirmedCancel;
+  assert.equal(ui.run('state.oauthPending'), false, 'confirmed dismissConnect must clear oauthPending immediately');
+  assert.equal(get('connect').open, false, 'confirmed dismissConnect must close #connect');
+  assert.equal(ui.run('connectCloseCalls'), 1);
+  assert.equal(get('connect-close').disabled, false);
+  assert.equal(get('connect-close').textContent, 'Cancel');
+  assert.equal(get('oauth-microsoft').disabled, false);
+  ui.run(`resolvePendingAdd({ id: 'stale-box', email: 'stale@example.com' })`);
+  await pendingAdd;
+  assert.equal(ui.run('loadAccountsCount'), 0, 'cancelled stale OAuth completion must not update account state');
+  const retryAdd = ui.run(`connectOAuth('microsoft')`);
+  assert.equal(ui.run('state.oauthPending'), true, 'immediate retry after confirmed dismissConnect must proceed');
+  ui.run(`resolvePendingAdd({ id: 'fresh-box', email: 'fresh@example.com' })`);
+  await retryAdd;
+  assert.equal(ui.run('loadAccountsCount'), 1);
+  assert.equal(ui.run('state.oauthPending'), false);
+  ui.run(`$('connect').open = true;`);
+  await ui.run('dismissConnect()');
+  assert.equal(get('connect').open, false, 'idle dismissConnect closes #connect immediately');
+  assert.equal(ui.run(`calls.filter((c) => c === 'mail:cancelOAuth').length`), 2);
   ui.run('paintSyncControl()');
   assert.equal(get('sync-detail').hidden,true);
   assert.match(get('refresh').title,/Connect an account/);
