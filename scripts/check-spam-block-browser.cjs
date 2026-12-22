@@ -172,7 +172,7 @@ const MIME = {
         }
         if (channel === "mail:grantRules") {
           if (payload.accountId === "ol") window.__outlookGranted = true;
-          return { ok: true };
+          return { api: true };
         }
         if (channel === "mail:saveInboxRule") {
           const from = String(payload.rule?.match?.from || "").toLowerCase();
