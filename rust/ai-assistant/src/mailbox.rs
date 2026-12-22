@@ -380,6 +380,55 @@ fn inbox_where_clause(db: &Connection, mcols: &HashSet<String>) -> String {
     clauses.join(" AND ")
 }
 
+fn non_junk_folder_where_clause(db: &Connection, mcols: &HashSet<String>) -> String {
+    let mut clauses = vec!["instr(lower(COALESCE(m.folder_path, '')), 'trash') = 0
+         AND instr(lower(COALESCE(m.folder_path, '')), 'spam') = 0
+         AND instr(lower(COALESCE(m.folder_path, '')), 'junk') = 0
+         AND instr(lower(COALESCE(m.folder_path, '')), 'draft') = 0
+         AND instr(lower(COALESCE(m.folder_path, '')), 'deleted') = 0"
+        .to_owned()];
+    let has_folders = table_exists(db, "folders");
+    let fcols = if has_folders {
+        table_cols(db, "folders")
+    } else {
+        HashSet::new()
+    };
+    if has_folders && fcols.contains("well_known") {
+        let wk = "lower(replace(replace(trim(COALESCE(f.well_known, '')), '-', ''), '_', ''))";
+        clauses.push(format!(
+            "NOT EXISTS (
+                SELECT 1 FROM main.folders f
+                WHERE f.account_id COLLATE BINARY = m.account_id
+                  AND f.path COLLATE BINARY = m.folder_path
+                  AND {wk} IN (
+                      'drafts', 'trash', 'deleteditems', 'junk', 'junkemail', 'spam'
+                  )
+            )"
+        ));
+    }
+    if mcols.contains("gmail_id") && table_exists(db, "gmail_messages") {
+        clauses.push(
+            "(
+                m.gmail_id IS NULL
+                OR trim(m.gmail_id) = ''
+                OR NOT EXISTS (
+                    SELECT 1 FROM main.gmail_messages gm
+                    WHERE gm.account_id COLLATE BINARY = m.account_id
+                      AND gm.provider_id COLLATE BINARY = m.gmail_id
+                      AND json_valid(gm.labels_json)
+                      AND json_type(gm.labels_json) = 'array'
+                      AND EXISTS (
+                          SELECT 1 FROM json_each(gm.labels_json) jl
+                          WHERE jl.value IN ('TRASH', 'SPAM')
+                      )
+                )
+            )"
+            .to_owned(),
+        );
+    }
+    clauses.join(" AND ")
+}
+
 pub fn message_by_id(profile_dir: &Path, message_id: &str) -> Option<MailboxMessage> {
     let db = open_readonly_mail_db(profile_dir)?;
     let mcols = table_cols(&db, "messages");
@@ -578,11 +627,12 @@ pub fn profile_sample(profile_dir: &Path, limit: usize) -> Vec<MailboxMessage> {
     };
     let mcols = table_cols(&db, "messages");
     let select_cols = mailbox_select_columns(&mcols);
-    let draft_where = if mcols.contains("is_draft") {
-        "WHERE COALESCE(m.is_draft, 0) = 0"
-    } else {
-        ""
-    };
+    let mut where_parts = Vec::new();
+    if mcols.contains("is_draft") {
+        where_parts.push("COALESCE(m.is_draft, 0) = 0".to_owned());
+    }
+    where_parts.push(non_junk_folder_where_clause(&db, &mcols));
+    let where_clause = where_parts.join(" AND ");
     let order_by = if mcols.contains("list_sort_ts") {
         "m.list_sort_ts DESC, m.id COLLATE BINARY DESC"
     } else {
@@ -591,7 +641,7 @@ pub fn profile_sample(profile_dir: &Path, limit: usize) -> Vec<MailboxMessage> {
     let sql = format!(
         "SELECT {select_cols}
          FROM main.messages m
-         {draft_where}
+         WHERE {where_clause}
          ORDER BY {order_by}
          LIMIT ?1"
     );
@@ -601,7 +651,11 @@ pub fn profile_sample(profile_dir: &Path, limit: usize) -> Vec<MailboxMessage> {
     let max_rows = i64::try_from(limit).unwrap_or(16);
     stmt.query_map(params![max_rows], map_mailbox_row)
         .ok()
-        .map(|rows| rows.filter_map(Result::ok).collect())
+        .map(|rows| {
+            rows.filter_map(Result::ok)
+                .filter(|m| !is_excluded_person_folder(&m.folder_path))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -843,10 +897,7 @@ pub fn person_messages_for_account(
          COALESCE(m.date_iso, ''), COALESCE(m.unread, 0), {has_att_expr},
          {to_expr}, {cc_expr}, {sort_expr}, {disp_expr}, {bare_expr}"
     );
-    let folder_filter = "instr(lower(COALESCE(m.folder_path, '')), 'trash') = 0
-        AND instr(lower(COALESCE(m.folder_path, '')), 'spam') = 0
-        AND instr(lower(COALESCE(m.folder_path, '')), 'junk') = 0
-        AND instr(lower(COALESCE(m.folder_path, '')), 'draft') = 0";
+    let folder_filter = non_junk_folder_where_clause(&db, &cols);
     let candidate_limit = i64::try_from(limit.saturating_mul(4).max(64)).unwrap_or(128);
 
     if !has_fts {
@@ -1119,6 +1170,7 @@ fn is_excluded_person_folder(folder_path: &str) -> bool {
         || lower.contains("spam")
         || lower.contains("junk")
         || lower.contains("draft")
+        || lower.contains("deleted")
 }
 
 fn is_excluded_non_inbox(folder_path: &str) -> bool {
@@ -1532,7 +1584,10 @@ mod tests {
         drop(conn);
 
         let inbox_acc1 = inbox_messages_for_account(dir.path(), Some("acc-1"), 24);
-        assert_eq!(inbox_acc1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["m-work-1"]);
+        assert_eq!(
+            inbox_acc1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m-work-1"]
+        );
 
         let search_acc1 = search_inbox_messages_for_account(
             dir.path(),
@@ -1540,14 +1595,105 @@ mod tests {
             &["doctor".to_string(), "clinic".to_string()],
             12,
         );
-        assert_eq!(search_acc1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["m-work-1"]);
+        assert_eq!(
+            search_acc1
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m-work-1"]
+        );
 
-        let person_acc1 = person_messages_for_account(dir.path(), Some("acc-1"), "doctor@clinic.example", 8);
-        assert_eq!(person_acc1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["m-work-1"]);
+        let person_acc1 =
+            person_messages_for_account(dir.path(), Some("acc-1"), "doctor@clinic.example", 8);
+        assert_eq!(
+            person_acc1
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m-work-1"]
+        );
 
         // Empty account filter fails closed rather than scanning all accounts.
         assert!(inbox_messages_for_account(dir.path(), Some("   "), 24).is_empty());
-        assert!(search_inbox_messages_for_account(dir.path(), Some(""), &["doctor".to_string()], 8).is_empty());
-        assert!(person_messages_for_account(dir.path(), Some(""), "doctor@clinic.example", 8).is_empty());
+        assert!(search_inbox_messages_for_account(
+            dir.path(),
+            Some(""),
+            &["doctor".to_string()],
+            8
+        )
+        .is_empty());
+        assert!(
+            person_messages_for_account(dir.path(), Some(""), "doctor@clinic.example", 8)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn profile_sample_and_person_messages_exclude_trash_spam_junk_and_deleted() {
+        let dir = TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join("mail.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT);
+             INSERT INTO accounts VALUES ('acc-1', 'owner@example.invalid');
+             CREATE TABLE folders (
+                 account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+                 well_known TEXT, special_use TEXT, PRIMARY KEY (account_id, path)
+             );
+             INSERT INTO folders VALUES
+               ('acc-1', 'INBOX', 'Inbox', 'inbox', '\\Inbox'),
+               ('acc-1', 'Sent', 'Sent', 'sent', '\\Sent'),
+               ('acc-1', 'Archive', 'Archive', 'archive', '\\Archive'),
+               ('acc-1', 'Spam', 'Spam', 'spam', '\\Junk'),
+               ('acc-1', 'Junk', 'Junk', 'junk', '\\Junk'),
+               ('acc-1', 'Trash', 'Trash', 'trash', '\\Trash'),
+               ('acc-1', 'Deleted Items', 'Deleted Items', 'deletedItems', '\\Trash'),
+               ('acc-1', 'Papierkorb', 'Papierkorb', 'trash', '\\Trash'),
+               ('acc-1', 'Drafts', 'Drafts', 'drafts', '\\Drafts');
+             CREATE TABLE gmail_messages (
+                 account_id TEXT NOT NULL, provider_id TEXT NOT NULL, labels_json TEXT NOT NULL,
+                 PRIMARY KEY (account_id, provider_id)
+             );
+             INSERT INTO gmail_messages VALUES
+               ('acc-1', 'gm-trash', '[\"INBOX\",\"TRASH\"]'),
+               ('acc-1', 'gm-spam', '[\"INBOX\",\"SPAM\"]');
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+                 uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL,
+                 subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+                 from_addr TEXT NOT NULL DEFAULT '', to_json TEXT NOT NULL DEFAULT '[]',
+                 cc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL,
+                 list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0,
+                 is_draft INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0,
+                 from_display_name TEXT, from_address TEXT, gmail_id TEXT
+             );
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet, from_addr, to_json, date_iso, list_sort_ts, from_address, gmail_id) VALUES
+               ('m-inbox', 'acc-1', 'INBOX', 1, 1, 'th-1', 'Inbox mail', 'clean', 'alice@example.invalid', '[\"owner@example.invalid\"]', '2026-12-10T01:00:00Z', 100, 'alice@example.invalid', NULL),
+               ('m-sent', 'acc-1', 'Sent', 2, 1, 'th-2', 'Sent mail', 'clean', 'owner@example.invalid', '[\"alice@example.invalid\"]', '2026-12-10T02:00:00Z', 200, 'owner@example.invalid', NULL),
+               ('m-archive', 'acc-1', 'Archive', 3, 1, 'th-3', 'Archive mail', 'clean', 'alice@example.invalid', '[\"owner@example.invalid\"]', '2026-12-10T03:00:00Z', 300, 'alice@example.invalid', NULL),
+               ('m-spam', 'acc-1', 'Spam', 4, 1, 'th-4', 'Spam mail', 'bad', 'alice@example.invalid', '[\"owner@example.invalid\"]', '2026-12-10T04:00:00Z', 400, 'alice@example.invalid', NULL),
+               ('m-junk', 'acc-1', 'Junk', 5, 1, 'th-5', 'Junk mail', 'bad', 'alice@example.invalid', '[\"owner@example.invalid\"]', '2026-12-10T05:00:00Z', 500, 'alice@example.invalid', NULL),
+               ('m-trash', 'acc-1', 'Trash', 6, 1, 'th-6', 'Trash mail', 'bad', 'alice@example.invalid', '[\"owner@example.invalid\"]', '2026-12-10T06:00:00Z', 600, 'alice@example.invalid', NULL),
+               ('m-deleted', 'acc-1', 'Deleted Items', 7, 1, 'th-7', 'Deleted mail', 'bad', 'alice@example.invalid', '[\"owner@example.invalid\"]', '2026-12-10T07:00:00Z', 700, 'alice@example.invalid', NULL),
+               ('m-local-trash', 'acc-1', 'Papierkorb', 8, 1, 'th-8', 'Localized trash', 'bad', 'alice@example.invalid', '[\"owner@example.invalid\"]', '2026-12-10T08:00:00Z', 800, 'alice@example.invalid', NULL),
+               ('m-drafts', 'acc-1', 'Drafts', 9, 1, 'th-9', 'Draft mail', 'bad', 'alice@example.invalid', '[\"owner@example.invalid\"]', '2026-12-10T09:00:00Z', 900, 'alice@example.invalid', NULL),
+               ('m-gm-trash', 'acc-1', 'INBOX', 10, 1, 'th-10', 'Gmail trash', 'bad', 'alice@example.invalid', '[\"owner@example.invalid\"]', '2026-12-10T10:00:00Z', 1000, 'alice@example.invalid', 'gm-trash'),
+               ('m-gm-spam', 'acc-1', 'INBOX', 11, 1, 'th-11', 'Gmail spam', 'bad', 'alice@example.invalid', '[\"owner@example.invalid\"]', '2026-12-10T11:00:00Z', 1100, 'alice@example.invalid', 'gm-spam');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let sample_ids: Vec<String> = profile_sample(dir.path(), 24)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(sample_ids, vec!["m-archive", "m-sent", "m-inbox"]);
+
+        let person_ids: Vec<String> =
+            person_messages_for_account(dir.path(), Some("acc-1"), "alice@example.invalid", 24)
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+        assert_eq!(person_ids, vec!["m-archive", "m-sent", "m-inbox"]);
+        assert!(is_excluded_person_folder("Deleted Items"));
     }
 }

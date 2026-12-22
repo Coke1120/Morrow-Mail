@@ -5,13 +5,18 @@
   const dialogId = "reader-links-dialog";
   const clipped = /^(hidden|clip)$/;
   const unsafeLinkText = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+  const unsafeBodyText = /(?![\t\n\r])[\p{Cc}\p{Cf}\u2028\u2029]/u;
 
   function mailtoSeed(address) {
     const invalid = new Error("Invalid email link.");
     if (address.length > 4096 || /[\s#]/u.test(address)) throw invalid;
-    const decode = text => {
+    const decode = (text, allowBodyWhitespace = false) => {
       let decoded;
       try { decoded = decodeURIComponent(text); } catch { throw invalid; }
+      if (allowBodyWhitespace) {
+        if (unsafeBodyText.test(decoded)) throw invalid;
+        return decoded.replace(/\r\n?/g, "\n");
+      }
       if (unsafeLinkText.test(decoded)) throw invalid;
       return decoded;
     };
@@ -37,7 +42,8 @@
       seen.add(name);
       const value = param.slice(separator + 1);
       if (name === "to") fields.to = [fields.to, recipients(value)].filter(Boolean).join(", ");
-      else fields[name] = name === "cc" || name === "bcc" ? recipients(value) : decode(value);
+      else if (name === "cc" || name === "bcc") fields[name] = recipients(value);
+      else fields[name] = decode(value, name === "body");
     }
     if (!fields.to && !fields.cc && !fields.bcc) throw invalid;
     return fields;
@@ -134,9 +140,14 @@
       if (!/^https?:\/\//i.test(address) || unsafeLinkText.test(address)) {
         throw new Error("Unsupported link address.");
       }
-      if (doc.defaultView.webkit?.messageHandlers?.morrow) {
-        await doc.defaultView.morrow.invoke("reader:openExternalLink", { url: address });
-        return;
+      const invoke = doc.defaultView.morrow?.invoke;
+      if (typeof invoke === "function") {
+        try {
+          await invoke("reader:openExternalLink", { url: address });
+          return;
+        } catch (error) {
+          if (error?.message !== "Unsupported channel") throw error;
+        }
       }
       link.click();
     }

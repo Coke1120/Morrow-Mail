@@ -35,6 +35,7 @@
 
     function addText(node) {
       const data = node.data;
+      if (!data) return;
       if (!/\s/.test(data)) {
         if (pendingSpace) {
           parts.push({ text: " ", start: length++, ...pendingSpace, separator: true });

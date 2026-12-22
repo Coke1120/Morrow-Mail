@@ -84,6 +84,120 @@ fn draft_recipient_list(input: Option<&Value>) -> Result<Vec<String>, Value> {
     Ok(out)
 }
 
+fn normalize_agent_todo(value: Option<&Value>) -> Option<Value> {
+    let obj = value?.as_object()?;
+    let message_id = obj
+        .get("messageId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 512 && !has_forbidden_control_char(s))?;
+    let account_id = obj
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() <= 256 && !has_forbidden_control_char(s))
+        .unwrap_or("");
+    Some(json!({
+        "messageId": message_id,
+        "accountId": account_id,
+    }))
+}
+
+fn extract_normalized_recipient_key(value: &Value) -> Option<String> {
+    if let Ok(parsed) = parse_outgoing_recipients(value, "Recipient") {
+        if let Some(first) = parsed.first() {
+            return Some(first.bare_email.clone());
+        }
+    }
+    let raw = if let Some(s) = value.as_str() {
+        s
+    } else if let Some(obj) = value.as_object() {
+        obj.get("address")
+            .or_else(|| obj.get("email"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    let inner = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed)
+        .trim();
+    if inner.is_empty() {
+        return None;
+    }
+    Some(inner.to_ascii_lowercase())
+}
+
+fn filter_partial_rejected_recipients(parsed_payload: &mut Value, receipt: &Value) {
+    let Some(rejected_arr) = receipt.get("rejected").and_then(Value::as_array) else {
+        return;
+    };
+    let accepted_set: HashSet<String> = receipt
+        .get("accepted")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(extract_normalized_recipient_key)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut rejected_keys = HashSet::new();
+    let mut rejected_entries: Vec<(String, Value)> = Vec::new();
+    for item in rejected_arr {
+        if let Some(key) = extract_normalized_recipient_key(item) {
+            if !accepted_set.contains(&key) && rejected_keys.insert(key.clone()) {
+                rejected_entries.push((key, item.clone()));
+            }
+        }
+    }
+
+    let mut selected = HashSet::new();
+    let mut filter_field = |field: &str| -> Vec<Value> {
+        let Some(val) = parsed_payload.get(field) else {
+            return Vec::new();
+        };
+        let items: Vec<&Value> = if let Some(arr) = val.as_array() {
+            arr.iter().collect()
+        } else if !val.is_null() {
+            vec![val]
+        } else {
+            return Vec::new();
+        };
+        let mut kept = Vec::new();
+        for item in items {
+            if let Some(key) = extract_normalized_recipient_key(item) {
+                if rejected_keys.contains(&key) && selected.insert(key) {
+                    kept.push(item.clone());
+                }
+            }
+        }
+        kept
+    };
+
+    let to_kept = filter_field("to");
+    let cc_kept = filter_field("cc");
+    let mut bcc_kept = filter_field("bcc");
+
+    // Any verified rejected address not matched in original To/Cc/Bcc falls back
+    // to Bcc so it is never exposed in visible To/Cc headers.
+    for (key, item) in rejected_entries {
+        if selected.insert(key) {
+            bcc_kept.push(item);
+        }
+    }
+
+    parsed_payload["to"] = Value::Array(to_kept);
+    parsed_payload["cc"] = Value::Array(cc_kept);
+    parsed_payload["bcc"] = Value::Array(bcc_kept);
+}
+
 fn has_forbidden_control_char(s: &str) -> bool {
     s.chars()
         .any(|c| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
@@ -240,6 +354,16 @@ mod blob_ownership_tests {
 
     struct DraftTestHost {
         dir: std::path::PathBuf,
+        events: Vec<(String, Value)>,
+    }
+
+    impl DraftTestHost {
+        fn new(dir: std::path::PathBuf) -> Self {
+            Self {
+                dir,
+                events: Vec::new(),
+            }
+        }
     }
 
     impl Drop for DraftTestHost {
@@ -258,7 +382,9 @@ mod blob_ownership_tests {
         fn reader_seed(&self) -> Option<&Value> {
             None
         }
-        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn emit_event(&mut self, channel: &str, payload: Value) {
+            self.events.push((channel.to_owned(), payload));
+        }
         fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
             Ok(None)
         }
@@ -312,7 +438,7 @@ mod blob_ownership_tests {
         .unwrap();
         drop(mail);
 
-        let mut host = DraftTestHost { dir };
+        let mut host = DraftTestHost::new(dir);
         for bad_irt in ["<id@ex>\r\nBcc: x@y.test", "<id@ex>\nX-Bad: 1", "<id@ex>\0"] {
             let res = crate::ipc::dispatch(
                 &mut host,
@@ -353,7 +479,7 @@ mod blob_ownership_tests {
         .unwrap();
         drop(mail);
 
-        let mut host = DraftTestHost { dir: dir.clone() };
+        let mut host = DraftTestHost::new(dir.clone());
 
         // 1. Create a brand-new draft (no emailId / draftRevision).
         let created = crate::ipc::dispatch(
@@ -456,6 +582,465 @@ mod blob_ownership_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn setup_scheduled_test_profile(prefix: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("morrow-{prefix}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        mail.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL, username TEXT NOT NULL, profile TEXT NOT NULL, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL, imap_tls INTEGER NOT NULL, smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL, smtp_tls INTEGER NOT NULL, delimiter TEXT NOT NULL DEFAULT '/', auth_error TEXT, created_at INTEGER NOT NULL, display_name TEXT, label TEXT, send_as_json TEXT, mail_transport TEXT NOT NULL DEFAULT 'imap');
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT, uid_validity INTEGER, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, synced_at INTEGER, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL, thread_id TEXT NOT NULL, rfc_message_id TEXT, in_reply_to TEXT, subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT, to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', bcc_json TEXT NOT NULL DEFAULT '[]', date_iso TEXT NOT NULL, date_source TEXT, list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, html_body TEXT, text_body TEXT, attachments_json TEXT NOT NULL DEFAULT '[]', body_complete INTEGER NOT NULL DEFAULT 1, body_warning TEXT, recipient_headers_json TEXT, dsn_redraft_json TEXT, disposition_json TEXT, gmail_id TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+             CREATE TABLE scheduled_sends (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, payload_json TEXT NOT NULL, send_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', error TEXT, message_id TEXT, receipt_json TEXT, summary_json TEXT, created_at INTEGER NOT NULL);
+             INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, created_at, display_name, send_as_json)
+             VALUES ('acct-1', 'owner@example.test', 'owner@example.test', 'custom', 'imap.example.test', 993, 1, 'smtp.example.test', 587, 1, 1000, 'Owner Name', '{\"email\":\"owner@example.test\",\"identities\":[{\"email\":\"owner@example.test\",\"name\":\"Owner Name\",\"verified\":true}]}');
+             INSERT INTO folders (account_id, path, name, well_known) VALUES ('acct-1', 'Drafts', 'Drafts', 'drafts');",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn edit_scheduled_partial_preserves_recipient_roles_and_never_leaks_bcc() {
+        let dir = setup_scheduled_test_profile("partial-bcc-leak");
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let payload_json = json!({
+            "to": ["Alice <Alice@Example.Test>", "bob@example.test"],
+            "cc": ["Carol <carol@example.test>", "dave@example.test"],
+            "bcc": ["Secret <SECRET@Example.Test>", "hidden-ok@example.test"],
+            "subject": "Partial delivery",
+            "body": "<p>Body</p>",
+            "fromAddress": "owner@example.test",
+            "fromDisplayName": "Owner Name"
+        })
+        .to_string();
+        let receipt_json = json!({
+            "accepted": ["alice@example.test", "dave@example.test", "hidden-ok@example.test"],
+            "rejected": ["BOB@example.test", "carol@example.test", "secret@example.test", "unmatched-bounce@example.test"]
+        })
+        .to_string();
+        mail.execute(
+            "INSERT INTO scheduled_sends (id, account_id, payload_json, send_at, status, receipt_json, created_at)
+             VALUES ('sched-partial-1', 'acct-1', ?1, ?2, 'partial', ?3, ?4)",
+            params![payload_json, now_ms() + 60_000, receipt_json, now_ms()],
+        )
+        .unwrap();
+        drop(mail);
+
+        let mut host = DraftTestHost::new(dir.clone());
+        let res = crate::ipc::dispatch(
+            &mut host,
+            "mail:editScheduled",
+            &json!({ "id": "sched-partial-1", "acknowledgeDelivery": true }),
+        )
+        .unwrap();
+        assert_eq!(res["value"]["success"], true);
+        let email_id = res["value"]["data"]["emailId"].as_str().unwrap().to_owned();
+
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (to_raw, cc_raw, bcc_raw): (String, String, String) = mail
+            .query_row(
+                "SELECT to_json, cc_json, bcc_json FROM messages WHERE id = ?1",
+                [&email_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let to_vals: Vec<String> = serde_json::from_str(&to_raw).unwrap();
+        let cc_vals: Vec<String> = serde_json::from_str(&cc_raw).unwrap();
+        let bcc_vals: Vec<String> = serde_json::from_str(&bcc_raw).unwrap();
+
+        assert_eq!(to_vals, vec!["bob@example.test".to_owned()]);
+        assert_eq!(cc_vals, vec!["Carol <carol@example.test>".to_owned()]);
+        assert_eq!(
+            bcc_vals,
+            vec![
+                "Secret <SECRET@Example.Test>".to_owned(),
+                "unmatched-bounce@example.test".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn schedule_send_preserves_agent_todo_through_edit_recovery() {
+        let dir = setup_scheduled_test_profile("sched-agent-todo");
+        let mut host = DraftTestHost::new(dir.clone());
+        let future_ms = now_ms() + 120_000;
+        let expected_todo = json!({ "messageId": "m-orig-42", "accountId": "acct-1" });
+
+        let scheduled = crate::ipc::dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Follow-up",
+                "body": "<p>Hi</p>",
+                "sendAt": future_ms,
+                "agentTodo": expected_todo,
+            }),
+        )
+        .unwrap();
+        assert_eq!(scheduled["value"]["success"], true);
+        let sched_id = scheduled["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let stored_raw: String = mail
+            .query_row(
+                "SELECT payload_json FROM scheduled_sends WHERE id = ?1",
+                [&sched_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(mail);
+        let stored: Value = serde_json::from_str(&stored_raw).unwrap();
+        assert_eq!(stored["agentTodo"], expected_todo);
+
+        let edited =
+            crate::ipc::dispatch(&mut host, "mail:editScheduled", &json!({ "id": sched_id }))
+                .unwrap();
+        assert_eq!(edited["value"]["success"], true);
+        assert_eq!(edited["value"]["data"]["agentTodo"], expected_todo);
+    }
+
+    #[test]
+    fn restore_scheduled_emits_accounts_updated_event() {
+        let dir = setup_scheduled_test_profile("restore-accounts-updated");
+        let mut host = DraftTestHost::new(dir);
+        let future_ms = now_ms() + 120_000;
+
+        let scheduled = crate::ipc::dispatch(
+            &mut host,
+            "mail:scheduleSend",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Restore me",
+                "body": "<p>Hi</p>",
+                "sendAt": future_ms,
+            }),
+        )
+        .unwrap();
+        assert_eq!(scheduled["value"]["success"], true);
+        let sched_id = scheduled["value"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let canceled = crate::ipc::dispatch(
+            &mut host,
+            "mail:cancelScheduled",
+            &json!({ "id": sched_id }),
+        )
+        .unwrap();
+        assert_eq!(canceled["value"]["success"], true);
+        let snapshot = canceled["value"]["data"]["snapshot"].clone();
+
+        host.events.clear();
+        let restored = crate::ipc::dispatch(
+            &mut host,
+            "mail:restoreScheduled",
+            &json!({ "snapshot": snapshot }),
+        )
+        .unwrap();
+        assert_eq!(restored["value"]["success"], true);
+        assert!(
+            host.events
+                .iter()
+                .any(|(ch, pl)| ch == "mail:accountsUpdated" && pl["scheduledUpdated"] == true),
+            "expected mail:accountsUpdated event on restore, got {:?}",
+            host.events
+        );
+    }
+
+    struct NonDroppingDraftHost {
+        dir: std::path::PathBuf,
+    }
+
+    impl SpokeHost for NonDroppingDraftHost {
+        fn profile_dir(&self) -> Option<&std::path::Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> Window {
+            Window::Compose
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    fn wait_for_journal_growth(profile: &std::path::Path, baseline_len: u64) {
+        let journal = profile.join("mail.morrowj1");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok(meta) = std::fs::metadata(&journal) {
+                if meta.len() > baseline_len {
+                    // Give the worker thread a brief moment to enter the SQLite write lock wait.
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn upsert_draft_toctou_concurrent_stale_revision_returns_conflict_without_overwrite() {
+        let dir = setup_scheduled_test_profile("draft-toctou-stale");
+        let mut host = DraftTestHost::new(dir.clone());
+
+        let created = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Initial",
+                "body": "<p>v1</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(created["value"]["success"], true);
+        let draft_id = created["value"]["data"]["draftId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let rev1 = created["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let journal_baseline = std::fs::metadata(dir.join("mail.morrowj1"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        // Hold SQLite RESERVED lock so Worker B passes pre-check (reads rev1) then blocks on write.
+        let blocker = Connection::open(dir.join("mail.sqlite")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let dir_b = dir.clone();
+        let id_b = draft_id.clone();
+        let rev_b = rev1.clone();
+        let worker_b = std::thread::spawn(move || {
+            let mut host_b = NonDroppingDraftHost { dir: dir_b };
+            crate::ipc::dispatch(
+                &mut host_b,
+                "mail:upsertDraft",
+                &json!({
+                    "accountId": "acct-1",
+                    "emailId": id_b,
+                    "draftRevision": rev_b,
+                    "fromAddress": "owner@example.test",
+                    "to": ["alice@example.test"],
+                    "subject": "Window B stale edit",
+                    "body": "<p>B</p>"
+                }),
+            )
+            .unwrap()
+        });
+
+        wait_for_journal_growth(&dir, journal_baseline);
+
+        // Simulate Window A winning the write lock and updating the draft first.
+        blocker
+            .execute(
+                "UPDATE messages SET subject = 'Window A committed', html_body = '<p>A</p>', text_body = 'A' WHERE id = ?1",
+                [&draft_id],
+            )
+            .unwrap();
+        blocker.execute_batch("COMMIT;").unwrap();
+        drop(blocker);
+
+        let res_b = worker_b.join().unwrap();
+        assert_eq!(
+            res_b["value"]["success"], false,
+            "concurrent stale save must fail with draft_conflict, got {res_b:?}"
+        );
+        assert_eq!(res_b["value"]["error"]["code"], "draft_conflict");
+
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let subject: String = mail
+            .query_row(
+                "SELECT subject FROM messages WHERE id = ?1",
+                [&draft_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            subject, "Window A committed",
+            "stale concurrent save must not overwrite committed draft"
+        );
+    }
+
+    #[test]
+    fn upsert_draft_toctou_midflight_delete_returns_conflict_not_mail_db() {
+        let dir = setup_scheduled_test_profile("draft-toctou-delete");
+        let mut host = DraftTestHost::new(dir.clone());
+
+        let created = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Initial",
+                "body": "<p>v1</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(created["value"]["success"], true);
+        let draft_id = created["value"]["data"]["draftId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let rev1 = created["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let journal_baseline = std::fs::metadata(dir.join("mail.morrowj1"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let blocker = Connection::open(dir.join("mail.sqlite")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let dir_b = dir.clone();
+        let id_b = draft_id.clone();
+        let rev_b = rev1.clone();
+        let worker_b = std::thread::spawn(move || {
+            let mut host_b = NonDroppingDraftHost { dir: dir_b };
+            crate::ipc::dispatch(
+                &mut host_b,
+                "mail:upsertDraft",
+                &json!({
+                    "accountId": "acct-1",
+                    "emailId": id_b,
+                    "draftRevision": rev_b,
+                    "fromAddress": "owner@example.test",
+                    "to": ["alice@example.test"],
+                    "subject": "Window B after delete",
+                    "body": "<p>B</p>"
+                }),
+            )
+            .unwrap()
+        });
+
+        wait_for_journal_growth(&dir, journal_baseline);
+
+        // Simulate Window A deleting/sending the draft before Worker B enters write tx.
+        blocker
+            .execute("DELETE FROM messages WHERE id = ?1", [&draft_id])
+            .unwrap();
+        blocker.execute_batch("COMMIT;").unwrap();
+        drop(blocker);
+
+        let res_b = worker_b.join().unwrap();
+        assert_eq!(res_b["value"]["success"], false);
+        assert_eq!(
+            res_b["value"]["error"]["code"], "draft_conflict",
+            "mid-flight deleted draft must return draft_conflict, got {res_b:?}"
+        );
+
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let count: i64 = mail
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = ?1",
+                [&draft_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "deleted draft must not be resurrected");
+    }
+
+    #[test]
+    fn upsert_draft_sequential_incrementing_revisions_succeed() {
+        let dir = setup_scheduled_test_profile("draft-seq-rev");
+        let mut host = DraftTestHost::new(dir);
+
+        let r1 = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Rev 1",
+                "body": "<p>1</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(r1["value"]["success"], true);
+        let draft_id = r1["value"]["data"]["draftId"].as_str().unwrap().to_owned();
+        let rev1 = r1["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let r2 = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": draft_id,
+                "draftRevision": rev1,
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Rev 2",
+                "body": "<p>2</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(r2["value"]["success"], true);
+        let rev2 = r2["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(rev1, rev2);
+
+        let r3 = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": draft_id,
+                "draftRevision": rev2,
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Rev 3",
+                "body": "<p>3</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(r3["value"]["success"], true);
+        let rev3 = r3["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(rev2, rev3);
     }
 }
 
@@ -581,25 +1166,25 @@ fn resolve_attachments(
             } else {
                 None
             };
-            let data_bytes: Option<Vec<u8>> = if cached_bytes.as_ref().is_some_and(|b| !b.is_empty())
-            {
-                cached_bytes
-            } else {
-                if !valid_blob_id(raw_id) || !can_use_local_blob(conn, account_id, raw_id)? {
-                    return Err(fail(
-                        "draft_prepare",
-                        "A draft attachment is unavailable locally. Reload the draft to retry.",
-                    ));
-                }
-                conn.query_row(
-                    "SELECT data FROM blobs WHERE id COLLATE BINARY = ?1",
-                    [raw_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-            };
+            let data_bytes: Option<Vec<u8>> =
+                if cached_bytes.as_ref().is_some_and(|b| !b.is_empty()) {
+                    cached_bytes
+                } else {
+                    if !valid_blob_id(raw_id) || !can_use_local_blob(conn, account_id, raw_id)? {
+                        return Err(fail(
+                            "draft_prepare",
+                            "A draft attachment is unavailable locally. Reload the draft to retry.",
+                        ));
+                    }
+                    conn.query_row(
+                        "SELECT data FROM blobs WHERE id COLLATE BINARY = ?1",
+                        [raw_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                };
             let Some(bytes) = data_bytes.filter(|b| !b.is_empty()) else {
                 return Err(fail(
                     "draft_prepare",
@@ -853,15 +1438,11 @@ pub fn handle_prepare_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value 
         );
     }
     let raw_attachments = Value::Array(json_string_array(&row.attachments_json));
-    let attachments = match resolve_attachments(
-        &tx,
-        &row.account_id,
-        Some(&raw_attachments),
-        Some(&row.id),
-    ) {
-        Ok((list, _)) => list,
-        Err(err) => return err,
-    };
+    let attachments =
+        match resolve_attachments(&tx, &row.account_id, Some(&raw_attachments), Some(&row.id)) {
+            Ok((list, _)) => list,
+            Err(err) => return err,
+        };
     if tx.commit().is_err() {
         return fail("mail_db", "Could not finish draft preparation.");
     }
@@ -902,8 +1483,8 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         .get("draftRevision")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    let email_id = requested_email_id
-        .map_or_else(|| format!("m-draft-{}", random_hex(9)), str::to_owned);
+    let email_id =
+        requested_email_id.map_or_else(|| format!("m-draft-{}", random_hex(9)), str::to_owned);
     let existing = get_message(&conn, &email_id);
     if let Some(ref row) = existing {
         if row.account_id != account.id || row.is_draft == 0 {
@@ -1004,76 +1585,109 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         return err;
     }
 
-    let detached_gmail = existing
-        .as_ref()
-        .is_some_and(|row| account.mail_transport == "gmail_api" && row.uid > 0);
-    if let Some(ref _row) = existing {
-        let res = update_existing_draft(
-            &mut conn,
-            &DraftSaveParams {
-                email_id: &email_id,
-                drafts_path: &drafts_path,
-                thread_id: &thread_id,
-                subject: &subject,
-                snippet: &snippet,
-                from_address: &from_address,
-                from_display_name: &from_display_name,
-                message_id: &message_id,
-                to_json: &to_json,
-                cc_json: &cc_json,
-                bcc_json: &bcc_json,
-                date_iso: &date_iso,
-                sort_ts,
-                has_attachments,
-                attachments_json: &attachments_json,
-                html: &html,
-                text: &text,
-                in_reply_to: in_reply_to.as_deref(),
-                detached_gmail,
-            },
-        );
-        if let Err(err) = res {
-            return err;
-        }
-    } else {
-        let rec = json!({
-            "id": email_id,
-            "accountId": account.id,
-            "folderPath": drafts_path,
-            "uid": 0,
-            "uidValidity": 0,
-            "threadId": thread_id,
-            "rfcMessageId": message_id,
-            "inReplyTo": in_reply_to,
-            "subject": subject,
-            "snippet": snippet,
-            "from": from_address,
-            "fromDisplayName": from_display_name,
-            "toJson": to_json,
-            "ccJson": cc_json,
-            "bccJson": bcc_json,
-            "date": date_iso,
-            "listSortTs": sort_ts,
-            "unread": false,
-            "starred": false,
-            "isDraft": true,
-            "draftPending": true,
-            "hasAttachments": has_attachments,
-            "htmlBody": html,
-            "textBody": text,
-            "attachmentsJson": attachments_json,
-            "bodyComplete": true,
-        });
-        if let Err(err) = insert_message_row(&conn, &rec) {
-            return err;
-        }
-    }
+    let (revision, detached_gmail) = {
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return fail("mail_db", "Could not start draft transaction."),
+        };
+        let current = get_message(&tx, &email_id);
+        let detached_gmail = if let Some(ref row) = current {
+            if row.account_id != account.id || row.is_draft == 0 {
+                return fail("invalid", "That draft does not belong to this mailbox.");
+            }
+            if let Some(req_rev) = requested_revision {
+                if req_rev != draft_revision(row) {
+                    return fail(
+                        "draft_conflict",
+                        "This draft changed in another window. Your text is still here; keep a copy before reopening the saved draft.",
+                    );
+                }
+            }
+            let detached = account.mail_transport == "gmail_api" && row.uid > 0;
+            if let Err(err) = update_draft_row_in_tx(
+                &tx,
+                &DraftSaveParams {
+                    email_id: &email_id,
+                    drafts_path: &drafts_path,
+                    thread_id: &thread_id,
+                    subject: &subject,
+                    snippet: &snippet,
+                    from_address: &from_address,
+                    from_display_name: &from_display_name,
+                    message_id: &message_id,
+                    to_json: &to_json,
+                    cc_json: &cc_json,
+                    bcc_json: &bcc_json,
+                    date_iso: &date_iso,
+                    sort_ts,
+                    has_attachments,
+                    attachments_json: &attachments_json,
+                    html: &html,
+                    text: &text,
+                    in_reply_to: in_reply_to.as_deref(),
+                    detached_gmail: detached,
+                },
+            ) {
+                return err;
+            }
+            detached
+        } else if (requested_email_id.is_some() && requested_revision.is_some())
+            || existing.is_some()
+        {
+            return fail(
+                "draft_conflict",
+                "This draft changed or was removed in another window. Your text is still here; keep a copy before reopening the saved draft.",
+            );
+        } else {
+            let rec = json!({
+                "id": email_id,
+                "accountId": account.id,
+                "folderPath": drafts_path,
+                "uid": 0,
+                "uidValidity": 0,
+                "threadId": thread_id,
+                "rfcMessageId": message_id,
+                "inReplyTo": in_reply_to,
+                "subject": subject,
+                "snippet": snippet,
+                "from": from_address,
+                "fromDisplayName": from_display_name,
+                "toJson": to_json,
+                "ccJson": cc_json,
+                "bccJson": bcc_json,
+                "date": date_iso,
+                "listSortTs": sort_ts,
+                "unread": false,
+                "starred": false,
+                "isDraft": true,
+                "draftPending": true,
+                "hasAttachments": has_attachments,
+                "htmlBody": html,
+                "textBody": text,
+                "attachmentsJson": attachments_json,
+                "bodyComplete": true,
+            });
+            if let Err(err) = insert_message_row(&tx, &rec) {
+                return err;
+            }
+            false
+        };
 
-    let updated = match get_message(&conn, &email_id) {
-        Some(row) => row,
-        None => return fail("mail_db", "Saved draft could not be read back."),
+        let updated = match get_message(&tx, &email_id) {
+            Some(row) => row,
+            None => return fail("mail_db", "Saved draft could not be read back."),
+        };
+        let revision = draft_revision(&updated);
+        let _ = tx.execute(
+            "UPDATE folders SET total = (SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2)
+             WHERE account_id = ?1 AND path = ?2",
+            params![account.id, drafts_path],
+        );
+        if tx.commit().is_err() {
+            return fail("mail_db", "Could not commit draft update.");
+        }
+        (revision, detached_gmail)
     };
-    let revision = draft_revision(&updated);
     let _ = append_morrowj1_record(
         profile,
         &format!("draft:{email_id}:{message_id}"),
@@ -1082,11 +1696,6 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         &intent_payload,
         MutationState::Confirmed,
         Some(revision.clone()),
-    );
-    let _ = conn.execute(
-        "UPDATE folders SET total = (SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2)
-         WHERE account_id = ?1 AND path = ?2",
-        params![account.id, drafts_path],
     );
     host.emit_event(
         "mail:emailsUpdated",
@@ -1131,35 +1740,42 @@ struct DraftSaveParams<'a> {
 }
 
 fn update_draft_row_in_tx(tx: &Connection, p: &DraftSaveParams<'_>) -> Result<(), Value> {
-    tx.execute(
-        "UPDATE messages SET
-           folder_path = ?1, thread_id = ?2, subject = ?3, snippet = ?4,
-           from_addr = ?5, rfc_message_id = ?6, to_json = ?7, cc_json = ?8,
-           bcc_json = ?9, date_iso = ?10, list_sort_ts = ?11, is_draft = 1,
-           has_attachments = ?12, attachments_json = ?13, html_body = ?14,
-           text_body = ?15, body_complete = 1, in_reply_to = ?16
-         WHERE id = ?17",
-        params![
-            p.drafts_path,
-            p.thread_id,
-            p.subject,
-            p.snippet,
-            p.from_address,
-            p.message_id,
-            p.to_json,
-            p.cc_json,
-            p.bcc_json,
-            p.date_iso,
-            p.sort_ts,
-            i64::from(p.has_attachments),
-            p.attachments_json,
-            p.html,
-            p.text,
-            p.in_reply_to,
-            p.email_id,
-        ],
-    )
-    .map_err(|_| fail("mail_db", "Failed updating local draft."))?;
+    let changed = tx
+        .execute(
+            "UPDATE messages SET
+               folder_path = ?1, thread_id = ?2, subject = ?3, snippet = ?4,
+               from_addr = ?5, rfc_message_id = ?6, to_json = ?7, cc_json = ?8,
+               bcc_json = ?9, date_iso = ?10, list_sort_ts = ?11, is_draft = 1,
+               has_attachments = ?12, attachments_json = ?13, html_body = ?14,
+               text_body = ?15, body_complete = 1, in_reply_to = ?16
+             WHERE id = ?17 AND is_draft = 1",
+            params![
+                p.drafts_path,
+                p.thread_id,
+                p.subject,
+                p.snippet,
+                p.from_address,
+                p.message_id,
+                p.to_json,
+                p.cc_json,
+                p.bcc_json,
+                p.date_iso,
+                p.sort_ts,
+                i64::from(p.has_attachments),
+                p.attachments_json,
+                p.html,
+                p.text,
+                p.in_reply_to,
+                p.email_id,
+            ],
+        )
+        .map_err(|_| fail("mail_db", "Failed updating local draft."))?;
+    if changed != 1 {
+        return Err(fail(
+            "draft_conflict",
+            "This draft changed or was removed in another window. Your text is still here; keep a copy before reopening the saved draft.",
+        ));
+    }
     if table_has_column(tx, "messages", "from_address") {
         let _ = tx.execute(
             "UPDATE messages SET from_address = ?1, from_display_name = ?2 WHERE id = ?3",
@@ -1184,16 +1800,6 @@ fn update_draft_row_in_tx(tx: &Connection, p: &DraftSaveParams<'_>) -> Result<()
             [p.email_id],
         );
     }
-    Ok(())
-}
-
-fn update_existing_draft(conn: &mut Connection, p: &DraftSaveParams<'_>) -> Result<(), Value> {
-    let tx = conn
-        .transaction()
-        .map_err(|_| fail("mail_db", "Could not start draft transaction."))?;
-    update_draft_row_in_tx(&tx, p)?;
-    tx.commit()
-        .map_err(|_| fail("mail_db", "Could not commit draft update."))?;
     Ok(())
 }
 
@@ -1704,6 +2310,9 @@ pub fn handle_schedule_send(host: &mut dyn SpokeHost, payload: &Value) -> Value 
             stored_payload[opt_key] = v.clone();
         }
     }
+    if let Some(todo) = normalize_agent_todo(payload.get("agentTodo")) {
+        stored_payload["agentTodo"] = todo;
+    }
     if outbox {
         stored_payload["outbox"] = json!(true);
     }
@@ -2009,6 +2618,7 @@ pub fn handle_restore_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Va
         MutationState::Confirmed,
         Some(id.to_owned()),
     );
+    host.emit_event("mail:accountsUpdated", json!({ "scheduledUpdated": true }));
     match query_scheduled(&conn, id) {
         Some(row) => ok(public_scheduled(&row)),
         None => fail("mail_db", "Restored scheduled send missing."),
@@ -2070,11 +2680,7 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
             .as_deref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
         {
-            if let Some(rejected) = receipt.get("rejected").and_then(Value::as_array) {
-                parsed_payload["to"] = Value::Array(rejected.clone());
-                parsed_payload["cc"] = json!([]);
-                parsed_payload["bcc"] = json!([]);
-            }
+            filter_partial_rejected_recipients(&mut parsed_payload, &receipt);
         }
     }
     let (attachments, _) =
@@ -2262,12 +2868,16 @@ pub fn handle_edit_scheduled(host: &mut dyn SpokeHost, payload: &Value) -> Value
     } else {
         ""
     };
-    ok(json!({
+    let mut data = json!({
         "emailId": email_id,
         "accountId": account.id,
         "sendAt": format_iso_utc(row.send_at),
         "warning": warning,
-    }))
+    });
+    if let Some(todo) = normalize_agent_todo(parsed_payload.get("agentTodo")) {
+        data["agentTodo"] = todo;
+    }
+    ok(data)
 }
 
 fn is_inbox_review_id(value: &str) -> bool {

@@ -30,6 +30,7 @@
     let mode = "fit";
     let scale = 1;
     let drag;
+    let suppressDblClick = false;
     const resize = new ResizeObserver(sizeImage);
 
     function imagesOf(email) {
@@ -60,7 +61,8 @@
 
     function endDrag() {
       if (!drag) return;
-      if (stage.hasPointerCapture(drag.id)) stage.releasePointerCapture(drag.id);
+      suppressDblClick = drag.moved;
+      if (image.hasPointerCapture(drag.id)) image.releasePointerCapture(drag.id);
       drag = undefined;
       stage.classList.remove("is-dragging-image");
     }
@@ -68,6 +70,7 @@
     function resetImage() {
       resize.disconnect();
       endDrag();
+      suppressDblClick = false;
       mode = "fit";
       scale = 1;
       stage.scrollLeft = stage.scrollTop = 0;
@@ -101,7 +104,12 @@
       owner = getOwner;
       checkedEmail = email;
       controls.hidden = false;
-      stage.setAttribute("aria-label", "Image preview. Arrow keys pan when zoomed. Plus or minus zoom, 1 shows actual size, and 0 fits.");
+      stage.setAttribute(
+        "aria-label",
+        files.length > 1
+          ? "Image preview. Left and right arrow keys switch images when fit; arrow keys pan when zoomed. Double-click toggles actual size and fit. Plus or minus zoom, 1 shows actual size, and 0 fits."
+          : "Image preview. Arrow keys pan when zoomed. Double-click toggles actual size and fit. Plus or minus zoom, 1 shows actual size, and 0 fits.",
+      );
       count.textContent = `Image ${index + 1} of ${files.length} · ${file.filename || "Attachment"}`;
       previous.setAttribute("aria-disabled", String(index === 0));
       next.setAttribute("aria-disabled", String(index === files.length - 1));
@@ -148,8 +156,10 @@
         return;
       }
       const after = image.getBoundingClientRect();
-      stage.scrollLeft += after.left + after.width * (x - before.left) / before.width - x;
-      stage.scrollTop += after.top + after.height * (y - before.top) / before.height - y;
+      if (before.width > 0 && before.height > 0) {
+        stage.scrollLeft += after.left + after.width * (x - before.left) / before.width - x;
+        stage.scrollTop += after.top + after.height * (y - before.top) / before.height - y;
+      }
     }
 
     previous.addEventListener("click", () => navigate(-1));
@@ -158,6 +168,14 @@
     zoomIn.addEventListener("click", () => setZoom(scale * ZOOM_STEP));
     actual.addEventListener("click", () => setZoom(1));
     fit.addEventListener("click", () => setZoom("fit"));
+    image.addEventListener("dblclick", () => {
+      if (suppressDblClick) {
+        suppressDblClick = false;
+        return;
+      }
+      if (index < 0 || image.hidden || !image.naturalWidth) return;
+      setZoom(mode === "fit" ? 1 : "fit");
+    });
 
     function isTextEntry(target) {
       if (!target) return false;
@@ -189,8 +207,11 @@
     };
     dialog.addEventListener("keydown", event => {
       if (index < 0 || event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
+      const canFitBrowse = mode === "fit" && files.length > 1 && !stage.classList.contains("can-pan-image");
       if (event.key === "PageUp") navigate(-1);
       else if (event.key === "PageDown") navigate(1);
+      else if (!isTextEntry(event.target) && canFitBrowse && event.key === "ArrowLeft") navigate(-1);
+      else if (!isTextEntry(event.target) && canFitBrowse && event.key === "ArrowRight") navigate(1);
       else if (!isTextEntry(event.target) && Object.hasOwn(zoomKeys, event.key)) zoomKeys[event.key]();
       else if (event.target === stage && Object.hasOwn(stageKeys, event.key)) stageKeys[event.key]();
       else return;
@@ -201,12 +222,13 @@
       if (event.target !== image || event.button !== 0 || event.pointerType === "touch" ||
           !stage.classList.contains("can-pan-image")) return;
       stage.focus({ preventScroll: true });
-      stage.setPointerCapture(event.pointerId);
+      image.setPointerCapture(event.pointerId);
       stage.classList.add("is-dragging-image");
-      drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: stage.scrollLeft, top: stage.scrollTop };
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: stage.scrollLeft, top: stage.scrollTop, moved: false };
     });
     stage.addEventListener("pointermove", event => {
       if (event.pointerId !== drag?.id) return;
+      if (Math.abs(event.clientX - drag.x) > 3 || Math.abs(event.clientY - drag.y) > 3) drag.moved = true;
       stage.scrollLeft = drag.left + drag.x - event.clientX;
       stage.scrollTop = drag.top + drag.y - event.clientY;
     });

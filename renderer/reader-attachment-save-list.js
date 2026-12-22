@@ -144,11 +144,18 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
       }
     }, title);
   });
+  async function closePreservingSelection() {
+    const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+    if (motion?.closeModal) await motion.closeModal(dialog);
+    else if (dialog.open) dialog.close();
+    if (!dialog.open) {
+      const target = !opener.hidden && !opener.disabled ? opener : document.getElementById("reader");
+      target?.focus?.();
+    }
+  }
   back.addEventListener("click", () => {
     if (!review) {
-      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
-      if (motion?.closeModal) void motion.closeModal(dialog);
-      else if (dialog.open) dialog.close();
+      void closePreservingSelection();
       return;
     }
     return run(async () => {
@@ -194,7 +201,16 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
   dialog.addEventListener("cancel", event => {
     event.preventDefault();
     if (saveRequest) cancelSave();
-    else if (!busy) dismiss();
+    else if (!busy) {
+      if (results || retrying) void dismiss();
+      else if (review) {
+        void run(async () => {
+          await request("revise");
+          review = null;
+          await closePreservingSelection();
+        });
+      } else void closePreservingSelection();
+    }
   }, true);
   return {
     add(email, file) {
@@ -206,6 +222,7 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
       opener.disabled = true;
       addTail = addTail.then(async () => {
         ({ items } = await request("add", source));
+        review = null;
         notify(`${filename} is in the save list.`);
       }).catch(error => notify(error.message, true)).finally(() => {
         adding--;

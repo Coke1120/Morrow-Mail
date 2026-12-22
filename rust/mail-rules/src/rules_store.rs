@@ -580,9 +580,35 @@ pub fn ensure_blocked_sender_rules_table(db: &Connection) -> Result<(), ApiError
 
 pub const BLOCKED_SENDER_PREFIX: &str = "Blocked sender: ";
 
+fn strip_quoted_display_segments(prefix: &str) -> Option<String> {
+    let mut out = String::with_capacity(prefix.len());
+    let mut chars = prefix.chars();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '\\' {
+                chars.next()?;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    Some(out)
+}
+
 /// Strictly normalizes a single bare email address (`local@domain.tld`) for `block_sender` rules.
 pub fn normalize_block_sender_email(raw: &str) -> Result<String, ApiError> {
     let invalid = || ApiError::new("invalid", "Enter a single valid email address to block.");
+    if raw.contains(['\r', '\n']) {
+        return Err(invalid());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > 512
@@ -599,7 +625,10 @@ pub fn normalize_block_sender_email(raw: &str) -> Result<String, ApiError> {
         let Some((prefix, inside)) = without_end.rsplit_once('<') else {
             return Err(invalid());
         };
-        if prefix.contains(['<', '>', '@', ';', '\r', '\n']) {
+        let Some(unquoted_prefix) = strip_quoted_display_segments(prefix) else {
+            return Err(invalid());
+        };
+        if unquoted_prefix.contains(['<', '>', '@', ',', ';', '\\', '"', '\r', '\n']) {
             return Err(invalid());
         }
         inside.trim()
@@ -1947,5 +1976,74 @@ mod tests {
             assert_eq!(parsed["unsupported"], json!("custom"), "{parsed}");
             assert_eq!(parsed["actions"]["addLabelIds"], json!(labels));
         }
+    }
+
+    #[test]
+    fn normalize_block_sender_email_handles_quoted_display_names_and_rejects_unquoted_delimiters() {
+        assert_eq!(
+            normalize_block_sender_email(r#""ceo@example.com" <Scammer@Evil.Example>"#)
+                .expect("quoted @ in display name should normalize"),
+            "scammer@evil.example"
+        );
+        assert_eq!(
+            normalize_block_sender_email(r#""CEO \"ceo@example.com\"" <Scammer@Evil.Example>"#)
+                .expect("escaped quotes with @ in display name should normalize"),
+            "scammer@evil.example"
+        );
+        assert_eq!(
+            normalize_block_sender_email(r#""Doe, Jane; Admin" <Jane@Example.Com>"#)
+                .expect("quoted comma and semicolon in display name should normalize"),
+            "jane@example.com"
+        );
+
+        for invalid in [
+            "ceo@example.com <scammer@evil.example>",
+            "Doe, Jane <jane@example.com>",
+            r#""ceo@example.com"; <scammer@evil.example>"#,
+            r#""unterminated <scammer@evil.example>"#,
+            r#"bad\ <scammer@evil.example>"#,
+            "good@example.com\n",
+        ] {
+            let err = normalize_block_sender_email(invalid)
+                .expect_err(&format!("expected rejection for {invalid:?}"));
+            assert_eq!(err.code, "invalid");
+        }
+    }
+
+    #[test]
+    fn own_account_emails_and_self_block_match_quoted_display_names() {
+        let db = Connection::open_in_memory().expect("in-memory sqlite");
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT,
+                username TEXT,
+                send_as_json TEXT
+            );",
+        )
+        .expect("create accounts");
+        db.execute(
+            "INSERT INTO accounts (id, email, username, send_as_json) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                "acc-1",
+                r#""Me, @Work" <Me@Example.Com>"#,
+                "login@example.com",
+                r#"[{"email":"\"Alias @Corp\" <Alias@Example.Com>"}]"#,
+            ],
+        )
+        .expect("insert account");
+
+        let own = own_account_emails(&db);
+        assert!(own.contains("me@example.com"), "{own:?}");
+        assert!(own.contains("login@example.com"), "{own:?}");
+        assert!(own.contains("alias@example.com"), "{own:?}");
+
+        let err = assert_not_self_block(&db, "me@example.com")
+            .expect_err("self-block must reject own account email with quoted display name");
+        assert_eq!(err.code, "self_block");
+        let alias_err = assert_not_self_block(&db, "alias@example.com")
+            .expect_err("self-block must reject own alias with quoted display name");
+        assert_eq!(alias_err.code, "self_block");
+        assert_not_self_block(&db, "other@example.com").expect("external sender allowed");
     }
 }

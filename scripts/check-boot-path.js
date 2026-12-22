@@ -157,6 +157,46 @@ for (const channel of used) {
 for (const channel of ["mail:accountsUpdated", "mail:emailsUpdated"]) {
   assert.ok(registered.has(channel), `preload does not listen for ${channel}`);
 }
+{
+  const vm = require("node:vm");
+  const preloadSent = [];
+  const preloadInvoked = [];
+  let exposedApi;
+  vm.runInNewContext(preload, {
+    require: () => ({
+      contextBridge: { exposeInMainWorld: (_name, value) => { exposedApi = value; } },
+      ipcRenderer: {
+        send: (channel, ...args) => preloadSent.push([channel, ...structuredClone(args)]),
+        invoke: (channel, ...args) => { preloadInvoked.push([channel, ...structuredClone(args)]); return Promise.resolve(); },
+        on: () => {},
+        removeListener: () => {},
+      },
+    }),
+  }, { filename: "renderer/preload.js" });
+  assert.ok(exposedApi, "preload must expose morrow API");
+  exposedApi.replyUpdatePreparation({ nonce: "", ok: true });
+  exposedApi.replyQuitScheduledShown({ nonce: "" });
+  exposedApi.replyQuitScheduled({ nonce: "", choice: "quit" });
+  assert.deepStrictEqual(preloadSent, [], "empty nonce must not send handshake IPC");
+  exposedApi.replyUpdatePreparation({ nonce: "n-1", ok: true });
+  exposedApi.replyQuitScheduledShown({ nonce: "q-1" });
+  exposedApi.replyQuitScheduled({ nonce: "q-1", choice: "stay" });
+  assert.deepStrictEqual(preloadSent, [
+    ["host:updatePrepared", { nonce: "n-1", ok: true }],
+    ["app:quitScheduledShown", { nonce: "q-1" }],
+    ["app:quitScheduledChoice", { nonce: "q-1", choice: "stay" }],
+  ]);
+  exposedApi.openEmailForReader(["a", "b"]);
+  exposedApi.openEmailForReader("abc");
+  exposedApi.openEmailForReader(null);
+  exposedApi.openEmailForReader({ accountId: "a1", emailId: "m1" });
+  assert.deepStrictEqual(preloadInvoked, [
+    ["mail:openEmail", { bindReaderLocalLink: true }],
+    ["mail:openEmail", { bindReaderLocalLink: true }],
+    ["mail:openEmail", { bindReaderLocalLink: true }],
+    ["mail:openEmail", { accountId: "a1", emailId: "m1", bindReaderLocalLink: true }],
+  ]);
+}
 
 const pkg = require("../package.json");
 assert.strictEqual(Object.hasOwn(pkg, "build"), false, "Electron build config must be retired");

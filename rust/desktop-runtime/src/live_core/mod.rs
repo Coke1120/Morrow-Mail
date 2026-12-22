@@ -22,6 +22,7 @@ use std::{
         Arc, Condvar, LazyLock, Mutex, MutexGuard, TryLockError,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use morrow_attachment_store::body_progress::BodyProgress;
@@ -452,11 +453,28 @@ impl Drop for ImapIdleThreadGuard {
 }
 
 #[derive(Default)]
+struct AccountGateState {
+    user_exclusive: bool,
+    bg_active: bool,
+    fg_open_active: bool,
+}
+
+#[derive(Default)]
 struct AccountSyncGate {
-    busy: Mutex<bool>,
+    state: Mutex<AccountGateState>,
     cv: Condvar,
     user_waiting: AtomicUsize,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenAcquireFailure {
+    Superseded,
+    TimedOut,
+}
+
+pub(crate) const FG_OPEN_BG_YIELD_GRACE: Duration = Duration::from_millis(120);
+pub(crate) const FG_OPEN_MAX_WAIT: Duration = Duration::from_secs(12);
+const FG_OPEN_POLL_SLICE: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub(crate) struct SyncCoordinator {
@@ -470,11 +488,11 @@ pub(crate) struct UserSyncPermit {
 impl Drop for UserSyncPermit {
     fn drop(&mut self) {
         {
-            let mut guard = match self.gate.busy.lock() {
+            let mut guard = match self.gate.state.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            *guard = false;
+            guard.user_exclusive = false;
         }
         self.gate.user_waiting.fetch_sub(1, Ordering::SeqCst);
         self.gate.cv.notify_all();
@@ -488,13 +506,57 @@ pub(crate) struct BgSyncPermit {
 impl Drop for BgSyncPermit {
     fn drop(&mut self) {
         {
-            let mut guard = match self.gate.busy.lock() {
+            let mut guard = match self.gate.state.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            *guard = false;
+            guard.bg_active = false;
         }
         self.gate.cv.notify_all();
+    }
+}
+
+pub(crate) struct ForegroundOpenPermit {
+    gate: Arc<AccountSyncGate>,
+}
+
+impl Drop for ForegroundOpenPermit {
+    fn drop(&mut self) {
+        {
+            let mut guard = match self.gate.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.fg_open_active = false;
+        }
+        self.gate.user_waiting.fetch_sub(1, Ordering::SeqCst);
+        self.gate.cv.notify_all();
+    }
+}
+
+struct UserWaitingGuard {
+    gate: Arc<AccountSyncGate>,
+    armed: bool,
+}
+
+impl UserWaitingGuard {
+    fn enter(gate: Arc<AccountSyncGate>) -> Self {
+        gate.user_waiting.fetch_add(1, Ordering::SeqCst);
+        Self { gate, armed: true }
+    }
+
+    fn disarm(mut self) -> Arc<AccountSyncGate> {
+        self.armed = false;
+        Arc::clone(&self.gate)
+    }
+}
+
+impl Drop for UserWaitingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.user_waiting.fetch_sub(1, Ordering::SeqCst);
+            self.gate.cv.notify_all();
+        }
     }
 }
 
@@ -513,20 +575,78 @@ impl SyncCoordinator {
 
     pub(crate) fn acquire_user(&self, account_id: &str) -> UserSyncPermit {
         let gate = self.gate_for(account_id);
-        gate.user_waiting.fetch_add(1, Ordering::SeqCst);
-        let mut guard = match gate.busy.lock() {
+        let waiting = UserWaitingGuard::enter(Arc::clone(&gate));
+        let mut guard = match gate.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        while *guard {
+        while guard.user_exclusive || guard.bg_active || guard.fg_open_active {
             guard = match gate.cv.wait(guard) {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
         }
-        *guard = true;
+        guard.user_exclusive = true;
         drop(guard);
+        let gate = waiting.disarm();
         UserSyncPermit { gate }
+    }
+
+    pub(crate) fn acquire_foreground_open(
+        &self,
+        account_id: &str,
+        grace: Duration,
+        max_wait: Duration,
+        mut is_cancelled: impl FnMut() -> bool,
+    ) -> Result<ForegroundOpenPermit, OpenAcquireFailure> {
+        if is_cancelled() {
+            return Err(OpenAcquireFailure::Superseded);
+        }
+        let gate = self.gate_for(account_id);
+        let waiting = UserWaitingGuard::enter(Arc::clone(&gate));
+        let start = Instant::now();
+        let grace_deadline = start + grace;
+        let max_deadline = start + max_wait;
+        let mut guard = match gate.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if is_cancelled() {
+                return Err(OpenAcquireFailure::Superseded);
+            }
+            if !guard.user_exclusive && !guard.bg_active && !guard.fg_open_active {
+                guard.fg_open_active = true;
+                drop(guard);
+                let gate = waiting.disarm();
+                return Ok(ForegroundOpenPermit { gate });
+            }
+            let now = Instant::now();
+            if !guard.user_exclusive && !guard.fg_open_active && now >= grace_deadline {
+                guard.fg_open_active = true;
+                drop(guard);
+                let gate = waiting.disarm();
+                return Ok(ForegroundOpenPermit { gate });
+            }
+            if now >= max_deadline {
+                return Err(OpenAcquireFailure::TimedOut);
+            }
+            let mut wait_until = now + FG_OPEN_POLL_SLICE;
+            if !guard.user_exclusive
+                && !guard.fg_open_active
+                && guard.bg_active
+                && grace_deadline > now
+            {
+                wait_until = wait_until.min(grace_deadline);
+            }
+            wait_until = wait_until.min(max_deadline);
+            let timeout = wait_until.saturating_duration_since(now);
+            let (next_guard, _) = match gate.cv.wait_timeout(guard, timeout) {
+                Ok(res) => res,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next_guard;
+        }
     }
 
     pub(crate) fn try_acquire_background(&self, account_id: &str) -> Option<BgSyncPermit> {
@@ -534,14 +654,18 @@ impl SyncCoordinator {
         if gate.user_waiting.load(Ordering::SeqCst) > 0 {
             return None;
         }
-        let mut guard = match gate.busy.lock() {
+        let mut guard = match gate.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if *guard || gate.user_waiting.load(Ordering::SeqCst) > 0 {
+        if guard.user_exclusive
+            || guard.bg_active
+            || guard.fg_open_active
+            || gate.user_waiting.load(Ordering::SeqCst) > 0
+        {
             return None;
         }
-        *guard = true;
+        guard.bg_active = true;
         drop(guard);
         Some(BgSyncPermit { gate })
     }
@@ -554,6 +678,168 @@ impl SyncCoordinator {
         guard
             .get(account_id)
             .is_some_and(|g| g.user_waiting.load(Ordering::SeqCst) > 0)
+    }
+
+    pub(crate) fn notify_account(&self, account_id: &str) {
+        let gate = {
+            let guard = match self.gates.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.get(account_id).cloned()
+        };
+        if let Some(gate) = gate {
+            gate.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn notify_all(&self) {
+        let gates: Vec<Arc<AccountSyncGate>> = {
+            let guard = match self.gates.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.values().cloned().collect()
+        };
+        for gate in gates {
+            gate.cv.notify_all();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum OpenSurface {
+    MainReader = 0,
+    MainPeek = 1,
+    ReaderWindow = 2,
+    ComposeFull = 3,
+}
+
+impl OpenSurface {
+    pub(crate) fn from_request(window: Window, payload: &Value) -> Self {
+        if window == Window::Compose || payload["full"].as_bool() == Some(true) {
+            return Self::ComposeFull;
+        }
+        if window == Window::Reader {
+            return Self::ReaderWindow;
+        }
+        match payload["surface"].as_str() {
+            Some("reader") => Self::MainReader,
+            Some("peek") => Self::MainPeek,
+            _ if payload["includeThread"].as_bool() == Some(false) => Self::MainPeek,
+            _ => Self::MainReader,
+        }
+    }
+
+    fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Default)]
+struct SurfaceOpenSlot {
+    generation: u64,
+    active_target: Option<(String, String)>,
+}
+
+#[derive(Default)]
+pub(crate) struct ForegroundOpenTracker {
+    slots: Mutex<[SurfaceOpenSlot; 4]>,
+}
+
+pub(crate) struct ForegroundOpenSlotGuard {
+    tracker: Arc<ForegroundOpenTracker>,
+    surface: OpenSurface,
+    gen: u64,
+}
+
+impl Drop for ForegroundOpenSlotGuard {
+    fn drop(&mut self) {
+        let mut slots = match self.tracker.slots.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let slot = &mut slots[self.surface.idx()];
+        if slot.generation == self.gen {
+            slot.active_target = None;
+        }
+    }
+}
+
+impl ForegroundOpenTracker {
+    /// Registers a foreground open on `surface` for `(account_id, email_id)`.
+    /// Returns `(generation, coalesced)` where `coalesced` is `true` if the active
+    /// in-flight fetch on `surface` already targets the exact same message.
+    pub(crate) fn begin_open(
+        &self,
+        surface: OpenSurface,
+        account_id: &str,
+        email_id: &str,
+    ) -> (u64, bool) {
+        let mut slots = match self.slots.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let slot = &mut slots[surface.idx()];
+        if let Some((ref cur_acct, ref cur_id)) = slot.active_target {
+            if cur_acct == account_id && cur_id == email_id {
+                return (slot.generation, true);
+            }
+        }
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.active_target = Some((account_id.to_owned(), email_id.to_owned()));
+        (slot.generation, false)
+    }
+
+    pub(crate) fn slot_guard(
+        self: &Arc<Self>,
+        surface: OpenSurface,
+        gen: u64,
+    ) -> ForegroundOpenSlotGuard {
+        ForegroundOpenSlotGuard {
+            tracker: Arc::clone(self),
+            surface,
+            gen,
+        }
+    }
+
+    pub(crate) fn is_stale(&self, surface: OpenSurface, gen: u64) -> bool {
+        let slots = match self.slots.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slots[surface.idx()].generation != gen
+    }
+
+    pub(crate) fn supersede_if_different(
+        &self,
+        surface: OpenSurface,
+        account_id: &str,
+        email_id: &str,
+    ) -> bool {
+        let mut slots = match self.slots.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let slot = &mut slots[surface.idx()];
+        if let Some((ref cur_acct, ref cur_id)) = slot.active_target {
+            if cur_acct != account_id || cur_id != email_id {
+                slot.generation = slot.generation.wrapping_add(1);
+                slot.active_target = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn invalidate_surface(&self, surface: OpenSurface) {
+        let mut slots = match self.slots.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let slot = &mut slots[surface.idx()];
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.active_target = None;
     }
 }
 
@@ -853,6 +1139,7 @@ pub struct LiveCore<E: PlatformEffects> {
     pub(crate) window_state_lock: Arc<Mutex<()>>,
     scheduled_thread: Arc<Option<ScheduledThreadGuard>>,
     pub(crate) sync_coordinator: Arc<SyncCoordinator>,
+    pub(crate) foreground_opens: Arc<ForegroundOpenTracker>,
     pub(crate) action_publish: Arc<ActionPublishCoordinator>,
     pub(crate) action_wake: Arc<ScheduledWake>,
     action_thread: Arc<Option<ScheduledThreadGuard>>,
@@ -901,6 +1188,7 @@ impl<E: PlatformEffects> Clone for LiveCore<E> {
             window_state_lock: Arc::clone(&self.window_state_lock),
             scheduled_thread: Arc::clone(&self.scheduled_thread),
             sync_coordinator: Arc::clone(&self.sync_coordinator),
+            foreground_opens: Arc::clone(&self.foreground_opens),
             action_publish: Arc::clone(&self.action_publish),
             action_wake: Arc::clone(&self.action_wake),
             action_thread: Arc::clone(&self.action_thread),
@@ -1052,6 +1340,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             window_state_lock: Arc::new(Mutex::new(())),
             scheduled_thread: Arc::new(None),
             sync_coordinator: Arc::new(SyncCoordinator::default()),
+            foreground_opens: Arc::new(ForegroundOpenTracker::default()),
             action_publish: Arc::new(ActionPublishCoordinator::default()),
             action_wake: Arc::new(ScheduledWake::default()),
             action_thread: Arc::new(None),
@@ -1212,6 +1501,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             window_state_lock: Arc::clone(&self.window_state_lock),
             scheduled_thread: Arc::new(None),
             sync_coordinator: Arc::clone(&self.sync_coordinator),
+            foreground_opens: Arc::clone(&self.foreground_opens),
             action_publish: Arc::clone(&self.action_publish),
             action_wake: Arc::clone(&self.action_wake),
             action_thread: Arc::new(None),
@@ -1480,9 +1770,18 @@ impl<E: PlatformEffects> LiveCore<E> {
         }
     }
 
+    pub(crate) fn invalidate_reader_opens(&self) {
+        self.foreground_opens
+            .invalidate_surface(OpenSurface::ReaderWindow);
+        self.sync_coordinator.notify_all();
+    }
+
     pub fn close_window(&self, key: WindowKey) -> bool {
         ai_draft_write::cancel_window_drafts(self, key);
         ai_summary_translate::cancel_window_tasks(self, key);
+        if matches!(key, WindowKey::Reader(_)) {
+            self.invalidate_reader_opens();
+        }
         self.with_session(|session| session.close_window(key))
     }
 
@@ -1943,6 +2242,7 @@ impl<E: PlatformEffects> LiveCore<E> {
             state.receipts.cancel();
         });
         ai_summary_translate::cancel_reader_tasks(self);
+        self.invalidate_reader_opens();
         self.with_effects(|effects| effects.on_reader_close());
     }
 
@@ -2197,6 +2497,7 @@ impl<E: PlatformEffects> LiveCore<E> {
         });
         if replaced_existing {
             ai_summary_translate::cancel_reader_tasks(self);
+            self.invalidate_reader_opens();
         }
         self.with_effects(|effects| effects.on_reader_open(&seed));
         Ok(seed)

@@ -175,6 +175,13 @@ async function testBug1ReaderLinksJsdom() {
       "mailto:sales@example.com?subject=line%0D%0Abreak",
       "http://example.com/blocked",
       "javascript:void(0)",
+      "mailto:Sales+HK@example.com?subject=Quote&body=Line1%0D%0ALine2%0A%09Indented%0DLine3",
+      "mailto:sales@example.com?body=bad%00null",
+      "mailto:sales@example.com?body=bad%0Bvt",
+      "mailto:sales@example.com?body=bad%E2%80%AEbidi",
+      "mailto:sales@example.com?body=bad%E2%80%A8ls",
+      "mailto:sales@example.com?cc=other%09@example.com",
+      "mailto:sales@example.com?bo%0Ady=hello",
     ];
     for (const address of addresses) {
       const link = document.createElement("a");
@@ -203,6 +210,23 @@ async function testBug1ReaderLinksJsdom() {
     await tick();
     assert.match(status.textContent, /Unsupported link address/);
     assert.equal(linkDialog.open, true);
+    // RFC 6068 multiline mailto body (%0D%0A, %0A, %0D, %09) is accepted and normalized to \n
+    open(6);
+    await tick();
+    assert.equal(status.textContent, "");
+    assert.deepEqual(seeds[1], {
+      kind: "new",
+      to: "Sales+HK@example.com",
+      subject: "Quote",
+      body: "Line1\nLine2\n\tIndented\nLine3",
+    });
+    // Disallowed control/format/line-separator chars in body, cc, or param name remain blocked
+    for (const blockedIndex of [7, 8, 9, 10, 11, 12]) {
+      open(blockedIndex);
+      await tick();
+      assert.match(status.textContent, /Invalid email link/, `link ${blockedIndex} must be rejected`);
+    }
+    assert.equal(seeds.length, 2);
     open(1);
     await tick();
     assert.deepEqual(webLinks, ["https://example.com/1"]);

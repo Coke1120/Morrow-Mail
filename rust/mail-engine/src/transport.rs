@@ -1981,6 +1981,7 @@ fn perform_oauth_signin(
     purpose: Purpose,
     login_hint: Option<&str>,
     auth_code_override: Option<&str>,
+    expected_generation: u64,
 ) -> Result<SignedOAuthResult, Value> {
     let overrides = TestLoopbackEndpoints::from_env();
     let (client_id, client_secret) = match provider {
@@ -2053,8 +2054,16 @@ fn perform_oauth_signin(
         Duration::from_secs(120)
     };
     let cb = server
-        .wait_for_code(timeout)
-        .map_err(|e| fail_redacted(&e, "OAuth sign-in did not complete."))?;
+        .wait_for_code_with_cancel(timeout, || {
+            current_oauth_generation() != expected_generation
+        })
+        .map_err(|e| {
+            if e.code == SafeErrorCode::OauthCancelled {
+                fail("oauth_cancelled", "Sign-in canceled.")
+            } else {
+                fail_redacted(&e, "OAuth sign-in did not complete.")
+            }
+        })?;
 
     let token_port = match provider {
         Provider::Google => overrides.token_port,
@@ -2269,6 +2278,7 @@ fn connect_oauth_account(
         primary_purpose,
         expected.as_ref().map(|r| r.email.as_str()),
         None,
+        gen,
     ) {
         Ok(s) => s,
         Err(e) => return e,
@@ -2631,6 +2641,7 @@ fn connect_oauth_account(
             Purpose::Bundle,
             false,
             overrides.second_auth_code.as_deref(),
+            gen,
         );
         if bundle_res["value"]["success"].as_bool() != Some(true) {
             grant_warning = bundle_res["value"]["error"]["message"]
@@ -2711,6 +2722,7 @@ fn restore_secrets(
 
 pub fn cancel_oauth(host: &mut dyn SpokeHost) -> Value {
     let _ = bump_oauth_generation();
+    let _ = GOOGLE_CLIENT_LEASE.wait_until_released(Duration::from_millis(200));
     if let Ok(db) = open_mail_db(host.profile_dir()) {
         let mut changed = false;
         for row in crate::storage::list_accounts(&db) {
@@ -2758,7 +2770,8 @@ pub fn grant_purpose(host: &mut dyn SpokeHost, payload: &Value, purpose: Purpose
     } else {
         None
     };
-    grant_purpose_inner(host, &db, account_id, purpose, force_reauthorize, None)
+    let gen = bump_oauth_generation();
+    grant_purpose_inner(host, &db, account_id, purpose, force_reauthorize, None, gen)
 }
 
 fn grant_result(host: &dyn SpokeHost, account: &AccountRecord, purpose: Purpose) -> Value {
@@ -2799,6 +2812,7 @@ fn grant_purpose_inner(
     purpose: Purpose,
     force_reauthorize: bool,
     auth_code_override: Option<&str>,
+    expected_generation: u64,
 ) -> Value {
     let Some(account) = account_by_id(db, account_id) else {
         return fail("no_account", "Connect the mailbox first.");
@@ -2843,10 +2857,14 @@ fn grant_purpose_inner(
         sign_purpose,
         Some(&account.email),
         auth_code_override,
+        expected_generation,
     ) {
         Ok(s) => s,
         Err(e) => return e,
     };
+    if current_oauth_generation() != expected_generation {
+        return fail("oauth_cancelled", "Sign-in canceled.");
+    }
 
     if verify_profile_email(&account.email, &signed.email).is_err() {
         return fail(
@@ -13340,7 +13358,7 @@ pub fn sync_saved_draft_remote(
         } else {
             serde_json::from_str(&fetched.14).map_err(|_| "invalid draft attachments".to_owned())?
         };
-        let loaded_atts = resolve_outgoing_attachments(&db, &att_val)
+        let loaded_atts = resolve_outgoing_attachments(&db, account_id, &att_val)
             .map_err(|err| SyncError::from_error_value(&err).message)?;
         (
             DraftRow {
@@ -14780,8 +14798,112 @@ fn encode_base64_wrapped(bytes: &[u8]) -> String {
         .join("\r\n")
 }
 
+struct BlobOwnership {
+    other_account: bool,
+    same_account_draft_or_scheduled: bool,
+    same_account_nondraft: bool,
+}
+
+fn main_table_exists(db: &rusqlite::Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = 'main' AND type = 'table')",
+        [name],
+        |row| row.get::<_, bool>(0),
+    )
+}
+
+fn blob_ownership(
+    db: &rusqlite::Connection,
+    account_id: &str,
+    blob_id: &str,
+) -> rusqlite::Result<BlobOwnership> {
+    let storage_url = format!("local:{blob_id}");
+    let mut ownership = BlobOwnership {
+        other_account: false,
+        same_account_draft_or_scheduled: false,
+        same_account_nondraft: false,
+    };
+    // Include escaped JSON in the prefilter so encoded IDs are checked after decoding.
+    let mut stmt = db.prepare(
+        "SELECT account_id, is_draft, attachments_json FROM main.messages
+         WHERE instr(attachments_json, ?1) > 0 OR instr(attachments_json, char(92)) > 0",
+    )?;
+    let rows = stmt.query_map([blob_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (msg_account_id, is_draft, attachments_json) = row?;
+        let items = serde_json::from_str::<Value>(&attachments_json)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        for item in items {
+            let item_url = item.get("storageUrl").and_then(Value::as_str).unwrap_or("");
+            let matches_url = item_url == storage_url;
+            let matches_legacy_id =
+                item_url.is_empty() && item.get("id").and_then(Value::as_str) == Some(blob_id);
+            if !matches_url && !matches_legacy_id {
+                continue;
+            }
+            if msg_account_id != account_id {
+                ownership.other_account = true;
+            } else if is_draft == 0 {
+                ownership.same_account_nondraft = true;
+            } else if matches_url {
+                // A draft's legacy ID alone cannot grant access to an existing blob.
+                ownership.same_account_draft_or_scheduled = true;
+            }
+        }
+    }
+    if main_table_exists(db, "scheduled_sends")? {
+        let mut stmt = db.prepare(
+            "SELECT account_id, payload_json FROM main.scheduled_sends
+             WHERE instr(payload_json, ?1) > 0 OR instr(payload_json, char(92)) > 0",
+        )?;
+        let rows = stmt.query_map([storage_url.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (sched_account_id, payload_json) = row?;
+            let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+                continue;
+            };
+            let matches_url = payload["attachments"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("storageUrl").and_then(Value::as_str) == Some(storage_url.as_str())
+                })
+            });
+            if !matches_url {
+                continue;
+            }
+            if sched_account_id != account_id {
+                ownership.other_account = true;
+            } else {
+                ownership.same_account_draft_or_scheduled = true;
+            }
+        }
+    }
+    Ok(ownership)
+}
+
+fn can_use_local_blob(
+    db: &rusqlite::Connection,
+    account_id: &str,
+    blob_id: &str,
+) -> Result<bool, Value> {
+    let ownership = blob_ownership(db, account_id, blob_id)
+        .map_err(|_| fail("mail_db", "Could not verify local attachment ownership."))?;
+    Ok(!ownership.other_account
+        && (!ownership.same_account_nondraft || ownership.same_account_draft_or_scheduled))
+}
+
 fn resolve_outgoing_attachments(
     db: &rusqlite::Connection,
+    account_id: &str,
     raw_attachments: &Value,
 ) -> Result<Vec<OutgoingAttachment>, Value> {
     if raw_attachments.is_null() {
@@ -14816,7 +14938,7 @@ fn resolve_outgoing_attachments(
         let Some(blob_id) = storage_url
             .strip_prefix("local:")
             .map(str::trim)
-            .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+            .filter(|id| (1..=200).contains(&id.len()) && !id.chars().any(char::is_control))
         else {
             return Err(fail(
                 "invalid",
@@ -14825,7 +14947,7 @@ fn resolve_outgoing_attachments(
         };
         let blob_row: Option<(String, String, Vec<u8>)> = db
             .query_row(
-                "SELECT filename, mime, data FROM blobs WHERE id = ?1",
+                "SELECT filename, mime, data FROM blobs WHERE id COLLATE BINARY = ?1",
                 [blob_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -14840,6 +14962,12 @@ fn resolve_outgoing_attachments(
         };
         if data.is_empty() {
             return Err(fail("invalid", "An attachment file is empty."));
+        }
+        if !can_use_local_blob(db, account_id, blob_id)? {
+            return Err(fail(
+                "invalid",
+                "That attachment cannot be used with this draft or mailbox.",
+            ));
         }
         total_bytes = total_bytes.saturating_add(data.len());
         if total_bytes > MAX_OUTGOING_ATTACHMENT_BYTES {
@@ -15065,7 +15193,7 @@ pub fn send_mail(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         Some(t) => t.to_owned(),
         None => strip_html_tags(html_body),
     };
-    let attachments = match resolve_outgoing_attachments(&db, &payload["attachments"]) {
+    let attachments = match resolve_outgoing_attachments(&db, account_id, &payload["attachments"]) {
         Ok(list) => list,
         Err(err) => return err,
     };
@@ -15576,9 +15704,15 @@ fn send_via_gmail(
         },
         Ok((status, text)) => {
             if !(200..300).contains(&status) {
-                if status == 408 || status == 429 || status >= 500 {
+                if status == 408 || status >= 500 {
                     return SendOutcome::Unknown {
                         message: "The mail server did not confirm this message.".to_owned(),
+                    };
+                }
+                if status == 429 {
+                    return SendOutcome::FailedPreSend {
+                        message: "Gmail rate limit reached (HTTP 429). Please try again shortly."
+                            .to_owned(),
                     };
                 }
                 return SendOutcome::FailedPreSend {
@@ -17522,12 +17656,25 @@ fn publish_imap_mail_actions(
                 return results;
             }
             SessionStep::RetryAuth(msg) if retry.on_login_rejected(can_renew) => {
-                if !force_imap_oauth_retry(host, account, used_oauth_token.as_deref()) {
-                    let out_tpl = if account.auth_kind == "oauth2" {
-                        set_auth_error(&db, &account.id, Some(REAUTH_PROMPT));
+                let failed_tok = used_oauth_token.as_deref().unwrap_or("");
+                if let Err(se) =
+                    force_imap_oauth_retry_with_db(host, &db, account, failed_tok, &overrides)
+                {
+                    let out_tpl = if matches!(
+                        se.code,
+                        "provider_unavailable" | "needs_auth" | "keychain"
+                    ) {
+                        if se.code == "needs_auth" {
+                            set_auth_error(&db, &account.id, Some(REAUTH_PROMPT));
+                        }
                         RemoteActionOutcome::Deferred {
-                            code: "needs_auth",
-                            message: REAUTH_PROMPT.to_owned(),
+                            code: se.code,
+                            message: se.message,
+                        }
+                    } else if account.auth_kind == "oauth2" {
+                        RemoteActionOutcome::Failed {
+                            code: se.code,
+                            message: se.message,
                         }
                     } else {
                         RemoteActionOutcome::Failed {
@@ -34038,6 +34185,681 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         tok_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_outgoing_attachments_enforces_local_blob_ownership() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT, mime TEXT, data BLOB);
+               CREATE TABLE messages (account_id TEXT, is_draft INTEGER, attachments_json TEXT);
+               CREATE TABLE scheduled_sends (account_id TEXT, payload_json TEXT);
+               INSERT INTO blobs VALUES
+                 ('other-draft', 'secret.txt', 'text/plain', X'6869'),
+                 ('other-inbox', 'secret2.txt', 'text/plain', X'6869'),
+                 ('other-sched', 'secret3.txt', 'text/plain', X'6869'),
+                 ('same-nondraft', 'inbox.txt', 'text/plain', X'6869'),
+                 ('archive', 'escaped.txt', 'text/plain', X'6869'),
+                 ('same-draft', 'draft.txt', 'text/plain', X'6869'),
+                 ('same-sched', 'sched.txt', 'text/plain', X'6869'),
+                 ('fresh-blob', 'fresh.txt', 'text/plain', X'6869');
+               INSERT INTO messages VALUES
+                 ('other', 1, '[{"storageUrl":"local:other-draft"}]'),
+                 ('other', 0, '[{"id":"other-inbox"}]'),
+                 ('owner', 0, '[{"storageUrl":"local:same-nondraft"}]'),
+                 ('other', 0, '[{"id":"\u0061rchive"}]'),
+                 ('owner', 1, '[{"storageUrl":"local:same-draft"}]');
+               INSERT INTO scheduled_sends VALUES
+                 ('other', '{"attachments":[{"storageUrl":"local:other-sched"}]}'),
+                 ('owner', '{"attachments":[{"storageUrl":"local:same-sched"}]}');"#,
+        )
+        .unwrap();
+
+        for forbidden in [
+            "other-draft",
+            "other-inbox",
+            "other-sched",
+            "same-nondraft",
+            "archive",
+        ] {
+            let payload = json!([{
+                "storageUrl": format!("local:{forbidden}"),
+                "filename": "test.txt",
+                "mimeType": "text/plain"
+            }]);
+            let err = match resolve_outgoing_attachments(&db, "owner", &payload) {
+                Err(err) => err,
+                Ok(_) => panic!("expected forbidden blob {forbidden} to be rejected"),
+            };
+            assert_eq!(err["value"]["error"]["code"], "invalid", "{forbidden}");
+        }
+
+        for allowed in ["same-draft", "same-sched", "fresh-blob"] {
+            let payload = json!([{
+                "storageUrl": format!("local:{allowed}"),
+                "filename": "test.txt",
+                "mimeType": "text/plain"
+            }]);
+            let list = resolve_outgoing_attachments(&db, "owner", &payload)
+                .expect(&format!("expected allowed blob {allowed} to succeed"));
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].blob_id, allowed);
+        }
+    }
+
+    #[test]
+    fn resolve_outgoing_attachments_fails_closed_when_ownership_rows_cannot_be_read() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT, mime TEXT, data BLOB);
+             INSERT INTO blobs VALUES ('attachment', 'doc.txt', 'text/plain', X'6869');",
+        )
+        .unwrap();
+        let payload = json!([{
+            "storageUrl": "local:attachment",
+            "filename": "doc.txt",
+            "mimeType": "text/plain"
+        }]);
+
+        // (a) Missing `messages` table must fail closed with `mail_db`, never Ok.
+        let err = match resolve_outgoing_attachments(&db, "owner", &payload) {
+            Err(err) => err,
+            Ok(_) => panic!("expected missing messages table to fail closed"),
+        };
+        assert_eq!(err["value"]["error"]["code"], "mail_db");
+
+        // (b) Unreadable NULL `account_id` row in `scheduled_sends` must fail closed with `mail_db`.
+        db.execute_batch(
+            "CREATE TABLE messages (account_id TEXT, is_draft INTEGER, attachments_json TEXT);
+             CREATE TABLE scheduled_sends (account_id TEXT, payload_json TEXT);
+             INSERT INTO scheduled_sends VALUES (NULL, '{\"attachments\":[{\"storageUrl\":\"local:attachment\"}]}');",
+        )
+        .unwrap();
+        let err = match resolve_outgoing_attachments(&db, "owner", &payload) {
+            Err(err) => err,
+            Ok(_) => panic!("expected unreadable scheduled_sends row to fail closed"),
+        };
+        assert_eq!(err["value"]["error"]["code"], "mail_db");
+    }
+
+    #[test]
+    fn cancel_oauth_aborts_wait_and_releases_google_client_lease() {
+        let _env_guard = crate::test_support::GlobalTestGuard::acquire();
+        let dir = std::env::temp_dir().join(format!("morrow-oauth-cancel-lease-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _db = init_test_mail_db(&dir);
+
+        let import_res = crate::oauth_google::import_google_desktop_json(
+            Some(&dir),
+            r#"{"installed":{"client_id":"test-cancel.apps.googleusercontent.com","client_secret":"test-secret"}}"#,
+        );
+        assert!(import_res.is_ok(), "import google desktop json failed: {import_res:?}");
+
+        struct BlockingOAuthHost {
+            dir: std::path::PathBuf,
+            opened: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl morrow_ipc_dispatcher::spoke::SpokeHost for BlockingOAuthHost {
+            fn profile_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.dir)
+            }
+            fn window(&self) -> morrow_ipc_dispatcher::Window {
+                morrow_ipc_dispatcher::Window::Main
+            }
+            fn reader_seed(&self) -> Option<&Value> {
+                None
+            }
+            fn emit_event(&mut self, _ch: &str, _payload: Value) {}
+            fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn open_external_url(&mut self, _url: &str) -> Result<(), String> {
+                self.opened.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+        }
+
+        let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_opened = std::sync::Arc::clone(&opened);
+        let worker_dir = dir.clone();
+        let handle = std::thread::spawn(move || {
+            let mut host = BlockingOAuthHost {
+                dir: worker_dir,
+                opened: worker_opened,
+            };
+            add_account(&mut host, &json!({ "provider": "google" }))
+        });
+
+        let wait_open = std::time::Instant::now();
+        while !opened.load(Ordering::SeqCst) {
+            assert!(
+                wait_open.elapsed() < Duration::from_secs(3),
+                "timed out waiting for OAuth open_external_url"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Give add_account a moment to enter LoopbackCallbackServer::wait_for_code.
+        std::thread::sleep(Duration::from_millis(20));
+
+        // While OAuth is active, GOOGLE_CLIENT_LEASE must be held.
+        assert!(
+            GOOGLE_CLIENT_LEASE.acquire().is_err(),
+            "GOOGLE_CLIENT_LEASE should be held while waiting for OAuth callback"
+        );
+
+        let cancel_started = std::time::Instant::now();
+        let mut cancel_host = BlockingOAuthHost {
+            dir: dir.clone(),
+            opened: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let cancel_res = cancel_oauth(&mut cancel_host);
+        assert_eq!(cancel_res["value"]["success"], true);
+        assert_eq!(cancel_res["value"]["data"]["canceled"], true);
+
+        // Immediately after cancel_oauth returns, GOOGLE_CLIENT_LEASE must be released
+        // so retrying Google OAuth or modifying the Google Desktop client succeeds.
+        let lease_after = GOOGLE_CLIENT_LEASE.acquire();
+        assert!(
+            lease_after.is_ok(),
+            "GOOGLE_CLIENT_LEASE remained held after cancel_oauth"
+        );
+        drop(lease_after);
+
+        let add_res = handle.join().unwrap();
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(2),
+            "add_account did not abort promptly after cancel_oauth: {:?}",
+            cancel_started.elapsed()
+        );
+        assert_eq!(add_res["value"]["success"], false);
+        assert_eq!(add_res["value"]["error"]["code"], "oauth_cancelled");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_smtp_4xx_and_gmail_429_return_not_sent_and_allow_retry() {
+        use std::io::{BufRead, BufReader as StdBufReader, Write};
+        let dir = std::env::temp_dir().join(format!("morrow-send-4xx-429-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("google-oauth.json"),
+            r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"sec"}}"#,
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let gmail_rate_limit = Arc::new(AtomicBool::new(true));
+        let gmail_rl_srv = Arc::clone(&gmail_rate_limit);
+        let stop_http = Arc::clone(&stop);
+
+        let http_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        http_listener.set_nonblocking(true).unwrap();
+        let http_srv = std::thread::spawn(move || {
+            while !stop_http.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = http_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let (req_head, _) = read_http_req_raw(&mut tcp);
+                if req_head.contains("/gmail/v1/users/me/messages/send") {
+                    if gmail_rl_srv.load(Ordering::SeqCst) {
+                        write_http_json_raw(
+                            &mut tcp,
+                            429,
+                            r#"{"error":{"code":429,"message":"Rate Limit Exceeded"}}"#,
+                        );
+                    } else {
+                        write_http_json_raw(&mut tcp, 200, r#"{"id":"gm-429-recovered"}"#);
+                    }
+                } else {
+                    write_http_json_raw(&mut tcp, 404, "{}");
+                }
+            }
+        });
+
+        let smtp_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let smtp_port = smtp_listener.local_addr().unwrap().port();
+        smtp_listener.set_nonblocking(true).unwrap();
+        // 0 = 250 OK, 1 = pre-DATA 450 on RCPT TO (not_sent), 2 = post-DATA 451 after '.' (unknown)
+        let smtp_mode = Arc::new(std::sync::atomic::AtomicU8::new(1));
+        let smtp_mode_srv = Arc::clone(&smtp_mode);
+        let stop_smtp = Arc::clone(&stop);
+        let smtp_srv = std::thread::spawn(move || {
+            while !stop_smtp.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = smtp_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let _ = tcp.write_all(b"220 smtp.example ESMTP\r\n");
+                let _ = tcp.flush();
+                let mut rdr = StdBufReader::new(tcp.try_clone().unwrap());
+                let mut in_data = false;
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if in_data {
+                        if line == ".\r\n" {
+                            in_data = false;
+                            if smtp_mode_srv.load(Ordering::SeqCst) == 2 {
+                                let _ = tcp.write_all(b"451 4.3.0 Temporary error after DATA\r\n");
+                            } else {
+                                let _ = tcp.write_all(b"250 2.0.0 Ok: queued\r\n");
+                            }
+                            let _ = tcp.flush();
+                        }
+                        continue;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    if cmd.starts_with("EHLO") {
+                        let _ = tcp.write_all(b"250-smtp.example\r\n250 AUTH XOAUTH2\r\n");
+                    } else if cmd.starts_with("AUTH XOAUTH2 ") {
+                        let _ = tcp.write_all(b"235 2.7.0 Accepted\r\n");
+                    } else if cmd.starts_with("MAIL FROM:") {
+                        let _ = tcp.write_all(b"250 2.1.0 Ok\r\n");
+                    } else if cmd.starts_with("RCPT TO:") {
+                        if smtp_mode_srv.load(Ordering::SeqCst) == 1 {
+                            let _ = tcp
+                                .write_all(b"450 4.7.1 Mailbox temporarily busy, try again\r\n");
+                        } else {
+                            let _ = tcp.write_all(b"250 2.1.5 Ok\r\n");
+                        }
+                    } else if cmd == "DATA" {
+                        in_data = true;
+                        let _ = tcp.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n");
+                    } else if cmd == "QUIT" {
+                        let _ = tcp.write_all(b"221 Bye\r\n");
+                        let _ = tcp.flush();
+                        break;
+                    } else {
+                        let _ = tcp.write_all(b"250 Ok\r\n");
+                    }
+                    let _ = tcp.flush();
+                }
+            }
+        });
+
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, auth_kind, mail_transport, created_at, gmail_generation)
+                VALUES
+                  ('g-429', 'g@ex.test', 'g@ex.test', 'gmail', 'imap.gmail.com', 993, 1, 'smtp.gmail.com', 465, 1, 'oauth2', 'gmail_api', 100, 1),
+                  ('o-450', 'o@contoso.test', 'o@contoso.test', 'outlook', 'imap.ex.test', 993, 1, '127.0.0.1', 587, 0, 'oauth2', 'imap', 100, 1);
+                INSERT INTO folders (account_id, path, name, well_known) VALUES
+                  ('g-429', 'Sent', 'Sent', 'sentitems'),
+                  ('o-450', 'Sent', 'Sent', 'sentitems');",
+            )
+            .unwrap();
+        }
+
+        let now_ms_val = 1_765_500_000_000i64;
+        let future_exp = now_ms_val + 3_600_000;
+        let cfg = json!({
+            "tokenPort": http_port,
+            "gmailPort": http_port,
+            "smtpPort": smtp_port,
+            "nowMs": now_ms_val
+        })
+        .to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+
+        let g_blob = serde_json::to_string(&StoredGrantBlob {
+            provider: "google".to_owned(),
+            purpose: "imap".to_owned(),
+            refresh_token: "rt-g".to_owned(),
+            access_token: "at-fresh-g".to_owned(),
+            expires_at: future_exp / 1000,
+            expires_at_ms: future_exp,
+            granted_scopes: "https://mail.google.com/".to_owned(),
+            requested_scopes: "https://mail.google.com/".to_owned(),
+            google_client_id: Some("123.apps.googleusercontent.com".to_owned()),
+        })
+        .unwrap();
+        let o_blob = serde_json::to_string(&StoredGrantBlob {
+            provider: "microsoft".to_owned(),
+            purpose: "imap".to_owned(),
+            refresh_token: "rt-o".to_owned(),
+            access_token: "at-fresh-o".to_owned(),
+            expires_at: future_exp / 1000,
+            expires_at_ms: future_exp,
+            granted_scopes: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access".to_owned(),
+            requested_scopes: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access".to_owned(),
+            google_client_id: None,
+        })
+        .unwrap();
+        let mut secrets = HashMap::new();
+        secrets.insert("g-429".to_owned(), g_blob);
+        secrets.insert("o-450".to_owned(), o_blob);
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        // 1. Gmail HTTP 429 must return delivery="not_sent" (not quarantined as unknown) and allow retry.
+        let gm_429 = send_mail(
+            &mut host,
+            &json!({
+                "requestId": "req-gm-429",
+                "accountId": "g-429",
+                "to": ["rcpt@ex.test"],
+                "subject": "Gmail 429",
+                "body": "<p>Rate limited</p>"
+            }),
+        );
+        assert_eq!(gm_429["value"]["success"], false);
+        assert_eq!(
+            gm_429["value"]["error"]["delivery"], "not_sent",
+            "Gmail HTTP 429 must return not_sent, not unknown: {gm_429}"
+        );
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let unk_cnt: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM scheduled_sends WHERE status = 'unknown'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            assert_eq!(unk_cnt, 0, "Gmail HTTP 429 must not quarantine as unknown");
+        }
+        gmail_rate_limit.store(false, Ordering::SeqCst);
+        let gm_retry = send_mail(
+            &mut host,
+            &json!({
+                "requestId": "req-gm-429",
+                "accountId": "g-429",
+                "to": ["rcpt@ex.test"],
+                "subject": "Gmail 429",
+                "body": "<p>Rate limited</p>"
+            }),
+        );
+        assert_eq!(gm_retry["value"]["success"], true, "{gm_retry}");
+        assert_eq!(gm_retry["value"]["data"]["receiptId"], "gm-429-recovered");
+
+        // 2. SMTP pre-DATA 450 (RCPT TO) must return delivery="not_sent" and allow retry.
+        let smtp_450 = send_mail(
+            &mut host,
+            &json!({
+                "requestId": "req-smtp-450",
+                "accountId": "o-450",
+                "to": ["rcpt@ex.test"],
+                "subject": "SMTP 450",
+                "body": "<p>Temp defer</p>"
+            }),
+        );
+        assert_eq!(smtp_450["value"]["success"], false);
+        assert_eq!(
+            smtp_450["value"]["error"]["delivery"], "not_sent",
+            "SMTP pre-DATA 450 must return not_sent, not unknown: {smtp_450}"
+        );
+        smtp_mode.store(0, Ordering::SeqCst);
+        let smtp_retry = send_mail(
+            &mut host,
+            &json!({
+                "requestId": "req-smtp-450",
+                "accountId": "o-450",
+                "to": ["rcpt@ex.test"],
+                "subject": "SMTP 450",
+                "body": "<p>Temp defer</p>"
+            }),
+        );
+        assert_eq!(smtp_retry["value"]["success"], true, "{smtp_retry}");
+
+        // 3. SMTP post-DATA 451 (after '.') must remain delivery="unknown" per RFC 5321.
+        smtp_mode.store(2, Ordering::SeqCst);
+        let smtp_451 = send_mail(
+            &mut host,
+            &json!({
+                "requestId": "req-smtp-451-post-data",
+                "accountId": "o-450",
+                "to": ["rcpt@ex.test"],
+                "subject": "SMTP 451 post-DATA",
+                "body": "<p>Uncertain</p>"
+            }),
+        );
+        assert_eq!(smtp_451["value"]["success"], false);
+        assert_eq!(
+            smtp_451["value"]["error"]["delivery"], "unknown",
+            "SMTP post-DATA 451 must remain unknown: {smtp_451}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = http_srv.join();
+        let _ = smtp_srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_imap_mail_actions_oauth_refresh_503_defers_without_auth_error() {
+        use std::io::{BufRead, BufReader as StdBufReader, Write};
+        let dir =
+            std::env::temp_dir().join(format!("morrow-imap-actions-503-{}", random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let token_status = Arc::new(std::sync::atomic::AtomicU16::new(503));
+        let token_status_srv = Arc::clone(&token_status);
+        let stop_http = Arc::clone(&stop);
+
+        let http_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        http_listener.set_nonblocking(true).unwrap();
+        let http_srv = std::thread::spawn(move || {
+            while !stop_http.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = http_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let (_req_head, _) = read_http_req_raw(&mut tcp);
+                let st = token_status_srv.load(Ordering::SeqCst);
+                if st == 503 {
+                    write_http_json_raw(
+                        &mut tcp,
+                        503,
+                        r#"{"error":"temporarily_unavailable","error_description":"OAuth backend busy"}"#,
+                    );
+                } else {
+                    write_http_json_raw(
+                        &mut tcp,
+                        400,
+                        r#"{"error":"invalid_grant","error_description":"Token revoked"}"#,
+                    );
+                }
+            }
+        });
+
+        let imap_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        imap_listener.set_nonblocking(true).unwrap();
+        let stop_imap = Arc::clone(&stop);
+        let imap_srv = std::thread::spawn(move || {
+            while !stop_imap.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = imap_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                let _ = tcp.write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2] ready\r\n");
+                let _ = tcp.flush();
+                let mut rdr = StdBufReader::new(tcp.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if rdr.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let tag = trimmed.split_whitespace().next().unwrap_or("A001");
+                    if trimmed.contains("AUTHENTICATE XOAUTH2") {
+                        let _ = tcp.write_all(
+                            format!("{tag} NO [AUTHENTICATIONFAILED] Access token expired\r\n")
+                                .as_bytes(),
+                        );
+                        let _ = tcp.flush();
+                        break;
+                    } else if trimmed.contains("LOGOUT") {
+                        let _ = tcp.write_all(
+                            format!("* BYE\r\n{tag} OK LOGOUT completed\r\n").as_bytes(),
+                        );
+                        let _ = tcp.flush();
+                        break;
+                    } else {
+                        let _ = tcp.write_all(format!("{tag} NO unsupported\r\n").as_bytes());
+                        let _ = tcp.flush();
+                    }
+                }
+            }
+        });
+
+        {
+            let db = init_test_mail_db(&dir);
+            db.execute_batch(
+                "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, auth_kind, mail_transport, created_at, gmail_generation)
+                VALUES
+                  ('im-oauth-503', 'o@contoso.test', 'o@contoso.test', 'outlook', '127.0.0.1', 993, 0, 'smtp.ex.test', 587, 1, 'oauth2', 'imap', 100, 1);",
+            )
+            .unwrap();
+        }
+
+        let now_ms_val = 1_765_500_000_000i64;
+        let future_exp = now_ms_val + 3_600_000;
+        let cfg = json!({
+            "tokenPort": http_port,
+            "imapPort": imap_port,
+            "nowMs": now_ms_val
+        })
+        .to_string();
+        let _env = EnvVarGuard::set("MORROW_MAIL_TEST_LOOPBACK_JSON", Some(&cfg));
+
+        let o_blob = serde_json::to_string(&StoredGrantBlob {
+            provider: "microsoft".to_owned(),
+            purpose: "imap".to_owned(),
+            refresh_token: "rt-im".to_owned(),
+            access_token: "at-stale-im".to_owned(),
+            expires_at: future_exp / 1000,
+            expires_at_ms: future_exp,
+            granted_scopes: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access"
+                .to_owned(),
+            requested_scopes: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access"
+                .to_owned(),
+            google_client_id: None,
+        })
+        .unwrap();
+        let mut secrets = HashMap::new();
+        secrets.insert("im-oauth-503".to_owned(), o_blob);
+        let mut host = LocalTestHost {
+            dir: dir.clone(),
+            secrets,
+            events: Vec::new(),
+        };
+        set_online(true);
+
+        let action = RemoteMailAction {
+            action_id: "act-1".into(),
+            account_id: "im-oauth-503".into(),
+            mail_transport: "imap".into(),
+            kind: "read".into(),
+            unread: Some(0),
+            starred: None,
+            permanent: false,
+            well: None,
+            dest_well: None,
+            src_folder: "INBOX".into(),
+            dest_folder: String::new(),
+            uid: 42,
+            uid_validity: 1,
+            gmail_id: String::new(),
+            src_label_id: String::new(),
+            dest_label_id: String::new(),
+            src_well: "inbox".into(),
+        };
+
+        // 1. OAuth refresh HTTP 503 must defer with provider_unavailable and NOT set auth_error.
+        let outs_503 =
+            publish_remote_mail_actions(&mut host, "im-oauth-503", std::slice::from_ref(&action));
+        assert_eq!(outs_503.len(), 1);
+        assert!(
+            matches!(
+                &outs_503[0].1,
+                RemoteActionOutcome::Deferred {
+                    code: "provider_unavailable",
+                    ..
+                }
+            ),
+            "OAuth refresh 503 must defer with provider_unavailable, got: {:?}",
+            outs_503[0].1
+        );
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let ae: Option<String> = db
+                .query_row(
+                    "SELECT auth_error FROM accounts WHERE id = 'im-oauth-503'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                ae, None,
+                "transient OAuth refresh 503 must NOT write accounts.auth_error"
+            );
+        }
+
+        // 2. OAuth refresh invalid_grant (400) must defer with needs_auth and set auth_error.
+        token_status.store(400, Ordering::SeqCst);
+        let outs_400 = publish_remote_mail_actions(&mut host, "im-oauth-503", &[action]);
+        assert_eq!(outs_400.len(), 1);
+        assert!(
+            matches!(
+                &outs_400[0].1,
+                RemoteActionOutcome::Deferred {
+                    code: "needs_auth",
+                    ..
+                }
+            ),
+            "OAuth refresh invalid_grant must defer with needs_auth, got: {:?}",
+            outs_400[0].1
+        );
+        {
+            let db = open_mail_db(Some(&dir)).unwrap();
+            let ae: Option<String> = db
+                .query_row(
+                    "SELECT auth_error FROM accounts WHERE id = 'im-oauth-503'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                ae.is_some(),
+                "invalid_grant OAuth refresh must write accounts.auth_error"
+            );
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = http_srv.join();
+        let _ = imap_srv.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15628,3 +15628,2147 @@ fn desktop_shell_dialog_channels_block_unauthorized_prefilled_paths() {
     assert_eq!(mbox_out_res["value"]["success"], false, "{mbox_out_res}");
     assert!(!blocked_mbox_out.exists());
 }
+
+fn seed_instant_open_imap_db(
+    dir: &Path,
+    effects: &mut TestEffects,
+    account_id: &str,
+    port: u16,
+    messages_sql: &str,
+) {
+    effects.write_secret(account_id, "pw").unwrap();
+    super::mail_schema::ensure_live_mail_db(effects, dir).unwrap();
+    let db = Connection::open(dir.join(MAIL_DB)).unwrap();
+    let setup = format!(
+        "INSERT INTO accounts (id, email, label, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport, created_at)
+         VALUES ('{account_id}', '{account_id}@example.test', 'IMAP', '{account_id}@example.test', 'custom', '127.0.0.1', {port}, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap', 1000);
+         INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+           ('{account_id}', 'INBOX', 'Inbox', 'inbox', 77);
+         {messages_sql}"
+    );
+    db.execute_batch(&setup).unwrap();
+}
+
+#[test]
+fn instant_open_s1_reply_headers_only_fetched_when_full_true() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let fetch_hits = Arc::new(AtomicUsize::new(0));
+    let fetch_hits_srv = Arc::clone(&fetch_hits);
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut rd = BufReader::new(stream.try_clone().unwrap());
+                    let mut wr = stream;
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                    let mut line = String::new();
+                    while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                        let t = line.trim();
+                        let tag = t.split_whitespace().next().unwrap_or("A001");
+                        let upper = t.to_ascii_uppercase();
+                        if upper.contains("CAPABILITY") {
+                            let _ = wr.write_all(
+                                format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n").as_bytes(),
+                            );
+                        } else if upper.contains("LOGIN") {
+                            let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                        } else if upper.contains("SELECT") {
+                            let _ = wr.write_all(
+                                format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK select\r\n")
+                                    .as_bytes(),
+                            );
+                        } else if upper.contains("UID FETCH") {
+                            fetch_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            let raw = concat!(
+                                "From: Alice <alice@example.test>\r\n",
+                                "Reply-To: reply-alice@example.test\r\n",
+                                "To: user@example.test\r\n",
+                                "Subject: Complete Cached\r\n",
+                                "Message-ID: <msg-hdr-10@example.test>\r\n",
+                                "Content-Type: text/plain; charset=utf-8\r\n",
+                                "\r\n",
+                                "Backfilled full body with reply headers\r\n"
+                            );
+                            let _ = wr.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 10 BODY[] {{{}}}\r\n{raw})\r\n{tag} OK fetch\r\n",
+                                    raw.len()
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("LOGOUT") {
+                            let _ = wr.write_all(format!("* BYE\r\n{tag} OK logout\r\n").as_bytes());
+                            break;
+                        } else {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes());
+                        }
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_instant_open_imap_db(
+        dir.path(),
+        &mut effects,
+        "acct-hdr",
+        port,
+        "INSERT INTO messages (
+           id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+           from_addr, from_address, date_iso, list_sort_ts, is_draft, draft_pending,
+           text_body, html_body, body_complete, has_body, recipient_headers_json
+         ) VALUES (
+           'm-hdr-10', 'acct-hdr', 'INBOX', 10, 77, 't-10', 'Complete Cached', 'Cached snippet',
+           'alice@example.test', 'alice@example.test', '2026-12-22T01:00:00Z', 1000, 0, 0,
+           'Cached body text', '<p>Cached body text</p>', 1, 1, NULL
+         );",
+    );
+
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+
+    // 1. Normal open (no full: true) returns complete cached body with 0 network hits.
+    let normal = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "acct-hdr", "emailId": "m-hdr-10" }
+        }),
+    );
+    assert_eq!(normal["value"]["success"], true, "{normal}");
+    assert_eq!(fetch_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(normal["value"]["data"]["email"]["textBody"], "Cached body text");
+
+    // 2. Compose full: true open fetches missing reply headers once.
+    let full = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": { "accountId": "acct-hdr", "emailId": "m-hdr-10", "full": true }
+        }),
+    );
+    assert_eq!(full["value"]["success"], true, "{full}");
+    assert_eq!(fetch_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        full["value"]["data"]["email"]["textBody"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Backfilled full body"),
+        "{full}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn instant_open_s1_foreground_preempts_bg_after_grace_and_caps_concurrency_at_one() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    let coord = Arc::new(super::SyncCoordinator::default());
+    let bg_permit = coord
+        .try_acquire_background("acct-preempt")
+        .expect("background permit should acquire when idle");
+
+    // 1. While bg_permit is held, foreground open preempts after ~120ms grace (not waiting 3s).
+    let started = Instant::now();
+    let fg1 = coord
+        .acquire_foreground_open(
+            "acct-preempt",
+            super::FG_OPEN_BG_YIELD_GRACE,
+            Duration::from_secs(2),
+            || false,
+        )
+        .expect("foreground open must preempt bg_active after 120ms grace");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(90) && elapsed < Duration::from_millis(1200),
+        "expected ~120ms grace preemption, got {elapsed:?}"
+    );
+    assert!(coord.has_user_waiting("acct-preempt"));
+
+    // 2. Concurrent foreground open is strictly capped at 1 slot until fg1 drops.
+    let active_fg = Arc::new(AtomicUsize::new(1));
+    let max_fg = Arc::new(AtomicUsize::new(1));
+    let fg2_acquired = Arc::new(AtomicBool::new(false));
+    let coord2 = Arc::clone(&coord);
+    let active2 = Arc::clone(&active_fg);
+    let max2 = Arc::clone(&max_fg);
+    let acquired2 = Arc::clone(&fg2_acquired);
+    let h2 = std::thread::spawn(move || {
+        let _p = coord2
+            .acquire_foreground_open(
+                "acct-preempt",
+                super::FG_OPEN_BG_YIELD_GRACE,
+                Duration::from_secs(2),
+                || false,
+            )
+            .expect("second foreground open must succeed after first drops");
+        let cur = active2.fetch_add(1, Ordering::SeqCst) + 1;
+        max2.fetch_max(cur, Ordering::SeqCst);
+        acquired2.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+        active2.fetch_sub(1, Ordering::SeqCst);
+    });
+
+    std::thread::sleep(Duration::from_millis(180));
+    assert!(
+        !fg2_acquired.load(Ordering::SeqCst),
+        "second foreground open must NOT run concurrently with active fg1"
+    );
+    active_fg.fetch_sub(1, Ordering::SeqCst);
+    drop(fg1);
+    h2.join().unwrap();
+    assert!(fg2_acquired.load(Ordering::SeqCst));
+    assert_eq!(max_fg.load(Ordering::SeqCst), 1);
+    drop(bg_permit);
+    assert!(!coord.has_user_waiting("acct-preempt"));
+
+    // 3. Bounded timeout when user_exclusive is held past max_wait.
+    let _user = coord.acquire_user("acct-preempt");
+    let timed_out = coord.acquire_foreground_open(
+        "acct-preempt",
+        Duration::from_millis(20),
+        Duration::from_millis(120),
+        || false,
+    );
+    assert_eq!(timed_out.err(), Some(super::OpenAcquireFailure::TimedOut));
+
+    // 4. Superseded cancellation returns immediately.
+    let cancelled = coord.acquire_foreground_open(
+        "acct-preempt",
+        Duration::from_millis(20),
+        Duration::from_secs(2),
+        || true,
+    );
+    assert_eq!(cancelled.err(), Some(super::OpenAcquireFailure::Superseded));
+}
+
+#[test]
+fn instant_open_s1_rapid_clicks_supersede_stale_generations_with_zero_network_bytes() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let fetched_uids = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let fetched_srv = Arc::clone(&fetched_uids);
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut rd = BufReader::new(stream.try_clone().unwrap());
+                    let mut wr = stream;
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                    let mut line = String::new();
+                    while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                        let t = line.trim();
+                        let tag = t.split_whitespace().next().unwrap_or("A001");
+                        let upper = t.to_ascii_uppercase();
+                        if upper.contains("CAPABILITY") {
+                            let _ = wr.write_all(
+                                format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n").as_bytes(),
+                            );
+                        } else if upper.contains("LOGIN") {
+                            let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                        } else if upper.contains("SELECT") {
+                            let _ = wr.write_all(
+                                format!("* 5 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK select\r\n")
+                                    .as_bytes(),
+                            );
+                        } else if upper.contains("UID FETCH") {
+                            let uid = t
+                                .split_whitespace()
+                                .nth(3)
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .unwrap_or(0);
+                            fetched_srv.lock().unwrap().push(uid);
+                            let raw = format!(
+                                "From: a@example.test\r\nTo: b@example.test\r\nSubject: Msg {uid}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody for uid {uid}\r\n"
+                            );
+                            let _ = wr.write_all(
+                                format!(
+                                    "* {uid} FETCH (UID {uid} BODY[] {{{}}}\r\n{raw})\r\n{tag} OK fetch\r\n",
+                                    raw.len()
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("LOGOUT") {
+                            let _ = wr.write_all(format!("* BYE\r\n{tag} OK logout\r\n").as_bytes());
+                            break;
+                        } else {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes());
+                        }
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    let mut rows = String::new();
+    for uid in 1..=5 {
+        rows.push_str(&format!(
+            "INSERT INTO messages (
+               id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+               from_addr, from_address, date_iso, list_sort_ts, is_draft, draft_pending,
+               text_body, html_body, body_complete, has_body
+             ) VALUES (
+               'm-click-{uid}', 'acct-rapid', 'INBOX', {uid}, 77, 't-{uid}', 'Msg {uid}', '',
+               'a@example.test', 'a@example.test', '2026-12-22T01:0{uid}:00Z', {}, 0, 0,
+               NULL, NULL, 0, 0
+             );",
+            1000 + uid
+        ));
+    }
+    seed_instant_open_imap_db(dir.path(), &mut effects, "acct-rapid", port, &rows);
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+
+    // Hold exclusive user permit while queueing rapid clicks 1..5 in order.
+    let gate_permit = core.sync_coordinator.acquire_user("acct-rapid");
+    let mut handles = Vec::new();
+    for uid in 1..=5 {
+        let c = core.clone_without_scheduler();
+        let email_id = format!("m-click-{uid}");
+        handles.push(std::thread::spawn(move || {
+            c.reply(
+                Window::Main,
+                &json!({
+                    "channel": "mail:openEmail",
+                    "payload": { "accountId": "acct-rapid", "emailId": email_id }
+                }),
+            )
+        }));
+        // Give each click a moment to register its generation in order before the next click.
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(gate_permit);
+
+    let results: Vec<Value> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for (idx, res) in results.iter().enumerate().take(4) {
+        assert_eq!(
+            res["value"]["success"], false,
+            "click {} should be superseded: {res}",
+            idx + 1
+        );
+        assert_eq!(
+            res["value"]["error"]["code"], "superseded",
+            "click {} error code: {res}",
+            idx + 1
+        );
+    }
+    assert_eq!(results[4]["value"]["success"], true, "{}", results[4]);
+    assert_eq!(results[4]["value"]["data"]["email"]["bodyComplete"], true);
+    assert_eq!(
+        *fetched_uids.lock().unwrap(),
+        vec![5],
+        "only the final click (#5) may hit the IMAP server"
+    );
+
+    // ReaderWindow invalidation on close_reader cancels prior generation.
+    let (r_gen, _) =
+        core.foreground_opens
+            .begin_open(super::OpenSurface::ReaderWindow, "acct-rapid", "m-click-5");
+    assert!(!core
+        .foreground_opens
+        .is_stale(super::OpenSurface::ReaderWindow, r_gen));
+    core.close_reader();
+    assert!(core
+        .foreground_opens
+        .is_stale(super::OpenSurface::ReaderWindow, r_gen));
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn instant_open_s1_prefer_cache_two_stage_preview_and_body_updated() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut rd = BufReader::new(stream.try_clone().unwrap());
+                    let mut wr = stream;
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                    let mut line = String::new();
+                    while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                        let t = line.trim();
+                        let tag = t.split_whitespace().next().unwrap_or("A001");
+                        let upper = t.to_ascii_uppercase();
+                        if upper.contains("CAPABILITY") {
+                            let _ = wr.write_all(
+                                format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n").as_bytes(),
+                            );
+                        } else if upper.contains("LOGIN") {
+                            let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                        } else if upper.contains("SELECT") {
+                            let _ = wr.write_all(
+                                format!("* 2 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK select\r\n")
+                                    .as_bytes(),
+                            );
+                        } else if upper.contains("UID FETCH 20") {
+                            std::thread::sleep(Duration::from_millis(60));
+                            let raw = "From: ok@example.test\r\nTo: me@example.test\r\nSubject: OK\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nFull upgraded body 20\r\n";
+                            let _ = wr.write_all(
+                                format!(
+                                    "* 1 FETCH (UID 20 BODY[] {{{}}}\r\n{raw})\r\n{tag} OK fetch\r\n",
+                                    raw.len()
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("UID FETCH 21") {
+                            std::thread::sleep(Duration::from_millis(40));
+                            let _ = wr.write_all(
+                                format!("{tag} NO temporary server error\r\n").as_bytes(),
+                            );
+                        } else if upper.contains("LOGOUT") {
+                            let _ = wr.write_all(format!("* BYE\r\n{tag} OK logout\r\n").as_bytes());
+                            break;
+                        } else {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes());
+                        }
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_instant_open_imap_db(
+        dir.path(),
+        &mut effects,
+        "acct-two",
+        port,
+        "INSERT INTO messages (
+           id, account_id, folder_path, uid, uid_validity, thread_id, subject, snippet,
+           from_addr, from_address, date_iso, list_sort_ts, is_draft, draft_pending,
+           text_body, html_body, body_complete, has_body
+         ) VALUES
+         ('m-two-ok', 'acct-two', 'INBOX', 20, 77, 't-20', 'OK', 'Preview snippet ok',
+          'ok@example.test', 'ok@example.test', '2026-12-22T02:00:00Z', 2000, 0, 0,
+          NULL, NULL, 0, 0),
+         ('m-two-fail', 'acct-two', 'INBOX', 21, 77, 't-21', 'Fail', 'Preview snippet fail',
+          'fail@example.test', 'fail@example.test', '2026-12-22T02:05:00Z', 2005, 0, 0,
+          NULL, NULL, 0, 0),
+         ('m-two-warn', 'acct-two', 'INBOX', 22, 77, 't-22', 'Warn', 'Preview snippet warn',
+          'warn@example.test', 'warn@example.test', '2026-12-22T02:10:00Z', 2010, 0, 0,
+          NULL, NULL, 0, 0);",
+    );
+    let core = LiveCore::new(dir.path().to_owned(), effects).unwrap();
+    let sub = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:bodyUpdated" }),
+    );
+    assert!(sub["value"]["subscriptionId"].is_u64(), "{sub}");
+
+    // 1. preferCache: true on m-two-ok returns preview + bodyLoading=true immediately, then emits mail:bodyUpdated.
+    let stage1_ok = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": {
+                "accountId": "acct-two",
+                "emailId": "m-two-ok",
+                "preferCache": true,
+                "surface": "reader"
+            }
+        }),
+    );
+    assert_eq!(stage1_ok["value"]["success"], true, "{stage1_ok}");
+    assert_eq!(stage1_ok["value"]["data"]["email"]["bodyComplete"], false);
+    assert_eq!(stage1_ok["value"]["data"]["email"]["bodyLoading"], true);
+    assert_eq!(
+        stage1_ok["value"]["data"]["email"]["snippet"],
+        "Preview snippet ok"
+    );
+
+    let mut ok_event: Option<Value> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && ok_event.is_none() {
+        for (_, evs) in core.drain_all_events() {
+            for ev in evs {
+                if ev["channel"] == "mail:bodyUpdated" && ev["payload"]["emailId"] == "m-two-ok" {
+                    ok_event = Some(ev);
+                }
+            }
+        }
+        if ok_event.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let ok_ev = ok_event.expect("expected mail:bodyUpdated for m-two-ok");
+    assert!(
+        ok_ev["payload"].get("email").is_none(),
+        "mail:bodyUpdated must be availability-only without email body: {ok_ev}"
+    );
+    assert_eq!(ok_ev["payload"]["bodyComplete"], true, "{ok_ev}");
+    assert_eq!(ok_ev["payload"]["hasBody"], true, "{ok_ev}");
+    assert_eq!(ok_ev["payload"]["bodyLoading"], false, "{ok_ev}");
+    assert_eq!(ok_ev["payload"]["bodyWarning"], "", "{ok_ev}");
+    assert!(ok_ev["payload"]["bodyVersion"].as_i64().unwrap_or(0) > 0);
+
+    // 2. preferCache: true on m-two-fail returns preview + bodyLoading=true immediately, then emits failure mail:bodyUpdated.
+    let stage1_fail = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": {
+                "accountId": "acct-two",
+                "emailId": "m-two-fail",
+                "preferCache": true,
+                "surface": "reader"
+            }
+        }),
+    );
+    assert_eq!(stage1_fail["value"]["success"], true, "{stage1_fail}");
+    assert_eq!(stage1_fail["value"]["data"]["email"]["bodyLoading"], true);
+
+    let mut fail_event: Option<Value> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && fail_event.is_none() {
+        for (_, evs) in core.drain_all_events() {
+            for ev in evs {
+                if ev["channel"] == "mail:bodyUpdated" && ev["payload"]["emailId"] == "m-two-fail" {
+                    fail_event = Some(ev);
+                }
+            }
+        }
+        if fail_event.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let fail_ev = fail_event.expect("expected failure mail:bodyUpdated for m-two-fail");
+    assert!(
+        fail_ev["payload"].get("email").is_none(),
+        "failure mail:bodyUpdated must be availability-only: {fail_ev}"
+    );
+    assert_eq!(fail_ev["payload"]["bodyComplete"], false, "{fail_ev}");
+    assert_eq!(fail_ev["payload"]["hasBody"], false, "{fail_ev}");
+    assert_eq!(fail_ev["payload"]["bodyLoading"], false, "{fail_ev}");
+    assert!(
+        !fail_ev["payload"]["bodyWarning"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .is_empty(),
+        "{fail_ev}"
+    );
+
+    // 3. Preserved bodyWarning is forwarded on mail:bodyUpdated without leaking email payload.
+    let warn_gate = core.sync_coordinator.acquire_user("acct-two");
+    let stage1_warn = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": {
+                "accountId": "acct-two",
+                "emailId": "m-two-warn",
+                "preferCache": true,
+                "surface": "reader"
+            }
+        }),
+    );
+    assert_eq!(stage1_warn["value"]["success"], true, "{stage1_warn}");
+    assert_eq!(stage1_warn["value"]["data"]["email"]["bodyLoading"], true);
+    {
+        let db_path = dir.path().join(MAIL_DB);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE messages
+             SET body_complete = 1, has_body = 1, text_body = 'Secret body text',
+                 body_warning = 'Partial MIME warning preserved'
+             WHERE id = 'm-two-warn'",
+            [],
+        )
+        .unwrap();
+    }
+    drop(warn_gate);
+
+    let mut warn_event: Option<Value> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && warn_event.is_none() {
+        for (_, evs) in core.drain_all_events() {
+            for ev in evs {
+                if ev["channel"] == "mail:bodyUpdated" && ev["payload"]["emailId"] == "m-two-warn" {
+                    warn_event = Some(ev);
+                }
+            }
+        }
+        if warn_event.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let warn_ev = warn_event.expect("expected mail:bodyUpdated for m-two-warn");
+    assert!(
+        warn_ev["payload"].get("email").is_none(),
+        "mail:bodyUpdated must omit email payload: {warn_ev}"
+    );
+    assert_eq!(warn_ev["payload"]["bodyComplete"], true, "{warn_ev}");
+    assert_eq!(warn_ev["payload"]["hasBody"], true, "{warn_ev}");
+    assert_eq!(warn_ev["payload"]["bodyLoading"], false, "{warn_ev}");
+    assert_eq!(
+        warn_ev["payload"]["bodyWarning"],
+        "Partial MIME warning preserved",
+        "{warn_ev}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn instant_open_s1_open_surface_respects_explicit_surface_over_include_thread() {
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Main,
+            &json!({ "surface": "reader", "includeThread": false })
+        ),
+        super::OpenSurface::MainReader
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Main,
+            &json!({ "surface": "peek", "includeThread": true })
+        ),
+        super::OpenSurface::MainPeek
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(Window::Main, &json!({ "includeThread": false })),
+        super::OpenSurface::MainPeek
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(Window::Main, &json!({})),
+        super::OpenSurface::MainReader
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Reader,
+            &json!({ "surface": "peek", "includeThread": false })
+        ),
+        super::OpenSurface::ReaderWindow
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(
+            Window::Main,
+            &json!({ "full": true, "surface": "reader" })
+        ),
+        super::OpenSurface::ComposeFull
+    );
+    assert_eq!(
+        super::OpenSurface::from_request(Window::Compose, &json!({ "surface": "reader" })),
+        super::OpenSurface::ComposeFull
+    );
+}
+
+#[test]
+fn instant_open_s3_inbox_sync_warms_up_to_four_before_secondary_folders() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let events_srv = Arc::clone(&events);
+
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut rd = BufReader::new(stream.try_clone().unwrap());
+                    let mut wr = stream;
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                    let _ = wr.flush();
+                    let mut line = String::new();
+                    let mut current_folder = String::new();
+                    let mut is_target_account = false;
+                    while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                        let t = line.trim();
+                        let tag = t.split_whitespace().next().unwrap_or("A001");
+                        let upper = t.to_ascii_uppercase();
+                        if upper.contains("CAPABILITY") {
+                            let _ = wr.write_all(
+                                format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n").as_bytes(),
+                            );
+                        } else if upper.contains("LOGIN") {
+                            // Reject foreign parallel test accounts redirected by process-global MORROW_MAIL_TEST_LOOPBACK_JSON.
+                            if t.contains("acct-s3-warm@example.test") {
+                                is_target_account = true;
+                                let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                            } else {
+                                let _ = wr
+                                    .write_all(format!("{tag} NO wrong account\r\n").as_bytes());
+                                let _ = wr.flush();
+                                break;
+                            }
+                        } else if !is_target_account {
+                            let _ = wr.write_all(format!("{tag} NO not logged in\r\n").as_bytes());
+                            let _ = wr.flush();
+                            break;
+                        } else if upper.contains(" LIST ") {
+                            let _ = wr.write_all(
+                                format!(
+                                    "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+                                     * LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"\r\n\
+                                     {tag} OK list\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("SELECT ") {
+                            current_folder = if upper.contains("ARCHIVE") {
+                                "Archive".to_owned()
+                            } else {
+                                "INBOX".to_owned()
+                            };
+                            events_srv
+                                .lock()
+                                .unwrap()
+                                .push(format!("SELECT:{current_folder}"));
+                            let exists = if current_folder == "INBOX" { 6 } else { 1 };
+                            let _ = wr.write_all(
+                                format!(
+                                    "* {exists} EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK select\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("UID SEARCH") {
+                            if current_folder == "INBOX" {
+                                let _ = wr.write_all(
+                                    format!("* SEARCH 101 102 103 104 105 106\r\n{tag} OK search\r\n")
+                                        .as_bytes(),
+                                );
+                            } else {
+                                let _ = wr.write_all(
+                                    format!("* SEARCH 201\r\n{tag} OK search\r\n").as_bytes(),
+                                );
+                            }
+                        } else if upper.contains("UID FETCH") && upper.contains("RFC822.SIZE)") {
+                            let _ = wr.write_all(format!("{tag} OK size\r\n").as_bytes());
+                        } else if upper.contains("UID FETCH") && upper.contains("BODY.PEEK[]") {
+                            let uid: i64 = upper
+                                .split("UID FETCH ")
+                                .nth(1)
+                                .and_then(|rest| rest.split_whitespace().next())
+                                .and_then(|tok| tok.parse().ok())
+                                .unwrap_or(0);
+                            events_srv
+                                .lock()
+                                .unwrap()
+                                .push(format!("BODY_PEEK:{uid}"));
+                            let raw = format!(
+                                "From: Alice <alice@example.test>\r\n\
+                                 To: user@example.test\r\n\
+                                 Subject: Warmed {uid}\r\n\
+                                 Content-Type: text/plain; charset=utf-8\r\n\r\n\
+                                 Body for {uid}\r\n"
+                            );
+                            let _ = wr.write_all(
+                                format!(
+                                    "* 1 FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{raw})\r\n{tag} OK fetch\r\n",
+                                    raw.len()
+                                )
+                                .as_bytes(),
+                            );
+                        } else if upper.contains("UID FETCH") {
+                            let _ = wr.write_all(format!("{tag} OK fetch\r\n").as_bytes());
+                        } else if upper.contains("LOGOUT") {
+                            let _ = wr.write_all(format!("* BYE\r\n{tag} OK logout\r\n").as_bytes());
+                            let _ = wr.flush();
+                            break;
+                        } else {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes());
+                        }
+                        let _ = wr.flush();
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_instant_open_imap_db(
+        dir.path(),
+        &mut effects,
+        "acct-s3-warm",
+        port,
+        "INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+           ('acct-s3-warm', 'Archive', 'Archive', 'archive', 77);
+         INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, from_addr, to_json, subject, snippet, text_body, html_body, body_complete, unread, is_draft, draft_pending, body_retry_blocked, date_iso, list_sort_ts) VALUES
+           ('m-101', 'acct-s3-warm', 'INBOX', 101, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S101', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T01:00:00Z', 1766365200000),
+           ('m-102', 'acct-s3-warm', 'INBOX', 102, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S102', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T02:00:00Z', 1766368800000),
+           ('m-103', 'acct-s3-warm', 'INBOX', 103, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S103', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T03:00:00Z', 1766372400000),
+           ('m-104', 'acct-s3-warm', 'INBOX', 104, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S104', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T04:00:00Z', 1766376000000),
+           ('m-105', 'acct-s3-warm', 'INBOX', 105, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S105', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T05:00:00Z', 1766379600000),
+           ('m-106', 'acct-s3-warm', 'INBOX', 106, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S106', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T06:00:00Z', 1766383200000),
+           ('m-201', 'acct-s3-warm', 'Archive', 201, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S201', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T00:00:00Z', 1766361600000);",
+    );
+
+    let core = LiveCore::new(dir.path().to_path_buf(), effects).unwrap();
+    let sub = core.reply(
+        Window::Main,
+        &json!({ "operation": "subscribe", "channel": "mail:bodyUpdated" }),
+    );
+    assert!(sub["value"]["subscriptionId"].is_u64(), "{sub}");
+    core.with_state(|state| {
+        let bg = state.bg_accounts.entry("acct-s3-warm".to_owned()).or_default();
+        bg.healthy = true;
+        bg.last_poll_at_ms = 0; // folder_due = true
+        bg.folder_cursor = 0;
+        bg.idle_requested_inbox = true;
+    });
+
+    let _ = super::handlers::run_background_sync_tick(&core);
+
+    let log = events.lock().unwrap().clone();
+    let archive_pos = log
+        .iter()
+        .position(|e| e == "SELECT:Archive")
+        .expect("expected Archive folder to be synced in tick");
+    let before_archive_fetches: Vec<String> = log[..archive_pos]
+        .iter()
+        .filter(|e| e.starts_with("BODY_PEEK:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        before_archive_fetches,
+        vec![
+            "BODY_PEEK:106",
+            "BODY_PEEK:105",
+            "BODY_PEEK:104",
+            "BODY_PEEK:103",
+        ],
+        "INBOX micro-warmup must fetch top 4 newest bodies before secondary Archive sync: {log:?}"
+    );
+
+    // Broadcasted mail:bodyUpdated events must remain availability-only (no embedded email payload).
+    let mut body_updated_ids = Vec::new();
+    for (_, evs) in core.drain_all_events() {
+        for ev in evs {
+            if ev["channel"] == "mail:bodyUpdated" {
+                assert!(
+                    ev["payload"].get("email").is_none(),
+                    "mail:bodyUpdated must be availability-only: {ev}"
+                );
+                assert_eq!(ev["payload"]["bodyComplete"], true, "{ev}");
+                assert_eq!(ev["payload"]["bodyWarning"], "", "{ev}");
+                if let Some(id) = ev["payload"]["emailId"].as_str() {
+                    body_updated_ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    for id in ["m-106", "m-105", "m-104", "m-103"] {
+        assert!(
+            body_updated_ids.iter().any(|seen| seen == id),
+            "expected mail:bodyUpdated for {id}, saw {body_updated_ids:?}"
+        );
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn instant_open_s3_list_from_cache_scope_switch_debounces_wake_and_respects_offline() {
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+    let srv = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let accept_count_c = Arc::clone(&accept_count_srv);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut rd = BufReader::new(stream.try_clone().unwrap());
+                        let mut wr = stream;
+                        let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                        let _ = wr.flush();
+                        let mut line = String::new();
+                        while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                            let t = line.trim();
+                            let tag = t.split_whitespace().next().unwrap_or("A001");
+                            let upper = t.to_ascii_uppercase();
+                            if upper.contains("CAPABILITY") {
+                                let _ = wr.write_all(
+                                    format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n")
+                                        .as_bytes(),
+                                );
+                            } else if upper.contains("LOGIN") {
+                                // Only count connections from this test's account, ignoring foreign parallel tests sharing MORROW_MAIL_TEST_LOOPBACK_JSON.
+                                if t.contains("acct-s3-deb@example.test") {
+                                    accept_count_c.fetch_add(1, Ordering::SeqCst);
+                                }
+                                let _ = wr.write_all(format!("{tag} NO offline test\r\n").as_bytes());
+                                let _ = wr.flush();
+                                break;
+                            } else {
+                                let _ = wr.write_all(format!("{tag} NO\r\n").as_bytes());
+                                let _ = wr.flush();
+                                break;
+                            }
+                            let _ = wr.flush();
+                            line.clear();
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_instant_open_imap_db(
+        dir.path(),
+        &mut effects,
+        "acct-s3-deb",
+        port,
+        "INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+           ('acct-s3-deb', 'Archive', 'Archive', 'archive', 77),
+           ('acct-s3-deb', 'Projects', 'Projects', '', 77),
+           ('acct-s3-deb', 'Trash', 'Trash', 'trash', 77);
+         INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, from_addr, to_json, subject, snippet, text_body, html_body, body_complete, unread, is_draft, draft_pending, body_retry_blocked, date_iso, list_sort_ts) VALUES
+           ('m-in-1', 'acct-s3-deb', 'INBOX', 1, 77, 'a@ex.test', '[\"u@ex.test\"]', 'In1', 's', 'full', '', 1, 0, 0, 0, 0, '2026-12-22T01:00:00Z', 1766365200000),
+           ('m-ar-1', 'acct-s3-deb', 'Archive', 2, 77, 'a@ex.test', '[\"u@ex.test\"]', 'Ar1', 's', '', '', 0, 1, 0, 0, 0, '2026-12-22T02:00:00Z', 1766368800000),
+           ('m-pr-1', 'acct-s3-deb', 'Projects', 3, 77, 'a@ex.test', '[\"u@ex.test\"]', 'Pr1', 's', '', '', 0, 1, 0, 0, 0, '2026-12-22T03:00:00Z', 1766372400000),
+           ('m-tr-1', 'acct-s3-deb', 'Trash', 4, 77, 'a@ex.test', '[\"u@ex.test\"]', 'Tr1', 's', '', '', 0, 1, 0, 0, 0, '2026-12-22T04:00:00Z', 1766376000000);",
+    );
+
+    let core = LiveCore::new(dir.path().to_path_buf(), effects).unwrap();
+    let far_future = u64::MAX / 4;
+    let reset_bg = |core: &LiveCore<TestEffects>, folder: &str| {
+        core.with_state(|state| {
+            state.active_scope = Some(("acct-s3-deb".to_owned(), folder.to_owned()));
+            let bg = state.bg_accounts.entry("acct-s3-deb".to_owned()).or_default();
+            bg.healthy = true;
+            bg.last_poll_at_ms = u64::MAX / 4;
+            bg.body_caught_up = true;
+            bg.next_body_fill_at_ms = far_future;
+        });
+    };
+
+    // 1. Offline: scope switch must NOT wake body fill and must do 0 network calls.
+    reset_bg(&core, "INBOX");
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": false } }),
+    );
+    accept_count.store(0, Ordering::SeqCst);
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "acct-s3-deb", "folderId": "Archive", "limit": 20, "offset": 0 }
+        }),
+    );
+    core.with_state(|state| {
+        let bg = &state.bg_accounts["acct-s3-deb"];
+        assert!(bg.body_caught_up, "offline scope switch must not wake body fill");
+        assert_eq!(bg.next_body_fill_at_ms, far_future);
+    });
+    assert!(super::handlers::run_background_sync_tick(&core).is_none());
+    assert_eq!(accept_count.load(Ordering::SeqCst), 0, "offline must make 0 network requests");
+
+    // 2. Online: switching to Trash (excluded) does NOT wake; switching to Archive DOES wake.
+    let _ = core.reply(
+        Window::Main,
+        &json!({ "channel": "mail:setOnline", "payload": { "online": true } }),
+    );
+    reset_bg(&core, "INBOX");
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "acct-s3-deb", "folderId": "Trash", "limit": 20, "offset": 0 }
+        }),
+    );
+    core.with_state(|state| {
+        let bg = &state.bg_accounts["acct-s3-deb"];
+        assert!(bg.body_caught_up, "Trash folder must not trigger scope warmup wake");
+    });
+
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "acct-s3-deb", "folderId": "Archive", "limit": 20, "offset": 0 }
+        }),
+    );
+    core.with_state(|state| {
+        let bg = &state.bg_accounts["acct-s3-deb"];
+        assert!(!bg.body_caught_up, "Archive switch must clear body_caught_up");
+        assert_eq!(bg.next_body_fill_at_ms, 0, "Archive switch must zero next_body_fill_at_ms");
+    });
+
+    // 3. Rapid switch within 400 ms must be debounced (no second wake).
+    reset_bg(&core, "Archive");
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "acct-s3-deb", "folderId": "Projects", "limit": 20, "offset": 0 }
+        }),
+    );
+    core.with_state(|state| {
+        let bg = &state.bg_accounts["acct-s3-deb"];
+        assert!(bg.body_caught_up, "rapid switch within 400ms must be debounced");
+        assert_eq!(bg.next_body_fill_at_ms, far_future);
+    });
+
+    // 4. After >= 400 ms, switching scope wakes again.
+    std::thread::sleep(Duration::from_millis(450));
+    let _ = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": { "accountId": "acct-s3-deb", "folderId": "Archive", "limit": 20, "offset": 0 }
+        }),
+    );
+    core.with_state(|state| {
+        let bg = &state.bg_accounts["acct-s3-deb"];
+        assert!(!bg.body_caught_up, "switch after >=400ms must wake again");
+        assert_eq!(bg.next_body_fill_at_ms, 0);
+    });
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().unwrap();
+}
+
+#[test]
+fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    };
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct PreemptSync {
+        warmup_started: bool,
+        archive_synced: bool,
+        fg_entered: bool,
+        bg_done: bool,
+        bg_fetches: usize,
+        stop: bool,
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _loopback_guard = acquire_action_loopback_guard(port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let sync_state = Arc::new((Mutex::new(PreemptSync::default()), Condvar::new()));
+    let sync_srv = Arc::clone(&sync_state);
+
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let stop_conn = Arc::clone(&stop_srv);
+                    let sync_c = Arc::clone(&sync_srv);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                        let mut rd = BufReader::new(stream.try_clone().unwrap());
+                        let mut wr = stream;
+                        let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
+                        let _ = wr.flush();
+                        let mut line = String::new();
+                        let mut current_folder = String::new();
+                        let mut is_target_account = false;
+                        while !stop_conn.load(Ordering::SeqCst)
+                            && rd.read_line(&mut line).unwrap_or(0) > 0
+                        {
+                            let t = line.trim();
+                            let tag = t.split_whitespace().next().unwrap_or("A001");
+                            let upper = t.to_ascii_uppercase();
+                            if upper.contains("CAPABILITY") {
+                                let _ = wr.write_all(
+                                    format!("* CAPABILITY IMAP4rev1\r\n{tag} OK cap\r\n")
+                                        .as_bytes(),
+                                );
+                            } else if upper.contains("LOGIN") {
+                                // Ignore foreign parallel test accounts redirected by process-global MORROW_MAIL_TEST_LOOPBACK_JSON.
+                                if t.contains("acct-s3-fg@example.test") {
+                                    is_target_account = true;
+                                    let _ = wr.write_all(format!("{tag} OK login\r\n").as_bytes());
+                                } else {
+                                    let _ = wr.write_all(
+                                        format!("{tag} NO wrong account\r\n").as_bytes(),
+                                    );
+                                    let _ = wr.flush();
+                                    break;
+                                }
+                            } else if !is_target_account {
+                                let _ = wr
+                                    .write_all(format!("{tag} NO not logged in\r\n").as_bytes());
+                                let _ = wr.flush();
+                                break;
+                            } else if upper.contains(" LIST ") {
+                                let _ = wr.write_all(
+                                    format!(
+                                        "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+                                         * LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"\r\n\
+                                         {tag} OK list\r\n"
+                                    )
+                                    .as_bytes(),
+                                );
+                            } else if upper.contains("SELECT ") {
+                                current_folder = if upper.contains("ARCHIVE") {
+                                    let (lk, cv) = &*sync_c;
+                                    let mut st = lk.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.archive_synced = true;
+                                    cv.notify_all();
+                                    "Archive".to_owned()
+                                } else {
+                                    "INBOX".to_owned()
+                                };
+                                let _ = wr.write_all(
+                                    format!(
+                                        "* 7 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK select\r\n"
+                                    )
+                                    .as_bytes(),
+                                );
+                            } else if upper.contains("UID SEARCH") {
+                                if current_folder == "INBOX" {
+                                    let _ = wr.write_all(
+                                        format!(
+                                            "* SEARCH 101 102 103 104 105 106 301\r\n{tag} OK search\r\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                } else {
+                                    let _ = wr.write_all(
+                                        format!("* SEARCH 201\r\n{tag} OK search\r\n").as_bytes(),
+                                    );
+                                }
+                            } else if upper.contains("UID FETCH") && upper.contains("RFC822.SIZE)")
+                            {
+                                let _ = wr.write_all(format!("{tag} OK size\r\n").as_bytes());
+                            } else if upper.contains("UID FETCH") && upper.contains("BODY.PEEK[]") {
+                                let uid: i64 = upper
+                                    .split("UID FETCH ")
+                                    .nth(1)
+                                    .and_then(|rest| rest.split_whitespace().next())
+                                    .and_then(|tok| tok.parse().ok())
+                                    .unwrap_or(0);
+                                let (lk, cv) = &*sync_c;
+                                if uid != 301 {
+                                    let mut st = lk.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.bg_fetches += 1;
+                                    st.warmup_started = true;
+                                    cv.notify_all();
+                                    // Hold the 1st warmup item deterministically until foreground mail:openEmail is actively fetching.
+                                    let _ = cv.wait_timeout_while(
+                                        st,
+                                        Duration::from_secs(15),
+                                        |s| !s.fg_entered && !s.stop,
+                                    );
+                                } else {
+                                    let mut st = lk.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.fg_entered = true;
+                                    cv.notify_all();
+                                    // Keep foreground open active until bg_handle finishes yielding after item 1.
+                                    let _ = cv.wait_timeout_while(
+                                        st,
+                                        Duration::from_secs(15),
+                                        |s| !s.bg_done && !s.stop,
+                                    );
+                                }
+                                let raw = format!(
+                                    "From: Alice <alice@example.test>\r\n\
+                                     To: user@example.test\r\n\
+                                     Subject: Msg {uid}\r\n\
+                                     Content-Type: text/plain; charset=utf-8\r\n\r\n\
+                                     Full body {uid}\r\n"
+                                );
+                                let _ = wr.write_all(
+                                    format!(
+                                        "* 1 FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{raw})\r\n{tag} OK fetch\r\n",
+                                        raw.len()
+                                    )
+                                    .as_bytes(),
+                                );
+                            } else if upper.contains("UID FETCH") {
+                                let _ = wr.write_all(format!("{tag} OK fetch\r\n").as_bytes());
+                            } else if upper.contains("LOGOUT") {
+                                let _ =
+                                    wr.write_all(format!("* BYE\r\n{tag} OK logout\r\n").as_bytes());
+                                let _ = wr.flush();
+                                break;
+                            } else {
+                                let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes());
+                            }
+                            let _ = wr.flush();
+                            line.clear();
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = temp_profile();
+    let mut effects = TestEffects::default();
+    seed_instant_open_imap_db(
+        dir.path(),
+        &mut effects,
+        "acct-s3-fg",
+        port,
+        "INSERT INTO folders (account_id, path, name, well_known, uid_validity) VALUES
+           ('acct-s3-fg', 'Archive', 'Archive', 'archive', 77);
+         INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, from_addr, to_json, subject, snippet, text_body, html_body, body_complete, unread, is_draft, draft_pending, body_retry_blocked, date_iso, list_sort_ts) VALUES
+           ('m-101', 'acct-s3-fg', 'INBOX', 101, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S101', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T01:00:00Z', 1766365200000),
+           ('m-102', 'acct-s3-fg', 'INBOX', 102, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S102', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T02:00:00Z', 1766368800000),
+           ('m-103', 'acct-s3-fg', 'INBOX', 103, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S103', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T03:00:00Z', 1766372400000),
+           ('m-104', 'acct-s3-fg', 'INBOX', 104, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S104', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T04:00:00Z', 1766376000000),
+           ('m-105', 'acct-s3-fg', 'INBOX', 105, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S105', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T05:00:00Z', 1766379600000),
+           ('m-106', 'acct-s3-fg', 'INBOX', 106, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S106', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T06:00:00Z', 1766383200000),
+           ('m-fg',  'acct-s3-fg', 'INBOX', 301, 77, 'a@ex.test', '[\"u@ex.test\"]', 'FG',   'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T00:30:00Z', 1766363400000),
+           ('m-201', 'acct-s3-fg', 'Archive', 201, 77, 'a@ex.test', '[\"u@ex.test\"]', 'S201', 'snip', '', '', 0, 1, 0, 0, 0, '2026-12-22T00:00:00Z', 1766361600000);",
+    );
+
+    let core = Arc::new(LiveCore::new(dir.path().to_path_buf(), effects).unwrap());
+    core.with_state(|state| {
+        let bg = state.bg_accounts.entry("acct-s3-fg".to_owned()).or_default();
+        bg.healthy = true;
+        bg.last_poll_at_ms = 0;
+        bg.folder_cursor = 0;
+        bg.idle_requested_inbox = true;
+    });
+
+    let bg_core = Arc::clone(&core);
+    let sync_bg = Arc::clone(&sync_state);
+    let bg_handle = std::thread::spawn(move || {
+        let _ = super::handlers::run_background_sync_tick(&bg_core);
+        let (lk, cv) = &*sync_bg;
+        let mut st = lk.lock().unwrap_or_else(|p| p.into_inner());
+        let fetches = st.bg_fetches;
+        st.bg_done = true;
+        cv.notify_all();
+        fetches
+    });
+
+    // Wait deterministically until post-INBOX micro-warmup begins (before Archive is synced).
+    {
+        let (lk, cv) = &*sync_state;
+        let st = lk.lock().unwrap_or_else(|p| p.into_inner());
+        let (st, _) = cv
+            .wait_timeout_while(st, Duration::from_secs(15), |s| !s.warmup_started)
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(
+            st.warmup_started,
+            "expected post-INBOX micro-warmup to start"
+        );
+        assert!(
+            !st.archive_synced,
+            "micro-warmup must start before secondary Archive sync"
+        );
+    }
+
+    // Foreground mail:openEmail must preempt and complete immediately, and micro-warmup must yield.
+    let fg_reply = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:openEmail",
+            "payload": {
+                "emailId": "m-fg",
+                "accountId": "acct-s3-fg",
+                "includeThread": false
+            }
+        }),
+    );
+    assert_eq!(fg_reply["value"]["success"], true, "{fg_reply}");
+    assert_eq!(fg_reply["value"]["data"]["email"]["bodyComplete"], true, "{fg_reply}");
+
+    let fetches_on_yield = bg_handle.join().unwrap();
+    assert_eq!(
+        fetches_on_yield,
+        1,
+        "micro-warmup must yield immediately after item 1 on foreground mail:openEmail"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    {
+        let (lk, cv) = &*sync_state;
+        let mut st = lk.lock().unwrap_or_else(|p| p.into_inner());
+        st.stop = true;
+        cv.notify_all();
+    }
+    srv.join().unwrap();
+}
+
+#[test]
+fn w2_rust_b_sqlite_attachment_filename_search_and_kind_filter() {
+    let dir = temp_profile();
+    {
+        let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('acct-att', 'me@example.invalid', 'Me', 'custom', 'Me');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-att', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL, date_source TEXT DEFAULT 'header',
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]',
+               has_body INTEGER DEFAULT 1
+             );
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));",
+        )
+        .unwrap();
+
+        let rows: &[(&str, &str, &str, i64, i64, &str)] = &[
+            (
+                "m-pdf",
+                "Fwd: Saturday",
+                "Attached!",
+                1780000000700,
+                1,
+                r#"[{"id":"1","filename":"booking-88412.pdf","mimeType":"application/pdf","disposition":"attachment"},{"id":"2","filename":"sig-logo.png","mimeType":"image/png","contentId":"sig@ex.test"}]"#,
+            ),
+            (
+                "m-csv",
+                "Re: Updates",
+                "See attached",
+                1780000000600,
+                1,
+                r#"[{"id":"1","filename":"Schedule-V3.CSV","mimeType":"text/csv"}]"#,
+            ),
+            (
+                "m-zip",
+                "Bundle",
+                "Here is the archive",
+                1780000000500,
+                1,
+                r#"[{"id":"1","filename":"assets-2026.zip","mimeType":"application/zip"}]"#,
+            ),
+            (
+                "m-doc",
+                "Contract",
+                "Draft inside",
+                1780000000400,
+                1,
+                r#"[{"id":"1","filename":"agreement.docx","mimeType":"application/vnd.openxmlformats-officedocument.wordprocessingml.document"}]"#,
+            ),
+            (
+                "m-img",
+                "Photo",
+                "Look at this",
+                1780000000300,
+                1,
+                r#"[{"id":"1","filename":"trip-photo.JPG","mimeType":"image/jpeg","disposition":"attachment"}]"#,
+            ),
+            (
+                "m-inline-only",
+                "Newsletter",
+                "Hi there",
+                1780000000200,
+                1,
+                r#"[{"id":"1","filename":"banner-cid.png","mimeType":"image/png","contentId":"banner@cid","disposition":"inline"},{"id":"2","filename":"pixel.gif","mimeType":"image/gif","disposition":"inline"}]"#,
+            ),
+            (
+                "m-none",
+                "Plain",
+                "Nothing attached",
+                1780000000100,
+                0,
+                "[]",
+            ),
+        ];
+
+        for &(id, subj, body, ts, has_att, att_json) in rows {
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, text_body, attachments_json)
+                 VALUES (?1, 'acct-att', 'INBOX', ?2, ?3, 'sender@example.invalid', '2026-07-10T10:00:00Z', ?4, ?5, ?3, ?6)",
+                rusqlite::params![id, subj, body, ts, has_att, att_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES (?1, ?2, 'sender@example.invalid', ?3)",
+                rusqlite::params![id, subj, body],
+            )
+            .unwrap();
+            for term in morrow_sqlite_fts::index_terms_with_cjk_substrings(subj) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO message_fts (term, message_id, field) VALUES (?1, ?2, 'subject')",
+                    rusqlite::params![term, id],
+                )
+                .unwrap();
+            }
+            for term in morrow_sqlite_fts::index_terms_with_cjk_substrings(body) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO message_fts (term, message_id, field) VALUES (?1, ?2, 'body')",
+                    rusqlite::params![term, id],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // 1. mail:searchLocal matches case-insensitive attachment filename substring even when FTS is complete.
+    let pdf_hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "accountId": "acct-att",
+                "query": "BOOKING-88412",
+                "includeSearchPreview": true
+            }
+        }),
+    );
+    assert_eq!(pdf_hit["value"]["success"], true, "{pdf_hit}");
+    let pdf_rows = pdf_hit["value"]["data"].as_array().unwrap();
+    assert_eq!(pdf_rows.len(), 1, "expected m-pdf hit: {pdf_hit}");
+    assert_eq!(pdf_rows[0]["id"], "m-pdf");
+    assert_eq!(
+        pdf_rows[0]["matchedAttachments"],
+        json!(["booking-88412.pdf"])
+    );
+    assert_eq!(pdf_rows[0]["searchPreview"]["field"], "attachment");
+    assert_eq!(pdf_rows[0]["searchPreview"]["text"], "booking-88412.pdf");
+
+    // Mid-token substring match on extension + digits.
+    let mid_hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "acct-att", "query": "88412.pdf" }
+        }),
+    );
+    assert_eq!(mid_hit["value"]["data"].as_array().unwrap().len(), 1);
+    assert_eq!(mid_hit["value"]["data"][0]["id"], "m-pdf");
+
+    // Inline CID / inline signature images must NOT match attachment filename search.
+    let cid_miss = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "acct-att", "query": "sig-logo" }
+        }),
+    );
+    assert_eq!(cid_miss["value"]["data"].as_array().unwrap().len(), 0);
+    let banner_miss = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": { "accountId": "acct-att", "query": "banner-cid" }
+        }),
+    );
+    assert_eq!(banner_miss["value"]["data"].as_array().unwrap().len(), 0);
+
+    // 2. mail:listFromCache attachmentKind filtering + filter_key cache isolation + inline CID exclusion.
+    for (kind, expected_id) in [
+        ("pdf", "m-pdf"),
+        ("spreadsheets", "m-csv"),
+        ("zip", "m-zip"),
+        ("documents", "m-doc"),
+        ("images", "m-img"),
+    ] {
+        let resp = core.reply(
+            Window::Main,
+            &json!({
+                "channel": "mail:listFromCache",
+                "payload": {
+                    "accountId": "acct-att",
+                    "folderId": "INBOX",
+                    "filterAttachments": true,
+                    "attachmentKind": kind,
+                    "limit": 50,
+                    "offset": 0
+                }
+            }),
+        );
+        assert_eq!(resp["value"]["success"], true, "kind={kind}: {resp}");
+        assert_eq!(
+            resp["value"]["data"]["total"], 1,
+            "kind={kind} should return 1 row (no cache leak / no inline CID): {resp}"
+        );
+        assert_eq!(
+            resp["value"]["data"]["emails"][0]["id"], expected_id,
+            "kind={kind}: {resp}"
+        );
+    }
+
+    // filterAttachments without kind excludes inline-only CID message.
+    let all_att = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-att",
+                "folderId": "INBOX",
+                "filterAttachments": true,
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(all_att["value"]["data"]["total"], 5, "{all_att}");
+
+    // 3. mail:listFromCache listFilter matches attachment filename and returns matchedAttachments.
+    let lf_hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-att",
+                "folderId": "INBOX",
+                "listFilter": "schedule-v3",
+                "limit": 50,
+                "offset": 0
+            }
+        }),
+    );
+    assert_eq!(lf_hit["value"]["data"]["total"], 1, "{lf_hit}");
+    assert_eq!(lf_hit["value"]["data"]["emails"][0]["id"], "m-csv");
+    assert_eq!(
+        lf_hit["value"]["data"]["emails"][0]["matchedAttachments"],
+        json!(["Schedule-V3.CSV"])
+    );
+
+    // 4. mail:searchLocal respects attachmentKind filter.
+    let search_kind = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "accountId": "acct-att",
+                "query": "attached",
+                "attachmentKind": "spreadsheets"
+            }
+        }),
+    );
+    let sk_rows = search_kind["value"]["data"].as_array().unwrap();
+    assert_eq!(sk_rows.len(), 1, "{search_kind}");
+    assert_eq!(sk_rows[0]["id"], "m-csv");
+}
+
+#[test]
+fn w2_rust_b_local_folders_attachment_filename_search_and_kind_filter() {
+    let dir = temp_profile();
+    seed_synthetic_db(dir.path());
+    {
+        let ldb = Connection::open(dir.path().join(super::LOCAL_FOLDERS_DB)).unwrap();
+        ldb.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE folders (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, system INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO folders VALUES ('local-folder:archive', 'Archive', NULL, 1);
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, folder_id TEXT NOT NULL, info TEXT NOT NULL, info_sha TEXT NOT NULL,
+               body TEXT NOT NULL, body_sha TEXT NOT NULL, raw BLOB NOT NULL, raw_sha TEXT NOT NULL,
+               raw_size INTEGER NOT NULL, unread INTEGER NOT NULL, starred INTEGER NOT NULL,
+               sort_ts INTEGER NOT NULL, created_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+
+        let entries: &[(&str, Value, &str, i64)] = &[
+            (
+                "loc-pdf",
+                json!({
+                    "subject": "Fwd: Hotel",
+                    "from": "stay@example.invalid",
+                    "date": "2026-07-10T10:00:00Z",
+                    "snippet": "Attached",
+                    "hasAttachments": true,
+                    "attachments": [
+                        { "id": "a1", "filename": "booking-88412.pdf", "mimeType": "application/pdf" },
+                        { "id": "a2", "filename": "sig-logo.png", "mimeType": "image/png", "contentId": "sig@cid" }
+                    ]
+                }),
+                "Attached!",
+                1783677600500,
+            ),
+            (
+                "loc-csv",
+                json!({
+                    "subject": "Re: Updates",
+                    "from": "team@example.invalid",
+                    "date": "2026-07-10T09:00:00Z",
+                    "snippet": "See attached",
+                    "hasAttachments": true,
+                    "attachments": [
+                        { "id": "a1", "filename": "schedule-v3.csv", "mimeType": "text/csv" }
+                    ]
+                }),
+                "See attached",
+                1783677600400,
+            ),
+            (
+                "loc-img",
+                json!({
+                    "subject": "Vacation",
+                    "from": "friend@example.invalid",
+                    "date": "2026-07-10T08:00:00Z",
+                    "snippet": "Photos",
+                    "hasAttachments": true,
+                    "attachments": [
+                        { "id": "a1", "filename": "sunset.png", "mimeType": "image/png", "disposition": "attachment" }
+                    ]
+                }),
+                "Nice view",
+                1783677600300,
+            ),
+            (
+                "loc-inline",
+                json!({
+                    "subject": "Digest",
+                    "from": "news@example.invalid",
+                    "date": "2026-07-10T07:00:00Z",
+                    "snippet": "Hello",
+                    "hasAttachments": true,
+                    "attachments": [
+                        { "id": "a1", "filename": "banner-cid.png", "mimeType": "image/png", "contentId": "b@cid", "disposition": "inline" }
+                    ]
+                }),
+                "Hello world",
+                1783677600200,
+            ),
+        ];
+
+        for (id, info, body_text, ts) in entries {
+            let body = json!({ "textBody": body_text }).to_string();
+            let raw = b"Subject: Raw\r\n\r\nRaw";
+            ldb.execute(
+                "INSERT INTO messages VALUES (?1, 'local-folder:archive', ?2, 's', ?3, 's', ?4, 's', ?5, 0, 0, ?6, ?6)",
+                rusqlite::params![id, info.to_string(), body, raw.as_slice(), raw.len() as i64, ts],
+            )
+            .unwrap();
+        }
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // Local Folders search matches attachment filename case-insensitively with Attachment preview.
+    let hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "query": "SCHEDULE-V3.CSV",
+                "includeSearchPreview": true
+            }
+        }),
+    );
+    let rows = hit["value"]["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{hit}");
+    assert_eq!(rows[0]["id"], "loc-csv");
+    assert_eq!(rows[0]["matchedAttachments"], json!(["schedule-v3.csv"]));
+    assert_eq!(rows[0]["searchPreview"]["field"], "attachment");
+    assert_eq!(rows[0]["searchPreview"]["text"], "schedule-v3.csv");
+
+    // Inline CID image is NOT matched by Local Folders filename search.
+    let miss = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "query": "banner-cid"
+            }
+        }),
+    );
+    assert_eq!(miss["value"]["data"].as_array().unwrap().len(), 0);
+
+    // Local Folders listFromCache supports attachmentKind & excludes inline CID images.
+    let img_list = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "folderId": "local-folder:archive",
+                "filterAttachments": true,
+                "attachmentKind": "images",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(img_list["value"]["data"]["total"], 1, "{img_list}");
+    assert_eq!(img_list["value"]["data"]["emails"][0]["id"], "loc-img");
+
+    let pdf_list = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "folderId": "local-folder:archive",
+                "attachmentKind": "pdf",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(pdf_list["value"]["data"]["total"], 1, "{pdf_list}");
+    assert_eq!(pdf_list["value"]["data"]["emails"][0]["id"], "loc-pdf");
+
+    // Local Folders listFilter matches attachment filename.
+    let lf_hit = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "__morrow_local__",
+                "folderId": "local-folder:archive",
+                "listFilter": "88412",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(lf_hit["value"]["data"]["total"], 1, "{lf_hit}");
+    assert_eq!(lf_hit["value"]["data"]["emails"][0]["id"], "loc-pdf");
+    assert_eq!(
+        lf_hit["value"]["data"]["emails"][0]["matchedAttachments"],
+        json!(["booking-88412.pdf"])
+    );
+}
+
+#[test]
+fn w2_rust_b_attachment_kind_validation_and_inline_pdf_preserved() {
+    let dir = temp_profile();
+    {
+        let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('acct-v', 'me@example.invalid', 'Me', 'custom', 'Me');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-v', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', date_iso TEXT NOT NULL,
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 1,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]'
+             );
+             INSERT INTO messages (id, account_id, folder_path, subject, snippet, from_addr, date_iso, list_sort_ts, has_attachments, text_body, attachments_json)
+             VALUES ('m-apple-pdf', 'acct-v', 'INBOX', 'Ticket', 'See below', 'air@example.invalid', '2026-07-10T10:00:00Z', 1780000000100, 1, 'See below',
+                     '[{\"id\":\"1\",\"filename\":\"boarding-pass.pdf\",\"mimeType\":\"application/pdf\",\"disposition\":\"inline\"}]');",
+        )
+        .unwrap();
+    }
+
+    let core = LiveCore::new(dir.path().to_owned(), TestEffects::default()).unwrap();
+
+    // Apple Mail inline PDF (without contentId) must remain matched as pdf.
+    let ok = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-v",
+                "folderId": "INBOX",
+                "attachmentKind": "pdf",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(ok["value"]["success"], true, "{ok}");
+    assert_eq!(ok["value"]["data"]["total"], 1, "{ok}");
+    assert_eq!(ok["value"]["data"]["emails"][0]["id"], "m-apple-pdf");
+
+    // Invalid attachmentKind returns structured error envelope.
+    let bad = core.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:listFromCache",
+            "payload": {
+                "accountId": "acct-v",
+                "folderId": "INBOX",
+                "attachmentKind": "not-a-valid-kind",
+                "limit": 50
+            }
+        }),
+    );
+    assert_eq!(bad["value"]["success"], false, "{bad}");
+}
+
+#[test]
+fn w2_rust_b_search_local_attachment_filter_not_dropped_by_limit() {
+    // 1) FTS-complete path: newer non-PDF subject hits must not crowd out older PDF hits under small limit.
+    let dir_fts = temp_profile();
+    {
+        let conn = Connection::open(dir_fts.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('acct-lim', 'me@example.invalid', 'Me', 'custom', 'Me');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-lim', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL, date_source TEXT DEFAULT 'header',
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]',
+               has_body INTEGER DEFAULT 1
+             );
+             CREATE TABLE message_fts_doc (message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, sender TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE message_fts (term TEXT NOT NULL, message_id TEXT NOT NULL, field TEXT NOT NULL, PRIMARY KEY (term, message_id, field));",
+        )
+        .unwrap();
+
+        let rows = [
+            ("m-new-1", "Quarterly sync 1", "No file", 1780000000900_i64, 0_i64, "[]", true, false),
+            ("m-new-2", "Quarterly sync 2", "No file", 1780000000800_i64, 0_i64, "[]", true, false),
+            (
+                "m-new-3",
+                "Quarterly sync 3",
+                "Has txt only",
+                1780000000700_i64,
+                1_i64,
+                r#"[{"id":"1","filename":"notes.txt","mimeType":"text/plain"}]"#,
+                true,
+                false,
+            ),
+            (
+                "m-pdf-body",
+                "Older update",
+                "See quarterly figures in body",
+                1780000000200_i64,
+                1_i64,
+                r#"[{"id":"1","filename":"summary.pdf","mimeType":"application/pdf"}]"#,
+                false,
+                true,
+            ),
+            (
+                "m-pdf-name",
+                "Archive drop",
+                "Attached",
+                1780000000100_i64,
+                1_i64,
+                r#"[{"id":"1","filename":"quarterly-report.pdf","mimeType":"application/pdf"}]"#,
+                false,
+                false,
+            ),
+        ];
+        for (id, subj, body, ts, has_att, att_json, fts_subj, fts_body) in rows {
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, snippet, from_addr, from_address, from_display_name, date_iso, list_sort_ts, has_attachments, text_body, attachments_json)
+                 VALUES (?1, 'acct-lim', 'INBOX', ?2, ?3, 'Boss <boss@example.invalid>', 'boss@example.invalid', 'Boss', '2026-07-10T10:00:00Z', ?4, ?5, ?3, ?6)",
+                rusqlite::params![id, subj, body, ts, has_att, att_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_fts_doc (message_id, subject, sender, body) VALUES (?1, ?2, 'boss@example.invalid', ?3)",
+                rusqlite::params![id, subj, body],
+            )
+            .unwrap();
+            if fts_subj {
+                conn.execute(
+                    "INSERT INTO message_fts (term, message_id, field) VALUES ('quarterly', ?1, 'subject')",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+            }
+            if fts_body {
+                conn.execute(
+                    "INSERT INTO message_fts (term, message_id, field) VALUES ('quarterly', ?1, 'body')",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    let core_fts = LiveCore::new(dir_fts.path().to_owned(), TestEffects::default()).unwrap();
+    let res_fts = core_fts.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "query": "quarterly",
+                "accountId": "acct-lim",
+                "attachmentKind": "pdf",
+                "limit": 2
+            }
+        }),
+    );
+    assert_eq!(res_fts["value"]["success"], true, "{res_fts}");
+    let mut fts_ids: Vec<&str> = res_fts["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    fts_ids.sort_unstable();
+    assert_eq!(fts_ids, vec!["m-pdf-body", "m-pdf-name"], "{res_fts}");
+
+    // 2) LIKE-fallback path (no FTS tables): newer non-PDF hits must not crowd out older PDF hits under limit=2.
+    let dir_like = temp_profile();
+    {
+        let conn = Connection::open(dir_like.path().join(MAIL_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, label TEXT, profile TEXT, display_name TEXT);
+             INSERT INTO accounts VALUES ('acct-lim', 'me@example.invalid', 'Me', 'custom', 'Me');
+             CREATE TABLE folders (account_id TEXT, path TEXT, name TEXT, well_known TEXT);
+             INSERT INTO folders VALUES ('acct-lim', 'INBOX', 'Inbox', 'inbox');
+             CREATE TABLE messages (
+               id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL,
+               subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+               from_addr TEXT NOT NULL DEFAULT '', from_address TEXT, from_display_name TEXT,
+               date_iso TEXT NOT NULL, date_source TEXT DEFAULT 'header',
+               list_sort_ts INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1,
+               starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0,
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               text_body TEXT, html_body TEXT, body_complete INTEGER NOT NULL DEFAULT 1,
+               body_warning TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+               to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]',
+               bcc_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]',
+               has_body INTEGER DEFAULT 1
+             );",
+        )
+        .unwrap();
+
+        let rows: &[(&str, &str, &str, i64, i64, &str)] = &[
+            ("m-new-1", "Quarterly sync 1", "No file", 1780000000900, 0, "[]"),
+            ("m-new-2", "Quarterly sync 2", "No file", 1780000000800, 0, "[]"),
+            (
+                "m-new-3",
+                "Quarterly sync 3",
+                "Has txt only",
+                1780000000700,
+                1,
+                r#"[{"id":"1","filename":"notes.txt","mimeType":"text/plain"}]"#,
+            ),
+            (
+                "m-pdf-body",
+                "Older update",
+                "See quarterly figures in body",
+                1780000000200,
+                1,
+                r#"[{"id":"1","filename":"summary.pdf","mimeType":"application/pdf"}]"#,
+            ),
+            (
+                "m-pdf-name",
+                "Archive drop",
+                "Attached",
+                1780000000100,
+                1,
+                r#"[{"id":"1","filename":"quarterly-report.pdf","mimeType":"application/pdf"}]"#,
+            ),
+        ];
+        for (id, subj, body, ts, has_att, att_json) in rows {
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_path, subject, snippet, from_addr, from_address, from_display_name, date_iso, list_sort_ts, has_attachments, text_body, attachments_json)
+                 VALUES (?1, 'acct-lim', 'INBOX', ?2, ?3, 'Boss <boss@example.invalid>', 'boss@example.invalid', 'Boss', '2026-07-10T10:00:00Z', ?4, ?5, ?3, ?6)",
+                rusqlite::params![id, subj, body, ts, has_att, att_json],
+            )
+            .unwrap();
+        }
+    }
+
+    let core_like = LiveCore::new(dir_like.path().to_owned(), TestEffects::default()).unwrap();
+    let res_like = core_like.reply(
+        Window::Main,
+        &json!({
+            "channel": "mail:searchLocal",
+            "payload": {
+                "query": "quarterly",
+                "accountId": "acct-lim",
+                "attachmentKind": "pdf",
+                "limit": 2
+            }
+        }),
+    );
+    assert_eq!(res_like["value"]["success"], true, "{res_like}");
+    let mut like_ids: Vec<&str> = res_like["value"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    like_ids.sort_unstable();
+    assert_eq!(like_ids, vec!["m-pdf-body", "m-pdf-name"], "{res_like}");
+}
+
+#[test]
+fn ics_preview_over_256_kib_reports_ics_limit_error() {
+    let oversized = vec![b'A'; morrow_attachment_store::preview::ICS_MAX_BYTES + 1];
+    let expected_msg = "This calendar file exceeds the 256 KiB preview limit.";
+
+    // 1. Direct bytes preview path must preserve the 256 KiB ICS limit message.
+    let direct_err = super::db::preview_attachment_bytes(
+        "invite.ics",
+        Some("text/calendar"),
+        &oversized,
+        false,
+    )
+    .expect_err("oversized .ics bytes must return too-large error");
+    assert_eq!(direct_err["error"]["code"], "too-large", "{direct_err}");
+    assert_eq!(direct_err["error"]["message"], expected_msg, "{direct_err}");
+
+    // 2. DB-backed attachment_bytes path must also report the 256 KiB ICS limit message.
+    let dir = temp_profile();
+    let conn = Connection::open(dir.path().join(MAIL_DB)).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE messages (
+           id TEXT PRIMARY KEY,
+           account_id TEXT NOT NULL,
+           attachments_json TEXT NOT NULL DEFAULT '[]'
+         );
+         CREATE TABLE attachment_bytes (
+           account_id TEXT NOT NULL,
+           email_id TEXT NOT NULL,
+           attachment_id TEXT NOT NULL,
+           data BLOB NOT NULL
+         );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (id, account_id, attachments_json) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            "msg-ics-big",
+            "acct-ics",
+            r#"[{"id":"att-ics-1","filename":"invite.ics","mimeType":"text/calendar"}]"#
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO attachment_bytes (account_id, email_id, attachment_id, data) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params!["acct-ics", "msg-ics-big", "att-ics-1", &oversized],
+    )
+    .unwrap();
+
+    let db_err = super::db::handle_preview_attachment_data_with_db(
+        &conn,
+        None,
+        &json!({
+            "accountId": "acct-ics",
+            "emailId": "msg-ics-big",
+            "attachmentId": "att-ics-1",
+            "filename": "invite.ics"
+        }),
+    )
+    .expect_err("oversized .ics in attachment_bytes must return too-large error");
+    assert_eq!(db_err["error"]["code"], "too-large", "{db_err}");
+    assert_eq!(db_err["error"]["message"], expected_msg, "{db_err}");
+}

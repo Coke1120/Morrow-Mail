@@ -9,10 +9,8 @@ use std::{
 };
 
 use morrow_attachment_store::{
-    eml_preview, filename, fs_nofollow, preview, requests,
-    save_list::TransferBudget,
-    saved_location::FileIdentity,
-    store, zip_pack, FILE_BYTES,
+    eml_preview, filename, fs_nofollow, preview, requests, save_list::TransferBudget,
+    saved_location::FileIdentity, store, zip_pack, FILE_BYTES,
 };
 use morrow_ipc_dispatcher::spoke::SpokeHost;
 use regex::Regex;
@@ -585,12 +583,11 @@ fn first_recipient_text(info: &Map<String, Value>) -> String {
     }
 }
 
-fn has_attachments_flag(info: &Map<String, Value>) -> bool {
+fn has_non_inline_attachments(info: &Map<String, Value>, att_slice: &[Value]) -> bool {
+    if !att_slice.is_empty() {
+        return !db::attachments_slice_is_only_inline(att_slice);
+    }
     info.get("hasAttachments").and_then(Value::as_bool) == Some(true)
-        || info
-            .get("attachments")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
 }
 
 fn info_str<'a>(info: &'a Map<String, Value>, key: &str) -> &'a str {
@@ -614,6 +611,8 @@ pub(crate) fn handle_local_list_from_cache(
         sort_direction: Option<String>,
         filter_unread: Option<bool>,
         filter_attachments: Option<bool>,
+        #[serde(default, alias = "attachment_kind")]
+        attachment_kind: Option<String>,
         list_filter: Option<String>,
         reveal_id: Option<String>,
     }
@@ -668,6 +667,8 @@ pub(crate) fn handle_local_list_from_cache(
         .filter(|s| !s.is_empty())
         .map(fold_nfc_lower);
     let filter_attachments = query.filter_attachments == Some(true);
+    let attachment_kind = db::parse_attachment_kind(query.attachment_kind.as_deref())
+        .map_err(|msg| error_envelope("invalid_list", msg))?;
 
     struct Entry {
         id: String,
@@ -690,10 +691,24 @@ pub(crate) fn handle_local_list_from_cache(
         let unread: i64 = r.get(2).unwrap_or(0);
         let starred: i64 = r.get(3).unwrap_or(0);
         let sort_ts: i64 = r.get(4).unwrap_or(0);
-        let (projected, info) =
+        let (mut projected, info) =
             project_local_message(&id, folder_id, &info_json, None, unread, starred, sort_ts)?;
 
-        if filter_attachments && !has_attachments_flag(&info) {
+        let att_slice = info
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(kind) = attachment_kind {
+            let ok = if kind == db::AttachmentKindFilter::All {
+                has_non_inline_attachments(&info, att_slice)
+            } else {
+                db::attachments_slice_matches_kind(att_slice, kind)
+            };
+            if !ok {
+                continue;
+            }
+        } else if filter_attachments && !has_non_inline_attachments(&info, att_slice) {
             continue;
         }
         if let Some(needle) = filter_needle.as_deref() {
@@ -701,8 +716,12 @@ pub(crate) fn handle_local_list_from_cache(
             let from = info_str(&info, "from");
             let snip = info_str(&info, "snippet");
             let combined = fold_nfc_lower(&format!("{subj}\n{from}\n{snip}"));
-            if !combined.contains(needle) {
+            let matched_atts = db::matched_attachment_filenames(att_slice, &[needle], needle);
+            if !combined.contains(needle) && matched_atts.is_empty() {
                 continue;
+            }
+            if !matched_atts.is_empty() {
+                projected["matchedAttachments"] = json!(matched_atts);
             }
         }
         let sort_key_lower = match sort_field {
@@ -851,6 +870,9 @@ pub(crate) fn handle_local_search(
         date_from: Option<String>,
         date_through: Option<String>,
         filter_to_me: bool,
+        filter_attachments: bool,
+        #[serde(alias = "attachment_kind")]
+        attachment_kind: Option<String>,
         sort_by: Option<String>,
         sort_direction: Option<String>,
         include_search_preview: bool,
@@ -859,6 +881,8 @@ pub(crate) fn handle_local_search(
 
     let req = LocalSearchPayload::deserialize(payload)
         .map_err(|_| error_envelope("search_invalid", "Invalid search request."))?;
+    let attachment_kind = db::parse_attachment_kind(req.attachment_kind.as_deref())
+        .map_err(|msg| error_envelope("search_invalid", msg))?;
     let (date_from_iso, date_before_iso) =
         db::parse_date_bounds(req.date_from.as_deref(), req.date_through.as_deref())?;
 
@@ -975,6 +999,25 @@ pub(crate) fn handle_local_search(
         }
 
         let body_map: Map<String, Value> = serde_json::from_str(&body_json).unwrap_or_default();
+        let att_slice = info
+            .get("attachments")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+            .or_else(|| body_map.get("attachments").and_then(Value::as_array))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(kind) = attachment_kind {
+            let ok = if kind == db::AttachmentKindFilter::All {
+                has_non_inline_attachments(&info, att_slice)
+            } else {
+                db::attachments_slice_matches_kind(att_slice, kind)
+            };
+            if !ok {
+                continue;
+            }
+        } else if req.filter_attachments && !has_non_inline_attachments(&info, att_slice) {
+            continue;
+        }
         let raw_text_body = body_map
             .get("textBody")
             .and_then(Value::as_str)
@@ -1001,12 +1044,27 @@ pub(crate) fn handle_local_search(
         let snip_f = fold_nfc_lower(snip);
         let recip_f = fold_nfc_lower(&recip);
         let body_f = fold_nfc_lower(&body_plain);
+        let matched_atts = db::matched_attachment_filenames(att_slice, &tokens, &folded_query);
+        let att_names_joined_f = fold_nfc_lower(
+            &att_slice
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|obj| !db::is_inline_cid_or_signature_image(obj))
+                .filter_map(|obj| {
+                    obj.get("filename")
+                        .or_else(|| obj.get("name"))
+                        .and_then(Value::as_str)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
 
         let contains_phrase = subj_f.contains(&folded_query)
             || from_f.contains(&folded_query)
             || snip_f.contains(&folded_query)
             || recip_f.contains(&folded_query)
-            || body_f.contains(&folded_query);
+            || body_f.contains(&folded_query)
+            || att_names_joined_f.contains(&folded_query);
         let contains_all_tokens = tokens.len() > 1
             && tokens.iter().all(|tok| {
                 subj_f.contains(tok)
@@ -1014,10 +1072,15 @@ pub(crate) fn handle_local_search(
                     || snip_f.contains(tok)
                     || recip_f.contains(tok)
                     || body_f.contains(tok)
+                    || att_names_joined_f.contains(tok)
             });
 
         if !contains_phrase && !contains_all_tokens {
             continue;
+        }
+
+        if !matched_atts.is_empty() {
+            projected["matchedAttachments"] = json!(matched_atts);
         }
 
         let subj_hit = tokens.iter().any(|t| subj_f.contains(t));
@@ -1025,28 +1088,37 @@ pub(crate) fn handle_local_search(
         let body_hit = tokens
             .iter()
             .any(|t| body_f.contains(t) || snip_f.contains(t));
+        let att_hit = !matched_atts.is_empty();
         let relevance = (if subj_hit { 6 } else { 0 })
             + (if from_hit { 4 } else { 0 })
+            + (if att_hit { 2 } else { 0 })
             + (if body_hit { 1 } else { 0 });
 
         if req.include_search_preview {
-            let (preview_field, preview_source) = if subj_hit && !subj.trim().is_empty() {
-                ("subject", subj)
-            } else if from_hit && !from.trim().is_empty() {
-                ("sender", from)
-            } else if !body_plain.trim().is_empty() {
-                ("body", body_plain.as_str())
-            } else if !snip.trim().is_empty() {
-                ("body", snip)
-            } else {
-                ("subject", subj)
-            };
-            let excerpt = build_search_excerpt(preview_source, &needles, PREVIEW_MAX_CHARS);
-            if !excerpt.is_empty() {
+            if !subj_hit && !from_hit && !body_hit && att_hit {
                 projected["searchPreview"] = json!({
-                    "field": preview_field,
-                    "text": excerpt,
+                    "field": "attachment",
+                    "text": db::truncate_attachment_preview(&matched_atts, PREVIEW_MAX_CHARS),
                 });
+            } else {
+                let (preview_field, preview_source) = if subj_hit && !subj.trim().is_empty() {
+                    ("subject", subj)
+                } else if from_hit && !from.trim().is_empty() {
+                    ("sender", from)
+                } else if !body_plain.trim().is_empty() {
+                    ("body", body_plain.as_str())
+                } else if !snip.trim().is_empty() {
+                    ("body", snip)
+                } else {
+                    ("subject", subj)
+                };
+                let excerpt = build_search_excerpt(preview_source, &needles, PREVIEW_MAX_CHARS);
+                if !excerpt.is_empty() {
+                    projected["searchPreview"] = json!({
+                        "field": preview_field,
+                        "text": excerpt,
+                    });
+                }
             }
         }
 
@@ -1737,7 +1809,11 @@ pub(crate) fn load_local_save_list_message(
     hasher.update(b"\0");
     hasher.update(date.as_bytes());
     hasher.update(b"\0");
-    hasher.update(serde_json::to_string(&attachments).unwrap_or_default().as_bytes());
+    hasher.update(
+        serde_json::to_string(&attachments)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     let digest = hasher.finalize();
     let mut snapshot_key = String::with_capacity(64);
     for byte in digest {
@@ -2076,10 +2152,7 @@ fn handle_local_download_attachment_inner(
 
     check_session_cancelled(&session)?;
     if let Some(s) = session.as_deref_mut() {
-        s.emit_progress(
-            "downloading",
-            json!({ "index": 0, "count": 1, "total": 1 }),
-        );
+        s.emit_progress("downloading", json!({ "index": 0, "count": 1, "total": 1 }));
     }
     let att_id = selected.get("id").and_then(Value::as_str).unwrap_or("");
     let bytes = read_local_attachment_blob(conn, email_id, att_id, FILE_BYTES)?;
@@ -2105,18 +2178,19 @@ fn handle_local_download_attachment_inner(
         s.emit_progress("writing", json!({ "index": 0, "count": 1, "total": 1 }));
     }
     check_session_cancelled(&session)?;
-    let (written_path, identity, created_new) =
-        fs_nofollow::write_file_nofollow_tracking_create(parent, leaf, &bytes, has_rename)
-            .map_err(|e| {
-                if has_rename && e.code == "EEXIST" {
-                    error_envelope(
-                        "name-taken",
-                        "That name is already taken. The existing file was kept. Choose another name.",
-                    )
-                } else {
-                    map_att_err(e)
-                }
-            })?;
+    let (written_path, identity, created_new) = fs_nofollow::write_file_nofollow_tracking_create(
+        parent, leaf, &bytes, has_rename,
+    )
+    .map_err(|e| {
+        if has_rename && e.code == "EEXIST" {
+            error_envelope(
+                "name-taken",
+                "That name is already taken. The existing file was kept. Choose another name.",
+            )
+        } else {
+            map_att_err(e)
+        }
+    })?;
     if let Some(s) = session.as_deref() {
         s.check_cancelled_after_write(&written_path, &identity, created_new)?;
     }
@@ -2312,17 +2386,13 @@ fn handle_local_open_attachment_externally_inner(
     let selected = files
         .first()
         .ok_or_else(|| error_envelope("not-found", "That attachment is no longer available."))?;
-    let raw_name = payload
+    let raw_name = selected
         .get("filename")
         .and_then(Value::as_str)
-        .or_else(|| selected.get("filename").and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or("attachment");
     if let Some(s) = session.as_deref_mut() {
-        s.emit_progress(
-            "downloading",
-            json!({ "index": 0, "count": 1, "total": 1 }),
-        );
+        s.emit_progress("downloading", json!({ "index": 0, "count": 1, "total": 1 }));
     }
     let att_id = selected.get("id").and_then(Value::as_str).unwrap_or("");
     let bytes = read_local_attachment_blob(conn, email_id, att_id, FILE_BYTES)?;
@@ -2462,8 +2532,8 @@ mod tests {
         let effects = LocalOpenTestEffects::default();
         for (att_id, expected_end) in [
             ("a-trail", "-notes.txt"),
-            ("a-space120", &format!("-{}", "b".repeat(119))),
-            ("a-dot120", &format!("-{}", "c".repeat(119))),
+            ("a-space120", &format!("-{}.txt", "b".repeat(116))),
+            ("a-dot120", &format!("-{}.txt", "c".repeat(116))),
             ("a-dots", "-attachment"),
         ] {
             let res = handle_local_open_attachment_externally(
@@ -2528,15 +2598,25 @@ mod tests {
         assert_eq!(long_target.parent(), Some(real_dir.as_path()));
         let long_leaf = long_target.file_name().unwrap().to_str().unwrap();
         assert!(long_leaf.len() <= 255, "leaf too long: {}", long_leaf.len());
-        assert!(long_leaf.ends_with(".pdf"), "expected .pdf extension: {long_leaf}");
+        assert!(
+            long_leaf.ends_with(".pdf"),
+            "expected .pdf extension: {long_leaf}"
+        );
 
         let long_utf8 = format!("{}.pdf", "報".repeat(90));
         assert!(long_utf8.len() > 255);
         let utf8_target = resolve_local_save_target(&payload, &long_utf8).unwrap();
         assert_eq!(utf8_target.parent(), Some(real_dir.as_path()));
         let utf8_leaf = utf8_target.file_name().unwrap().to_str().unwrap();
-        assert!(utf8_leaf.len() <= 255, "utf8 leaf too long: {}", utf8_leaf.len());
-        assert!(utf8_leaf.ends_with(".pdf"), "expected .pdf extension: {utf8_leaf}");
+        assert!(
+            utf8_leaf.len() <= 255,
+            "utf8 leaf too long: {}",
+            utf8_leaf.len()
+        );
+        assert!(
+            utf8_leaf.ends_with(".pdf"),
+            "expected .pdf extension: {utf8_leaf}"
+        );
     }
 
     #[test]

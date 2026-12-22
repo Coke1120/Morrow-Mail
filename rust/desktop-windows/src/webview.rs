@@ -326,7 +326,7 @@ impl Source {
     fn key(self) -> WindowKey {
         match self {
             Self::Main => WindowKey::Main,
-            Self::Reader(_) => WindowKey::Reader(1),
+            Self::Reader(gen_id) => WindowKey::Reader(gen_id),
             Self::Compose(id) => WindowKey::Compose(id),
             Self::Translate(id) => WindowKey::Translate(id),
             Self::ReceiptPdf(gen) => WindowKey::ReceiptPdf(gen),
@@ -630,10 +630,13 @@ fn try_close_main_window(
     if close_reader_window(reader, backend, active_dialogs) {
         match backend {
             Backend::Fixture(desktop) => desktop.close_reader(),
-            Backend::Live(live) => live.close_reader(),
+            Backend::Live(live) => live.close_reader(None),
         }
     }
     close_receipt(receipt, receipts, backend);
+    if let Backend::Live(live) = backend {
+        live.close_window(WindowKey::AiSetup);
+    }
     if quit_guard.pending_update_install {
         drop(link_notice.take());
         for (id, child) in translate_windows.drain() {
@@ -1129,6 +1132,7 @@ fn close_receipt(
         receipts.cancel(child.generation);
         if let Backend::Live(live) = backend {
             live.cancel_receipt_preview();
+            live.close_window(WindowKey::ReceiptPdf(child.generation));
         }
         drop(child);
     }
@@ -1144,6 +1148,9 @@ fn close_reader_window(
     }
     if let Some(child) = reader.take() {
         save_window_state(&child.window, WindowKind::Reader, backend);
+        if let Backend::Live(live) = backend {
+            live.close_window(WindowKey::Reader(child.generation));
+        }
         drop(child);
     }
     true
@@ -1619,11 +1626,19 @@ fn finalize_bridge_reply(
             match open_reader_window(
                 context, target, generation, backend, window, root, preload, proxy,
             ) {
-                Ok(child) => *reader = Some(child),
+                Ok(child) => {
+                    if let Some(prev) = reader.replace(child) {
+                        save_window_state(&prev.window, WindowKind::Reader, backend);
+                        if let Backend::Live(live) = &*backend {
+                            live.close_window(WindowKey::Reader(prev.generation));
+                        }
+                        drop(prev);
+                    }
+                }
                 Err(error) => {
                     match &mut *backend {
                         Backend::Fixture(desktop) => desktop.close_reader(),
-                        Backend::Live(live) => live.close_reader(),
+                        Backend::Live(live) => live.close_reader(Some(*generation)),
                     }
                     reply = serde_json::json!({ "error": format!("Unable to open fixture Reader: {error}") });
                 }
@@ -2305,6 +2320,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             receipts.cancel(generation);
             if let Backend::Live(live) = backend {
                 live.cancel_receipt_preview();
+                live.close_window(WindowKey::ReceiptPdf(generation));
             }
         }
         opened
@@ -2353,7 +2369,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         match backend {
             Backend::Fixture(desktop) => desktop.close_reader(),
-            Backend::Live(live) => live.close_reader(),
+            Backend::Live(live) => live.close_reader(None),
         }
         if focus_main {
             window.set_focus();
@@ -2608,7 +2624,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 Ok(child) => reader = Some(child),
                                 Err(_) => {
                                     if let Backend::Live(live) = &mut backend {
-                                        live.close_reader();
+                                        live.close_reader(Some(generation));
                                     }
                                     if !live_smoke {
                                         link_notice = open_link_notice_window(
@@ -2721,7 +2737,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     for (key, batch) in live.drain_all_events() {
                         let target_view = match key {
                             WindowKey::Main => (!pending_main_exit).then_some(&webview),
-                            WindowKey::Reader(_) => reader.as_ref().map(|r| &r.webview),
+                            WindowKey::Reader(gen_id) => reader
+                                .as_ref()
+                                .filter(|r| r.generation == gen_id)
+                                .map(|r| &r.webview),
                             WindowKey::Compose(id) => compose_windows.get(&id).map(|c| &c.webview),
                             WindowKey::Translate(id) => {
                                 translate_windows.get(&id).map(|t| &t.webview)
@@ -3556,7 +3575,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                             Err(error) => {
                                                 if let Backend::Live(live) = &mut backend {
-                                                    live.close_reader();
+                                                    live.close_reader(Some(generation));
                                                 }
                                                 json!({ "error": error.to_string() })
                                             }

@@ -312,6 +312,24 @@ async function testReaderFind() {
     raf.flush();
     assert.equal(status.textContent, "1 of 1");
 
+    // 3b. Empty text nodes after a block boundary or whitespace must not flush pendingSpace twice
+    const emptyBlock1 = document.createElement("p");
+    emptyBlock1.textContent = "EmptyNodeAlpha";
+    const emptyBlock2 = document.createElement("p");
+    emptyBlock2.textContent = "EmptyNodeBeta";
+    const emptyInline = document.createElement("p");
+    emptyInline.append("EmptyNodeGamma ", document.createTextNode(""), " EmptyNodeDelta");
+    body.append(emptyBlock1, document.createTextNode(""), emptyBlock2, emptyInline);
+    await new Promise(r => setTimeout(r, 10));
+    input.value = "EmptyNodeAlpha EmptyNodeBeta";
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    raf.flush();
+    assert.equal(status.textContent, "1 of 1", "empty text node between blocks must not insert duplicate space");
+    input.value = "EmptyNodeGamma EmptyNodeDelta";
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    raf.flush();
+    assert.equal(status.textContent, "1 of 1", "empty text node between spaces must not insert duplicate space");
+
     // 4. Custom <style> present -> falls back to getComputedStyle for inline tags (respecting display:none).
     const hiddenSpan = document.createElement("span");
     hiddenSpan.className = "x";

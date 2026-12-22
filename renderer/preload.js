@@ -322,18 +322,18 @@ const eventSet = new Set(EVENTS);
 contextBridge.exposeInMainWorld("morrow", {
   reportUpdateReady() { ipcRenderer.send("host:updateStartupReady"); },
   replyUpdatePreparation(payload) {
-    if (typeof payload?.nonce === "string" && typeof payload.ok === "boolean") {
+    if (typeof payload?.nonce === "string" && payload.nonce.length > 0 && typeof payload.ok === "boolean") {
       ipcRenderer.send("host:updatePrepared", { nonce: payload.nonce, ok: payload.ok });
     }
   },
   replyQuitScheduledShown(payload) {
-    if (typeof payload?.nonce === "string") {
+    if (typeof payload?.nonce === "string" && payload.nonce.length > 0) {
       ipcRenderer.send("app:quitScheduledShown", { nonce: payload.nonce });
     }
   },
   replyQuitScheduled(payload) {
     const choice = payload && payload.choice;
-    if (typeof payload?.nonce === "string" && (choice === "quit" || choice === "stay" || choice === "view")) {
+    if (typeof payload?.nonce === "string" && payload.nonce.length > 0 && (choice === "quit" || choice === "stay" || choice === "view")) {
       ipcRenderer.send("app:quitScheduledChoice", { nonce: payload.nonce, choice });
     }
   },
@@ -354,7 +354,10 @@ contextBridge.exposeInMainWorld("morrow", {
     return ipcRenderer.invoke("reader:open", seed);
   },
   openEmailForReader(payload) {
-    return ipcRenderer.invoke("mail:openEmail", { ...payload, bindReaderLocalLink: true });
+    const next = payload && typeof payload === "object" && !Array.isArray(payload)
+      ? { ...payload, bindReaderLocalLink: true }
+      : { bindReaderLocalLink: true };
+    return ipcRenderer.invoke("mail:openEmail", next);
   },
   pullReaderSeed() {
     return ipcRenderer.invoke("reader:pullSeed");

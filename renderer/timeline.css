@@ -26,6 +26,8 @@
 #timeline-dialog .row { flex-wrap: wrap; }
 #timeline-dialog details { margin-top: 16px; }
 #timeline-dialog summary { cursor: pointer; }
+#timeline-dialog summary:focus-visible,
+.timeline-filters button:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 2px; }
 #timeline-status, #timeline-preview, #timeline-result { overflow-wrap: anywhere; white-space: pre-wrap; }
 #timeline-status:empty, #timeline-result:empty { display: none; }
 .timeline-event { border-left: 2px solid var(--accent-ink); padding: 0 0 18px 16px; margin: 18px 0; }
@@ -97,8 +99,8 @@ html[data-window="translate"] #reader-area { flex: 1 1 auto; }
 #timeline-dialog .body-pending .page-busy-spin {
   width: 28px;
   height: 28px;
-  border: 3px solid rgba(25, 60, 52, 0.18);
-  border-top-color: var(--brand, #193c34);
+  border: 3px solid var(--line, #d7e6dc);
+  border-top-color: var(--accent-ink, #193c34);
   border-radius: 50%;
   animation: timeline-spin 0.8s linear infinite;
 }

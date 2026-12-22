@@ -429,4 +429,26 @@ mod tests {
         assert!(is_ai_lane_spoke_channel(Window::Main, &dry_run));
         assert!(!is_ai_lane_spoke_channel(Window::Main, &cancel_obj));
     }
+
+    #[test]
+    fn translate_window_admitted_channels_stay_on_fast_lane() {
+        for channel in [
+            "translate:pullSeed",
+            "config:getTheme",
+            "morrow:configGetAccent",
+            "morrow:configGetTranslateTargetLanguage",
+            "mail:translateStart",
+            "mail:translateCancel",
+        ] {
+            let body = json!({ "channel": channel });
+            assert!(
+                !is_slow_spoke_channel(Window::Translate, &body),
+                "expected Translate {channel} on fast lane"
+            );
+            assert!(
+                !is_ai_lane_spoke_channel(Window::Translate, &body),
+                "expected Translate {channel} off AI lane"
+            );
+        }
+    }
 }

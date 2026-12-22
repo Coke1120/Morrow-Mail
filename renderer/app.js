@@ -195,6 +195,7 @@ const state = {
   allInboxFolder: "inbox",
   toMeOnly: false,
   hasFilesOnly: false,
+  attachmentKind: "",
   searchFolderId: "",
   recipientFilter: null,
   senderFilter: "",
@@ -270,6 +271,7 @@ const state = {
     quoteWidth: 420,
     syncHorizon: 0,
     compactList: true,
+    dateSeparators: readMailDateSeparators(),
     mailNotifications: true,
     mailNotificationPreview: "hidden",
     collapsedFolders: {},
@@ -325,6 +327,7 @@ let pendingOpenId = "";
 const readerHistory = window.morrowReaderNavigation?.history();
 let readerAttachmentReturn = null;
 let pendingOpenBody = false;
+let pendingMarkRead = null;
 let pendingOpenTimer = null;
 
 function clearPendingOpenTimer() {
@@ -476,6 +479,7 @@ let brainDragIndex = -1;
 let listMotionKey = "";
 let listOpenKey = "";
 let folderRenderKey = "";
+let sidebarUnreadFoldersOnly = false;
 let folderCollapseGen = 0;
 let accountExpansionRevision = 0;
 const accountExpansionGenerations = new Map();
@@ -2645,6 +2649,243 @@ function wireMailColumns() {
   });
 }
 
+let generalListSortBeforeChange = null;
+let activeFolderSortOverride = false;
+let generalListSort = null;
+
+function cleanFolderSortId(value, max) {
+  if (typeof value !== "string") return "";
+  const id = value.trim();
+  if (!id || id.length > max) return "";
+  if (id === "__proto__" || id === "constructor" || id === "prototype") return "";
+  return id;
+}
+
+function normalizeFolderListSorts(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const accountId = cleanFolderSortId(String(raw.accountId || ""), 200);
+    const folderId = cleanFolderSortId(String(raw.folderId || ""), 500);
+    const providerId = cleanFolderSortId(String(raw.providerId || ""), 500);
+    const sortBy = raw.sortBy;
+    const sortDirection = raw.sortDirection;
+    if (!accountId || !folderId) continue;
+    if (!["date", "recipient", "sender", "subject"].includes(sortBy)) continue;
+    if (!["asc", "desc"].includes(sortDirection)) continue;
+    const dedupeKey = providerId
+      ? "p:" + accountId + "\0" + providerId
+      : "f:" + accountId + "\0" + folderId;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(providerId
+      ? { accountId, folderId, providerId, sortBy, sortDirection }
+      : { accountId, folderId, sortBy, sortDirection });
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+function readFolderListSorts() {
+  try {
+    const raw = localStorage.getItem("morrow.folderListSorts.v1");
+    if (!raw) return [];
+    return normalizeFolderListSorts(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+function writeFolderListSorts(list) {
+  const next = normalizeFolderListSorts(list);
+  try {
+    if (next.length) localStorage.setItem("morrow.folderListSorts.v1", JSON.stringify(next));
+    else localStorage.removeItem("morrow.folderListSorts.v1");
+  } catch { /* Keep in-memory state if storage is unavailable. */ }
+  return next;
+}
+
+function sameFolderSortTarget(entry, accountId, folderId, providerId = "") {
+  if (!entry || entry.accountId !== accountId) return false;
+  if (providerId && entry.providerId) return entry.providerId === providerId;
+  return entry.folderId === folderId;
+}
+
+function findFolderListSortOverride(accountId, folder) {
+  const acct = cleanFolderSortId(String(accountId || ""), 200);
+  if (!acct || !folder || isVirtualMailbox(folder)) return null;
+  const folderId = cleanFolderSortId(String(folder.id || ""), 500);
+  const providerId = cleanFolderSortId(String(folder.providerId || ""), 500);
+  if (!folderId) return null;
+  const entries = readFolderListSorts();
+  if (providerId) {
+    const byProvider = entries.filter((entry) => entry.accountId === acct && entry.providerId === providerId);
+    if (byProvider.length === 1) {
+      const matched = byProvider[0];
+      if (matched.folderId !== folderId) {
+        const migrated = { ...matched, folderId };
+        const updated = entries.map((entry) => (entry === matched ? migrated : entry));
+        writeFolderListSorts(updated);
+        return migrated;
+      }
+      return matched;
+    }
+    if (byProvider.length > 1) return null;
+  }
+  const exact = entries.find(
+    (entry) => entry.accountId === acct && entry.folderId === folderId && (!providerId || !entry.providerId)
+  );
+  if (!exact) return null;
+  if (providerId && !exact.providerId) {
+    const updated = entries.map((entry) => (entry === exact ? { ...entry, providerId } : entry));
+    writeFolderListSorts(updated);
+    return { ...exact, providerId };
+  }
+  return exact;
+}
+
+function activeRealFolderSortTarget() {
+  if (state.outbox || state.allInbox || state.query) return null;
+  const accountId = cleanFolderSortId(String(state.accountId || ""), 200);
+  if (!accountId || !state.folderId) return null;
+  const folder = selectedFolderNode();
+  if (!folder || isVirtualMailbox(folder)) return null;
+  const folderId = cleanFolderSortId(String(folder.id || ""), 500);
+  if (!folderId) return null;
+  const providerId = cleanFolderSortId(String(folder.providerId || ""), 500);
+  return { accountId, folderId, providerId, folder };
+}
+
+function mailListSortSummary(sort) {
+  const key = sort?.sortBy || "date";
+  const label = mailColumnLabels[key] || "Date";
+  const asc = sort?.sortDirection === "asc";
+  return `${label} ${asc ? "↑" : "↓"}`;
+}
+
+function paintFolderSortControls() {
+  const separator = $("mail-view-folder-sort-separator");
+  const rememberBtn = $("mail-view-remember-folder-sort");
+  const clearBtn = $("mail-view-clear-folder-sort");
+  const indicator = $("folder-sort-indicator");
+  const target = activeRealFolderSortTarget();
+  if (!target) {
+    if (separator) separator.hidden = true;
+    if (rememberBtn) { rememberBtn.hidden = true; rememberBtn.disabled = true; }
+    if (clearBtn) { clearBtn.hidden = true; clearBtn.disabled = true; }
+    if (indicator) indicator.hidden = true;
+    return;
+  }
+  const override = findFolderListSortOverride(target.accountId, target.folder);
+  const currentSort = state.listSort || readMailListSort();
+  const matchesOverride = !!(override
+    && override.sortBy === currentSort.sortBy
+    && override.sortDirection === currentSort.sortDirection);
+  if (separator) separator.hidden = false;
+  if (rememberBtn) {
+    rememberBtn.hidden = false;
+    rememberBtn.disabled = false;
+    rememberBtn.textContent = override
+      ? (matchesOverride ? `Folder sort saved (${mailListSortSummary(override)})` : `Update folder sort (${mailListSortSummary(currentSort)})`)
+      : `Remember sort for this folder`;
+  }
+  if (clearBtn) {
+    clearBtn.hidden = !override;
+    clearBtn.disabled = !override;
+    if (override) clearBtn.textContent = "Use general sort";
+  }
+  if (indicator) {
+    indicator.hidden = !override;
+    if (override) {
+      const summary = mailListSortSummary(override);
+      indicator.textContent = `Folder sort: ${summary}`;
+      const dirWord = override.sortDirection === "asc" ? "ascending" : "descending";
+      const colName = mailColumnLabels[override.sortBy] || override.sortBy;
+      const tip = `This folder uses a remembered sort (${colName} ${dirWord}). Click to use the general sort.`;
+      indicator.title = tip;
+      indicator.setAttribute("aria-label", tip);
+    }
+  }
+}
+
+function syncMailListSortForCurrentView() {
+  generalListSortBeforeChange = null;
+  const target = activeRealFolderSortTarget();
+  const override = target ? findFolderListSortOverride(target.accountId, target.folder) : null;
+  const prev = state.listSort
+    ? { sortBy: state.listSort.sortBy, sortDirection: state.listSort.sortDirection }
+    : readMailListSort();
+  let next;
+  if (override) {
+    if (!activeFolderSortOverride) generalListSort = { ...prev };
+    activeFolderSortOverride = true;
+    next = { sortBy: override.sortBy, sortDirection: override.sortDirection };
+  } else if (activeFolderSortOverride) {
+    next = generalListSort ? { ...generalListSort } : readMailListSort();
+    activeFolderSortOverride = false;
+    generalListSort = null;
+  } else {
+    next = prev;
+  }
+  const changed = prev.sortBy !== next.sortBy || prev.sortDirection !== next.sortDirection;
+  state.listSort = next;
+  if (changed) state.listCursors = [];
+  paintFolderSortControls();
+  return changed;
+}
+
+function rememberCurrentFolderSort() {
+  const target = activeRealFolderSortTarget();
+  if (!target) return false;
+  const sort = state.listSort || readMailListSort();
+  const current = readFolderListSorts().filter(
+    (entry) => !sameFolderSortTarget(entry, target.accountId, target.folderId, target.providerId)
+  );
+  const entry = target.providerId
+    ? { accountId: target.accountId, folderId: target.folderId, providerId: target.providerId, sortBy: sort.sortBy, sortDirection: sort.sortDirection }
+    : { accountId: target.accountId, folderId: target.folderId, sortBy: sort.sortBy, sortDirection: sort.sortDirection };
+  writeFolderListSorts(current.concat([entry]));
+  if (generalListSortBeforeChange
+      && generalListSortBeforeChange.accountId === target.accountId
+      && generalListSortBeforeChange.folderId === target.folderId) {
+    generalListSort = { ...generalListSortBeforeChange.sort };
+    try { localStorage.setItem("morrow.mailListSort", JSON.stringify(generalListSortBeforeChange.sort)); } catch { /* Keep window choice. */ }
+    generalListSortBeforeChange = null;
+  } else if (!activeFolderSortOverride) {
+    generalListSort = state.listSort ? { ...state.listSort } : readMailListSort();
+  }
+  activeFolderSortOverride = true;
+  paintFolderSortControls();
+  showStatus(`Remembered ${mailListSortSummary(sort)} for this folder.`);
+  return true;
+}
+
+async function clearCurrentFolderSort() {
+  const target = activeRealFolderSortTarget();
+  if (!target) return false;
+  const existing = readFolderListSorts();
+  const next = existing.filter(
+    (entry) => !sameFolderSortTarget(entry, target.accountId, target.folderId, target.providerId)
+  );
+  writeFolderListSorts(next);
+  generalListSortBeforeChange = null;
+  const general = generalListSort ? { ...generalListSort } : readMailListSort();
+  activeFolderSortOverride = false;
+  generalListSort = null;
+  const changed = state.listSort.sortBy !== general.sortBy || state.listSort.sortDirection !== general.sortDirection;
+  state.listSort = general;
+  paintFolderSortControls();
+  if (changed) {
+    state.listCursors = [];
+    await loadList(false, 0);
+    if ($("message-list")) $("message-list").scrollTop = 0;
+  }
+  showStatus(`Using general sort (${mailListSortSummary(general)}).`);
+  return true;
+}
+
 function readMailListSort() {
   try {
     const saved = JSON.parse(localStorage.getItem("morrow.mailListSort"));
@@ -2659,8 +2900,26 @@ async function changeMailListSort(sortBy) {
   const sameColumn = state.listSort.sortBy === sortBy;
   const sortDirection = sameColumn
     ? (state.listSort.sortDirection === "asc" ? "desc" : "asc") : (sortBy === "date" ? "desc" : "asc");
+  const target = activeRealFolderSortTarget();
+  const hasOverride = !!(target && findFolderListSortOverride(target.accountId, target.folder));
+  if (target && !hasOverride) {
+    if (!generalListSortBeforeChange
+        || generalListSortBeforeChange.accountId !== target.accountId
+        || generalListSortBeforeChange.folderId !== target.folderId) {
+      generalListSortBeforeChange = {
+        accountId: target.accountId,
+        folderId: target.folderId,
+        sort: state.listSort ? { ...state.listSort } : readMailListSort(),
+      };
+    }
+  } else {
+    generalListSortBeforeChange = null;
+  }
   state.listSort = { sortBy, sortDirection };
-  try { localStorage.setItem("morrow.mailListSort", JSON.stringify(state.listSort)); } catch { /* Keep window choice. */ }
+  if (!hasOverride) {
+    try { localStorage.setItem("morrow.mailListSort", JSON.stringify(state.listSort)); } catch { /* Keep window choice. */ }
+  }
+  paintFolderSortControls();
   state.listCursors = [];
   await loadList(false, 0);
   $("message-list").scrollTop = 0;
@@ -2796,6 +3055,11 @@ function mailListRequest(view, includeSearchPreview = false) {
     if (source.searchAccountId) params.accountId = source.searchAccountId;
     if (source.searchFolderId) params.folderId = source.searchFolderId;
     if (source.toMeOnly) params.filterToMe = true;
+    if (source.hasFilesOnly) {
+      params.filterAttachments = true;
+      const kind = normalizeAttachmentKind(source.attachmentKind);
+      if (kind) params.attachmentKind = kind;
+    }
     if (includeSearchPreview) params.includeSearchPreview = true;
     return { channel: "mail:searchLocal", params };
   }
@@ -2806,7 +3070,11 @@ function mailListRequest(view, includeSearchPreview = false) {
     filterParams.exactSender = source.senderFilter;
     filterParams.cacheOnly = true;
   }
-  if (source.hasFilesOnly) filterParams.filterAttachments = true;
+  if (source.hasFilesOnly) {
+    filterParams.filterAttachments = true;
+    const kind = normalizeAttachmentKind(source.attachmentKind);
+    if (kind) filterParams.attachmentKind = kind;
+  }
   if (source.cacheOnly || (source.hasFilesOnly && !source.fromNetwork)) filterParams.cacheOnly = true;
   const retainSource = Array.isArray(source.retainIds) ? source.retainIds[0] : "";
   const retainId = typeof retainSource === "string" && retainSource && retainSource.length <= 200 ? retainSource : "";
@@ -4643,6 +4911,66 @@ function dismissNonDestructiveDialogsForNotification() {
   }
 }
 
+const dialogCloseGen = new WeakMap();
+const dialogClosePromise = new WeakMap();
+const dialogReturnFocus = new WeakMap();
+
+function canRestoreDialogFocus(target, dialog) {
+  if (!target || typeof target.focus !== "function") return false;
+  if (target === document.body || target === document.documentElement) return false;
+  if (!target.isConnected || target.disabled || target.hidden) return false;
+  if (typeof target.closest === "function" && target.closest("[hidden],[inert]")) return false;
+  if (dialog && typeof dialog.contains === "function" && dialog.contains(target)) return false;
+  return true;
+}
+
+function rememberDialogReturnFocus(dialog) {
+  if (!dialog || dialog.open || dialogReturnFocus.has(dialog)) return;
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  if (canRestoreDialogFocus(active, dialog)) {
+    dialogReturnFocus.set(dialog, active);
+  }
+}
+
+function restoreDialogReturnFocus(dialog) {
+  if (!dialog || dialog.open) return;
+  const opener = dialogReturnFocus.get(dialog);
+  dialogReturnFocus.delete(dialog);
+  if (!opener) return;
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  const shouldRestore = !active || active === document.body || active === document.documentElement
+    || (typeof dialog.contains === "function" && dialog.contains(active));
+  if (shouldRestore && canRestoreDialogFocus(opener, dialog)) {
+    try { opener.focus({ preventScroll: true }); } catch {}
+  }
+}
+
+function installDialogFocusRestore(win = typeof window !== "undefined" ? window : null) {
+  const doc = win?.document;
+  if (!doc || doc.__morrowDialogFocusRestore) return false;
+  doc.__morrowDialogFocusRestore = true;
+  if (typeof doc.addEventListener === "function") {
+    doc.addEventListener("close", (event) => {
+      const dialog = event?.target;
+      if (!dialog || dialog.tagName !== "DIALOG") return;
+      restoreDialogReturnFocus(dialog);
+    }, true);
+  }
+  const Dialog = win?.HTMLDialogElement;
+  const proto = Dialog && Dialog.prototype;
+  if (proto && typeof proto.showModal === "function" && !proto.__morrowFocusRestoreShim) {
+    const origShowModal = proto.showModal;
+    proto.showModal = function showModal() {
+      rememberDialogReturnFocus(this);
+      return origShowModal.call(this);
+    };
+    proto.__morrowFocusRestoreShim = true;
+  }
+  return true;
+}
+
+if (typeof window !== "undefined") installDialogFocusRestore(window);
+
 function openDialog(id) {
   const dialog = $(id);
   if (!dialog) return;
@@ -4663,13 +4991,11 @@ function openDialog(id) {
     clearDialogMotion(dialog);
   }
   if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
+  rememberDialogReturnFocus(dialog);
   if (motion) motion.prepare(dialog);
   dialog.showModal();
   if (motion) motion.dialogIn(dialog);
 }
-
-const dialogCloseGen = new WeakMap();
-const dialogClosePromise = new WeakMap();
 
 function clearDialogMotion(dialog) {
   if (dialog.getAnimations) {
@@ -5168,6 +5494,7 @@ function applyMailView() {
   for (const button of shell.ownerDocument.querySelectorAll("[data-mail-view]")) {
     button.setAttribute("aria-checked", String(button.dataset.mailView === pref.layout));
   }
+  paintMailDateSeparatorsControl();
 }
 
 async function loadMailView() {
@@ -5319,8 +5646,10 @@ function wireMailView() {
   if (!control || control.dataset.wired) return;
   control.dataset.wired = "1";
   wireSyncDropdown();
-  const items = [...menu.querySelectorAll("[data-mail-view]")];
+  const items = [...menu.querySelectorAll("[data-mail-view], [data-mail-date-separators], [data-mail-folder-sort]")];
+  const visibleItems = () => items.filter(item => !item.hidden && !item.disabled);
   const open = (last = false) => {
+    paintFolderSortControls();
     suppressBodySync(true);
     if (typeof window !== "undefined") window.morrowCompactMail?.closePanels?.();
     control.classList?.add("is-open");
@@ -5336,7 +5665,8 @@ function wireMailView() {
       }
     }
     motionApi()?.menuIn?.(menu, "top");
-    (last ? items[items.length - 1] : items.find(item => item.getAttribute("aria-checked") === "true") || items[0]).focus();
+    const active = visibleItems();
+    (last ? active[active.length - 1] : active.find(item => item.getAttribute("aria-checked") === "true") || active[0])?.focus();
   };
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
     document.addEventListener("toggle", (event) => {
@@ -5356,17 +5686,41 @@ function wireMailView() {
     if (event.key === "Escape") {
       event.preventDefault(); event.stopPropagation(); closeMailViewMenu(true); return;
     }
-    const index = items.indexOf(document.activeElement);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
-      : event.key === "ArrowDown" ? (index + 1) % items.length
-      : event.key === "ArrowUp" ? (index + items.length - 1) % items.length : -1;
+    const active = visibleItems();
+    if (!active.length) return;
+    const index = active.indexOf(document.activeElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? active.length - 1
+      : event.key === "ArrowDown" ? (index + 1) % active.length
+      : event.key === "ArrowUp" ? (index + active.length - 1) % active.length : -1;
     if (next < 0) return;
-    event.preventDefault(); event.stopPropagation(); items[next].focus();
+    event.preventDefault(); event.stopPropagation(); active[next].focus();
   });
   for (const item of items) item.addEventListener("click", () => {
+    if (item.dataset.mailDateSeparators) {
+      setMailDateSeparators(!state.prefs.dateSeparators);
+      closeMailViewMenu(true);
+      return;
+    }
+    if (item.dataset.mailFolderSort === "remember") {
+      rememberCurrentFolderSort();
+      closeMailViewMenu(true);
+      return;
+    }
+    if (item.dataset.mailFolderSort === "clear") {
+      closeMailViewMenu(true);
+      guard(() => clearCurrentFolderSort());
+      return;
+    }
     saveMailView({ ...mailViewPref(state.prefs.mailView), layout: item.dataset.mailView }).catch(() => {});
     closeMailViewMenu(true);
   });
+  const folderSortIndicator = $("folder-sort-indicator");
+  if (folderSortIndicator && !folderSortIndicator.dataset.wired) {
+    folderSortIndicator.dataset.wired = "1";
+    folderSortIndicator.addEventListener("click", () => {
+      guard(() => clearCurrentFolderSort());
+    });
+  }
   document.addEventListener("pointerdown", event => { if (!control.contains(event.target)) closeMailViewMenu(); });
   control.addEventListener("focusout", event => { if (!control.contains(event.relatedTarget)) closeMailViewMenu(); });
   if (typeof window.ResizeObserver === "function") {
@@ -6957,6 +7311,128 @@ function folderFilterQuery() {
   return input ? String(input.value || "") : "";
 }
 
+function sidebarFolderUnreadState(folder) {
+  if (!folder) return { state: "unknown", count: null };
+  const virtual = isVirtualMailbox(folder);
+  if (virtual) {
+    const isUnreadVirtual = canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === "unread" || folder.view?.unread === true;
+    const raw = isUnreadVirtual ? (folder.totalCount ?? folder.unreadCount) : folder.unreadCount;
+    const n = Number(raw);
+    const count = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    return { state: count > 0 ? "unread" : "zero", count };
+  }
+  const raw = folder.unreadCount;
+  if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") {
+    return { state: "unknown", count: null };
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return { state: "unknown", count: null };
+  const count = Math.floor(n);
+  return { state: count > 0 ? "unread" : "zero", count };
+}
+
+function sidebarUnreadFoldersActive() {
+  return !!sidebarUnreadFoldersOnly;
+}
+
+function syncSidebarUnreadFoldersToggle() {
+  const button = $("folder-unread-only");
+  if (!button) return;
+  const active = sidebarUnreadFoldersActive();
+  button.setAttribute("aria-pressed", active ? "true" : "false");
+  button.classList.toggle("is-active", active);
+  button.title = active
+    ? "Showing folders with downloaded unread mail, unknown counts, and the active folder. Activate to show all folders."
+    : "Show only folders with downloaded unread mail (keeps active folder and unknown counts).";
+}
+
+function ensureSidebarUnreadFoldersControl() {
+  if (typeof document === "undefined") return null;
+  let button = $("folder-unread-only");
+  if (button) {
+    syncSidebarUnreadFoldersToggle();
+    return button;
+  }
+  const sideMail = $("side-mail");
+  const nav = $("folders");
+  if (!sideMail || !nav) return null;
+  const bar = document.createElement("div");
+  bar.className = "folder-mode-bar";
+  bar.setAttribute("role", "group");
+  bar.setAttribute("aria-label", "Folder view mode");
+  button = document.createElement("button");
+  button.type = "button";
+  button.id = "folder-unread-only";
+  button.className = "folder-unread-toggle";
+  button.setAttribute("data-testid", "folder-unread-only");
+  button.setAttribute("aria-pressed", sidebarUnreadFoldersActive() ? "true" : "false");
+  button.setAttribute("aria-controls", "folders");
+  const dot = document.createElement("span");
+  dot.className = "folder-unread-dot";
+  dot.setAttribute("aria-hidden", "true");
+  const label = document.createElement("span");
+  label.className = "folder-unread-toggle-label";
+  label.textContent = "Unread folders";
+  button.append(dot, label);
+  button.addEventListener("click", () => {
+    setSidebarUnreadFoldersMode(!sidebarUnreadFoldersActive());
+  });
+  button.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && sidebarUnreadFoldersActive()) {
+      event.preventDefault();
+      event.stopPropagation();
+      setSidebarUnreadFoldersMode(false, { focusToggle: true });
+    }
+  });
+  bar.appendChild(button);
+  sideMail.insertBefore(bar, nav);
+  syncSidebarUnreadFoldersToggle();
+  return button;
+}
+
+function setSidebarUnreadFoldersMode(enabled, options = {}) {
+  sidebarUnreadFoldersOnly = !!enabled;
+  if (typeof state === "object" && state) state.sidebarUnreadFoldersOnly = sidebarUnreadFoldersOnly;
+  syncSidebarUnreadFoldersToggle();
+  paintSidebarFolderTree();
+  if (options && options.focusToggle) {
+    const toggle = $("folder-unread-only");
+    if (toggle && typeof toggle.focus === "function") toggle.focus();
+  }
+}
+
+function filterUnreadSidebarTree(rows, options = {}) {
+  const list = Array.isArray(rows) ? rows.filter((folder) => folder && folder.id != null && folder.id !== "") : [];
+  const byId = new Map(list.map((folder) => [String(folder.id), folder]));
+  const keep = new Set();
+  const match = new Set();
+  const selectedAccountId = options.selectedAccountId || "";
+  const selectedFolderId = options.selectedFolderId != null ? String(options.selectedFolderId) : "";
+  const accountId = options.accountId || "";
+  const checkSelected = !options.allInbox && !options.outbox && !!selectedAccountId && selectedAccountId === accountId && !!selectedFolderId;
+  for (const folder of list) {
+    const id = String(folder.id);
+    const unreadInfo = sidebarFolderUnreadState(folder);
+    const isSelected = checkSelected && id === selectedFolderId;
+    if (unreadInfo.state !== "unread" && unreadInfo.state !== "unknown" && !isSelected) continue;
+    match.add(id);
+    keep.add(id);
+    let parent = folder.parentId ? String(folder.parentId) : "";
+    while (parent && byId.has(parent) && !keep.has(parent)) {
+      keep.add(parent);
+      const next = byId.get(parent);
+      parent = next && next.parentId ? String(next.parentId) : "";
+    }
+  }
+  const out = [];
+  for (const folder of list) {
+    const id = String(folder.id);
+    if (!keep.has(id)) continue;
+    out.push(Object.assign({}, folder, { filterMatch: match.has(id) }));
+  }
+  return out;
+}
+
 function filterSidebarTree(rows, query) {
   const list = Array.isArray(rows) ? rows.filter((folder) => folder && folder.id != null && folder.id !== "") : [];
   const q = String(query || "").trim().toLowerCase();
@@ -6988,9 +7464,26 @@ function filterSidebarTree(rows, query) {
   return out;
 }
 
-function sidebarRowsFor(tree, accountId, collapsed, query, collapse) {
+function sidebarRowsFor(tree, accountId, collapsed, query, collapse, options) {
   const q = String(query || "").trim().toLowerCase();
   const list = Array.isArray(tree) ? tree : [];
+  const unreadOnly = !!(options && options.unreadOnly === true);
+  if (unreadOnly) {
+    const unreadFiltered = filterUnreadSidebarTree(list, Object.assign({}, options, { accountId }));
+    const filtered = q ? filterSidebarTree(unreadFiltered, q) : unreadFiltered;
+    const parents = new Set();
+    for (const folder of filtered) {
+      if (folder && folder.parentId) parents.add(String(folder.parentId));
+    }
+    return filtered.map((folder) => {
+      const hasChild = parents.has(String(folder.id));
+      return Object.assign({}, folder, {
+        hasChild: hasChild,
+        expanded: hasChild,
+        filtering: true,
+      });
+    });
+  }
   if (q) {
     const filtered = filterSidebarTree(list, q);
     const parents = new Set();
@@ -7112,9 +7605,13 @@ function applyFolderNavFocus(nav, navNodes, restoreFocus = folderNavRestore) {
     const nextTab = node === current ? 0 : -1;
     if (node.tabIndex !== nextTab) node.tabIndex = nextTab;
   }
-  if (restoreFocus && found) {
-    current.focus();
-    if (current.scrollIntoView) current.scrollIntoView({ block: "nearest" });
+  if (restoreFocus) {
+    const activeLost = typeof document !== "undefined"
+      && (!document.activeElement || !document.activeElement.isConnected || document.activeElement === document.body);
+    if (found || activeLost) {
+      current.focus();
+      if (current.scrollIntoView) current.scrollIntoView({ block: "nearest" });
+    }
   }
 }
 
@@ -7270,21 +7767,42 @@ function syncSidebarFolderRowBadges(entry, row, folder, isCurrent) {
   if (!folder) return;
   const account = entry.account;
   const virtual = !!(isVirtualMailbox(folder) || row.virtual);
-  const rawBadge = virtual ? Number(folder.totalCount) : Number(folder.unreadCount);
+  const unreadInfo = virtual ? null : sidebarFolderUnreadState(folder);
+  const rawBadge = virtual ? Number(folder.totalCount) : (unreadInfo.state === "unread" ? unreadInfo.count : 0);
   const badgeCount = Number.isFinite(rawBadge) && rawBadge > 0 ? Math.floor(rawBadge) : 0;
-  if (row.unreadCount !== badgeCount) {
-    row.unreadCount = badgeCount;
-    row.count.textContent = badgeCount ? String(badgeCount) : "";
-    row.count.hidden = !badgeCount;
+  const showUnknown = !virtual && sidebarUnreadFoldersActive() && unreadInfo.state === "unknown";
+  const badgeKey = virtual ? `v:${badgeCount}` : (showUnknown ? "u:?" : `n:${badgeCount}`);
+  if (row.badgeKey !== badgeKey) {
+    row.badgeKey = badgeKey;
+    row.unreadCount = showUnknown ? -1 : badgeCount;
+    if (showUnknown) {
+      row.count.textContent = "?";
+      row.count.hidden = false;
+      row.count.classList.add("count-unknown");
+      row.count.setAttribute("title", "Unread count unknown");
+      row.count.setAttribute("aria-hidden", "true");
+      row.button.dataset.unreadState = "unknown";
+    } else {
+      row.count.textContent = badgeCount ? String(badgeCount) : "";
+      row.count.hidden = !badgeCount;
+      row.count.classList.remove("count-unknown");
+      row.count.removeAttribute("title");
+      row.count.removeAttribute("aria-hidden");
+      row.button.dataset.unreadState = badgeCount ? "unread" : "zero";
+    }
     const isUnreadBadge = !virtual || canonicalFolderRole(folder.wellKnownName || folder.wellKnown) === "unread" || folder.view?.unread === true;
-    const badgeLabel = badgeCount ? (isUnreadBadge ? `, ${badgeCount} unread` : `, ${badgeCount}`) : "";
+    const badgeLabel = showUnknown
+      ? ", unread count unknown"
+      : (badgeCount ? (isUnreadBadge ? `, ${badgeCount} unread` : `, ${badgeCount}`) : "");
     if (virtual) {
       row.button.title = folder.title || row.folderTitle || row.labelText;
       row.button.setAttribute("aria-label", (folder.ariaLabel || row.folderAriaLabel || row.labelText) + badgeLabel);
     } else if (account.isLocal) {
-      row.button.title = row.baseTitle + ". Stored on this computer. Right-click to manage.";
+      row.button.title = row.baseTitle + (showUnknown ? ". Unread count unknown." : ".") + " Stored on this computer. Right-click to manage.";
       row.button.setAttribute("aria-label", row.labelText + badgeLabel + ". Local folder");
     } else {
+      if (showUnknown) row.button.title = row.baseTitle + ". Unread count unknown.";
+      else row.button.title = row.baseTitle;
       const baseLabel = `${row.labelText || "Folder"}${badgeLabel}. Right-click to move.`;
       const nest = entry.recoveryBlocked ? { ok: false, reason: entry.recoveryBlocked } : (row.nest || folder._nest || folderCanNest("imap", folder));
       row.button.setAttribute("aria-label", nest.ok ? baseLabel + " Drag onto a folder to nest, or onto Top level to unnest." : baseLabel + (nest.reason ? " " + nest.reason : ""));
@@ -7716,15 +8234,29 @@ function favoriteFolderRowElement(fav, totalCount, filtering) {
   }
   button.appendChild(label);
 
+  const unreadInfo = fav.available ? sidebarFolderUnreadState(fav.folder || fav) : null;
+  const showUnknown = !!(fav.available && sidebarUnreadFoldersActive() && unreadInfo && unreadInfo.state === "unknown");
   const count = document.createElement("span");
   count.className = "count";
-  count.textContent = fav.available && fav.unreadCount ? String(fav.unreadCount) : "";
-  count.hidden = !(fav.available && fav.unreadCount);
+  if (showUnknown) {
+    count.textContent = "?";
+    count.hidden = false;
+    count.classList.add("count-unknown");
+    count.setAttribute("title", "Unread count unknown");
+    count.setAttribute("aria-hidden", "true");
+    button.dataset.unreadState = "unknown";
+  } else {
+    count.textContent = fav.available && fav.unreadCount ? String(fav.unreadCount) : "";
+    count.hidden = !(fav.available && fav.unreadCount);
+    button.dataset.unreadState = fav.available && fav.unreadCount ? "unread" : "zero";
+  }
   button.appendChild(count);
 
-  const unreadCopy = fav.available && fav.unreadCount ? ", " + fav.unreadCount + " unread" : "";
+  const unreadCopy = showUnknown
+    ? ", unread count unknown"
+    : (fav.available && fav.unreadCount ? ", " + fav.unreadCount + " unread" : "");
   if (fav.available) {
-    button.title = fav.label + " · " + fav.fullMailboxLabel;
+    button.title = fav.label + " · " + fav.fullMailboxLabel + (showUnknown ? ". Unread count unknown." : "");
     button.setAttribute("aria-label", fav.label + ", " + fav.fullMailboxLabel + unreadCopy + ". Favorite");
   } else {
     button.title = "Unavailable folder · " + fav.fullMailboxLabel + ". Unpin to remove.";
@@ -7780,6 +8312,7 @@ function favoriteFolderRowElement(fav, totalCount, filtering) {
 function syncFavoriteRowsBadges(nav, models) {
   const buttons = nav.querySelectorAll("button.favorite-folder");
   if (!buttons.length) return;
+  const unreadOnly = sidebarUnreadFoldersActive();
   const resolved = resolvedFavoriteFolders(models);
   const byKey = new Map(resolved.map((fav) => [fav.accountId + "\0" + fav.folderId, fav]));
   for (const button of buttons) {
@@ -7791,11 +8324,29 @@ function syncFavoriteRowsBadges(nav, models) {
     else button.removeAttribute("aria-current");
     const count = button.querySelector(".count");
     if (count && fav) {
+      const unreadInfo = fav.available ? sidebarFolderUnreadState(fav.folder || fav) : null;
+      const showUnknown = !!(fav.available && unreadOnly && unreadInfo && unreadInfo.state === "unknown");
       const n = fav.available ? fav.unreadCount : 0;
-      count.textContent = n ? String(n) : "";
-      count.hidden = !n;
-      const unreadCopy = n ? ", " + n + " unread" : "";
+      if (showUnknown) {
+        count.textContent = "?";
+        count.hidden = false;
+        count.classList.add("count-unknown");
+        count.setAttribute("title", "Unread count unknown");
+        count.setAttribute("aria-hidden", "true");
+        button.dataset.unreadState = "unknown";
+      } else {
+        count.textContent = n ? String(n) : "";
+        count.hidden = !n;
+        count.classList.remove("count-unknown");
+        count.removeAttribute("title");
+        count.removeAttribute("aria-hidden");
+        button.dataset.unreadState = n ? "unread" : "zero";
+      }
+      const unreadCopy = showUnknown
+        ? ", unread count unknown"
+        : (n ? ", " + n + " unread" : "");
       if (fav.available) {
+        button.title = fav.label + " · " + fav.fullMailboxLabel + (showUnknown ? ". Unread count unknown." : "");
         button.setAttribute("aria-label", fav.label + ", " + fav.fullMailboxLabel + unreadCopy + ". Favorite");
       }
     }
@@ -7807,6 +8358,7 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   pendingFolderExpandMotion = false;
   const nav = $("folders");
   if (!nav) return;
+  ensureSidebarUnreadFoldersControl();
   const accounts = mailAccounts();
   const activeIds = new Set(accounts.map((account) => account.id));
   for (const cachedId of sidebarAccountTreeCache.keys()) {
@@ -7816,7 +8368,23 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   const rawFavorites = readFavoriteFolders();
   const favCollapsed = readFavoriteFoldersCollapsed();
   const folderQuery = String(folderFilterQuery() || "").trim().toLowerCase();
-  // Sync status and folder selection do not change the folder tree.
+  const unreadOnly = sidebarUnreadFoldersActive();
+  const unreadSig = unreadOnly
+    ? [
+      state.folderId || "",
+      state.allInbox ? "1" : "0",
+      state.outbox ? "1" : "0",
+      models.map((entry) => {
+        const list = foldersOf(entry.account);
+        return entry.account.id + ":" + list.map((f) => {
+          if (!f || f.id == null || f.id === "") return "";
+          const info = sidebarFolderUnreadState(f);
+          return f.id + "=" + (info.state === "unknown" ? "?" : String(info.count));
+        }).join(",");
+      }).join(";"),
+    ].join("\x05")
+    : "";
+  // Sync status and folder selection do not change the folder tree unless Unread folders mode is active.
   const key = [
     models.map((entry) => entry.sig).join("\x03"),
     JSON.stringify(rawFavorites),
@@ -7827,6 +8395,8 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     JSON.stringify(state.prefs.accountExpanded || {}),
     JSON.stringify(state.prefs.collapsedFolders || {}),
     folderQuery,
+    unreadOnly ? "1" : "0",
+    unreadSig,
   ].join("\x04");
   if (key === folderRenderKey) {
     for (const entry of models) {
@@ -7856,14 +8426,45 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   }
   const domNodes = [];
   const navNodes = [];
-  const filtering = !!folderQuery;
+  const filtering = !!folderQuery || unreadOnly;
   let shownFolder = false;
+  let unreadMatchedCount = 0;
+  let unknownMatchedCount = 0;
+  let unreadBannerNode = null;
+  let unreadBannerText = null;
+  if (unreadOnly) {
+    unreadBannerNode = document.createElement("div");
+    unreadBannerNode.className = "folder-unread-banner";
+    unreadBannerNode.setAttribute("role", "status");
+    unreadBannerText = document.createElement("p");
+    unreadBannerText.className = "folder-unread-banner-text";
+    const showAllBtn = document.createElement("button");
+    showAllBtn.type = "button";
+    showAllBtn.id = "folder-show-all";
+    showAllBtn.className = "folder-show-all";
+    showAllBtn.setAttribute("data-testid", "folder-show-all");
+    showAllBtn.textContent = "Show all folders";
+    showAllBtn.addEventListener("click", () => {
+      setSidebarUnreadFoldersMode(false, { focusToggle: true });
+    });
+    unreadBannerNode.append(unreadBannerText, showAllBtn);
+    domNodes.push(unreadBannerNode);
+  }
   const resolvedFavs = resolvedFavoriteFolders(models, rawFavorites);
   if (resolvedFavs.length) {
-    const favMatches = filtering
-      ? resolvedFavs.filter((fav) => favoriteMatchesFilter(fav, folderQuery)).map((fav) => ({ ...fav, filterMatch: true }))
+    const favBase = unreadOnly
+      ? resolvedFavs.filter((fav) => {
+        if (!fav.available) return false;
+        const isCurrent = !state.allInbox && !state.outbox && fav.accountId === state.accountId && fav.folderId === state.folderId;
+        if (isCurrent) return true;
+        const info = sidebarFolderUnreadState(fav.folder || fav);
+        return info.state === "unread" || info.state === "unknown";
+      })
       : resolvedFavs;
-    const favTitleMatch = !filtering || "favorites".includes(folderQuery);
+    const favMatches = folderQuery
+      ? favBase.filter((fav) => favoriteMatchesFilter(fav, folderQuery)).map((fav) => ({ ...fav, filterMatch: true }))
+      : favBase;
+    const favTitleMatch = !filtering || (!unreadOnly && "favorites".includes(folderQuery));
     const showFavorites = favTitleMatch || favMatches.length > 0;
     const favOpen = filtering ? favMatches.length > 0 : !favCollapsed;
     if (showFavorites) {
@@ -7897,7 +8498,9 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
   const draftsMatch = !folderQuery || "drafts".includes(folderQuery);
   const sectionHasChild = inboxMatch || outboxMatch || starredMatch || unreadMatch || sentMatch || draftsMatch;
   const sectionOpen = filtering ? sectionHasChild : allAccountSectionOpen();
-  const showSection = allAccountMailMatches(folderQuery) || (filtering && sectionHasChild);
+  const showSection = unreadOnly
+    ? !!(state.allInbox || state.outbox)
+    : (allAccountMailMatches(folderQuery) || (!!folderQuery && sectionHasChild));
   if (showSection) {
     shownFolder = true;
     const allRow = allAccountMailRow(sectionOpen, sectionHasChild, filtering);
@@ -7915,8 +8518,33 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
     const account = entry.account;
     const provider = folderProvider(account);
     const expanded = filtering || accountFoldersExpanded(account);
-    const rows = expanded ? sidebarRowsFor(entry.tree, account.id, state.prefs.collapsedFolders, folderQuery, collapse) : [];
+    const liveFolders = new Map();
+    for (const item of foldersOf(account)) if (item && item.id && !liveFolders.has(item.id)) liveFolders.set(item.id, item);
+    const treeForFilter = unreadOnly
+      ? entry.tree.map((folder) => {
+        const live = folder && folder.id != null ? liveFolders.get(folder.id) : null;
+        return live ? Object.assign({}, folder, { unreadCount: live.unreadCount, totalCount: live.totalCount }) : folder;
+      })
+      : entry.tree;
+    const rows = expanded
+      ? sidebarRowsFor(treeForFilter, account.id, state.prefs.collapsedFolders, folderQuery, collapse, unreadOnly
+        ? {
+          unreadOnly: true,
+          selectedAccountId: state.accountId || "",
+          selectedFolderId: state.folderId || "",
+          allInbox: !!state.allInbox,
+          outbox: !!state.outbox,
+        }
+        : undefined)
+      : [];
     if (filtering && !rows.length) continue;
+    if (unreadOnly) {
+      for (const folder of rows) {
+        const info = sidebarFolderUnreadState(folder);
+        if (info.state === "unread") unreadMatchedCount += 1;
+        else if (info.state === "unknown") unknownMatchedCount += 1;
+      }
+    }
     shownFolder = true;
     const heading = sidebarAccountHeading(entry, expanded, filtering, provider);
     navNodes.push(heading);
@@ -7974,8 +8602,6 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
         if (!entry.rootDrop) entry.rootDrop = folderRootDrop("imap", account.id);
         domNodes.push(entry.rootDrop);
       }
-      const liveFolders = new Map();
-      for (const item of foldersOf(account)) if (item && item.id && !liveFolders.has(item.id)) liveFolders.set(item.id, item);
       for (const folder of rows) {
         const row = sidebarFolderRowElement(entry, folder, liveFolders.get(folder.id));
         domNodes.push(row.line);
@@ -7983,12 +8609,26 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
       }
     }
   }
-  if (!shownFolder) {
+  if (unreadOnly && unreadBannerText) {
+    if (unreadMatchedCount === 0 && unknownMatchedCount === 0) {
+      unreadBannerText.textContent = shownFolder
+        ? "No folders have downloaded unread mail. Showing the active selection."
+        : "No folders with downloaded unread mail.";
+    } else if (unknownMatchedCount > 0 && unreadMatchedCount === 0) {
+      unreadBannerText.textContent = "Showing folders with unknown unread counts (downloaded counts only).";
+    } else if (unknownMatchedCount > 0) {
+      unreadBannerText.textContent = "Showing unread folders and unknown counts (downloaded counts only).";
+    } else {
+      unreadBannerText.textContent = "Showing folders with downloaded unread mail.";
+    }
+  }
+  if (!shownFolder && !unreadOnly) {
     const empty = document.createElement("p");
     empty.className = "empty";
     empty.textContent = "No matching folders.";
     domNodes.push(empty);
   }
+  const activeWasShowAll = typeof document !== "undefined" && document.activeElement?.id === "folder-show-all";
   const restoreFocus = folderNavRestore || !!(typeof document !== "undefined" && document.activeElement && nav.contains(document.activeElement) && document.activeElement !== nav);
   const previousLines = animateExpand ? new Set(nav.querySelectorAll(".folder-line")) : null;
   if (!sameDomSequence(nav, domNodes)) {
@@ -8000,7 +8640,20 @@ function paintSidebarFolderTree(createConnectButton = connectButton) {
       if (addedLines.length) motionApi()?.rows?.(addedLines);
     }
   }
-  applyFolderNavFocus(nav, navNodes, restoreFocus);
+  if (activeWasShowAll && !folderNavRestore) {
+    const showAllBtn = $("folder-show-all");
+    if (showAllBtn && typeof showAllBtn.focus === "function") {
+      if (navNodes.length) applyFolderNavFocus(nav, navNodes, false);
+      showAllBtn.focus();
+      return;
+    }
+  }
+  if (navNodes.length) {
+    applyFolderNavFocus(nav, navNodes, restoreFocus);
+  } else if (restoreFocus) {
+    const fallback = $("folder-show-all") || $("folder-unread-only");
+    if (fallback && typeof fallback.focus === "function") fallback.focus();
+  }
 }
 
 function renderAccounts() {
@@ -9153,25 +9806,95 @@ function paintSenderFilterBar(shown) {
   if (keepUnread) keepUnread.disabled = eligible.length === 0;
 }
 
+const ATTACHMENT_KIND_FILTERS = [
+  { value: "", label: "All files" },
+  { value: "pdf", label: "PDF" },
+  { value: "spreadsheets", label: "Spreadsheets" },
+  { value: "images", label: "Images" },
+  { value: "zip", label: "ZIP" },
+  { value: "documents", label: "Documents" },
+];
+
+function normalizeAttachmentKind(kind) {
+  const value = String(kind || "").trim().toLowerCase();
+  return ATTACHMENT_KIND_FILTERS.some((item) => item.value && item.value === value) ? value : "";
+}
+
 function hasFilesAvailable() {
-  return !state.query && !state.outbox && (state.allInbox || !!selectedFolderNode());
+  if (state.query) return true;
+  return !state.outbox && (state.allInbox || !!selectedFolderNode());
+}
+
+function ensureAttachmentKindChips() {
+  let group = $("list-attachment-kinds");
+  if (group) return group;
+  const files = $("list-has-files");
+  const filterBar = files?.parentElement;
+  if (!filterBar) return null;
+  group = document.createElement("div");
+  group.id = "list-attachment-kinds";
+  group.className = "attachment-kind-chips";
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", "File type filter");
+  group.hidden = true;
+  for (const item of ATTACHMENT_KIND_FILTERS) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "chip attachment-kind-chip";
+    button.dataset.attachmentKind = item.value;
+    button.setAttribute("aria-pressed", "false");
+    button.setAttribute("aria-controls", "message-list");
+    button.textContent = item.label;
+    button.addEventListener("click", () => guard(() => setAttachmentKindFilter(item.value)));
+    group.appendChild(button);
+  }
+  if (filterBar.parentElement) {
+    filterBar.parentElement.insertBefore(group, filterBar.nextSibling);
+  } else {
+    filterBar.appendChild(group);
+  }
+  return group;
 }
 
 async function toggleHasFilesFilter() {
   if (!hasFilesAvailable()) return;
   state.hasFilesOnly = !state.hasFilesOnly;
+  if (!state.hasFilesOnly) state.attachmentKind = "";
   state.selectedIds = [];
   state.selectionAnchor = "";
-  await loadList(false, 0, { cacheOnly: true });
+  await loadList(false, 0, state.query ? undefined : { cacheOnly: true });
+}
+
+async function setAttachmentKindFilter(kind) {
+  if (!hasFilesAvailable()) return;
+  const normalized = normalizeAttachmentKind(kind);
+  const nextKind = normalized && state.attachmentKind === normalized ? "" : normalized;
+  if (state.hasFilesOnly && state.attachmentKind === nextKind) return;
+  state.hasFilesOnly = true;
+  state.attachmentKind = nextKind;
+  state.selectedIds = [];
+  state.selectionAnchor = "";
+  await loadList(false, 0, state.query ? undefined : { cacheOnly: true });
 }
 
 function paintToMeFilter() {
+  const available = hasFilesAvailable();
   const files = $("list-has-files");
   if (files) {
-    files.hidden = !hasFilesAvailable();
+    files.hidden = !available;
     files.setAttribute("aria-pressed", String(state.hasFilesOnly));
     files.textContent = state.hasFilesOnly ? "Has files ×" : "Has files";
     files.setAttribute("aria-label", state.hasFilesOnly ? "Has files, clear filter" : "Has files");
+  }
+  const kindGroup = ensureAttachmentKindChips();
+  if (kindGroup) {
+    const showKinds = state.hasFilesOnly && available;
+    kindGroup.hidden = !showKinds;
+    const activeKind = showKinds ? normalizeAttachmentKind(state.attachmentKind) : "";
+    for (const chip of kindGroup.querySelectorAll("button.attachment-kind-chip")) {
+      const chipKind = normalizeAttachmentKind(chip.dataset.attachmentKind);
+      chip.setAttribute("aria-pressed", String(showKinds && chipKind === activeKind));
+    }
   }
   const button = $("list-to-me");
   if (!button) return;
@@ -9197,6 +9920,10 @@ function filteredEmails(emails, query, drafts) {
     const from = email && email.from ? String(email.from) : "";
     const snippet = email && email.snippet ? String(email.snippet) : "";
     return (subject + "\n" + from + "\n" + snippet).toLowerCase().includes(q)
+      || (Array.isArray(email?.matchedAttachments)
+        && email.matchedAttachments.some((name) => String(name || "").toLowerCase().includes(q)))
+      || (email?.searchPreview?.field === "attachment"
+        && String(email.searchPreview.text || "").toLowerCase().includes(q))
       || (drafts && !email?.outbox && email?.accountId === drafts.accountId && email.folderId === drafts.folderId
         && mailRecipientEntries(email).some(value => value.trim().toLowerCase().includes(q)));
   });
@@ -10529,6 +11256,82 @@ function mailListDateText(date, now = new Date()) {
   return displayStamp(date, date.toDateString() === now.toDateString() ? "time" : "date");
 }
 
+function readMailDateSeparators() {
+  try { return localStorage.getItem("morrow.mailDateSeparators") === "true"; }
+  catch { return false; }
+}
+
+function paintMailDateSeparatorsControl() {
+  const enabled = state.prefs.dateSeparators === true;
+  const menuItem = $("mail-view-date-separators");
+  if (menuItem) menuItem.setAttribute("aria-checked", String(enabled));
+  const checkbox = $("pref-date-separators");
+  if (checkbox) checkbox.checked = enabled;
+}
+
+function setMailDateSeparators(enabled) {
+  const next = enabled === true;
+  state.prefs.dateSeparators = next;
+  try { localStorage.setItem("morrow.mailDateSeparators", next ? "true" : "false"); } catch { /* Keep window choice. */ }
+  paintMailDateSeparatorsControl();
+  if ($("message-list")) renderList();
+}
+
+function mailDateSeparatorsActive() {
+  return state.prefs.dateSeparators === true
+    && !state.outbox
+    && state.listSort?.sortBy === "date";
+}
+
+function mailDateSeparatorGroup(email, now = new Date()) {
+  const date = email && email.date ? new Date(email.date) : null;
+  if (!date || Number.isNaN(date.getTime())) {
+    return { key: "invalid", label: "No date" };
+  }
+  const pad2 = (value) => String(value).padStart(2, "0");
+  const dayKey = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const key = dayKey(date);
+  const formatted = displayStamp(date, "date") || key;
+  const clock = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const todayKey = dayKey(clock);
+  const yesterday = new Date(clock.getFullYear(), clock.getMonth(), clock.getDate() - 1);
+  const yesterdayKey = dayKey(yesterday);
+  if (key === todayKey) return { key, label: `Today · ${formatted}` };
+  if (key === yesterdayKey) return { key, label: `Yesterday · ${formatted}` };
+  return { key, label: formatted };
+}
+
+function createMailDateSeparator(group) {
+  const heading = document.createElement("div");
+  heading.className = "mail-date-separator";
+  heading.setAttribute("role", "heading");
+  heading.setAttribute("aria-level", "3");
+  heading.dataset.dateGroup = group.key;
+  const label = document.createElement("span");
+  label.className = "mail-date-separator-label";
+  label.textContent = group.label;
+  heading.appendChild(label);
+  return heading;
+}
+
+function repaintMailDateSeparators(now = new Date()) {
+  const list = $("message-list");
+  if (!list) return;
+  for (const heading of list.querySelectorAll(":scope > .mail-date-separator")) {
+    const key = heading.dataset.dateGroup || "";
+    let group;
+    if (key === "invalid" || !/^\d{4}-\d{2}-\d{2}$/.test(key)) {
+      group = { key: "invalid", label: "No date" };
+    } else {
+      const parts = key.split("-");
+      const sample = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 12, 0, 0, 0);
+      group = mailDateSeparatorGroup({ date: sample.toISOString() }, now);
+    }
+    const label = heading.querySelector(".mail-date-separator-label");
+    if (label && label.textContent !== group.label) label.textContent = group.label;
+  }
+}
+
 let mailListDateDay = "";
 function refreshMailListDates(now = new Date()) {
   const day = now.toDateString() + "|" + now.getTimezoneOffset();
@@ -10542,6 +11345,7 @@ function refreshMailListDates(now = new Date()) {
     const text = mailListDateText(email.date ? new Date(email.date) : null, now);
     if (when.textContent !== text) when.textContent = text;
   }
+  repaintMailDateSeparators(now);
 }
 
 function watchMailListDates() {
@@ -10561,9 +11365,27 @@ function watchMailListDates() {
   tick();
 }
 
+function matchedAttachmentSummary(email) {
+  const names = Array.isArray(email?.matchedAttachments)
+    ? email.matchedAttachments.map((name) => String(name || "").trim()).filter(Boolean)
+    : [];
+  if (names.length) {
+    const shown = names.slice(0, 2).join(", ");
+    return names.length > 2 ? `${shown} (+${names.length - 2})` : shown;
+  }
+  const preview = state.query && email?.searchPreview;
+  if (preview?.field === "attachment" && preview?.text) {
+    return String(preview.text).trim();
+  }
+  return "";
+}
+
 function searchPreviewLine(email) {
   const preview = state.query && email.searchPreview;
   if (!preview?.text) return "";
+  if (preview.field === "attachment") {
+    return "Attachment: " + preview.text;
+  }
   const fullBodyAvailable = email.bodyComplete === true && !email.bodyWarning;
   if (preview.field === "body") {
     const label = fullBodyAvailable ? "Body match (cached excerpt)" : "Body match (partial cache)";
@@ -10668,13 +11490,21 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
   const mailboxLabel = (state.allInbox || state.outbox) && mailbox
     ? accountLabel(mailbox)
     : (state.query && mailbox ? (mailbox.email || accountLabel(mailbox)) : "");
-  const preview = searchPreviewLine(email);
+  const preview = email?.searchPreview?.field === "attachment" ? "" : searchPreviewLine(email);
   if (preview) {
     snippet.classList.add("search-match-preview");
     snippet.textContent = preview + (mailboxLabel ? " · " + mailboxLabel : "");
     snippet.title = snippet.textContent;
   } else {
     snippet.textContent = (mailboxLabel ? mailboxLabel + " · " : "") + (email.snippet || "");
+  }
+  const matchedAttachment = matchedAttachmentSummary(email);
+  let attachmentMatchBadge = null;
+  if (matchedAttachment) {
+    attachmentMatchBadge = document.createElement("span");
+    attachmentMatchBadge.className = "mail-attachment-match";
+    attachmentMatchBadge.textContent = "Attachment: " + matchedAttachment;
+    attachmentMatchBadge.title = attachmentMatchBadge.textContent;
   }
   const starSlot = document.createElement("span");
   starSlot.setAttribute("aria-hidden", "true");
@@ -10691,6 +11521,7 @@ function messageRow(email, mailbox = null, columns = visibleMailColumns(), locat
     cell.dataset.mailColumn = key; main.append(cell);
   }
   main.append(snippet);
+  if (attachmentMatchBadge) main.append(attachmentMatchBadge);
   button.append(gutter, avatar, main);
   const actions = document.createElement("div");
   actions.className = "row-actions";
@@ -11309,6 +12140,142 @@ async function reviewedRemoval(messages, kind) {
   return { rows, detail, calls: bulkRemovalCalls(rows, kind, false) };
 }
 
+function createMailListEmptyState(text, actions = [], isStatus = false) {
+  if (!actions.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    if (isStatus) empty.setAttribute("role", "status");
+    empty.textContent = text;
+    return empty;
+  }
+  const container = document.createElement("div");
+  container.className = "empty";
+  const copy = document.createElement("p");
+  if (isStatus) copy.setAttribute("role", "status");
+  copy.textContent = text;
+  container.appendChild(copy);
+  const row = document.createElement("div");
+  for (let i = 0; i < actions.length; i += 1) {
+    if (i > 0) row.appendChild(document.createTextNode(" "));
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "ghost";
+    button.textContent = actions[i].label;
+    button.addEventListener("click", actions[i].onClick);
+    row.appendChild(button);
+  }
+  container.appendChild(row);
+  return container;
+}
+
+function clearMailListSearch() {
+  const searchInput = $("search-query");
+  if (searchInput) searchInput.value = "";
+  clearSearchDateRange();
+  return applySearch();
+}
+
+async function clearMailListFilters() {
+  const wasToMe = Boolean(state.toMeOnly);
+  const wasHasFiles = Boolean(state.hasFilesOnly || state.attachmentKind);
+  clearListFilterInput();
+  state.listFilterError = false;
+  state.hasFilesOnly = false;
+  state.attachmentKind = "";
+  state.toMeOnly = false;
+  state.recipientFilter = null;
+  const recipientInput = $("recipient-filter-address");
+  if (recipientInput) recipientInput.value = "";
+  const recipientError = $("recipient-filter-error");
+  if (recipientError) recipientError.textContent = "";
+  state.senderFilter = "";
+  state.selectedIds = [];
+  state.selectionAnchor = "";
+  state.listOffset = 0;
+  state.listCursors = [];
+  if ((state.query && !wasToMe && !wasHasFiles) || (state.outbox && !state.query)) {
+    renderList();
+    return;
+  }
+  await loadList(false, 0);
+}
+
+function buildMailListEmptyState({ listQuery, folder, account }) {
+  let text = "";
+  let isStatus = false;
+  const actions = [];
+  if (!state.accounts.length && !selectedAccount()?.isLocal && !state.query) {
+    text = "Connect a mailbox to download messages here.";
+    actions.push({ label: "Connect mailbox", onClick: () => openConnectFor(null) });
+  } else if (state.query && state.listLoading) {
+    text = "Searching downloaded mail…";
+  } else if (state.query && state.listSearchError) {
+    isStatus = true;
+    text = `Could not search downloaded mail. ${redactDebugText(state.listSearchError)}`;
+    actions.push(
+      { label: "Retry", onClick: () => guard(applySearch) },
+      { label: "Clear search", onClick: () => guard(clearMailListSearch) },
+    );
+  } else if (!state.query && !state.outbox && state.hasFilesOnly && !listQuery) {
+    const kindLabels = { pdf: "PDF", spreadsheets: "Spreadsheets", images: "Images", zip: "ZIP", documents: "Documents" };
+    const kindLabel = kindLabels[state.attachmentKind] || "";
+    text = state.listFilterError
+      ? "Could not filter downloaded mail. Clear Has files to retry."
+      : kindLabel ? `No downloaded messages with ${kindLabel} files in this view.` : "No downloaded messages with files in this view.";
+    actions.push({ label: "Clear filter", onClick: () => guard(clearMailListFilters) });
+  } else if (listQuery) {
+    text = state.listFilterError ? "Could not filter downloaded mail. Change the filter or refresh to retry."
+      : state.listLoading ? "Filtering downloaded mail…" : state.query || state.outbox
+      ? "No loaded messages match that filter." : "No downloaded messages in this view match that filter.";
+    if (!state.listLoading) {
+      if (state.listFilterError) {
+        actions.push({ label: "Retry", onClick: () => guard(() => loadList(false, 0)) });
+      }
+      actions.push({ label: "Clear filter", onClick: () => guard(clearMailListFilters) });
+    }
+  } else if (state.query && !state.emails.length) {
+    text = `No downloaded messages match “${state.query}”. Older mail or complete bodies may not be downloaded.`;
+    if (state.hasFilesOnly || state.toMeOnly) {
+      actions.push({ label: "Clear filter", onClick: () => guard(clearMailListFilters) });
+    }
+    actions.push({ label: "Clear search", onClick: () => guard(clearMailListSearch) });
+  } else if (state.outbox && !listQuery && !state.emails.length) {
+    text = state.outboxError ? "Waiting sends are unknown. Retry to load Outbox." : outboxEmptyCopy();
+  } else if (!state.query && !state.outbox && !listQuery && !state.emails.length && (state.toMeOnly || activeRecipientFilter() || activeSenderFilter())) {
+    text = state.listFilterError
+      ? "Could not filter downloaded mail. Change the filter or refresh to retry."
+      : "No downloaded messages in this view match that filter.";
+    if (state.listFilterError) {
+      actions.push({ label: "Retry", onClick: () => guard(() => loadList(false, 0)) });
+    }
+    actions.push({ label: "Clear filter", onClick: () => guard(clearMailListFilters) });
+  } else if (state.allInbox && !listQuery && (state.allInboxUnreadOnly || state.allInboxStarredOnly || !state.emails.length)) {
+    text = allAccountMailEmptyCopy(state.allInboxUnreadOnly, state.allInboxStarredOnly, state.allInboxFolder);
+    if (state.allInboxUnreadOnly || state.allInboxStarredOnly) {
+      actions.push({ label: "Show all mail", onClick: () => guard(() => selectAggregateMail(state.allInboxFolder || "inbox")) });
+    } else if (state.accounts.length) {
+      actions.push({ label: "Sync", onClick: () => guard(refresh) });
+    }
+  } else if (!listQuery && folder && folder.emptyCopy) {
+    text = folder.emptyCopy;
+  } else if (!state.emails.length && account?.isLocal) {
+    text = "No messages in this local folder. Copy or move server messages here using their message menu.";
+  } else if (!state.emails.length) {
+    text = currentFolderSync()?.lastSuccessAt
+      ? "No downloaded messages in this folder. Sync checks recent mail; older mail may be outside the download window."
+      : "Mail has not been downloaded for this folder yet. Use Sync to download recent mail.";
+    if (account && !account.isLocal && folder?.syncs !== false) {
+      actions.push({ label: "Sync", onClick: () => guard(refresh) });
+    }
+  } else {
+    text = "No loaded messages match that filter.";
+    if (state.hasFilesOnly || state.toMeOnly || activeRecipientFilter() || activeSenderFilter()) {
+      actions.push({ label: "Clear filter", onClick: () => guard(clearMailListFilters) });
+    }
+  }
+  return createMailListEmptyState(text, actions, isStatus);
+}
+
 function renderList() {
   cancelMailColumnResize();
   applyMailView();
@@ -11380,42 +12347,15 @@ function renderList() {
   } else {
     existingPending?.remove();
   }
+  const existingSeparators = [...list.querySelectorAll(":scope > .mail-date-separator")];
+  let separatorPoolIndex = 0;
   if (!shown.length && !pendingCopy) {
-    const empty = document.createElement("p");
-    empty.className = "empty";
-    if (!state.accounts.length && !selectedAccount()?.isLocal && !state.query) {
-      empty.textContent = "Connect a mailbox to download messages here.";
-    } else if (state.query && state.listLoading) {
-      empty.textContent = "Searching downloaded mail…";
-    } else if (state.query && state.listSearchError) {
-      empty.setAttribute("role", "status");
-      empty.textContent = `Could not search downloaded mail. ${redactDebugText(state.listSearchError)}`;
-    } else if (!state.query && !state.outbox && state.hasFilesOnly && !listQuery) {
-      empty.textContent = state.listFilterError ? "Could not filter downloaded mail. Clear Has files to retry." : "No downloaded messages with files in this view.";
-    } else if (listQuery) {
-      empty.textContent = state.listFilterError ? "Could not filter downloaded mail. Change the filter or refresh to retry."
-        : state.listLoading ? "Filtering downloaded mail…" : state.query || state.outbox
-        ? "No loaded messages match that filter." : "No downloaded messages in this view match that filter.";
-    } else if (state.query && !state.emails.length) {
-      empty.textContent = `No downloaded messages match “${state.query}”. Older mail or complete bodies may not be downloaded.`;
-    } else if (state.outbox && !listQuery && !state.emails.length) {
-      empty.textContent = state.outboxError ? "Waiting sends are unknown. Retry to load Outbox." : outboxEmptyCopy();
-    } else if (state.allInbox && !listQuery && (state.allInboxUnreadOnly || state.allInboxStarredOnly || !state.emails.length)) {
-      empty.textContent = allAccountMailEmptyCopy(state.allInboxUnreadOnly, state.allInboxStarredOnly, state.allInboxFolder);
-    } else if (!listQuery && folder && folder.emptyCopy) {
-      empty.textContent = folder.emptyCopy;
-    } else if (!state.emails.length && account?.isLocal) {
-      empty.textContent = "No messages in this local folder. Copy or move server messages here using their message menu.";
-    } else if (!state.emails.length) {
-      empty.textContent = currentFolderSync()?.lastSuccessAt
-        ? "No downloaded messages in this folder. Sync checks recent mail; older mail may be outside the download window."
-        : "Mail has not been downloaded for this folder yet. Use Sync to download recent mail.";
-    } else {
-      empty.textContent = "No loaded messages match that filter.";
-    }
-    list.appendChild(empty);
+    for (const sep of existingSeparators) sep.remove();
+    list.appendChild(buildMailListEmptyState({ listQuery, folder, account }));
   } else if (shown.length) {
     let previous = columnHeader;
+    const showDateSeparators = mailDateSeparatorsActive();
+    let lastDateGroupKey = null;
     const selected = new Set(state.selectedIds);
     const columns = visibleMailColumns();
     const columnKey = columns.join(",");
@@ -11424,6 +12364,23 @@ function renderList() {
       [id, retrievalFolderPaths(mailbox)])) : null;
     const listNow = new Date();
     for (const email of shown) {
+      if (showDateSeparators) {
+        const group = mailDateSeparatorGroup(email, listNow);
+        if (group.key !== lastDateGroupKey) {
+          let sep = existingSeparators[separatorPoolIndex++];
+          if (!sep) {
+            sep = createMailDateSeparator(group);
+          } else {
+            if (sep.dataset.dateGroup !== group.key) sep.dataset.dateGroup = group.key;
+            const label = sep.querySelector(".mail-date-separator-label");
+            if (label && label.textContent !== group.label) label.textContent = group.label;
+          }
+          const nextAfterPrev = previous ? previous.nextElementSibling : list.firstElementChild;
+          if (nextAfterPrev !== sep) list.insertBefore(sep, nextAfterPrev);
+          previous = sep;
+          lastDateGroupKey = group.key;
+        }
+      }
       const key = email.accountId + "\0" + email.id;
       // Compare displayed fields only: bodies and attachments can be large.
       // Retained rows keep keyboard focus and read the latest message for actions.
@@ -11432,7 +12389,7 @@ function renderList() {
         ? (mailbox ? accountLabel(mailbox) : "Mailbox unavailable") + " · "
           + (locations.get(email.accountId)?.get(email.folderId) || "Folder unavailable")
         : "";
-      const stamp = JSON.stringify([email.folderId, email.from, email.to, email.subject, email.snippet, searchPreviewLine(email), email.date,
+      const stamp = JSON.stringify([email.folderId, email.from, email.to, email.subject, email.snippet, searchPreviewLine(email), matchedAttachmentSummary(email), email.date,
         email.unread, !!state.query, state.allInbox, state.outbox, columnKey, location,
         state.allInbox && mailbox ? accountLabel(mailbox) : "",
         state.query && mailbox ? mailbox.email : "",
@@ -11489,6 +12446,11 @@ function renderList() {
       if (next !== row) list.insertBefore(row, next);
       previous = row;
     }
+    for (let i = separatorPoolIndex; i < existingSeparators.length; i += 1) {
+      existingSeparators[i].remove();
+    }
+  } else {
+    for (const sep of existingSeparators) sep.remove();
   }
   paintSelectionBar(visibleMessageRows);
   if (returnStarFocus) {
@@ -12792,6 +13754,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   const readerProviderFolders = emailAccount ? providerPayloadFor(emailAccount) : state.providerFolders;
   if (!pendingOpenId && (!emailView || emailView.bodyError || emailView.outbox)) clearShellReaderLocalLink();
   const signature = [emailView, emailView?.htmlBody, emailView?.textBody, emailView?.bodyWarning, emailView?.encodingWarning, emailView?.bodyError,
+    !!emailView?.bodyLoading,
     emailView?.unread, emailView?.isStarred, emailView?.outboxStatus, emailView?.subject, emailView?.from, emailView?.date,
     emailView?.unsubscribe?.kind, emailView?.unsubscribe?.destination, emailView?.unsubscribeChecked,
     state.thread, state.translate, state.prefs.images, state.prefs.snooze,
@@ -12808,6 +13771,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     emailView.bodyWarning ?? null,
     emailView.encodingWarning ?? null,
     emailView.bodyComplete,
+    !!emailView.bodyLoading,
     emailView.outboxStatus ?? null,
     emailView.subject ?? null,
     emailView.from ?? null,
@@ -13140,6 +14104,13 @@ function openReaderLocalTime(email, text) {
 
 function renderBody(pane, email, refresh) {
   const controls = (pane.id === "reader" && pane.querySelector(".reader-summary-actions")) || pane;
+  if (email?.bodyLoading === true && !email?.isDraft && !email?.outbox) {
+    const loading = document.createElement("p");
+    loading.className = "reader-body-loading";
+    loading.setAttribute("role", "status");
+    loading.textContent = "Loading full message…";
+    pane.appendChild(loading);
+  }
   if (email?.bodyWarning || email?.encodingWarning) {
     const warning = document.createElement("p");
     warning.className = "hint"; warning.setAttribute("role", "status"); warning.textContent = [email.bodyWarning, email.encodingWarning].filter(Boolean).join(" ");
@@ -13892,6 +14863,8 @@ function attachmentPreviewKind(file) {
   if (mime.startsWith("image/") && mime !== "image/svg+xml" && !mime.includes("tiff") && !mime.includes("heic") && !mime.includes("heif")) return "image";
   const dataKind = window.morrowAttachmentDataKind?.(file);
   if (dataKind) return dataKind;
+  if (mime === "text/calendar" || mime === "application/ics") return "ics";
+  if ((generic || mime === "text/plain") && name.endsWith(".ics")) return "ics";
   if (!generic) return "";
   if (name.endsWith(".pdf")) return "pdf";
   if (/\.(png|jpe?g|gif|webp|bmp|avif|apng|ico)$/.test(name)) return "image";
@@ -14457,7 +15430,7 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   if (!kind || !file || !file.id) return;
   const isImage = kind === "image";
   const isMessage = kind === "message";
-  const isData = kind === "csv" || kind === "tsv" || kind === "zip";
+  const isData = kind === "csv" || kind === "tsv" || kind === "zip" || kind === "ics";
   if (isMessage && !source.messageOwner()) return;
   if (isData && !source?.dataOwner?.()) return;
   const inCompose = !!(composeBytes || draftPdf);
@@ -14553,7 +15526,13 @@ async function previewAttachment(email, file, composeBytes, draftPdf, source) {
   if (isData) {
     if (task?.cancelRequested) return;
     setAttachmentPreviewBusy(false);
-    window.morrowAttachmentDataPreview.render(data, status);
+    const canPrepareCalendar = data?.type === "ics" && email && !isReaderWindow() && !isLocalMail(email);
+    const previewOptions = canPrepareCalendar ? {
+      onPrepareCalendarEvent: (icsEvent, eventIndex, payload) => {
+        openCalendarEditorFromIcsEvent(email, file, icsEvent, eventIndex, payload, () => Boolean(source?.dataOwner?.()));
+      },
+    } : undefined;
+    window.morrowAttachmentDataPreview.render(data, status, previewOptions);
     return;
   }
   const bytes = composeBytes || attachmentBytes(data);
@@ -16492,7 +17471,15 @@ async function loadSnoozed(options = {}) {
 
 function rememberSelection(preferredId) {
   const previous = state.accountId;
+  const previousFolderId = state.folderId;
   const wasAggregate = state.allInbox;
+  const finishSelectionSort = () => {
+    if (!state.query && (previous !== state.accountId || previousFolderId !== state.folderId || !reloadListStarted)) {
+      syncMailListSortForCurrentView();
+    } else {
+      paintFolderSortControls();
+    }
+  };
   const forgetChangedAccount = () => {
     const source = readerHistory?.current();
     const unavailable = source && !accounts.some(account => account.id === source.accountId);
@@ -16531,6 +17518,7 @@ function rememberSelection(preferredId) {
     state.thread = [];
     if (state.accountId !== previous) defaultMailSearchScope(state.accountId);
     forgetChangedAccount();
+    finishSelectionSort();
     return;
   }
   if (!foldersOf(selectedAccount()).some((folder) => folder.id === state.folderId)) {
@@ -16541,6 +17529,7 @@ function rememberSelection(preferredId) {
   }
   if (state.accountId !== previous) defaultMailSearchScope(state.accountId);
   forgetChangedAccount();
+  finishSelectionSort();
 }
 
 function paintListPaging() {
@@ -16740,7 +17729,8 @@ function noteMailListLoaded(gen) {
 
 function currentMailListScope() {
   return JSON.stringify([state.allInbox, aggregateMailView(), state.outbox, state.accountId, state.folderId, state.query, state.searchAccountId, state.toMeOnly,
-    state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), activeSenderFilter(), state.hasFilesOnly]]);
+    state.hasFilesOnly, state.hasFilesOnly ? normalizeAttachmentKind(state.attachmentKind) : "",
+    state.query ? [state.searchDateRange, state.searchFolderId] : [activeRecipientFilter(), activeSenderFilter()]]);
 }
 
 function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cacheOnly, useKnownTotal = false) {
@@ -16756,6 +17746,7 @@ function downloadedListRequest(listFilter, offset, pageCursor, fromNetwork, cach
     listSort: state.listSort,
     toMeOnly: state.toMeOnly,
     hasFilesOnly: state.hasFilesOnly,
+    attachmentKind: state.hasFilesOnly ? state.attachmentKind : "",
     cacheOnly,
     recipientFilter: activeRecipientFilter(),
     senderFilter: activeSenderFilter(),
@@ -19556,6 +20547,7 @@ async function selectOutbox() {
   state.selectedIds = [];
   state.selectionAnchor = "";
   state.listScope = "";
+  syncMailListSortForCurrentView();
   renderAccounts();
   renderReader(false);
   await loadList(false);
@@ -19610,7 +20602,8 @@ async function selectAggregateMail(view, historyContext = null) {
   renderAccounts();
   if (state.view === "folders") paintProviderPage();
   syncRemove();
-  if (historyContext) restoreReaderHistoryFilters(historyContext);
+  if (historyContext) { restoreReaderHistoryFilters(historyContext); paintFolderSortControls(); }
+  else syncMailListSortForCurrentView();
   if (!staying || state.email || wasBusy) renderReader(false);
   if (!undoOpIds && !sendTimer) showStatus("");
   await loadList(false, historyContext?.offset, historyContext ? { cacheOnly: true, restoreOffset: true } : undefined);
@@ -19664,6 +20657,7 @@ async function selectFolder(accountId, folderId, reveal = null) {
   state.senderFilter = "";
   if (reveal || previous !== accountId) {
     state.hasFilesOnly = false;
+    state.attachmentKind = "";
     state.toMeOnly = false;
     state.recipientFilter = null;
   }
@@ -19674,7 +20668,8 @@ async function selectFolder(accountId, folderId, reveal = null) {
   state.thread = [];
   state.selectedIds = [];
   state.selectionAnchor = "";
-  if (reveal?.historyContext) restoreReaderHistoryFilters(reveal.historyContext);
+  if (reveal?.historyContext) { restoreReaderHistoryFilters(reveal.historyContext); paintFolderSortControls(); }
+  else syncMailListSortForCurrentView();
   renderAccounts();
   if (state.view === "folders") paintProviderPage();
   syncRemove();
@@ -19743,6 +20738,7 @@ function recordReaderHistory(email) {
     searchDateRange: state.searchDateRange,
     toMeOnly: state.toMeOnly,
     hasFilesOnly: state.hasFilesOnly,
+    attachmentKind: state.hasFilesOnly ? state.attachmentKind : "",
     recipientFilter: state.recipientFilter,
     listFilter,
     listSort: { ...state.listSort },
@@ -19752,11 +20748,23 @@ function recordReaderHistory(email) {
 }
 
 function restoreReaderHistoryFilters(entry) {
+  const prevSort = state.listSort ? { ...state.listSort } : readMailListSort();
   state.toMeOnly = entry.toMeOnly;
-  state.hasFilesOnly = entry.hasFilesOnly;
+  state.hasFilesOnly = Boolean(entry.hasFilesOnly);
+  state.attachmentKind = state.hasFilesOnly ? normalizeAttachmentKind(entry.attachmentKind) : "";
   state.recipientFilter = entry.recipientFilter;
   state.senderFilter = "";
   state.listSort = { ...entry.listSort };
+  generalListSortBeforeChange = null;
+  const target = activeRealFolderSortTarget();
+  const hasOverride = !!(target && findFolderListSortOverride(target.accountId, target.folder));
+  if (hasOverride) {
+    if (!activeFolderSortOverride) generalListSort = prevSort;
+    activeFolderSortOverride = true;
+  } else {
+    activeFolderSortOverride = false;
+    generalListSort = null;
+  }
   $("list-filter").value = entry.listFilter;
 }
 
@@ -19907,6 +20915,7 @@ function invalidateReaderOpen() {
   openGen += 1;
   pendingOpenId = "";
   pendingOpenBody = false;
+  pendingMarkRead = null;
   const previews = new Set(activeBodyTargets().filter(target => target.peek).map(target => target.identity.key));
   for (const key of bodyNotices.keys()) if (!previews.has(key)) bodyNotices.delete(key);
 }
@@ -19924,6 +20933,7 @@ function abandonOpen(emailId, message) {
   clearPendingOpenTimer();
   pendingOpenId = "";
   pendingOpenBody = false;
+  pendingMarkRead = null;
   const known = listedMessage(emailId) || {};
   state.email = {
     ...known,
@@ -19948,6 +20958,13 @@ function listedHasBody(email) {
   if (typeof email.htmlBody === "string" && email.htmlBody.trim()) return true;
   if (typeof email.textBody === "string" && email.textBody.trim()) return true;
   return email.hasBody === true;
+}
+
+function hasRenderablePreview(email) {
+  if (!email) return false;
+  if (typeof email.htmlBody === "string" && email.htmlBody.trim()) return true;
+  if (typeof email.textBody === "string" && email.textBody.trim()) return true;
+  return typeof email.snippet === "string" && !!email.snippet.trim();
 }
 
 function bodyIdentity(email, current = false) {
@@ -20022,11 +21039,13 @@ function applyCachedBody(email) {
   if (!identity) return;
   noteBody(email, false);
   const body = bodyFields(email, identity);
+  const bodyLoading = email.bodyLoading === true && body.bodyComplete !== true;
   for (const target of activeBodyTargets()) {
     if (target.pending || target.identity.key !== identity.key) continue;
     if ((target.email.bodyEpoch ?? 0) === identity.bodyEpoch && (target.email.bodyVersion || 0) > body.bodyVersion) continue;
     let changed = target.email.htmlBody !== body.htmlBody || target.email.textBody !== body.textBody
-      || target.email.bodyWarning !== body.bodyWarning || target.email.encodingWarning !== body.encodingWarning || target.email.bodyComplete !== body.bodyComplete;
+      || target.email.bodyWarning !== body.bodyWarning || target.email.encodingWarning !== body.encodingWarning
+      || target.email.bodyComplete !== body.bodyComplete || !!target.email.bodyLoading !== bodyLoading;
     const metadata = {};
     for (const field of ["attachments", "hasAttachments", "draftRevision", "draftPending", "from", "fromAddress", "fromDisplayName", "recipientHeaders", "replyTo",
       "to", "cc", "bcc", "subject", "messageId", "inReplyTo", "threadId", "conversationId", "isDraft", "unsubscribe", "unsubscribeChecked", "dsnRedraftAvailable", "headerTimes"]) {
@@ -20035,9 +21054,28 @@ function applyCachedBody(email) {
     changed ||= Object.entries(metadata).some(([field, value]) => JSON.stringify(target.email[field]) !== JSON.stringify(value));
     // Fresh local snapshots preserve body-associated draft/attachment identity.
     // Optimistic action flags stay with their own action-generation guards.
-    const next = { ...target.email, ...metadata, ...body, bodyMetadataVersion: body.bodyVersion };
+    const next = { ...target.email, ...metadata, ...body, bodyLoading, bodyMetadataVersion: body.bodyVersion };
     if (target.peek) { peekEmail = next; if (changed) paintPeek(next); }
-    else { state.email = next; if (changed) renderReader(false, false, true); }
+    else {
+      state.email = next;
+      if (changed) renderReader(false, false, true);
+      if (pendingMarkRead
+          && pendingMarkRead.gen === openGen
+          && pendingMarkRead.id === String(next.id)
+          && (!pendingMarkRead.accountId || pendingMarkRead.accountId === next.accountId)) {
+        if (listedHasBody(next)) {
+          const readGen = pendingMarkRead.gen;
+          pendingMarkRead = null;
+          if (next.unread) {
+            setRead(next, true).catch((error) => {
+              if (readGen === openGen) showStatus("Message opened, but marking it read was not confirmed. Other clients may still show it unread. " + (error.message || String(error)), true);
+            });
+          }
+        } else if (next.bodyLoading !== true) {
+          pendingMarkRead = null;
+        }
+      }
+    }
   }
 }
 
@@ -20130,6 +21168,37 @@ function applyBodyUpdate(payload) {
   const targets = activeBodyTargets().filter(target => target.identity.key === identity.key);
   if (!targets.length) return; // Unopened body updates retain no body or per-message notice.
   if (full) { applyCachedBody(full); return; } // Compatibility with already queued full events.
+  if (incoming.bodyLoading === false) {
+    if (incoming.hasBody !== true && pendingMarkRead
+        && pendingMarkRead.id === identity.id
+        && (!pendingMarkRead.accountId || pendingMarkRead.accountId === identity.accountId)) {
+      pendingMarkRead = null;
+    }
+    let handledFailureOnly = false;
+    for (const target of targets) {
+      if (target.pending) continue;
+      if (incoming.bodyComplete !== true && incoming.hasBody !== true && incoming.bodyWarning) {
+        const next = {
+          ...target.email,
+          bodyLoading: false,
+          bodyComplete: false,
+          bodyWarning: incoming.bodyWarning,
+        };
+        if (target.peek) { peekEmail = next; paintPeek(next); }
+        else { state.email = next; renderReader(false, false, true); }
+        handledFailureOnly = true;
+      } else if (target.email.bodyLoading === true) {
+        const next = {
+          ...target.email,
+          bodyLoading: false,
+          ...(incoming.bodyWarning ? { bodyWarning: incoming.bodyWarning } : {}),
+        };
+        if (target.peek) { peekEmail = next; paintPeek(next); }
+        else { state.email = next; renderReader(false, false, true); }
+      }
+    }
+    if (handledFailureOnly) return;
+  }
   const previous = bodyNotices.get(identity.key);
   if (!previous || previous.bodyVersion < version) bodyNotices.set(identity.key, { ...identity, bodyVersion: version, attempted: previous?.attempted ?? -1 });
   pumpBodyRefreshes();
@@ -20168,11 +21237,14 @@ function paintReaderPending(email) {
 
 async function openMessage(emailId, focus, full = false, keepUnread = false, navigation = null) {
   checkpointReaderHistory(false);
-  const cacheOnly = !!navigation;
+  const historyNav = !!navigation;
   clearMessageSummary();
   paintMessageSummary(state.email);
   const known = navigation?.source || listedMessage(emailId);
-  const expectedAccountId = known?.accountId || (state.email?.id === emailId ? state.email.accountId : "") || (isReaderWindow() ? state.accountId : "");
+  const knownView = known ? preferBody(known) : null;
+  const expectedAccountId = knownView?.accountId || (state.email?.id === emailId ? state.email.accountId : "") || (isReaderWindow() ? state.accountId : "");
+  const fastCacheOpen = historyNav || (!full && knownView?.bodyComplete === true && !knownView?.isDraft
+    && !!knownView?.accountId && knownView.accountId !== "__morrow_local__");
   if ($("attachment-preview")?.open && !state.composePdfPreview && !attachmentPreviewFromPeek) {
     const nextId = String(emailId);
     const nextAccount = expectedAccountId || "";
@@ -20183,13 +21255,13 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
       closeAttachmentPreview();
     }
   }
-  const openedUnread = !!(known && known.unread);
-  if (known && known.outbox) {
+  const openedUnread = !!(knownView && knownView.unread);
+  if (knownView && knownView.outbox) {
     if (invalidateReaderOpenWasBusy()) renderReader(false);
     const generation = ++openGen;
-    const rows = await call("mail:listScheduled", { id: known.id, accountId: known.accountId });
+    const rows = await call("mail:listScheduled", { id: knownView.id, accountId: knownView.accountId });
     if (generation !== openGen || !state.outbox) return;
-    const row = Array.isArray(rows) && rows.find(item => item.id === known.id);
+    const row = Array.isArray(rows) && rows.find(item => item.id === knownView.id);
     if (!row) { await loadScheduled(); return; }
     state.email = outboxEmails([row])[0];
     state.thread = [];
@@ -20198,6 +21270,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     return;
   }
   clearPendingOpenTimer();
+  pendingMarkRead = null;
   const gen = ++openGen;
   const currentOpen = () => {
     if (gen !== openGen) return false;
@@ -20205,27 +21278,35 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     clearPendingOpenTimer();
     pendingOpenId = "";
     pendingOpenBody = false;
+    pendingMarkRead = null;
     renderReader(false);
     renderList();
     return false;
   };
   const showing = !!(state.email && String(state.email.id) === String(emailId)
     && (state.email.htmlBody || state.email.textBody));
-  const waitForBody = !cacheOnly && !showing && ((known && known.bodyComplete === false) || !listedHasBody(known));
+  const hasPreview = !!(knownView && !knownView.isDraft && hasRenderablePreview(knownView));
+  const paintedPreview = !fastCacheOpen && !historyNav && !full && !showing && hasPreview;
+  const waitForBody = !historyNav && !showing && !paintedPreview && !fastCacheOpen
+    && ((knownView && knownView.bodyComplete === false) || !listedHasBody(knownView));
   if (state.email?.id !== emailId) {
     window.morrowReaderFind?.clear();
     window.morrowReaderLinks?.clear();
   }
   pendingOpenId = emailId;
   pendingOpenBody = waitForBody;
-  if (waitForBody) {
-    paintReaderPending(known);
-  } else if (!cacheOnly && !showing) {
+  if (paintedPreview) {
+    if (!knownView.threadId || state.email?.threadId !== knownView.threadId) state.thread = [];
+    state.email = { ...knownView, bodyLoading: true };
+    renderReader(focus !== false);
+  } else if (waitForBody) {
+    paintReaderPending(knownView);
+  } else if (!historyNav && !showing) {
     pendingOpenTimer = setTimeout(() => {
       pendingOpenTimer = null;
       if (!currentOpen() || String(pendingOpenId) !== String(emailId)) return;
       pendingOpenBody = true;
-      paintReaderPending(known);
+      paintReaderPending(knownView);
     }, OPEN_SPINNER_DELAY_MS);
   }
   renderList();
@@ -20233,14 +21314,17 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   try {
     const openForReader = !isReaderWindow() && api?.openEmailForReader;
     if (openForReader) shellLocalLinkBound = true;
+    const usePreferCache = !fastCacheOpen && !full && !!knownView && !knownView.isDraft;
     data = await call("mail:openEmail", { emailId, ...(expectedAccountId ? { accountId: expectedAccountId } : {}),
       includeThread: state.prefs.conversation !== false,
       ...(readerHistory && !isReaderWindow() ? { includeReplyParent: true } : {}),
-      ...(cacheOnly ? { cacheOnly: true } : {}), ...(full ? { full: true, retry: true } : {}) }, openForReader);
+      ...(fastCacheOpen ? { cacheOnly: true } : {}),
+      ...(usePreferCache ? { preferCache: true, surface: "reader" } : {}),
+      ...(full ? { full: true, retry: true } : {}) }, openForReader);
   } catch (error) {
     if (!currentOpen()) return;
     clearPendingOpenTimer();
-    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
+    if (historyNav) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, error instanceof Error ? error.message : String(error));
     throw error;
   }
@@ -20249,7 +21333,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   if (!email || String(email.id) !== String(emailId) || (expectedAccountId && email.accountId !== expectedAccountId)) {
     const message = email ? "That message could not be loaded." : "That message is no longer in the mailbox.";
     clearPendingOpenTimer();
-    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
+    if (historyNav) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, message);
     throw Object.assign(new Error(message), { code: "email-gone" });
   }
@@ -20271,7 +21355,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   if (email.bodyEpoch != null && !bodyIdentity(email)) {
     const message = "The mailbox connection changed. Reopen the message.";
     clearPendingOpenTimer();
-    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
+    if (historyNav) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, message);
     throw new Error(message);
   }
@@ -20279,7 +21363,10 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   pendingOpenId = "";
   pendingOpenBody = false;
   noteBody(email);
-  state.email = preferBody(email);
+  const resolved = preferBody(email);
+  const staleIncomplete = !historyNav && fastCacheOpen && resolved.bodyComplete === false && !resolved.isDraft && !isLocalMail(resolved);
+  const bodyLoading = (email.bodyLoading === true && resolved.bodyComplete !== true) || staleIncomplete;
+  state.email = bodyLoading ? { ...resolved, bodyLoading: true } : { ...resolved, bodyLoading: false };
   state.thread = state.prefs.conversation === false ? [] : threadMembers(fromOpen, listed);
   if (email.accountId) ensureProviderFolders(email.accountId).catch(() => {});
   state.unreadHold = applyUnreadHold(state.unreadHold, {
@@ -20305,10 +21392,39 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   else if (readerAttachmentReturn?.accountId !== email.accountId || readerAttachmentReturn?.threadId !== email.threadId) {
     readerAttachmentReturn = null;
   }
-  renderReader(focus !== false, false, full);
+  const shouldMarkRead = !!(email.unread && !keepUnread && !historyNav);
+  const deferMarkRead = shouldMarkRead && !listedHasBody(state.email) && state.email.bodyLoading === true;
+  if (deferMarkRead) {
+    pendingMarkRead = { id: String(email.id), accountId: email.accountId || "", gen };
+  }
+  renderReader(focus !== false, false, full || paintedPreview);
   renderList();
   pumpBodyRefreshes();
-  if (!email.unread || keepUnread || cacheOnly) return;
+  if (staleIncomplete) {
+    call("mail:openEmail", {
+      emailId: email.id,
+      ...(email.accountId ? { accountId: email.accountId } : {}),
+      includeThread: false,
+      preferCache: true,
+      surface: "reader",
+    }).then((upgraded) => {
+      if (gen !== openGen) return;
+      const next = upgraded?.email;
+      if (!next || String(next.id) !== String(email.id) || (email.accountId && next.accountId !== email.accountId)) return;
+      if (next.bodyLoading === true && next.bodyComplete !== true) return;
+      noteBody(next);
+      applyCachedBody({ ...next, bodyLoading: false });
+    }).catch((error) => {
+      if (gen !== openGen) return;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (state.email && String(state.email.id) === String(email.id) && state.email.accountId === email.accountId) {
+        if (!listedHasBody(state.email)) pendingMarkRead = null;
+        state.email = { ...state.email, bodyLoading: false, bodyWarning: state.email.bodyWarning || msg };
+        renderReader(false, false, true);
+      }
+    });
+  }
+  if (!shouldMarkRead || deferMarkRead) return;
   try {
     await setRead(email, true);
   } catch (error) {
@@ -20363,6 +21479,7 @@ async function applySearch() {
   }
   if (wasOutbox !== state.outbox) renderAccounts();
   state.query = query;
+  syncMailListSortForCurrentView();
   const origin = query ? null : endLocalFilterSearch();
   if (origin && origin.folderId === localFilterSearchFolder()?.id) {
     clearListFilterInput();
@@ -20525,6 +21642,7 @@ function onAccountsUpdated(payload) {
     if (preferred && state.oauthPending) {
       const view = accounts.find((account) => account.id === preferred);
       if (view && view.email && !view.needsReauth) {
+        connectOAuthBusy = false;
         state.oauthPending = false;
         paintConnectPending();
         closeDialog("connect");
@@ -20633,10 +21751,15 @@ async function connectImap() {
   finally { state.connectPending = false; paintConnectPending(); }
 }
 
+let connectOAuthOperation = 0;
+let connectOAuthBusy = false;
+
 async function connectOAuth(provider) {
   if (state.oauthPending || state.connectPending) return;
   const expectedAccountId = state.reconnectAccountId || null;
   clearConnectMigration();
+  const operation = ++connectOAuthOperation;
+  connectOAuthBusy = true;
   state.oauthPending = true;
   paintConnectPending();
   setConnectStatus(provider === "microsoft"
@@ -20644,13 +21767,16 @@ async function connectOAuth(provider) {
     : "Continue with Google OAuth for Gmail API mail, labels, Out of Office and inbox rules. Calendar is enabled separately. Existing legacy OAuth mailboxes require the reviewed migration in Settings → Accounts.");
   try {
     const view = await call("mail:addAccount", { provider, expectedAccountId: expectedAccountId || undefined });
+    if (operation !== connectOAuthOperation) return;
     if (!view || !view.id || !view.email) throw new Error("Sign-in did not return an account.");
+    connectOAuthBusy = false;
     state.oauthPending = false;
     paintConnectPending();
     closeDialog("connect");
     showStatus(`Connected ${view.email}. ${view.grantWarning || "Downloading recent Inbox mail…"}`);
     await loadAccounts(view.id);
   } catch (error) {
+    if (operation !== connectOAuthOperation) return;
     const message = error.message || String(error);
     if (provider === "google" && error.code === "gmail_migration_required") {
       connectGmailMigrationAccountId = expectedAccountId;
@@ -20661,8 +21787,11 @@ async function connectOAuth(provider) {
       setConnectStatus(/cancel/i.test(message) ? "Sign-in canceled." : "Could not finish sign-in. " + message + " Try the provider button again.", !/cancel/i.test(message));
     }
   } finally {
-    state.oauthPending = false;
-    paintConnectPending();
+    if (operation === connectOAuthOperation) {
+      connectOAuthBusy = false;
+      state.oauthPending = false;
+      paintConnectPending();
+    }
   }
 }
 
@@ -20704,10 +21833,37 @@ async function reviewConnectGmailMigration() {
   }
 }
 
-function dismissConnect() {
-  closeDialog("connect");
-  if (!state.oauthPending) return;
-  call("mail:cancelOAuth").catch(() => {});
+let connectCancelPending = false;
+
+async function dismissConnect() {
+  if (!state.oauthPending || (gmailMigrationBusy && !connectOAuthBusy)) {
+    closeDialog("connect");
+    return;
+  }
+  if (connectCancelPending) return;
+  const operation = connectOAuthOperation;
+  const closeButton = $("connect-close");
+  connectCancelPending = true;
+  if (closeButton) closeButton.disabled = true;
+  try {
+    await call("mail:cancelOAuth");
+    if (state.oauthPending && operation === connectOAuthOperation && (!gmailMigrationBusy || connectOAuthBusy)) {
+      connectOAuthOperation++;
+      connectOAuthBusy = false;
+      state.oauthPending = false;
+      setConnectStatus("Sign-in canceled.");
+      paintConnectPending();
+    }
+    closeDialog("connect");
+  } catch (error) {
+    if (state.oauthPending && operation === connectOAuthOperation) {
+      setConnectStatus("Cancellation could not be confirmed. Sign-in may still finish. " + (error?.message || String(error)), true);
+      paintConnectPending();
+    }
+  } finally {
+    connectCancelPending = false;
+    if (closeButton) closeButton.disabled = false;
+  }
 }
 
 function composeEditorLive() {
@@ -24015,7 +25171,7 @@ async function initializeComposeIdentity(fields) {
     context = await call("mail:getComposeContext", contextPayload);
   } catch (error) {
     if ((kind !== "reply" && kind !== "all") || error?.code !== "read" || !fields.sourceMessageId) throw error;
-    await call("mail:openEmail", {
+    const refreshed = await call("mail:openEmail", {
       emailId: fields.sourceMessageId,
       accountId: account.id,
       full: true,
@@ -24023,6 +25179,12 @@ async function initializeComposeIdentity(fields) {
       includeThread: false,
     }).catch(() => null);
     if (session !== state.composeSession || edits !== state.composeInputVersions) return;
+    if (!state.composeMeta.inReplyTo && refreshed?.email?.messageId) {
+      state.composeMeta.inReplyTo = refreshed.email.messageId;
+    }
+    if (!state.composeMeta.threadId && refreshed?.email?.threadId) {
+      state.composeMeta.threadId = refreshed.email.threadId;
+    }
     context = await call("mail:getComposeContext", contextPayload);
   }
   if (session !== state.composeSession || edits !== state.composeInputVersions) return;
@@ -24201,7 +25363,21 @@ async function switchComposeMailbox(accountId, fromAddress) {
     window.morrowComposeRecipientReview?.reset();
     state.composeDraftPdf = null;
     state.composeInboxDraft = null;
-    if (previous.draftId) setComposeStatus("The earlier draft stays in the original mailbox. Save draft stores a new copy here.");
+    const clearedAttachments = composeAttachmentList(state.composeAttachments).length;
+    if (clearedAttachments > 0) {
+      state.composeAttachments = [];
+      state.composePdfBytes?.clear();
+      if (state.composePdfPreview) closeAttachmentPreview();
+      setComposeAttachError("");
+      paintComposeAttachments();
+    }
+    if (previous.draftId && clearedAttachments > 0) {
+      setComposeStatus("The earlier draft stays in the original mailbox. Attachments were cleared for the new mailbox; reattach files before saving or sending.");
+    } else if (clearedAttachments > 0) {
+      setComposeStatus("Attachments were cleared when switching mailboxes. Reattach files before saving or sending.");
+    } else if (previous.draftId) {
+      setComposeStatus("The earlier draft stays in the original mailbox. Save draft stores a new copy here.");
+    }
   } catch (error) {
     if (session !== state.composeSession) return;
     state.composeMeta.accountId = previous.accountId;
@@ -25989,8 +27165,13 @@ async function saveDraft() {
       if (error.code !== "draft_conflict" || !payload.emailId || !payload.draftRevision || !window.morrowComposeDraftTools) throw error;
       const session = state.composeSession;
       const bodyEpoch = account.bodyEpoch ?? 0;
-      const newer = await call("mail:readDraftWording", { emailId: payload.emailId, accountId: account.id, bodyEpoch,
-        revision: payload.draftRevision, purpose: "compare" });
+      let newer;
+      try {
+        newer = await call("mail:readDraftWording", { emailId: payload.emailId, accountId: account.id, bodyEpoch,
+          revision: payload.draftRevision, purpose: "compare" });
+      } catch {
+        throw error;
+      }
       if (!newer || newer.id !== payload.emailId || newer.accountId !== account.id || newer.bodyEpoch !== bodyEpoch
           || newer.revision === payload.draftRevision || session !== state.composeSession || !$("compose").open
           || composeAccount()?.id !== account.id || (composeAccount()?.bodyEpoch ?? 0) !== bodyEpoch) throw error;
@@ -26420,6 +27601,15 @@ async function refresh() {
       folderId: state.folderId,
       folderLabel: folderTitle(foldersOf(account), state.folderId),
     };
+    const navigation = mailboxNavigationGen;
+    const isCurrentRefreshScope = () => (
+      navigation === mailboxNavigationGen
+      && state.view === "mail"
+      && !state.allInbox
+      && !state.outbox
+      && state.accountId === targetScope.accountId
+      && state.folderId === targetScope.folderId
+    );
     const syncScopeKey = JSON.stringify([targetScope.accountId, targetScope.folderId || ""]);
     const priorLastSuccessAt = state.syncScopes.get(syncScopeKey)?.lastSuccessAt;
     beginSync({ phase: "fetching", ...targetScope });
@@ -26460,7 +27650,9 @@ async function refresh() {
           landedStatus = true;
         }
       }
-      await loadAccounts();
+      if (isCurrentRefreshScope()) {
+        await loadAccounts();
+      }
       paintSyncControl();
       const settled = state.syncScopes.get(syncScopeKey);
       if (landedStatus && settled && settled.state !== "syncing") {
@@ -26469,7 +27661,7 @@ async function refresh() {
       }
     } catch (error) {
       finishLocalSync("error", error, targetScope);
-      throw error;
+      if (isCurrentRefreshScope()) throw error;
     } finally {
       const scoped = state.syncScopes.get(syncScopeKey);
       if (scoped && scoped.state === "syncing") {
@@ -27791,6 +28983,7 @@ async function loadShellPrefs(selectedChannels = null) {
     next.accountExpanded = state.prefs.accountExpanded;
   }
   next.mailView = state.prefs.mailView;
+  next.dateSeparators = state.prefs.dateSeparators;
   state.prefs = next;
   if (has("config:getTheme") || has("morrow:configGetAccent")) applyLook(next);
   if (has("morrow:configGetLayoutPanes")) applyLayoutPanes(next.layout);
@@ -28063,6 +29256,7 @@ async function loadSettings() {
   }
   const triagePreference = $("pref-keep-inbox-unread");
   if (triagePreference && typeof mailTriage !== "undefined") triagePreference.checked = mailTriage.keepInboxUnread();
+  paintMailDateSeparatorsControl();
   syncAccentPicker(state.prefs.accent);
   paintScheduleDelay(state.prefs.scheduleDelay);
   if (!$("settings-prefs").hidden) await paintAgentLearned();
@@ -28225,6 +29419,17 @@ function setSettingsFoldLoading(fold, label) {
 function settingsFoldKey(name) {
   return name + ":" + (["mailbox", "ooo"].includes(name) ? settingsAccount()?.id || "" : "");
 }
+function clearSettingsFoldLoadingIfIdle(name) {
+  if ([...settingsFoldPending.keys()].some(other => other.startsWith(name + ":"))) return;
+  const fold = document.querySelector('#settings .fold[data-fold="' + name + '"]');
+  if (!fold) return;
+  const panel = fold.querySelector(".fold-panel");
+  if (panel) {
+    panel.inert = false;
+    panel.removeAttribute("aria-busy");
+  }
+  setSettingsFoldLoading(fold, "");
+}
 function loadComposeSettings() {
   if (!window.morrowBrainCompose) return Promise.resolve();
   return window.morrowBrainCompose.load({
@@ -28279,14 +29484,8 @@ function loadSettingsFold(name) {
     else if (name === "bot") setBotStatus(message, true);
     else { $("settings-status").textContent = message; $("settings-status").classList.add("error"); }
   }).finally(() => {
-    if (settingsFoldPending.get(key) !== pending) return;
-    settingsFoldPending.delete(key);
-    const pendingForFold = [...settingsFoldPending.keys()].some(other => other.startsWith(name + ":"));
-    if (!pendingForFold) {
-      panel.inert = false;
-      panel.removeAttribute("aria-busy");
-      setSettingsFoldLoading(fold, "");
-    }
+    if (settingsFoldPending.get(key) === pending) settingsFoldPending.delete(key);
+    clearSettingsFoldLoadingIfIdle(name);
   });
   settingsFoldPending.set(key, pending);
   return pending;
@@ -28623,6 +29822,7 @@ function closeAiSettings() {
   const key = settingsFoldKey("ai");
   settingsFoldLoaded.delete(key);
   settingsFoldPending.delete(key);
+  clearSettingsFoldLoadingIfIdle("ai");
 }
 
 async function resumeAiSettings() {
@@ -29814,6 +31014,8 @@ async function changeSettingsMailbox(id) {
   renderSettingsAccounts();
   for (const key of settingsFoldLoaded) if (key.startsWith("mailbox:") || key.startsWith("ooo:")) settingsFoldLoaded.delete(key);
   for (const key of settingsFoldPending.keys()) if (key.startsWith("mailbox:") || key.startsWith("ooo:")) settingsFoldPending.delete(key);
+  clearSettingsFoldLoadingIfIdle("mailbox");
+  clearSettingsFoldLoadingIfIdle("ooo");
   const fold = document.querySelector("#settings .fold.is-open");
   if (fold) await loadSettingsFold(fold.dataset.fold);
   return true;
@@ -32113,10 +33315,11 @@ function paintAgentBotDrafts(data) {
   }
   const ws = window.morrowAgentWorkspace;
   for (const row of agentBotDraftsCache) {
+    const matchesAccountId = (item) => item && (item.accountId === row.accountId || item.id === row.accountId);
     const account = row.accountId
-      ? (state.accounts || []).find((item) => item && item.id === row.accountId)
-        || (agentBotAccountsCache || []).find((item) => item && item.id === row.accountId)
-        || (Array.isArray(state.botAccess?.accounts) ? state.botAccess.accounts.find((item) => item && item.id === row.accountId) : null)
+      ? (state.accounts || []).find(matchesAccountId)
+        || (agentBotAccountsCache || []).find(matchesAccountId)
+        || (Array.isArray(state.botAccess?.accounts) ? state.botAccess.accounts.find(matchesAccountId) : null)
       : null;
     const mailboxText = account && account.email ? `Mailbox: ${account.email}` : "";
     const toText = Array.isArray(row.to) && row.to.length ? `To: ${row.to.join(", ")}` : "";
@@ -33445,13 +34648,24 @@ function paintPeekPending(messageId) {
 async function peekMessage(messageId, full, scopedAccountId = "") {
   if (!messageId) throw new Error("That message is not in the mailbox.");
   const gen = ++peekGen;
+  const knownRaw = listedMessage(messageId);
+  const known = knownRaw && (!scopedAccountId || knownRaw.accountId === scopedAccountId) ? preferBody(knownRaw) : null;
   pendingPeekId = String(messageId);
-  pendingPeekAccountId = scopedAccountId || (peekEmail?.id === messageId ? peekEmail.accountId : listedMessage(messageId)?.accountId || "");
+  pendingPeekAccountId = scopedAccountId || (peekEmail?.id === messageId ? peekEmail.accountId : known?.accountId || "");
   const accountId = pendingPeekAccountId;
   const dialog = $("agent-peek");
   const wasOpen = !!(dialog && dialog.open && dialog.dataset.closing !== "1");
+  const fastCachePeek = !full && known?.bodyComplete === true && !known?.isDraft
+    && !!known?.accountId && known.accountId !== "__morrow_local__";
+  const hasPreview = !full && !!known && !known.isDraft && hasRenderablePreview(known);
   let peekTimer = null;
-  if (full && wasOpen) {
+  if (hasPreview) {
+    const previewEmail = fastCachePeek ? { ...known, bodyLoading: false } : { ...known, bodyLoading: true };
+    peekEmail = previewEmail;
+    $("agent-peek-body")?.removeAttribute("aria-busy");
+    paintPeek(previewEmail);
+    openDialog("agent-peek");
+  } else if (full && wasOpen) {
     paintPeekPending(messageId);
   } else {
     peekTimer = setTimeout(() => {
@@ -33462,14 +34676,25 @@ async function peekMessage(messageId, full, scopedAccountId = "") {
   }
   let data;
   try {
-    data = await call("mail:openEmail", { emailId: messageId, includeThread: false, ...(accountId ? { accountId } : {}), ...(full ? { full: true, retry: true } : {}) });
+    const usePreferCache = !fastCachePeek && !full && !!known && !known.isDraft;
+    data = await call("mail:openEmail", {
+      emailId: messageId,
+      includeThread: false,
+      ...(accountId ? { accountId } : {}),
+      ...(fastCachePeek ? { cacheOnly: true } : {}),
+      ...(usePreferCache ? { preferCache: true, surface: "peek" } : {}),
+      ...(full ? { full: true, retry: true } : {}),
+    });
   } catch (error) {
     if (peekTimer) { clearTimeout(peekTimer); peekTimer = null; }
     if (gen !== peekGen) return;
     pendingPeekId = ""; pendingPeekAccountId = ""; pruneBodyNotices();
     const pane = $("agent-peek-body");
     pane?.removeAttribute("aria-busy");
-    if (!wasOpen && dialog?.open) closeDialog("agent-peek");
+    if (hasPreview && peekEmail && String(peekEmail.id) === String(messageId)) {
+      peekEmail = { ...peekEmail, bodyLoading: false, bodyWarning: error instanceof Error ? error.message : String(error) };
+      paintPeek(peekEmail);
+    } else if (!wasOpen && dialog?.open) closeDialog("agent-peek");
     else if (pane?.querySelector(":scope > .body-pending")) {
       const note = document.createElement("p");
       note.className = "hint error";
@@ -33498,7 +34723,10 @@ async function peekMessage(messageId, full, scopedAccountId = "") {
     throw new Error("That message is no longer available for this mailbox.");
   }
   noteBody(email);
-  peekEmail = preferBody(email);
+  const resolved = preferBody(email);
+  const staleIncomplete = fastCachePeek && resolved.bodyComplete === false && !resolved.isDraft && !isLocalMail(resolved);
+  const bodyLoading = (email.bodyLoading === true && resolved.bodyComplete !== true) || staleIncomplete;
+  peekEmail = bodyLoading ? { ...resolved, bodyLoading: true } : { ...resolved, bodyLoading: false };
   pendingPeekId = ""; pendingPeekAccountId = "";
   const pane = $("agent-peek-body");
   const hadPending = !!pane?.querySelector(":scope > .body-pending");
@@ -33507,6 +34735,29 @@ async function peekMessage(messageId, full, scopedAccountId = "") {
   if (hadPending && pane) motionApi()?.swapContent?.(pane, { y: 3, duration: 0.14 });
   openDialog("agent-peek");
   pumpBodyRefreshes();
+  if (staleIncomplete) {
+    call("mail:openEmail", {
+      emailId: email.id,
+      ...(email.accountId ? { accountId: email.accountId } : {}),
+      includeThread: false,
+      preferCache: true,
+      surface: "peek",
+    }).then((upgraded) => {
+      if (gen !== peekGen) return;
+      const next = upgraded?.email;
+      if (!next || String(next.id) !== String(email.id) || (email.accountId && next.accountId !== email.accountId)) return;
+      if (next.bodyLoading === true && next.bodyComplete !== true) return;
+      noteBody(next);
+      applyCachedBody({ ...next, bodyLoading: false });
+    }).catch((error) => {
+      if (gen !== peekGen) return;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (peekEmail && String(peekEmail.id) === String(email.id) && peekEmail.accountId === email.accountId) {
+        peekEmail = { ...peekEmail, bodyLoading: false, bodyWarning: peekEmail.bodyWarning || msg };
+        paintPeek(peekEmail);
+      }
+    });
+  }
 }
 
 async function openPeekInMail() {
@@ -34226,10 +35477,17 @@ function paintThread() {
   if (!agentTurns.length) {
     const ws = window.morrowAgentWorkspace;
     if (ws && typeof ws.buildConversationEmptyState === "function") {
+      const reportStarterError = (error) => paintAgent(agentPaintPayload, error instanceof Error ? error.message : String(error));
       root.replaceChildren(ws.buildConversationEmptyState(document, {
-        onMorningBrief: () => sendAgentText("Morning Brief", "morning-brief").catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true)),
-        onNeedsReply: () => sendAgentText("Which emails need a reply today?").catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true)),
-        onSummarizeFyi: () => sendAgentText("Summarize my unread FYI emails").catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true)),
+        onMorningBrief: () => sendAgentText("Morning Brief", "morning-brief").catch((error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          if (/no longer installed/i.test(message)) {
+            return sendAgentText("Give me a morning brief of my recent inbox mail").catch(reportStarterError);
+          }
+          reportStarterError(error);
+        }),
+        onNeedsReply: () => sendAgentText("Which emails need a reply today?").catch(reportStarterError),
+        onSummarizeFyi: () => sendAgentText("Summarize my unread FYI emails").catch(reportStarterError),
         onOrganizePreview: () => {
           showAgentTab("tools");
           dryRunBrainSkill({ id: "organize-inbox", name: "Organize Inbox" }).catch((e) => setAgentSkillStatus(e instanceof Error ? e.message : String(e), true));
@@ -34483,8 +35741,9 @@ function agentDecisionValue(row) {
     ? saved.value : "";
 }
 
-function currentAgentDecisionRow(candidate) {
-  if (state.view !== "agent" || agentTab !== "home") return null;
+function currentAgentDecisionRow(candidate, expectedTab) {
+  if (state.view !== "agent") return null;
+  if (expectedTab ? agentTab !== expectedTab : (agentTab !== "home" && agentTab !== "tools")) return null;
   return agentUxRows().find((row) => row.key === candidate.key && row.connection === candidate.connection
     && row.subject === candidate.subject && row.sender === candidate.sender && row.reason) || null;
 }
@@ -34561,12 +35820,12 @@ function paintAgentActionSurface() {
       paintReplySelectionLabels();
     },
     open: (candidate) => guard(() => {
-      const row = currentAgentDecisionRow(candidate);
+      const row = currentAgentDecisionRow(candidate, "home");
       if (!row) throw new Error("This source changed. Refresh Agent and review again.");
       return peekMessage(row.messageId, false, row.accountId);
     }),
     decide: (candidate, value) => {
-      const row = currentAgentDecisionRow(candidate);
+      const row = currentAgentDecisionRow(candidate, "home");
       if (agentUxStale || !row || row.reason.kind !== "security" || !["own", "not-me", ""].includes(value)) return;
       if (value) agentLocalDecisions.set(row.key, { connection: row.connection, subject: row.subject, sender: row.sender, value });
       else agentLocalDecisions.delete(row.key);
@@ -34597,7 +35856,7 @@ function paintAgentReviewDecisions(cards) {
         primary: false,
         action: "open-source",
         onClick: () => guard(() => {
-          const current = currentAgentDecisionRow(row);
+          const current = currentAgentDecisionRow(row, "tools");
           if (!current) throw new Error("This source changed. Refresh Agent and review again.");
           return peekMessage(current.messageId, false, current.accountId);
         }),
@@ -34609,7 +35868,7 @@ function paintAgentReviewDecisions(cards) {
         primary: true,
         action: "recognize",
         onClick: () => {
-          const current = currentAgentDecisionRow(row);
+          const current = currentAgentDecisionRow(row, "tools");
           if (agentUxStale || !current || current.reason.kind !== "security") return;
           agentLocalDecisions.set(current.key, { connection: current.connection, subject: current.subject, sender: current.sender, value: "own" });
           paintAgentActionSurface();
@@ -34621,7 +35880,7 @@ function paintAgentReviewDecisions(cards) {
           primary: false,
           action: "not-me",
           onClick: () => {
-            const current = currentAgentDecisionRow(row);
+            const current = currentAgentDecisionRow(row, "tools");
             if (agentUxStale || !current || current.reason.kind !== "security") return;
             agentLocalDecisions.set(current.key, { connection: current.connection, subject: current.subject, sender: current.sender, value: "not-me" });
             paintAgentActionSurface();
@@ -34635,7 +35894,7 @@ function paintAgentReviewDecisions(cards) {
         primary: false,
         action: "clear-decision",
         onClick: () => {
-          const current = currentAgentDecisionRow(row);
+          const current = currentAgentDecisionRow(row, "tools");
           if (agentUxStale || !current) return;
           agentLocalDecisions.delete(current.key);
           paintAgentActionSurface();
@@ -36629,6 +37888,203 @@ function openCalendarEditorFromSelection(email, text, current) {
   $("calendar-reader-source").focus();
 }
 
+function resolveIcsDateTimeForEditor(dt) {
+  if (!dt || !dt.iso) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(Z)?)?$/.exec(String(dt.iso));
+  if (!m) return null;
+  const date = `${m[1]}-${m[2]}-${m[3]}`;
+  if (dt.dateOnly || !m[4]) return { dateOnly: true, date, instant: null, floating: "" };
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const wallUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+  if (dt.utc || m[7]) {
+    const instant = new Date(wallUtc);
+    return Number.isFinite(instant.getTime()) ? { dateOnly: false, date, instant, floating: "" } : null;
+  }
+  const tzid = typeof dt.tzid === "string" ? dt.tzid.trim() : "";
+  if (tzid) {
+    try {
+      const offsetMs = (utcMs) => {
+        const formatter = new Intl.DateTimeFormat("en-US", {
+          timeZone: tzid,
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hourCycle: "h23",
+        });
+        const parts = Object.create(null);
+        for (const part of formatter.formatToParts(new Date(utcMs))) {
+          if (part.type !== "literal") parts[part.type] = Number(part.value);
+        }
+        const h = parts.hour === 24 ? 0 : parts.hour;
+        return Date.UTC(parts.year, parts.month - 1, parts.day, h, parts.minute, parts.second) - utcMs;
+      };
+      const guess1 = wallUtc - offsetMs(wallUtc);
+      const guess2 = wallUtc - offsetMs(guess1);
+      const instant = new Date(guess2);
+      return Number.isFinite(instant.getTime()) ? { dateOnly: false, date, instant, floating: "" } : null;
+    } catch {
+      return null;
+    }
+  }
+  return { dateOnly: false, date, instant: null, floating: `${date}T${m[4]}:${m[5]}` };
+}
+
+function openCalendarEditorFromIcsEvent(email, file, icsEvent, eventIndex, payload, current) {
+  const destination = readerCalendarDestination(email?.accountId);
+  if (!destination) {
+    const message = "Open Calendar for this message’s mailbox and load its calendars, then return to Mail and try again.";
+    const previewStatus = $("attachment-preview-status");
+    if ($("attachment-preview")?.open && previewStatus) {
+      previewStatus.hidden = false;
+      previewStatus.textContent = message;
+    }
+    return showStatus(message, true);
+  }
+  if (!current() || calendarWritePending || $("calendar-event-dialog")?.open) return;
+  fillCalendarPick(destination.calendars);
+  openCalendarEditor(null);
+  calendarReaderDraft = { accountId: email.accountId, current };
+
+  const cleanLine = (value, maxLen) => String(value || "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, maxLen);
+  const cleanNotes = (value, maxLen) => String(value || "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").trim().slice(0, maxLen);
+  const titleEl = $("calendar-event-title");
+  const locationEl = $("calendar-location");
+  const descriptionEl = $("calendar-description");
+  const allDayEl = $("calendar-all-day");
+  const startEl = $("calendar-start");
+  const endEl = $("calendar-end");
+
+  if (titleEl) titleEl.value = cleanLine(icsEvent?.summary, 200);
+  if (locationEl) locationEl.value = cleanLine(icsEvent?.location, 200);
+  if (descriptionEl) descriptionEl.value = cleanNotes(icsEvent?.description, 8000);
+
+  const isAllDay = Boolean(icsEvent?.allDay || icsEvent?.start?.dateOnly);
+  const startInfo = resolveIcsDateTimeForEditor(icsEvent?.start);
+  const endInfo = resolveIcsDateTimeForEditor(icsEvent?.end);
+  let prefilled = false;
+  let inferredEnd = false;
+
+  if (isAllDay) {
+    if (allDayEl) allDayEl.checked = true;
+    startEl.type = endEl.type = "date";
+    const startDate = startInfo?.date || "";
+    let endDate = endInfo?.date || "";
+    if (startDate) {
+      if (!endDate || endDate <= startDate) endDate = plusDays(startDate, 1);
+      startEl.value = startDate;
+      endEl.value = endDate;
+      prefilled = true;
+    } else {
+      startEl.value = "";
+      endEl.value = "";
+    }
+    syncAllDayInputs();
+  } else {
+    if (allDayEl) allDayEl.checked = false;
+    startEl.type = endEl.type = "datetime-local";
+    let startVal = "";
+    let endVal = "";
+    if (startInfo?.instant) {
+      let endInstant = endInfo?.instant || null;
+      if (!endInstant && !icsEvent?.end) {
+        endInstant = new Date(startInfo.instant.getTime() + 3600000);
+        inferredEnd = true;
+      }
+      if (endInstant && endInstant.getTime() > startInfo.instant.getTime()) {
+        const localStart = toDateTimeLocal(startInfo.instant.toISOString());
+        const localEnd = toDateTimeLocal(endInstant.toISOString());
+        const roundTrip = calendarDraft({
+          accountId: email.accountId,
+          calendarId: destination.calendars[0].id,
+          allDay: false,
+          start: localStart,
+          end: localEnd,
+        }, true);
+        if (!roundTrip.error && roundTrip.start === startInfo.instant.toISOString()
+            && roundTrip.end === endInstant.toISOString()) {
+          startVal = localStart;
+          endVal = localEnd;
+          prefilled = true;
+        }
+      }
+    } else if (startInfo?.floating) {
+      let candidateEnd = endInfo?.floating || "";
+      if (!candidateEnd && !icsEvent?.end) {
+        const startMs = Date.parse(startInfo.floating);
+        if (Number.isFinite(startMs)) {
+          candidateEnd = toDateTimeLocal(new Date(startMs + 3600000).toISOString());
+          inferredEnd = true;
+        }
+      }
+      if (candidateEnd) {
+        const roundTrip = calendarDraft({
+          accountId: email.accountId,
+          calendarId: destination.calendars[0].id,
+          allDay: false,
+          start: startInfo.floating,
+          end: candidateEnd,
+        }, true);
+        if (!roundTrip.error) {
+          startVal = startInfo.floating;
+          endVal = candidateEnd;
+          prefilled = true;
+        }
+      }
+    }
+    startEl.value = startVal;
+    endEl.value = endVal;
+    syncAllDayInputs();
+  }
+
+  paintCalendarOverlaps();
+
+  const totalEvents = Array.isArray(payload?.events) ? payload.events.length : 1;
+  const rawStatus = String(icsEvent?.status || "").trim().toUpperCase();
+  const rawMethod = String(payload?.method || "").trim().toUpperCase();
+  const isCancelled = rawStatus === "CANCELLED" || rawMethod === "CANCEL";
+
+  const excerptParts = [`Attachment: ${file?.filename || "invite.ics"}`];
+  if (totalEvents > 1 && Number.isInteger(eventIndex)) {
+    excerptParts.push(`Event ${eventIndex + 1} of ${totalEvents}`);
+  }
+  if (isCancelled) excerptParts.push("Status: Cancelled");
+  else if (rawStatus === "TENTATIVE") excerptParts.push("Status: Tentative");
+  if (icsEvent?.start?.iso) {
+    const tz = icsEvent.start.utc ? "UTC" : (icsEvent.start.tzid || (isAllDay ? "All day" : "Local"));
+    const range = icsEvent.end?.iso ? `${icsEvent.start.iso} – ${icsEvent.end.iso}` : icsEvent.start.iso;
+    excerptParts.push(`Original (${tz}): ${range}`);
+  }
+
+  let timingNote = "";
+  if (isCancelled) {
+    timingNote = "Warning: This invite is marked Cancelled in the .ics file. Review carefully before adding it to your calendar. ";
+  }
+  if (prefilled && isAllDay) {
+    timingNote += "Review the all-day dates (end date is exclusive) before adding the event.";
+  } else if (prefilled) {
+    const tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || "local time";
+    timingNote += inferredEnd
+      ? `No end time was in the .ics file, so a 1-hour duration was suggested in ${tzName}. Review both times before saving.`
+      : `Review the start and end in this device’s local time (${tzName}). The original attachment timing is shown above.`;
+  } else {
+    timingNote += "No unambiguous start and end could be prefilled from this .ics event. Enter and verify both times yourself.";
+  }
+
+  $("calendar-reader-mailbox").textContent = destination.account.email || email.accountId;
+  $("calendar-reader-excerpt").textContent = excerptParts.join(" · ");
+  $("calendar-reader-timing").textContent = timingNote;
+  $("calendar-reader-source").hidden = false;
+  $("calendar-reader-source").focus();
+}
+
 function openCalendarEditor(event, dayStamp) {
   const account = calendarAccount();
   const payload = state.calendarPayload;
@@ -38276,7 +39732,41 @@ async function openBotDraft(proposalId) {
       body: seed.body,
     },
   });
-  setBotStatus("Opened in compose. Nothing is sent until you press Send.");
+  const openedId = seed.proposalId || proposalId;
+  const openedMessage = "Opened in compose. Nothing is sent until you press Send.";
+  setBotStatus(openedMessage);
+  if (typeof setAgentSkillStatus === "function") setAgentSkillStatus(openedMessage, false);
+  let refreshed = false;
+  try {
+    const next = await call("bot:getAccess");
+    if (next && typeof next === "object") {
+      if (typeof paintBotAccess === "function" && $("bot-listen")) paintBotAccess(next);
+      else if (typeof applyAgentMcpStripData === "function") applyAgentMcpStripData(next);
+      else if (typeof paintAgentBotDrafts === "function") paintAgentBotDrafts(next);
+      refreshed = true;
+    }
+  } catch {
+    // Fall back to optimistic local status update below.
+  }
+  if (!refreshed && openedId) {
+    if (Array.isArray(state.botAccess?.drafts)) {
+      state.botAccess = {
+        ...state.botAccess,
+        drafts: state.botAccess.drafts.map((row) => (
+          row && row.proposalId === openedId ? { ...row, status: "opened" } : row
+        )),
+      };
+      if (typeof paintBotDrafts === "function" && $("bot-drafts")) {
+        paintBotDrafts(state.botAccess.draftsAvailable === false ? null : state.botAccess.drafts);
+      }
+    }
+    if (Array.isArray(agentBotDraftsCache) && agentBotDraftsCache.length) {
+      agentBotDraftsCache = agentBotDraftsCache.map((row) => (
+        row && row.proposalId === openedId ? { ...row, status: "opened" } : row
+      ));
+      if (typeof paintAgentBotDrafts === "function") paintAgentBotDrafts();
+    }
+  }
 }
 
 let botBusy = false;
@@ -39573,6 +41063,7 @@ function wire() {
     listFilter.addEventListener("input", applyListFilter);
     listFilter.addEventListener("search", applyListFilter);
   }
+  ensureSidebarUnreadFoldersControl();
   const folderFilter = $("folder-filter");
   const folderFilterClear = $("folder-filter-clear");
   if (folderFilter) {
@@ -39903,6 +41394,9 @@ function wire() {
       control.checked = mailTriage.keepInboxUnread();
       showStatus("Could not save the Inbox reading preference.", true);
     }
+  });
+  $("pref-date-separators")?.addEventListener("change", event => {
+    setMailDateSeparators(event.currentTarget.checked);
   });
   for (const row of prefRows()) {
     $(row[0]).addEventListener("change", () => {

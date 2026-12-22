@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::{
     event_bus::{DocumentId, EventBus, PublishOutcome, QueuedEvent, SubscriptionId},
-    Rejection, Window,
+    EventChannel, Rejection, Window,
 };
 
 /// Unique native WebView instance identifier for session & event-bus tracking.
@@ -97,7 +97,9 @@ impl IpcSession {
     }
 
     pub fn unsubscribe(&mut self, key: WindowKey, sub_id: u64) -> Result<bool, Rejection> {
-        let doc = self.ensure_window(key);
+        let Some(&doc) = self.docs.get(&key) else {
+            return Ok(false);
+        };
         Ok(self.bus.unsubscribe(doc, SubscriptionId(sub_id)))
     }
 
@@ -107,7 +109,10 @@ impl IpcSession {
         channel: &str,
         data: Value,
     ) -> Result<PublishOutcome, Rejection> {
-        let doc = self.ensure_window(key);
+        let Some(&doc) = self.docs.get(&key) else {
+            EventChannel::try_from(channel).map_err(|_| Rejection::UnsupportedChannel)?;
+            return Ok(PublishOutcome::default());
+        };
         self.bus.publish_to_document(doc, channel, data)
     }
 
@@ -239,5 +244,42 @@ mod tests {
             )
             .expect("handled control");
         assert_eq!(bad["error"], "Unsupported channel");
+    }
+
+    #[test]
+    fn publish_and_unsubscribe_after_close_do_not_resurrect_zombie_session() {
+        let mut session = IpcSession::default();
+        let key = WindowKey::Compose(7);
+        session.open_window(key);
+        let sub = session
+            .subscribe(key, "aiDraftWrite:event")
+            .expect("valid event channel");
+        assert!(session.document_for(key).is_some());
+        assert!(session.close_window(key));
+        assert!(session.document_for(key).is_none());
+
+        let outcome = session
+            .publish_to_window(key, "aiDraftWrite:event", json!({ "status": "done" }))
+            .expect("publish to closed window is a no-op");
+        assert_eq!(outcome, PublishOutcome::default());
+        assert!(
+            session.document_for(key).is_none(),
+            "publish_to_window must not resurrect closed window"
+        );
+
+        let removed = session
+            .unsubscribe(key, sub.0)
+            .expect("unsubscribe on closed window is a no-op");
+        assert!(!removed);
+        assert!(
+            session.document_for(key).is_none(),
+            "unsubscribe must not resurrect closed window"
+        );
+
+        assert_eq!(
+            session.publish_to_window(key, "unknown:event", json!({})),
+            Err(Rejection::UnsupportedChannel)
+        );
+        assert!(session.document_for(key).is_none());
     }
 }

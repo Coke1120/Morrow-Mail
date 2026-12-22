@@ -28,6 +28,8 @@ function mailbox(run) {
   run("check-r11-w2-renderer-ui-fixes.js");
   run("check-1382-renderer-bugs.js");
   run("check-1391-renderer-bugs.js");
+  run("check-stale-refresh-guard.js");
+  run("check-draft-conflict-settings-fold.js");
   run("check-r15-w1a-attachment-preview-ux.js");
   run("check-mime-decode-rust.js", 0);
   run("check-rust-mail-protocol-parse.cjs", 0);
@@ -49,6 +51,7 @@ function startup(run) {
   run("check-agent-card-view.js");
   run("check-agent-safety-review.js");
   run("check-agent-actions.js");
+  run("check-agent-bot-drafts-sync.js", 15_000);
   run("check-send-previews.js");
   run("check-reply-history.js", 60_000);
   run("check-reply-selection.js");

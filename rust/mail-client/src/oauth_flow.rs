@@ -275,18 +275,19 @@ pub fn validate_google_client_id(
 /// Main-process single lease protecting Google client import/clear and OAuth authorization.
 #[derive(Debug, Default, Clone)]
 pub struct GoogleClientLease {
-    active: Arc<Mutex<bool>>,
+    state: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
 
 #[derive(Debug)]
 pub struct GoogleClientLeaseGuard {
-    active: Arc<Mutex<bool>>,
+    state: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
 
 impl Drop for GoogleClientLeaseGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.active.lock() {
+        if let Ok(mut guard) = self.state.0.lock() {
             *guard = false;
+            self.state.1.notify_all();
         }
     }
 }
@@ -294,7 +295,8 @@ impl Drop for GoogleClientLeaseGuard {
 impl GoogleClientLease {
     pub fn acquire(&self) -> Result<GoogleClientLeaseGuard, RedactedError> {
         let mut guard = self
-            .active
+            .state
+            .0
             .lock()
             .map_err(|_| RedactedError::new(SafeErrorCode::Conflict, SafeOp::OAuthAuthorize))?;
         if *guard {
@@ -305,8 +307,27 @@ impl GoogleClientLease {
         }
         *guard = true;
         Ok(GoogleClientLeaseGuard {
-            active: Arc::clone(&self.active),
+            state: Arc::clone(&self.state),
         })
+    }
+
+    /// Waits up to `timeout` for any active lease guard to drop.
+    /// Returns `true` if no lease is held when returning.
+    pub fn wait_until_released(&self, timeout: Duration) -> bool {
+        let Ok(guard) = self.state.0.lock() else {
+            return false;
+        };
+        if !*guard {
+            return true;
+        }
+        match self
+            .state
+            .1
+            .wait_timeout_while(guard, timeout, |active| *active)
+        {
+            Ok((guard, _)) => !*guard,
+            Err(_) => false,
+        }
     }
 }
 
@@ -468,12 +489,31 @@ impl LoopbackCallbackServer {
     /// Waits for a callback matching both `expected_path` and `expected_state`.
     /// Mismatched `state` noise requests receive HTTP 400 and never abort the wait.
     pub fn wait_for_code(&self, timeout: Duration) -> Result<CallbackResult, RedactedError> {
+        self.wait_for_code_with_cancel(timeout, || false)
+    }
+
+    /// Waits for a callback matching both `expected_path` and `expected_state`,
+    /// aborting promptly with `SafeErrorCode::OauthCancelled` when `is_cancelled()` returns `true`.
+    pub fn wait_for_code_with_cancel<F>(
+        &self,
+        timeout: Duration,
+        mut is_cancelled: F,
+    ) -> Result<CallbackResult, RedactedError>
+    where
+        F: FnMut() -> bool,
+    {
         self.listener
             .set_nonblocking(true)
             .map_err(|_| RedactedError::new(SafeErrorCode::OauthTimeout, SafeOp::OAuthCallback))?;
         let deadline = std::time::Instant::now() + timeout;
         let mut ignored_noise_count = 0usize;
         loop {
+            if is_cancelled() {
+                return Err(RedactedError::new(
+                    SafeErrorCode::OauthCancelled,
+                    SafeOp::OAuthCallback,
+                ));
+            }
             match self.listener.accept() {
                 Ok((mut stream, _addr)) => {
                     let _ = stream.set_nonblocking(false);
@@ -527,6 +567,12 @@ impl LoopbackCallbackServer {
                     });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if is_cancelled() {
+                        return Err(RedactedError::new(
+                            SafeErrorCode::OauthCancelled,
+                            SafeOp::OAuthCallback,
+                        ));
+                    }
                     if std::time::Instant::now() >= deadline {
                         return Err(RedactedError::new(
                             SafeErrorCode::OauthTimeout,
@@ -1458,5 +1504,59 @@ mod tests {
         for s in ["openid", "profile", "email", "offline_access"] {
             assert!(scope_tokens(ms_imap_scopes).contains(s));
         }
+    }
+
+    #[test]
+    fn wait_for_code_with_cancel_aborts_promptly_without_waiting_for_timeout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let server = LoopbackCallbackServer::bind(
+            Provider::Google,
+            Purpose::Bundle,
+            "state-cancel-test-1234567890".to_owned(),
+        )
+        .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancelled);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            trigger.store(true, Ordering::SeqCst);
+        });
+
+        let started = std::time::Instant::now();
+        let err = server
+            .wait_for_code_with_cancel(Duration::from_secs(10), || {
+                cancelled.load(Ordering::SeqCst)
+            })
+            .unwrap_err();
+        handle.join().unwrap();
+
+        assert_eq!(err.code, SafeErrorCode::OauthCancelled);
+        assert_eq!(err.op, SafeOp::OAuthCallback);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected prompt cancel abort, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn google_client_lease_wait_until_released_wakes_on_drop() {
+        let lease = GoogleClientLease::default();
+        assert!(lease.wait_until_released(Duration::from_millis(10)));
+
+        let guard = lease.acquire().unwrap();
+        assert!(lease.acquire().is_err());
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            drop(guard);
+        });
+
+        let started = std::time::Instant::now();
+        assert!(lease.wait_until_released(Duration::from_secs(1)));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(lease.acquire().is_ok());
+        releaser.join().unwrap();
     }
 }

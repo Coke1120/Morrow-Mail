@@ -758,12 +758,21 @@
       closeSpamBlockDialog(s);
     } catch (error) {
       if (dialogSession !== s) return;
+      s.needsGrant = error?.code === "scope_missing";
       s.error = error.message || String(error);
       paintDialog();
     } finally {
       s.busy = false;
       if (dialogSession === s) paintDialog();
     }
+  }
+
+  function grantApiOutcome(saved, successMessage, fallback) {
+    if (saved && saved.api === true) return { ok: true, message: successMessage };
+    const message = saved && typeof saved.message === "string" && saved.message.trim()
+      ? saved.message.trim()
+      : fallback;
+    return { ok: false, message: message || "The provider did not return the required grant." };
   }
 
   async function grantFromDialog() {
@@ -775,12 +784,23 @@
     s.error = "Waiting for browser permission grant…";
     paintDialog();
     try {
-      await host.call("mail:grantRules", { accountId: account.id });
+      const saved = await host.call("mail:grantRules", { accountId: account.id });
       if (dialogSession !== s) return;
+      const outcome = grantApiOutcome(
+        saved,
+        "Permission granted. Click confirm to save the block rule.",
+        "Inbox rules need a provider grant."
+      );
+      if (!outcome.ok) {
+        s.needsGrant = true;
+        s.error = outcome.message;
+        return;
+      }
       s.needsGrant = false;
-      s.error = "Permission granted. Click confirm to save the block rule.";
+      s.error = outcome.message;
     } catch (error) {
       if (dialogSession !== s) return;
+      s.needsGrant = true;
       s.error = error.message || String(error);
     } finally {
       s.busy = false;
@@ -1040,8 +1060,14 @@
 
   async function grantAccountRules(account) {
     setBlockedStatus(`Waiting for browser permission for ${accountDisplayLabel(account)}…`, false);
-    await host.call("mail:grantRules", { accountId: account.id });
-    setBlockedStatus(`Granted rules access for ${accountDisplayLabel(account)}.`, false);
+    const saved = await host.call("mail:grantRules", { accountId: account.id });
+    const outcome = grantApiOutcome(
+      saved,
+      `Granted rules access for ${accountDisplayLabel(account)}.`,
+      "Inbox rules need a provider grant."
+    );
+    if (!outcome.ok) throw new Error(outcome.message);
+    setBlockedStatus(outcome.message, false);
     await loadBlockedSenders();
   }
 

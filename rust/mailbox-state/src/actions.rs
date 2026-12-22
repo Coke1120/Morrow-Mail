@@ -968,6 +968,12 @@ struct Command {
     stop_batch: bool,
 }
 
+fn is_move_to_folder_batch(channel: &str, payload: &Value) -> bool {
+    channel == "mail:moveToFolder"
+        && payload.get("emailId").is_none_or(Value::is_null)
+        && payload.get("items").and_then(Value::as_array).is_some()
+}
+
 fn verify_payload_account_targets(
     conn: &Connection,
     channel: &str,
@@ -981,7 +987,7 @@ fn verify_payload_account_targets(
     let top_acc = top_acc_val.and_then(Value::as_str);
 
     let mut check_targets: Vec<(Option<&str>, Option<&str>)> = Vec::new();
-    if channel.ends_with("Batch") {
+    if channel.ends_with("Batch") || is_move_to_folder_batch(channel, payload) {
         if let Some(items) = payload.get("items").and_then(Value::as_array) {
             for item in items {
                 let item_acc_val = item.get("accountId").filter(|v| !v.is_null());
@@ -1012,32 +1018,67 @@ fn verify_payload_account_targets(
     Ok(())
 }
 
+fn is_trash_folder(conn: &Connection, account_id: &str, folder_path: &str) -> bool {
+    let wk = folder_by_path(conn, account_id, folder_path)
+        .map(|(_, w)| w)
+        .unwrap_or_default();
+    let trash_path = folder_by_well_known(conn, account_id, "deleteditems").map(|(p, _)| p);
+    matches!(wk.to_ascii_lowercase().as_str(), "deleteditems" | "trash")
+        || trash_path.as_deref() == Some(folder_path)
+}
+
 fn ids_from(conn: &Connection, channel: &str, params: &Value) -> Vec<String> {
     let mut ids = Vec::new();
     let is_thread = matches!(
         channel,
         "mail:threadArchive" | "mail:threadTrash" | "mail:threadMove"
     );
-    let is_batch = channel.ends_with("Batch");
+    let is_batch = channel.ends_with("Batch") || is_move_to_folder_batch(channel, params);
+    let source_folder = params
+        .get("sourceFolderId")
+        .or_else(|| params.get("folderId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let exclude_drafts = matches!(channel, "mail:threadArchive" | "mail:threadTrash");
     if is_thread {
         if let (Some(account_id), Some(thread_id)) = (
             params.get("accountId").and_then(Value::as_str),
             params.get("threadId").and_then(Value::as_str),
         ) {
-            let source_folder = params
-                .get("sourceFolderId")
-                .or_else(|| params.get("folderId"))
-                .and_then(Value::as_str);
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT id, folder_path FROM messages WHERE account_id = ?1 AND thread_id = ?2",
+                "SELECT id, folder_path, is_draft FROM messages WHERE account_id = ?1 AND thread_id = ?2",
             ) {
                 if let Ok(rows) = stmt.query_map(params![account_id, thread_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
                 }) {
-                    for (id, fp) in rows.flatten() {
-                        if channel != "mail:threadMove" || source_folder.is_none_or(|sf| sf == fp) {
-                            ids.push(id);
+                    let mut folder_matched: Vec<(String, String)> = Vec::new();
+                    for (id, fp, is_draft) in rows.flatten() {
+                        if exclude_drafts && is_draft != 0 {
+                            continue;
                         }
+                        if source_folder.is_none_or(|sf| sf == fp) {
+                            folder_matched.push((id, fp));
+                        }
+                    }
+                    if source_folder.is_none()
+                        && matches!(channel, "mail:threadArchive" | "mail:threadTrash")
+                    {
+                        let non_trash: Vec<String> = folder_matched
+                            .iter()
+                            .filter(|(_, fp)| !is_trash_folder(conn, account_id, fp))
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        if !non_trash.is_empty() {
+                            ids.extend(non_trash);
+                        } else if channel == "mail:threadTrash" {
+                            ids.extend(folder_matched.into_iter().map(|(id, _)| id));
+                        }
+                    } else {
+                        ids.extend(folder_matched.into_iter().map(|(id, _)| id));
                     }
                 }
             }
@@ -1055,8 +1096,27 @@ fn ids_from(conn: &Connection, channel: &str, params: &Value) -> Vec<String> {
                 }
             }
         }
-    } else if let Some(id) = params.get("emailId").and_then(Value::as_str) {
-        ids.push(id.to_string());
+    } else if !is_thread {
+        if let Some(id) = params.get("emailId").and_then(Value::as_str) {
+            ids.push(id.to_string());
+        }
+    } else if ids.is_empty() {
+        if let Some(id) = params.get("emailId").and_then(Value::as_str) {
+            if let Ok(Some(row)) = load_message(conn, id) {
+                let account_ok = params
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .is_none_or(|a| a == row.account_id);
+                let draft_ok = !exclude_drafts || row.is_draft == 0;
+                let folder_ok = source_folder.is_none_or(|sf| sf == row.folder_path);
+                let trash_ok = channel != "mail:threadArchive"
+                    || source_folder.is_some()
+                    || !is_trash_folder(conn, &row.account_id, &row.folder_path);
+                if account_ok && draft_ok && folder_ok && trash_ok {
+                    ids.push(id.to_string());
+                }
+            }
+        }
     }
     let mut seen = HashSet::new();
     ids.into_iter()
@@ -1315,6 +1375,17 @@ fn try_remember_move_op_with_dest(
     Ok(op_id)
 }
 
+fn find_open_action_in_family(actions: Vec<ActionRow>, kind: &str) -> Option<ActionRow> {
+    let target_family = intent_family(kind);
+    actions.into_iter().find(|a| {
+        matches!(a.phase.as_str(), "accepted" | "publishing")
+            && a.intent
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| intent_family(k) == target_family)
+    })
+}
+
 fn accept_all(
     profile_dir: &Path,
     ro_conn: &Connection,
@@ -1438,9 +1509,7 @@ fn accept_all(
                     Some("archive")
                 );
             let actions = load_actions_for_message(conn, &cmd.message_id);
-            let open = actions
-                .into_iter()
-                .find(|a| matches!(a.phase.as_str(), "accepted" | "publishing"));
+            let open = find_open_action_in_family(actions, kind);
 
             let mut just_opened_rw = false;
             if rw_conn.is_none() {
@@ -1505,9 +1574,8 @@ fn accept_all(
                         cmd.intent.get("well").and_then(Value::as_str),
                         Some("archive")
                     );
-                let fresh_open = load_actions_for_message(conn, &cmd.message_id)
-                    .into_iter()
-                    .find(|a| matches!(a.phase.as_str(), "accepted" | "publishing"));
+                let fresh_open =
+                    find_open_action_in_family(load_actions_for_message(conn, &cmd.message_id), kind);
                 (fresh_row, fresh_transport, fresh_gmail_archive, fresh_open)
             } else {
                 (current, transport, gmail_archive, open)
@@ -1517,7 +1585,7 @@ fn accept_all(
                 if open_row.phase == "accepted"
                     && open_row.intent.get("kind").and_then(Value::as_str) == Some(kind)
                 {
-                    let new_gen = open_row.generation + 1;
+                    let new_gen = max_action_generation(conn, &cmd.message_id) + 1;
                     conn.execute(
                         "UPDATE mail_actions SET generation = ?1, intent_json = ?2 WHERE id = ?3",
                         params![new_gen, cmd.intent.to_string(), open_row.id],
@@ -1909,13 +1977,15 @@ pub fn handle_action(
         }
         "mail:archive" | "mail:archiveBatch" | "mail:threadArchive" | "mail:delete"
         | "mail:deleteBatch" | "mail:threadTrash" | "mail:moveToFolder" => {
+            let is_move_batch = is_move_to_folder_batch(channel, payload);
             if matches!(
                 channel,
                 "mail:archive" | "mail:delete" | "mail:moveToFolder"
-            ) && payload
-                .get("emailId")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
+            ) && !is_move_batch
+                && payload
+                    .get("emailId")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
             {
                 return Err(StateError::new(
                     "email-gone",
@@ -1987,15 +2057,7 @@ pub fn handle_action(
                 }
                 for id in &ids {
                     if let Some(row) = load_message(&conn, id)? {
-                        let wk = folder_by_path(&conn, &row.account_id, &row.folder_path)
-                            .map(|(_, w)| w)
-                            .unwrap_or_default();
-                        let trash_path =
-                            folder_by_well_known(&conn, &row.account_id, "deleteditems")
-                                .map(|(p, _)| p);
-                        if matches!(wk.to_ascii_lowercase().as_str(), "deleteditems" | "trash")
-                            || trash_path.as_deref() == Some(row.folder_path.as_str())
-                        {
+                        if is_trash_folder(&conn, &row.account_id, &row.folder_path) {
                             return Err(StateError::new(
                                 "already-trash",
                                 "A selected message is already in Trash. Refresh and use Move to folder to restore it. No message was deleted.",
@@ -3805,6 +3867,241 @@ mod tests {
                     || line.contains("SCAN mail_actions")),
             "unexpected full scan in plan: {open_phase_plan:?}"
         );
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_trash_respects_source_folder_and_skips_already_trashed_messages() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-thread-trash-folder-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch(
+                "INSERT INTO accounts VALUES ('im1', 'imap');
+                 INSERT INTO folders (account_id, path, well_known, unread, total) VALUES
+                   ('im1', 'INBOX', 'inbox', 0, 2),
+                   ('im1', 'Trash', 'deleteditems', 0, 3);
+                 INSERT INTO messages (id, account_id, folder_path, thread_id, uid, uid_validity, is_draft) VALUES
+                   ('m1', 'im1', 'INBOX', 't1', 101, 10, 0),
+                   ('m2', 'im1', 'Trash', 't1', 102, 10, 0),
+                   ('m3', 'im1', 'INBOX', 't2', 103, 10, 0),
+                   ('m4', 'im1', 'Trash', 't2', 104, 10, 0),
+                   ('m5', 'im1', 'Trash', 't3', 105, 10, 0);",
+            )
+            .unwrap();
+        }
+
+        // Case A: explicit folderId = INBOX with moveToTrashOnly = true moves only m1, not failing on m2(Trash).
+        let res = handle_action(
+            &dir,
+            "mail:threadTrash",
+            &json!({
+                "accountId": "im1",
+                "threadId": "t1",
+                "folderId": "INBOX",
+                "moveToTrashOnly": true
+            }),
+            &mut |_, _| {},
+        )
+        .expect("threadTrash with folderId=INBOX should succeed for m1");
+        let pending = res["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 1, "expected only m1 pending: {res}");
+        assert_eq!(pending[0]["id"], "m1");
+
+        // Case B: omitted folderId with mixed INBOX + Trash thread skips m4(Trash) and moves only m3.
+        let res2 = handle_action(
+            &dir,
+            "mail:threadTrash",
+            &json!({
+                "accountId": "im1",
+                "threadId": "t2",
+                "moveToTrashOnly": true
+            }),
+            &mut |_, _| {},
+        )
+        .expect("threadTrash without folderId should skip already-trashed m4");
+        let pending2 = res2["pending"].as_array().unwrap();
+        assert_eq!(pending2.len(), 1, "expected only m3 pending: {res2}");
+        assert_eq!(pending2[0]["id"], "m3");
+
+        // Case C: thread where every message is already in Trash still returns already-trash.
+        let err = handle_action(
+            &dir,
+            "mail:threadTrash",
+            &json!({
+                "accountId": "im1",
+                "threadId": "t3",
+                "moveToTrashOnly": true
+            }),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "already-trash");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_archive_preserves_thread_drafts_without_clearing_is_draft() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-thread-archive-draft-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch(
+                "INSERT INTO accounts VALUES ('im1', 'imap');
+                 INSERT INTO folders (account_id, path, well_known, unread, total) VALUES
+                   ('im1', 'INBOX', 'inbox', 0, 2),
+                   ('im1', 'Drafts', 'drafts', 0, 1),
+                   ('im1', 'Archive', 'archive', 0, 0);
+                 INSERT INTO messages (id, account_id, folder_path, thread_id, uid, uid_validity, is_draft) VALUES
+                   ('m1', 'im1', 'INBOX', 't1', 201, 10, 0),
+                   ('d1', 'im1', 'Drafts', 't1', 202, 10, 1),
+                   ('d2', 'im1', 'INBOX', 't1', 203, 10, 1);",
+            )
+            .unwrap();
+        }
+
+        let res = handle_action(
+            &dir,
+            "mail:threadArchive",
+            &json!({
+                "accountId": "im1",
+                "threadId": "t1"
+            }),
+            &mut |_, _| {},
+        )
+        .expect("threadArchive should succeed for non-draft message");
+        let pending = res["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 1, "only non-draft m1 should be archived: {res}");
+        assert_eq!(pending[0]["id"], "m1");
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (d1_folder, d1_draft): (String, i64) = conn
+            .query_row(
+                "SELECT folder_path, is_draft FROM messages WHERE id = 'd1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((d1_folder.as_str(), d1_draft), ("Drafts", 1));
+        let (d2_folder, d2_draft): (String, i64) = conn
+            .query_row(
+                "SELECT folder_path, is_draft FROM messages WHERE id = 'd2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((d2_folder.as_str(), d2_draft), ("INBOX", 1));
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accept_all_merges_and_cancels_read_action_across_interleaved_star() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "morrow-accept-all-interleaved-star-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = init_r17_actions_db(&dir);
+            conn.execute_batch(
+                "INSERT INTO accounts VALUES ('im1', 'imap');
+                 INSERT INTO folders (account_id, path, well_known, unread, total) VALUES
+                   ('im1', 'INBOX', 'inbox', 1, 1);
+                 INSERT INTO messages (id, account_id, folder_path, thread_id, uid, uid_validity, unread, starred, is_draft) VALUES
+                   ('m1', 'im1', 'INBOX', 't1', 301, 10, 1, 0, 0);",
+            )
+            .unwrap();
+        }
+
+        let r1 = handle_action(
+            &dir,
+            "mail:markRead",
+            &json!({ "emailId": "m1", "isRead": true }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(r1["pending"][0]["generation"], 1);
+
+        let r2 = handle_action(
+            &dir,
+            "mail:toggleStar",
+            &json!({ "emailId": "m1", "isStarred": true }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(r2["pending"][0]["generation"], 2);
+
+        let r3 = handle_action(
+            &dir,
+            "mail:markReadBatch",
+            &json!({
+                "items": [{ "emailId": "m1", "generation": 1 }],
+                "restoreRead": true
+            }),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(
+            r3["pending"].as_array().unwrap().is_empty(),
+            "restoreRead must cancel locally with no extra read pending: {r3}"
+        );
+        let outcomes = r3["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), 1, "{r3}");
+        assert_eq!(outcomes[0]["status"], "completed", "{r3}");
+        assert_eq!(outcomes[0]["kind"], "read", "{r3}");
+
+        let conn = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let (unread, starred): (i64, i64) = conn
+            .query_row(
+                "SELECT unread, starred FROM messages WHERE id = 'm1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((unread, starred), (1, 1));
+
+        let open_read: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE message_id = 'm1' AND phase <> 'closed' AND json_extract(intent_json, '$.kind') = 'read'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let open_star: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mail_actions WHERE message_id = 'm1' AND phase <> 'closed' AND json_extract(intent_json, '$.kind') = 'star'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(open_read, 0, "expected zero open read actions");
+        assert_eq!(open_star, 1, "interleaved star action must remain pending");
 
         drop(conn);
         let _ = fs::remove_dir_all(&dir);

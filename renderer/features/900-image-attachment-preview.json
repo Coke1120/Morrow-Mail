@@ -2,5 +2,5 @@
   "id": "image-attachment-preview",
   "title": "Image attachment preview",
   "category": "Mail",
-  "blurb": "Open an image attachment to fit it inside Preview. Choose Actual size to inspect the image at 100%, use the zoom buttons to adjust, or choose Fit to reset. Use + or − to zoom, 1 for actual size, and 0 to fit in Preview, or focus the image area and use the arrow keys to pan. Drag a zoomed image to pan with a pointer. Use Previous and Next or Page Up and Page Down to browse supported images in the same message. Preview shows the filename and position, fetches an image when selected, and starts each image at fit. Save and Open use the original file."
+  "blurb": "Open an image attachment to fit it inside Preview. Choose Actual size to inspect the image at 100%, double-click the image to toggle between Fit and 100%, use the zoom buttons to adjust, or choose Fit to reset. Use + or − to zoom, 1 for actual size, and 0 to fit in Preview, or focus the image area and use the arrow keys to pan when zoomed. Drag a zoomed image to pan with a pointer. Use Previous and Next, Page Up and Page Down, or Left and Right arrow keys while in Fit mode to browse supported images in the same message. Preview shows the filename and position, fetches an image when selected, and starts each image at fit. Save and Open use the original file."
 }
