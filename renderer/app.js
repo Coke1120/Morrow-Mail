@@ -9636,6 +9636,10 @@ function filteredEmails(emails, query, drafts) {
     const from = email && email.from ? String(email.from) : "";
     const snippet = email && email.snippet ? String(email.snippet) : "";
     return (subject + "\n" + from + "\n" + snippet).toLowerCase().includes(q)
+      || (Array.isArray(email?.matchedAttachments)
+        && email.matchedAttachments.some((name) => String(name || "").toLowerCase().includes(q)))
+      || (email?.searchPreview?.field === "attachment"
+        && String(email.searchPreview.text || "").toLowerCase().includes(q))
       || (drafts && !email?.outbox && email?.accountId === drafts.accountId && email.folderId === drafts.folderId
         && mailRecipientEntries(email).some(value => value.trim().toLowerCase().includes(q)));
   });

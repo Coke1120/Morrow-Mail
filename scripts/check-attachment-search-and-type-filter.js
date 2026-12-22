@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { readExpectedFeatures } = require("./check-boot-path/feature-catalog");
 
 const root = path.resolve(__dirname, "..");
 const appSource = fs.readFileSync(path.join(root, "renderer/app.js"), "utf8").replace(/\r\n/g, "\n");
@@ -399,6 +400,7 @@ async function runTests() {
     extractFunction(appSource, "normalizeAttachmentKind"),
     extractFunction(appSource, "matchedAttachmentSummary"),
     extractFunction(appSource, "searchPreviewLine"),
+    extractFunction(appSource, "filteredEmails"),
     extractFunction(appSource, "mailListRequest"),
     extractFunction(appSource, "hasFilesAvailable"),
     extractFunction(appSource, "ensureAttachmentKindChips"),
@@ -410,7 +412,7 @@ async function runTests() {
     extractFunction(appSource, "buildMailListEmptyState"),
     extractFunction(appSource, "currentMailListScope"),
     extractFunction(appSource, "messageRow"),
-    "({ ATTACHMENT_KIND_FILTERS, normalizeAttachmentKind, matchedAttachmentSummary, searchPreviewLine, mailListRequest, hasFilesAvailable, ensureAttachmentKindChips, toggleHasFilesFilter, setAttachmentKindFilter, paintToMeFilter, clearMailListFilters, buildMailListEmptyState, currentMailListScope, messageRow })",
+    "({ ATTACHMENT_KIND_FILTERS, normalizeAttachmentKind, matchedAttachmentSummary, searchPreviewLine, filteredEmails, mailListRequest, hasFilesAvailable, ensureAttachmentKindChips, toggleHasFilesFilter, setAttachmentKindFilter, paintToMeFilter, clearMailListFilters, buildMailListEmptyState, currentMailListScope, messageRow })",
   ].join("\n\n");
 
   const api = vm.runInNewContext(snippet, sandbox);
@@ -456,6 +458,28 @@ async function runTests() {
   assert.ok(badge2, "expected .mail-attachment-match badge for Local Folders hit");
   assert.equal(badge2.textContent, `Attachment: ${xssFilename}, schedule-v3.csv (+1)`);
   assert.equal(badge2.children.length, 0, "XSS payload must stay plain text with zero child elements");
+
+  // 1b. filteredEmails() standalone regression for attachment filename & attachment searchPreview
+  const filteredEmailsSrc = extractFunction(appSource, "filteredEmails");
+  assert.ok(!filteredEmailsSrc.includes("mail:search"), "filteredEmails must not reference mail:search");
+  assert.ok(!filteredEmailsSrc.includes("textBody"), "filteredEmails must not reference textBody");
+  const standaloneFilteredEmails = vm.runInNewContext(`(${filteredEmailsSrc})`, {});
+  const attFilterRows = [
+    { id: "m-att-only", subject: "Weekly notes", from: "alice@example.com", snippet: "See file", matchedAttachments: ["Q4-Invoice-2026.pdf"] },
+    { id: "m-preview-only", subject: "Hotel", from: "desk@example.com", snippet: "Confirmed", searchPreview: { field: "attachment", text: "booking-88412.pdf" } },
+    { id: "m-non-att-preview", subject: "Hotel", from: "desk@example.com", snippet: "Confirmed", searchPreview: { field: "body", text: "booking-88412.pdf" } },
+    { id: "m-miss", subject: "Other", from: "bob@example.com", snippet: "Nothing here", matchedAttachments: ["readme.txt"] },
+  ];
+  assert.deepEqual(
+    standaloneFilteredEmails(attFilterRows, "invoice").map((r) => r.id),
+    ["m-att-only"],
+    "filteredEmails must retain rows matching matchedAttachments case-insensitively"
+  );
+  assert.deepEqual(
+    standaloneFilteredEmails(attFilterRows, "88412").map((r) => r.id),
+    ["m-preview-only"],
+    "filteredEmails must retain rows matching attachment searchPreview only"
+  );
 
   // 2. Has files chips visibility, aria-pressed, and attachmentKind IPC params
   state.query = "";
@@ -547,12 +571,23 @@ async function runTests() {
   assert.match(appCss, /\.attachment-kind-chip\b[\s\S]*?min-height:\s*24px/, "expected >=24px min-height on attachment kind chips");
   assert.match(appCss, /\.attachment-kind-chip:focus-visible/, "expected :focus-visible style on attachment kind chips");
   assert.match(appCss, /\.mail-attachment-match\b/, "expected .mail-attachment-match in renderer/app.css");
+  assert.match(
+    appCss,
+    /#messages\s+#message-list\s+\.mail-attachment-match\s*\{[^}]*grid-column:\s*1\s*\/\s*-1;[^}]*justify-self:\s*start;/,
+    "expected #messages #message-list .mail-attachment-match to span full grid width with justify-self: start"
+  );
 
   // 5. Features ADR sync checks
+  const expectedFeatures = readExpectedFeatures();
+  assert.ok(expectedFeatures.length > 0, "readExpectedFeatures must validate all expected manifests");
   for (const name of ["038-local-search.json", "900-local-mail-filters.json"]) {
     const rendererJson = JSON.parse(fs.readFileSync(path.join(root, "renderer/features", name), "utf8"));
     const expectedJson = JSON.parse(fs.readFileSync(path.join(root, "scripts/check-boot-path/features", name), "utf8"));
-    assert.deepEqual(rendererJson, expectedJson, `${name} must match between renderer/features and scripts/check-boot-path/features`);
+    assert.deepEqual(
+      expectedJson,
+      [rendererJson.id, rendererJson.title, rendererJson.category, rendererJson.blurb],
+      `${name} tuple in scripts/check-boot-path/features must match renderer/features`
+    );
     if (name === "038-local-search.json") {
       assert.match(rendererJson.blurb, /attachment filename/i, "038-local-search.json must document attachment filename search");
       assert.match(rendererJson.blurb, /Attachment:/, "038-local-search.json must mention Attachment: label");

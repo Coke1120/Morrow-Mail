@@ -7412,6 +7412,10 @@ textarea { min-height: 140px; resize: vertical; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+#messages #message-list .mail-attachment-match {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
 #messages.compact-list #message-list button.message:has(.mail-attachment-match) { height: auto; }
 .local-filter-action {
   margin: 6px 0 0;
