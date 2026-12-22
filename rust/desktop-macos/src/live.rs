@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -732,6 +732,8 @@ fn validate_and_create_default_profile_dir(directory: &Path) -> io::Result<PathB
 #[derive(Clone)]
 pub struct LiveProfile {
     core: LiveCore<MacOsEffects>,
+    active_reader_id: Arc<AtomicU64>,
+    active_receipt_pdf_id: Arc<AtomicU64>,
 }
 
 impl LiveProfile {
@@ -739,6 +741,8 @@ impl LiveProfile {
         let effects = MacOsEffects::new_with_options(ProfileMode::SandboxedTemp, smoke, &directory);
         Ok(Self {
             core: LiveCore::new_with_options(directory, effects, false, !smoke)?,
+            active_reader_id: Arc::new(AtomicU64::new(0)),
+            active_receipt_pdf_id: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -746,6 +750,8 @@ impl LiveProfile {
         let effects = MacOsEffects::new_with_options(ProfileMode::DefaultUser, smoke, &directory);
         Ok(Self {
             core: LiveCore::new_with_settlement(directory, effects, !smoke)?,
+            active_reader_id: Arc::new(AtomicU64::new(0)),
+            active_receipt_pdf_id: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -759,6 +765,8 @@ impl LiveProfile {
         );
         Ok(Self {
             core: LiveCore::new_with_settlement(directory, effects, !smoke)?,
+            active_reader_id: Arc::new(AtomicU64::new(0)),
+            active_receipt_pdf_id: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -779,6 +787,8 @@ impl LiveProfile {
         effects.secrets = MacOsSecrets::Memory(MemorySandboxSecrets::default());
         Ok(Self {
             core: LiveCore::new(directory, effects)?,
+            active_reader_id: Arc::new(AtomicU64::new(0)),
+            active_receipt_pdf_id: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -842,8 +852,24 @@ impl LiveProfile {
     }
 
     pub fn close_reader(&self) {
+        let id = self.active_reader_id.load(Ordering::SeqCst).max(1);
+        self.close_reader_generation(id);
+    }
+
+    pub fn close_reader_generation(&self, id: u64) {
+        let gen_id = id.max(1);
+        let _ = self.active_reader_id.compare_exchange(
+            gen_id,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
         self.core.close_reader();
-        self.core.close_window(WindowKey::Reader(1));
+        self.core.close_window(WindowKey::Reader(gen_id));
+        let prev_pdf = self.active_receipt_pdf_id.swap(0, Ordering::SeqCst);
+        if prev_pdf != 0 {
+            self.core.close_window(WindowKey::ReceiptPdf(prev_pdf));
+        }
     }
 
     pub fn place_window(
@@ -871,11 +897,22 @@ impl LiveProfile {
     }
 
     pub fn start_receipt_preview(&self, byte_len: usize) -> Value {
-        self.core.start_receipt_preview(byte_len)
+        let result = self.core.start_receipt_preview(byte_len);
+        if let Some(id) = result["value"]["id"].as_u64() {
+            let prev = self.active_receipt_pdf_id.swap(id, Ordering::SeqCst);
+            if prev != 0 && prev != id {
+                self.core.close_window(WindowKey::ReceiptPdf(prev));
+            }
+        }
+        result
     }
 
     pub fn cancel_receipt_preview(&self) {
         self.core.cancel_receipt_preview();
+        let prev = self.active_receipt_pdf_id.swap(0, Ordering::SeqCst);
+        if prev != 0 {
+            self.core.close_window(WindowKey::ReceiptPdf(prev));
+        }
     }
 
     pub fn reply_receipt_pdf(&self, channel: &str) -> Value {
@@ -916,6 +953,9 @@ impl LiveProfile {
     }
 
     pub fn reply_for_key(&self, key: WindowKey, body: &Value) -> Value {
+        if let WindowKey::Reader(id) = key {
+            self.active_reader_id.store(id.max(1), Ordering::SeqCst);
+        }
         self.core.reply_for_key(key, body)
     }
 
@@ -925,18 +965,37 @@ impl LiveProfile {
         body: &Value,
         shell_save_authorized: bool,
     ) -> Value {
+        if let WindowKey::Reader(id) = key {
+            self.active_reader_id.store(id.max(1), Ordering::SeqCst);
+        }
         self.core
             .reply_for_key_with_shell_save_auth(key, body, shell_save_authorized)
     }
 
     pub fn close_window(&self, key: WindowKey) -> bool {
+        if let WindowKey::Reader(id) = key {
+            let _ = self.active_reader_id.compare_exchange(
+                id.max(1),
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        } else if let WindowKey::ReceiptPdf(id) = key {
+            let _ = self.active_receipt_pdf_id.compare_exchange(
+                id,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
         self.core.close_window(key)
     }
 
     pub fn open_local_link_url(&self, url: Option<&str>) -> Value {
         match self.core.open_local_message_link(url) {
             Ok(seed) => {
-                self.core.close_window(WindowKey::Reader(1));
+                let prev = self.active_reader_id.swap(0, Ordering::SeqCst);
+                self.core.close_window(WindowKey::Reader(prev.max(1)));
                 json!({
                     "value": { "ok": true },
                     "openReader": true,

@@ -449,3 +449,33 @@ pub(crate) const RECEIPT_PDF_METHODS: &[(&str, Request)] = &[
     ("save", Invoke(InvokeChannel::ReceiptPdfSave)),
     ("cancel", Invoke(InvokeChannel::ReceiptPdfCancel)),
 ];
+
+/// Native desktop host channels intercepted directly by platform shells (macOS / Windows)
+/// outside the Electron `renderer/preload.js` inventory.
+#[allow(dead_code)]
+pub(crate) const READER_OPEN_EXTERNAL_LINK: &str = "reader:openExternalLink";
+#[allow(dead_code)]
+pub(crate) const HOST_CLOSE_SECONDARY_WINDOW: &str = "host:closeSecondaryWindow";
+#[allow(dead_code)]
+pub(crate) const NATIVE_HOST_INVOKE_CHANNELS: &[&str] = &[
+    READER_OPEN_EXTERNAL_LINK,
+    HOST_CLOSE_SECONDARY_WINDOW,
+];
+
+#[allow(dead_code)]
+pub(crate) fn is_native_host_invoke(channel: &str) -> bool {
+    NATIVE_HOST_INVOKE_CHANNELS.contains(&channel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registers_native_host_invoke_channels() {
+        assert!(is_native_host_invoke("reader:openExternalLink"));
+        assert!(is_native_host_invoke("host:closeSecondaryWindow"));
+        assert!(!is_native_host_invoke("reader:arrangePair"));
+        assert!(!is_native_host_invoke("mail:openEmail"));
+    }
+}
