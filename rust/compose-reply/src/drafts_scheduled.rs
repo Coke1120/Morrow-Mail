@@ -762,6 +762,286 @@ mod blob_ownership_tests {
             host.events
         );
     }
+
+    struct NonDroppingDraftHost {
+        dir: std::path::PathBuf,
+    }
+
+    impl SpokeHost for NonDroppingDraftHost {
+        fn profile_dir(&self) -> Option<&std::path::Path> {
+            Some(&self.dir)
+        }
+        fn window(&self) -> Window {
+            Window::Compose
+        }
+        fn reader_seed(&self) -> Option<&Value> {
+            None
+        }
+        fn emit_event(&mut self, _channel: &str, _payload: Value) {}
+        fn read_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn write_secret(&mut self, _account: &str, _secret_json: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_secret(&mut self, _account: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn diagnostics_note(&mut self, _stage: &str, _message: &str) {}
+    }
+
+    fn wait_for_journal_growth(profile: &std::path::Path, baseline_len: u64) {
+        let journal = profile.join("mail.morrowj1");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok(meta) = std::fs::metadata(&journal) {
+                if meta.len() > baseline_len {
+                    // Give the worker thread a brief moment to enter the SQLite write lock wait.
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn upsert_draft_toctou_concurrent_stale_revision_returns_conflict_without_overwrite() {
+        let dir = setup_scheduled_test_profile("draft-toctou-stale");
+        let mut host = DraftTestHost::new(dir.clone());
+
+        let created = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Initial",
+                "body": "<p>v1</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(created["value"]["success"], true);
+        let draft_id = created["value"]["data"]["draftId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let rev1 = created["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let journal_baseline = std::fs::metadata(dir.join("mail.morrowj1"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        // Hold SQLite RESERVED lock so Worker B passes pre-check (reads rev1) then blocks on write.
+        let blocker = Connection::open(dir.join("mail.sqlite")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let dir_b = dir.clone();
+        let id_b = draft_id.clone();
+        let rev_b = rev1.clone();
+        let worker_b = std::thread::spawn(move || {
+            let mut host_b = NonDroppingDraftHost { dir: dir_b };
+            crate::ipc::dispatch(
+                &mut host_b,
+                "mail:upsertDraft",
+                &json!({
+                    "accountId": "acct-1",
+                    "emailId": id_b,
+                    "draftRevision": rev_b,
+                    "fromAddress": "owner@example.test",
+                    "to": ["alice@example.test"],
+                    "subject": "Window B stale edit",
+                    "body": "<p>B</p>"
+                }),
+            )
+            .unwrap()
+        });
+
+        wait_for_journal_growth(&dir, journal_baseline);
+
+        // Simulate Window A winning the write lock and updating the draft first.
+        blocker
+            .execute(
+                "UPDATE messages SET subject = 'Window A committed', html_body = '<p>A</p>', text_body = 'A' WHERE id = ?1",
+                [&draft_id],
+            )
+            .unwrap();
+        blocker.execute_batch("COMMIT;").unwrap();
+        drop(blocker);
+
+        let res_b = worker_b.join().unwrap();
+        assert_eq!(
+            res_b["value"]["success"], false,
+            "concurrent stale save must fail with draft_conflict, got {res_b:?}"
+        );
+        assert_eq!(res_b["value"]["error"]["code"], "draft_conflict");
+
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let subject: String = mail
+            .query_row(
+                "SELECT subject FROM messages WHERE id = ?1",
+                [&draft_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            subject, "Window A committed",
+            "stale concurrent save must not overwrite committed draft"
+        );
+    }
+
+    #[test]
+    fn upsert_draft_toctou_midflight_delete_returns_conflict_not_mail_db() {
+        let dir = setup_scheduled_test_profile("draft-toctou-delete");
+        let mut host = DraftTestHost::new(dir.clone());
+
+        let created = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Initial",
+                "body": "<p>v1</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(created["value"]["success"], true);
+        let draft_id = created["value"]["data"]["draftId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let rev1 = created["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let journal_baseline = std::fs::metadata(dir.join("mail.morrowj1"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let blocker = Connection::open(dir.join("mail.sqlite")).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let dir_b = dir.clone();
+        let id_b = draft_id.clone();
+        let rev_b = rev1.clone();
+        let worker_b = std::thread::spawn(move || {
+            let mut host_b = NonDroppingDraftHost { dir: dir_b };
+            crate::ipc::dispatch(
+                &mut host_b,
+                "mail:upsertDraft",
+                &json!({
+                    "accountId": "acct-1",
+                    "emailId": id_b,
+                    "draftRevision": rev_b,
+                    "fromAddress": "owner@example.test",
+                    "to": ["alice@example.test"],
+                    "subject": "Window B after delete",
+                    "body": "<p>B</p>"
+                }),
+            )
+            .unwrap()
+        });
+
+        wait_for_journal_growth(&dir, journal_baseline);
+
+        // Simulate Window A deleting/sending the draft before Worker B enters write tx.
+        blocker
+            .execute("DELETE FROM messages WHERE id = ?1", [&draft_id])
+            .unwrap();
+        blocker.execute_batch("COMMIT;").unwrap();
+        drop(blocker);
+
+        let res_b = worker_b.join().unwrap();
+        assert_eq!(res_b["value"]["success"], false);
+        assert_eq!(
+            res_b["value"]["error"]["code"], "draft_conflict",
+            "mid-flight deleted draft must return draft_conflict, got {res_b:?}"
+        );
+
+        let mail = Connection::open(dir.join("mail.sqlite")).unwrap();
+        let count: i64 = mail
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = ?1",
+                [&draft_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "deleted draft must not be resurrected");
+    }
+
+    #[test]
+    fn upsert_draft_sequential_incrementing_revisions_succeed() {
+        let dir = setup_scheduled_test_profile("draft-seq-rev");
+        let mut host = DraftTestHost::new(dir);
+
+        let r1 = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Rev 1",
+                "body": "<p>1</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(r1["value"]["success"], true);
+        let draft_id = r1["value"]["data"]["draftId"].as_str().unwrap().to_owned();
+        let rev1 = r1["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let r2 = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": draft_id,
+                "draftRevision": rev1,
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Rev 2",
+                "body": "<p>2</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(r2["value"]["success"], true);
+        let rev2 = r2["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(rev1, rev2);
+
+        let r3 = crate::ipc::dispatch(
+            &mut host,
+            "mail:upsertDraft",
+            &json!({
+                "accountId": "acct-1",
+                "emailId": draft_id,
+                "draftRevision": rev2,
+                "fromAddress": "owner@example.test",
+                "to": ["alice@example.test"],
+                "subject": "Rev 3",
+                "body": "<p>3</p>"
+            }),
+        )
+        .unwrap();
+        assert_eq!(r3["value"]["success"], true);
+        let rev3 = r3["value"]["data"]["draftRevision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(rev2, rev3);
+    }
 }
 
 struct ValidatedRecipients {
@@ -1305,76 +1585,109 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         return err;
     }
 
-    let detached_gmail = existing
-        .as_ref()
-        .is_some_and(|row| account.mail_transport == "gmail_api" && row.uid > 0);
-    if let Some(ref _row) = existing {
-        let res = update_existing_draft(
-            &mut conn,
-            &DraftSaveParams {
-                email_id: &email_id,
-                drafts_path: &drafts_path,
-                thread_id: &thread_id,
-                subject: &subject,
-                snippet: &snippet,
-                from_address: &from_address,
-                from_display_name: &from_display_name,
-                message_id: &message_id,
-                to_json: &to_json,
-                cc_json: &cc_json,
-                bcc_json: &bcc_json,
-                date_iso: &date_iso,
-                sort_ts,
-                has_attachments,
-                attachments_json: &attachments_json,
-                html: &html,
-                text: &text,
-                in_reply_to: in_reply_to.as_deref(),
-                detached_gmail,
-            },
-        );
-        if let Err(err) = res {
-            return err;
-        }
-    } else {
-        let rec = json!({
-            "id": email_id,
-            "accountId": account.id,
-            "folderPath": drafts_path,
-            "uid": 0,
-            "uidValidity": 0,
-            "threadId": thread_id,
-            "rfcMessageId": message_id,
-            "inReplyTo": in_reply_to,
-            "subject": subject,
-            "snippet": snippet,
-            "from": from_address,
-            "fromDisplayName": from_display_name,
-            "toJson": to_json,
-            "ccJson": cc_json,
-            "bccJson": bcc_json,
-            "date": date_iso,
-            "listSortTs": sort_ts,
-            "unread": false,
-            "starred": false,
-            "isDraft": true,
-            "draftPending": true,
-            "hasAttachments": has_attachments,
-            "htmlBody": html,
-            "textBody": text,
-            "attachmentsJson": attachments_json,
-            "bodyComplete": true,
-        });
-        if let Err(err) = insert_message_row(&conn, &rec) {
-            return err;
-        }
-    }
+    let (revision, detached_gmail) = {
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return fail("mail_db", "Could not start draft transaction."),
+        };
+        let current = get_message(&tx, &email_id);
+        let detached_gmail = if let Some(ref row) = current {
+            if row.account_id != account.id || row.is_draft == 0 {
+                return fail("invalid", "That draft does not belong to this mailbox.");
+            }
+            if let Some(req_rev) = requested_revision {
+                if req_rev != draft_revision(row) {
+                    return fail(
+                        "draft_conflict",
+                        "This draft changed in another window. Your text is still here; keep a copy before reopening the saved draft.",
+                    );
+                }
+            }
+            let detached = account.mail_transport == "gmail_api" && row.uid > 0;
+            if let Err(err) = update_draft_row_in_tx(
+                &tx,
+                &DraftSaveParams {
+                    email_id: &email_id,
+                    drafts_path: &drafts_path,
+                    thread_id: &thread_id,
+                    subject: &subject,
+                    snippet: &snippet,
+                    from_address: &from_address,
+                    from_display_name: &from_display_name,
+                    message_id: &message_id,
+                    to_json: &to_json,
+                    cc_json: &cc_json,
+                    bcc_json: &bcc_json,
+                    date_iso: &date_iso,
+                    sort_ts,
+                    has_attachments,
+                    attachments_json: &attachments_json,
+                    html: &html,
+                    text: &text,
+                    in_reply_to: in_reply_to.as_deref(),
+                    detached_gmail: detached,
+                },
+            ) {
+                return err;
+            }
+            detached
+        } else if (requested_email_id.is_some() && requested_revision.is_some())
+            || existing.is_some()
+        {
+            return fail(
+                "draft_conflict",
+                "This draft changed or was removed in another window. Your text is still here; keep a copy before reopening the saved draft.",
+            );
+        } else {
+            let rec = json!({
+                "id": email_id,
+                "accountId": account.id,
+                "folderPath": drafts_path,
+                "uid": 0,
+                "uidValidity": 0,
+                "threadId": thread_id,
+                "rfcMessageId": message_id,
+                "inReplyTo": in_reply_to,
+                "subject": subject,
+                "snippet": snippet,
+                "from": from_address,
+                "fromDisplayName": from_display_name,
+                "toJson": to_json,
+                "ccJson": cc_json,
+                "bccJson": bcc_json,
+                "date": date_iso,
+                "listSortTs": sort_ts,
+                "unread": false,
+                "starred": false,
+                "isDraft": true,
+                "draftPending": true,
+                "hasAttachments": has_attachments,
+                "htmlBody": html,
+                "textBody": text,
+                "attachmentsJson": attachments_json,
+                "bodyComplete": true,
+            });
+            if let Err(err) = insert_message_row(&tx, &rec) {
+                return err;
+            }
+            false
+        };
 
-    let updated = match get_message(&conn, &email_id) {
-        Some(row) => row,
-        None => return fail("mail_db", "Saved draft could not be read back."),
+        let updated = match get_message(&tx, &email_id) {
+            Some(row) => row,
+            None => return fail("mail_db", "Saved draft could not be read back."),
+        };
+        let revision = draft_revision(&updated);
+        let _ = tx.execute(
+            "UPDATE folders SET total = (SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2)
+             WHERE account_id = ?1 AND path = ?2",
+            params![account.id, drafts_path],
+        );
+        if tx.commit().is_err() {
+            return fail("mail_db", "Could not commit draft update.");
+        }
+        (revision, detached_gmail)
     };
-    let revision = draft_revision(&updated);
     let _ = append_morrowj1_record(
         profile,
         &format!("draft:{email_id}:{message_id}"),
@@ -1383,11 +1696,6 @@ pub fn handle_upsert_draft(host: &mut dyn SpokeHost, payload: &Value) -> Value {
         &intent_payload,
         MutationState::Confirmed,
         Some(revision.clone()),
-    );
-    let _ = conn.execute(
-        "UPDATE folders SET total = (SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_path = ?2)
-         WHERE account_id = ?1 AND path = ?2",
-        params![account.id, drafts_path],
     );
     host.emit_event(
         "mail:emailsUpdated",
@@ -1432,35 +1740,42 @@ struct DraftSaveParams<'a> {
 }
 
 fn update_draft_row_in_tx(tx: &Connection, p: &DraftSaveParams<'_>) -> Result<(), Value> {
-    tx.execute(
-        "UPDATE messages SET
-           folder_path = ?1, thread_id = ?2, subject = ?3, snippet = ?4,
-           from_addr = ?5, rfc_message_id = ?6, to_json = ?7, cc_json = ?8,
-           bcc_json = ?9, date_iso = ?10, list_sort_ts = ?11, is_draft = 1,
-           has_attachments = ?12, attachments_json = ?13, html_body = ?14,
-           text_body = ?15, body_complete = 1, in_reply_to = ?16
-         WHERE id = ?17",
-        params![
-            p.drafts_path,
-            p.thread_id,
-            p.subject,
-            p.snippet,
-            p.from_address,
-            p.message_id,
-            p.to_json,
-            p.cc_json,
-            p.bcc_json,
-            p.date_iso,
-            p.sort_ts,
-            i64::from(p.has_attachments),
-            p.attachments_json,
-            p.html,
-            p.text,
-            p.in_reply_to,
-            p.email_id,
-        ],
-    )
-    .map_err(|_| fail("mail_db", "Failed updating local draft."))?;
+    let changed = tx
+        .execute(
+            "UPDATE messages SET
+               folder_path = ?1, thread_id = ?2, subject = ?3, snippet = ?4,
+               from_addr = ?5, rfc_message_id = ?6, to_json = ?7, cc_json = ?8,
+               bcc_json = ?9, date_iso = ?10, list_sort_ts = ?11, is_draft = 1,
+               has_attachments = ?12, attachments_json = ?13, html_body = ?14,
+               text_body = ?15, body_complete = 1, in_reply_to = ?16
+             WHERE id = ?17 AND is_draft = 1",
+            params![
+                p.drafts_path,
+                p.thread_id,
+                p.subject,
+                p.snippet,
+                p.from_address,
+                p.message_id,
+                p.to_json,
+                p.cc_json,
+                p.bcc_json,
+                p.date_iso,
+                p.sort_ts,
+                i64::from(p.has_attachments),
+                p.attachments_json,
+                p.html,
+                p.text,
+                p.in_reply_to,
+                p.email_id,
+            ],
+        )
+        .map_err(|_| fail("mail_db", "Failed updating local draft."))?;
+    if changed != 1 {
+        return Err(fail(
+            "draft_conflict",
+            "This draft changed or was removed in another window. Your text is still here; keep a copy before reopening the saved draft.",
+        ));
+    }
     if table_has_column(tx, "messages", "from_address") {
         let _ = tx.execute(
             "UPDATE messages SET from_address = ?1, from_display_name = ?2 WHERE id = ?3",
@@ -1485,16 +1800,6 @@ fn update_draft_row_in_tx(tx: &Connection, p: &DraftSaveParams<'_>) -> Result<()
             [p.email_id],
         );
     }
-    Ok(())
-}
-
-fn update_existing_draft(conn: &mut Connection, p: &DraftSaveParams<'_>) -> Result<(), Value> {
-    let tx = conn
-        .transaction()
-        .map_err(|_| fail("mail_db", "Could not start draft transaction."))?;
-    update_draft_row_in_tx(&tx, p)?;
-    tx.commit()
-        .map_err(|_| fail("mail_db", "Could not commit draft update."))?;
     Ok(())
 }
 
