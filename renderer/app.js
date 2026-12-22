@@ -11404,19 +11404,22 @@ function clearMailListSearch() {
 }
 
 async function clearMailListFilters() {
+  const wasToMe = Boolean(state.toMeOnly);
   clearListFilterInput();
   state.listFilterError = false;
   state.hasFilesOnly = false;
   state.toMeOnly = false;
   state.recipientFilter = null;
-  const recipientInput = $("recipient-filter-input");
+  const recipientInput = $("recipient-filter-address");
   if (recipientInput) recipientInput.value = "";
+  const recipientError = $("recipient-filter-error");
+  if (recipientError) recipientError.textContent = "";
   state.senderFilter = "";
   state.selectedIds = [];
   state.selectionAnchor = "";
   state.listOffset = 0;
   state.listCursors = [];
-  if (state.query || state.outbox) {
+  if ((state.query && !wasToMe) || (state.outbox && !state.query)) {
     renderList();
     return;
   }
@@ -11457,9 +11460,14 @@ function buildMailListEmptyState({ listQuery, folder, account }) {
     actions.push({ label: "Clear search", onClick: () => guard(clearMailListSearch) });
   } else if (state.outbox && !listQuery && !state.emails.length) {
     text = state.outboxError ? "Waiting sends are unknown. Retry to load Outbox." : outboxEmptyCopy();
-    if (state.outboxError) {
-      actions.push({ label: "Retry", onClick: () => guard(loadScheduled) });
+  } else if (!state.query && !state.outbox && !listQuery && !state.emails.length && (state.toMeOnly || activeRecipientFilter() || activeSenderFilter())) {
+    text = state.listFilterError
+      ? "Could not filter downloaded mail. Change the filter or refresh to retry."
+      : "No downloaded messages in this view match that filter.";
+    if (state.listFilterError) {
+      actions.push({ label: "Retry", onClick: () => guard(() => loadList(false, 0)) });
     }
+    actions.push({ label: "Clear filter", onClick: () => guard(clearMailListFilters) });
   } else if (state.allInbox && !listQuery && (state.allInboxUnreadOnly || state.allInboxStarredOnly || !state.emails.length)) {
     text = allAccountMailEmptyCopy(state.allInboxUnreadOnly, state.allInboxStarredOnly, state.allInboxFolder);
     if (state.allInboxUnreadOnly || state.allInboxStarredOnly) {

@@ -402,7 +402,9 @@ function testMailListEmptyStateActions() {
   const doc = createFakeDocument();
   const searchInput = new FakeElement("input", doc, "search-query");
   const filterInput = new FakeElement("input", doc, "list-filter");
-  doc.body.append(searchInput, filterInput);
+  const recipientAddressInput = new FakeElement("input", doc, "recipient-filter-address");
+  const recipientErrorEl = new FakeElement("p", doc, "recipient-filter-error");
+  doc.body.append(searchInput, filterInput, recipientAddressInput, recipientErrorEl);
 
   const calls = [];
   const state = {
@@ -464,7 +466,7 @@ function testMailListEmptyStateActions() {
     renderList: () => { calls.push(["renderList"]); },
   });
 
-  const { buildMailListEmptyState } = vm.runInContext(snippet, context);
+  const { clearMailListFilters, buildMailListEmptyState } = vm.runInContext(snippet, context);
 
   // Case 1: No accounts -> Connect mailbox
   let el = buildMailListEmptyState({ listQuery: "", folder: null, account: null });
@@ -529,15 +531,13 @@ function testMailListEmptyStateActions() {
   assert.deepEqual(calls.pop(), ["loadList", false, 0]);
   calls.length = 0;
 
-  // Case 6: Outbox error -> Retry
+  // Case 6: Outbox error -> no duplicate Retry button in .empty (renderList renders p.outbox-load-error with Retry)
   state.outbox = true;
   state.outboxError = "DB busy";
   el = buildMailListEmptyState({ listQuery: "", folder: null, account: currentAccount });
   assert.match(el.textContent, /Waiting sends are unknown/);
-  buttons = el.querySelectorAll("button");
-  assert.deepEqual(buttons.map((b) => b.textContent), ["Retry"]);
-  buttons[0].click();
-  assert.deepEqual(calls.pop(), ["loadScheduled"]);
+  assert.equal(el.tagName, "P");
+  assert.equal(el.querySelectorAll("button").length, 0, "outbox error empty state must not duplicate Retry button");
   state.outbox = false;
   state.outboxError = "";
 
@@ -550,6 +550,54 @@ function testMailListEmptyStateActions() {
   assert.deepEqual(buttons.map((b) => b.textContent), ["Sync"]);
   buttons[0].click();
   assert.deepEqual(calls.pop(), ["refresh"]);
+  calls.length = 0;
+
+  // Case 8: Backend filters (toMeOnly, recipientFilter, senderFilter) with 0 results -> Clear filter (even under allInbox / local)
+  state.emails = [];
+  state.allInbox = true;
+  state.toMeOnly = true;
+  el = buildMailListEmptyState({ listQuery: "", folder: currentFolder, account: currentAccount });
+  buttons = el.querySelectorAll("button");
+  assert.deepEqual(buttons.map((b) => b.textContent), ["Clear filter"], "toMeOnly 0 results under allInbox must show Clear filter");
+  state.toMeOnly = false;
+  state.allInbox = false;
+
+  state.recipientFilter = { address: "alice@example.com", field: "either" };
+  recipientAddressInput.value = "alice@example.com";
+  recipientErrorEl.textContent = "Enter one full email address.";
+  el = buildMailListEmptyState({ listQuery: "", folder: currentFolder, account: { id: "local", isLocal: true } });
+  buttons = el.querySelectorAll("button");
+  assert.deepEqual(buttons.map((b) => b.textContent), ["Clear filter"], "recipientFilter 0 results must show Clear filter");
+  buttons[0].click();
+  assert.equal(state.recipientFilter, null);
+  assert.equal(recipientAddressInput.value, "", "#recipient-filter-address must be cleared");
+  assert.equal(recipientErrorEl.textContent, "", "#recipient-filter-error must be cleared");
+  assert.deepEqual(calls.pop(), ["loadList", false, 0]);
+  calls.length = 0;
+
+  state.senderFilter = "bob@example.com";
+  el = buildMailListEmptyState({ listQuery: "", folder: currentFolder, account: currentAccount });
+  buttons = el.querySelectorAll("button");
+  assert.deepEqual(buttons.map((b) => b.textContent), ["Clear filter"], "senderFilter 0 results must show Clear filter");
+  buttons[0].click();
+  assert.equal(state.senderFilter, "");
+  assert.deepEqual(calls.pop(), ["loadList", false, 0]);
+  calls.length = 0;
+
+  // Case 9: Search mode with toMeOnly active -> clearMailListFilters must reload via loadList(false, 0)
+  state.query = "invoice";
+  state.toMeOnly = true;
+  clearMailListFilters();
+  assert.equal(state.toMeOnly, false);
+  assert.deepEqual(calls.pop(), ["loadList", false, 0], "clearing toMeOnly during search must call loadList(false, 0)");
+  calls.length = 0;
+
+  // Case 10: Search mode without toMeOnly -> clearMailListFilters only re-renders client list
+  state.query = "invoice";
+  state.toMeOnly = false;
+  clearMailListFilters();
+  assert.deepEqual(calls.pop(), ["renderList"], "clearing client-only filters during search without toMeOnly should call renderList");
+  state.query = "";
 }
 
 testDialogFocusRestoration();
