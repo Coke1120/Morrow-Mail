@@ -684,26 +684,17 @@ fn verify_jwt(
 
     let signing_input = format!("{header_b64}.{payload_b64}");
     let (keys, fetched_fresh) = fetch_jwks(profile_dir, endpoints, false, now_ms)?;
-    let mut matching: Vec<&JwkEntry> = keys
+    let mut verified = keys
         .iter()
         .filter(|entry| jwk_matches(entry, alg, kid))
-        .collect();
-    let verified = if !matching.is_empty() {
-        matching
-            .iter()
-            .any(|entry| verify_jws_with_key(entry, alg, signing_input.as_bytes(), &sig_bytes))
-    } else if !fetched_fresh {
+        .any(|entry| verify_jws_with_key(entry, alg, signing_input.as_bytes(), &sig_bytes));
+    if !verified && !fetched_fresh {
         let (refreshed, _) = fetch_jwks(profile_dir, endpoints, true, now_ms)?;
-        matching = refreshed
+        verified = refreshed
             .iter()
             .filter(|entry| jwk_matches(entry, alg, kid))
-            .collect();
-        matching
-            .iter()
-            .any(|entry| verify_jws_with_key(entry, alg, signing_input.as_bytes(), &sig_bytes))
-    } else {
-        false
-    };
+            .any(|entry| verify_jws_with_key(entry, alg, signing_input.as_bytes(), &sig_bytes));
+    }
     if !verified {
         return Err(MSG_BAD_TOKEN.to_owned());
     }
@@ -1046,7 +1037,15 @@ pub(crate) fn exchange_tokens(
         identity.as_ref().map_or(0, |id| id.exp_ms)
     };
     let earliest_refresh_at = parse_earliest_refresh_ms(data.get("earliest_refresh_at"));
-    let refresh_token = data["refresh_token"].as_str().unwrap_or("").to_owned();
+    let refresh_token = data["refresh_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or(match &grant {
+            TokenGrant::RefreshToken { refresh_token } => Some(*refresh_token),
+            TokenGrant::AuthorizationCode { .. } => None,
+        })
+        .unwrap_or("")
+        .to_owned();
     let final_id_token = id_token_raw.unwrap_or(expected.id_token).to_owned();
     let email = identity
         .as_ref()
@@ -2114,12 +2113,22 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum RefreshTokenBehavior {
+        Rotate,
+        Omit,
+        Empty,
+    }
+
     #[derive(Clone)]
     struct AuthServerState {
         base_url: String,
         single_use_tokens: bool,
         consumed_refresh_tokens: HashSet<String>,
         refresh_count: usize,
+        jwks_fetch_count: usize,
+        refresh_token_behavior: RefreshTokenBehavior,
+        signer: Arc<EphemeralEcSigner>,
         issued_access_tokens: Vec<String>,
         issued_refresh_tokens: Vec<String>,
         token_gate: Option<Gate>,
@@ -2146,13 +2155,15 @@ mod tests {
                 single_use_tokens,
                 consumed_refresh_tokens: HashSet::new(),
                 refresh_count: 0,
+                jwks_fetch_count: 0,
+                refresh_token_behavior: RefreshTokenBehavior::Rotate,
+                signer: Arc::new(EphemeralEcSigner::new()),
                 issued_access_tokens: Vec::new(),
                 issued_refresh_tokens: Vec::new(),
                 token_gate: None,
                 forced_error: None,
             }));
             let st_ref = Arc::clone(&state);
-            let signer = Arc::new(EphemeralEcSigner::new());
 
             let handle = thread::spawn(move || {
                 for stream in listener.incoming() {
@@ -2163,8 +2174,7 @@ mod tests {
                         break;
                     };
                     let s = Arc::clone(&st_ref);
-                    let sig = Arc::clone(&signer);
-                    thread::spawn(move || serve_auth_conn(stream, s, sig));
+                    thread::spawn(move || serve_auth_conn(stream, s));
                 }
             });
 
@@ -2244,11 +2254,7 @@ mod tests {
         let _ = stream.flush();
     }
 
-    fn serve_auth_conn(
-        mut stream: TcpStream,
-        state: Arc<Mutex<AuthServerState>>,
-        signer: Arc<EphemeralEcSigner>,
-    ) {
+    fn serve_auth_conn(mut stream: TcpStream, state: Arc<Mutex<AuthServerState>>) {
         let Some((req_line, body)) = read_http_req(&mut stream) else {
             return;
         };
@@ -2273,7 +2279,12 @@ mod tests {
         }
 
         if method == "GET" && target == "/.well-known/jwks.json" {
-            write_json(&mut stream, "200 OK", &signer.jwks_json());
+            let jwks = {
+                let mut st = state.lock().unwrap();
+                st.jwks_fetch_count += 1;
+                st.signer.jwks_json()
+            };
+            write_json(&mut stream, "200 OK", &jwks);
             return;
         }
 
@@ -2304,7 +2315,7 @@ mod tests {
 
             let rt_in = params.get("refresh_token").cloned().unwrap_or_default();
             let client_id = params.get("client_id").cloned().unwrap_or_default();
-            let (base, seq_num, reused, forced_error) = {
+            let (base, seq_num, reused, forced_error, signer, rt_behavior) = {
                 let mut st = state.lock().unwrap();
                 let reused =
                     st.single_use_tokens && !st.consumed_refresh_tokens.insert(rt_in.clone());
@@ -2313,6 +2324,8 @@ mod tests {
                     st.refresh_count,
                     reused,
                     st.forced_error.clone(),
+                    Arc::clone(&st.signer),
+                    st.refresh_token_behavior,
                 )
             };
 
@@ -2357,24 +2370,30 @@ mod tests {
                 "iat": now_s,
                 "exp": now_s + 3600,
             }));
-            let new_rt = format!("rt-rot-{seq_num}");
-            {
-                let mut st = state.lock().unwrap();
-                st.issued_access_tokens.push(access_jwt.clone());
-                st.issued_refresh_tokens.push(new_rt.clone());
+            let mut payload = json!({
+                "token_type": "Bearer",
+                "access_token": access_jwt,
+                "id_token": id_jwt,
+                "scope": SCOPES,
+                "expires_in": 3600,
+            });
+            match rt_behavior {
+                RefreshTokenBehavior::Rotate => {
+                    let new_rt = format!("rt-rot-{seq_num}");
+                    payload["refresh_token"] = json!(new_rt);
+                    let mut st = state.lock().unwrap();
+                    st.issued_access_tokens.push(access_jwt.clone());
+                    st.issued_refresh_tokens.push(new_rt);
+                }
+                RefreshTokenBehavior::Omit => {
+                    state.lock().unwrap().issued_access_tokens.push(access_jwt);
+                }
+                RefreshTokenBehavior::Empty => {
+                    payload["refresh_token"] = json!("");
+                    state.lock().unwrap().issued_access_tokens.push(access_jwt);
+                }
             }
-            write_json(
-                &mut stream,
-                "200 OK",
-                &json!({
-                    "token_type": "Bearer",
-                    "access_token": access_jwt,
-                    "refresh_token": new_rt,
-                    "id_token": id_jwt,
-                    "scope": SCOPES,
-                    "expires_in": 3600,
-                }),
-            );
+            write_json(&mut stream, "200 OK", &payload);
             return;
         }
 
@@ -2765,5 +2784,91 @@ mod tests {
             stored["registrations"][0]["accessToken"],
             lease_ok.access_token.as_str()
         );
+    }
+
+    #[test]
+    fn refresh_token_preserved_when_omitted_or_empty_in_refresh_response() {
+        let profile = TempProfile::new("rt-preserve");
+        let server = LocalAuthServer::start(false);
+        runtime::set_test_endpoints(&profile.0, Some(server.endpoints()));
+        let secrets = Arc::new(Mutex::new(HashMap::new()));
+        let mut host = ControllableHost::new(&profile.0, Arc::clone(&secrets));
+
+        // Case 1: response omits refresh_token entirely (RFC 6749 section 6).
+        server.state.lock().unwrap().refresh_token_behavior = RefreshTokenBehavior::Omit;
+        seed_store_with_expiring_reg(
+            &secrets,
+            &server.base_url,
+            "at-init",
+            "rt-original",
+            runtime::now_ms() + 10_000,
+        );
+        let lease1 = acquire_lease(&mut host, &profile.0, false).unwrap();
+        lease1.check(&profile.0).unwrap();
+        let stored1: Value =
+            serde_json::from_str(&secrets.lock().unwrap()[runtime::CHATGPT_SECRET]).unwrap();
+        assert_eq!(
+            stored1["registrations"][0]["refreshToken"], "rt-original",
+            "omitted refresh_token must preserve existing refresh_token"
+        );
+
+        // Case 2: response returns empty string refresh_token.
+        server.state.lock().unwrap().refresh_token_behavior = RefreshTokenBehavior::Empty;
+        seed_store_with_expiring_reg(
+            &secrets,
+            &server.base_url,
+            "at-second",
+            "rt-original",
+            runtime::now_ms() + 10_000,
+        );
+        let lease2 = acquire_lease(&mut host, &profile.0, false).unwrap();
+        lease2.check(&profile.0).unwrap();
+        let stored2: Value =
+            serde_json::from_str(&secrets.lock().unwrap()[runtime::CHATGPT_SECRET]).unwrap();
+        assert_eq!(
+            stored2["registrations"][0]["refreshToken"], "rt-original",
+            "empty refresh_token must preserve existing refresh_token"
+        );
+    }
+
+    #[test]
+    fn verify_jwt_force_refreshes_jwks_on_same_kid_key_rotation_within_ttl() {
+        let profile = TempProfile::new("jwks-same-kid-rot");
+        let server = LocalAuthServer::start(false);
+        runtime::set_test_endpoints(&profile.0, Some(server.endpoints()));
+        let endpoints = resolve_network_endpoints(&profile.0).unwrap().unwrap();
+        let now_ms = runtime::now_ms();
+        let now_s = now_ms / 1000;
+
+        // First verification populates the JWKS cache with the initial key (kid = "ec-test-1").
+        let old_signer = Arc::clone(&server.state.lock().unwrap().signer);
+        let claims = json!({
+            "iss": server.base_url,
+            "aud": "cid-1",
+            "sub": "sub-1",
+            "email": "syn@example.invalid",
+            "iat": now_s,
+            "exp": now_s + 3600,
+        });
+        let jwt_old = old_signer.sign_es256(&claims);
+        verify_jwt(&profile.0, &endpoints, &jwt_old, "cid-1", None, now_ms).unwrap();
+        assert_eq!(server.state.lock().unwrap().jwks_fetch_count, 1);
+
+        // Rotate the server's keypair while keeping the same kid ("ec-test-1"), still within JWKS_TTL_MS.
+        let new_signer = Arc::new(EphemeralEcSigner::new());
+        server.state.lock().unwrap().signer = Arc::clone(&new_signer);
+        let jwt_new = new_signer.sign_es256(&claims);
+
+        let verified = verify_jwt(
+            &profile.0,
+            &endpoints,
+            &jwt_new,
+            "cid-1",
+            None,
+            now_ms + 1_000,
+        )
+        .expect("verify_jwt should force-refresh JWKS when cached matching kid fails signature");
+        assert_eq!(verified.sub, "sub-1");
+        assert_eq!(server.state.lock().unwrap().jwks_fetch_count, 2);
     }
 }
