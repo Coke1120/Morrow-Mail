@@ -3580,6 +3580,71 @@ pub(crate) fn select_background_body_candidates(
     }
 }
 
+pub(crate) fn has_recent_incomplete_in_folder(
+    conn: &Connection,
+    account_id: &str,
+    folder_id: &str,
+    limit: usize,
+) -> bool {
+    let folder_norm = folder_id.trim();
+    if account_id.is_empty()
+        || folder_norm.is_empty()
+        || limit == 0
+        || !has_column(conn, "messages", "folder_path")
+    {
+        return false;
+    }
+    let Some(parts) = BodyFillSqlParts::build(conn, false) else {
+        return false;
+    };
+    let sort_cols = if parts.has_list_sort_ts {
+        "list_sort_ts DESC, id DESC"
+    } else {
+        "id DESC"
+    };
+    let sql = format!(
+        "SELECT {fp}, {wk}, {pid}
+         FROM (
+           SELECT *
+           FROM main.messages
+           WHERE account_id = ?1
+             AND folder_path COLLATE BINARY = ?2
+           ORDER BY {sort_cols}
+           LIMIT ?3
+         ) m
+         {join}
+         WHERE {where_sql}",
+        fp = parts.folder_path_expr,
+        wk = parts.well_known_expr,
+        pid = parts.provider_id_expr,
+        join = parts.join_sql,
+        where_sql = parts.where_sql,
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return false;
+    };
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let Ok(mapped) = stmt.query_map(params![account_id, folder_norm, limit_i64], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    }) else {
+        return false;
+    };
+    for (folder_path, well_known, provider_id) in mapped.flatten() {
+        if !is_excluded_body_fill_folder(
+            &folder_path,
+            well_known.as_deref(),
+            provider_id.as_deref(),
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn validate_incomplete_body_identity(
     conn: &Connection,
     account_id: &str,
