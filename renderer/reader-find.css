@@ -25,6 +25,20 @@
   min-inline-size: 0;
 }
 
+.reader-find button {
+  min-height: 28px;
+}
+
+.reader-find input:focus-visible,
+.reader-find button:focus-visible {
+  outline: 2px solid var(--accent-ink, #193c34);
+  outline-offset: 2px;
+}
+
+.reader-find input:focus-visible {
+  border-color: var(--accent-ink, #193c34);
+}
+
 ::highlight(reader-find) {
   background: #ffe470;
   color: #1c1700;
@@ -53,5 +67,37 @@
 @media (prefers-reduced-motion: reduce) {
   .reader-find:not([hidden]) {
     animation: none !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .reader-find {
+    border-bottom: 1px solid CanvasText;
+  }
+
+  .reader-find input,
+  .reader-find button {
+    border: 1px solid ButtonBorder;
+  }
+
+  .reader-find button:disabled {
+    color: GrayText;
+    border-color: GrayText;
+  }
+
+  .reader-find input:focus-visible,
+  .reader-find button:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  ::highlight(reader-find) {
+    background: Mark;
+    color: MarkText;
+  }
+
+  ::highlight(reader-find-current) {
+    background: Highlight;
+    color: HighlightText;
   }
 }
