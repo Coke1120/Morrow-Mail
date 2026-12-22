@@ -117,30 +117,52 @@ check("F-01 spinner uses theme-aware --line and --accent-ink with >=3.0:1 contra
 });
 
 // 2. F-05: Narrow viewport (801px-1020px) three-column .shell layout
-check("F-05 narrow viewport (801px-1020px) .shell avoids horizontal overflow", () => {
+check("F-05 narrow viewport (801px-1020px) .shell avoids horizontal overflow and preserves <=800px single-column", () => {
   const idx800 = appCss.indexOf("@media (max-width: 800px)");
-  const m1020 = appCss.match(/@media\s*\(\s*max-width\s*:\s*1020px\s*\)\s*\{/);
-  assert.ok(m1020, "Missing @media (max-width: 1020px) rule for narrow .shell");
-  assert.ok(m1020.index < idx800, "@media (max-width: 1020px) must appear before @media (max-width: 800px)");
+  assert.ok(idx800 !== -1, "Missing @media (max-width: 800px) single-column breakpoint");
+  const block800 = extractBlock(appCss, /@media\s*\(\s*max-width\s*:\s*800px\s*\)\s*\{/);
+  assert.match(
+    block800,
+    /\.shell\s*\{[^}]*grid-template-columns\s*:\s*1fr\s*;/,
+    "Expected .shell { grid-template-columns: 1fr; } inside @media (max-width: 800px)"
+  );
 
-  const block1020 = extractBlock(appCss, /@media\s*\(\s*max-width\s*:\s*1020px\s*\)\s*\{/);
+  const re1020 = /@media\s*\(\s*min-width\s*:\s*801px\s*\)\s*and\s*\(\s*max-width\s*:\s*1020px\s*\)\s*\{/;
+  const m1020 = appCss.match(re1020);
+  assert.ok(m1020, "Missing @media (min-width: 801px) and (max-width: 1020px) rule for narrow .shell");
+  assert.ok(m1020.index < idx800, "@media (min-width: 801px) and (max-width: 1020px) must appear before @media (max-width: 800px)");
+
+  const block1020 = extractBlock(appCss, re1020);
   const shell1020 = block1020.match(/\.shell\s*\{[^}]*grid-template-columns\s*:\s*([^;]+);/);
-  assert.ok(shell1020, "Missing .shell grid-template-columns inside @media (max-width: 1020px)");
+  assert.ok(shell1020, "Missing .shell grid-template-columns inside @media (min-width: 801px) and (max-width: 1020px)");
   const mins1020 = [...shell1020[1].matchAll(/minmax\(\s*(\d+)px/g)].map(m => Number(m[1]));
   assert.equal(mins1020.length, 3, "Expected 3 minmax() columns in 1020px .shell");
   const totalCollapsed = mins1020.reduce((a, b) => a + b, 0) + 16 + 12 + 52;
   assert.ok(totalCollapsed <= 800, `Collapsed rail min width (${totalCollapsed}px) overflows 801px viewport`);
 
-  const m980 = appCss.match(/@media\s*\(\s*max-width\s*:\s*980px\s*\)\s*\{/);
-  assert.ok(m980, "Missing @media (max-width: 980px) rule for expanded rail");
-  assert.ok(m980.index < idx800, "@media (max-width: 980px) must appear before @media (max-width: 800px)");
-  const block980 = extractBlock(appCss, /@media\s*\(\s*max-width\s*:\s*980px\s*\)\s*\{/);
+  const re980 = /@media\s*\(\s*min-width\s*:\s*801px\s*\)\s*and\s*\(\s*max-width\s*:\s*980px\s*\)\s*\{/;
+  const m980 = appCss.match(re980);
+  assert.ok(m980, "Missing @media (min-width: 801px) and (max-width: 980px) rule for expanded rail");
+  assert.ok(m980.index < idx800, "@media (min-width: 801px) and (max-width: 980px) must appear before @media (max-width: 800px)");
+  const block980 = extractBlock(appCss, re980);
   const shell980 = block980.match(/html\[data-nav="expanded"\]\s+\.shell\s*\{[^}]*grid-template-columns\s*:\s*([^;]+);/);
-  assert.ok(shell980, "Missing html[data-nav=\"expanded\"] .shell grid-template-columns inside @media (max-width: 980px)");
+  assert.ok(shell980, "Missing html[data-nav=\"expanded\"] .shell grid-template-columns inside @media (min-width: 801px) and (max-width: 980px)");
   const mins980 = [...shell980[1].matchAll(/minmax\(\s*(\d+)px/g)].map(m => Number(m[1]));
   assert.equal(mins980.length, 3, "Expected 3 minmax() columns in 980px expanded .shell");
   const totalExpanded = mins980.reduce((a, b) => a + b, 0) + 16 + 12 + 196;
   assert.ok(totalExpanded <= 800, `Expanded rail min width (${totalExpanded}px) overflows 801px viewport`);
+
+  // Ensure no unscoped html[data-nav="expanded"] .shell grid-template-columns rule can override <=800px single-column layout
+  const expandedShellMatches = [...appCss.matchAll(/html\[data-nav="expanded"\]\s+\.shell\s*\{[^}]*grid-template-columns\s*:/g)];
+  assert.equal(
+    expandedShellMatches.length,
+    1,
+    `Expected exactly 1 html[data-nav="expanded"] .shell grid-template-columns rule (scoped to min-width: 801px), found ${expandedShellMatches.length}`
+  );
+  assert.ok(
+    !/@media\s*\(\s*max-width\s*:\s*980px\s*\)\s*\{[^}]*html\[data-nav="expanded"\]\s+\.shell/.test(appCss),
+    "html[data-nav=\"expanded\"] .shell must not live in an unscoped @media (max-width: 980px) block that overrides <=800px"
+  );
 });
 
 // 3. F-06: Mail List hover/focus does not hide .when or reflow .row-main padding-right

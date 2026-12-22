@@ -7229,13 +7229,13 @@ textarea { min-height: 140px; resize: vertical; }
   #prefs .checks { grid-template-columns: 1fr; }
 }
 
-@media (max-width: 1020px) {
+@media (min-width: 801px) and (max-width: 1020px) {
   .shell {
     grid-template-columns: minmax(140px, var(--folders, 200px)) 8px minmax(220px, var(--list, 280px)) 8px minmax(240px, 1fr);
   }
 }
 
-@media (max-width: 980px) {
+@media (min-width: 801px) and (max-width: 980px) {
   html[data-nav="expanded"] .shell {
     grid-template-columns: minmax(128px, var(--folders, 180px)) 8px minmax(200px, var(--list, 250px)) 8px minmax(220px, 1fr);
   }
