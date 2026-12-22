@@ -2650,6 +2650,8 @@ function wireMailColumns() {
 }
 
 let generalListSortBeforeChange = null;
+let activeFolderSortOverride = false;
+let generalListSort = null;
 
 function cleanFolderSortId(value, max) {
   if (typeof value !== "string") return "";
@@ -2662,8 +2664,7 @@ function cleanFolderSortId(value, max) {
 function normalizeFolderListSorts(list) {
   if (!Array.isArray(list)) return [];
   const out = [];
-  const seenFolder = new Set();
-  const seenProvider = new Set();
+  const seen = new Set();
   for (const raw of list) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
     const accountId = cleanFolderSortId(String(raw.accountId || ""), 200);
@@ -2674,11 +2675,11 @@ function normalizeFolderListSorts(list) {
     if (!accountId || !folderId) continue;
     if (!["date", "recipient", "sender", "subject"].includes(sortBy)) continue;
     if (!["asc", "desc"].includes(sortDirection)) continue;
-    const folderKey = accountId + "\0" + folderId;
-    const providerKey = providerId ? accountId + "\0" + providerId : "";
-    if (seenFolder.has(folderKey) || (providerKey && seenProvider.has(providerKey))) continue;
-    seenFolder.add(folderKey);
-    if (providerKey) seenProvider.add(providerKey);
+    const dedupeKey = providerId
+      ? "p:" + accountId + "\0" + providerId
+      : "f:" + accountId + "\0" + folderId;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
     out.push(providerId
       ? { accountId, folderId, providerId, sortBy, sortDirection }
       : { accountId, folderId, sortBy, sortDirection });
@@ -2708,8 +2709,8 @@ function writeFolderListSorts(list) {
 
 function sameFolderSortTarget(entry, accountId, folderId, providerId = "") {
   if (!entry || entry.accountId !== accountId) return false;
-  if (entry.folderId === folderId) return true;
-  return !!(providerId && entry.providerId && entry.providerId === providerId);
+  if (providerId && entry.providerId) return entry.providerId === providerId;
+  return entry.folderId === folderId;
 }
 
 function findFolderListSortOverride(accountId, folder) {
@@ -2719,26 +2720,30 @@ function findFolderListSortOverride(accountId, folder) {
   const providerId = cleanFolderSortId(String(folder.providerId || ""), 500);
   if (!folderId) return null;
   const entries = readFolderListSorts();
-  const exact = entries.find((entry) => entry.accountId === acct && entry.folderId === folderId);
-  if (exact) {
-    if (providerId && !exact.providerId) {
-      const updated = entries.map((entry) => (entry === exact ? { ...entry, providerId } : entry));
-      writeFolderListSorts(updated);
-      return { ...exact, providerId };
+  if (providerId) {
+    const byProvider = entries.filter((entry) => entry.accountId === acct && entry.providerId === providerId);
+    if (byProvider.length === 1) {
+      const matched = byProvider[0];
+      if (matched.folderId !== folderId) {
+        const migrated = { ...matched, folderId };
+        const updated = entries.map((entry) => (entry === matched ? migrated : entry));
+        writeFolderListSorts(updated);
+        return migrated;
+      }
+      return matched;
     }
-    return exact;
+    if (byProvider.length > 1) return null;
   }
-  if (!providerId) return null;
-  const byProvider = entries.filter((entry) => entry.accountId === acct && entry.providerId === providerId);
-  if (byProvider.length !== 1) return null;
-  const matched = byProvider[0];
-  if (matched.folderId !== folderId) {
-    const migrated = { ...matched, folderId };
-    const updated = entries.map((entry) => (entry === matched ? migrated : entry));
+  const exact = entries.find(
+    (entry) => entry.accountId === acct && entry.folderId === folderId && (!providerId || !entry.providerId)
+  );
+  if (!exact) return null;
+  if (providerId && !exact.providerId) {
+    const updated = entries.map((entry) => (entry === exact ? { ...entry, providerId } : entry));
     writeFolderListSorts(updated);
-    return migrated;
+    return { ...exact, providerId };
   }
-  return matched;
+  return exact;
 }
 
 function activeRealFolderSortTarget() {
@@ -2809,10 +2814,21 @@ function syncMailListSortForCurrentView() {
   generalListSortBeforeChange = null;
   const target = activeRealFolderSortTarget();
   const override = target ? findFolderListSortOverride(target.accountId, target.folder) : null;
-  const next = override
-    ? { sortBy: override.sortBy, sortDirection: override.sortDirection }
+  const prev = state.listSort
+    ? { sortBy: state.listSort.sortBy, sortDirection: state.listSort.sortDirection }
     : readMailListSort();
-  const prev = state.listSort || readMailListSort();
+  let next;
+  if (override) {
+    if (!activeFolderSortOverride) generalListSort = { ...prev };
+    activeFolderSortOverride = true;
+    next = { sortBy: override.sortBy, sortDirection: override.sortDirection };
+  } else if (activeFolderSortOverride) {
+    next = generalListSort ? { ...generalListSort } : readMailListSort();
+    activeFolderSortOverride = false;
+    generalListSort = null;
+  } else {
+    next = prev;
+  }
   const changed = prev.sortBy !== next.sortBy || prev.sortDirection !== next.sortDirection;
   state.listSort = next;
   if (changed) state.listCursors = [];
@@ -2834,9 +2850,13 @@ function rememberCurrentFolderSort() {
   if (generalListSortBeforeChange
       && generalListSortBeforeChange.accountId === target.accountId
       && generalListSortBeforeChange.folderId === target.folderId) {
+    generalListSort = { ...generalListSortBeforeChange.sort };
     try { localStorage.setItem("morrow.mailListSort", JSON.stringify(generalListSortBeforeChange.sort)); } catch { /* Keep window choice. */ }
     generalListSortBeforeChange = null;
+  } else if (!activeFolderSortOverride) {
+    generalListSort = state.listSort ? { ...state.listSort } : readMailListSort();
   }
+  activeFolderSortOverride = true;
   paintFolderSortControls();
   showStatus(`Remembered ${mailListSortSummary(sort)} for this folder.`);
   return true;
@@ -2851,7 +2871,9 @@ async function clearCurrentFolderSort() {
   );
   writeFolderListSorts(next);
   generalListSortBeforeChange = null;
-  const general = readMailListSort();
+  const general = generalListSort ? { ...generalListSort } : readMailListSort();
+  activeFolderSortOverride = false;
+  generalListSort = null;
   const changed = state.listSort.sortBy !== general.sortBy || state.listSort.sortDirection !== general.sortDirection;
   state.listSort = general;
   paintFolderSortControls();
@@ -2884,7 +2906,11 @@ async function changeMailListSort(sortBy) {
     if (!generalListSortBeforeChange
         || generalListSortBeforeChange.accountId !== target.accountId
         || generalListSortBeforeChange.folderId !== target.folderId) {
-      generalListSortBeforeChange = { accountId: target.accountId, folderId: target.folderId, sort: readMailListSort() };
+      generalListSortBeforeChange = {
+        accountId: target.accountId,
+        folderId: target.folderId,
+        sort: state.listSort ? { ...state.listSort } : readMailListSort(),
+      };
     }
   } else {
     generalListSortBeforeChange = null;
@@ -20722,12 +20748,23 @@ function recordReaderHistory(email) {
 }
 
 function restoreReaderHistoryFilters(entry) {
+  const prevSort = state.listSort ? { ...state.listSort } : readMailListSort();
   state.toMeOnly = entry.toMeOnly;
   state.hasFilesOnly = Boolean(entry.hasFilesOnly);
   state.attachmentKind = state.hasFilesOnly ? normalizeAttachmentKind(entry.attachmentKind) : "";
   state.recipientFilter = entry.recipientFilter;
   state.senderFilter = "";
   state.listSort = { ...entry.listSort };
+  generalListSortBeforeChange = null;
+  const target = activeRealFolderSortTarget();
+  const hasOverride = !!(target && findFolderListSortOverride(target.accountId, target.folder));
+  if (hasOverride) {
+    if (!activeFolderSortOverride) generalListSort = prevSort;
+    activeFolderSortOverride = true;
+  } else {
+    activeFolderSortOverride = false;
+    generalListSort = null;
+  }
   $("list-filter").value = entry.listFilter;
 }
 

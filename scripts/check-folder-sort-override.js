@@ -167,6 +167,7 @@ const REQUIRED_FNS = [
   "clearCurrentFolderSort",
   "readMailListSort",
   "changeMailListSort",
+  "restoreReaderHistoryFilters",
 ];
 
 function createHarness(storageSeed = {}, accounts = []) {
@@ -177,6 +178,7 @@ function createHarness(storageSeed = {}, accounts = []) {
     ["mail-view-clear-folder-sort", makeElement("mail-view-clear-folder-sort")],
     ["folder-sort-indicator", makeElement("folder-sort-indicator")],
     ["message-list", makeElement("message-list")],
+    ["list-filter", makeElement("list-filter")],
   ]);
   const loadCalls = [];
   const statuses = [];
@@ -204,6 +206,11 @@ function createHarness(storageSeed = {}, accounts = []) {
       listCursors: ["cursor-1"],
     },
     generalListSortBeforeChange: null,
+    activeFolderSortOverride: false,
+    generalListSort: null,
+    normalizeAttachmentKind(value) {
+      return typeof value === "string" ? value : "";
+    },
     selectedAccount() {
       return sandbox.state.accounts.find((a) => a.id === sandbox.state.accountId) || null;
     },
@@ -538,6 +545,98 @@ async function check(name, fn) {
     sandbox.state.folderId = "INBOX";
     sandbox.syncMailListSortForCurrentView();
     assert.deepEqual(plain(sandbox.state.listCursors), []);
+  });
+
+  await check("Switching between un-overridden views preserves in-memory listSort and restores it after leaving an override", async () => {
+    const accounts = makeFixtureAccounts();
+    const { sandbox } = createHarness({}, accounts);
+
+    // Mutate in-memory state.listSort without writing to localStorage (as renderer tests do).
+    sandbox.state.listSort = { sortBy: "subject", sortDirection: "asc" };
+    assert.deepEqual(plain(sandbox.readMailListSort()), { sortBy: "date", sortDirection: "desc" });
+
+    // Switching between two un-overridden views must keep in-memory state.listSort.
+    sandbox.state.accountId = "acct-helpdesk";
+    sandbox.state.folderId = "INBOX";
+    sandbox.syncMailListSortForCurrentView();
+    assert.deepEqual(plain(sandbox.state.listSort), { sortBy: "subject", sortDirection: "asc" });
+
+    sandbox.state.accountId = "acct-booking";
+    sandbox.state.folderId = "INBOX";
+    sandbox.syncMailListSortForCurrentView();
+    assert.deepEqual(plain(sandbox.state.listSort), { sortBy: "subject", sortDirection: "asc" });
+
+    // Save an override on acct-helpdesk / Resolved (sender asc), then leave it -> must restore general sort.
+    sandbox.state.accountId = "acct-helpdesk";
+    sandbox.state.folderId = "Resolved";
+    sandbox.syncMailListSortForCurrentView();
+    await sandbox.changeMailListSort("sender");
+    sandbox.rememberCurrentFolderSort();
+    assert.deepEqual(plain(sandbox.state.listSort), { sortBy: "sender", sortDirection: "asc" });
+
+    // Return to un-overridden INBOX -> restores in-memory general sort (subject asc).
+    sandbox.state.folderId = "INBOX";
+    sandbox.syncMailListSortForCurrentView();
+    assert.deepEqual(plain(sandbox.state.listSort), { sortBy: "subject", sortDirection: "asc" });
+
+    // Reader history restore into overridden folder syncs activeFolderSortOverride so leaving restores general sort.
+    sandbox.state.folderId = "Resolved";
+    sandbox.restoreReaderHistoryFilters({
+      toMeOnly: false,
+      hasFilesOnly: false,
+      attachmentKind: "",
+      recipientFilter: "",
+      listFilter: "",
+      listSort: { sortBy: "sender", sortDirection: "asc" },
+    });
+    assert.equal(sandbox.activeFolderSortOverride, true);
+    sandbox.state.folderId = "INBOX";
+    sandbox.syncMailListSortForCurrentView();
+    assert.deepEqual(plain(sandbox.state.listSort), { sortBy: "subject", sortDirection: "asc" });
+    assert.equal(sandbox.activeFolderSortOverride, false);
+  });
+
+  await check("Renaming a folder and recreating a new folder with the old name does not collide across providerIds", async () => {
+    const accounts = makeFixtureAccounts();
+    const { sandbox, storage } = createHarness({}, accounts);
+
+    // Save sort override on acct-helpdesk / Resolved (providerId = prov-hd-resolved).
+    sandbox.state.accountId = "acct-helpdesk";
+    sandbox.state.folderId = "Resolved";
+    sandbox.syncMailListSortForCurrentView();
+    await sandbox.changeMailListSort("subject");
+    sandbox.rememberCurrentFolderSort();
+    assert.deepEqual(plain(sandbox.state.listSort), { sortBy: "subject", sortDirection: "asc" });
+
+    // Simulate server rename of prov-hd-resolved -> Resolved-Old AND creation of a new folder named Resolved (prov-hd-resolved-new).
+    const renamedAccounts = makeFixtureAccounts();
+    renamedAccounts[0].folders.primary = [
+      { id: "INBOX", name: "Inbox", providerId: "prov-hd-inbox" },
+      { id: "Resolved-Old", name: "Resolved-Old", providerId: "prov-hd-resolved" },
+      { id: "Resolved", name: "Resolved", providerId: "prov-hd-resolved-new" },
+    ];
+    const next = createHarness(storage.dump(), renamedAccounts);
+
+    // Visiting the new Resolved (prov-hd-resolved-new) MUST NOT inherit prov-hd-resolved's sort.
+    next.sandbox.state.accountId = "acct-helpdesk";
+    next.sandbox.state.folderId = "Resolved";
+    next.sandbox.syncMailListSortForCurrentView();
+    assert.deepEqual(plain(next.sandbox.state.listSort), { sortBy: "date", sortDirection: "desc" });
+    assert.equal(next.elements.get("folder-sort-indicator").hidden, true);
+
+    // Saving and then clearing a sort on the new Resolved (prov-hd-resolved-new) MUST NOT overwrite or clear prov-hd-resolved.
+    await next.sandbox.changeMailListSort("recipient");
+    next.sandbox.rememberCurrentFolderSort();
+    assert.deepEqual(plain(next.sandbox.state.listSort), { sortBy: "recipient", sortDirection: "asc" });
+    await next.sandbox.clearCurrentFolderSort();
+    assert.deepEqual(plain(next.sandbox.state.listSort), { sortBy: "date", sortDirection: "desc" });
+
+    // Visiting Resolved-Old (prov-hd-resolved) STILL applies its original sort (subject asc) and migrates folderId.
+    next.sandbox.state.folderId = "Resolved-Old";
+    next.sandbox.syncMailListSortForCurrentView();
+    assert.deepEqual(plain(next.sandbox.state.listSort), { sortBy: "subject", sortDirection: "asc" });
+    const saved = next.sandbox.readFolderListSorts().find((e) => e.providerId === "prov-hd-resolved");
+    assert.equal(saved.folderId, "Resolved-Old");
   });
 
   console.log(`\nALL ${passed} CHECKS PASSED.`);
