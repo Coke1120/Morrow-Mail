@@ -103,7 +103,7 @@ function setupFixture(t, { withOutlook = false } = {}) {
       }
       if (channel === 'mail:grantRules') {
         if (payload.accountId === 'ol') ctl.outlookGranted = true;
-        return { ok: true };
+        return { api: true };
       }
       if (channel === 'mail:saveInboxRule') {
         ctl.saveCalls.push(payload);
