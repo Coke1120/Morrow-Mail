@@ -7732,6 +7732,7 @@ fn run_background_body_fill_batch<E: PlatformEffects, F: Fn() -> bool>(
         }
     });
     core.notify_event_wake();
+    let _active_guard = ActiveSpokeGuard::enter(&core.active_spokes);
     core.release_cached_db_for_write();
 
     let opts = BodyFetchOptions {
@@ -15394,7 +15395,7 @@ mod bg_body_2_tests {
             let db = Connection::open(dir.join(super::super::MAIL_DB)).unwrap();
             db.execute_batch(
                 "INSERT INTO accounts (id, email, username, profile, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, delimiter, auth_kind, mail_transport)
-                 VALUES ('acct-im', 'a@ex.test', 'a@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap');
+                 VALUES ('acct-im', 'r14-w1b-race@ex.test', 'r14-w1b-race@ex.test', 'custom', '127.0.0.1', 993, 0, '127.0.0.1', 587, 0, '/', 'password', 'imap');
                  INSERT INTO folders (account_id, path, name, well_known, uid_validity)
                  VALUES ('acct-im', 'INBOX', 'Inbox', 'inbox', 77);",
             )
@@ -15425,13 +15426,26 @@ mod bg_body_2_tests {
                 let _ = s.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
                 let _ = s.flush();
                 let mut line = String::new();
+                let mut is_target_account = false;
                 while reader.read_line(&mut line).unwrap_or(0) > 0 {
                     let cmd = line.trim_end_matches(['\r', '\n']);
                     let mut parts = cmd.splitn(2, ' ');
                     let tag = parts.next().unwrap_or("");
                     let upper = parts.next().unwrap_or("").to_ascii_uppercase();
                     if upper.starts_with("LOGIN ") {
-                        let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                        // Reject foreign parallel test accounts redirected by process-global MORROW_MAIL_TEST_LOOPBACK_JSON.
+                        if cmd.contains("r14-w1b-race@ex.test") {
+                            is_target_account = true;
+                            let _ = s.write_all(format!("{tag} OK LOGIN\r\n").as_bytes());
+                        } else {
+                            let _ = s.write_all(format!("{tag} NO wrong account\r\n").as_bytes());
+                            let _ = s.flush();
+                            break;
+                        }
+                    } else if !is_target_account {
+                        let _ = s.write_all(format!("{tag} NO not logged in\r\n").as_bytes());
+                        let _ = s.flush();
+                        break;
                     } else if upper.starts_with("SELECT ") {
                         let _ = s.write_all(
                             format!(
