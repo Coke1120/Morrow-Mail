@@ -144,11 +144,18 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
       }
     }, title);
   });
+  async function closePreservingSelection() {
+    const motion = typeof window !== "undefined" ? window.morrowMotion : null;
+    if (motion?.closeModal) await motion.closeModal(dialog);
+    else if (dialog.open) dialog.close();
+    if (!dialog.open) {
+      const target = !opener.hidden && !opener.disabled ? opener : document.getElementById("reader");
+      target?.focus?.();
+    }
+  }
   back.addEventListener("click", () => {
     if (!review) {
-      const motion = typeof window !== "undefined" ? window.morrowMotion : null;
-      if (motion?.closeModal) void motion.closeModal(dialog);
-      else if (dialog.open) dialog.close();
+      void closePreservingSelection();
       return;
     }
     return run(async () => {
@@ -194,7 +201,10 @@ window.morrowAttachmentSaveList = { mount({ call, notify, formatDate }) {
   dialog.addEventListener("cancel", event => {
     event.preventDefault();
     if (saveRequest) cancelSave();
-    else if (!busy) dismiss();
+    else if (!busy) {
+      if (results) void dismiss();
+      else void closePreservingSelection();
+    }
   }, true);
   return {
     add(email, file) {
