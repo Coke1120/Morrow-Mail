@@ -38,6 +38,17 @@ button:active:not(:disabled) {
   transition-duration: 70ms;
 }
 button:disabled { opacity: .65; cursor: default; }
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid CanvasText;
+  outline: 2px solid AccentColor;
+  outline-offset: 2px;
+}
+#stage:focus-visible {
+  outline: 2px solid CanvasText;
+  outline: 2px solid AccentColor;
+  outline-offset: -2px;
+}
 #status { flex-basis: 100%; margin: 0; }
 #status:empty { display: none; }
 .pdf-preview-controls,
