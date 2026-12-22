@@ -968,9 +968,6 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
 
     fn get(&self, key: &SecretKey) -> Result<Option<VaultRecord>, StoreError> {
         verify_safe_existing_dir(&self.dir)?;
-        if self.legacy_filename_fallback && read_valid_tombstone(&self.dir, &self.service, key)? {
-            return Ok(None);
-        }
         let v2_name = key.dpapi_filename_for(&self.service);
         if let Some(sealed) = read_regular_secret_bytes(&self.dir, &v2_name)? {
             let plaintext = self
@@ -979,6 +976,9 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
             return decode_utf8_record(plaintext).map(Some);
         }
         if !self.legacy_filename_fallback {
+            return Ok(None);
+        }
+        if read_valid_tombstone(&self.dir, &self.service, key)? {
             return Ok(None);
         }
         let Some(legacy_name) = key.legacy_dpapi_filename_for(&self.service) else {
@@ -1049,19 +1049,23 @@ impl<C: SealCodec> SecretStore for FileSecretStore<C> {
                 let tomb_bytes = encode_tombstone(&self.service, key.account());
                 write_atomic_secret_file(&self.dir, &tomb_name, &tomb_bytes)?;
             }
-            if had_v2 {
-                let _ = remove_file_if_present(&v2_path, "Unable to delete sealed secret file")?;
-            }
-            return Ok(!already_tombstoned);
+            let removed_v2 = if had_v2 {
+                remove_file_if_present(&v2_path, "Unable to delete sealed secret file")?
+            } else {
+                false
+            };
+            return Ok(removed_v2 || !already_tombstoned);
         }
 
-        if had_v2 {
-            let _ = remove_file_if_present(&v2_path, "Unable to delete sealed secret file")?;
-        }
+        let removed_v2 = if had_v2 {
+            remove_file_if_present(&v2_path, "Unable to delete sealed secret file")?
+        } else {
+            false
+        };
         if tomb_entry_exists {
             let _ = remove_file_if_present(&tomb_path, "Unable to delete legacy secret tombstone")?;
         }
-        Ok(!already_tombstoned && (had_v2 || tomb_entry_exists))
+        Ok(removed_v2 || (!already_tombstoned && tomb_entry_exists))
     }
 }
 
@@ -1792,12 +1796,13 @@ mod tests {
     }
 
     #[test]
-    fn file_store_tombstone_wins_over_interrupted_v2() {
-        // T7: simultaneous valid v2 file + valid tombstone -> Tombstone-Wins (Ok(None)).
+    fn file_store_v2_wins_over_residual_tombstone() {
+        // T7: simultaneous valid v2 file + valid tombstone -> v2 takes priority;
+        // tombstone only blocks legacy fallback once v2 is absent.
         let dir = tempfile::tempdir().unwrap();
         let store =
             FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
-        let key = SecretKey::new("t7:crashed-delete".into()).unwrap();
+        let key = SecretKey::new("t7:crashed-set".into()).unwrap();
         let legacy_path = dir.path().join(key.legacy_dpapi_filename().unwrap());
         write_fixture_file(&legacy_path, &SyntheticXorCodec.seal(b"legacy-t7").unwrap());
 
@@ -1806,15 +1811,20 @@ mod tests {
         assert!(!tomb_name.starts_with("v2-"));
         assert!(tomb_name.starts_with(".v2-") && tomb_name.ends_with(".tombstone"));
 
-        let v2_sealed = SyntheticXorCodec.seal(b"stale-v2-t7").unwrap();
+        let v2_sealed = SyntheticXorCodec.seal(b"active-v2-t7").unwrap();
         write_atomic_secret_file(dir.path(), &v2_name, &v2_sealed).unwrap();
         let tomb_bytes = encode_tombstone(SERVICE, key.account());
         write_atomic_secret_file(dir.path(), &tomb_name, &tomb_bytes).unwrap();
 
-        assert!(store.get(&key).unwrap().is_none());
+        assert_eq!(
+            store.get(&key).unwrap().unwrap().as_storage(),
+            "active-v2-t7"
+        );
         assert!(!store.migrate_legacy(&key).unwrap());
-        assert!(!store.delete(&key).unwrap());
+        assert!(store.delete(&key).unwrap());
         assert!(!dir.path().join(&v2_name).exists());
+        assert!(store.get(&key).unwrap().is_none());
+        assert!(!store.delete(&key).unwrap());
 
         // Re-seed simultaneous state and verify `set` clears tombstone cleanly.
         write_atomic_secret_file(dir.path(), &v2_name, &v2_sealed).unwrap();
@@ -1823,6 +1833,46 @@ mod tests {
             .unwrap();
         assert!(!dir.path().join(&tomb_name).exists());
         assert_eq!(store.get(&key).unwrap().unwrap().as_storage(), "fresh-t7");
+    }
+
+    #[test]
+    fn file_store_v2_takes_priority_over_residual_tombstone_on_get_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            FileSecretStore::open_or_create(dir.path(), SERVICE, SyntheticXorCodec).unwrap();
+        let key = SecretKey::new("readded:user@example.com".into()).unwrap();
+        let legacy_path = dir.path().join(key.legacy_dpapi_filename().unwrap());
+        let legacy_blob = SyntheticXorCodec.seal(b"legacy-secret").unwrap();
+        write_fixture_file(&legacy_path, &legacy_blob);
+
+        // Delete legacy account -> writes tombstone and hides legacy.
+        assert!(store.delete(&key).unwrap());
+        assert!(store.get(&key).unwrap().is_none());
+
+        // Re-add account, then simulate crash / AV lock leaving tombstone behind alongside v2.
+        store
+            .set(&key, &VaultRecord::from_storage("new-v2-secret".into()))
+            .unwrap();
+        let tomb_name = key.dpapi_tombstone_filename_for(SERVICE);
+        let tomb_bytes = encode_tombstone(SERVICE, key.account());
+        write_atomic_secret_file(dir.path(), &tomb_name, &tomb_bytes).unwrap();
+
+        // v2 must remain readable despite residual tombstone.
+        assert_eq!(
+            store.get(&key).unwrap().unwrap().as_storage(),
+            "new-v2-secret"
+        );
+        // Deleting the active v2 secret must report true.
+        assert!(store.delete(&key).unwrap());
+        // After deleting v2, tombstone still blocks fallback to legacy.
+        assert!(store.get(&key).unwrap().is_none());
+        // Deleting again with no v2 present returns false.
+        assert!(!store.delete(&key).unwrap());
+        // Legacy file remains untouched.
+        assert_eq!(
+            fs::read(&legacy_path).unwrap().as_slice(),
+            legacy_blob.as_slice()
+        );
     }
 
     #[cfg(unix)]
