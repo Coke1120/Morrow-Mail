@@ -1,0 +1,6 @@
+[
+  "unread-folders-sidebar",
+  "Unread folders sidebar mode",
+  "Mail",
+  "Toggle Unread folders in the sidebar with the mouse or keyboard to show only folders with downloaded unread mail, folders whose unread count is unknown (marked separately from zero), the currently selected folder, and every parent folder needed to keep their hierarchy visible. Uses only local cached counts without starting a sync or changing the open message, and offers Show all folders to return to the full tree."
+]
