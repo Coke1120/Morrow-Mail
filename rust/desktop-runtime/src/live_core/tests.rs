@@ -16334,7 +16334,6 @@ fn instant_open_s3_inbox_sync_warms_up_to_four_before_secondary_folders() {
     };
     use std::time::Duration;
 
-    morrow_mail_engine::transport::set_online(true);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let _loopback_guard = acquire_action_loopback_guard(port);
@@ -16544,7 +16543,6 @@ fn instant_open_s3_list_from_cache_scope_switch_debounces_wake_and_respects_offl
     };
     use std::time::Duration;
 
-    morrow_mail_engine::transport::set_online(true);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let _loopback_guard = acquire_action_loopback_guard(port);
@@ -16666,7 +16664,7 @@ fn instant_open_s3_list_from_cache_scope_switch_debounces_wake_and_respects_offl
     });
 
     // 4. After >= 400 ms, switching scope wakes again.
-    std::thread::sleep(Duration::from_millis(420));
+    std::thread::sleep(Duration::from_millis(450));
     let _ = core.reply(
         Window::Main,
         &json!({
@@ -16680,7 +16678,6 @@ fn instant_open_s3_list_from_cache_scope_switch_debounces_wake_and_respects_offl
         assert_eq!(bg.next_body_fill_at_ms, 0);
     });
 
-    morrow_mail_engine::transport::set_online(true);
     stop.store(true, Ordering::SeqCst);
     srv.join().unwrap();
 }
@@ -16695,7 +16692,6 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
     };
     use std::time::Duration;
 
-    morrow_mail_engine::transport::set_online(true);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let _loopback_guard = acquire_action_loopback_guard(port);
@@ -16705,6 +16701,8 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
     let warmup_started_srv = Arc::clone(&warmup_started);
     let fg_entered = Arc::new(AtomicBool::new(false));
     let fg_entered_srv = Arc::clone(&fg_entered);
+    let bg_done = Arc::new(AtomicBool::new(false));
+    let bg_done_srv = Arc::clone(&bg_done);
     let bg_fetches = Arc::new(AtomicUsize::new(0));
     let bg_fetches_srv = Arc::clone(&bg_fetches);
     let archive_synced = Arc::new(AtomicBool::new(false));
@@ -16718,11 +16716,12 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
                     let stop_conn = Arc::clone(&stop_srv);
                     let warmup_started_c = Arc::clone(&warmup_started_srv);
                     let fg_entered_c = Arc::clone(&fg_entered_srv);
+                    let bg_done_c = Arc::clone(&bg_done_srv);
                     let bg_fetches_c = Arc::clone(&bg_fetches_srv);
                     let archive_synced_c = Arc::clone(&archive_synced_srv);
                     std::thread::spawn(move || {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                         let mut rd = BufReader::new(stream.try_clone().unwrap());
                         let mut wr = stream;
                         let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n");
@@ -16792,16 +16791,24 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
                                     warmup_started_c.store(true, Ordering::SeqCst);
                                     // Hold the 1st warmup item until foreground mail:openEmail is actively fetching (so should_yield() is true when item 1 returns).
                                     let wait_deadline =
-                                        std::time::Instant::now() + Duration::from_millis(800);
+                                        std::time::Instant::now() + Duration::from_secs(5);
                                     while !fg_entered_c.load(Ordering::SeqCst)
+                                        && !stop_conn.load(Ordering::SeqCst)
                                         && std::time::Instant::now() < wait_deadline
                                     {
                                         std::thread::sleep(Duration::from_millis(5));
                                     }
                                 } else {
                                     fg_entered_c.store(true, Ordering::SeqCst);
-                                    // Keep foreground open active briefly so bg micro-warmup observes should_yield() immediately after item 1.
-                                    std::thread::sleep(Duration::from_millis(80));
+                                    // Keep foreground open active until bg_handle finishes yielding after item 1, avoiding scheduler-dependent races on slow CI runners.
+                                    let wait_deadline =
+                                        std::time::Instant::now() + Duration::from_secs(5);
+                                    while !bg_done_c.load(Ordering::SeqCst)
+                                        && !stop_conn.load(Ordering::SeqCst)
+                                        && std::time::Instant::now() < wait_deadline
+                                    {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
                                 }
                                 let raw = format!(
                                     "From: Alice <alice@example.test>\r\n\
@@ -16870,14 +16877,16 @@ fn instant_open_s3_foreground_open_preempts_and_yields_micro_warmup() {
     });
 
     let bg_core = Arc::clone(&core);
+    let bg_done_bg = Arc::clone(&bg_done);
     let bg_handle = std::thread::spawn(move || {
         let _ = super::handlers::run_background_sync_tick(&bg_core);
+        bg_done_bg.store(true, Ordering::SeqCst);
     });
 
     // Wait until post-INBOX micro-warmup begins (before Archive is synced).
     let wait_start = std::time::Instant::now();
     while !warmup_started.load(Ordering::SeqCst)
-        && wait_start.elapsed() < Duration::from_secs(3)
+        && wait_start.elapsed() < Duration::from_secs(10)
     {
         std::thread::sleep(Duration::from_millis(10));
     }
