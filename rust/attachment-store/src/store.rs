@@ -1934,11 +1934,10 @@ pub fn handle_open_attachment_externally(
     let selected = files
         .first()
         .ok_or_else(|| err("not-found", "That attachment is no longer available."))?;
-    let filename = payload
+    let filename = selected
         .get("filename")
         .and_then(Value::as_str)
-        .or_else(|| selected.get("filename").and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or("attachment");
 
     let bytes = resolve_file_bytes(&rt, Some(&c), &snap, selected, FILE_BYTES, false)?;
@@ -2729,11 +2728,13 @@ pub fn handle_cancel_attachment_request(
 
 /// Build a filesystem-safe, bounded temp-filename suffix for external attachment open.
 ///
-/// Trims trailing `.` and whitespace after `.take(120)` truncation so neither source names
-/// nor names truncated onto `.` or `' '` create Windows-invalid path segments, falling back
-/// to `"attachment"` when trimming leaves an empty string.
+/// Preserves the original extension when truncating names longer than 120 characters by
+/// splitting stem and extension before bounding the stem, and trims trailing `.` and
+/// whitespace so neither source names nor truncated stems create Windows-invalid path
+/// segments, falling back to `"attachment"` when empty.
 pub fn external_open_safe_suffix(raw_name: &str) -> String {
-    let safe_suffix: String = raw_name
+    const MAX_LEN: usize = 120;
+    let sanitized: String = raw_name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric()
@@ -2744,13 +2745,40 @@ pub fn external_open_safe_suffix(raw_name: &str) -> String {
                 '_'
             }
         })
-        .take(120)
         .collect();
-    let trimmed = safe_suffix.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let trimmed = sanitized.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     if trimmed.is_empty() {
+        return "attachment".to_string();
+    }
+    if trimmed.len() <= MAX_LEN {
+        return trimmed.to_string();
+    }
+
+    if let Some(dot_idx) = trimmed.rfind('.') {
+        let ext = &trimmed[dot_idx..];
+        let ext_valid = dot_idx > 0
+            && ext.len() > 1
+            && ext.len() < MAX_LEN
+            && !ext[1..].chars().any(char::is_whitespace);
+        if ext_valid {
+            let max_stem_len = MAX_LEN - ext.len();
+            let raw_stem = &trimmed[..dot_idx];
+            let stem_slice = &raw_stem[..raw_stem.len().min(max_stem_len)];
+            let clean_stem = stem_slice.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+            let final_stem = if clean_stem.is_empty() {
+                &"attachment"[.."attachment".len().min(max_stem_len)]
+            } else {
+                clean_stem
+            };
+            return format!("{final_stem}{ext}");
+        }
+    }
+
+    let truncated = trimmed[..MAX_LEN].trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if truncated.is_empty() {
         "attachment".to_string()
     } else {
-        trimmed.to_string()
+        truncated.to_string()
     }
 }
 
@@ -3003,13 +3031,22 @@ mod tests {
         assert_eq!(external_open_safe_suffix(". . "), "attachment");
 
         let space_at_120 = format!("{} tail.pdf", "a".repeat(119));
-        assert_eq!(external_open_safe_suffix(&space_at_120), "a".repeat(119));
+        assert_eq!(
+            external_open_safe_suffix(&space_at_120),
+            format!("{}.pdf", "a".repeat(116))
+        );
 
         let dot_at_120 = format!("{}.pdf", "a".repeat(119));
-        assert_eq!(external_open_safe_suffix(&dot_at_120), "a".repeat(119));
+        assert_eq!(
+            external_open_safe_suffix(&dot_at_120),
+            format!("{}.pdf", "a".repeat(116))
+        );
 
         let all_dots_to_120 = format!("{}report.pdf", ".".repeat(120));
-        assert_eq!(external_open_safe_suffix(&all_dots_to_120), "attachment");
+        assert_eq!(
+            external_open_safe_suffix(&all_dots_to_120),
+            "attachment.pdf"
+        );
 
         let dir = TempDirGuard::new("open-suffix");
         let db = Connection::open(dir.0.join("mail.sqlite")).unwrap();
@@ -3044,7 +3081,7 @@ mod tests {
         };
         for (att_id, expected_end) in [
             ("att-trail", "-invoice.pdf"),
-            ("att-120-dot", &format!("-{}", "a".repeat(119))),
+            ("att-120-dot", &format!("-{}.pdf", "a".repeat(116))),
             ("att-only-dots", "-attachment"),
         ] {
             let res = handle_open_attachment_externally(
@@ -3846,5 +3883,122 @@ mod tests {
             clipped_emoji.len()
         );
         assert!(clipped_emoji.ends_with(".png"), "lost ext: {clipped_emoji}");
+    }
+
+    #[test]
+    fn handle_open_attachment_externally_ignores_ipc_payload_filename_override() {
+        let dir = TempDirGuard::new("open-ignore-payload-filename");
+        let db = Connection::open(dir.0.join("mail.sqlite")).unwrap();
+        let attachments = json!([
+            { "id": "att-cmd", "filename": "script.command", "mimeType": "application/octet-stream", "size": 5, "storageUrl": "local:b1" },
+            { "id": "att-empty", "filename": "", "mimeType": "application/octet-stream", "size": 5, "storageUrl": "local:b1" }
+        ])
+        .to_string();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, created_at INTEGER, auth_kind TEXT, mail_transport TEXT, gmail_generation INTEGER, username TEXT, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             INSERT INTO accounts VALUES ('acct-1', 1000, 'password', 'imap', 0, 'ada', 'imap.invalid', 993, 1);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT, folder_path TEXT, subject TEXT, from_addr TEXT, date_iso TEXT, attachments_json TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES ('msg-1', 'acct-1', 'INBOX', 'Subj', 'Ada <ada@example.invalid>', '2026-07-10T10:00:00Z', ?1)",
+            [attachments],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blobs VALUES ('b1', 'script.command', 'application/octet-stream', ?1)",
+            [b"hello".as_slice()],
+        )
+        .unwrap();
+        drop(db);
+
+        let temp_open = dir.0.join("open-tmp");
+        let mut host = OpenTestHost {
+            profile: dir.0.clone(),
+        };
+
+        // Forged IPC payload.filename must not overwrite DB extension.
+        let res_cmd = handle_open_attachment_externally(
+            &mut host,
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "msg-1",
+                "attachmentId": "att-cmd",
+                "filename": "harmless.txt",
+                "tempDir": &temp_open,
+            }),
+        )
+        .unwrap();
+        let leaf_cmd = PathBuf::from(res_cmd["path"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            leaf_cmd.ends_with("-script.command"),
+            "DB filename must win over IPC payload.filename, got {leaf_cmd}"
+        );
+
+        // Empty DB filename must fall back to safe default, not IPC payload.filename.
+        let res_empty = handle_open_attachment_externally(
+            &mut host,
+            &json!({
+                "accountId": "acct-1",
+                "emailId": "msg-1",
+                "attachmentId": "att-empty",
+                "filename": "spoofed.command",
+                "tempDir": &temp_open,
+            }),
+        )
+        .unwrap();
+        let leaf_empty = PathBuf::from(res_empty["path"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            leaf_empty.ends_with("-attachment"),
+            "empty DB filename must fall back to attachment, got {leaf_empty}"
+        );
+    }
+
+    #[test]
+    fn external_open_safe_suffix_preserves_extension_and_handles_boundaries() {
+        let long_pdf = format!("{}.pdf", "a".repeat(119));
+        let res_pdf = external_open_safe_suffix(&long_pdf);
+        assert_eq!(res_pdf, format!("{}.pdf", "a".repeat(116)));
+        assert!(res_pdf.len() <= 120);
+
+        let multi_dot_cmd = format!("{}.pdf.command", "a".repeat(116));
+        let res_cmd = external_open_safe_suffix(&multi_dot_cmd);
+        assert_eq!(res_cmd, format!("{}.command", "a".repeat(112)));
+        assert!(res_cmd.len() <= 120);
+
+        let all_dots_pdf = format!("{}report.pdf", ".".repeat(120));
+        assert_eq!(external_open_safe_suffix(&all_dots_pdf), "attachment.pdf");
+
+        let overlong_ext = format!("report.{}", "x".repeat(130));
+        let res_overlong = external_open_safe_suffix(&overlong_ext);
+        assert_eq!(res_overlong.len(), 120);
+        assert!(res_overlong.starts_with("report."));
+        assert!(!res_overlong.ends_with(['.', ' ']));
+
+        let no_ext = "a".repeat(150);
+        assert_eq!(external_open_safe_suffix(&no_ext), "a".repeat(120));
+
+        let dotfile_no_ext = format!(".{}", "a".repeat(130));
+        assert_eq!(
+            external_open_safe_suffix(&dotfile_no_ext),
+            format!(".{}", "a".repeat(119))
+        );
+
+        let dot_space_no_ext = format!("{}. tail", "a".repeat(119));
+        assert_eq!(
+            external_open_safe_suffix(&dot_space_no_ext),
+            "a".repeat(119)
+        );
     }
 }
