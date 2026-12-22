@@ -1,12 +1,18 @@
 const statusNode = document.getElementById("status");
 const baseUrl = document.getElementById("baseUrl");
 const model = document.getElementById("model");
+const modelOptions = document.getElementById("model-options");
 const apiKey = document.getElementById("apiKey");
+const saveBtn = document.getElementById("save");
+const fetchBtn = document.getElementById("fetch");
+const testBtn = document.getElementById("test");
 const bridge = window.aiSetup;
 let operation = 0;
 let viewRevision = 0;
 let editRevision = 0;
 let saveBusy = false;
+let fetchBusy = false;
+let testBusy = false;
 let savedBaseline = null;
 const changed = () => {
   editRevision++;
@@ -63,13 +69,28 @@ for (const field of [baseUrl, model, apiKey]) {
   field.addEventListener("input", changed);
   field.addEventListener("change", changed);
 }
+function populateModelOptions(rawModels) {
+  const seen = new Set();
+  const nodes = [];
+  for (const raw of Array.isArray(rawModels) ? rawModels : []) {
+    const id = typeof raw === "string" ? raw.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const option = document.createElement("option");
+    option.value = id;
+    nodes.push(option);
+  }
+  if (modelOptions) modelOptions.replaceChildren(...nodes);
+  return nodes.length;
+}
 async function saveConnection() {
   if (saveBusy) return;
   const input = draft(), owner = ++operation, view = viewRevision;
   const payload = window.morrowChatgptSettings.connectionSaveInput(input, savedBaseline);
   saveBusy = true;
   syncConnectionState();
-  document.getElementById("save").disabled = true;
+  saveBtn.disabled = true;
+  saveBtn.setAttribute("aria-busy", "true");
   statusNode.textContent = "Saving…";
   try {
     const saved = await bridge.save(payload);
@@ -90,13 +111,18 @@ async function saveConnection() {
     if (owner === operation && view === viewRevision) statusNode.textContent = error.message || "Could not save AI settings.";
   } finally {
     saveBusy = false;
-    document.getElementById("save").disabled = false;
+    saveBtn.disabled = false;
+    saveBtn.removeAttribute("aria-busy");
     syncConnectionState();
   }
 }
-document.getElementById("save").onclick = saveConnection;
-document.getElementById("fetch").onclick = async () => {
+saveBtn.onclick = saveConnection;
+fetchBtn.onclick = async () => {
+  if (fetchBusy) return;
   const input = draft(), owner = ++operation, view = viewRevision, context = accountSettings.context();
+  fetchBusy = true;
+  fetchBtn.disabled = true;
+  fetchBtn.setAttribute("aria-busy", "true");
   statusNode.textContent = "Fetching models…";
   try {
     if (input.authMode === "chatgpt") {
@@ -106,14 +132,31 @@ document.getElementById("fetch").onclick = async () => {
       }
     } else {
       const result = await bridge.listModels(input);
-      if (current(owner, view, input, context)) statusNode.textContent = result.ok ? `Available model ids: ${result.models.join(", ")}` : result.message;
+      if (current(owner, view, input, context)) {
+        if (result.ok) {
+          const count = populateModelOptions(result.models);
+          statusNode.textContent = count
+            ? `Fetched ${count} ${count === 1 ? "model" : "models"}. Choose one or type a model id.`
+            : "No models were returned for this endpoint. Type a model id.";
+        } else {
+          statusNode.textContent = result.message;
+        }
+      }
     }
   } catch (error) {
     if (current(owner, view, input, context)) statusNode.textContent = error.message || "Could not fetch models.";
+  } finally {
+    fetchBusy = false;
+    fetchBtn.disabled = false;
+    fetchBtn.removeAttribute("aria-busy");
   }
 };
-document.getElementById("test").onclick = async () => {
+testBtn.onclick = async () => {
+  if (testBusy) return;
   const input = draft(), owner = ++operation, view = viewRevision, context = accountSettings.context();
+  testBusy = true;
+  testBtn.disabled = true;
+  testBtn.setAttribute("aria-busy", "true");
   statusNode.textContent = "Checking the saved connection…";
   try {
     const result = await bridge.test({ ...input, ...(input.authMode === "chatgpt" ? { accountId: accountSettings.accountId() } : {}) });
@@ -122,6 +165,10 @@ document.getElementById("test").onclick = async () => {
   } catch (error) {
     if (current(owner, view, input, context)) statusNode.textContent = error.message || "AI setup failed.";
     else if (owner === operation && view === viewRevision) statusNode.textContent = "Settings changed. Test the current settings again.";
+  } finally {
+    testBusy = false;
+    testBtn.disabled = false;
+    testBtn.removeAttribute("aria-busy");
   }
 };
 window.addEventListener("pagehide", () => {
