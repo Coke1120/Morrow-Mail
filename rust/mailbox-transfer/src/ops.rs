@@ -207,6 +207,41 @@ fn recovered_folder_profiles() -> &'static Mutex<HashSet<PathBuf>> {
     RECOVERED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+fn recovered_copy_journals() -> &'static Mutex<HashSet<PathBuf>> {
+    static RECOVERED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    RECOVERED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn inflight_copy_keys() -> &'static Mutex<HashSet<(PathBuf, String)>> {
+    static INFLIGHT: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InflightCopyGuard {
+    key: (PathBuf, String),
+}
+
+impl InflightCopyGuard {
+    fn try_acquire(db_path: &Path, copy_key: &str) -> Option<Self> {
+        let canonical = fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+        let key = (canonical, copy_key.to_string());
+        let mut guard = inflight_copy_keys().lock().unwrap();
+        if guard.insert(key.clone()) {
+            Some(Self { key })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for InflightCopyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = inflight_copy_keys().lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -892,6 +927,83 @@ fn resolve_google_secret_standalone(
         ));
     }
     Ok(parsed)
+}
+
+struct GmailTransferAuth<'a> {
+    profile_dir: &'a Path,
+    account_id: &'a str,
+    is_dest: bool,
+    overrides: &'a TestLoopbackEndpoints,
+    read_secret: &'a dyn Fn(&str) -> Result<Option<String>, String>,
+    base: String,
+    token: String,
+}
+
+impl<'a> GmailTransferAuth<'a> {
+    fn open(
+        profile_dir: &'a Path,
+        account_id: &'a str,
+        is_dest: bool,
+        overrides: &'a TestLoopbackEndpoints,
+        read_secret: &'a dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<Self, OpError> {
+        let secret =
+            resolve_google_secret_standalone(profile_dir, read_secret, account_id, false, None)?;
+        check_google_secret_binding(profile_dir, &secret)?;
+        let base = resolve_transfer_gmail_base(&secret, is_dest, overrides)?;
+        let token = secret.access_token.unwrap_or_default();
+        Ok(Self {
+            profile_dir,
+            account_id,
+            is_dest,
+            overrides,
+            read_secret,
+            base,
+            token,
+        })
+    }
+
+    fn request(&mut self, method: &str, path_and_query: &str, body: Option<&Value>) -> HttpOutcome {
+        let mut res = http_json(
+            method,
+            &format!("{}{}", self.base, path_and_query),
+            &self.token,
+            body,
+        );
+        if res.status == Some(401) {
+            if let Ok(refreshed_secret) = resolve_google_secret_standalone(
+                self.profile_dir,
+                self.read_secret,
+                self.account_id,
+                true,
+                Some(&self.token),
+            ) {
+                let refreshed_tok = refreshed_secret
+                    .access_token
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_owned();
+                if !refreshed_tok.is_empty()
+                    && refreshed_tok != self.token
+                    && check_google_secret_binding(self.profile_dir, &refreshed_secret).is_ok()
+                {
+                    if let Ok(next_base) =
+                        resolve_transfer_gmail_base(&refreshed_secret, self.is_dest, self.overrides)
+                    {
+                        self.base = next_base;
+                        self.token = refreshed_tok;
+                        res = http_json(
+                            method,
+                            &format!("{}{}", self.base, path_and_query),
+                            &self.token,
+                            body,
+                        );
+                    }
+                }
+            }
+        }
+        res
+    }
 }
 
 fn provider_of(account: &AccountRow) -> &'static str {
@@ -4179,7 +4291,7 @@ fn process_due_folder_deletions(
     read_secret: &dyn Fn(&str) -> Result<Option<String>, String>,
     bg_provider: Option<&Arc<dyn FolderSecretProvider>>,
     emit: &mut dyn FnMut(&str, Value),
-) -> Result<(), OpError> {
+) -> Result<bool, OpError> {
     let journal = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
     let ops = list_folder_ops_raw(&journal, account_id)?;
     let now = now_ms();
@@ -4274,7 +4386,7 @@ fn process_due_folder_deletions(
             json!({ "accountId": account_id }),
         );
     }
-    Ok(())
+    Ok(deleted_any)
 }
 
 pub fn handle_folder_management(
@@ -4325,7 +4437,7 @@ pub fn handle_folder_management_with_secret_provider(
     let owner_digest = sha256_hex(account.id.as_bytes());
 
     if action == "list" {
-        let folders = load_folders(&mail_db, &account.id)?;
+        let mut folders = load_folders(&mail_db, &account.id)?;
         let pending_writes: i64 = if table_exists(&mail_db, "mail_actions") {
             mail_db
                 .query_row(
@@ -4347,14 +4459,22 @@ pub fn handle_folder_management_with_secret_provider(
         let (recovery_available, recovery_error, ops) = match journal_res {
             Ok(j) => {
                 drop(j);
-                let _ = process_due_folder_deletions(
+                let deleted_any = process_due_folder_deletions(
                     profile_dir,
                     &account.id,
                     expected_epoch,
                     read_secret,
                     bg_provider.as_ref(),
                     emit,
-                );
+                )
+                .unwrap_or(false);
+                if deleted_any {
+                    if let Ok(reloaded_db) = open_rw_sqlite(&profile_dir.join("mail.sqlite")) {
+                        if let Ok(reloaded) = load_folders(&reloaded_db, &account.id) {
+                            folders = reloaded;
+                        }
+                    }
+                }
                 let j2 = open_folder_journal(&profile_dir.join("folder-recovery.sqlite"))?;
                 let list = list_folder_ops_raw(&j2, &account.id)?;
                 (true, Value::Null, list)
@@ -4438,7 +4558,7 @@ pub fn handle_folder_management_with_secret_provider(
         "operations" => {
             drop(mail_db);
             drop(journal);
-            process_due_folder_deletions(
+            let _ = process_due_folder_deletions(
                 profile_dir,
                 &account.id,
                 expected_epoch,
@@ -4975,14 +5095,57 @@ pub fn handle_folder_management_with_secret_provider(
             drop(mail_db);
 
             if backend == Backend::Gmail {
-                let secret = read_provider_secret(read_secret, &account.id, "google")?;
-                let base = resolve_provider_base("google", &secret)?;
-                let res = http_json(
-                    "POST",
-                    &format!("{base}/labels"),
-                    secret.access_token.as_deref().unwrap_or(""),
-                    Some(&json!({ "name": target })),
-                );
+                let resolve_label_secret = |force_refresh: bool, failed_tok: Option<&str>| -> Result<ProviderSecret, OpError> {
+                    if let Some(ref provider) = bg_provider {
+                        let raw = provider.resolve_google_secret_json(
+                            &account.id,
+                            force_refresh,
+                            failed_tok,
+                        )?;
+                        serde_json::from_str::<ProviderSecret>(&raw).map_err(|_| {
+                            OpError::new(
+                                "oauth_missing",
+                                "Reconnect this account to authorize provider folder and label operations.",
+                            )
+                        })
+                    } else {
+                        resolve_google_secret_standalone(
+                            profile_dir,
+                            read_secret,
+                            &account.id,
+                            force_refresh,
+                            failed_tok,
+                        )
+                    }
+                };
+                let secret = resolve_label_secret(false, None)?;
+                let mut base = resolve_provider_base("google", &secret)?;
+                let mut token = secret.access_token.as_deref().unwrap_or("").to_owned();
+                let label_body = json!({ "name": target });
+                let mut res = http_json("POST", &format!("{base}/labels"), &token, Some(&label_body));
+                if res.status == Some(401) {
+                    if let Ok(refreshed_secret) = resolve_label_secret(true, Some(&token)) {
+                        let refreshed_tok = refreshed_secret
+                            .access_token
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_owned();
+                        if !refreshed_tok.is_empty() && refreshed_tok != token {
+                            if let Ok(next_base) =
+                                resolve_provider_base("google", &refreshed_secret)
+                            {
+                                base = next_base;
+                                token = refreshed_tok;
+                                res = http_json(
+                                    "POST",
+                                    &format!("{base}/labels"),
+                                    &token,
+                                    Some(&label_body),
+                                );
+                            }
+                        }
+                    }
+                }
                 if !res.status.is_some_and(|s| (200..300).contains(&s)) {
                     return Err(OpError::new(
                         "PROVIDER_ERROR",
@@ -5189,6 +5352,58 @@ fn decode_move_receipt_row(
     Ok((phase, attempt, v))
 }
 
+fn ensure_copy_journal_recovered(
+    copy_db_path: &Path,
+    copy_conn: &Connection,
+) -> Result<(), OpError> {
+    let key = fs::canonicalize(copy_db_path).unwrap_or_else(|_| copy_db_path.to_path_buf());
+    let mut guard = recovered_copy_journals().lock().unwrap();
+    if !guard.contains(&key) {
+        recover_interrupted_transfers(copy_conn, None)?;
+        guard.insert(key);
+    }
+    Ok(())
+}
+
+fn recover_interrupted_moves(move_conn: &Connection) -> Result<(), OpError> {
+    let ts = now_ms();
+    let mut stmt = move_conn
+        .prepare("SELECT id, source_key, phase, body, sha FROM mailbox_moves")
+        .map_err(|_| OpError::new("move_recovery", "Move recovery scan failed."))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|_| OpError::new("move_recovery", "Move recovery scan failed."))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| OpError::new("move_recovery", "Move recovery scan failed."))?;
+    for (id, source_key, phase, body, sha) in rows {
+        let (cur_phase, _attempt, mut v) =
+            decode_move_receipt_row(&id, &source_key, &phase, &body, &sha)?;
+        let next = cur_phase.on_restart();
+        if next != cur_phase {
+            let next_str = move_phase_to_str(next);
+            v["phase"] = json!(next_str);
+            v["updatedAt"] = json!(ts);
+            let enc = v.to_string();
+            let dig = sha256_hex(enc.as_bytes());
+            move_conn
+                .execute(
+                    "UPDATE mailbox_moves SET phase = ?1, updated_at = ?2, body = ?3, sha = ?4 WHERE id = ?5",
+                    params![next_str, ts, enc, dig, id],
+                )
+                .map_err(|_| OpError::new("move_recovery", "Move recovery update failed."))?;
+        }
+    }
+    Ok(())
+}
+
 /// Recover interrupted in-flight transfers before allowing new Copy/Move actions.
 /// Prepared or unverified intents escalate cleanly to `unknown` / `source_unknown` so they NEVER auto-replay.
 fn recover_interrupted_transfers(
@@ -5235,40 +5450,7 @@ fn recover_interrupted_transfers(
         }
     }
     if let Some(mconn) = move_conn {
-        let mut stmt = mconn
-            .prepare("SELECT id, source_key, phase, body, sha FROM mailbox_moves")
-            .map_err(|_| OpError::new("move_recovery", "Move recovery scan failed."))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })
-            .map_err(|_| OpError::new("move_recovery", "Move recovery scan failed."))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| OpError::new("move_recovery", "Move recovery scan failed."))?;
-        for (id, source_key, phase, body, sha) in rows {
-            let (cur_phase, _attempt, mut v) =
-                decode_move_receipt_row(&id, &source_key, &phase, &body, &sha)?;
-            let next = cur_phase.on_restart();
-            if next != cur_phase {
-                let next_str = move_phase_to_str(next);
-                v["phase"] = json!(next_str);
-                v["updatedAt"] = json!(ts);
-                let enc = v.to_string();
-                let dig = sha256_hex(enc.as_bytes());
-                mconn
-                    .execute(
-                        "UPDATE mailbox_moves SET phase = ?1, updated_at = ?2, body = ?3, sha = ?4 WHERE id = ?5",
-                        params![next_str, ts, enc, dig, id],
-                    )
-                    .map_err(|_| OpError::new("move_recovery", "Move recovery update failed."))?;
-            }
-        }
+        recover_interrupted_moves(mconn)?;
     }
     Ok(())
 }
@@ -6733,8 +6915,7 @@ fn cached_gmail_dest_label_id(
 fn resolve_gmail_dest_label_id(
     cached_label_id: Option<&str>,
     dest_folder_id: &str,
-    dest_base: &str,
-    dest_token: &str,
+    dest_auth: &mut GmailTransferAuth<'_>,
 ) -> Option<String> {
     if dest_folder_id.eq_ignore_ascii_case("INBOX") {
         return Some("INBOX".to_string());
@@ -6742,7 +6923,7 @@ fn resolve_gmail_dest_label_id(
     if let Some(pid) = cached_label_id.filter(|s| !s.is_empty()) {
         return Some(pid.to_string());
     }
-    let res = http_json("GET", &format!("{dest_base}/labels"), dest_token, None);
+    let res = dest_auth.request("GET", "/labels", None);
     if res.status.is_some_and(|s| (200..300).contains(&s)) {
         if let Some(arr) = extract_folders_array(res.body.as_ref()) {
             for item in arr {
@@ -6760,8 +6941,7 @@ fn resolve_gmail_dest_label_id(
 fn resolve_gmail_source_label_id(
     folders: &[FolderRow],
     msg: &MessageRow,
-    src_base: &str,
-    src_token: &str,
+    src_auth: &mut GmailTransferAuth<'_>,
 ) -> Result<String, String> {
     let folder = folders.iter().find(|f| f.path == msg.folder_path);
     let wk = folder.map(|f| f.well_known.as_str()).unwrap_or("");
@@ -6778,7 +6958,7 @@ fn resolve_gmail_source_label_id(
     if msg.folder_path.eq_ignore_ascii_case("INBOX") {
         return Ok("INBOX".to_string());
     }
-    let res = http_json("GET", &format!("{src_base}/labels"), src_token, None);
+    let res = src_auth.request("GET", "/labels", None);
     if res.status.is_some_and(|s| (200..300).contains(&s)) {
         if let Some(arr) = extract_folders_array(res.body.as_ref()) {
             for item in arr {
@@ -6851,8 +7031,9 @@ pub fn handle_cross_mailbox_copy_with_transport(
 ) -> Result<Value, OpError> {
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
     let mail_db = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
-    let copy_db = open_copy_journal(&profile_dir.join("copy-recovery.sqlite"))?;
-    recover_interrupted_transfers(&copy_db, None)?;
+    let copy_db_path = profile_dir.join("copy-recovery.sqlite");
+    let copy_db = open_copy_journal(&copy_db_path)?;
+    ensure_copy_journal_recovered(&copy_db_path, &copy_db)?;
 
     match action {
         "destinations" => {
@@ -7354,7 +7535,17 @@ pub fn handle_cross_mailbox_copy_with_transport(
                 None => None,
             };
 
-            match CopyPhase::action(existing_phase, verify_existing) {
+            let inflight_guard = InflightCopyGuard::try_acquire(&copy_db_path, &copy_key);
+            // A leftover `Prepared` receipt when no copy for this `copy_key` is currently in flight
+            // came from a preflight failure before any provider upload; treat it as `NotUploaded`.
+            let effective_phase = match existing_phase {
+                Some(CopyPhase::Prepared) if inflight_guard.is_some() => {
+                    Some(CopyPhase::NotUploaded)
+                }
+                other => other,
+            };
+
+            match CopyPhase::action(effective_phase, verify_existing) {
                 CopyAction::ReportUnknown => {
                     return Ok(json!({
                         "status": "unknown",
@@ -7390,8 +7581,23 @@ pub fn handle_cross_mailbox_copy_with_transport(
                         true,
                     );
                 }
-                CopyAction::Prepare => {}
+                CopyAction::Prepare => {
+                    if inflight_guard.is_none() {
+                        return Ok(json!({
+                            "status": "unknown",
+                            "receiptId": existing.as_ref().map(|e| e.0.as_str()).unwrap_or(""),
+                            "phase": "prepared",
+                            "sourceRetained": true,
+                            "destination": {
+                                "accountId": ticket.dest_account_id,
+                                "folderId": ticket.dest_folder_id,
+                            },
+                            "detail": "A copy for this message and destination is already in progress.",
+                        }));
+                    }
+                }
             }
+            let _inflight_guard = inflight_guard;
 
             let receipt_id = existing
                 .as_ref()
@@ -7439,18 +7645,20 @@ pub fn handle_cross_mailbox_copy_with_transport(
             let mut use_mock_http = imap_uses_legacy_mock_http(&dest_acc, read_secret);
 
             if dest_acc.mail_transport == "gmail_api" {
-                let dest_secret = read_provider_secret(read_secret, &dest_acc.id, "google")?;
-                check_google_secret_binding(profile_dir, &dest_secret)?;
-                let dest_base = resolve_transfer_gmail_base(&dest_secret, true, &overrides)?;
-                let dest_token = dest_secret.access_token.as_deref().unwrap_or("");
-                if gmail_uses_legacy_mock_endpoints(&dest_acc, &dest_base) {
+                let mut dest_auth = GmailTransferAuth::open(
+                    profile_dir,
+                    &dest_acc.id,
+                    true,
+                    &overrides,
+                    read_secret,
+                )?;
+                if gmail_uses_legacy_mock_endpoints(&dest_acc, &dest_auth.base) {
                     use_mock_http = true;
                 } else {
                     let dest_label_id = resolve_gmail_dest_label_id(
                         dest_label_hint.as_deref(),
                         &ticket.dest_folder_id,
-                        &dest_base,
-                        dest_token,
+                        &mut dest_auth,
                     )
                     .ok_or_else(|| {
                         OpError::new(
@@ -7480,18 +7688,19 @@ pub fn handle_cross_mailbox_copy_with_transport(
                         now_ms(),
                         &receipt_body,
                     )?;
-                    let up_res = http_json(
+                    let up_res = dest_auth.request(
                         "POST",
-                        &format!("{dest_base}/messages/import?internalDateSource=dateHeader"),
-                        dest_token,
+                        "/messages/import?internalDateSource=dateHeader",
                         Some(&import_payload),
                     );
-                    let import_rejected = up_res.status.is_some_and(|s| (400..500).contains(&s))
+                    let import_rejected = up_res
+                        .status
+                        .is_some_and(|s| (400..500).contains(&s) && s != 408)
                         && up_res
                             .body
                             .as_ref()
                             .and_then(|b| b.get("operationIssued").and_then(Value::as_bool))
-                            == Some(false);
+                            != Some(true);
                     if !up_res.status.is_some_and(|s| (200..300).contains(&s)) {
                         let next_phase = copy_failure(up_res.issued, Some(false), import_rejected);
                         save_copy_receipt(
@@ -7840,16 +8049,19 @@ fn fetch_source_raw_bytes(
                     "Gmail message identifier is missing; sync the folder first.",
                 ));
             }
-            let src_secret = read_provider_secret(read_secret, &src_acc.id, "google")?;
-            check_google_secret_binding(profile_dir, &src_secret)?;
-            let src_base = resolve_transfer_gmail_base(&src_secret, false, overrides)?;
-            let res = http_json(
+            let mut src_auth = GmailTransferAuth::open(
+                profile_dir,
+                &src_acc.id,
+                false,
+                overrides,
+                read_secret,
+            )?;
+            let res = src_auth.request(
                 "GET",
                 &format!(
-                    "{src_base}/messages/{}?format=raw",
+                    "/messages/{}?format=raw",
                     percent_encode_segment(src_gmail_id)
                 ),
-                src_secret.access_token.as_deref().unwrap_or(""),
                 None,
             );
             if !res.status.is_some_and(|s| (200..300).contains(&s)) {
@@ -8051,11 +8263,14 @@ fn readback_and_verify_copy(
             return mark_unknown(&detail);
         }
     } else if dest_acc.mail_transport == "gmail_api" {
-        let dest_secret = read_provider_secret(read_secret, &dest_acc.id, "google")?;
-        check_google_secret_binding(profile_dir, &dest_secret)?;
-        let dest_base = resolve_transfer_gmail_base(&dest_secret, true, &overrides)?;
-        let dest_token = dest_secret.access_token.as_deref().unwrap_or("");
-        if gmail_uses_legacy_mock_endpoints(dest_acc, &dest_base) {
+        let mut dest_auth = GmailTransferAuth::open(
+            profile_dir,
+            &dest_acc.id,
+            true,
+            &overrides,
+            read_secret,
+        )?;
+        if gmail_uses_legacy_mock_endpoints(dest_acc, &dest_auth.base) {
             return verify_mock_http_readback(
                 copy_db,
                 receipt_id,
@@ -8063,8 +8278,8 @@ fn readback_and_verify_copy(
                 expected_sha,
                 expected_unread,
                 expected_starred,
-                &dest_base,
-                dest_token,
+                &dest_auth.base,
+                &dest_auth.token,
                 is_reused,
             );
         }
@@ -8076,12 +8291,7 @@ fn readback_and_verify_copy(
             return mark_unknown("Missing destination Gmail message ID.");
         }
         let enc_id = percent_encode_segment(dest_id);
-        let raw_res = http_json(
-            "GET",
-            &format!("{dest_base}/messages/{enc_id}?format=raw"),
-            dest_token,
-            None,
-        );
+        let raw_res = dest_auth.request("GET", &format!("/messages/{enc_id}?format=raw"), None);
         let Some(raw_json) = raw_res
             .body
             .filter(|_| raw_res.status.is_some_and(|s| (200..300).contains(&s)))
@@ -8132,10 +8342,9 @@ fn readback_and_verify_copy(
             );
         }
 
-        let meta_res = http_json(
+        let meta_res = dest_auth.request(
             "GET",
-            &format!("{dest_base}/messages/{enc_id}?format=metadata"),
-            dest_token,
+            &format!("/messages/{enc_id}?format=metadata"),
             None,
         );
         let Some(meta_json) = meta_res
@@ -8153,7 +8362,7 @@ fn readback_and_verify_copy(
             .as_str()
             .map(str::to_string)
             .or_else(|| {
-                resolve_gmail_dest_label_id(dest_label_hint, dest_folder_id, &dest_base, dest_token)
+                resolve_gmail_dest_label_id(dest_label_hint, dest_folder_id, &mut dest_auth)
             });
         let has_dest_label = expected_label
             .as_deref()
@@ -8652,9 +8861,11 @@ pub fn handle_cross_mailbox_move_with_transport(
 ) -> Result<Value, OpError> {
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
     let mail_db = open_rw_sqlite(&profile_dir.join("mail.sqlite"))?;
-    let copy_db = open_copy_journal(&profile_dir.join("copy-recovery.sqlite"))?;
+    let copy_db_path = profile_dir.join("copy-recovery.sqlite");
+    let copy_db = open_copy_journal(&copy_db_path)?;
     let move_db = open_move_journal(&profile_dir.join("move-recovery.sqlite"))?;
-    recover_interrupted_transfers(&copy_db, Some(&move_db))?;
+    ensure_copy_journal_recovered(&copy_db_path, &copy_db)?;
+    recover_interrupted_moves(&move_db)?;
 
     match action {
         "capabilities" => Ok(evaluate_move_capabilities(
@@ -8679,6 +8890,18 @@ pub fn handle_cross_mailbox_move_with_transport(
                 .get("destinationAccountId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| OpError::new("move_review", "Choose a destination mailbox."))?;
+            if let Some(owner_acc) = payload
+                .get("destinationOwner")
+                .and_then(|o| o.get("accountId"))
+                .and_then(Value::as_str)
+            {
+                if owner_acc != dest_acc_id {
+                    return Err(OpError::new(
+                        "move_conflict",
+                        "Destination mailbox ownership changed.",
+                    ));
+                }
+            }
             let dest_folder_id = payload
                 .get("folderId")
                 .or_else(|| payload.get("destinationFolderId"))
@@ -8708,6 +8931,16 @@ pub fn handle_cross_mailbox_move_with_transport(
                         "Destination folder is no longer available.",
                     )
                 })?;
+            let dest_backend = if dest_acc.mail_transport == "gmail_api" {
+                Backend::Gmail
+            } else {
+                Backend::Imap
+            };
+            let perm_reason =
+                destination_permission(&folder_model_for_dest(dest_folder), dest_backend);
+            if !perm_reason.is_empty() {
+                return Err(OpError::new("move_unsupported", perm_reason));
+            }
             let resolved_dest_folder_id = &dest_folder.path;
             let dest_folder_name = &dest_folder.name;
 
@@ -8736,6 +8969,12 @@ pub fn handle_cross_mailbox_move_with_transport(
                 }
                 let src_acc = load_account(&mail_db, &msg.account_id)?
                     .ok_or_else(|| OpError::new("move_review", "Source account not found."))?;
+                if src_acc.id == dest_acc.id {
+                    return Err(OpError::new(
+                        "move_unsupported",
+                        "Source and destination cannot be the same mailbox.",
+                    ));
+                }
                 let kind = check_remote_move_source(
                     false,
                     &src_acc.profile,
@@ -9140,10 +9379,13 @@ pub fn handle_cross_mailbox_move_with_transport(
             })?;
 
             if kind == "gmail_api" {
-                let src_secret = read_provider_secret(read_secret, &src_acc.id, "google")?;
-                check_google_secret_binding(profile_dir, &src_secret)?;
-                let src_base = resolve_transfer_gmail_base(&src_secret, false, &overrides)?;
-                let src_token = src_secret.access_token.as_deref().unwrap_or("");
+                let mut src_auth = GmailTransferAuth::open(
+                    profile_dir,
+                    &src_acc.id,
+                    false,
+                    &overrides,
+                    read_secret,
+                )?;
                 let provider_id = src_gmail_id.clone();
                 if provider_id.is_empty() {
                     save_move_receipt(
@@ -9168,7 +9410,7 @@ pub fn handle_cross_mailbox_move_with_transport(
                     }));
                 }
                 let source_label_id =
-                    match resolve_gmail_source_label_id(&src_folders, &msg, &src_base, src_token) {
+                    match resolve_gmail_source_label_id(&src_folders, &msg, &mut src_auth) {
                         Ok(lid) => lid,
                         Err(detail) => {
                             save_move_receipt(
@@ -9205,18 +9447,26 @@ pub fn handle_cross_mailbox_move_with_transport(
                 )?;
 
                 let enc_gid = percent_encode_segment(&provider_id);
-                let mod_res = http_json(
+                let mod_res = src_auth.request(
                     "POST",
-                    &format!("{src_base}/messages/{enc_gid}/modify"),
-                    src_token,
+                    &format!("/messages/{enc_gid}/modify"),
                     Some(&json!({ "removeLabelIds": [source_label_id] })),
                 );
                 if !mod_res.status.is_some_and(|s| (200..300).contains(&s)) {
-                    let issued_false = mod_res
+                    let explicit_issued = mod_res
                         .body
                         .as_ref()
                         .and_then(|b| b.get("operationIssued").and_then(Value::as_bool));
-                    let phase = move_failure(mod_res.issued, false, issued_false)
+                    let deterministic_reject = mod_res
+                        .status
+                        .is_some_and(|s| (400..500).contains(&s) && s != 408)
+                        && explicit_issued != Some(true);
+                    let operation_issued = if deterministic_reject {
+                        Some(false)
+                    } else {
+                        explicit_issued
+                    };
+                    let phase = move_failure(mod_res.issued, false, operation_issued)
                         .unwrap_or(MovePhase::SourceUnknown);
                     save_move_receipt(
                         &move_db,
@@ -9256,10 +9506,9 @@ pub fn handle_cross_mailbox_move_with_transport(
                 }
 
                 // Readback metadata confirmation: source_label_id removed AND NOT moved to TRASH.
-                let meta_res = http_json(
+                let meta_res = src_auth.request(
                     "GET",
-                    &format!("{src_base}/messages/{enc_gid}?format=metadata"),
-                    src_token,
+                    &format!("/messages/{enc_gid}?format=metadata"),
                     None,
                 );
                 let verified_unlabeled = meta_res
@@ -13121,5 +13370,675 @@ mod tests {
         assert_eq!(mode_after.to_ascii_lowercase(), "wal");
         drop(verify);
         let _ = fs::remove_dir_all(&wal_dir);
+    }
+
+    fn spawn_mock_http_server_with_auth(
+        handler: impl Fn(&str, &str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                let mut auth_hdr = String::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0);
+                    } else if lower.starts_with("authorization:") {
+                        if let Some((_, val)) = h.split_once(':') {
+                            auth_hdr = val.trim().to_string();
+                        }
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let target = parts.next().unwrap_or("/");
+                let body_str = String::from_utf8_lossy(&body);
+                let (status, resp) = handler(method, target, &auth_hdr, &body_str);
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        (port, stop, srv)
+    }
+
+    #[test]
+    fn gmail_copy_and_move_4xx_without_operation_issued_stay_retryable_and_refresh_on_401() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-oauth-4xx-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": "cid-test", "client_secret": "csec-test" } })
+                .to_string(),
+        )
+        .unwrap();
+
+        let raw_msg = b"From: alice@example.com\r\nTo: bob@example.com\r\nMessage-ID: <m1@example.com>\r\nDate: Tue, 10 Mar 2026 10:00:00 +0000\r\nSubject: Hi\r\n\r\nHello world\r\n";
+        let raw_b64 = base64_url_encode(raw_msg);
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0, raw_mime BLOB);
+             INSERT INTO accounts VALUES ('src', 'src@example.com', 'src@example.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO accounts VALUES ('dst', 'dst@example.com', 'dst@example.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES ('src', 'INBOX', 'Inbox', 'inbox', 'INBOX'), ('dst', 'Archive', 'Archive', '', 'lbl-arch');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, rfc_message_id, gmail_id, date_iso, unread, starred, is_draft) VALUES ('m1', 'src', 'INBOX', 1, 1, '<m1@example.com>', 'gm-src-1', '2026-03-10T10:00:00Z', 1, 0, 0);",
+        )
+        .unwrap();
+        db.execute("UPDATE messages SET raw_mime = ?1 WHERE id = 'm1'", [raw_msg.as_slice()])
+            .unwrap();
+        drop(db);
+
+        let import_calls = Arc::new(AtomicUsize::new(0));
+        let import_calls_srv = Arc::clone(&import_calls);
+        let modify_calls = Arc::new(AtomicUsize::new(0));
+        let modify_calls_srv = Arc::clone(&modify_calls);
+        let raw_b64_srv = raw_b64.clone();
+
+        let (api_port, api_stop, api_srv) = spawn_mock_http_server_with_auth(
+            move |method, target, auth, _body| {
+                if method == "POST" && target.contains("/messages/import") {
+                    let n = import_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Deterministic 400 from real Gmail (no operationIssued field)
+                        return (
+                            400,
+                            json!({ "error": { "code": 400, "message": "Bad Request" } })
+                                .to_string(),
+                        );
+                    }
+                    if auth == "Bearer expired-dst" {
+                        return (
+                            401,
+                            json!({ "error": { "code": 401, "message": "Invalid Credentials" } })
+                                .to_string(),
+                        );
+                    }
+                    assert_eq!(auth, "Bearer fresh-tok");
+                    return (
+                        200,
+                        json!({ "id": "gm-dst-1", "labelIds": ["lbl-arch", "UNREAD"] }).to_string(),
+                    );
+                }
+                if method == "GET" && target.contains("/messages/gm-dst-1?format=raw") {
+                    if auth == "Bearer expired-dst" {
+                        return (
+                            401,
+                            json!({ "error": { "code": 401, "message": "Invalid Credentials" } })
+                                .to_string(),
+                        );
+                    }
+                    assert_eq!(auth, "Bearer fresh-tok");
+                    return (
+                        200,
+                        json!({
+                            "id": "gm-dst-1",
+                            "raw": raw_b64_srv,
+                            "labelIds": ["lbl-arch", "UNREAD"]
+                        })
+                        .to_string(),
+                    );
+                }
+                if method == "GET" && target.contains("/messages/gm-dst-1?format=metadata") {
+                    assert_eq!(auth, "Bearer fresh-tok");
+                    return (
+                        200,
+                        json!({
+                            "id": "gm-dst-1",
+                            "labelIds": ["lbl-arch", "UNREAD"]
+                        })
+                        .to_string(),
+                    );
+                }
+                if method == "POST" && target.contains("/messages/gm-src-1/modify") {
+                    let n = modify_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Deterministic 403 from real Gmail (no operationIssued field)
+                        return (
+                            403,
+                            json!({ "error": { "code": 403, "message": "Insufficient Permission" } })
+                                .to_string(),
+                        );
+                    }
+                    if auth == "Bearer expired-src" {
+                        return (
+                            401,
+                            json!({ "error": { "code": 401, "message": "Invalid Credentials" } })
+                                .to_string(),
+                        );
+                    }
+                    assert_eq!(auth, "Bearer fresh-tok");
+                    return (200, json!({ "id": "gm-src-1", "labelIds": [] }).to_string());
+                }
+                if method == "GET" && target.contains("/messages/gm-src-1?format=metadata") {
+                    assert_eq!(auth, "Bearer fresh-tok");
+                    return (200, json!({ "id": "gm-src-1", "labelIds": [] }).to_string());
+                }
+                (404, "{}".to_string())
+            },
+        );
+
+        let (tok_port, tok_stop, tok_srv) = spawn_mock_http_server(move |_m, target, _b| {
+            if target == "/token" {
+                (
+                    200,
+                    json!({ "access_token": "fresh-tok", "expires_in": 3600 }).to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+
+        set_test_loopback(Some(json!({ "tokenPort": tok_port })));
+
+        let src_sec = json!({
+            "accessToken": "expired-src",
+            "refreshToken": "rt-src",
+            "apiBaseUrl": format!("http://127.0.0.1:{api_port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let dst_sec = json!({
+            "accessToken": "expired-dst",
+            "refreshToken": "rt-dst",
+            "apiBaseUrl": format!("http://127.0.0.1:{api_port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let read_secret = move |k: &str| {
+            if k.starts_with("src") {
+                Ok(Some(src_sec.clone()))
+            } else if k.starts_with("dst") {
+                Ok(Some(dst_sec.clone()))
+            } else {
+                Ok(None)
+            }
+        };
+
+        let mut transport = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+        let copy_rev = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst",
+                "folderId": "Archive",
+                "items": [{ "emailId": "m1", "accountId": "src" }]
+            }),
+            &read_secret,
+            &mut transport,
+        )
+        .unwrap();
+        let copy_rid = copy_rev["reviewId"].as_str().unwrap().to_string();
+
+        // 1st Copy attempt hits real Gmail 400 (no operationIssued) -> must be copy_rejected + not_uploaded (retryable)
+        let err1 = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({ "action": "copy", "reviewId": copy_rid, "emailId": "m1", "accountId": "src" }),
+            &read_secret,
+            &mut transport,
+        )
+        .unwrap_err();
+        assert_eq!(err1.code, "copy_rejected");
+        let cdb = open_copy_journal(&dir.join("copy-recovery.sqlite")).unwrap();
+        let phase_after_400: String = cdb
+            .query_row("SELECT phase FROM mailbox_copies LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(phase_after_400, "not_uploaded");
+        drop(cdb);
+
+        // 2nd Copy attempt hits 401 -> refreshes token -> succeeds as copied/verified
+        let copy_ok = handle_cross_mailbox_copy_with_transport(
+            &dir,
+            &json!({ "action": "copy", "reviewId": copy_rid, "emailId": "m1", "accountId": "src" }),
+            &read_secret,
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(copy_ok["status"], "copied");
+        assert_eq!(copy_ok["phase"], "verified");
+
+        // Move review
+        let move_rev = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst",
+                "folderId": "Archive",
+                "items": [{ "emailId": "m1", "accountId": "src" }]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap();
+        let move_rid = move_rev["reviewId"].as_str().unwrap().to_string();
+
+        // 1st Move attempt hits real Gmail 403 (no operationIssued) -> must be not_trashed (retryable)
+        let mv1 = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "move",
+                "reviewId": move_rid,
+                "emailId": "m1",
+                "accountId": "src",
+                "confirmed": true
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(mv1["phase"], "not_trashed");
+
+        // 2nd Move attempt hits 401 -> refreshes token -> succeeds as moved/source_trashed
+        let mv2 = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "move",
+                "reviewId": move_rid,
+                "emailId": "m1",
+                "accountId": "src",
+                "confirmed": true
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(mv2["status"], "moved");
+        assert_eq!(mv2["phase"], "source_trashed");
+
+        set_test_loopback(None);
+        api_stop.store(true, Ordering::SeqCst);
+        tok_stop.store(true, Ordering::SeqCst);
+        api_srv.join().unwrap();
+        tok_srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_management_create_gmail_label_refreshes_on_401() {
+        use std::sync::atomic::Ordering;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-label-create-401-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("google-oauth.json"),
+            json!({ "installed": { "client_id": "cid-lbl", "client_secret": "csec-lbl" } })
+                .to_string(),
+        )
+        .unwrap();
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             INSERT INTO accounts VALUES ('g1', 'g@example.com', 'g@example.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);",
+        )
+        .unwrap();
+        drop(db);
+
+        let (api_port, api_stop, api_srv) =
+            spawn_mock_http_server_with_auth(move |method, target, auth, _body| {
+                if method == "POST" && target.ends_with("/labels") {
+                    if auth == "Bearer stale-lbl-tok" {
+                        return (
+                            401,
+                            json!({ "error": { "code": 401, "message": "Invalid Credentials" } })
+                                .to_string(),
+                        );
+                    }
+                    assert_eq!(auth, "Bearer fresh-lbl-tok");
+                    return (
+                        200,
+                        json!({ "id": "lbl-new", "name": "Projects" }).to_string(),
+                    );
+                }
+                (404, "{}".to_string())
+            });
+        let (tok_port, tok_stop, tok_srv) = spawn_mock_http_server(move |_m, target, _b| {
+            if target == "/token" {
+                (
+                    200,
+                    json!({ "access_token": "fresh-lbl-tok", "expires_in": 3600 }).to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+
+        set_test_loopback(Some(json!({ "tokenPort": tok_port })));
+        let sec = json!({
+            "accessToken": "stale-lbl-tok",
+            "refreshToken": "rt-lbl",
+            "apiBaseUrl": format!("http://127.0.0.1:{api_port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let read_secret = move |_k: &str| Ok(Some(sec.clone()));
+
+        let res = handle_folder_management(
+            &dir,
+            &json!({
+                "action": "create",
+                "accountId": "g1",
+                "expectedEpoch": 1,
+                "name": "Projects"
+            }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(res["created"], true);
+        assert_eq!(res["id"], "lbl-new");
+
+        set_test_loopback(None);
+        api_stop.store(true, Ordering::SeqCst);
+        tok_stop.store(true, Ordering::SeqCst);
+        api_srv.join().unwrap();
+        tok_srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_copy_call_does_not_clobber_inflight_unverified_receipt() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir1 = std::env::temp_dir().join(format!("morrow-copy-guard-1-{unique}"));
+        let dir2 = std::env::temp_dir().join(format!("morrow-copy-guard-2-{unique}"));
+        for d in [&dir1, &dir2] {
+            let _ = fs::remove_dir_all(d);
+            fs::create_dir_all(d).unwrap();
+            let db = Connection::open(d.join("mail.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+                 CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+                 INSERT INTO accounts VALUES ('a1', 'a1@example.com', 'a1@example.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);",
+            )
+            .unwrap();
+        }
+
+        let read_secret = |_k: &str| Ok(None);
+        let mut transport = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+
+        // 1. First call on dir1 runs initial recovery guard.
+        let _ = handle_cross_mailbox_copy_with_transport(
+            &dir1,
+            &json!({ "action": "destinations", "sourceAccountId": "a1" }),
+            &read_secret,
+            &mut transport,
+        )
+        .unwrap();
+
+        // 2. Simulate an in-flight copy inserting an Unverified receipt into dir1.
+        let cdb1 = open_copy_journal(&dir1.join("copy-recovery.sqlite")).unwrap();
+        let body1 = json!({ "id": "cp-inflight", "phase": "unverified", "updatedAt": 100 }).to_string();
+        cdb1.execute(
+            "INSERT INTO mailbox_copies (id, copy_key, source_key, destination_key, phase, updated_at, body, sha)
+             VALUES ('cp-inflight', 'ck1', 'sk1', 'dk1', 'unverified', 100, ?1, ?2)",
+            params![body1, sha256_hex(body1.as_bytes())],
+        )
+        .unwrap();
+
+        // 3. Concurrent call on dir1 must NOT clobber in-flight Unverified -> Unknown.
+        let _ = handle_cross_mailbox_copy_with_transport(
+            &dir1,
+            &json!({ "action": "destinations", "sourceAccountId": "a1" }),
+            &read_secret,
+            &mut transport,
+        )
+        .unwrap();
+        let phase1: String = cdb1
+            .query_row("SELECT phase FROM mailbox_copies WHERE id = 'cp-inflight'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(phase1, "unverified");
+        drop(cdb1);
+
+        // 4. Separate dir2 with a pre-existing Unverified row MUST still recover to Unknown on first call.
+        let cdb2 = open_copy_journal(&dir2.join("copy-recovery.sqlite")).unwrap();
+        let body2 = json!({ "id": "cp-crashed", "phase": "unverified", "updatedAt": 100 }).to_string();
+        cdb2.execute(
+            "INSERT INTO mailbox_copies (id, copy_key, source_key, destination_key, phase, updated_at, body, sha)
+             VALUES ('cp-crashed', 'ck2', 'sk2', 'dk2', 'unverified', 100, ?1, ?2)",
+            params![body2, sha256_hex(body2.as_bytes())],
+        )
+        .unwrap();
+        let _ = handle_cross_mailbox_copy_with_transport(
+            &dir2,
+            &json!({ "action": "destinations", "sourceAccountId": "a1" }),
+            &read_secret,
+            &mut transport,
+        )
+        .unwrap();
+        let phase2: String = cdb2
+            .query_row("SELECT phase FROM mailbox_copies WHERE id = 'cp-crashed'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(phase2, "unknown");
+        drop(cdb2);
+
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn folder_management_list_reloads_folders_after_due_gmail_deletion() {
+        use std::sync::atomic::Ordering;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-list-reload-del-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             INSERT INTO accounts VALUES ('g1', 'g@example.com', 'g@example.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES ('g1', 'INBOX', 'Inbox', 'inbox', 'INBOX'), ('g1', 'OldLabel', 'OldLabel', '', 'lbl-old');",
+        )
+        .unwrap();
+        drop(db);
+
+        let (api_port, api_stop, api_srv) = spawn_mock_http_server(move |method, target, _b| {
+            if method == "DELETE" && target.ends_with("/labels/lbl-old") {
+                return (204, String::new());
+            }
+            (404, "{}".to_string())
+        });
+
+        let sec = json!({
+            "accessToken": "tok-del",
+            "apiBaseUrl": format!("http://127.0.0.1:{api_port}/gmail/v1/users/me")
+        })
+        .to_string();
+        let read_secret = move |_k: &str| Ok(Some(sec.clone()));
+
+        // Initialize folder journal recovery first so our due pending op isn't paused as a restart leftover.
+        let _ = handle_folder_management(
+            &dir,
+            &json!({ "action": "list", "accountId": "g1", "expectedEpoch": 1 }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        let journal = open_folder_journal(&dir.join("folder-recovery.sqlite")).unwrap();
+        let op_body = json!({
+            "id": "op-due-1",
+            "accountId": "g1",
+            "sourceId": "lbl-old",
+            "providerId": "lbl-old",
+            "folderPath": "OldLabel",
+            "phase": "pending",
+            "deadlineMs": 1,
+            "updatedAt": 1,
+            "canUndo": true
+        })
+        .to_string();
+        journal
+            .execute(
+                "INSERT INTO folder_operations (id, account_id, source_id, phase, updated_at, body, sha) VALUES ('op-due-1', 'g1', 'lbl-old', 'pending', 1, ?1, ?2)",
+                params![op_body, sha256_hex(op_body.as_bytes())],
+            )
+            .unwrap();
+        drop(journal);
+
+        let list_res = handle_folder_management(
+            &dir,
+            &json!({ "action": "list", "accountId": "g1", "expectedEpoch": 1 }),
+            &read_secret,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let folder_names: Vec<&str> = list_res["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(
+            !folder_names.contains(&"OldLabel"),
+            "deleted label must not appear in returned list: {folder_names:?}"
+        );
+
+        api_stop.store(true, Ordering::SeqCst);
+        api_srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_mailbox_move_review_enforces_destination_permission_owner_and_same_mailbox() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("morrow-move-review-gates-{unique}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let db = Connection::open(dir.join("mail.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT, username TEXT, profile TEXT, auth_kind TEXT, delimiter TEXT, mail_transport TEXT, gmail_generation INTEGER, imap_host TEXT, imap_port INTEGER, imap_tls INTEGER);
+             CREATE TABLE folders (account_id TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, well_known TEXT DEFAULT '', provider_id TEXT DEFAULT '', uid_validity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, path));
+             CREATE TABLE messages (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, folder_path TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, uid_validity INTEGER NOT NULL DEFAULT 1, thread_id TEXT NOT NULL DEFAULT '', rfc_message_id TEXT DEFAULT '', gmail_id TEXT DEFAULT '', subject TEXT DEFAULT '', snippet TEXT DEFAULT '', from_addr TEXT DEFAULT '', date_iso TEXT DEFAULT '', list_sort_ts INTEGER DEFAULT 0, unread INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, draft_pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO accounts VALUES ('src', 'src@example.com', 'src@example.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO accounts VALUES ('dst', 'dst@example.com', 'dst@example.com', 'gmail', 'oauth2', '/', 'gmail_api', 1, 'imap.gmail.com', 993, 1);
+             INSERT INTO folders (account_id, path, name, well_known, provider_id) VALUES
+                 ('src', 'INBOX', 'Inbox', 'inbox', 'INBOX'),
+                 ('src', 'Work', 'Work', '', 'lbl-work'),
+                 ('dst', 'Trash', 'Trash', 'trash', 'TRASH'),
+                 ('dst', 'Archive', 'Archive', '', 'lbl-arch');
+             INSERT INTO messages (id, account_id, folder_path, uid, uid_validity, gmail_id) VALUES ('m1', 'src', 'INBOX', 1, 1, 'gm-1');",
+        )
+        .unwrap();
+        drop(db);
+
+        let read_secret = |_k: &str| Ok(None);
+        let mut transport = PlaintextImapTransport {
+            read_secret: &read_secret,
+        };
+
+        // 1. Mismatched destinationOwner.accountId -> move_conflict
+        let err_owner = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst",
+                "destinationOwner": { "accountId": "other" },
+                "folderId": "Archive",
+                "items": [{ "emailId": "m1", "accountId": "src" }]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap_err();
+        assert_eq!(err_owner.code, "move_conflict");
+
+        // 2. Protected Trash destination folder -> move_unsupported
+        let err_perm = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "dst",
+                "folderId": "Trash",
+                "items": [{ "emailId": "m1", "accountId": "src" }]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap_err();
+        assert_eq!(err_perm.code, "move_unsupported");
+
+        // 3. Same mailbox (src -> src) -> move_unsupported
+        let err_same = handle_cross_mailbox_move_with_transport(
+            &dir,
+            &json!({
+                "action": "review",
+                "destinationAccountId": "src",
+                "folderId": "Work",
+                "items": [{ "emailId": "m1", "accountId": "src" }]
+            }),
+            &read_secret,
+            &mut |_, _| {},
+            &mut transport,
+        )
+        .unwrap_err();
+        assert_eq!(err_same.code, "move_unsupported");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
