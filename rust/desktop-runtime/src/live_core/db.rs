@@ -706,6 +706,21 @@ fn is_sharing_violation(err: &io::Error) -> bool {
     }
 }
 
+fn is_transient_windows_sidecar_open_err(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // On Windows, unlinking a SQLite rollback journal leaves the path in
+        // NTFS DELETE_PENDING briefly, where File::open returns
+        // ERROR_ACCESS_DENIED (PermissionDenied) in addition to ERROR_SHARING_VIOLATION.
+        is_sharing_violation(err) || err.kind() == io::ErrorKind::PermissionDenied
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 pub(crate) fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -778,8 +793,10 @@ fn check_db_sidecars_with_mode_and_opener(
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
                 let transient = !journal
-                    && is_sharing_violation(&err)
-                    && (mode == SidecarMode::LiveSqlite || suffix == "-journal");
+                    && is_transient_windows_sidecar_open_err(&err)
+                    && (suffix == "-journal"
+                        || (mode == SidecarMode::LiveSqlite
+                            && matches!(suffix, "-wal" | "-shm")));
                 return Err((
                     error_envelope(
                         "mail_sidecar",
@@ -805,7 +822,9 @@ fn check_db_sidecars_with_mode_and_opener(
                 if let Err(delete_pending) = verify_path_regular_single_link(&path) {
                     let transient = delete_pending
                         && !journal
-                        && (mode == SidecarMode::LiveSqlite || suffix == "-journal");
+                        && (suffix == "-journal"
+                            || (mode == SidecarMode::LiveSqlite
+                                && matches!(suffix, "-wal" | "-shm")));
                     return Err((
                         error_envelope(
                             "mail_sidecar",
@@ -9534,5 +9553,56 @@ mod exact_sender_tests {
                 "exactSender must perform zero DB writes"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod sidecar_transient_tests {
+    use super::*;
+
+    #[test]
+    fn windows_delete_pending_permission_denied_is_transient_only_for_sqlite_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected_transient = cfg!(windows);
+
+        let open_journal_denied = |_dir: &Path, name: &str| -> io::Result<fs::File> {
+            if name == "mail.sqlite-journal" {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "delete pending",
+                ))
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            }
+        };
+        let (err, transient) = check_db_sidecars_with_mode_and_opener(
+            &open_journal_denied,
+            dir.path(),
+            MAIL_DB,
+            SidecarMode::StrictSynthetic,
+        )
+        .unwrap_err();
+        assert_eq!(err["error"]["code"], "mail_sidecar");
+        assert_eq!(transient, expected_transient);
+
+        let open_live_denied = |_dir: &Path, name: &str| -> io::Result<fs::File> {
+            if name == "mail.sqlite.live" {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "access denied",
+                ))
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            }
+        };
+        let (live_err, live_transient) = check_db_sidecars_with_mode_and_opener(
+            &open_live_denied,
+            dir.path(),
+            MAIL_DB,
+            SidecarMode::LiveSqlite,
+        )
+        .unwrap_err();
+        assert_eq!(live_err["error"]["code"], "mail_sidecar");
+        assert!(!live_transient, ".live sidecar must never be transient");
     }
 }
