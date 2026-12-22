@@ -196,7 +196,11 @@
   }
   function focusAutomaticProcessing() {
     if (disposed || !card) return;
-    card.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    const reducedMotion = Boolean(
+      globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+      || document?.documentElement?.dataset?.reducedMotion === "1"
+    );
+    card.scrollIntoView?.({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
     card.classList.add("is-highlighted");
     clearTimeout(highlightTimer);
     highlightTimer = setTimeout(() => {
