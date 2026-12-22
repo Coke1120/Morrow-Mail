@@ -1,4 +1,4 @@
-use chrono::{Days, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 use regex::Regex;
 use serde::Deserialize;
 use std::sync::LazyLock;
@@ -265,29 +265,28 @@ fn stored_date(date: &str) -> Option<String> {
         base_date
     };
     let date_time = adjusted_date.and_hms_milli_opt(hour % 24, minute, second, millis)?;
-    let original = format!("{} {}{fraction}", &date[..10], &date[11..19]);
+    let formatted_year = if date_time.year() > 9999 {
+        format!("+{:06}", date_time.year())
+    } else {
+        format!("{:04}", date_time.year())
+    };
+    let normalized = format!(
+        "{formatted_year}{}{fraction}",
+        date_time.format("-%m-%d %H:%M:%S")
+    );
     match captures.get(8).map(|value| value.as_str()) {
-        None => Some(format!("{original} (time zone unavailable)")),
-        Some("Z" | "-00:00" | "-0000") => {
-            use chrono::Datelike;
-            let year = date_time.year();
-            let year = if year > 9999 {
-                format!("+{year:06}")
-            } else {
-                format!("{year:04}")
-            };
-            Some(format!(
-                "{year}{}",
-                date_time.format("-%m-%d %H:%M:%S%.3f UTC")
-            ))
-        }
+        None => Some(format!("{normalized} (time zone unavailable)")),
+        Some("Z" | "-00:00" | "-0000") => Some(format!(
+            "{formatted_year}{}",
+            date_time.format("-%m-%d %H:%M:%S%.3f UTC")
+        )),
         Some(offset) => {
             let hours = &offset[1..3];
             let minutes = &offset[offset.len() - 2..];
             if hours > "23" || minutes > "59" {
                 return None;
             }
-            Some(format!("{original} UTC{}{hours}:{minutes}", &offset[..1]))
+            Some(format!("{normalized} UTC{}{hours}:{minutes}", &offset[..1]))
         }
     }
 }
@@ -444,5 +443,55 @@ mod tests {
             stored_date("2024-02-29T24:00:00Z").as_deref(),
             Some("2024-03-01 00:00:00.000 UTC")
         );
+    }
+
+    #[test]
+    fn stored_date_rolls_over_t24_consistently_for_offsets_and_missing_tz() {
+        for (input, expected) in [
+            (
+                "2026-12-31T24:00:00",
+                Some("2027-01-01 00:00:00 (time zone unavailable)"),
+            ),
+            (
+                "2026-12-31T24:00:00.00",
+                Some("2027-01-01 00:00:00.00 (time zone unavailable)"),
+            ),
+            (
+                "2026-12-31T24:00:00+08:00",
+                Some("2027-01-01 00:00:00 UTC+08:00"),
+            ),
+            (
+                "2026-12-31T24:00:00.000-0500",
+                Some("2027-01-01 00:00:00.000 UTC-05:00"),
+            ),
+            (
+                "2024-02-29T24:00:00+08:00",
+                Some("2024-03-01 00:00:00 UTC+08:00"),
+            ),
+            (
+                "9999-12-31T24:00:00+08:00",
+                Some("+010000-01-01 00:00:00 UTC+08:00"),
+            ),
+            (
+                "9999-12-31T24:00:00",
+                Some("+010000-01-01 00:00:00 (time zone unavailable)"),
+            ),
+            (
+                "2026-01-01T01:00:00.01",
+                Some("2026-01-01 01:00:00.01 (time zone unavailable)"),
+            ),
+            (
+                "2026-12-05T09:14:02.001+0800",
+                Some("2026-12-05 09:14:02.001 UTC+08:00"),
+            ),
+            ("2026-12-31T24:00:00.001+08:00", None),
+            ("2026-12-31T24:00:00+24:00", None),
+        ] {
+            assert_eq!(
+                stored_date(input).as_deref(),
+                expected,
+                "unexpected stored_date for {input}"
+            );
+        }
     }
 }
