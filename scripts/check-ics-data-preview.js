@@ -212,6 +212,8 @@ function loadHarness() {
 
   const card3Text = collectText(cards[2]);
   assert.ok(card3Text.includes("All day"));
+  assert.ok(card3Text.includes("All day · Dec 25, 2026"), "RFC 5545 exclusive DTEND=20261226 renders single day");
+  assert.ok(!card3Text.includes("Dec 26, 2026"), "exclusive DTEND must not show next day");
 
   // With onPrepareCalendarEvent: renders button per event and passes exact event + index
   const prepared = [];
@@ -226,6 +228,42 @@ function loadHarness() {
   assert.equal(buttons.length, 3);
   buttons[1].click();
   assert.deepEqual(prepared, [{ uid: "evt-2", index: 1, type: "ics" }]);
+
+  // Multi-day all-day event subtracts 1 day from RFC 5545 exclusive DTEND
+  api.render(
+    {
+      type: "ics",
+      method: "",
+      calendarName: "",
+      total: 1,
+      shortened: false,
+      events: [
+        {
+          uid: "evt-multiday",
+          summary: "Year-End Break",
+          start: { raw: "20261225", iso: "2026-12-25", utc: false, dateOnly: true, tzid: "" },
+          end: { raw: "20261228", iso: "2026-12-28", utc: false, dateOnly: true, tzid: "" },
+          allDay: true,
+          location: "",
+          organizer: "",
+          organizerEmail: "",
+          status: "",
+          description: "",
+          url: "",
+        },
+      ],
+    },
+    status,
+    { timeZone: "Asia/Hong_Kong", locale: "en-US" }
+  );
+  const multiDayCards = collectAll(container, (n) => n.tagName === "ARTICLE");
+  assert.equal(multiDayCards.length, 1);
+  const multiDayText = collectText(multiDayCards[0]);
+  assert.ok(
+    multiDayText.includes("All day · Dec 25, 2026 – Dec 27, 2026"),
+    "multi-day all-day event shows inclusive end date Dec 27, 2026"
+  );
+  assert.ok(!multiDayText.includes("Dec 28, 2026"), "exclusive DTEND=20261228 must not appear");
 
   // Empty ICS file renders friendly empty message
   api.render({ type: "ics", method: "", calendarName: "", events: [], total: 0, shortened: false }, status);

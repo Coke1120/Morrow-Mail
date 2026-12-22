@@ -113,8 +113,24 @@
     if (event.allDay || start.dateOnly) {
       const startText = formatDateOnly(start.iso, locale);
       let primary = `All day · ${startText}`;
-      if (end && end.iso && end.iso !== start.iso) {
-        primary = `All day · ${startText} – ${formatDateOnly(end.iso, locale)}`;
+      if (end && end.iso) {
+        const startParts = parseDateParts(start.iso);
+        const endParts = parseDateParts(end.iso);
+        if (end.dateOnly && startParts && endParts) {
+          const startMs = Date.UTC(startParts.year, startParts.month - 1, startParts.day);
+          const endMs = Date.UTC(endParts.year, endParts.month - 1, endParts.day);
+          if (endMs > startMs) {
+            const inclusiveEndMs = endMs - 86_400_000;
+            if (inclusiveEndMs > startMs) {
+              const inclusiveIso = new Date(inclusiveEndMs).toISOString().slice(0, 10);
+              primary = `All day · ${startText} – ${formatDateOnly(inclusiveIso, locale)}`;
+            }
+          } else if (endMs < startMs) {
+            primary = `All day · ${startText} – ${formatDateOnly(end.iso, locale)}`;
+          }
+        } else if (end.iso !== start.iso) {
+          primary = `All day · ${startText} – ${formatDateOnly(end.iso, locale)}`;
+        }
       }
       return { primary, original: "All-day date (no timezone)" };
     }
