@@ -913,6 +913,45 @@ async function runW23Checks() {
         controls.querySelector('.reader-links-trigger').click();
         assert.deepEqual([...rlDoc.querySelectorAll('#reader-links-dialog li code')].map(n => n.textContent), ['https://example.com']);
         rlWin.morrowReaderLinks.clear();
+
+        // 1b. reader-links: RFC 6068 multiline mailto body (%0D%0A, %0A, %09) succeeds while other Cc/Cf/U+2028/subject newlines stay blocked
+        const mailtoSeeds = [];
+        rlWin.morrow = {
+          async openComposeWindow(seed) {
+            mailtoSeeds.push(JSON.parse(JSON.stringify(seed)));
+            return { ok: true };
+          },
+        };
+        vm.runInContext(fs.readFileSync(path.join(root, '..', 'shared', 'compose-policy.js'), 'utf8'), rlCtx);
+        body.innerHTML = '';
+        for (const href of [
+          'mailto:team@example.com?subject=Hello&body=Line1%0D%0ALine2%0A%09Tab',
+          'mailto:team@example.com?subject=Bad%0ASubject',
+          'mailto:team@example.com?body=Bad%00Null',
+          'mailto:team@example.com?body=Bad%E2%80%AERlo',
+        ]) {
+          const a = rlDoc.createElement('a');
+          a.setAttribute('href', href);
+          a.target = '_blank';
+          a.textContent = 'Mail';
+          a.getClientRects = () => [{ width: 40, height: 14 }];
+          body.append(a);
+        }
+        rlWin.morrowReaderLinks.mount(body, () => true, controls);
+        controls.querySelector('.reader-links-trigger').click();
+        const rlDialog = rlDoc.getElementById('reader-links-dialog');
+        const rlStatus = rlDialog.querySelector('[role="status"]');
+        rlDialog.querySelector('[aria-label="Open link 1"]').click();
+        await new Promise(r => setImmediate(r));
+        assert.deepEqual(mailtoSeeds, [{ kind: 'new', to: 'team@example.com', subject: 'Hello', body: 'Line1\nLine2\n\tTab' }]);
+        assert.equal(rlStatus.textContent, '');
+        for (const idx of [2, 3, 4]) {
+          rlDialog.querySelector(`[aria-label="Open link ${idx}"]`).click();
+          await new Promise(r => setImmediate(r));
+          assert.match(rlStatus.textContent, /Invalid email link/, `mailto link ${idx} must be rejected`);
+        }
+        assert.equal(mailtoSeeds.length, 1);
+        rlWin.morrowReaderLinks.clear();
       } finally {
         rlDom.window.close();
       }
