@@ -5499,6 +5499,18 @@ button.attachment-name:hover { text-decoration: underline; }
   color: var(--muted);
 }
 
+.reader-body-loading {
+  margin: 10px 0 0;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  animation: morrow-fade-in 120ms var(--ease-out);
+}
+
 .body.is-plain { white-space: pre-wrap; }
 
 .body--outgoing {
@@ -8838,6 +8850,7 @@ button:is(.is-syncing, .is-fetching) svg {
   #compose-schedule-tools > :not(summary),
   #compose-preview-recipient-domains > :not(summary),
   .body-pending,
+  .reader-body-loading,
   .mail-view-menu,
   .mail-column-menu,
   .organize-menu,

@@ -325,6 +325,7 @@ let pendingOpenId = "";
 const readerHistory = window.morrowReaderNavigation?.history();
 let readerAttachmentReturn = null;
 let pendingOpenBody = false;
+let pendingMarkRead = null;
 let pendingOpenTimer = null;
 
 function clearPendingOpenTimer() {
@@ -12792,6 +12793,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
   const readerProviderFolders = emailAccount ? providerPayloadFor(emailAccount) : state.providerFolders;
   if (!pendingOpenId && (!emailView || emailView.bodyError || emailView.outbox)) clearShellReaderLocalLink();
   const signature = [emailView, emailView?.htmlBody, emailView?.textBody, emailView?.bodyWarning, emailView?.encodingWarning, emailView?.bodyError,
+    !!emailView?.bodyLoading,
     emailView?.unread, emailView?.isStarred, emailView?.outboxStatus, emailView?.subject, emailView?.from, emailView?.date,
     emailView?.unsubscribe?.kind, emailView?.unsubscribe?.destination, emailView?.unsubscribeChecked,
     state.thread, state.translate, state.prefs.images, state.prefs.snooze,
@@ -12808,6 +12810,7 @@ function renderReader(focus, onlyChanged = false, refreshPosition = false) {
     emailView.bodyWarning ?? null,
     emailView.encodingWarning ?? null,
     emailView.bodyComplete,
+    !!emailView.bodyLoading,
     emailView.outboxStatus ?? null,
     emailView.subject ?? null,
     emailView.from ?? null,
@@ -13140,6 +13143,13 @@ function openReaderLocalTime(email, text) {
 
 function renderBody(pane, email, refresh) {
   const controls = (pane.id === "reader" && pane.querySelector(".reader-summary-actions")) || pane;
+  if (email?.bodyLoading === true && !email?.isDraft && !email?.outbox) {
+    const loading = document.createElement("p");
+    loading.className = "reader-body-loading";
+    loading.setAttribute("role", "status");
+    loading.textContent = "Loading full message…";
+    pane.appendChild(loading);
+  }
   if (email?.bodyWarning || email?.encodingWarning) {
     const warning = document.createElement("p");
     warning.className = "hint"; warning.setAttribute("role", "status"); warning.textContent = [email.bodyWarning, email.encodingWarning].filter(Boolean).join(" ");
@@ -19907,6 +19917,7 @@ function invalidateReaderOpen() {
   openGen += 1;
   pendingOpenId = "";
   pendingOpenBody = false;
+  pendingMarkRead = null;
   const previews = new Set(activeBodyTargets().filter(target => target.peek).map(target => target.identity.key));
   for (const key of bodyNotices.keys()) if (!previews.has(key)) bodyNotices.delete(key);
 }
@@ -19924,6 +19935,7 @@ function abandonOpen(emailId, message) {
   clearPendingOpenTimer();
   pendingOpenId = "";
   pendingOpenBody = false;
+  pendingMarkRead = null;
   const known = listedMessage(emailId) || {};
   state.email = {
     ...known,
@@ -20022,11 +20034,13 @@ function applyCachedBody(email) {
   if (!identity) return;
   noteBody(email, false);
   const body = bodyFields(email, identity);
+  const bodyLoading = email.bodyLoading === true && body.bodyComplete !== true;
   for (const target of activeBodyTargets()) {
     if (target.pending || target.identity.key !== identity.key) continue;
     if ((target.email.bodyEpoch ?? 0) === identity.bodyEpoch && (target.email.bodyVersion || 0) > body.bodyVersion) continue;
     let changed = target.email.htmlBody !== body.htmlBody || target.email.textBody !== body.textBody
-      || target.email.bodyWarning !== body.bodyWarning || target.email.encodingWarning !== body.encodingWarning || target.email.bodyComplete !== body.bodyComplete;
+      || target.email.bodyWarning !== body.bodyWarning || target.email.encodingWarning !== body.encodingWarning
+      || target.email.bodyComplete !== body.bodyComplete || !!target.email.bodyLoading !== bodyLoading;
     const metadata = {};
     for (const field of ["attachments", "hasAttachments", "draftRevision", "draftPending", "from", "fromAddress", "fromDisplayName", "recipientHeaders", "replyTo",
       "to", "cc", "bcc", "subject", "messageId", "inReplyTo", "threadId", "conversationId", "isDraft", "unsubscribe", "unsubscribeChecked", "dsnRedraftAvailable", "headerTimes"]) {
@@ -20035,9 +20049,28 @@ function applyCachedBody(email) {
     changed ||= Object.entries(metadata).some(([field, value]) => JSON.stringify(target.email[field]) !== JSON.stringify(value));
     // Fresh local snapshots preserve body-associated draft/attachment identity.
     // Optimistic action flags stay with their own action-generation guards.
-    const next = { ...target.email, ...metadata, ...body, bodyMetadataVersion: body.bodyVersion };
+    const next = { ...target.email, ...metadata, ...body, bodyLoading, bodyMetadataVersion: body.bodyVersion };
     if (target.peek) { peekEmail = next; if (changed) paintPeek(next); }
-    else { state.email = next; if (changed) renderReader(false, false, true); }
+    else {
+      state.email = next;
+      if (changed) renderReader(false, false, true);
+      if (pendingMarkRead
+          && pendingMarkRead.gen === openGen
+          && pendingMarkRead.id === String(next.id)
+          && (!pendingMarkRead.accountId || pendingMarkRead.accountId === next.accountId)) {
+        if (listedHasBody(next)) {
+          const readGen = pendingMarkRead.gen;
+          pendingMarkRead = null;
+          if (next.unread) {
+            setRead(next, true).catch((error) => {
+              if (readGen === openGen) showStatus("Message opened, but marking it read was not confirmed. Other clients may still show it unread. " + (error.message || String(error)), true);
+            });
+          }
+        } else if (next.bodyLoading !== true) {
+          pendingMarkRead = null;
+        }
+      }
+    }
   }
 }
 
@@ -20130,6 +20163,38 @@ function applyBodyUpdate(payload) {
   const targets = activeBodyTargets().filter(target => target.identity.key === identity.key);
   if (!targets.length) return; // Unopened body updates retain no body or per-message notice.
   if (full) { applyCachedBody(full); return; } // Compatibility with already queued full events.
+  if (incoming.bodyLoading === false) {
+    if (incoming.hasBody !== true && pendingMarkRead
+        && pendingMarkRead.id === identity.id
+        && (!pendingMarkRead.accountId || pendingMarkRead.accountId === identity.accountId)) {
+      pendingMarkRead = null;
+    }
+    let handledFailureOnly = false;
+    for (const target of targets) {
+      if (target.pending) continue;
+      if (incoming.bodyComplete !== true && incoming.hasBody !== true && incoming.bodyWarning) {
+        const next = {
+          ...target.email,
+          bodyLoading: false,
+          bodyComplete: false,
+          bodyWarning: incoming.bodyWarning,
+          bodyVersion: Math.max(target.email.bodyVersion || 0, version),
+        };
+        if (target.peek) { peekEmail = next; paintPeek(next); }
+        else { state.email = next; renderReader(false, false, true); }
+        handledFailureOnly = true;
+      } else if (target.email.bodyLoading === true) {
+        const next = {
+          ...target.email,
+          bodyLoading: false,
+          ...(incoming.bodyWarning ? { bodyWarning: incoming.bodyWarning } : {}),
+        };
+        if (target.peek) { peekEmail = next; paintPeek(next); }
+        else { state.email = next; renderReader(false, false, true); }
+      }
+    }
+    if (handledFailureOnly) return;
+  }
   const previous = bodyNotices.get(identity.key);
   if (!previous || previous.bodyVersion < version) bodyNotices.set(identity.key, { ...identity, bodyVersion: version, attempted: previous?.attempted ?? -1 });
   pumpBodyRefreshes();
@@ -20168,11 +20233,14 @@ function paintReaderPending(email) {
 
 async function openMessage(emailId, focus, full = false, keepUnread = false, navigation = null) {
   checkpointReaderHistory(false);
-  const cacheOnly = !!navigation;
+  const historyNav = !!navigation;
   clearMessageSummary();
   paintMessageSummary(state.email);
   const known = navigation?.source || listedMessage(emailId);
-  const expectedAccountId = known?.accountId || (state.email?.id === emailId ? state.email.accountId : "") || (isReaderWindow() ? state.accountId : "");
+  const knownView = known ? preferBody(known) : null;
+  const expectedAccountId = knownView?.accountId || (state.email?.id === emailId ? state.email.accountId : "") || (isReaderWindow() ? state.accountId : "");
+  const fastCacheOpen = historyNav || (!full && knownView?.bodyComplete === true && !knownView?.isDraft
+    && !!knownView?.accountId && knownView.accountId !== "__morrow_local__");
   if ($("attachment-preview")?.open && !state.composePdfPreview && !attachmentPreviewFromPeek) {
     const nextId = String(emailId);
     const nextAccount = expectedAccountId || "";
@@ -20183,13 +20251,13 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
       closeAttachmentPreview();
     }
   }
-  const openedUnread = !!(known && known.unread);
-  if (known && known.outbox) {
+  const openedUnread = !!(knownView && knownView.unread);
+  if (knownView && knownView.outbox) {
     if (invalidateReaderOpenWasBusy()) renderReader(false);
     const generation = ++openGen;
-    const rows = await call("mail:listScheduled", { id: known.id, accountId: known.accountId });
+    const rows = await call("mail:listScheduled", { id: knownView.id, accountId: knownView.accountId });
     if (generation !== openGen || !state.outbox) return;
-    const row = Array.isArray(rows) && rows.find(item => item.id === known.id);
+    const row = Array.isArray(rows) && rows.find(item => item.id === knownView.id);
     if (!row) { await loadScheduled(); return; }
     state.email = outboxEmails([row])[0];
     state.thread = [];
@@ -20198,6 +20266,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     return;
   }
   clearPendingOpenTimer();
+  pendingMarkRead = null;
   const gen = ++openGen;
   const currentOpen = () => {
     if (gen !== openGen) return false;
@@ -20205,27 +20274,35 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
     clearPendingOpenTimer();
     pendingOpenId = "";
     pendingOpenBody = false;
+    pendingMarkRead = null;
     renderReader(false);
     renderList();
     return false;
   };
   const showing = !!(state.email && String(state.email.id) === String(emailId)
     && (state.email.htmlBody || state.email.textBody));
-  const waitForBody = !cacheOnly && !showing && ((known && known.bodyComplete === false) || !listedHasBody(known));
+  const hasPreview = !!(knownView && !knownView.isDraft && (listedHasBody(knownView) || String(knownView.snippet || "").trim()));
+  const paintedPreview = !fastCacheOpen && !historyNav && !full && !showing && hasPreview;
+  const waitForBody = !historyNav && !showing && !paintedPreview && !fastCacheOpen
+    && ((knownView && knownView.bodyComplete === false) || !listedHasBody(knownView));
   if (state.email?.id !== emailId) {
     window.morrowReaderFind?.clear();
     window.morrowReaderLinks?.clear();
   }
   pendingOpenId = emailId;
   pendingOpenBody = waitForBody;
-  if (waitForBody) {
-    paintReaderPending(known);
-  } else if (!cacheOnly && !showing) {
+  if (paintedPreview) {
+    if (!knownView.threadId || state.email?.threadId !== knownView.threadId) state.thread = [];
+    state.email = { ...knownView, bodyLoading: true };
+    renderReader(focus !== false);
+  } else if (waitForBody) {
+    paintReaderPending(knownView);
+  } else if (!historyNav && !showing) {
     pendingOpenTimer = setTimeout(() => {
       pendingOpenTimer = null;
       if (!currentOpen() || String(pendingOpenId) !== String(emailId)) return;
       pendingOpenBody = true;
-      paintReaderPending(known);
+      paintReaderPending(knownView);
     }, OPEN_SPINNER_DELAY_MS);
   }
   renderList();
@@ -20233,14 +20310,17 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   try {
     const openForReader = !isReaderWindow() && api?.openEmailForReader;
     if (openForReader) shellLocalLinkBound = true;
+    const usePreferCache = !fastCacheOpen && !full && !!knownView && !knownView.isDraft;
     data = await call("mail:openEmail", { emailId, ...(expectedAccountId ? { accountId: expectedAccountId } : {}),
       includeThread: state.prefs.conversation !== false,
       ...(readerHistory && !isReaderWindow() ? { includeReplyParent: true } : {}),
-      ...(cacheOnly ? { cacheOnly: true } : {}), ...(full ? { full: true, retry: true } : {}) }, openForReader);
+      ...(fastCacheOpen ? { cacheOnly: true } : {}),
+      ...(usePreferCache ? { preferCache: true, surface: "reader" } : {}),
+      ...(full ? { full: true, retry: true } : {}) }, openForReader);
   } catch (error) {
     if (!currentOpen()) return;
     clearPendingOpenTimer();
-    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
+    if (historyNav) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, error instanceof Error ? error.message : String(error));
     throw error;
   }
@@ -20249,7 +20329,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   if (!email || String(email.id) !== String(emailId) || (expectedAccountId && email.accountId !== expectedAccountId)) {
     const message = email ? "That message could not be loaded." : "That message is no longer in the mailbox.";
     clearPendingOpenTimer();
-    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
+    if (historyNav) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, message);
     throw Object.assign(new Error(message), { code: "email-gone" });
   }
@@ -20271,7 +20351,7 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   if (email.bodyEpoch != null && !bodyIdentity(email)) {
     const message = "The mailbox connection changed. Reopen the message.";
     clearPendingOpenTimer();
-    if (cacheOnly) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
+    if (historyNav) { pendingOpenId = ""; pendingOpenBody = false; renderList(); }
     else abandonOpen(emailId, message);
     throw new Error(message);
   }
@@ -20279,7 +20359,10 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   pendingOpenId = "";
   pendingOpenBody = false;
   noteBody(email);
-  state.email = preferBody(email);
+  const resolved = preferBody(email);
+  const staleIncomplete = !historyNav && fastCacheOpen && resolved.bodyComplete === false && !resolved.isDraft && !isLocalMail(resolved);
+  const bodyLoading = (email.bodyLoading === true && resolved.bodyComplete !== true) || staleIncomplete;
+  state.email = bodyLoading ? { ...resolved, bodyLoading: true } : { ...resolved, bodyLoading: false };
   state.thread = state.prefs.conversation === false ? [] : threadMembers(fromOpen, listed);
   if (email.accountId) ensureProviderFolders(email.accountId).catch(() => {});
   state.unreadHold = applyUnreadHold(state.unreadHold, {
@@ -20305,10 +20388,39 @@ async function openMessage(emailId, focus, full = false, keepUnread = false, nav
   else if (readerAttachmentReturn?.accountId !== email.accountId || readerAttachmentReturn?.threadId !== email.threadId) {
     readerAttachmentReturn = null;
   }
-  renderReader(focus !== false, false, full);
+  const shouldMarkRead = !!(email.unread && !keepUnread && !historyNav);
+  const deferMarkRead = shouldMarkRead && !listedHasBody(state.email) && state.email.bodyLoading === true;
+  if (deferMarkRead) {
+    pendingMarkRead = { id: String(email.id), accountId: email.accountId || "", gen };
+  }
+  renderReader(focus !== false, false, full || paintedPreview);
   renderList();
   pumpBodyRefreshes();
-  if (!email.unread || keepUnread || cacheOnly) return;
+  if (staleIncomplete) {
+    call("mail:openEmail", {
+      emailId: email.id,
+      ...(email.accountId ? { accountId: email.accountId } : {}),
+      includeThread: false,
+      preferCache: true,
+      surface: "reader",
+    }).then((upgraded) => {
+      if (gen !== openGen) return;
+      const next = upgraded?.email;
+      if (!next || String(next.id) !== String(email.id) || (email.accountId && next.accountId !== email.accountId)) return;
+      if (next.bodyLoading === true && next.bodyComplete !== true) return;
+      noteBody(next);
+      applyCachedBody({ ...next, bodyLoading: false });
+    }).catch((error) => {
+      if (gen !== openGen) return;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (state.email && String(state.email.id) === String(email.id) && state.email.accountId === email.accountId) {
+        if (!listedHasBody(state.email)) pendingMarkRead = null;
+        state.email = { ...state.email, bodyLoading: false, bodyWarning: state.email.bodyWarning || msg };
+        renderReader(false, false, true);
+      }
+    });
+  }
+  if (!shouldMarkRead || deferMarkRead) return;
   try {
     await setRead(email, true);
   } catch (error) {
@@ -24054,7 +24166,7 @@ async function initializeComposeIdentity(fields) {
     context = await call("mail:getComposeContext", contextPayload);
   } catch (error) {
     if ((kind !== "reply" && kind !== "all") || error?.code !== "read" || !fields.sourceMessageId) throw error;
-    await call("mail:openEmail", {
+    const refreshed = await call("mail:openEmail", {
       emailId: fields.sourceMessageId,
       accountId: account.id,
       full: true,
@@ -24062,6 +24174,12 @@ async function initializeComposeIdentity(fields) {
       includeThread: false,
     }).catch(() => null);
     if (session !== state.composeSession || edits !== state.composeInputVersions) return;
+    if (!state.composeMeta.inReplyTo && refreshed?.email?.messageId) {
+      state.composeMeta.inReplyTo = refreshed.email.messageId;
+    }
+    if (!state.composeMeta.threadId && refreshed?.email?.threadId) {
+      state.composeMeta.threadId = refreshed.email.threadId;
+    }
     context = await call("mail:getComposeContext", contextPayload);
   }
   if (session !== state.composeSession || edits !== state.composeInputVersions) return;
@@ -33523,13 +33641,24 @@ function paintPeekPending(messageId) {
 async function peekMessage(messageId, full, scopedAccountId = "") {
   if (!messageId) throw new Error("That message is not in the mailbox.");
   const gen = ++peekGen;
+  const knownRaw = listedMessage(messageId);
+  const known = knownRaw && (!scopedAccountId || knownRaw.accountId === scopedAccountId) ? preferBody(knownRaw) : null;
   pendingPeekId = String(messageId);
-  pendingPeekAccountId = scopedAccountId || (peekEmail?.id === messageId ? peekEmail.accountId : listedMessage(messageId)?.accountId || "");
+  pendingPeekAccountId = scopedAccountId || (peekEmail?.id === messageId ? peekEmail.accountId : known?.accountId || "");
   const accountId = pendingPeekAccountId;
   const dialog = $("agent-peek");
   const wasOpen = !!(dialog && dialog.open && dialog.dataset.closing !== "1");
+  const fastCachePeek = !full && known?.bodyComplete === true && !known?.isDraft
+    && !!known?.accountId && known.accountId !== "__morrow_local__";
+  const hasPreview = !full && !!known && !known.isDraft && (listedHasBody(known) || !!String(known.snippet || "").trim());
   let peekTimer = null;
-  if (full && wasOpen) {
+  if (hasPreview) {
+    const previewEmail = fastCachePeek ? { ...known, bodyLoading: false } : { ...known, bodyLoading: true };
+    peekEmail = previewEmail;
+    $("agent-peek-body")?.removeAttribute("aria-busy");
+    paintPeek(previewEmail);
+    openDialog("agent-peek");
+  } else if (full && wasOpen) {
     paintPeekPending(messageId);
   } else {
     peekTimer = setTimeout(() => {
@@ -33540,14 +33669,25 @@ async function peekMessage(messageId, full, scopedAccountId = "") {
   }
   let data;
   try {
-    data = await call("mail:openEmail", { emailId: messageId, includeThread: false, ...(accountId ? { accountId } : {}), ...(full ? { full: true, retry: true } : {}) });
+    const usePreferCache = !fastCachePeek && !full && !!known && !known.isDraft;
+    data = await call("mail:openEmail", {
+      emailId: messageId,
+      includeThread: false,
+      ...(accountId ? { accountId } : {}),
+      ...(fastCachePeek ? { cacheOnly: true } : {}),
+      ...(usePreferCache ? { preferCache: true, surface: "peek" } : {}),
+      ...(full ? { full: true, retry: true } : {}),
+    });
   } catch (error) {
     if (peekTimer) { clearTimeout(peekTimer); peekTimer = null; }
     if (gen !== peekGen) return;
     pendingPeekId = ""; pendingPeekAccountId = ""; pruneBodyNotices();
     const pane = $("agent-peek-body");
     pane?.removeAttribute("aria-busy");
-    if (!wasOpen && dialog?.open) closeDialog("agent-peek");
+    if (hasPreview && peekEmail && String(peekEmail.id) === String(messageId)) {
+      peekEmail = { ...peekEmail, bodyLoading: false, bodyWarning: error instanceof Error ? error.message : String(error) };
+      paintPeek(peekEmail);
+    } else if (!wasOpen && dialog?.open) closeDialog("agent-peek");
     else if (pane?.querySelector(":scope > .body-pending")) {
       const note = document.createElement("p");
       note.className = "hint error";
@@ -33576,7 +33716,10 @@ async function peekMessage(messageId, full, scopedAccountId = "") {
     throw new Error("That message is no longer available for this mailbox.");
   }
   noteBody(email);
-  peekEmail = preferBody(email);
+  const resolved = preferBody(email);
+  const staleIncomplete = fastCachePeek && resolved.bodyComplete === false && !resolved.isDraft && !isLocalMail(resolved);
+  const bodyLoading = (email.bodyLoading === true && resolved.bodyComplete !== true) || staleIncomplete;
+  peekEmail = bodyLoading ? { ...resolved, bodyLoading: true } : { ...resolved, bodyLoading: false };
   pendingPeekId = ""; pendingPeekAccountId = "";
   const pane = $("agent-peek-body");
   const hadPending = !!pane?.querySelector(":scope > .body-pending");
@@ -33585,6 +33728,29 @@ async function peekMessage(messageId, full, scopedAccountId = "") {
   if (hadPending && pane) motionApi()?.swapContent?.(pane, { y: 3, duration: 0.14 });
   openDialog("agent-peek");
   pumpBodyRefreshes();
+  if (staleIncomplete) {
+    call("mail:openEmail", {
+      emailId: email.id,
+      ...(email.accountId ? { accountId: email.accountId } : {}),
+      includeThread: false,
+      preferCache: true,
+      surface: "peek",
+    }).then((upgraded) => {
+      if (gen !== peekGen) return;
+      const next = upgraded?.email;
+      if (!next || String(next.id) !== String(email.id) || (email.accountId && next.accountId !== email.accountId)) return;
+      if (next.bodyLoading === true && next.bodyComplete !== true) return;
+      noteBody(next);
+      applyCachedBody({ ...next, bodyLoading: false });
+    }).catch((error) => {
+      if (gen !== peekGen) return;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (peekEmail && String(peekEmail.id) === String(email.id) && peekEmail.accountId === email.accountId) {
+        peekEmail = { ...peekEmail, bodyLoading: false, bodyWarning: peekEmail.bodyWarning || msg };
+        paintPeek(peekEmail);
+      }
+    });
+  }
 }
 
 async function openPeekInMail() {
