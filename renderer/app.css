@@ -7371,6 +7371,52 @@ textarea { min-height: 140px; resize: vertical; }
 #search-scope[hidden] { display: none; }
 #list-coverage { margin: 4px 0; }
 #filter-chip { margin: 4px 0; white-space: normal; text-align: left; }
+.attachment-kind-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 2px;
+}
+.attachment-kind-chips[hidden] { display: none; }
+.attachment-kind-chips button.attachment-kind-chip {
+  min-width: 24px;
+  min-height: 24px;
+  height: 26px;
+  padding: 0 10px;
+}
+.attachment-kind-chips button.attachment-kind-chip:focus-visible,
+#list-has-files:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  .attachment-kind-chips button.attachment-kind-chip:focus-visible,
+  #list-has-files:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
+.mail-attachment-match {
+  display: inline-block;
+  max-width: 100%;
+  margin-top: 2px;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--paper);
+  color: var(--ink-mid);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#messages #message-list .mail-attachment-match {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+#messages.compact-list #message-list button.message:has(.mail-attachment-match) { height: auto; }
 .local-filter-action {
   margin: 6px 0 0;
   padding: 4px 8px;
