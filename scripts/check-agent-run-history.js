@@ -283,6 +283,101 @@ async function run() {
     ui.run('startAgentPoll = () => {}; loadAgent = async () => {}; state.email = { id: "m-1", subject: "Board deck review", from: "ceo@example.com" }; showAgent();');
     assert.match(id("agent-scope-pill").textContent, /Scope: Selected mail · Board deck review/);
 
+    // Regression P1: Pending decisions buttons in tools tab (Open source, Recognize this time, Not me, Clear local decision)
+    window.morrowAgentActions = require("../renderer/agent-actions");
+    const peeked = [];
+    ui.context.peeked = peeked;
+    ui.run(`
+      state.view = "agent";
+      state.accounts = [{ id: "ada", email: "ada@example.test", bodyEpoch: 3 }];
+      peekMessage = async (messageId, focus, accountId) => { peeked.push({ messageId, accountId }); };
+      showStatus = (text) => { document.getElementById("agent-status").textContent = text; };
+      paintAgentHome({
+        sections: [
+          { id: "needs-you", name: "Needs You", items: [{ messageId: "sec-1", accountId: "ada", subject: "New sign-in notice", from: "security@example.test", unread: false, folderId: "INBOX" }] },
+        ],
+      });
+      showAgentTab("tools");
+    `);
+    const reviewBtn = (action) => id("agent-review-decisions").querySelector(`button[data-card-action="${action}"]`);
+    assert.ok(reviewBtn("open-source"), "tools tab renders Open source button");
+    reviewBtn("open-source").click();
+    await tick();
+    assert.deepEqual(JSON.parse(JSON.stringify(peeked)), [{ messageId: "sec-1", accountId: "ada" }], "tools tab Open source opens message");
+    reviewBtn("recognize").click();
+    await tick();
+    assert.ok(reviewBtn("clear-decision"), "tools tab Recognize this time updates card and reveals Clear local decision");
+    assert.match(id("agent-review-decisions").textContent, /Recognized this time/);
+    reviewBtn("clear-decision").click();
+    await tick();
+    assert.ok(reviewBtn("not-me"), "tools tab Clear local decision restores Not me button");
+    reviewBtn("not-me").click();
+    await tick();
+    assert.match(id("agent-review-decisions").textContent, /Not me · still unresolved/);
+    // Tab safety guard: decision buttons must reject when not on their owning tab
+    assert.equal(ui.run(`showAgentTab("conversation"); currentAgentDecisionRow(agentUxRows().find(r => r.reason), "tools")`), null, "tools decision guard rejects conversation tab");
+
+    // Regression P2: Conversation starter errors render visibly in #agent-status (not hidden #agent-skill-status)
+    const chatRequests = [];
+    let chatResponder = async () => ({ success: false, error: "Model unavailable" });
+    ui.context.chatRequests = chatRequests;
+    ui.context.runChatResponder = (payload) => chatResponder(payload);
+    ui.run(`
+      agentTurns = [];
+      agentThreadKey = "";
+      agentChatBusy = false;
+      setAgentSkillStatus("", false);
+      agentPaintPayload = { sections: [{ id: "needs-you", name: "Needs You", items: [{ messageId: "sec-1", accountId: "ada", subject: "Keep me", from: "a@example.test", unread: true, folderId: "INBOX" }] }] };
+      call = async (channel, payload) => {
+        if (channel === "nativeAgent:chat") {
+          chatRequests.push(payload);
+          const res = await runChatResponder(payload);
+          if (!res.success) throw new Error(res.error);
+          return res.data;
+        }
+        return { turns: [] };
+      };
+      paintThread();
+      showAgentTab("conversation");
+    `);
+    id("agent-sections").querySelector(`.agent-starter-card[data-starter-id="needs-reply"]`).click();
+    await tick();
+    assert.match(id("agent-status").textContent, /Model unavailable/, "starter error surfaces in visible #agent-status");
+    assert.equal(id("agent-status").classList.contains("error"), true);
+    assert.equal(id("agent-skill-status").textContent, "", "starter error does not write to hidden #agent-skill-status");
+
+    // Regression P2b: Morning Brief starter falls back to ordinary chat when morning-brief skill is removed, or surfaces visible error if fallback fails
+    chatRequests.length = 0;
+    chatResponder = async (payload) => {
+      if (payload.skillId === "morning-brief") {
+        return { success: false, error: "That skill is no longer installed. Refresh Skills before running it." };
+      }
+      return { success: true, data: { intent: "chat", turns: [{ id: "t-fb", role: "assistant", text: "Fallback brief ready." }] } };
+    };
+    ui.run(`agentTurns = []; agentThreadKey = ""; paintThread(); showAgentTab("conversation");`);
+    id("agent-sections").querySelector(`.agent-starter-card[data-starter-id="morning-brief"]`).click();
+    await tick();
+    await tick();
+    assert.equal(chatRequests.length, 2, "morning-brief removed triggers fallback chat request");
+    assert.equal(chatRequests[0].skillId, "morning-brief");
+    assert.equal(chatRequests[1].skillId, undefined);
+    assert.match(id("agent-sections").textContent, /Fallback brief ready\./);
+
+    chatRequests.length = 0;
+    chatResponder = async (payload) => {
+      if (payload.skillId === "morning-brief") {
+        return { success: false, error: "That skill is no longer installed. Refresh Skills before running it." };
+      }
+      return { success: false, error: "AI setup required." };
+    };
+    ui.run(`agentTurns = []; agentThreadKey = ""; setAgentSkillStatus("", false); paintThread(); showAgentTab("conversation");`);
+    id("agent-sections").querySelector(`.agent-starter-card[data-starter-id="morning-brief"]`).click();
+    await tick();
+    await tick();
+    assert.match(id("agent-status").textContent, /AI setup required\./, "morning-brief fallback error surfaces in visible #agent-status");
+    assert.equal(id("agent-status").classList.contains("error"), true);
+    assert.equal(id("agent-skill-status").textContent, "", "morning-brief fallback error does not write to hidden #agent-skill-status");
+
     console.log(`Agent run history renderer checks passed${axePath ? " with axe-core" : ""}.`);
   } finally {
     window.close();
