@@ -134,9 +134,14 @@
       if (!/^https?:\/\//i.test(address) || unsafeLinkText.test(address)) {
         throw new Error("Unsupported link address.");
       }
-      if (doc.defaultView.webkit?.messageHandlers?.morrow) {
-        await doc.defaultView.morrow.invoke("reader:openExternalLink", { url: address });
-        return;
+      const invoke = doc.defaultView.morrow?.invoke;
+      if (typeof invoke === "function") {
+        try {
+          await invoke("reader:openExternalLink", { url: address });
+          return;
+        } catch (error) {
+          if (error?.message !== "Unsupported channel") throw error;
+        }
       }
       link.click();
     }
