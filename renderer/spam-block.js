@@ -758,6 +758,7 @@
       closeSpamBlockDialog(s);
     } catch (error) {
       if (dialogSession !== s) return;
+      s.needsGrant = error?.code === "scope_missing";
       s.error = error.message || String(error);
       paintDialog();
     } finally {
